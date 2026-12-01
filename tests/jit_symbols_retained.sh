@@ -26,6 +26,8 @@ REQUIRED=(
     sx_trace_swap
     sx_jni_env_tl_get
     sx_jni_env_tl_set
+    sx_fiber_worker
+    sx_fiber_set_worker
 )
 
 MODES=("$@")

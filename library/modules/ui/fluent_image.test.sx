@@ -1,0 +1,101 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/fluent.sx";
+
+fluentImageTest :: scope {
+    PATH :: "library/modules/std/testdata/images/badge.webp";
+
+    // The file, owned by `context.allocator`.
+    read :: () -> (string, !test.TestError) {
+        data := fs.readFile(PATH) catch {
+            try test.expect(false, "the test image is missing");
+            @panic("unreachable");
+        };
+        data
+    }
+
+    // A task that holds a thread of the pool from when `started` is set
+    // until `open` is set.
+    Gate :: struct {
+        started: i64 = 0;
+        open: i64 = 0;
+    }
+
+    hold :: (arg: usize) {
+        g := @reinterpret(*Gate, arg);
+        @atomicStore(i64, *g.started, 1, .release);
+        while @atomicLoad(i64, *g.open, .acquire) == 0 { c.usleep(200); }
+    }
+
+    cache :: (workers: i64) -> (*fluent.ImageCache, !test.TestError) {
+        k := mem.make(context.allocator, fluent.ImageCache{});
+        k.setup(1 << 20, workers) catch {
+            try test.expect(false, "the cache sets up");
+        };
+        k
+    }
+}
+
+@test("the images of two caches draw through bitmaps of different ids") {
+    data := try fluentImageTest.read();
+    a := try fluentImageTest.cache(1);
+    b := try fluentImageTest.cache(1);
+    ea := a.load("badge", data);
+    eb := b.load("badge", data);
+    try test.expect(ea.bitmap.id != eb.bitmap.id);
+    a.settle();
+    b.settle();
+    a.deinit();
+    b.deinit();
+    mem.free(context.allocator, a);
+    mem.free(context.allocator, b);
+    mem.free(context.allocator, data);
+}
+
+@test("an image past the full queue of the cache's threads decodes on a thread, not in the load") {
+    data := try fluentImageTest.read();
+    k := try fluentImageTest.cache(1);
+    gate : fluentImageTest.Gate = .{};
+    try test.expect(k.pool.submit(fluentImageTest.hold, @reinterpret(usize, *gate)));
+    while @atomicLoad(i64, *gate.started, .acquire) == 0 { c.usleep(200); }
+    // The queue of the one thread takes 256 tasks.
+    last : *fluent.ImageEntry = null;
+    for i in 0..257 {
+        key := format("{}", i);
+        last = k.load(key, data);
+        mem.free(context.allocator, key);
+    }
+    try test.expect(last.phase() == .decoding);
+    @atomicStore(i64, *gate.open, 1, .release);
+    k.settle();
+    for e in k.entries.items { try test.expect(e.phase() == .ready); }
+    k.deinit();
+    mem.free(context.allocator, k);
+    mem.free(context.allocator, data);
+}
+
+@test("a key whose image the budget let go of loads into a new entry") {
+    data := try fluentImageTest.read();
+    k := try fluentImageTest.cache(1);
+    k.budget = 0;
+    push .{ fluentFrameNs = 1 } { k.load("badge", data); }
+    k.settle();
+    // The badge goes at the third frame after its last draw.
+    for t in 2..5 {
+        push .{ fluentFrameNs = t } { k.load("other", data); }
+        k.settle();
+    }
+    try test.expectEqual(k.entries.len, 1);
+    try test.expectEqual(k.byKey.len, 1);
+    try test.expect(k.find("badge") == null);
+    e : *fluent.ImageEntry = null;
+    push .{ fluentFrameNs = 5 } { e = k.load("badge", data); }
+    k.settle();
+    try test.expectEqual(k.entries.len, 2);
+    try test.expectEqual(k.byKey.len, 2);
+    try test.expect(e.key == "badge" and e.phase() == .ready);
+    k.deinit();
+    mem.free(context.allocator, k);
+    mem.free(context.allocator, data);
+}

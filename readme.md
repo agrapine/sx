@@ -34,6 +34,7 @@ The language contract is [specs.md](specs.md).
 sx run file.sx           # compile and run
 sx build file.sx         # compile to binary
 sx build file.sx -o out  # compile with output path
+sx test [paths...]       # discover and run @test blocks
 sx ir file.sx            # emit LLVM IR
 sx lsp                   # start language server
 ```
@@ -41,13 +42,15 @@ sx lsp                   # start language server
 ```
 --target <triple>   macos, linux, windows, wasm (or a full triple)
 --opt <level>       none, less, default, aggressive
---cpu <name>        target CPU
+--cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
 ```
 
 ## Standard library guides
 
 - [Compression, PNG, and ZIP](docs/compression.md)
+- [Images: decoders, the image view and SVG icons](docs/images.md)
+- [Video and audio: the media player and its views](docs/media.md)
 - [Miniz-to-stdlib crosswalk](docs/compression-miniz-crosswalk.md)
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
@@ -261,6 +264,8 @@ __stdinp  : *void extern;
 };
 ```
 
+An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler.
+
 ### Inline assembly
 
 `asm { template, [name] "constraint" -> Type | = expr, clobbers(.…) }`. Zero outputs → `void` (`volatile`); one → that type; N → multi-return `-> (T0, T1, …)`. See [docs/inline-assembly.md](docs/inline-assembly.md).
@@ -370,15 +375,21 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Secure store** — `@import "modules/platform/secure_store.sx"`. `secureStore.put(name, value)`, `secureStore.get(name)` (`?string`, null when absent) and `secureStore.delete(name)` keep named secrets in the Keychain on iOS and macOS and under an Android Keystore key on Android, whose Activity calls `secureStore.attach(context.jni, activity)` in `onCreate`.
 
+**Time zone and locale** — `@import "modules/platform/locale.sx"`, through Foundation on iOS and macOS. `locale.zone()` is the IANA name of the zone in force, and `locale.zoneNamed(name)` the `Zone` the host knows by that name (`?Zone`). `locale.localTime(at, zone)` is the wall clock of unix second `at` in a zone: its `civil` date and time, its `weekday` and its `offset` east of UTC. `locale.tag()` is the locale in force as a BCP 47 tag, which an app hands to `fluent.UiRoot.locale`. `locale.styled(at, date, time)` writes an instant in a date style and a time style (`.none`, `.short` … `.full`), `locale.fields(at, skeleton)` writes the fields that a UTS #35 skeleton names in the order of the locale (`"EEEdMMM"` is `Fri 30 Oct` in en-GB and `Fri, Oct 30` in en-US), and `locale.relative(value, unit, numeric)` writes `in 3 hours`, or `yesterday` with `.auto`. The zone and the locale in force are the host's, and `push .{ localeZone = …, localeTag = … }` sets others, as a test does. Any other target refuses a call when it compiles.
+
 **Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, and Android launchers badge from notifications alone. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; an Android Activity hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: `UIKitPlatform.backgroundFetch` with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
 
-**Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. Linux and Windows show none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS, with `@BuildOptions.pushNotifications`, whose `aps-environment` entitlement a device build's profile must grant; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL's hosts have no push service.
+**Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. Linux and Windows show none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS, with `@BuildOptions.pushNotifications`, whose `aps-environment` entitlement a device build's profile must grant; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL's hosts have no push service. The UIKit host sends `PlatformEvent.notificationTapped` when the user taps a notification, also when the tap starts the app. Its data is each key of the push's payload beside `aps` that holds a string, in the order of the keys.
 
-**Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id })` raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `TlsClientConfig.setup(trust, alpn = .["h2"])` offers.
+**Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `TlsClientConfig.setup(trust, alpn = .["h2"])` offers.
 
 **Size and rotation** — `beginFrame()` on a `Platform` hands the frame's viewport, in points, and its pixel size. An app lays the frame out at the viewport and gives a changed pixel size to its GPU's `resize`. The UIKit host takes the view's bounds at each layout of the view. While UIKit rotates or resizes the window, each frame gets the size and the safe insets that the view has at the frame's target timestamp, on the clock, the duration and the curve of UIKit's animation, so the content turns and resizes with the window. The host draws into a layer of its own over the view. The layer takes each frame's pixel size in the transaction that presents the frame, shows the last frame at its own size when a frame presents nothing, and Core Animation moves its center with the view's: no composite shows a frame stretched or off the window's center. With GLES the host sizes the renderbuffer itself. `tests/ios_rotation.sh` turns an app on an iOS simulator with Metal and with GLES, checks the size of each frame of the turn, and records the screen to check each composite.
 
 **Reduced motion** — `reduceMotion()` on a `Platform` answers whether the user asked for less motion: Reduce Motion on iOS and macOS, Remove animations on Android (read when the view attaches and each time its window gains focus), `prefers-reduced-motion` in a browser. An app hands it to `fluent.UiRoot.reduceMotion` each frame, as it does the viewport.
+
+**Appearance** — `PlatformEvent.appearance` carries the appearance that the system shows, `.light` or `.dark`. The UIKit host reads the style of its view's traits as the scene connects and each time UIKit says that the traits changed. The first reading and each other style arrive in the next batch, and an unspecified style is light, as UIKit draws it. The Android and SDL hosts report none. An app hands the appearance to `fluent.UiRoot.appearance`, and until it does, views draw dark.
+
+**Background and foreground** — `PlatformEvent.background` says that the app moved to the background, where the system can suspend it at any time, and `PlatformEvent.foreground` that it returned from there. From `.background` to `.foreground`, a frame draws nothing, because no app in the background can use the GPU. The UIKit host sends `.background` as the scene enters the background, in a frame that it runs at once, because the system can suspend the app as soon as the move returns. It sends `.foreground` in the next batch when the scene enters the foreground again. The scene also enters the foreground at launch, which sends nothing. `UIKitPlatform.inBackground` is true from `.background` to `.foreground`. The Android and SDL hosts send neither event.
 
 **VoiceOver** — `speaking()` on a `UIKitPlatform` answers whether VoiceOver runs, read as the scene connects and each time UIKit says that VoiceOver started or stopped. An app that speaks imports `modules/platform/uikit_voiceover.sx`, hands `speaking()` to `fluent.UiRoot.speaking` each frame, and after the frame hands `root.snapshot.spokenScreen()` to the `publish` of its `VoiceOverElements`. That makes what the views said into the view's accessibility elements, in their order, each over its frame: a text, a heading, a button, an image, a switch with its state, a choice with whether it is chosen, and a field that reads the text of its session, a secure field none of it. An element VoiceOver activates runs its hit region's handler in the next frame, so a field takes the focus. A page VoiceOver turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so VoiceOver's cursor stays on it. VoiceOver hears when an element comes, goes or moves in the list, when the element under its cursor changes what it says, and what a page it turned shows first. An app that does not import the module carries none of it. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off.
 
@@ -386,21 +397,27 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Fluent scroll motion** — a `fluent.ScrollMotion` moves one position along one axis between two ends: its `offset` follows a finger, a release flings it on, decaying on the frame clock, and its `edge` decides how the ends answer a pull past them, the build target's own by default: `.rubberBand` on iOS and macOS moves the content against UIScrollView's rubber band and springs it back, `.stretch` on Android lengthens it away from the end pulled as EdgeEffect's stretch does, `.clamp` elsewhere stops it. A fling that meets an end carries into the edge's spring, and so does a release past an end, unless it heads for the content and carries further than the pull: then it spends the pull and flings the content on. On a rubber band a wheel's travel gives too. `overscroll` is the pull past an end, and `pull()` says where the edge shows the content. Under reduced motion every edge clamps. A `fluent.ListState` moves by its `motion`, and the list finds its ends by measuring its rows; its anchor, offset and window stay within bounds. A view that declares a pan region hands the pan to `pan` and calls `move` with a `fluent.ScrollSpan` of its two ends in each layout, so the motion carries on with every frame the loop draws.
 
-**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part); `fluentFontFamily`, `fluentFontWeight`, `fluentFontFeatures` and `fluentFontSize`, the family, weight, OpenType features and size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; `fluentReduceMotion`; and `fluentClipboard`, the clipboard a copy puts its text on and a paste reads. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
+**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of a `light` and a `dark` `fluent.Palette` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part), `fluent.PALETTE_LIGHT` and `fluent.PALETTE_DARK` by default; `fluentAppearance`, which picks the palette that `fluent.palette()` gives a view to draw with; `fluentFontFamily`, `fluentFontWeight`, `fluentFontFeatures` and `fluentFontSize`, the family, weight, OpenType features and size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; `fluentReduceMotion`; and `fluentClipboard`, the clipboard a copy puts its text on and a paste reads. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
 
 ```sx
-push .{ fluentTheme = .{ ..context.fluentTheme, accent = fluent.COLOR_RED } } {
-    fluent.Button{ label = "Delete" };
+push .{ fluentAppearance = .dark } {
+    fluent.Button{ label = "Play" };
 }
 ```
 
-An app pushes its theme and font around the frame, and hands the safe insets and the locale to its `fluent.UiRoot` each frame, as it does the viewport.
+An app pushes its theme and font around the frame. It hands its `fluent.UiRoot` the appearance as the host reports it, and the safe insets and the locale each frame, as it does the viewport.
 
-**Typed text on SDL** — `SdlPlatform.showKeyboard(traits)` turns SDL's text input on for the window and `hideKeyboard` turns it off, which an app calls as `root.focus.keyboard()` changes; it pushes each `.input` event of a batch to its root's queue. While text input is on, typing arrives as `.text` and the run an IME is composing as `.composition`, and a key that edits brings its edit after it: Backspace a `.deleteBackward`, Return a `.text` line break. The chords that select all, copy, cut and paste, held under ⌘ on macOS and Ctrl elsewhere, are the logical keys `.selectAll`, `.copy`, `.cut` and `.paste`. A `fluent.textField` takes them and the arrows: it tints its selection, a copy or a cut puts the selection on `fluentClipboard`, and a paste types what that holds. The clipboard is a `Clipboard`, which `SdlPlatform` is, and the app hands it to its `fluent.UiRoot` once:
+**Typed text on SDL** — `SdlPlatform.showKeyboard(traits)` turns SDL's text input on for the window and `hideKeyboard` turns it off, which an app calls as `root.focus.keyboard()` changes; it pushes each `.input` event of a batch to its root's queue. While text input is on, typing arrives as `.text` and the run an IME is composing as `.composition`, and a key that edits brings its edit after it: Backspace a `.deleteBackward`, Delete a `.deleteForward`, Return a `.text` line break. The chords that select all, copy, cut, paste and undo, held under ⌘ on macOS and Ctrl elsewhere, are the logical keys `.selectAll`, `.copy`, `.cut`, `.paste` and `.undo`, and the undo chord under shift is `.redo`, as Ctrl+Y is off Apple's hosts. A `fluent.textField` takes them and the arrows: it tints its selection, a copy or a cut puts the selection on `fluentClipboard`, a paste types what that holds, and undo and redo walk the session's history. The clipboard is a `Clipboard`, which `SdlPlatform` is, and the app hands it to its `fluent.UiRoot` once:
 
 ```sx
 root.clipboard = (*plat).(fluent.Clipboard);
 ```
+
+**Cut, copy and paste on UIKit** — `UIKitPlatform` is a `Clipboard` too: it reads and writes the string of the general pasteboard, and an app hands it to its `fluent.UiRoot` as an SDL app does. The view of `modules/platform/uikit_app.sx` takes the standard edit actions Cut, Copy, Paste and Select All, and Undo and Redo, on the session of the focused field. The system edit menu sends the first four, and ⌘X, ⌘C, ⌘V, ⌘A, ⌘Z and ⇧⌘Z on a hardware keyboard send each of them. The view takes cut and copy while the field has a selection and is not secure, paste while the pasteboard holds a string, select all while the field has text that is not all selected, and undo and redo while the session's history has a step to take back or to make again. It takes none while a mark is live. A tap that begins and ends on the focused field shows the edit menu at the caret, and Select All shows it again. A paste reads the pasteboard inside its action, so iOS asks the user no leave to paste.
+
+**Selecting text on UIKit** — the view takes Copy and Select All on the selection of text that is not editable that a fluent root offers, while no field has the focus. The app hands the platform what the root's selection offers after each frame, `gPlat.offerSelection(gRoot.selection.offer())`. The system edit menu shows over the selection while the offer asks for it, which a touch selection does while no finger moves it, and goes when the offer stops asking. Select All shows it again, over the selection the root offers next. Copy and Select All, from the menu or from ⌘C and ⌘A on a hardware keyboard, reach the root as the keys `.copy` and `.selectAll` in the next batch.
+
+**Video and audio** — `AppleMediaPlayer.open(source)` of `modules/platform/apple_media.sx` plays a file or an `http` or `https` URL through AVFoundation on iOS and macOS, and is a `fluent.MediaPlayer`. `fluent.videoPlayer`, `fluent.videoView` and `fluent.audioPlayer` show a player in the layout, with the controls of an HTML media element. [docs/media.md](docs/media.md) describes the player and the views.
 
 **A window with no title bar on SDL** — `SdlPlatform{ titleBar = .transparent }` lays a macOS window's content under a title bar that draws its buttons alone; any other host keeps the system's title bar. `windowButtons()` gives the frame those buttons cover, in the window's points from its top-left corner, for a toolbar to keep clear of, and null where the content lies under none: below the system's title bar, in full screen, on another host. `dragRegion` answers whether a point of the content moves the window when dragged. The pointer over such a point is the window's, so the content receives a `.pointerLeave`; a gesture that began on the content keeps the pointer until its button is up. A Windows window has no drag region: SDL's hit test there takes the system's title bar, its buttons and the resize borders for content, so the platform sets none. Under the transparent title bar the active window moves by its drag region alone, so the content takes a press anywhere else in the title bar's strip.
 
@@ -423,7 +440,7 @@ fluent.setGlobalFont(glyphs);
 fluent.Label{ text = "Add a stock", weight = 700 };
 ```
 
-On macOS and iOS, `addSystemFaces()` loads the system fonts CoreText gives: SF Pro as the family `SYSTEM_UI` (`"system-ui"`) and SF Mono as `UI_MONOSPACE` (`"ui-monospace"`), each at the weights 100 to 900. It also loads the cascade list CoreText falls back through from the system font as the cache's fallbacks. A code point the face of its text holds no glyph for is set in the first fallback that holds one: an emoji in the colour emoji face, an ideograph, kana or hangul in a CJK face, a symbol in a symbol face. A variation selector 16 asks for a colour face, and a joiner, a variation selector, an emoji modifier or a tag stays in the face of the code point before it. CoreText shapes and draws the text of a system face, and a colour glyph is drawn in its own colours. A glyph CoreText sets in a font other than the face's is drawn in the face of that font, which the cache adds to its fallbacks when it holds none: a code point no font holds draws as the box of LastResort. A byte of the text that opens no UTF-8 sequence is U+FFFD. The Metal offscreen target opens on the same faces and fallbacks.
+On macOS and iOS, `addSystemFaces()` loads the system fonts CoreText gives: SF Pro as the family `SYSTEM_UI` (`"system-ui"`) and SF Mono as `UI_MONOSPACE` (`"ui-monospace"`), each upright and italic at the weights 100 to 900. It also loads the cascade list CoreText falls back through from the regular system font as the cache's fallbacks. A code point the face of its text holds no glyph for is set in the first fallback that holds one: an emoji in the colour emoji face, an ideograph, kana or hangul in a CJK face, a symbol in a symbol face. A variation selector 16 asks for a colour face, and a joiner, a variation selector, an emoji modifier or a tag stays in the face of the code point before it. CoreText shapes and draws the text of a system face, and a colour glyph is drawn in its own colours. A glyph CoreText sets in a font other than the face's is drawn in the face of that font, which the cache adds to its fallbacks when it holds none: a code point no font holds draws as the box of LastResort. A byte of the text that opens no UTF-8 sequence is U+FFFD. The Metal offscreen target opens on the same faces and fallbacks.
 
 ```sx
 glyphs.init();
@@ -437,6 +454,52 @@ Text names the OpenType features it is shaped with the same way, as a component'
 fluent.Label{ text = "184.25", features = .tnum };
 fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
+
+**Fluent rich text** — a `fluent.RichText` builds a paragraph a run at a time, each run in its own `fluent.TextStyle`: a `size`, a `fluent.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `fluent.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
+
+```sx
+rich := fluent.RichText{};
+rich.append("Read the ", fluent.textStyle());
+link := fluent.textStyle();
+link.color = fluent.COLOR_BLUE;
+link.underline = true;
+rich.append("release notes", link, "https://example.com/notes");
+fluent.richLabel(rich.text(), rich.runs.items, mem.closure(|target: string| { openUrl(target); }));
+```
+
+Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A paragraph takes the direction of its first strong letter, or the `fluent.TextDirection` it names; each line shows in the order the algorithm gives, and a right-to-left paragraph aligns its lines to the right. The caret and the hit test follow the direction of the glyph under them.
+
+**Markdown, highlighted code and ANSI text** — three modules give rich text. `markdown.parse(src, markdown.styles())` (`modules/ui/markdown.sx`) reads GitHub Flavored Markdown into a `markdown.Document` of blocks: paragraphs, headings, code, quotes, lists with task items, tables, images, HTML and rules. The text of each block is a `RichText`: emphasis is italic, strong text bold, code monospace on a background, deleted text struck through, and a link underlined in the accent colour with its target. `markdown.styles()` takes the palette, font and size in force, and `deinit` frees the document. `highlight.append(rich, src, language, base, colors)` (`modules/ui/highlight.sx`) adds source in bash, JavaScript, Markdown, Python, TypeScript or XML in the colours of its tokens, and `highlight.languageNamed` reads a code block's info word. A Markdown code block in one of these languages is highlighted. `ansi.append(rich, src, base, colors)` (`modules/ui/ansi.sx`) reads text with ANSI escape sequences: SGR sets the 16, 256 and 24-bit colours, bold, faint, italic, underline, inverse, hidden and strikethrough, OSC 8 sets links, and the other sequences show nothing. Each module has `COLORS_LIGHT`, `COLORS_DARK` and `colorsFor(appearance)`.
+
+```sx
+doc := markdown.parse("# Notes\n\nRead the [guide](https://example.com).\n", markdown.styles());
+for b in doc.blocks.items {
+    match b {
+        case .paragraph: |r| fluent.richLabel(r.text(), r.runs.items);
+        else: {}
+    }
+}
+doc.deinit();
+```
+
+**Fluent text selection** — `fluent.selectable(view)` is a selection area: each `Label` and `RichLabel` drawn in it declares its text to it in reading order, and a selection runs from a byte of one text to a byte of the same or a later one, over the runs of each text and the texts between. A root holds one selection, `root.selection`, and the area tints the selected text behind its glyphs.
+
+```sx
+fluent.selectable(fluent.vstack(8.0) {
+    fluent.Label{ text = "Release notes" };
+    fluent.richLabel(rich.text(), rich.runs.items, openLink);
+});
+```
+
+A mouse press puts both ends at the pointer, and a drag takes the focus end with it. A press under shift moves the focus end alone, and a second and a third click select the word and the paragraph under the pointer. A touch that holds still on a word for `fluent.LONG_PRESS_NS` selects it, where no context region opens, and its moves take the focus end with them. A touch selection shows two handles in UIKit's look, a bar at each end with a knob over the start and under the end, and a drag on a handle moves its end. A press on a link, a button or another region declared over the area selects nothing. A tap that does not begin on a handle clears the selection, after its own handler ran. With nothing focused, `.copy` puts the selected text on `fluentClipboard`, the texts joined by a line break, `.selectAll` selects all the texts of the area, and Escape clears the selection. `root.selection.offer()` is what a host's copy menu serves: a `SelectionOffer` with the frame of the selected text that shows, whether the menu shows now, and whether all the text is selected.
+
+**Fluent text editor** — `fluent.textEditor(*session)` is the view of a `TextInputSession` that holds lines. It wraps the text to its width and is as tall as its lines, between `minLines` and `maxLines` of them; lines taller than the editor scroll under its clip, by the wheel and a drag, and an edit or a move of the caret scrolls the caret into view. A placeholder shows while the session is empty.
+
+```sx
+fluent.textEditor(*note, placeholder = "Write a note", maxLines = 6);
+```
+
+A mouse press puts the caret at the pointer and a drag selects; a press under shift extends the selection, and two and three clicks select the word and the paragraph. A touch tap puts the caret at the touch, and a touch that holds selects the word. The arrows move the caret, up and down by a line at the x it keeps, and under shift they extend the selection. A `.deleteForward` takes the scalar after the caret, and the editor takes the clipboard's keys and undo and redo as a text field does. An IME's marked run shows at the caret under a rule. The session keeps the history: each edit is a step that `undo()` takes back and `redo()` makes again, a run of typing, of backspaces or of forward deletes is one step until the caret moves, and a paste is a step of its own.
 
 **Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
 
@@ -508,6 +571,28 @@ rc.pinchRegion(id.value, frame, mem.closure(|g: *fluent.PinchGesture|_{ chart } 
 ```
 
 A finger that goes down in a pinch region while another finger lies in it makes the region's pinch with that finger. The first finger can already pan the region or drag a list that holds it: the pan ends `.cancelled` and the list's drag is cancelled, so the list stops. A lift of either finger ends the pinch, and a cancel cancels it; the finger left down does nothing more. With one finger down, a pinch region changes nothing. Outside a pinch, a region serves one finger at a time: a finger that goes down takes no button, list or pan region where another finger holds one under it, so two fingers on one button tap it once. A trackpad's pinch arrives as `InputEvent.pinch`, with its scale since it began, and reaches the pinch region under the pointer. The UIKit host hands Fluent each touch as a pointer of its own. An Android Activity hands each `MotionEvent` to `sxAndroidPushMotionEvent(plat, event)`, which takes every pointer the event names with its id. The SDL host hands on the trackpad's pinch at the pointer.
+
+**Fluent drag and drop** — `fluent.draggable(view, items)` makes a view a drag source that carries `fluent.DropItem`s (`.text`, `.url`, `.file`), and `fluent.dropTarget(view, onDrop)` makes a view a drop target, whose closure gets a `fluent.Drop`: the point where it lands and the items:
+
+```sx
+target := fluent.elementId();
+fill := if fluent.isDropTargeted(target) then fluent.palette().accent else fluent.palette().surface;
+fluent.dropTarget(fluent.place(fluent.Label{ text = "Done" }, fluent.Mod{ bg = fill }),
+    mem.closure(|d: *fluent.Drop| { board.move(d.items) }), id = target);
+```
+
+A mouse drags a draggable view once it leaves the slop, before a list or a pan region takes the pointer. A touch or a pen lifts it once it holds still for `fluent.LONG_PRESS_NS`, where no context menu opens, and a touch that moves first scrolls the list as before. While a pointer carries the view, a copy of it follows the pointer over the tree, `fluent.isDragged(id)` holds for the source, and `fluent.isDropTargeted(id)` for the top drop target under the pointer. The release hands the target the items the source declares in the frame of the release. A release on no target, or a cancel, drops nothing. A drag from another app reaches the same targets through the root: the app hands `PlatformEvent.dropOver`, `dropExit` and `drop` to `root.dropOver(at)`, `root.dropExit()` and `root.drop(d)`.
+
+**File and photo pickers, and drops from other apps** — on a `UIKitPlatform`. `pickFiles(types, multiple)` shows the file picker for the Uniform Type Identifiers given (`.["public.item"]` for any file), and `pickPhotos(multiple)` the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo. What the user picks arrives as `PlatformEvent.picked`, a `[]FileItem` with the `path` of a copy the app owns, the `name` the user saw and the `type`; a picker the user closed picks no file. On iPad the view takes a drop from another app: `dropOver(at)` follows the drag, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host loaded them, a link or a text as itself and anything else as a copy of its file in the temporary directory. The Android and SDL hosts have no pickers and take no drop.
+
+**Dictation** — on a `UIKitPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
+
+```sx
+button("Dictate", mem.closure(|| { plat.dictate(draft); }));
+button("Stop", mem.closure(|| { plat.stopDictation(); }));
+```
+
+The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and a move of the app to the background stops the microphone as `stopDictation()` does. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now, or `.failed` with the reason of the system. The session stays until then. The Android and SDL hosts do not dictate.
 
 **Fluent hover** — a build reads `fluent.isHovered(id)` beside `fluent.isPressed(id)`, under the id an element declares its hit region with, and styles the element by the pointer over it:
 

@@ -1857,8 +1857,7 @@ pub fn headNameOfCallee(callee: *const Node) ?HeadName {
 /// `findByName` / `struct_template_map` first-/last-wins pick), and a single
 /// direct flat author resolves to ITS source-keyed TypeId. Falls open
 /// (`.proceed`) when import facts are unwired, the source context is absent,
-/// the default-Context emitter is running (built-in infrastructure resolves
-/// independent of the user's import style), `name` is a type parameter of the
+/// `name` is a type parameter of the
 /// generic body being lowered, the querying source is the OWN
 /// author, a single flat author is not registered yet (a forward / extern /
 /// generic template — the caller instantiates it), or `name` is a block-local
@@ -1893,7 +1892,6 @@ pub fn headTypeGate(self: *Lowering, name: []const u8, raw: bool, span: ?ast.Spa
 /// the builtin. `raw` is the backtick escape, which names a declared author.
 pub fn selectHeadType(self: *Lowering, name: []const u8, raw: bool) HeadTypeGate {
     if (!raw) if (type_bridge.resolveTypePrimitive(name)) |builtin| return .{ .resolved = builtin };
-    if (self.emitting_default_context) return .proceed;
     if (self.type_bindings) |tb| {
         if (tb.contains(name)) return .proceed;
     }
@@ -1974,11 +1972,9 @@ pub fn selectHeadType(self: *Lowering, name: []const u8, raw: bool) HeadTypeGate
 /// first-/last-wins pick) or NOT-VISIBLE (its only directly-visible same-name
 /// author is a non-function and the real type-fn author is ≥2 flat hops away).
 /// A scope-local (mangled) type-fn or the querying source's OWN function author
-/// wins outright (own-wins) and is exempt; falls open when unwired /
-/// default-context. Diagnostic mirrors the type form (the head IS used as a type
-/// here).
+/// wins outright (own-wins) and is exempt; falls open when unwired. Diagnostic
+/// mirrors the type form (the head IS used as a type here).
 pub fn headFnLeak(self: *Lowering, name: []const u8, span: ?ast.Span) bool {
-    if (self.emitting_default_context) return false;
     const from = self.current_source_file orelse return false;
     if (self.scope) |s| if (s.lookupFn(name) != null) return false;
     // Fall open when the import facts aren't wired (comptime callers,
@@ -2688,6 +2684,14 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_pack_bindings = self.pack_bindings;
     const saved_pack_arg_types = self.pack_arg_types;
+    // The core installs the bindings of the instance. Each return restores
+    // the bindings of the caller.
+    defer {
+        self.type_bindings = saved_type_bindings;
+        self.comptime_value_bindings = saved_value_bindings;
+        self.pack_bindings = saved_pack_bindings;
+        self.pack_arg_types = saved_pack_arg_types;
+    }
     var tb = std.StringHashMap(TypeId).init(self.alloc);
     var cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var pb = std.StringHashMap([]const TypeId).init(self.alloc);
@@ -2705,6 +2709,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
                     if (self.packResolver().packTypeElems(a.data.spread_expr.operand)) |elems| {
                         defer self.alloc.free(elems);
                         for (elems) |ty| {
+                            if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
                             pack_tys.append(self.alloc, ty) catch {};
                             name_parts.appendSlice(self.alloc, "__") catch @panic("out of memory while mangling generic struct");
                             name_parts.appendSlice(self.alloc, self.mangleTypeName(ty)) catch @panic("out of memory while mangling generic struct");
@@ -2715,6 +2720,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
                 // Multi-return signature is return-only, not a type-pack arg.
                 if (self.rejectMultiReturnValueType(a, "generic type argument")) return .unresolved;
                 const ty = self.resolveTypeWithBindings(a);
+                if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
                 pack_tys.append(self.alloc, ty) catch {};
                 name_parts.appendSlice(self.alloc, "__") catch @panic("out of memory while mangling generic struct");
                 name_parts.appendSlice(self.alloc, self.mangleTypeName(ty)) catch @panic("out of memory while mangling generic struct");
@@ -2730,6 +2736,10 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
             // never a generic type argument.
             if (self.rejectMultiReturnValueType(args[i], "generic type argument")) return .unresolved;
             const ty = self.resolveTypeWithBindings(args[i]);
+            // A type parameter that is still pending (the return type of a
+            // capturing lambda before it converges), alone or inside a
+            // composite type, names no instance yet.
+            if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
             tb.put(tp.name, ty) catch {};
             const tname = self.mangleTypeName(ty);
             name_parts.appendSlice(self.alloc, tname) catch @panic("out of memory while mangling generic struct");
@@ -2744,7 +2754,6 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
         }
     }
 
-    // Restore bindings; the core installs the instance's own.
     self.type_bindings = saved_type_bindings;
     self.comptime_value_bindings = saved_value_bindings;
     self.pack_bindings = saved_pack_bindings;

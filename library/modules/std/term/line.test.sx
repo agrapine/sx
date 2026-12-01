@@ -1,0 +1,82 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+
+Pty :: struct {
+    master: i32;
+    slave:  i32;
+    input:  string;
+}
+
+// Types pty.input at the master once the slave's echo is off, or after ten seconds.
+typist :: (arg: *void) -> *void abi(.c) {
+    pty : *Pty = arg.(*Pty);
+    t : term.Termios = ---;
+    waited := 0;
+    while waited < 10000 and term.tcgetattr(pty.slave, *t) == 0 and (t.lflag & term.ECHO) != 0 {
+        c.usleep(1000);
+        waited += 1;
+    }
+    c.write(pty.master, pty.input.ptr, pty.input.len);
+    return null;
+}
+
+hiddenRead :: (pty: *Pty, input: string) -> (string, !term.LineErr) {
+    pty.input = input;
+    typer := thread.Thread.spawn(typist, pty) catch { c.abort() };
+    defer typer.join();
+    return try term.readLineHidden(pty.slave);
+}
+
+// `term.readLineHidden` reads a pseudo-terminal's line with its echo off, so only
+// the line's end echoes, and restores the terminal's mode when it returns and
+// when it raises at EOF. On a pipe it reads one line at a time.
+@test("readLineHidden reads a terminal line unechoed", serial = true) {
+    out := StringBuilder.init();
+    master := term.posix_openpt(process.O_RDWR | term.O_NOCTTY);
+    if master < 0 { try test.fail("no pty"); return; }
+    defer c.close(master);
+    if term.grantpt(master) != 0 or term.unlockpt(master) != 0 { try test.fail("no pty"); return; }
+    pty := Pty{ master = master, slave = c.open(term.ptsname(master)?!, process.O_RDWR | term.O_NOCTTY), input = "" };
+    defer c.close(pty.slave);
+    before : term.Termios = ---;
+    term.tcgetattr(pty.slave, *before);
+
+    line := hiddenRead(*pty, "secret\n") catch |e| { try test.fail(@errorName(e)); return; };
+    test.printTo(*out, "line: {}\n", line);
+    mem.free(context.allocator, line);
+    // The master reads the echo up to a marker the slave writes after it.
+    c.write(pty.slave, "|".ptr, 1);
+    echoed := allocStringZ(64);
+    defer mem.free(context.allocator, echoed);
+    n := 0;
+    while n == 0 or echoed[n - 1] != '|' {
+        got := c.read(pty.master, echoed[n ..].ptr, echoed.len - n);
+        if got <= 0 { try test.fail("master read"); return; }
+        n += got.(i64);
+    }
+    test.printTo(*out, "echoed: {} bytes\n", n - 1);
+    after : term.Termios = ---;
+    term.tcgetattr(pty.slave, *after);
+    test.printTo(*out, "mode restored: {}\n", after.lflag == before.lflag);
+
+    eof : [1]u8 = .['\x04'];
+    _, closed := hiddenRead(*pty, eof[0 ..]);
+    test.printTo(*out, "eof: {}\n", closed);
+    term.tcgetattr(pty.slave, *after);
+    test.printTo(*out, "mode restored: {}\n", after.lflag == before.lflag);
+
+    fds : [2]c.Fd = ---;
+    c.pipe(*fds);
+    defer c.close(fds[0]);
+    c.write(fds[1], "next\nrest".ptr, 9);
+    c.close(fds[1]);
+    first := term.readLineHidden(fds[0]) catch |e| { try test.fail(@errorName(e)); return; };
+    second := term.readLineHidden(fds[0]) catch |e| { try test.fail(@errorName(e)); return; };
+    _, ended := term.readLineHidden(fds[0]);
+    test.printTo(*out, "pipe: {} {} {}\n", first, second, ended);
+    mem.free(context.allocator, first);
+    mem.free(context.allocator, second);
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "line: secret\nechoed: 2 bytes\nmode restored: true\neof: LineErr.Closed\nmode restored: true\npipe: next rest LineErr.Closed\n");
+}

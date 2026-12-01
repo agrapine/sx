@@ -87,9 +87,8 @@ test "calls: builtin and reflection result types, unknown fallthrough" {
         .{ .name = "@typeOf", .want = .type_value },
         .{ .name = "@field", .want = .any },
         .{ .name = "__interp_print_frames", .want = .void },
-        // A math builtin with a non-`f32` argument widens to `f64` (the int
-        // literal arg is not `f32`, so the `f32` fast-path is not taken).
-        .{ .name = "@sqrt", .want = .f64 },
+        // A math builtin returns its first argument's type (`i64` for `@mathAbs(1)`).
+        .{ .name = "@mathAbs", .want = .i64 },
         // Unknown bare callee with no builtin / declared fn / scope binding
         // types as unresolved, not a fabricated guess.
         .{ .name = "definitely_not_a_fn", .want = .unresolved },

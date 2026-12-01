@@ -1,0 +1,335 @@
+#!/bin/bash
+# Runs MDA2AV/HttpArena on zen for sx and the top 10 HttpArena entries, and
+# writes bench/httparena/results/{latest.json,REPORT.md}. README.md says what
+# each mode does and which profiles sx subscribes to.
+#
+#   MODE=full|sx-only|validate-only|images-only  bash bench/httparena/run-httparena-flow.sh
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+HERE="$REPO/bench/httparena"
+
+MODE="${MODE:-full}"
+HTTPARENA_URL="${HTTPARENA_URL:-https://github.com/MDA2AV/HttpArena.git}"
+HTTPARENA_SHA="${HTTPARENA_SHA:-6905cb898b7090ec471c63cbacfe06f0be42f432}"
+HTTPARENA_CACHE="${HTTPARENA_CACHE:-/home/zen/.cache/sx-httparena/HttpArena}"
+HTTPARENA_DIR="$HTTPARENA_CACHE"
+SERVER_CPUS="${SERVER_CPUS:-0-7}"
+LOADGEN_CPUS="${LOADGEN_CPUS:-8-15}"
+THREADS="${THREADS:-8}"
+RUNS="${RUNS:-3}"
+DURATION="${DURATION:-5s}"
+# zen's ip_local_port_range (32768-60999) holds 28232 ports, fewer than the
+# 32000 connections of the async profile.
+ASYNC_CONNS="${ASYNC_CONNS:-24000}"
+# The open-file limit of the toolbox. HttpArena's scripts give it to each server
+# container. It is the fs.nr_open of the host, at most 2097152. On a systemd host
+# fs.nr_open is 2^30 or more, and a process that scans or sizes a table by
+# RLIMIT_NOFILE hangs or runs out of memory at that limit.
+NR_OPEN=$(cat /proc/sys/fs/nr_open 2>/dev/null || echo 1048576)
+NOFILE="${NOFILE:-$((NR_OPEN < 2097152 ? NR_OPEN : 2097152))}"
+REBUILD_IMAGES="${REBUILD_IMAGES:-0}"
+PUSH_RESULTS="${PUSH_RESULTS:-0}"
+TARGET_BRANCH="${TARGET_BRANCH:-}"
+COMPETITORS="${COMPETITORS:-proa cinatra dusty-tuned genhttp-ioxide fulmine ntex actix cnetmod okena morojs}"
+COMPETITORS="${COMPETITORS//,/ }"
+CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
+# PROFILES is the name of an array in HttpArena's profiles.sh. The HttpArena
+# scripts run in the toolbox with only the variables that `arena` passes, so
+# they do not get it.
+RUN_PROFILES="${PROFILES:-$CORE_PROFILES}"
+NETNS=sx-arena-net
+TOOLBOX_IMAGE=sx-arena-toolbox
+SX="${SX:-}"
+SX_COMMIT="${SX_COMMIT:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)}"
+PUBLISH_SITE="${PUBLISH_SITE:-0}"
+SAK_URL="${SAK_URL:-https://sak.swipelab.com}"
+SITE_PUBLISH_TASK_ID="${SITE_PUBLISH_TASK_ID:-}"
+SITE_PUBLISH_FLOW_ID="${SITE_PUBLISH_FLOW_ID:-}"
+SAK_TRACKER_TOKEN="${SAK_TRACKER_TOKEN:-}"
+
+log() { echo "[httparena $(date +%T)] $*"; }
+
+# The quotes make ${line//"$t"/***} match the token as literal text, not as a glob.
+redact() {
+    local line t
+    while IFS= read -r line || [ -n "$line" ]; do
+        for t in "${FORGEJO_TOKEN:-}" "$SAK_TRACKER_TOKEN"; do
+            if [ -n "$t" ]; then line=${line//"$t"/***}; fi
+        done
+        printf '%s\n' "$line"
+    done
+}
+
+case "$MODE" in
+    full|sx-only|validate-only|images-only) ;;
+    *) echo "MODE must be full, sx-only, validate-only or images-only, not '$MODE'" >&2; exit 2 ;;
+esac
+
+fetch_httparena() {
+    mkdir -p "$(dirname "$HTTPARENA_DIR")"
+    if [ ! -d "$HTTPARENA_DIR/.git" ]; then
+        git init -q "$HTTPARENA_DIR"
+        git -C "$HTTPARENA_DIR" remote add origin "$HTTPARENA_URL"
+    fi
+    if [ "$(git -C "$HTTPARENA_DIR" rev-parse -q --verify HEAD 2>/dev/null || true)" != "$HTTPARENA_SHA" ]; then
+        log "fetching HttpArena $HTTPARENA_SHA"
+        git -C "$HTTPARENA_DIR" fetch -q --depth 1 origin "$HTTPARENA_SHA"
+        git -C "$HTTPARENA_DIR" checkout -q -f "$HTTPARENA_SHA"
+    fi
+    # Undo the edits of the last run before applying this run's.
+    git -C "$HTTPARENA_DIR" checkout -q -f "$HTTPARENA_SHA" -- scripts
+    log "HttpArena at $(git -C "$HTTPARENA_DIR" rev-parse --short HEAD)"
+}
+
+# The edits to the HttpArena scripts:
+#   - each profile pins the server to SERVER_CPUS, where it asked for
+#     0-31,64-95 (which zen does not have, so it got every CPU);
+#   - the async profile holds ASYNC_CONNS connections;
+#   - every container joins the network namespace of the toolbox instead of
+#     the host's, and validate.sh publishes no port;
+#   - benchmark.sh starts Postgres only when a profile of the run needs it;
+#   - an image that exists is not built again unless REBUILD_IMAGES=1.
+patch_httparena() {
+    local s="$HTTPARENA_DIR/scripts"
+    sed -i -e "s/0-31,64-95/$SERVER_CPUS/g" \
+        -e "s/^\(    \[async\]=\"1|0|[^|]*|\)32000|/\1$ASYNC_CONNS|/" "$s/lib/profiles.sh"
+    grep -q "\[async\]=\"1|0|$SERVER_CPUS|$ASYNC_CONNS|async\"" "$s/lib/profiles.sh" \
+        || { echo "profiles.sh did not take the async edit" >&2; exit 1; }
+    local f
+    for f in "$s/benchmark.sh" "$s/validate.sh" "$s/lib/framework.sh" "$s/lib/postgres.sh" "$s/lib/redis.sh" "$s"/lib/tools/*.sh; do
+        sed -i "s/--network host/--network container:$NETNS/g" "$f"
+    done
+    sed -i -e "s/-p \"\$PORT:8080\"/--network container:$NETNS/" \
+        -e 's/docker_args+=(-p "[^"]*")/docker_args+=()/' "$s/validate.sh"
+    if grep -nE -- '-p "\$[A-Z0-9_]*PORT' "$s/validate.sh"; then
+        echo "validate.sh still publishes a port" >&2; exit 1
+    fi
+    python3 - "$s/benchmark.sh" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = ('for t in async-db gateway-64 gateway-h3 production-stack fortunes; do\n'
+       '    if framework_subscribes_to "$t"; then need_pg=true; break; fi\n')
+new = ('for t in async-db gateway-64 gateway-h3 production-stack fortunes; do\n'
+       '    if framework_subscribes_to "$t" && [[ " ${profiles_to_run[*]} " == *" $t "* ]]; then need_pg=true; break; fi\n')
+if old not in text:
+    sys.exit("benchmark.sh: the Postgres start is not where the edit expects it")
+open(path, "w").write(text.replace(old, new, 1))
+PY
+    python3 - "$s/lib/framework.sh" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = 'framework_build() {\n    info "building image: $IMAGE_NAME"\n'
+new = ('framework_build() {\n'
+       '    if [ "${REBUILD_IMAGES:-0}" != 1 ] && docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then\n'
+       '        info "reusing image: $IMAGE_NAME"\n'
+       '        return 0\n'
+       '    fi\n'
+       '    info "building image: $IMAGE_NAME"\n')
+if old not in text:
+    sys.exit("framework.sh: framework_build() is not where the edit expects it")
+open(path, "w").write(text.replace(old, new, 1))
+PY
+}
+
+have_image() { [ "$REBUILD_IMAGES" != 1 ] && docker image inspect "$1" >/dev/null 2>&1; }
+
+build_image() { # image dockerfile context
+    if have_image "$1"; then log "image $1: cached"; return 0; fi
+    log "image $1: building"
+    if docker build -t "$1" -f "$2" "$3" > "$LOG_DIR/build-${1//[:\/]/_}.log" 2>&1; then
+        log "image $1: built"
+    else
+        log "image $1: BUILD FAILED, last lines of $LOG_DIR/build-${1//[:\/]/_}.log:"
+        tail -20 "$LOG_DIR/build-${1//[:\/]/_}.log" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+build_loadgen_images() {
+    local d="$HTTPARENA_DIR/docker"
+    build_image gcannon:latest "$d/gcannon.Dockerfile" "$d"
+    build_image h2load:1.69.0 "$d/h2load.Dockerfile" "$d"
+    build_image wrk:local "$d/wrk.Dockerfile" "$d"
+    build_image zrk:local "$d/zrk.Dockerfile" "$d"
+    build_image "$TOOLBOX_IMAGE" "$HERE/toolbox.Dockerfile" "$HERE"
+}
+
+BUILT_COMPETITORS=()
+build_competitor_images() {
+    local fw
+    for fw in $COMPETITORS; do
+        if [ -x "$HTTPARENA_DIR/frameworks/$fw/build.sh" ]; then
+            if have_image "httparena-$fw" || (cd "$HTTPARENA_DIR" && "frameworks/$fw/build.sh" > "$LOG_DIR/build-httparena-$fw.log" 2>&1); then
+                BUILT_COMPETITORS+=("$fw")
+            else
+                log "image httparena-$fw: BUILD FAILED (frameworks/$fw/build.sh), skipping $fw"
+            fi
+        elif build_image "httparena-$fw" "$HTTPARENA_DIR/frameworks/$fw/Dockerfile" "$HTTPARENA_DIR/frameworks/$fw"; then
+            BUILT_COMPETITORS+=("$fw")
+        else
+            log "skipping $fw"
+        fi
+    done
+}
+
+build_sx() {
+    if [ -z "$SX" ]; then
+        log "building the sx compiler (ReleaseFast)"
+        (cd "$REPO" && zig build -Doptimize=ReleaseFast)
+        SX="$REPO/zig-out/bin/sx"
+    fi
+    local fw="$HTTPARENA_DIR/frameworks/sx"
+    rm -rf "$fw"
+    mkdir -p "$fw"
+    cp "$HERE/sx/meta.json" "$HERE/sx/Dockerfile" "$fw/"
+    log "building bench/httparena/sx/server.sx"
+    (cd "$REPO" && "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --self-contained --opt 3 \
+        bench/httparena/sx/server.sx -o "$fw/server")
+    docker build -q -t httparena-sx "$fw" >/dev/null
+    log "image httparena-sx: built"
+}
+
+# HttpArena's scripts run in the toolbox, and each container of the run joins
+# its network namespace.
+start_toolbox() {
+    docker rm -f "$NETNS" >/dev/null 2>&1 || true
+    docker run -d --name "$NETNS" --cgroupns host \
+        --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" -e HOME=/tmp \
+        --security-opt seccomp=unconfined \
+        --ulimit nofile="$NOFILE:$NOFILE" --ulimit memlock=-1:-1 \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
+        -v "$HTTPARENA_DIR:$HTTPARENA_DIR" -w "$HTTPARENA_DIR" \
+        "$TOOLBOX_IMAGE" sleep infinity >/dev/null
+}
+
+stop_toolbox() { docker rm -f "$NETNS" >/dev/null 2>&1 || true; }
+
+arena() { # script args...
+    docker exec \
+        -e GCANNON_CPUS="$LOADGEN_CPUS" -e THREADS="$THREADS" -e H2THREADS="$THREADS" \
+        -e ASYNC_THREADS="$THREADS" -e H3THREADS="$THREADS" -e LOADGEN_DOCKER=true \
+        -e SKIP_TUNE=true -e RUNS="$RUNS" -e DURATION="$DURATION" \
+        -e VALIDATE_SKIP_BUILD=1 -e REBUILD_IMAGES=0 \
+        "$NETNS" "$@"
+}
+
+validate_sx() {
+    log "validate.sh sx"
+    arena ./scripts/validate.sh sx 2>&1 | tee "$LOG_DIR/validate-sx.log"
+    local status=${PIPESTATUS[0]}
+    if [ "$status" -ne 0 ]; then
+        log "validate.sh sx FAILED (status $status)"
+        return 1
+    fi
+    log "validate.sh sx passed"
+}
+
+bench_one() { # framework
+    log "benchmark.sh $1 $RUN_PROFILES"
+    if arena ./scripts/benchmark.sh "$1" "$RUN_PROFILES" --save > "$LOG_DIR/bench-$1.log" 2>&1; then
+        log "benchmark.sh $1: done"
+    else
+        log "benchmark.sh $1: some measurements failed (see $LOG_DIR/bench-$1.log):"
+        grep -E '^\[(warn|FAIL)\]' "$LOG_DIR/bench-$1.log" | tail -15 | sed 's/^/    /' || true
+    fi
+}
+
+report() {
+    local frameworks="sx" base=()
+    if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
+    if [ "$MODE" = sx-only ] && [ -f "$HERE/results/latest.json" ]; then
+        base=(--base-json "$HERE/results/latest.json")
+    fi
+    python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
+        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" \
+        --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
+        --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
+        --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
+    log "wrote bench/httparena/results/REPORT.md and latest.json"
+}
+
+# A merge on TARGET_BRANCH after the fetch rejects the push. The next attempt
+# commits the results on the new tip.
+push_results() {
+    if [ "$PUSH_RESULTS" != 1 ]; then return 0; fi
+    if [ -z "${FORGEJO_TOKEN:-}" ] || [ -z "$TARGET_BRANCH" ]; then
+        log "PUSH_RESULTS=1 needs FORGEJO_TOKEN and TARGET_BRANCH: not pushing"
+        return 1
+    fi
+    local url
+    url=$(git -C "$REPO" remote get-url origin | sed -E "s#^https://([^@/]*@)?#https://oauth2:${FORGEJO_TOKEN}@#")
+    (
+        generated=$(mktemp -d)
+        trap 'rm -rf "$generated"' EXIT
+        cp "$HERE/results/latest.json" "$HERE/results/REPORT.md" "$generated/"
+        cd "$REPO"
+        for attempt in 1 2 3; do
+            git fetch -q "$url" "refs/heads/$TARGET_BRANCH" 2>&1 | redact
+            git checkout -q -f --detach FETCH_HEAD
+            cp "$generated/latest.json" "$generated/REPORT.md" bench/httparena/results/
+            git add -- bench/httparena/results
+            if git diff --cached --quiet -- bench/httparena/results; then
+                log "results unchanged on $TARGET_BRANCH: nothing to push"
+                exit 0
+            fi
+            git -c user.name="sx bench" -c user.email="bench@swipelab.com" commit -q \
+                -m "HttpArena results on $(hostname) at ${SX_COMMIT:0:8}"
+            if git push "$url" "HEAD:refs/heads/$TARGET_BRANCH" 2>&1 | redact; then
+                log "pushed bench/httparena/results to $TARGET_BRANCH"
+                exit 0
+            fi
+            log "push to $TARGET_BRANCH failed (attempt $attempt of 3)"
+        done
+        exit 1
+    )
+}
+
+trigger_site_publish() {
+    if [ "$PUSH_RESULTS" != 1 ] || [ "$PUBLISH_SITE" != 1 ]; then return 0; fi
+    local missing=() name response
+    for name in SAK_TRACKER_TOKEN SITE_PUBLISH_TASK_ID SITE_PUBLISH_FLOW_ID; do
+        if [ -z "${!name}" ]; then missing+=("$name"); fi
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        log "PUBLISH_SITE=1 needs ${missing[*]}: not dispatching the site publish"
+        return 1
+    fi
+    log "dispatching flow $SITE_PUBLISH_FLOW_ID on task $SITE_PUBLISH_TASK_ID at ${SAK_URL%/}"
+    if ! response=$(curl -sS --fail-with-body --retry 3 --retry-delay 2 \
+        -X POST "${SAK_URL%/}/api/tasks/${SITE_PUBLISH_TASK_ID}/flow-runs" \
+        -H "Authorization: Bearer $SAK_TRACKER_TOKEN" -H "Content-Type: application/json" \
+        --data "{\"flow_id\":$SITE_PUBLISH_FLOW_ID,\"base\":\"master\",\"at\":\"top\"}" 2>&1 | redact); then
+        log "site publish dispatch FAILED: $response"
+        return 1
+    fi
+    log "dispatched site publish: $response"
+}
+
+LOG_DIR="${LOG_DIR:-$HTTPARENA_DIR/../logs/$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$LOG_DIR"
+log "mode $MODE, server CPUs $SERVER_CPUS, load generator CPUs $LOADGEN_CPUS, $THREADS threads, $RUNS runs of $DURATION, logs in $LOG_DIR"
+
+fetch_httparena
+patch_httparena
+build_loadgen_images
+if [ "$MODE" = full ] || [ "$MODE" = images-only ]; then build_competitor_images; fi
+if [ "$MODE" = images-only ]; then log "images ready"; exit 0; fi
+
+build_sx
+start_toolbox
+trap stop_toolbox EXIT
+validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
+if [ "$MODE" = validate-only ]; then exit 0; fi
+
+if [ "$MODE" = full ]; then rm -rf "$HTTPARENA_DIR/results"; fi
+bench_one sx
+if [ "$MODE" = full ]; then
+    for fw in "${BUILT_COMPETITORS[@]}"; do bench_one "$fw"; done
+fi
+report
+push_results
+trigger_site_publish

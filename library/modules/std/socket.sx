@@ -15,8 +15,12 @@
 
 socket :: scope {
     @import "modules/std/c.sx";
+    @import "modules/std/core.sx";
+    @import "modules/std/endian.sx";
     @import "modules/std/posix.sx";
     @import "modules/std/time.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/list.sx";
     // errno constants live in std/posix.sx — consumers reference `posix.EAGAIN` etc.
     // directly (a cross-module value-const can't be re-aliased at module scope).
 
@@ -24,8 +28,8 @@ socket :: scope {
     setsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: u32) -> i32 extern c.libc;
     bind       :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc;
     listen     :: (fd: i32, backlog: i32) -> i32 extern c.libc;
-    accept     :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc;
-    connect    :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc;
+    private connectStart :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc "connect";
+    private acceptNow :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc "accept";
     shutdown   :: (fd: i32, how: i32) -> i32 extern c.libc;
     socketpair :: (domain: i32, kind: i32, protocol: i32, fds: *i32) -> i32 extern c.libc;
     getsockname :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc;
@@ -48,19 +52,14 @@ socket :: scope {
     IPPROTO_TCP  :i32: 6;
     TCP_NODELAY  :i32: 1;
 
-    htons :: (port: i64) -> u16 {
-        (((port & 0xFF) << 8) | ((port >> 8) & 0xFF)).(u16)
-    }
+    htons :: (port: i64) -> u16 => endian.toBig(port.(u16));
 
     // ── generic addresses ─────────────────────────────────────────
     // One address value for EVERY family: `buf` is sockaddr_storage-sized on
     // both OSes and holds the family-specific sockaddr bytes; `len` is what the
     // syscall gets. Constructors return (Addr, bool) — a false is LOUD (the
     // caller must branch), never a zeroed address that "binds anyway".
-    Addr :: struct {
-        buf: [128]u8 = @default;
-        len: u32 = 0;
-    }
+    Addr :: NetAddress;
 
     // Bind/connect through the SAME extern decls the typed v4 surface uses —
     // the buf bytes ARE a family-specific sockaddr, so the pointer is punned to
@@ -70,8 +69,34 @@ socket :: scope {
         return bind(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
     }
 
+    // Starts a connect of the non-blocking socket `fd` to `a`. EINPROGRESS
+    // where it goes on in the background.
     connectTo :: (fd: i32, a: *Addr) -> i32 {
-        return connect(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
+        return connectStart(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
+    }
+
+    // Waits for a connection on the listening socket `fd` through
+    // `netAccept`, and gives its socket in blocking mode under each `Io`.
+    // `netAccept` of a fiber implementation gives a non-blocking socket,
+    // and `accept` clears that mode.
+    accept :: (fd: i32) -> (i32, !OpErr) {
+        s := try context.io.netAccept(fd.(i64));
+        conn := s.handle.(i32);
+        setBlocking(conn);
+        return conn;
+    }
+
+    // Connects a stream socket to the IPv4 address `sa` through
+    // `netConnectIp`, and gives the socket in blocking mode, as socket(2)
+    // makes it.
+    connect :: (sa: *SockAddr) -> (i32, !OpErr) {
+        a : Addr = .{};
+        c.memcpy(*a.buf[0], sa, @sizeOf(SockAddr));
+        a.len = @sizeOf(SockAddr).(u32);
+        s := try context.io.netConnectIp(*a, .{});
+        conn := s.handle.(i32);
+        setBlocking(conn);
+        return conn;
     }
 
     // The port an inet socket is bound to — after a port-0 bind, the one the
@@ -88,7 +113,7 @@ socket :: scope {
         fam := addrFamily(a);
         if fam != AF_INET and fam != AF_INET6 { return null; }
         // sin_port and sin6_port sit at bytes 2..3 in network order on every OS.
-        return (a.buf[2].(i64) << 8) | a.buf[3].(i64);
+        return endian.read(u16, a.buf[2..], .big).(i64);
     }
 
     // Leaf-module byte copy (socket.sx imports only libc wrappers; addresses are
@@ -98,21 +123,7 @@ socket :: scope {
         while i < n { dst[i] = src[i]; i += 1; }
     }
 
-    // ── poll + socket-level error/timeouts ──
-    // pollfd is byte-identical on darwin + linux. `nfds` is i64.
-    PollFd :: struct {
-        fd:      i32 = -1;
-        events:  i16 = 0;
-        revents: i16 = 0;
-    }
-
-    POLLIN  :i16: 0x0001;
-    POLLOUT :i16: 0x0004;
-    POLLERR :i16: 0x0008;
-    POLLHUP :i16: 0x0010;
-
-    poll :: (fds: *PollFd, nfds: i64, timeoutMs: i32) -> i32 extern c.libc;
-
+    // ── socket-level error/timeouts ──
     getsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: *u32) -> i32 extern c.libc;
 
     // Bound every subsequent blocking read/write on `fd` to `ms` milliseconds
@@ -224,44 +235,38 @@ socket :: scope {
         return a, true;
     }
 
-    // Resolve `host` (DNS or numeric) + port to the FIRST stream address
-    // getaddrinfo returns. False on resolver failure or a nonsense result.
-    resolve :: (host: string, port: i64) -> (Addr, bool) {
-        a : Addr = .{};
-        if host.len == 0 or host.len > 254 or port < 0 or port > 65535 { return a, false; }
-        hb : [256]u8 = ---;
-        copyBytes(*hb[0], host.ptr, host.len);
-        hb[host.len] = 0;
-        // decimal port, NUL-terminated
-        sb : [8]u8 = ---;
-        sn : i64 = 0;
-        p := port;
-        if p == 0 { sb[0] = '0'; sn = 1; }
-        else {
-            tmp : [8]u8 = ---;
-            tn : i64 = 0;
-            while p > 0 { tmp[tn] = ('0' + p % 10).(u8); p = p / 10; tn += 1; }
-            while tn > 0 { tn -= 1; sb[sn] = tmp[tn]; sn += 1; }
+    // Each address of `host` (DNS or numeric) at `port`, in the order of the
+    // resolver, through `netLookup`. Owned, from context.allocator. The
+    // lookup is a concurrent task: it fills the queue while this task drains
+    // it.
+    resolve :: (host: string, port: i64) -> ([]Addr, !OpErr) {
+        if port < 0 or port > 65535 { raise .InvalidArgument; }
+        qbuf : [16]Addr = ---;
+        q := io.Queue(Addr).init(qbuf[0 .. 16]);
+        qp := *q;
+        p16 := port.(u16);
+        lookup := io.concurrent(||_{ host, qp, p16 } -> (void, !OpErr) {
+            try context.io.netLookup(host, qp, .{ port = p16 });
+        }) catch { raise .ConcurrencyUnavailable; };
+        out : List(Addr) = .{};
+        while true {
+            a := q.getOne() catch |e| {
+                if e == .Closed { break; }
+                q.close();
+                lookup.cancel() catch {};
+                out.deinit();
+                raise .Canceled;
+            };
+            out.append(a);
         }
-        sb[sn] = '\0';
-        hints : AddrInfo = .{};
-        hints.aiFamily = AF_UNSPEC;
-        hints.aiSocktype = SOCK_STREAM;
-        res : usize = 0;
-        if getaddrinfo(*hb[0], *sb[0], *hints, *res) != 0 { return a, false; }
-        if res == 0 { return a, false; }
-        ai : *AddrInfo = @reinterpret(*AddrInfo, res);
-        ok := false;
-        if ai.aiAddrlen > 0 and ai.aiAddrlen <= 128 and ai.aiAddr != 0 {
-            copyBytes(*a.buf[0], @reinterpret([*]u8, ai.aiAddr), ai.aiAddrlen);
-            a.len = ai.aiAddrlen;
-            ok = true;
-        }
-        freeaddrinfo(@reinterpret(*AddrInfo, res));
-        return a, ok;
+        lookup.await() catch |e| {
+            out.deinit();
+            raise e;
+        };
+        if out.len == 0 { raise .NameNotFound; }
+        return out.items;
     }
 
-    // ── per-OS: Linux-family / Emscripten musl ───────────────────────────
     inline if @host.os == .linux or @host.os == .android or @host.os == .wasm {
         // linux/bionic/Emscripten sockaddrIn: no sinLen; sinFamily is the
         // 2-byte sa_family_t.
@@ -518,11 +523,20 @@ socket :: scope {
         return e == posix.ECONNRESET;
     }
 
+    // Put `fd` in blocking mode. False when fcntl refuses.
+    setBlocking :: (fd: i32) -> bool {
+        flags := c.fcntl(fd, F_GETFL);
+        if flags < 0 { return false; }
+        if (flags & O_NONBLOCK) == 0 { return true; }
+        return c.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) >= 0;
+    }
+
     // Put `fd` in nonblocking mode (reads/writes/accepts return EAGAIN
     // instead of parking the thread). False when fcntl refuses.
     setNonblocking :: (fd: i32) -> bool {
         flags := c.fcntl(fd, F_GETFL);
         if flags < 0 { return false; }
+        if (flags & O_NONBLOCK) != 0 { return true; }
         return c.fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0;
     }
 
@@ -534,6 +548,7 @@ socket :: scope {
     }
 
     // Failure classes for the _nb wrappers.
+    //   Canceled   — the task was canceled in the wait of a datagram.
     //   WouldBlock — no data/space/pending connection right now; wait for
     //                readiness and retry.
     //   Closed     — the peer is gone: EOF on read, EPIPE/ECONNRESET on
@@ -541,6 +556,7 @@ socket :: scope {
     //   Fault      — any other errno. A stream fd that faults is broken; a
     //                datagram socket's Fault is described under datagrams.
     Error :: error {
+        Canceled;
         WouldBlock;
         Closed;
         Fault;
@@ -551,7 +567,7 @@ socket :: scope {
     // surfaced — the listener is fine.
     acceptNb :: (fd: i32) -> (i32, !Error) {
         while true {
-            conn := accept(fd, null, null);
+            conn := acceptNow(fd, null, null);
             if conn >= 0 { return conn; }
             e := errno();
             if e == posix.EINTR or e == posix.ECONNABORTED { continue; }
@@ -594,25 +610,19 @@ socket :: scope {
 
     // ── datagrams ─────────────────────────────────────────────────
     // A SOCK_DGRAM socket has no peer to lose: its sends and receives raise
-    // WouldBlock or Fault, never Closed. A Fault can concern one datagram
-    // alone (too long for the protocol; a destination with no route, no local
-    // address or another address family; a connected socket's peer port
-    // refusing an earlier datagram), and the socket stays usable.
-
-    private sendto   :: (fd: i32, buf: [*]u8, len: i64, flags: i32, to: [*]u8, tolen: u32) -> isize extern c.libc;
-    private recvfrom :: (fd: i32, buf: [*]u8, cap: i64, flags: i32, from: [*]u8, fromlen: *u32) -> isize extern c.libc;
+    // WouldBlock, Canceled or Fault, never Closed. A Fault can concern one
+    // datagram alone (too long for the protocol; a destination with no route,
+    // no local address or another address family; a connected socket's peer
+    // port refusing an earlier datagram), and the socket stays usable.
+    //
+    // The mode of the socket decides, under each `Io`: in blocking mode a
+    // send or a receive waits through `operate`, and in non-blocking mode it
+    // is one attempt that raises WouldBlock where it would wait.
 
     // Send `len` bytes to `to` as one datagram. The kernel takes a datagram
     // whole or not at all, so there is no partial count.
     sendTo :: (fd: i32, buf: [*]u8, len: i64, to: *Addr) -> !Error {
-        while true {
-            if sendto(fd, buf, len, 0, *to.buf[0], to.len) >= 0 { return; }
-            e := errno();
-            if e == posix.EINTR { continue; }
-            if isWouldblock(e) { raise .WouldBlock; }
-            raise .Fault;
-        }
-        raise .Fault;
+        _ = try datagram(fd, .netSend(.{ handle = fd, data = buf[0 .. len], to = to }));
     }
 
     // Receive one datagram: its length and its sender's address. An empty
@@ -620,15 +630,25 @@ socket :: scope {
     // cut to `cap` bytes and the rest of it discarded.
     recvFrom :: (fd: i32, buf: [*]u8, cap: i64) -> (i64, Addr, !Error) {
         from : Addr = .{};
-        while true {
-            from.len = 128;
-            n := recvfrom(fd, buf, cap, 0, *from.buf[0], *from.len);
-            if n >= 0 { return n, from; }
-            e := errno();
-            if e == posix.EINTR { continue; }
-            if isWouldblock(e) { raise .WouldBlock; }
-            raise .Fault;
+        n := try datagram(fd, .netReceive(.{ handle = fd, data = buf[0 .. cap], from = *from }));
+        return n, from;
+    }
+
+    private datagram :: (fd: i32, op: Operation) -> (i64, !Error) {
+        flags := c.fcntl(fd, F_GETFL);
+        if flags < 0 { raise .Fault; }
+        if (flags & O_NONBLOCK) == 0 {
+            return context.io.operate(op) catch |e| { raise errorOf(e); };
         }
-        raise .Fault;
+        return io.operateTimeout(op, .duration(.{ ns = 0 })) catch |e| {
+            if e == .Timeout { raise .WouldBlock; }
+            raise errorOf(e);
+        };
+    }
+
+    private errorOf :: (e: OpErr) -> Error {
+        if e == .WouldBlock { return .WouldBlock; }
+        if e == .Canceled { return .Canceled; }
+        return .Fault;
     }
 }

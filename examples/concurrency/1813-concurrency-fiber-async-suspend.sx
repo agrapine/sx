@@ -1,74 +1,45 @@
-// The SUSPENDING `context.io.async` layer over the M:1 fiber
-// scheduler — the unified async stack.
-// In contrast with 1805's `context.io.async` UNDER THE
-// BLOCKING `Io` (which runs each worker INLINE to completion — no interleaving),
-// here the scheduler is installed as `context.io`, so `context.io.async(work)`
-// runs `work` as a REAL fiber and `await()` SUSPENDS the caller until it finishes
-// — a worker that yields mid-body lets a sibling run first (cooperative
-// interleaving).
+// Under `io.Evented`, `io.async(work)` runs `work` as a fiber and `await()`
+// parks the caller until it returns. A worker that gives way mid-body lets a
+// sibling run first.
 //
-// `work` is a NULLARY worker: any inputs are captured in the lambda at the call
-// site (no `..args` pack crosses the fiber boundary). Outputs flow OUT through
-// pointers captured in the worker (the shared
-// `Log` struct), since closure capture-by-value does not write back.
-//
-// What this proves:
-//   - REAL suspend + interleave: worker A records 1, YIELDS; worker B then records
-//     2 and completes; A resumes, records 3, completes → interleave order 1 2 3.
-//   - awaited VALUES: A returns 42, B returns 100 (recorded after both awaits).
-//     → sequence: 1 2 3 42 100.
-//   - a worker canceled before it runs raises `.Canceled` from its first
-//     suspend, and `await()` raises it, taken by the `catch` default → -99.
-//
-// `wait` must run inside a fiber (it parks `self.current`), so the "main task"
-// is itself a `s.spawn(...)` fiber that drives the two `go` tasks.
+//   - Worker A records 1 and gives way. Worker B then records 2 and returns. A
+//     goes on, records 3, and returns: the order is 1 2 3.
+//   - A returns 42 and B returns 100: 1 2 3 42 100.
+//   - A cancel reaches a worker in a sleep, which raises `.Canceled`, and
+//     `cancel()` gives that error, taken by the `catch` default: -99.
 @import "modules/std.sx";
-@import "modules/std/sched.sx";
 ..io;
 
 Log :: struct { seq: [16]i64; n: i64; }
 rec :: (l: *Log, v: i64) { l.seq[l.n] = v; l.n = l.n + 1; }
 
 main :: () -> i64 {
-    lg : Log = .{ n = 0 };   // seq[] zero-filled
-
-    s := sched.Scheduler.init();
-    ps := *s;
+    lg : Log = .{ n = 0 };
     pl := *lg;
-
-    // The coordinator fiber: drives two async workers, awaits both, then exercises
-    // cancel. It runs as a fiber so `await` has a `self.current` to park. The
-    // scheduler is installed as `context.io`, so the unified async layer reaches it.
-    push .{ io = s } {
-        ps.spawn(||_{ ps, pl } {
-            // Worker A yields mid-body so B interleaves before A completes.
-            a := context.io.async(||_{ ps, pl } -> (i64, !IoErr) {
-                rec(pl, 1);
-                ps.yieldNow();   // suspend A; B (already spawned) runs to completion
-                rec(pl, 3);
-                42
-            });
-            // Worker B runs straight through (no yield).
-            b := context.io.async(||_{ pl } -> (i64, !IoErr) {
-                rec(pl, 2);
-                100
-            });
-
-            // Await both — suspends the coordinator fiber until each completes.
-            va := a.await() catch { -1 };
-            vb := b.await() catch { -1 };
-            rec(pl, va);
-            rec(pl, vb);
-
-            c := context.io.async(|| -> (i64, !IoErr) { try context.io.sleep(5); 7 });
-            c.cancel();
-            rec(pl, c.await() catch { -99 });
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        a := io.async(||_{ pl } -> (i64, !IoErr) {
+            rec(pl, 1);
+            io.yield();
+            rec(pl, 3);
+            42
         });
+        b := io.async(||_{ pl } -> (i64, !IoErr) {
+            rec(pl, 2);
+            100
+        });
+        va := a.await() catch { -1 };
+        vb := b.await() catch { -1 };
+        rec(pl, va);
+        rec(pl, vb);
 
-        ps.run();
+        c := io.async(|| -> (i64, !IoErr) { try io.sleep(io.ms(5000)); 7 });
+        io.yield();
+        rec(pl, c.cancel() catch { -99 });
     }
+    ev.deinit();
 
-    // Interleaving + value contract: 1 2 3 42 100, then the cancel default -99.
     print("sequence:");
     i := 0;
     while i < lg.n {
@@ -76,6 +47,5 @@ main :: () -> i64 {
         i = i + 1;
     }
     print("\n");
-    print("spawned: {}\n", s.nSpawned);
     return 0;
 }

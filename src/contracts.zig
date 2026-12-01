@@ -129,6 +129,26 @@ pub const entries = [_]Contract{
     .{ .name = "@emitObject", .module = "modules/compiler.sx" },
     .{ .name = "@link", .module = "modules/compiler.sx" },
     .{ .name = "@buildFlags", .module = "modules/compiler.sx" },
+    .{ .name = "@comptimeFsOpen", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsClose", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsRead", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsWrite", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsSeek", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsSetLength", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsAccess", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsCreateDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsDeleteFile", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsDeleteDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsRename", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsSetMode", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsSetModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsRealPath", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsSymLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsReadLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsOpenDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsReadDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptimeFsCloseDir", .module = "modules/std/fs/comptime.sx" },
     // The build state: the compiler snapshots and materializes the instance
     // by this field order, and the driver reads / writes fields by name.
     .{
@@ -161,6 +181,8 @@ pub const entries = [_]Contract{
             .{ .name = "pushNotifications", .type_name = "bool" },
             .{ .name = "iosDeviceFamilies", .type_name = "IosDeviceFamilies" },
             .{ .name = "iphoneOrientations", .type_name = "?IosOrientations" },
+            .{ .name = "microphoneUsage", .type_name = "?string" },
+            .{ .name = "speechRecognitionUsage", .type_name = "?string" },
             .{ .name = "androidPermissions", .type_name = "List(string)" },
             .{ .name = "androidReceivers", .type_name = "List(AndroidReceiver)" },
             .{ .name = "jniClassRuntimePaths", .type_name = "List(string)" },
@@ -171,8 +193,8 @@ pub const entries = [_]Contract{
     },
     .{ .name = "@buildOptions", .module = "modules/build.sx" },
     .{ .name = "@onBuild", .module = "modules/build.sx" },
-    .{ .name = "@volatileLoad", .module = "modules/std/core.sx" },
-    .{ .name = "@volatileStore", .module = "modules/std/core.sx" },
+    .{ .name = "@volatileLoad", .module = "modules/std/mem.sx" },
+    .{ .name = "@volatileStore", .module = "modules/std/mem.sx" },
     .{ .name = "@sizeOf", .module = "modules/std/core.sx" },
     .{ .name = "@alignOf", .module = "modules/std/core.sx" },
     .{ .name = "@typeOf", .module = "modules/std/core.sx" },
@@ -207,15 +229,47 @@ pub const entries = [_]Contract{
     .{ .name = "@error", .module = "modules/std/core.sx" },
     .{ .name = "@cast", .module = "modules/std/core.sx" },
     .{ .name = "@assert", .module = "modules/std/core.sx" },
-    .{ .name = "@sqrt", .module = "modules/math/scalar.sx" },
-    .{ .name = "@sin", .module = "modules/math/scalar.sx" },
-    .{ .name = "@cos", .module = "modules/math/scalar.sx" },
-    .{ .name = "@floor", .module = "modules/math/scalar.sx" },
-    .{ .name = "@exp", .module = "modules/math/scalar.sx" },
-    .{ .name = "@clz", .module = "modules/std/core.sx" },
-    .{ .name = "@ctz", .module = "modules/std/core.sx" },
-    .{ .name = "@popCount", .module = "modules/std/core.sx" },
-    .{ .name = "@bitMask", .module = "modules/std/core.sx" },
+    .{ .name = "@mathSqrt", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAbs", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathFloor", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathCeil", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathTrunc", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathRound", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathCopySign", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathFma", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathSin", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathCos", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathTan", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAsin", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAcos", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAtan", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAtan2", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathExp", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathExp2", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathLog", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathLog2", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathLog10", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathPow", .module = "modules/std/math/scalar.sx" },
+    .{ .name = "@mathAddOverflow", .module = "modules/std/math/checked.sx" },
+    .{ .name = "@mathSubOverflow", .module = "modules/std/math/checked.sx" },
+    .{ .name = "@mathMulOverflow", .module = "modules/std/math/checked.sx" },
+    .{ .name = "@mathSaturatingAdd", .module = "modules/std/math/checked.sx" },
+    .{ .name = "@mathSaturatingSub", .module = "modules/std/math/checked.sx" },
+    .{ .name = "@bitLeadingZeros", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitTrailingZeros", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitCountOnes", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitByteSwap", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitReverse", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitRotateLeft", .module = "modules/std/bits.sx" },
+    .{ .name = "@bitRotateRight", .module = "modules/std/bits.sx" },
+    .{ .name = "@simdMask", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdSplat", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdSelect", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdMin", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdMax", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdReduceAdd", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdReduceMin", .module = "modules/std/simd.sx" },
+    .{ .name = "@simdReduceMax", .module = "modules/std/simd.sx" },
     // Fat-value ABI views. Nullary `@Slice` is this declared struct; `@Slice(T, Len)`
     // is still the type constructor (`isTypeConstructor`).
     .{
@@ -262,8 +316,29 @@ pub const entries = [_]Contract{
             .{ .name = "pointerSize", .type_name = "i64" },
             .{ .name = "isSimulator", .type_name = "bool" },
             .{ .name = "errorTraces", .type_name = "bool" },
+            .{ .name = "isTest", .type_name = "bool" },
+            .{ .name = "safety", .type_name = "bool" },
         },
     },
+    // The test runner contracts: `@TestEntry` is one registered `@test(...)`
+    // case and `@tests()` returns the slice of entries compiled into the
+    // test binary.
+    .{
+        .name = "@TestEntry",
+        .module = "modules/std/test.sx",
+        .fields = &.{
+            .{ .name = "name", .type_name = "string" },
+            .{ .name = "scope", .type_name = "string" },
+            .{ .name = "file", .type_name = "string" },
+            .{ .name = "line", .type_name = "i32" },
+            .{ .name = "stage", .type_name = "TestStage" },
+            .{ .name = "checkLeaks", .type_name = "bool" },
+            .{ .name = "serial", .type_name = "bool" },
+            .{ .name = "skip", .type_name = "?string" },
+            .{ .name = "fnPtr", .type_name = "?TestFn" },
+        },
+    },
+    .{ .name = "@tests", .module = "modules/std/test.sx" },
     // Formed, never declared.
     .{
         .name = "@Init",
@@ -345,6 +420,7 @@ pub fn takesTypeArg(name: []const u8, i: usize) bool {
 /// declares a member of it.
 pub const open_set_head = "@OpenSet";
 pub const open_variant_head = "@OpenVariant";
+pub const test_head = "@test";
 
 pub const jni_class_head = "@JniClass";
 pub const jni_interface_head = "@JniInterface";
@@ -469,6 +545,28 @@ test "the @host shape is the one injection fills" {
         .{ .name = "pointerSize", .type_name = "i64" },
         .{ .name = "isSimulator", .type_name = "bool" },
         .{ .name = "errorTraces", .type_name = "bool" },
+        .{ .name = "isTest", .type_name = "bool" },
+        .{ .name = "safety", .type_name = "bool" },
+    };
+    try std.testing.expectEqual(want.len, c.fields.len);
+    for (want, c.fields) |a, b| {
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqualStrings(a.type_name, b.type_name);
+    }
+}
+
+test "the @TestEntry shape is the one lowering builds" {
+    const c = find("@TestEntry").?;
+    const want = [_]Field{
+        .{ .name = "name", .type_name = "string" },
+        .{ .name = "scope", .type_name = "string" },
+        .{ .name = "file", .type_name = "string" },
+        .{ .name = "line", .type_name = "i32" },
+        .{ .name = "stage", .type_name = "TestStage" },
+        .{ .name = "checkLeaks", .type_name = "bool" },
+        .{ .name = "serial", .type_name = "bool" },
+        .{ .name = "skip", .type_name = "?string" },
+        .{ .name = "fnPtr", .type_name = "?TestFn" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {

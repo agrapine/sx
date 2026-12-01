@@ -103,7 +103,7 @@ test "computeId matches the documented encoding" {
 }
 
 test "the stdlib reference vectors" {
-    // The same values examples/std/1733 asserts from sx.
+    // The same values library/modules/std/source_site.test.sx asserts from sx.
     try std.testing.expectEqual(@as(u64, 4144544759707093223), site.computeId("a.sx", "m.f", 2));
     try std.testing.expectEqual(@as(u64, 17245045948168074949), site.computeId("", "", 0));
     try std.testing.expectEqual(@as(u64, 1912229352739503814), site.computeId("a.sx", "m.f", 3));

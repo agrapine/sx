@@ -1,0 +1,115 @@
+// The handler of each stream of an H2ServerConn runs on a pool thread of an
+// `io.Threaded`. It reads the request body in parts, writes each part back
+// with `write` or with `reserve` and `commit`, and then writes the whole
+// body once more in parts of 1000 bytes. A body of up to 155000 bytes
+// passes the window of the stream, and an answer of up to 310000 bytes
+// passes the bytes that a stream can queue, so the handler waits for the
+// connection. A client fiber makes the calls one after the other.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+h2s :: @import "modules/std/http/h2_server.sx";
+
+byteOf :: (seed: i64, i: i64) -> u8 => ((seed * 31 + i * 7 + i / 251) % 251).(u8);
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    stream := req.stream?!;
+    seen : List(u8) = .{};
+    piece : [3000]u8 = ---;
+    k := 0;
+    while true {
+        want := 1 + (k * 37) % 3000;
+        n := stream.read(piece[0 .. want]) catch { return; };
+        if n == 0 { break; }
+        bytes := piece[0 .. n];
+        for b in bytes { seen.append(b); }
+        if k % 2 == 0 {
+            stream.write(resp, bytes) catch { return; };
+        } else {
+            dst := stream.reserve(resp, n) catch { return; };
+            c.memcpy(dst.ptr, bytes.ptr, n);
+            stream.commit(resp) catch { return; };
+        }
+        k += 1;
+    }
+    at := 0;
+    while at < seen.len {
+        n := if seen.len - at < 1000 then seen.len - at else 1000;
+        dst := stream.reserve(resp, n) catch { return; };
+        c.memcpy(dst.ptr, *seen.items.ptr[at], n);
+        stream.commit(resp) catch { return; };
+        at += n;
+    }
+}
+
+// The connection ended by itself: the fd is the caller's to close.
+ended :: (ctx: usize, slot: i64, gen: i64) {}
+
+main :: () -> i64 {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, 16) != 0 or socket.listen(lfd, 4) != 0 { return 1; }
+    port := socket.localPort(lfd) ?? { return 1; };
+    opts : h2s.H2ServeOpts = .{
+        handler = route, appCtx = 0, maxStreams = 100, idleTimeoutMs = 0,
+        writeTimeoutMs = 30000, streamBody = true, maxBody = 1 << 20,
+        maxHeaderBlock = 65536, serverName = "", ended = ended, endedCtx = 0,
+        slot = 0, gen = 0,
+    };
+    a := context.allocator;
+    fd : i32 = -1;
+    pfd := *fd;
+    th : io.Threaded = .{ asyncLimit = 4 };
+    g : io.Group = .{};
+    push .{ io = *th } {
+        g.async(||_{ lfd, opts, a, pfd } {
+            pfd.* = socket.accept(lfd) catch -1;
+            socket.setNonblocking(pfd.*);
+            h2s.h2ServeConn(h2s.H2ServerConn.open(a, pfd.*, null, opts, .[]));
+        });
+    }
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    right := 0;
+    wrong := 0;
+    push .{ io = *ev } {
+        conn, he := http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 20000 });
+        if he { return 1; }
+        pc := *conn;
+        pr := *right;
+        pw := *wrong;
+        calls : io.Group = .{};
+        calls.async(||_{ pc, pr, pw } {
+            for seed in 0..8 {
+                len := 50000 + seed * 15000;
+                body := mem.alloc(context.allocator, u8, len);
+                for i in 0..len { body[i] = byteOf(seed, i); }
+                res, re := pc.request(.{ method = "POST", authority = "t", path = "/echo", body = body });
+                if re {
+                    pw.* += 1;
+                    continue;
+                }
+                good := res.status == 200 and res.body.len == 2 * len;
+                if good {
+                    for i in 0..2 * len {
+                        if res.body[i] != byteOf(seed, i % len) {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+                if good { pr.* += 1; } else { pw.* += 1; }
+                res.deinit();
+                mem.free(context.allocator, body);
+            }
+        });
+        calls.await() catch {};
+        conn.close();
+    }
+    print("right: {}, wrong: {}\n", right, wrong);
+    push .{ io = *th } { g.await() catch {}; }
+    c.close(fd);
+    c.close(lfd);
+    ev.deinit();
+    th.deinit();
+    0
+}

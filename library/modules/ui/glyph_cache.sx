@@ -73,7 +73,8 @@ isAscii :: (text: string) -> bool {
 }
 
 // kbts constants (C enum values)
-KBTS_DIRECTION_DONT_KNOW                  :u32: 0;
+KBTS_DIRECTION_LTR                        :u32: 1;
+KBTS_DIRECTION_RTL                        :u32: 2;
 KBTS_LANGUAGE_DONT_KNOW                   :u32: 0;
 KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX :u32: 0;
 
@@ -148,6 +149,8 @@ PackResult :: struct {
 // The weights a face is loaded under and text names, as OpenType counts them.
 WEIGHT_REGULAR :: 400;
 WEIGHT_MEDIUM :: 500;
+WEIGHT_SEMIBOLD :: 600;
+WEIGHT_BOLD :: 700;
 private WEIGHT_MAX :: 1000;
 
 // How far a face of weight `have` stands from text that names `wanted`: of
@@ -188,10 +191,17 @@ SYSTEM_UI :: "system-ui";
 UI_MONOSPACE :: "ui-monospace";
 
 // A font loaded under the family and weight its app names it by: a font file,
-// or on the Apple hosts a font CoreText gives.
+// or on the Apple hosts a font CoreText gives. Whether a font file is italic
+// and whether it is monospace are read from the file: italic where its OS/2
+// table selects italic or oblique, or with no OS/2 table where its `post`
+// table gives an italic angle; monospace where its `post` table says it is
+// fixed pitch. Of a font CoreText gives, they are its traits: the tables of
+// a variable font are those of its default instance.
 Face :: struct {
     family: string = "";
     weight: i64 = WEIGHT_REGULAR;
+    italic: bool = false;
+    monospace: bool = false;
     // Its index among its cache's faces and fallbacks.
     index: u64;
 
@@ -209,6 +219,10 @@ Face :: struct {
     ascent: f32 = 0.0;
     descent: f32 = 0.0;
     lineGap: f32 = 0.0;
+    // An underline's and a strikeout's stroke, in font units; null where the
+    // file gives none.
+    underline: ?Rule = null;
+    strikeout: ?Rule = null;
 
     // Text shaping (kb_text_shape)
     shapeCtx: *void = null;
@@ -258,6 +272,62 @@ sizeIn :: (face: *Face, primary: *Face, fontSize: f32) -> f32 {
     face.sizeForEm(primary.emForSize(fontSize))
 }
 
+// A stroke drawn across text: its top edge `position` above the baseline,
+// below it where negative, and `thickness` thick.
+Rule :: struct {
+    position: f32;
+    thickness: f32;
+}
+
+private beU16 :: (data: string, at: i64) -> u16 => (data[at].(u16) << 8) | data[at + 1].(u16);
+private beI16 :: (data: string, at: i64) -> i16 => beU16(data, at).(i16);
+private beU32 :: (data: string, at: i64) -> u32 => (beU16(data, at).(u32) << 16) | beU16(data, at + 2).(u32);
+
+// The bytes of the table `tag` of the first font of `data`, a font file or
+// a collection; null where the file holds no such table.
+private fontTable :: (data: string, tag: string) -> ?string {
+    if data.len < 12 { return null; }
+    base : i64 = 0;
+    if data[0..4] == "ttcf" {
+        if data.len < 16 { return null; }
+        base = beU32(data, 12);
+    }
+    if base + 12 > data.len { return null; }
+    count : i64 = beU16(data, base + 4);
+    i : i64 = 0;
+    while i < count {
+        record := base + 12 + i * 16;
+        if record + 16 > data.len { return null; }
+        if data[record..record + 4] == tag {
+            at : i64 = beU32(data, record + 8);
+            len : i64 = beU32(data, record + 12);
+            if at + len > data.len { return null; }
+            return data[at..at + len];
+        }
+        i += 1;
+    }
+    null
+}
+
+// Reads what the face's `post` and OS/2 tables say of its style and its
+// decoration lines.
+private readStyleTables :: (face: *Face, postTable: ?string, os2Table: ?string) {
+    if post := postTable {
+        if post.len >= 16 {
+            face.italic = beU32(post, 4) != 0;
+            face.underline = Rule{ position = beI16(post, 8), thickness = beI16(post, 10) };
+            face.monospace = beU32(post, 12) != 0;
+        }
+    }
+    if os2 := os2Table {
+        if os2.len >= 64 {
+            face.strikeout = Rule{ position = beI16(os2, 28), thickness = beI16(os2, 26) };
+            // fsSelection: bit 0 italic, bit 9 oblique.
+            face.italic = (beU16(os2, 62) & 0x201) != 0;
+        }
+    }
+}
+
 // Pack (face, glyphIndex, sizeQuantized) into one word for fast comparison.
 makeGlyphKey :: (face: *Face, glyphIndex: u16, sizeQuantized: u16) -> u64 {
     (face.index << 32) | (glyphIndex.(u64) << 16) | sizeQuantized.(u64)
@@ -284,6 +354,13 @@ private codepointAt :: (text: string, at: i64) -> Codepoint {
 }
 
 private VARIATION_SELECTOR_16 :: 0xFE0F;
+
+// Bytes `start` to `end` of a text, set in `face`.
+private FaceRun :: struct {
+    face: *Face;
+    start: i64;
+    end: i64;
+}
 
 // A code point that joins the one before it and is set in its face: a
 // combining mark, a joiner, a variation selector, an emoji modifier, a
@@ -457,7 +534,12 @@ GlyphCache :: struct {
     addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR) -> bool {
         loaded : ?string = null;
         push .{ allocator = self.parentAllocator } {
-            loaded = if path.len > 0 and path[0] == '/' then fs.readFile(path) else assets.read(path);
+            if path.len > 0 and path[0] == '/' {
+                bytes, err := fs.readFile(path);
+                if !err { loaded = bytes; }
+            } else {
+                loaded = assets.read(path);
+            }
         }
         fontData := loaded ?? {
             print("Failed to load font: {}\n", path);
@@ -483,6 +565,7 @@ GlyphCache :: struct {
         face.descent = descentI;
         face.lineGap = linegapI;
         face.unitsPerEm = (1.0 / stb_truetype.stbtt_ScaleForMappingEmToPixels(face.fontInfo, 1.0) + 0.5).(u16);
+        readStyleTables(face, fontTable(face.fontData, "post"), fontTable(face.fontData, "OS/2"));
 
         face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
         if face.shapeCtx != null {
@@ -499,22 +582,26 @@ GlyphCache :: struct {
     }
 
     // Loads the system fonts of the host: SF Pro as `SYSTEM_UI` and SF Mono
-    // as `UI_MONOSPACE`, each at the weights 100 to 900, and the cascade
-    // list CoreText falls back through from the system font as the cache's
-    // fallbacks. CoreText finds each, and shapes and draws its text. False
-    // when CoreText gives no system font, and the cache holds no face for it.
+    // as `UI_MONOSPACE`, each upright and italic at the weights 100 to 900,
+    // and the cascade list CoreText falls back through from the regular
+    // system font as the cache's fallbacks. CoreText finds each, and shapes
+    // and draws its text. False when CoreText gives no system font, and the
+    // cache holds no face for it.
     addSystemFaces :: (self: *GlyphCache) -> bool {
         inline if @host.os == .macos or @host.os == .ios {
-            weight : i64 = 100;
-            while weight <= 900 {
-                sans := coretext.systemFont(false, weight) ?? return false;
-                self.faces.append(self.systemFace(sans, SYSTEM_UI, weight));
-                mono := coretext.systemFont(true, weight) ?? return false;
-                self.faces.append(self.systemFace(mono, UI_MONOSPACE, weight));
-                weight += 100;
+            for italic in .[false, true] {
+                weight : i64 = 100;
+                while weight <= 900 {
+                    sans := coretext.systemFont(false, italic, weight) ?? return false;
+                    self.faces.append(self.systemFace(sans, SYSTEM_UI, weight));
+                    mono := coretext.systemFont(true, italic, weight) ?? return false;
+                    self.faces.append(self.systemFace(mono, UI_MONOSPACE, weight));
+                    weight += 100;
+                }
             }
+            regular := self.faceFor(SYSTEM_UI, WEIGHT_REGULAR) ?? return false;
             fonts := List(*void){};
-            coretext.cascade(self.faces.items[0].system ?? return false, *fonts);
+            coretext.cascade(regular.system ?? return false, *fonts);
             for font in fonts {
                 self.fallbacks.append(self.systemFace(font, "", WEIGHT_REGULAR));
             }
@@ -528,7 +615,7 @@ GlyphCache :: struct {
     systemFace :: (self: *GlyphCache, font: *void, family: string, weight: i64) -> *Face {
         inline if @host.os == .macos or @host.os == .ios {
             m := coretext.metrics(font);
-            self.parentAllocator.make(Face{
+            face := self.parentAllocator.make(Face{
                 family = family,
                 weight = weight,
                 index = self.faceCount(),
@@ -538,7 +625,15 @@ GlyphCache :: struct {
                 descent = m.descent,
                 lineGap = m.leading,
                 unitsPerEm = m.unitsPerEm.(u16),
-            })
+            });
+            post := coretext.table(font, "post");
+            os2 := coretext.table(font, "OS/2");
+            readStyleTables(face, post, os2);
+            if t := post { context.allocator.free(t); }
+            if t := os2 { context.allocator.free(t); }
+            face.italic = coretext.isItalic(font);
+            face.monospace = coretext.isMonospace(font);
+            face
         } else {
             @error("systemFace: CoreText is on the Apple hosts alone");
         }
@@ -566,11 +661,14 @@ GlyphCache :: struct {
         }
     }
 
-    // The face text that names `family` and `weight` is set in: the one of
-    // that family nearest the weight by `weightDistance`. Text that names no
-    // family, or one no face was loaded under, takes the family of the first
-    // face. Null while the cache holds no face.
-    faceFor :: (self: *GlyphCache, family: ?string, weight: i64) -> ?*Face {
+    // The face text that names `family`, `weight`, `italic` and `monospace`
+    // is set in. Monospace text whose family holds no monospace face takes
+    // the family of the first monospace face, where one is loaded. Text that
+    // names no family, or one no face was loaded under, takes the family of
+    // the first face. Of the family's faces, those whose italic is the one
+    // named come first, and of those the one nearest the weight by
+    // `weightDistance`. Null while the cache holds no face.
+    faceFor :: (self: *GlyphCache, family: ?string, weight: i64, italic: bool = false, monospace: bool = false) -> ?*Face {
         if self.faces.len == 0 { return null; }
         named := self.faces.items[0].family;
         if f := family {
@@ -578,15 +676,29 @@ GlyphCache :: struct {
                 if face.family == f { named = f; break; }
             }
         }
+        if monospace and !self.holdsMonospace(named) {
+            for face in self.faces {
+                if face.monospace { named = face.family; break; }
+            }
+        }
         best : ?*Face = null;
         for face in self.faces {
             if face.family != named { continue; }
             if b := best {
-                if weightDistance(weight, face.weight) >= weightDistance(weight, b.weight) { continue; }
+                if (b.italic == italic) != (face.italic == italic) {
+                    if b.italic == italic { continue; }
+                } else if weightDistance(weight, face.weight) >= weightDistance(weight, b.weight) { continue; }
             }
             best = face;
         }
         best
+    }
+
+    holdsMonospace :: (self: *GlyphCache, family: string) -> bool {
+        for face in self.faces {
+            if face.family == family and face.monospace { return true; }
+        }
+        false
     }
 
     // The face the code point `cp` of text set in `face` is drawn in: `face`
@@ -859,52 +971,60 @@ GlyphCache :: struct {
     }
 
     // Appends the glyphs of `text` set in `face` with `features` on to
-    // `into`. Each code point is drawn in the face `faceOfCodepoint` picks,
-    // and each run of one face is shaped in it at the em of `face`. Pure
-    // ASCII of a font file that names no feature takes the fast path, stbtt
-    // byte by byte, which applies none of the face's features, kerning
-    // included. A font file shapes any other run by kb_text_shape, a system
-    // face by CoreText.
-    shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+    // `into`, in the order they show from left to right: a right-to-left
+    // run's last character shows first. Each code point is drawn in the face
+    // `faceOfCodepoint` picks, and each run of one face is shaped in it at
+    // the em of `face`. Pure left-to-right ASCII of a font file that names no
+    // feature takes the fast path, stbtt byte by byte, which applies none of
+    // the face's features, kerning included. A font file shapes any other run
+    // by kb_text_shape, a system face by CoreText.
+    shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if text.len == 0 { return; }
-        if features == 0 and face.system == null and isAscii(text) {
+        if features == 0 and !rtl and face.system == null and isAscii(text) {
             self.shapeAscii(face, text, fontSize, into);
             return;
         }
-        pen : f32 = 0.0;
-        runFace := face;
-        runStart : i64 = 0;
+        // The runs of one face, in the order of the text.
+        runs := List(FaceRun){};
         i : i64 = 0;
         while i < text.len {
             at := codepointAt(text, i);
             next := i + at.len;
-            f := runFace;
-            if i == 0 or !attaches(at.cp) {
+            if runs.len > 0 and attaches(at.cp) {
+                runs.items[runs.len - 1].end = next;
+            } else {
                 emoji := next < text.len and codepointAt(text, next).cp == VARIATION_SELECTOR_16;
-                f = self.faceOfCodepoint(face, at.cp, emoji);
-            }
-            if f != runFace {
-                if i > runStart { pen = self.shapeRun(runFace, face, text, runStart, i, fontSize, features, pen, into); }
-                runFace = f;
-                runStart = i;
+                f := self.faceOfCodepoint(face, at.cp, emoji);
+                if runs.len > 0 and runs.items[runs.len - 1].face == f {
+                    runs.items[runs.len - 1].end = next;
+                } else {
+                    runs.append(FaceRun{ face = f, start = i, end = next });
+                }
             }
             i = next;
         }
-        self.shapeRun(runFace, face, text, runStart, text.len, fontSize, features, pen, into);
+        pen : f32 = 0.0;
+        k : i64 = 0;
+        while k < runs.len {
+            run := runs.items[if rtl then runs.len - 1 - k else k];
+            pen = self.shapeRun(run.face, face, text, run.start, run.end, fontSize, features, rtl, pen, into);
+            k += 1;
+        }
+        runs.deinit();
     }
 
     // Shapes the bytes `start` to `end` of `text` in `face` at the em of
     // `primary`, appends their glyphs to `into` from the pen `pen`, and
     // gives the pen past them.
-    shapeRun :: (self: *GlyphCache, face: *Face, primary: *Face, text: string, start: i64, end: i64, fontSize: f32, features: FontFeatures, pen: f32, into: *List(ShapedGlyph)) -> f32 {
+    shapeRun :: (self: *GlyphCache, face: *Face, primary: *Face, text: string, start: i64, end: i64, fontSize: f32, features: FontFeatures, rtl: bool, pen: f32, into: *List(ShapedGlyph)) -> f32 {
         first := into.len;
         size := sizeIn(face, primary, fontSize);
         if font := face.system {
             inline if @host.os == .macos or @host.os == .ios {
-                self.shapeWithCoreText(face, font, text[start..end], size, features, into);
+                self.shapeWithCoreText(face, font, text[start..end], size, features, rtl, into);
             }
         } else {
-            self.shapeWithKb(face, text[start..end], size, features, into);
+            self.shapeWithKb(face, text[start..end], size, features, rtl, into);
         }
         p := pen;
         i := first;
@@ -943,7 +1063,7 @@ GlyphCache :: struct {
         }
     }
 
-    shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+    shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if face.shapeCtx == null {
             self.shapeAscii(face, text, fontSize, into);
             return;
@@ -958,7 +1078,7 @@ GlyphCache :: struct {
         scale := face.scaleForSize(fontSize);
         total : f32 = 0.0;
 
-        kb_text_shape.kbts_ShapeBegin(face.shapeCtx, KBTS_DIRECTION_DONT_KNOW, KBTS_LANGUAGE_DONT_KNOW);
+        kb_text_shape.kbts_ShapeBegin(face.shapeCtx, if rtl then KBTS_DIRECTION_RTL else KBTS_DIRECTION_LTR, KBTS_LANGUAGE_DONT_KNOW);
         members := @typeInfo(FontFeatures).enum.fields;
         for member in members {
             if features & member.value.(FontFeatures) {
@@ -977,25 +1097,34 @@ GlyphCache :: struct {
             }
         }
 
+        // The shaper hands each run's glyphs left to right and the runs in
+        // the order of the text, so a right-to-left text's runs go in from
+        // the right. `x` holds the glyph's own offset until the pen is known.
+        first := into.len;
         run : KbtsRun = ---;
         while kb_text_shape.kbts_ShapeRun(face.shapeCtx, *run) != 0 {
+            runStart := into.len;
             glyphPtr : *KbtsGlyph = null;
             while kb_text_shape.kbts_GlyphIteratorNext(*run.glyphs, *glyphPtr) != 0 {
                 if glyphPtr == null { continue; }
-                gx := total + glyphPtr.offsetX * scale;
-                gy : f32 = (glyphPtr.offsetY * scale).(f32);
-                adv : f32 = (glyphPtr.advanceX * scale).(f32);
-
-                into.append(ShapedGlyph{
+                g := ShapedGlyph{
                     glyphIndex = glyphPtr.id,
                     face = face,
                     byteOffset = self.cpStarts.items[glyphPtr.userIdOrCodepointIndex],
-                    x = gx,
-                    y = gy,
-                    advance = adv
-                });
-                total += adv;
+                    x = glyphPtr.offsetX * scale,
+                    y = glyphPtr.offsetY * scale,
+                    advance = glyphPtr.advanceX * scale,
+                };
+                if rtl {
+                    into.insert(first + into.len - runStart, g);
+                } else {
+                    into.append(g);
+                }
             }
+        }
+        for *g in into.items[first..] {
+            g.x += total;
+            total += g.advance;
         }
     }
 
@@ -1003,7 +1132,7 @@ GlyphCache :: struct {
     // and so at the optical size and tracking of that em. It shapes the code
     // points `codepointAt` decodes, and a glyph it sets in another font is a
     // glyph of the face of that font.
-    shapeWithCoreText :: (self: *GlyphCache, face: *Face, font: *void, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+    shapeWithCoreText :: (self: *GlyphCache, face: *Face, font: *void, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         inline if @host.os == .macos or @host.os == .ios {
             tags := List(string){};
             for member in @typeInfo(FontFeatures).enum.fields {
@@ -1027,7 +1156,7 @@ GlyphCache :: struct {
             }
             glyphs := List(coretext.RunGlyph){};
             others := List(*void){};
-            coretext.shape(font, face.emForSize(fontSize).(f64), chars.items, tags.items, *glyphs, *others);
+            coretext.shape(font, face.emForSize(fontSize).(f64), chars.items, tags.items, rtl, *glyphs, *others);
             otherFaces := List(*Face){};
             for other in others { otherFaces.append(self.faceOfFont(other)); }
             for g in glyphs {

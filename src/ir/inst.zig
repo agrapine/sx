@@ -618,15 +618,46 @@ pub const BuiltinCall = struct {
 };
 
 pub const BuiltinId = enum(u16) {
-    sqrt,
-    sin,
-    cos,
-    floor,
-    exp,
-    clz,
-    ctz,
-    pop_count,
-    bit_mask,
+    math_sqrt,
+    math_abs,
+    math_floor,
+    math_ceil,
+    math_trunc,
+    math_round,
+    math_copysign,
+    math_fma,
+    math_sin,
+    math_cos,
+    math_tan,
+    math_asin,
+    math_acos,
+    math_atan,
+    math_atan2,
+    math_exp,
+    math_exp2,
+    math_log,
+    math_log2,
+    math_log10,
+    math_pow,
+    math_add_overflow,
+    math_sub_overflow,
+    math_mul_overflow,
+    math_saturating_add,
+    math_saturating_sub,
+    bit_leading_zeros,
+    bit_trailing_zeros,
+    bit_count_ones,
+    bit_byte_swap,
+    bit_reverse,
+    bit_rotate_left,
+    bit_rotate_right,
+    simd_mask,
+    simd_select,
+    simd_min,
+    simd_max,
+    simd_reduce_add,
+    simd_reduce_min,
+    simd_reduce_max,
     @"@sizeOf",
     @"@alignOf",
     // Comptime-only reflection builtins. `tryLowerReflectionCall`
@@ -953,8 +984,9 @@ pub const ConstantValue = union(enum) {
     undef,
     zeroinit,
     aggregate: []const ConstantValue,
-    /// Vtable constant: struct of function pointers, used for protocol vtable globals.
-    vtable: []const FuncId,
+    /// Vtable constant: struct of function pointers, used for protocol vtable
+    /// globals. A null slot is one that no call dispatches.
+    vtable: []const ?FuncId,
     /// Function pointer leaf, for static initializers that include
     /// function addresses inside nested aggregates (e.g. an `inline`
     /// protocol value `{ ctx, typeId, fn…}` in the process-wide
@@ -975,7 +1007,7 @@ pub const ConstantValue = union(enum) {
             .aggregate => |elems| elems.len == b.aggregate.len and for (elems, b.aggregate) |x, y| {
                 if (!x.eql(y)) break false;
             } else true,
-            .vtable => |ids| std.mem.eql(FuncId, ids, b.vtable),
+            .vtable => |ids| std.mem.eql(?FuncId, ids, b.vtable),
             .func_ref => |v| v == b.func_ref,
             .global_ref => |v| v == b.global_ref,
         };

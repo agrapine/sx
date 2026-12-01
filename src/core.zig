@@ -23,6 +23,10 @@ pub const Compilation = struct {
     /// driver `defaultPipeline` or the `@onBuild` override that replaces it; only
     /// then does lowering force the driver's body.
     drives_build: bool = false,
+    /// Canonical file paths whose `@test(...)` declarations should be compiled
+    /// when `target_config.is_test` is true. Transitively imported files outside
+    /// this list compile as dependencies only.
+    test_target_files: []const []const u8 = &.{},
 
     // Pipeline results
     root: ?*Node = null,
@@ -136,17 +140,26 @@ pub const Compilation = struct {
         self.resolved_root = new_root;
     }
 
+    /// Lower AST → IR once and store it on `self.ir_module`. Reused by
+    /// `generateCode()` if called afterwards so callers (such as `sx test`
+    /// running comptime-stage tests) never lower twice.
+    pub fn lowerOnly(self: *Compilation) !*ir.Module {
+        if (self.ir_module) |mod| return mod;
+        const ir_mod_ptr = try self.allocator.create(ir.Module);
+        ir_mod_ptr.* = try self.lowerToIR();
+        self.ir_module = ir_mod_ptr;
+        return ir_mod_ptr;
+    }
+
     /// Generate code via the IR pipeline: lower AST → IR → LLVM.
     pub fn generateCode(self: *Compilation) !void {
         // Heap-allocate the IR module so its address is stable during emit
-        const ir_mod_ptr = try self.allocator.create(ir.Module);
-        ir_mod_ptr.* = try self.lowerToIR();
+        const ir_mod_ptr = try self.lowerOnly();
         var emitter = ir.LLVMEmitter.init(self.allocator, ir_mod_ptr, "sx_module", self.target_config);
         emitter.setDebugContext(&self.import_sources, &self.diagnostics.lines, self.file_path);
         emitter.emit();
         // Keep the IR module alive past LLVM emission so post-link
         // callbacks can re-enter the interpreter via `invokeByName`.
-        self.ir_module = ir_mod_ptr;
         self.ir_emitter = emitter;
         // A comptime `@run` raised an unhandled error — the diagnostic + trace
         // were already printed to stderr; abort before JIT/link.
@@ -276,6 +289,8 @@ pub const Compilation = struct {
         lowering.main_file = self.file_path;
         lowering.stdlib_paths = self.stdlib_paths;
         lowering.drives_build = self.drives_build;
+        lowering.test_target_files = self.test_target_files;
+        lowering.import_sources = &self.import_sources;
         lowering.resolved_root = root;
         lowering.target_config = self.target_config;
         lowering.diagnostics = &self.diagnostics;
@@ -314,9 +329,28 @@ pub const Compilation = struct {
             }
         }
 
-        // Same pattern for the error return-trace runtime.
-        if (lowering.needs_trace_runtime) {
+        // Same pattern for the error return-trace runtime: link sx_trace.c
+        // whenever lowering emitted push/clear OR any runtime-reachable call
+        // reaches an extern `sx_trace_*` symbol (e.g. `trace.swap` via `io.sx`
+        // under `--opt 0`/`--opt 1` where `@host.errorTraces` is true, or
+        // `trace.printCurrent()`). Release builds (`@host.errorTraces == false`)
+        // prune those calls so they keep linking no trace runtime.
+        if (lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_")) {
             if (try self.resolveStdlibPath("vendors/sx_trace_runtime/sx_trace.c")) |abs_path| {
+                var sources = std.ArrayList([]const u8).empty;
+                try sources.append(self.allocator, abs_path);
+                try self.lowering_extra_c_sources.append(self.allocator, .{
+                    .sources = try sources.toOwnedSlice(self.allocator),
+                    .includes = &.{},
+                    .defines = &.{},
+                    .flags = &.{},
+                });
+            }
+        }
+
+        // The worker slot of the fiber scheduler of std/evented.sx.
+        if (moduleReachesExtern(self.allocator, &module, "sx_fiber_")) {
+            if (try self.resolveStdlibPath("vendors/sx_fiber_runtime/sx_fiber.c")) |abs_path| {
                 var sources = std.ArrayList([]const u8).empty;
                 try sources.append(self.allocator, abs_path);
                 try self.lowering_extra_c_sources.append(self.allocator, .{
@@ -396,6 +430,22 @@ pub const Compilation = struct {
         if (!std.mem.startsWith(u8, basename, "lib")) return null;
         if (!std.mem.endsWith(u8, basename, ".so")) return null;
         return basename[3 .. basename.len - 3];
+    }
+
+    /// True when any runtime-reachable extern function in `module` has a
+    /// name that starts with `prefix`: `sx_trace_` for a symbol of
+    /// `sx_trace.c`, such as `trace.swap` under `--opt 0`/`--opt 1` or
+    /// `trace.printCurrent()`, and `sx_fiber_` for one of `sx_fiber.c`.
+    fn moduleReachesExtern(alloc: std.mem.Allocator, module: *const ir.Module, prefix: []const u8) bool {
+        var reach = ir.reachability.compute(alloc, module) catch return false;
+        defer reach.deinit();
+        for (module.functions.items, 0..) |f, i| {
+            if (!f.is_extern) continue;
+            if (!reach.emits(ir.FuncId.fromIndex(@intCast(i)))) continue;
+            const name = module.types.getString(f.name);
+            if (std.mem.startsWith(u8, name, prefix)) return true;
+        }
+        return false;
     }
 
     /// Java sources rendered from sx-defined `@JniClass("...")` decls during

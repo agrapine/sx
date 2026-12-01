@@ -1,0 +1,346 @@
+// Video and audio in a fluent tree: a view that draws the picture of a
+// player fitted into the frame that the layout gives it, the bar of controls
+// that an HTML media element shows, and the two together. A view reads its
+// player once at each build.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/media.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/environment.sx";
+@import "modules/ui/fluent/placement.sx";
+@import "modules/ui/fluent/controls.sx";
+@import "modules/ui/fluent/image.sx";
+
+private CONTROLS_HEIGHT :: 44.0;
+private CONTROLS_WIDTH :: 300.0;
+// The side of the play and the mute button, the gap between two parts of
+// the bar, and the gap at each end of it.
+private CONTROL_BUTTON :: 32.0;
+private CONTROL_GAP :: 8.0;
+private CONTROL_INSET :: 6.0;
+private SEEK_TRACK :: 4.0;
+private SEEK_THUMB :: 12.0;
+// The inset of the bar over a picture from the edges of the picture.
+private SCRIM_INSET :: 8.0;
+private SCRIM_CORNER :: 10.0;
+private SCRIM :: Color{ r = 0, g = 0, b = 0, a = 140 };
+// The size a video view takes before it knows the size of its picture: that
+// of an HTML video element that knows none.
+private UNKNOWN_PICTURE :: Size{ width = 300.0, height = 150.0 };
+
+// The picture of a player, fitted into its frame by `fitMode`. It says
+// `label` as an image, and nothing without one. Until the first picture it
+// draws a placeholder in the palette's surface.
+VideoView :: @OpenVariant(View) {
+    picture: ?*Bitmap = null;
+    videoSize: ?Size = null;
+    fitMode: ImageFit = .fit;
+    label: ?string = null;
+    placeholder: Color = palette().surface;
+
+    // With a proposal on one axis only, the view takes the other axis from
+    // the aspect of the picture.
+    fit :: (self: *VideoView, proposal: ProposedSize) -> Size {
+        if self.videoSize == null {
+            if w := proposal.width {
+                if h := proposal.height { return Size{ width = w, height = h }; }
+            }
+        }
+        n := self.videoSize ?? UNKNOWN_PICTURE;
+        if w := proposal.width {
+            if h := proposal.height {
+                if self.fitMode == .fill { return Size{ width = w, height = h }; }
+                s := math.min(w / n.width, h / n.height);
+                return Size{ width = n.width * s, height = n.height * s };
+            }
+            return Size{ width = w, height = w * n.height / n.width };
+        }
+        if h := proposal.height { return Size{ width = h * n.width / n.height, height = h }; }
+        n
+    }
+
+    layout :: (self: *VideoView, bounds: Frame) {}
+
+    render :: (self: *VideoView, rc: *RenderContext, frame: Frame) {
+        if l := self.label { rc.say(frame, .image(l)); }
+        picture := self.picture ?? {
+            rc.addRect(frame, self.placeholder);
+            return;
+        };
+        w := picture.width.(f32);
+        h := picture.height.(f32);
+        sx := frame.size.width / w;
+        sy := frame.size.height / h;
+        s := if self.fitMode == .fit then math.min(sx, sy) else math.max(sx, sy);
+        rc.pushClip(frame);
+        rc.addBitmap(Frame.make(frame.midX() - w * s * 0.5, frame.midY() - h * s * 0.5, w * s, h * s), picture);
+        rc.popClip();
+    }
+}
+
+// The picture of `player`, fitted into the frame by `fit`.
+videoView :: (player: MediaPlayer, fit: ImageFit = .fit, label: ?string = null) -> VideoView {
+    VideoView{ picture = player.videoFrame(), videoSize = player.mediaState().videoSize, fitMode = fit, label = label }
+}
+
+// What a seek bar keeps between frames: where the pointer on it went down,
+// and whether the player played when a drag on it started.
+private MediaScrub :: struct {
+    downAt: Point = .{ x = 0.0, y = 0.0 };
+    resume: bool = false;
+}
+
+// The bar of an HTML media element over `player`, `CONTROLS_HEIGHT` tall
+// and as wide as it is offered: the play button, the time, the seek bar,
+// the duration and the mute button. While the player waits for data, the
+// play button turns a spinner. A source with no duration has no seek bar.
+// A failed player draws the bar faint, and the bar does nothing.
+//
+// A tap on the play button plays or pauses. A tap on the seek bar moves the
+// position to the point of the tap. A drag on it pauses the player, moves
+// the position with the pointer, and plays again at the release if the
+// player played. A tap on the mute button mutes or unmutes.
+MediaControls :: @OpenVariant(View) {
+    player: MediaPlayer;
+    state: MediaState;
+    id: ElementId;
+    scrub: *MediaScrub;
+    tint: Color = palette().text;
+    fillColor: Color = palette().accent;
+    trackColor: Color = palette().track;
+    fontSize: f32 = context.fluentFontSize;
+    family: ?string = context.fluentFontFamily;
+    weight: i64 = context.fluentFontWeight;
+    playLabel: string = "Play";
+    pauseLabel: string = "Pause";
+    muteLabel: string = "Mute";
+
+    // The times set every digit as wide as the next, so they do not move as
+    // they count.
+    font :: (self: *MediaControls) -> Font => Font{ family = self.family, weight = self.weight, features = .tnum };
+
+    fit :: (self: *MediaControls, proposal: ProposedSize) -> Size {
+        Size{ width = proposal.width ?? CONTROLS_WIDTH, height = CONTROLS_HEIGHT }
+    }
+
+    layout :: (self: *MediaControls, bounds: Frame) {}
+
+    render :: (self: *MediaControls, rc: *RenderContext, frame: Frame) {
+        live := self.state.phase != .failed;
+        prev := rc.opacity;
+        if !live { rc.pushOpacity(0.4); }
+        cy := frame.midY();
+        left := frame.origin.x + CONTROL_INSET;
+        right := frame.maxX() - CONTROL_INSET;
+        player := self.player;
+        long := (self.state.duration ?? self.state.time) >= 3600.0;
+
+        play := Frame.make(left, cy - CONTROL_BUTTON * 0.5, CONTROL_BUTTON, CONTROL_BUTTON);
+        playing := self.state.playing;
+        playHit : ?u64 = if live then partId(self.id, 1) else null;
+        if id := playHit {
+            rc.hitRegion(id, play, null, mem.closure(||_{ player, playing } {
+                if playing { player.pause(); } else { player.play(); }
+            }));
+        }
+        rc.say(play, .button(if playing then self.pauseLabel else self.playLabel), playHit);
+        if self.state.waiting {
+            spinner := ActivitySpinner{ size = CONTROL_BUTTON * 0.6, color = self.tint };
+            spinner.render(rc, play);
+        } else {
+            drawPlayIcon(rc, play, playing, self.tint);
+        }
+
+        mute := Frame.make(right - CONTROL_BUTTON, cy - CONTROL_BUTTON * 0.5, CONTROL_BUTTON, CONTROL_BUTTON);
+        muted := self.state.muted;
+        muteHit : ?u64 = if live then partId(self.id, 2) else null;
+        if id := muteHit {
+            rc.hitRegion(id, mute, null, mem.closure(||_{ player, muted } { player.setMuted(!muted); }));
+        }
+        rc.say(mute, .toggle(.{ label = self.muteLabel, on = muted }), muteHit);
+        drawSpeakerIcon(rc, mute, muted, self.tint);
+
+        font := self.font();
+        elapsed := mediaTime(self.state.time, long);
+        elapsedSize := measureText(elapsed, self.fontSize, font);
+        x := play.maxX() + CONTROL_GAP;
+        end := mute.origin.x - CONTROL_GAP;
+        if d := self.state.duration {
+            total := mediaTime(d, long);
+            totalSize := measureText(total, self.fontSize, font);
+            slot := math.max(elapsedSize.width, totalSize.width);
+            elapsedFrame := Frame.make(x + slot - elapsedSize.width, cy - elapsedSize.height * 0.5, elapsedSize.width, elapsedSize.height);
+            rc.addText(elapsedFrame, elapsed, self.fontSize, self.tint, font);
+            rc.say(elapsedFrame, .text(elapsed));
+            totalFrame := Frame.make(end - totalSize.width, cy - totalSize.height * 0.5, totalSize.width, totalSize.height);
+            rc.addText(totalFrame, total, self.fontSize, self.tint, font);
+            rc.say(totalFrame, .text(total));
+            track := Frame.make(x + slot + CONTROL_GAP, cy - CONTROL_BUTTON * 0.5, totalFrame.origin.x - CONTROL_GAP - (x + slot + CONTROL_GAP), CONTROL_BUTTON);
+            if track.size.width > SEEK_THUMB {
+                self.renderSeekBar(rc, track, d, live);
+            }
+        } else {
+            elapsedFrame := Frame.make(x, cy - elapsedSize.height * 0.5, elapsedSize.width, elapsedSize.height);
+            rc.addText(elapsedFrame, elapsed, self.fontSize, self.tint, font);
+            rc.say(elapsedFrame, .text(elapsed));
+        }
+        if !live { rc.popOpacity(prev); }
+    }
+
+    // The thumb travels the track between its ends, so the position of the
+    // pointer over the track, less half the thumb, over the travel is the
+    // part of the duration it points at.
+    renderSeekBar :: (self: *MediaControls, rc: *RenderContext, track: Frame, duration: f64, live: bool) {
+        travel := track.size.width - SEEK_THUMB;
+        if live {
+            player := self.player;
+            scrub := self.scrub;
+            playing := self.state.playing;
+            start := track.origin.x + SEEK_THUMB * 0.5;
+            id := partId(self.id, 3);
+            policy := mem.closure(|p: Point|_{ scrub } -> HitPolicy {
+                scrub.downAt = p;
+                .tap
+            });
+            rc.hitRegion(id, track, policy, mem.closure(||_{ player, scrub, start, travel, duration } {
+                player.seek(seekTime(scrub.downAt.x, start, travel, duration));
+            }));
+            rc.panRegion(id, track, .horizontal, mem.closure(|g: *PanGesture|_{ player, scrub, playing, start, travel, duration } {
+                if g.phase == .began {
+                    scrub.resume = playing;
+                    player.pause();
+                }
+                if g.phase == .cancelled {
+                    if scrub.resume { player.play(); }
+                    return;
+                }
+                player.seek(seekTime(scrub.downAt.x + g.translation.x, start, travel, duration));
+                if g.phase == .ended and scrub.resume { player.play(); }
+            }));
+        }
+        part := if duration > 0.0 then math.clamp((self.state.time / duration).(f32), 0.0, 1.0) else 0.0;
+        thumb := track.origin.x + travel * part;
+        cy := track.midY();
+        rc.addRoundedRect(Frame.make(track.origin.x, cy - SEEK_TRACK * 0.5, track.size.width, SEEK_TRACK), self.trackColor, SEEK_TRACK * 0.5);
+        rc.addRoundedRect(Frame.make(track.origin.x, cy - SEEK_TRACK * 0.5, thumb + SEEK_THUMB * 0.5 - track.origin.x, SEEK_TRACK), self.fillColor, SEEK_TRACK * 0.5);
+        rc.addRoundedRect(Frame.make(thumb, cy - SEEK_THUMB * 0.5, SEEK_THUMB, SEEK_THUMB), self.fillColor, SEEK_THUMB * 0.5);
+    }
+}
+
+// The id of the part `part` of the controls of `id`.
+private partId :: (id: ElementId, part: u64) -> u64 => (id.value ^ part) * 0x100000001b3;
+
+// The time the seek bar points at where the pointer stands at `x`.
+private seekTime :: (x: f32, start: f32, travel: f32, duration: f64) -> f64 =>
+    math.clamp((x - start) / travel, 0.0, 1.0).(f64) * duration;
+
+// `seconds` as `m:ss`, or as `h:mm:ss` where `long`.
+private mediaTime :: (seconds: f64, long: bool) -> string {
+    s := math.floor(math.max(seconds, 0.0)).(i64);
+    if long { return format("{}:{}{}:{}{}", s / 3600, (s / 600) % 6, (s / 60) % 10, (s % 60) / 10, s % 10); }
+    format("{}:{}{}", s / 60, (s % 60) / 10, s % 10)
+}
+
+// A triangle that points forward, or two bars while the player plays.
+private drawPlayIcon :: (rc: *RenderContext, box: Frame, playing: bool, color: Color) {
+    side := box.size.height * 0.5;
+    x := box.midX() - side * 0.5;
+    y := box.midY() - side * 0.5;
+    icon := Path.init();
+    if playing {
+        bar := side * 0.32;
+        icon.addRect(Frame.make(x + side * 0.08, y, bar, side));
+        icon.addRect(Frame.make(x + side * 0.92 - bar, y, bar, side));
+    } else {
+        icon.moveTo(x + side * 0.1, y);
+        icon.lineTo(x + side, y + side * 0.5);
+        icon.lineTo(x + side * 0.1, y + side);
+        icon.close();
+    }
+    rc.addFill(*icon, color);
+    icon.deinit();
+}
+
+// A speaker with two waves before it, or a cross while it is muted.
+private drawSpeakerIcon :: (rc: *RenderContext, box: Frame, muted: bool, color: Color) {
+    side := box.size.height * 0.5;
+    x := box.midX() - side * 0.5;
+    y := box.midY() - side * 0.5;
+    body := Path.init();
+    body.moveTo(x, y + side * 0.32);
+    body.lineTo(x + side * 0.22, y + side * 0.32);
+    body.lineTo(x + side * 0.5, y + side * 0.05);
+    body.lineTo(x + side * 0.5, y + side * 0.95);
+    body.lineTo(x + side * 0.22, y + side * 0.68);
+    body.lineTo(x, y + side * 0.68);
+    body.close();
+    rc.addFill(*body, color);
+    body.deinit();
+    marks := Path.init();
+    style := StrokeStyle{ width = side * 0.1, cap = .round };
+    if muted {
+        marks.moveTo(x + side * 0.65, y + side * 0.35);
+        marks.lineTo(x + side * 0.95, y + side * 0.65);
+        marks.moveTo(x + side * 0.95, y + side * 0.35);
+        marks.lineTo(x + side * 0.65, y + side * 0.65);
+    } else {
+        cx := x + side * 0.5;
+        cy := y + side * 0.5;
+        for wave in 0..2 {
+            r := side * (0.25 + 0.2 * wave.(f32));
+            from : f32 = -0.7 - 0.1 * wave.(f32);
+            marks.moveTo(cx + r * math.cos(from), cy + r * math.sin(from));
+            marks.arc(cx, cy, r, from, -2.0 * from);
+        }
+    }
+    rc.addStroke(*marks, color, style);
+    marks.deinit();
+}
+
+// The controls of `player`. The ids of its parts and what its seek bar keeps
+// are this call site's.
+mediaControls :: (player: MediaPlayer, site: SiteId = siteOf(@caller)) -> MediaControls {
+    MediaControls{ player = player, state = player.mediaState(), id = elementId(site), scrub = useState(MediaScrub, .{}, site).ptr }
+}
+
+// An audio player as an HTML `audio` element with controls shows it: the
+// controls of `player` on a surface with round ends.
+audioPlayer :: (player: MediaPlayer, site: SiteId = siteOf(@caller)) -> ModBox(MediaControls) {
+    place(mediaControls(player, site), Mod{ bg = palette().surface, corner = CONTROLS_HEIGHT * 0.5, padding = EdgeInsets.symmetric(CONTROL_INSET, 0.0) })
+}
+
+// A video player as an HTML `video` element with controls shows it: the
+// picture of `player` fitted into the frame, and its controls over the
+// bottom of the frame on a dark scrim, in white.
+VideoPlayer :: @OpenVariant(View) {
+    video: VideoView;
+    controls: MediaControls;
+
+    fit :: (self: *VideoPlayer, proposal: ProposedSize) -> Size => self.video.fit(proposal);
+
+    layout :: (self: *VideoPlayer, bounds: Frame) {}
+
+    render :: (self: *VideoPlayer, rc: *RenderContext, frame: Frame) {
+        self.video.render(rc, frame);
+        bar := Frame.make(frame.origin.x + SCRIM_INSET, frame.maxY() - SCRIM_INSET - CONTROLS_HEIGHT, frame.size.width - SCRIM_INSET * 2.0, CONTROLS_HEIGHT);
+        rc.addRoundedRect(bar, SCRIM, SCRIM_CORNER);
+        self.controls.render(rc, bar);
+    }
+}
+
+videoPlayer :: (player: MediaPlayer, fit: ImageFit = .fit, label: ?string = null, site: SiteId = siteOf(@caller)) -> VideoPlayer {
+    controls := mediaControls(player, site);
+    controls.tint = COLOR_WHITE;
+    controls.fillColor = COLOR_WHITE;
+    controls.trackColor = COLOR_WHITE.withAlpha(90);
+    VideoPlayer{ video = videoView(player, fit, label), controls = controls }
+}

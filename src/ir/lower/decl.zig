@@ -166,7 +166,8 @@ fn isTypeKeyword(node: *const Node) bool {
 
 /// True when `tid` transitively carries the `.unresolved` sentinel through any
 /// COMPOSITE shape — tuple fields, array/slice/vector/many-pointer elements,
-/// optional child, pointer pointee, function/closure params + return. A tuple
+/// optional child, pointer pointee, function/closure params + return, the
+/// value and error of a failable, the elements of a pack. A tuple
 /// ALIAS must never register such a type: the sentinel would reach LLVM
 /// emission and panic the tripwire (`Tuple(a: [2][zz]i64)` hides
 /// the sentinel one composite deep, where a tuple-only recursion waves it
@@ -197,6 +198,11 @@ pub fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
             for (c.params) |p| if (typeCarriesUnresolved(table, p)) break :blk true;
             break :blk typeCarriesUnresolved(table, c.ret);
         },
+        .failable => |f| typeCarriesUnresolved(table, f.value) or typeCarriesUnresolved(table, f.err),
+        .pack => |p| blk: {
+            for (p.elements) |e| if (typeCarriesUnresolved(table, e)) break :blk true;
+            break :blk false;
+        },
         else => false,
     };
 }
@@ -205,6 +211,21 @@ fn isExportedEntryName(name: []const u8) bool {
     return std.mem.eql(u8, name, "main") or
         std.mem.eql(u8, name, "JNI_OnLoad") or
         std.mem.startsWith(u8, name, "Java_");
+}
+
+/// Like `isExportedEntryName`, except in test mode (`sx test`) a user file's
+/// `main` is NOT an OS entry point — only `modules/test_runner.sx`'s `main` is.
+fn isExportedEntryFunc(self: *const Lowering, fd: *const ast.FnDecl, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "main") and self.isTestMode()) {
+        return self.isTestRunnerFn(fd);
+    }
+    return isExportedEntryName(name);
+}
+
+/// True when `fd` is a user-authored `main` in a test build, which must not
+/// collide with `test_runner.sx`'s entry point `"main"`.
+fn isShadowedUserMain(self: *const Lowering, fd: *const ast.FnDecl, name: []const u8) bool {
+    return self.isTestMode() and std.mem.eql(u8, name, "main") and !self.isTestRunnerFn(fd);
 }
 
 const default_build_pipeline = "defaultPipeline";
@@ -242,7 +263,14 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     const expanded = self.expandModuleDrivers(source_decls);
     root.data.root.decls = expanded;
     self.adoptContextMode(expanded);
-    const decls = ast.scopeDeclarations(self.alloc, expanded) catch @panic("out of memory");
+    const active_test_decls = self.collectActiveTests(expanded);
+    const scope_decls = ast.scopeDeclarations(self.alloc, expanded) catch @panic("out of memory");
+    const decls = if (active_test_decls.len > 0) blk: {
+        const combined = self.alloc.alloc(*const Node, scope_decls.len + active_test_decls.len) catch @panic("out of memory");
+        @memcpy(combined[0..scope_decls.len], scope_decls);
+        @memcpy(combined[scope_decls.len..], active_test_decls);
+        break :blk combined;
+    } else scope_decls;
     // Pass 0b: collect every `@context.extend` declaration program-wide into
     // ProgramIndex (sorted, validated). Runs UNCONDITIONALLY — in a
     // no-context build the declarations are inert but the collected list
@@ -316,6 +344,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
             .lowering = self,
         };
         checker.run(expanded);
+        if (active_test_decls.len > 0) checker.run(active_test_decls);
     }
     // Pass 1f': index every source site, so `@caller` can read a call's
     // (file, declaration, ordinal, id) without consulting lowering state — the
@@ -343,6 +372,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     settleInferredReturns(self);
     // Pass 2: lower main (and comptime side-effects)
     self.lowerMainAndComptime(decls);
+    // Pass 2a: lower active `@test(...)` bodies, emit their thunks, and
+    // populate the `@tests()` table.
+    self.lowerTests();
     // Pass 2b: lower a build's root (`isBuildRoot`). It sits in the
     // flat-imported `modules/build.sx`, so NOT in the main `decls` above.
     if (self.drives_build) self.lazyLowerFunction(default_build_pipeline);
@@ -399,6 +431,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
 /// multi-value failable, …) is a clean diagnostic rather than a silent
 /// miscompile.
 pub fn validateMainSignature(self: *Lowering) void {
+    if (self.isTestMode()) return;
     const fd = self.program_index.lookup(.function, "main") orelse return;
 
     if (fd.params.len != 0) {
@@ -530,12 +563,14 @@ pub fn injectComptimeConstants(self: *Lowering) void {
 
     const ptr_size: i64 = if (tc.isWasm32()) 4 else 8;
 
-    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 5) catch return;
+    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 7) catch return;
     fields[0] = .{ .name = "os", .value = targetEnumValue(self, "OperatingSystem", os_variant) };
     fields[1] = .{ .name = "arch", .value = targetEnumValue(self, "Architecture", arch_variant) };
     fields[2] = .{ .name = "pointerSize", .value = .{ .int_val = ptr_size } };
     fields[3] = .{ .name = "isSimulator", .value = .{ .bool_val = tc.isIOSSimulator() } };
     fields[4] = .{ .name = "errorTraces", .value = .{ .bool_val = self.tracesEnabled() } };
+    fields[5] = .{ .name = "isTest", .value = .{ .bool_val = tc.is_test } };
+    fields[6] = .{ .name = "safety", .value = .{ .bool_val = tc.opt_level == .none or tc.opt_level == .less } };
     self.comptime_constants.put("@host", .{ .struct_val = fields }) catch {};
 }
 
@@ -751,7 +786,7 @@ pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     if (fd.extern_export != .none) return false;
     return switch (fd.body.data) {
         .intrinsic_expr => false,
-        else => !isExportedEntryName(fd.name),
+        else => !isExportedEntryFunc(self, fd, fd.name),
     };
 }
 
@@ -2983,8 +3018,16 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                     // consumption (often never called from sx), so force-lower
                     // them like OS-called entry points — else lazy lowering
                     // leaves them as bodiless `declare` stubs.
-                    if (isExportedEntryName(cd.name) or cd.value.data.fn_decl.extern_export == .export_ or isBuildRoot(self, cd.name)) {
-                        self.lazyLowerFunction(cd.name);
+                    if (isExportedEntryFunc(self, &cd.value.data.fn_decl, cd.name) or cd.value.data.fn_decl.extern_export == .export_ or isBuildRoot(self, cd.name)) {
+                        if (self.isTestMode() and std.mem.eql(u8, cd.name, "main")) {
+                            if (self.declFuncId(&cd.value.data.fn_decl)) |fid| {
+                                self.lowerFunctionBodyInto(&cd.value.data.fn_decl, fid, "main");
+                            } else {
+                                self.lowerFunction(&cd.value.data.fn_decl, "main", false);
+                            }
+                        } else {
+                            self.lazyLowerFunction(cd.name);
+                        }
                     }
                 } else if (cd.value.data == .comptime_expr) {
                     self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
@@ -2993,8 +3036,16 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                 }
             },
             .fn_decl => |fd| {
-                if (isExportedEntryName(fd.name) or fd.extern_export == .export_) {
-                    self.lazyLowerFunction(fd.name);
+                if (isExportedEntryFunc(self, &decl.data.fn_decl, fd.name) or fd.extern_export == .export_) {
+                    if (self.isTestMode() and std.mem.eql(u8, fd.name, "main")) {
+                        if (self.declFuncId(&decl.data.fn_decl)) |fid| {
+                            self.lowerFunctionBodyInto(&decl.data.fn_decl, fid, "main");
+                        } else {
+                            self.lowerFunction(&decl.data.fn_decl, "main", false);
+                        }
+                    } else {
+                        self.lazyLowerFunction(fd.name);
+                    }
                 }
             },
             .var_decl => lowerRunGlobal(self, &decl.data.var_decl),
@@ -3499,12 +3550,6 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     const name_id = table.internString(name);
     const registered = table.findByName(name_id);
 
-    // Compiler-synthesized default-Context emission resolves the built-in
-    // allocator types as infrastructure — fall open (the gate is for USER bare
-    // references, not compiler internals).
-    if (self.emitting_default_context) {
-        if (registered) |existing| return .{ .resolved = existing };
-    }
     if (self.program_index.decl_table == null) {
         if (registered) |existing| return .{ .resolved = existing };
         if (self.program_index.lookupInEnvironment(.type_alias, environment, name)) |tid| return .{ .resolved = tid };
@@ -4129,11 +4174,15 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         return;
     }
 
-    const name_id = self.module.types.internString(name);
+    const ir_name = if (isShadowedUserMain(self, fd, name))
+        std.fmt.allocPrint(self.alloc, "__sx_user_main_{d}", .{self.module.functions.items.len}) catch "__sx_user_main"
+    else
+        name;
+    const name_id = self.module.types.internString(ir_name);
     if (is_extern_decl and self.dedupeExternSymbol(fd, name, name_id, params.items, ret_ty, is_c_variadic)) return;
     const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
     const func = self.module.getFunctionMut(fid);
-    if (fd.extern_export == .none and !isExportedEntryName(name)) func.linkage = .internal;
+    if (fd.extern_export == .none and !isExportedEntryFunc(self, fd, name)) func.linkage = .internal;
     func.call_conv = cc;
     func.source_file = self.current_source_file;
     func.is_c_variadic = is_c_variadic;
@@ -4442,7 +4491,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     self.module.promoteStub(fid);
     func.ret = ret_ty;
     // `export` defines force external linkage + C ABI.
-    func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
+    func.linkage = if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
     // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
@@ -4622,7 +4671,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     // stay externally visible.
     // `export` defines force external linkage alongside
     // the OS-called entry points.
-    if (isExportedEntryName(name) or fd.extern_export == .export_) {
+    if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) {
         self.builder.currentFunc().linkage = .external;
     }
 

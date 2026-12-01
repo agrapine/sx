@@ -103,6 +103,12 @@ pub fn callIntRetVar(symbol: *anyopaque, fixed: usize, args: []const usize) !i64
     // Only the shapes the compiler forms are enumerated.
     // fixed_count > total is impossible.
     return switch (fixed) {
+        3 => switch (args.len) {
+            3 => @as(*const fn (usize, usize, usize, ...) callconv(.c) i64, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),
+            4 => @as(*const fn (usize, usize, usize, ...) callconv(.c) i64, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3]),
+            5 => @as(*const fn (usize, usize, usize, ...) callconv(.c) i64, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3], args[4]),
+            else => return error.TooManyArgs,
+        },
         2 => switch (args.len) {
             2 => @as(*const fn (usize, usize, ...) callconv(.c) i64, @ptrCast(@alignCast(symbol)))(args[0], args[1]),
             3 => @as(*const fn (usize, usize, ...) callconv(.c) i64, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),
@@ -125,6 +131,12 @@ pub fn callIntRetVar(symbol: *anyopaque, fixed: usize, args: []const usize) !i64
 pub fn callPtrRetVar(symbol: *anyopaque, fixed: usize, args: []const usize) !usize {
     if (args.len < fixed) return error.TooFewArgs;
     return switch (fixed) {
+        3 => switch (args.len) {
+            3 => @as(*const fn (usize, usize, usize, ...) callconv(.c) usize, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),
+            4 => @as(*const fn (usize, usize, usize, ...) callconv(.c) usize, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3]),
+            5 => @as(*const fn (usize, usize, usize, ...) callconv(.c) usize, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3], args[4]),
+            else => return error.TooManyArgs,
+        },
         2 => switch (args.len) {
             2 => @as(*const fn (usize, usize, ...) callconv(.c) usize, @ptrCast(@alignCast(symbol)))(args[0], args[1]),
             3 => @as(*const fn (usize, usize, ...) callconv(.c) usize, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),
@@ -145,6 +157,12 @@ pub fn callPtrRetVar(symbol: *anyopaque, fixed: usize, args: []const usize) !usi
 pub fn callVoidRetVar(symbol: *anyopaque, fixed: usize, args: []const usize) !void {
     if (args.len < fixed) return error.TooFewArgs;
     switch (fixed) {
+        3 => switch (args.len) {
+            3 => @as(*const fn (usize, usize, usize, ...) callconv(.c) void, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),
+            4 => @as(*const fn (usize, usize, usize, ...) callconv(.c) void, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3]),
+            5 => @as(*const fn (usize, usize, usize, ...) callconv(.c) void, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2], args[3], args[4]),
+            else => return error.TooManyArgs,
+        },
         2 => switch (args.len) {
             2 => @as(*const fn (usize, usize, ...) callconv(.c) void, @ptrCast(@alignCast(symbol)))(args[0], args[1]),
             3 => @as(*const fn (usize, usize, ...) callconv(.c) void, @ptrCast(@alignCast(symbol)))(args[0], args[1], args[2]),

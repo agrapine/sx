@@ -1,0 +1,322 @@
+// AVFoundation's player as a `MediaPlayer`, on iOS and macOS.
+//
+// `AppleMediaPlayer.open(source)` plays an `http`, `https` or `file` URL, or
+// else a file path, which a relative path takes from the working directory.
+// An `AVPlayerItemVideoOutput` gives the decoded pictures of a video as
+// BGRA pixel buffers, and vImage turns each one into the RGBA pixels of a
+// `Bitmap`, upright by the quarter turns of the transform of the video
+// track. On iOS, the first player sets the audio session to playback, so
+// the player sounds while the ring switch is silent.
+//
+// A player is the main thread's: AVFoundation completes a seek there, and
+// the state that `mediaState` gives follows the run loop of the main thread.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/std/slice.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/ffi/avfaudio.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/media.sx";
+
+@framework "AVFoundation";
+@framework "CoreMedia";
+@framework "CoreVideo";
+@framework "Accelerate";
+
+// A time of CoreMedia: `value / timescale` seconds where `flags` mark it
+// numeric.
+CMTime :: struct {
+    value: i64;
+    timescale: i32;
+    flags: u32;
+    epoch: i64;
+}
+
+// The flags of a numeric time: valid, and none of the infinities or the
+// indefinite.
+private CM_TIME_NUMERIC_MASK :u32: 0x1d;
+private CM_TIME_VALID :u32: 1;
+
+CMTimeMakeWithSeconds :: (seconds: f64, preferredTimescale: i32) -> CMTime extern;
+CMTimeGetSeconds :: (t: CMTime) -> f64 extern;
+kCMTimeZero : CMTime extern;
+
+// The seconds of `t`; null for a time that is not a number of seconds.
+private cmSeconds :: (t: CMTime) -> ?f64 {
+    if (t.flags & CM_TIME_NUMERIC_MASK) != CM_TIME_VALID { return null; }
+    CMTimeGetSeconds(t)
+}
+
+// The timescale a seek asks for its target in.
+private SEEK_TIMESCALE :i32: 90000;
+
+CVPixelBufferLockBaseAddress   :: (buffer: *void, flags: u64) -> i32 extern;
+CVPixelBufferUnlockBaseAddress :: (buffer: *void, flags: u64) -> i32 extern;
+CVPixelBufferGetBaseAddress    :: (buffer: *void) -> *void extern;
+CVPixelBufferGetBytesPerRow    :: (buffer: *void) -> u64 extern;
+CVPixelBufferGetWidth          :: (buffer: *void) -> u64 extern;
+CVPixelBufferGetHeight         :: (buffer: *void) -> u64 extern;
+CVBufferRelease                :: (buffer: *void) extern;
+kCVPixelBufferPixelFormatTypeKey : *void extern;
+
+private CV_PIXEL_FORMAT_32BGRA :u32: 0x42475241;  // 'BGRA'
+private CV_LOCK_READ_ONLY :u64: 1;
+
+vImage_Buffer :: struct {
+    data: *void;
+    height: u64;
+    width: u64;
+    rowBytes: u64;
+}
+
+vImagePermuteChannels_ARGB8888 :: (src: *vImage_Buffer, dest: *vImage_Buffer, permuteMap: *[4]u8, flags: u32) -> i64 extern;
+vImageRotate90_ARGB8888 :: (src: *vImage_Buffer, dest: *vImage_Buffer, rotationConstant: u8, backColor: *[4]u8, flags: u32) -> i64 extern;
+
+// The channel of a BGRA pixel that each channel of an RGBA pixel takes.
+private BGRA_TO_RGBA : [4]u8 : .[2, 1, 0, 3];
+
+// AVPlayerItemStatus and AVPlayerTimeControlStatus.
+private AV_ITEM_READY :: 1;
+private AV_ITEM_FAILED :: 2;
+private AV_TIME_CONTROL_PAUSED :: 0;
+private AV_TIME_CONTROL_WAITING :: 1;
+
+AVMediaTypeVideo : *NSString extern;
+
+AVAssetTrack :: @ObjcClass("AVAssetTrack", extends = NSObject) extern {
+    mediaType          :: (self: *Self) -> *NSString;
+    // How the frames of the track turn to show.
+    preferredTransform :: (self: *Self) -> CGAffineTransform;
+}
+
+AVPlayerItemTrack :: @ObjcClass("AVPlayerItemTrack", extends = NSObject) extern {
+    assetTrack :: (self: *Self) -> ?*AVAssetTrack;
+}
+
+AVPlayerItem :: @ObjcClass("AVPlayerItem", extends = NSObject) extern {
+    playerItemWithURL  :: (url: *NSURL) -> *AVPlayerItem;
+    status             :: (self: *Self) -> i64;
+    duration           :: (self: *Self) -> CMTime;
+    // The size of the picture as it shows: the frames of a video track,
+    // turned by its transform. Zero for a source with no video.
+    presentationSize   :: (self: *Self) -> CGSize;
+    // The AVPlayerItemTracks of a ready item.
+    tracks             :: (self: *Self) -> *NSArray;
+    addOutput          :: (self: *Self, output: *AVPlayerItemVideoOutput);
+    removeOutput       :: (self: *Self, output: *AVPlayerItemVideoOutput);
+    // Completes each seek that is not done, before it returns.
+    cancelPendingSeeks :: (self: *Self);
+}
+
+AVPlayer :: @ObjcClass("AVPlayer", extends = NSObject) extern {
+    playerWithPlayerItem :: (item: *AVPlayerItem) -> *AVPlayer;
+    play                 :: (self: *Self);
+    pause                :: (self: *Self);
+    timeControlStatus    :: (self: *Self) -> i64;
+    currentTime          :: (self: *Self) -> CMTime;
+    // A seek that a later one overtakes completes, with `finished` NO, as
+    // the later one starts.
+    seekToTime_toleranceBefore_toleranceAfter_completionHandler :: (self: *Self, time: CMTime, before: CMTime, after: CMTime, done: *Block);
+    isMuted              :: (self: *Self) -> BOOL;
+    setMuted             :: (self: *Self, muted: BOOL);
+}
+
+AVPlayerItemVideoOutput :: @ObjcClass("AVPlayerItemVideoOutput", extends = NSObject) extern {
+    alloc :: () -> *AVPlayerItemVideoOutput;
+    initWithPixelBufferAttributes :: (self: *Self, attributes: *NSDictionary) -> *AVPlayerItemVideoOutput;
+    // The time of the item that shows at `hostTime`, a time of
+    // CACurrentMediaTime.
+    itemTimeForHostTime :: (self: *Self, hostTime: f64) -> CMTime;
+    hasNewPixelBufferForItemTime :: (self: *Self, time: CMTime) -> BOOL;
+    // A retained pixel buffer; nil where the output has none for `time`.
+    copyPixelBufferForItemTime_itemTimeForDisplay :: (self: *Self, time: CMTime, shown: ?*CMTime) -> ?*void;
+}
+
+inline if @host.os == .ios {
+    private gSessionSet : bool = false;
+
+    private playThroughSession :: () {
+        if gSessionSet { return; }
+        session := AVAudioSession.sharedInstance();
+        session.setCategory_error(AVAudioSessionCategoryPlayback, null);
+        session.setActive_error(1, null);
+        gSessionSet = true;
+    }
+}
+
+AppleMediaPlayer :: struct {
+    player: *AVPlayer;
+    item: *AVPlayerItem;
+    output: *AVPlayerItemVideoOutput;
+    // The latest picture of the output: null until the first.
+    frame: ?*Bitmap = null;
+    // The quarter turns clockwise that make a frame upright, which the
+    // first picture reads.
+    turns: i64 = 0;
+    // The seeks that are not done, and where the latest goes while one is
+    // not done.
+    seeks: i64 = 0;
+    seekTarget: ?f64 = null;
+    alloc: Allocator;
+
+    // Null for a source that is no URL.
+    open :: (source: string) -> ?*AppleMediaPlayer {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        url := mediaUrl(source) ?? return null;
+        inline if @host.os == .ios { playThroughSession(); }
+        item := AVPlayerItem.playerItemWithURL(url).retain();
+        format := NSNumber.numberWithUnsignedInt(CV_PIXEL_FORMAT_32BGRA);
+        output := AVPlayerItemVideoOutput.alloc().initWithPixelBufferAttributes(NSDictionary.dictionaryWithObject_forKey(format, kCVPixelBufferPixelFormatTypeKey));
+        item.addOutput(output);
+        player := AVPlayer.playerWithPlayerItem(item).retain();
+        mem.make(context.allocator, AppleMediaPlayer{ player = player, item = item, output = output, alloc = context.allocator })
+    }
+
+    // Stops the player and frees it with its picture.
+    close :: (self: *AppleMediaPlayer) {
+        self.player.pause();
+        self.item.cancelPendingSeeks();
+        self.item.removeOutput(self.output);
+        self.output.release();
+        self.player.release();
+        self.item.release();
+        if f := self.frame {
+            mem.free(self.alloc, f.pixels);
+            mem.free(self.alloc, f);
+        }
+        mem.free(self.alloc, self);
+    }
+
+    seekDone :: (self: *AppleMediaPlayer) {
+        self.seeks -= 1;
+        if self.seeks == 0 { self.seekTarget = null; }
+    }
+
+    // Copies the pixels of `buffer` into the picture, upright, which takes a
+    // new id. A turn writes the picture, and the channels then change in
+    // place.
+    take :: (self: *AppleMediaPlayer, buffer: *void) {
+        CVPixelBufferLockBaseAddress(buffer, CV_LOCK_READ_ONLY);
+        defer CVPixelBufferUnlockBaseAddress(buffer, CV_LOCK_READ_ONLY);
+        if self.frame == null { self.turns = quarterTurns(self.item); }
+        w := CVPixelBufferGetWidth(buffer).(i64);
+        h := CVPixelBufferGetHeight(buffer).(i64);
+        if self.turns % 2 == 1 {
+            w = CVPixelBufferGetHeight(buffer).(i64);
+            h = CVPixelBufferGetWidth(buffer).(i64);
+        }
+        f := self.frame ?? {
+            made := mem.make(self.alloc, Bitmap{ id = 0, width = w, height = h, pixels = mem.alloc(self.alloc, u8, w * h * 4) });
+            self.frame = made;
+            made
+        };
+        if f.width != w or f.height != h {
+            mem.free(self.alloc, f.pixels);
+            f.pixels = mem.alloc(self.alloc, u8, w * h * 4);
+            f.width = w;
+            f.height = h;
+        }
+        src := vImage_Buffer{ data = CVPixelBufferGetBaseAddress(buffer), height = CVPixelBufferGetHeight(buffer), width = CVPixelBufferGetWidth(buffer), rowBytes = CVPixelBufferGetBytesPerRow(buffer) };
+        dst := vImage_Buffer{ data = f.pixels.ptr, height = h.(u64), width = w.(u64), rowBytes = (w * 4).(u64) };
+        channels := BGRA_TO_RGBA;
+        if self.turns == 0 {
+            vImagePermuteChannels_ARGB8888(*src, *dst, *channels, 0);
+        } else {
+            black : [4]u8 = .[0, 0, 0, 0];
+            vImageRotate90_ARGB8888(*src, *dst, VIMAGE_ROTATE_CLOCKWISE[self.turns], *black, 0);
+            vImagePermuteChannels_ARGB8888(*dst, *dst, *channels, 0);
+        }
+        f.id = nextBitmapId();
+    }
+}
+
+// vImage's rotation constant of each count of quarter turns clockwise.
+private VIMAGE_ROTATE_CLOCKWISE : [4]u8 : .[0, 3, 2, 1];
+
+// The quarter turns clockwise of the transform of the video track of
+// `item`: 0 for an item with no video.
+private quarterTurns :: (item: *AVPlayerItem) -> i64 {
+    tracks := item.tracks();
+    for i in 0..tracks.count().(i64) {
+        track := tracks.objectAtIndex(i.(u64)).(*AVPlayerItemTrack).assetTrack() ?? continue;
+        if track.mediaType().isEqual(AVMediaTypeVideo) == 0 { continue; }
+        m := track.preferredTransform();
+        return (math.round(math.atan2(m.b, m.a) / (math.PI * 0.5)).(i64) + 4) % 4;
+    }
+    0
+}
+
+// The URL of `source`: the URL it is, or the file URL of the path it is.
+private mediaUrl :: (source: string) -> ?*NSURL {
+    if slice.startsWith(source, "http://") or slice.startsWith(source, "https://") or slice.startsWith(source, "file://") {
+        return NSURL.URLWithString(nsstring(source));
+    }
+    NSURL.fileURLWithPath(nsstring(source))
+}
+
+impl MediaPlayer for AppleMediaPlayer {
+    mediaState :: (self: *AppleMediaPlayer) -> MediaState {
+        status := self.item.status();
+        if status == AV_ITEM_FAILED { return .{ phase = .failed }; }
+        if status != AV_ITEM_READY { return .{}; }
+        time := self.seekTarget ?? cmSeconds(self.player.currentTime()) ?? 0.0;
+        duration := cmSeconds(self.item.duration());
+        control := self.player.timeControlStatus();
+        playing := control != AV_TIME_CONTROL_PAUSED;
+        ended := false;
+        if d := duration { ended = !playing and time >= d; }
+        size := self.item.presentationSize();
+        video : ?Size = null;
+        if size.width > 0.0 and size.height > 0.0 { video = Size{ width = size.width.(f32), height = size.height.(f32) }; }
+        MediaState{
+            phase = .ready,
+            time = time,
+            duration = duration,
+            playing = playing,
+            waiting = control == AV_TIME_CONTROL_WAITING,
+            ended = ended,
+            muted = self.player.isMuted() != 0,
+            videoSize = video,
+        }
+    }
+
+    play :: (self: *AppleMediaPlayer) {
+        if self.mediaState().ended { self.seek(0.0); }
+        self.player.play();
+    }
+
+    pause :: (self: *AppleMediaPlayer) {
+        self.player.pause();
+    }
+
+    seek :: (self: *AppleMediaPlayer, seconds: f64) {
+        to := math.max(seconds, 0.0);
+        if d := cmSeconds(self.item.duration()) { to = math.min(to, d); }
+        self.seeks += 1;
+        self.seekTarget = to;
+        me := self;
+        done := blockCreate(|finished: BOOL|_{ me } { me.seekDone(); });
+        self.player.seekToTime_toleranceBefore_toleranceAfter_completionHandler(CMTimeMakeWithSeconds(to, SEEK_TIMESCALE), kCMTimeZero, kCMTimeZero, done);
+        blockRelease(done);
+    }
+
+    setMuted :: (self: *AppleMediaPlayer, muted: bool) {
+        self.player.setMuted(if muted then 1 else 0);
+    }
+
+    videoFrame :: (self: *AppleMediaPlayer) -> ?*Bitmap {
+        at := self.output.itemTimeForHostTime(CACurrentMediaTime());
+        if self.output.hasNewPixelBufferForItemTime(at) != 0 {
+            if buffer := self.output.copyPixelBufferForItemTime_itemTimeForDisplay(at, null) {
+                self.take(buffer);
+                CVBufferRelease(buffer);
+            }
+        }
+        self.frame
+    }
+}

@@ -1,209 +1,862 @@
+// The typed layer over the `Io` protocol, after Zig 0.17.1 `std.Io`, and the
+// implementations that std ships.
+//
+// Each function of this layer reads `context.io`, as the functions of `mem`
+// read `context.allocator`. A task that `async` or `concurrent` starts
+// inherits the context of its caller.
 io :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/fmt.sx";
     @import "modules/std/atomic.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/c.sx";
-    @import "modules/std/time.sx";
-    @import "modules/std/posix.sx";
-    @import "modules/std/socket.sx";
     @import "modules/std/trace.sx";
+    @import "modules/std/time.sx";
+    // The implementations are POSIX code: a program for Windows has no
+    // `context.io`.
+    inline if @host.os != .windows {
+        private th :: @import "modules/std/threaded.sx";
+        private ev :: @import "modules/std/evented.sx";
 
-    // Runs each task inline to completion, so its futures are born `.ready`.
-    // Each wait blocks the thread. A task records its error return trace in a
-    // ring of its own, apart from the trace of its caller.
-    CBlocking :: struct {}
+        // A task is a pool thread, and a wait is a blocking syscall in a cancel
+        // region.
+        Threaded :: th.threaded.Threaded;
+        // A task is a fiber of a scheduler core. Its `backend` names the loop of
+        // each thread: io_uring and epoll on Linux, kqueue on Apple targets and
+        // the BSDs. Where it names none, Linux takes io_uring, and epoll where
+        // the kernel refuses io_uring.
+        Evented :: ev.evented.Core;
 
-    // The default context borrows this global's storage.
-    cBlocking : CBlocking = .{};
+        // The scheduler core with the loop of each thread fixed to the backend
+        // of index `B` (`uring`, `epoll`, `kqueue`). `setup` fails where the
+        // target has no such loop.
+        Backed :: struct ($B: i64) {
+            // The threads beyond the calling thread. Null: the CPU count minus 1.
+            threadLimit: ?i64 = null;
+            mode: ev.evented.Mode = .pinned;
+            guardPages: bool = true;
+            syncLimit: ?i64 = null;
+            allocator: Allocator = mem.cAllocator;
+            core: ev.evented.Core = .{};
 
-    @context.extend io: Io = cBlocking;
-
-    impl Io for CBlocking {
-        spawnRaw :: (self: *CBlocking, entry: *void, arg: *void, opts: SpawnOpts) -> *void {
-            entryFn := @reinterpret((*void) -> void, entry);
-            ring : trace.Ring = .{};
-            outer := trace.swap(*ring);
-            entryFn(arg);
-            trace.swap(outer);
-            return null;
-        }
-        // Never parks: with no scheduler, nothing would wake the caller.
-        suspendRaw :: (self: *CBlocking, park: *ParkToken) -> !IoErr.Canceled {
-            return;
-        }
-        parkRaw :: (self: *CBlocking, park: *ParkToken) {}
-        ready :: (self: *CBlocking, park: ParkToken) {}
-        yield :: (self: *CBlocking) {}
-        poll :: (self: *CBlocking, deadlineNs: i64) -> i64 { return 0; }
-        nowNs :: (self: *CBlocking) -> i64 { return time.monoNs(); }
-        waitFd :: (self: *CBlocking, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
-            events := if want == .read then socket.POLLIN else socket.POLLOUT;
-            pfd : socket.PollFd = .{ fd = fd, events = events };
-            if !pollUntil(*pfd, deadlineNs) { return .timedOut; }
-            return .ready;
-        }
-        waitFdOrWake :: (self: *CBlocking, fd: i32, wants: FdWants, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-            events : i16 = 0;
-            if wants.read { events |= socket.POLLIN; }
-            if wants.write { events |= socket.POLLOUT; }
-            pfd : socket.PollFd = .{ fd = fd, events = events };
-            if !pollUntil(*pfd, deadlineNs) { return .timedOut; }
-            return .ready;
-        }
-        sleepUntil :: (self: *CBlocking, deadlineNs: i64) -> !IoErr.Canceled {
-            none : socket.PollFd = .{ fd = -1 };
-            pollUntil(*none, deadlineNs);
-        }
-        armTimer :: (self: *CBlocking, deadlineNs: i64, park: ParkToken) -> TimerToken {
-            return .{};
-        }
-        cancelTimer :: (self: *CBlocking, timer: TimerToken) {}
-        currentPark :: (self: *CBlocking) -> ParkToken {
-            return .{ handle = null };
-        }
-    }
-
-    // Polls `pfd` until it reports an event, true, or until the clock of
-    // `time.monoNs` reaches `deadlineNs`, false. The wait of poll(2) is the
-    // time left in whole milliseconds, rounded up. A poll that ends before
-    // the deadline, as at a caught signal, goes on for the time left. A
-    // descriptor of -1 never reports one.
-    private pollUntil :: (pfd: *socket.PollFd, deadlineNs: ?i64) -> bool {
-        while true {
-            wait : i32 = -1;
-            if d := deadlineNs {
-                left := d - time.monoNs();
-                if left <= 0 { return false; }
-                ms := (left + 999999) / 1000000;
-                wait = if ms > 2147483647 then 2147483647 else ms.(i32);
+            // Makes the calling code the first fiber of the core.
+            setup :: (self: *Backed(B)) -> !IoErr.Failed {
+                self.core = .{ threadLimit = self.threadLimit, mode = self.mode, guardPages = self.guardPages, backend = backendAt(B), syncLimit = self.syncLimit, allocator = self.allocator };
+                try self.core.setup();
             }
-            pfd.revents = 0;
-            n := socket.poll(pfd, 1, wait);
-            if n > 0 { return true; }
-            if n < 0 and socket.errno() != posix.EINTR { return true; }
+
+            deinit :: (self: *Backed(B)) { self.core.deinit(); }
+
+            futexWait :: (self: *Backed(B), ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled { try self.core.futexWait(ptr, expected, timeout); }
+            futexWake :: (self: *Backed(B), ptr: *u32, maxWaiters: u32) { self.core.futexWake(ptr, maxWaiters); }
+            async :: (self: *Backed(B), result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void { return self.core.async(result, ctx, start); }
+            concurrent :: (self: *Backed(B), resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) { return try self.core.concurrent(resultLen, ctx, start); }
+            await :: (self: *Backed(B), task: *void, result: []u8) { self.core.await(task, result); }
+            cancel :: (self: *Backed(B), task: *void, result: []u8) { self.core.cancel(task, result); }
+            sleep :: (self: *Backed(B), timeout: Timeout) -> !IoErr.Canceled { try self.core.sleep(timeout); }
+            groupAsync :: (self: *Backed(B), g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) { self.core.groupAsync(g, ctx, start); }
+            groupConcurrent :: (self: *Backed(B), g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable { try self.core.groupConcurrent(g, ctx, start); }
+            groupAwait :: (self: *Backed(B), g: *TaskGroup, token: *void) -> !IoErr.Canceled { try self.core.groupAwait(g, token); }
+            groupCancel :: (self: *Backed(B), g: *TaskGroup, token: *void) { self.core.groupCancel(g, token); }
+            recancel :: (self: *Backed(B)) { self.core.recancel(); }
+            swapCancelProtection :: (self: *Backed(B), new: CancelProtection) -> CancelProtection { return self.core.swapCancelProtection(new); }
+            checkCancel :: (self: *Backed(B)) -> !IoErr.Canceled { try self.core.checkCancel(); }
+            futexWaitUncancelable :: (self: *Backed(B), ptr: *u32, expected: u32) { self.core.futexWaitUncancelable(ptr, expected); }
+            crashHandler :: (self: *Backed(B)) { self.core.crashHandler(); }
+            now :: (self: *Backed(B), clock: Clock) -> Timestamp { return self.core.now(clock); }
+            clockResolution :: (self: *Backed(B), clock: Clock) -> Duration { return self.core.clockResolution(clock); }
+            random :: (self: *Backed(B), buffer: []u8) { self.core.random(buffer); }
+            randomSecure :: (self: *Backed(B), buffer: []u8) { self.core.randomSecure(buffer); }
+            dirCreateDir :: (self: *Backed(B), dir: i64, path: string, permissions: u32) -> !OpErr { try self.core.dirCreateDir(dir, path, permissions); }
+            dirCreateDirPath :: (self: *Backed(B), dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr) { return try self.core.dirCreateDirPath(dir, path, permissions); }
+            dirCreateDirPathOpen :: (self: *Backed(B), dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr) { return try self.core.dirCreateDirPathOpen(dir, path, permissions, options); }
+            dirOpenDir :: (self: *Backed(B), dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr) { return try self.core.dirOpenDir(dir, path, options); }
+            dirStat :: (self: *Backed(B), dir: i64) -> (FileStat, !OpErr) { return try self.core.dirStat(dir); }
+            dirStatFile :: (self: *Backed(B), dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) { return try self.core.dirStatFile(dir, path, options); }
+            dirAccess :: (self: *Backed(B), dir: i64, path: string, options: AccessOptions) -> !OpErr { try self.core.dirAccess(dir, path, options); }
+            dirCreateFile :: (self: *Backed(B), dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr) { return try self.core.dirCreateFile(dir, path, options); }
+            dirCreateFileAtomic :: (self: *Backed(B), dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) { return try self.core.dirCreateFileAtomic(dir, path, options); }
+            dirOpenFile :: (self: *Backed(B), dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr) { return try self.core.dirOpenFile(dir, path, options); }
+            dirClose :: (self: *Backed(B), dirs: []i64) { self.core.dirClose(dirs); }
+            dirRead :: (self: *Backed(B), reader: *DirReader, entries: []DirEntry) -> (i64, !OpErr) { return try self.core.dirRead(reader, entries); }
+            dirRealPath :: (self: *Backed(B), dir: i64, out: []u8) -> (i64, !OpErr) { return try self.core.dirRealPath(dir, out); }
+            dirRealPathFile :: (self: *Backed(B), dir: i64, path: string, out: []u8) -> (i64, !OpErr) { return try self.core.dirRealPathFile(dir, path, out); }
+            dirDeleteFile :: (self: *Backed(B), dir: i64, path: string) -> !OpErr { try self.core.dirDeleteFile(dir, path); }
+            dirDeleteDir :: (self: *Backed(B), dir: i64, path: string) -> !OpErr { try self.core.dirDeleteDir(dir, path); }
+            dirRename :: (self: *Backed(B), oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr { try self.core.dirRename(oldDir, oldPath, newDir, newPath); }
+            dirRenamePreserve :: (self: *Backed(B), oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr { try self.core.dirRenamePreserve(oldDir, oldPath, newDir, newPath); }
+            dirSymLink :: (self: *Backed(B), dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr { try self.core.dirSymLink(dir, target, path, flags); }
+            dirReadLink :: (self: *Backed(B), dir: i64, path: string, out: []u8) -> (i64, !OpErr) { return try self.core.dirReadLink(dir, path, out); }
+            dirSetOwner :: (self: *Backed(B), dir: i64, uid: ?u32, gid: ?u32) -> !OpErr { try self.core.dirSetOwner(dir, uid, gid); }
+            dirSetFileOwner :: (self: *Backed(B), dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr { try self.core.dirSetFileOwner(dir, path, uid, gid, options); }
+            dirSetPermissions :: (self: *Backed(B), dir: i64, permissions: u32) -> !OpErr { try self.core.dirSetPermissions(dir, permissions); }
+            dirSetFilePermissions :: (self: *Backed(B), dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr { try self.core.dirSetFilePermissions(dir, path, permissions, options); }
+            dirSetTimestamps :: (self: *Backed(B), dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr { try self.core.dirSetTimestamps(dir, path, options); }
+            dirHardLink :: (self: *Backed(B), oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr { try self.core.dirHardLink(oldDir, oldPath, newDir, newPath, options); }
+            fileStat :: (self: *Backed(B), file: i64) -> (FileStat, !OpErr) { return try self.core.fileStat(file); }
+            fileLength :: (self: *Backed(B), file: i64) -> (i64, !OpErr) { return try self.core.fileLength(file); }
+            fileClose :: (self: *Backed(B), files: []i64) { self.core.fileClose(files); }
+            fileWritePositional :: (self: *Backed(B), file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !OpErr) { return try self.core.fileWritePositional(file, header, data, splat, offset); }
+            fileWriteFileStreaming :: (self: *Backed(B), file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) { return try self.core.fileWriteFileStreaming(file, header, reader, limit); }
+            fileWriteFilePositional :: (self: *Backed(B), file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !OpErr) { return try self.core.fileWriteFilePositional(file, header, reader, limit, offset); }
+            fileReadPositional :: (self: *Backed(B), file: i64, data: [][]u8, offset: i64) -> (i64, !OpErr) { return try self.core.fileReadPositional(file, data, offset); }
+            fileSeekBy :: (self: *Backed(B), file: i64, offset: i64) -> !OpErr { try self.core.fileSeekBy(file, offset); }
+            fileSeekTo :: (self: *Backed(B), file: i64, offset: i64) -> !OpErr { try self.core.fileSeekTo(file, offset); }
+            fileSync :: (self: *Backed(B), file: i64) -> !OpErr { try self.core.fileSync(file); }
+            fileIsTty :: (self: *Backed(B), file: i64) -> (bool, !OpErr.Canceled) { return try self.core.fileIsTty(file); }
+            fileEnableAnsiEscapeCodes :: (self: *Backed(B), file: i64) -> !OpErr { try self.core.fileEnableAnsiEscapeCodes(file); }
+            fileSupportsAnsiEscapeCodes :: (self: *Backed(B), file: i64) -> (bool, !OpErr.Canceled) { return try self.core.fileSupportsAnsiEscapeCodes(file); }
+            fileSetLength :: (self: *Backed(B), file: i64, length: i64) -> !OpErr { try self.core.fileSetLength(file, length); }
+            fileSetOwner :: (self: *Backed(B), file: i64, uid: ?u32, gid: ?u32) -> !OpErr { try self.core.fileSetOwner(file, uid, gid); }
+            fileSetPermissions :: (self: *Backed(B), file: i64, permissions: u32) -> !OpErr { try self.core.fileSetPermissions(file, permissions); }
+            fileSetTimestamps :: (self: *Backed(B), file: i64, options: SetTimestampsOptions) -> !OpErr { try self.core.fileSetTimestamps(file, options); }
+            fileLock :: (self: *Backed(B), file: i64, lock: FileLock) -> !OpErr { try self.core.fileLock(file, lock); }
+            fileTryLock :: (self: *Backed(B), file: i64, lock: FileLock) -> (bool, !OpErr) { return try self.core.fileTryLock(file, lock); }
+            fileUnlock :: (self: *Backed(B), file: i64) { self.core.fileUnlock(file); }
+            fileDowngradeLock :: (self: *Backed(B), file: i64) -> !OpErr { try self.core.fileDowngradeLock(file); }
+            fileRealPath :: (self: *Backed(B), file: i64, out: []u8) -> (i64, !OpErr) { return try self.core.fileRealPath(file, out); }
+            fileHardLink :: (self: *Backed(B), file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr { try self.core.fileHardLink(file, dir, path, options); }
+            operate :: (self: *Backed(B), op: Operation) -> (i64, !OpErr) { return try self.core.operate(op); }
+            batchAwaitAsync :: (self: *Backed(B), b: *Batch) -> !IoErr.Canceled { try self.core.batchAwaitAsync(b); }
+            batchAwaitConcurrent :: (self: *Backed(B), b: *Batch, timeout: Timeout) -> !BatchErr { try self.core.batchAwaitConcurrent(b, timeout); }
+            batchCancel :: (self: *Backed(B), b: *Batch) { self.core.batchCancel(b); }
+            fileMemoryMapCreate :: (self: *Backed(B), file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr) { return try self.core.fileMemoryMapCreate(file, options); }
+            fileMemoryMapDestroy :: (self: *Backed(B), map: *MemoryMap) { self.core.fileMemoryMapDestroy(map); }
+            fileMemoryMapSetLength :: (self: *Backed(B), map: *MemoryMap, length: i64) -> !OpErr { try self.core.fileMemoryMapSetLength(map, length); }
+            fileMemoryMapRead :: (self: *Backed(B), map: *MemoryMap) -> !OpErr { try self.core.fileMemoryMapRead(map); }
+            fileMemoryMapWrite :: (self: *Backed(B), map: *MemoryMap) -> !OpErr { try self.core.fileMemoryMapWrite(map); }
+            processExecutableOpen :: (self: *Backed(B), options: OpenFileOptions) -> (i64, !OpErr) { return try self.core.processExecutableOpen(options); }
+            processExecutablePath :: (self: *Backed(B), out: []u8) -> (i64, !OpErr) { return try self.core.processExecutablePath(out); }
+            lockStderr :: (self: *Backed(B), mode: ?TerminalMode) -> (LockedStderr, !IoErr.Canceled) { return try self.core.lockStderr(mode); }
+            tryLockStderr :: (self: *Backed(B), mode: ?TerminalMode) -> (?LockedStderr, !IoErr.Canceled) { return try self.core.tryLockStderr(mode); }
+            unlockStderr :: (self: *Backed(B)) { self.core.unlockStderr(); }
+            processCurrentPath :: (self: *Backed(B), out: []u8) -> (i64, !OpErr) { return try self.core.processCurrentPath(out); }
+            processSetCurrentDir :: (self: *Backed(B), dir: i64) -> !OpErr { try self.core.processSetCurrentDir(dir); }
+            processSetCurrentPath :: (self: *Backed(B), path: string) -> !OpErr { try self.core.processSetCurrentPath(path); }
+            processReplace :: (self: *Backed(B), options: ReplaceOptions) -> !ProcErr { try self.core.processReplace(options); }
+            processSpawn :: (self: *Backed(B), options: SpawnOptions) -> (ChildProcess, !ProcErr) { return try self.core.processSpawn(options); }
+            childWait :: (self: *Backed(B), child: *ChildProcess) -> (ChildTerm, !ProcErr) { return try self.core.childWait(child); }
+            childKill :: (self: *Backed(B), child: *ChildProcess) { self.core.childKill(child); }
+            progressParentFile :: (self: *Backed(B)) -> (i64, !InheritErr) { return try self.core.progressParentFile(); }
+            inheritParentDir :: (self: *Backed(B), handle: i64) -> (i64, !InheritErr) { return try self.core.inheritParentDir(handle); }
+            inheritParentFile :: (self: *Backed(B), handle: i64) -> (i64, !InheritErr) { return try self.core.inheritParentFile(handle); }
+            netListenIp :: (self: *Backed(B), address: *NetAddress, options: ListenOptions) -> (NetSocket, !OpErr) { return try self.core.netListenIp(address, options); }
+            netAccept :: (self: *Backed(B), server: i64) -> (NetSocket, !OpErr) { return try self.core.netAccept(server); }
+            netBindIp :: (self: *Backed(B), address: *NetAddress, options: BindOptions) -> (NetSocket, !OpErr) { return try self.core.netBindIp(address, options); }
+            netConnectIp :: (self: *Backed(B), address: *NetAddress, options: ConnectOptions) -> (NetSocket, !OpErr) { return try self.core.netConnectIp(address, options); }
+            netListenUnix :: (self: *Backed(B), address: *NetAddress, options: UnixListenOptions) -> (i64, !OpErr) { return try self.core.netListenUnix(address, options); }
+            netConnectUnix :: (self: *Backed(B), address: *NetAddress) -> (i64, !OpErr) { return try self.core.netConnectUnix(address); }
+            netSocketCreatePair :: (self: *Backed(B), options: CreatePairOptions) -> ([2]i64, !OpErr) { return try self.core.netSocketCreatePair(options); }
+            netWriteFile :: (self: *Backed(B), handle: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) { return try self.core.netWriteFile(handle, header, reader, limit); }
+            netClose :: (self: *Backed(B), sockets: []i64) { self.core.netClose(sockets); }
+            netShutdown :: (self: *Backed(B), handle: i64, how: ShutdownHow) -> !OpErr { try self.core.netShutdown(handle, how); }
+            netInterfaceNameResolve :: (self: *Backed(B), name: *InterfaceName) -> (NetInterface, !OpErr) { return try self.core.netInterfaceNameResolve(name); }
+            netInterfaceName :: (self: *Backed(B), iface: NetInterface) -> (InterfaceName, !OpErr) { return try self.core.netInterfaceName(iface); }
+            netLookup :: (self: *Backed(B), host: string, results: *void, options: LookupOptions) -> !OpErr { try self.core.netLookup(host, results, options); }
+            waitFd :: (self: *Backed(B), fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) { return try self.core.waitFd(fd, want, deadlineNs); }
+            waitFdOrWake :: (self: *Backed(B), fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) { return try self.core.waitFdOrWake(fd, wants, word, expected, deadlineNs); }
         }
-        return false;
+
+        private backendAt :: (i: i64) -> ev.evented.Backend {
+            if i == 0 { return .uring; }
+            if i == 1 { return .epoll; }
+            return .kqueue;
+        }
+
+        // Linux: each thread waits on an io_uring, and file, directory and
+        // process work are ring operations. It needs Linux 6.7 or later;
+        // `setup` fails on an older kernel, and `io.Evented` then uses epoll.
+        Uring :: Backed(0);
+        // Linux: each thread waits on an epoll, for kernels and sandboxes that
+        // refuse io_uring.
+        Epoll :: Backed(1);
+        // Apple targets and the BSDs: each thread waits on a kqueue.
+        Kqueue :: Backed(2);
+
+        impl Io for th.threaded.Threaded {}
+        impl Io for ev.evented.Core {}
+        impl Io for Uring {}
+        impl Io for Epoll {}
+        impl Io for Kqueue {}
+
+        // The default `context.io`. It starts no thread and installs no signal
+        // handler before its first pool task.
+        threaded : Threaded = .{};
+
+        @context.extend io: Io = threaded;
+
+        // The pool of `blocking`. It starts no thread before the first call.
+        private blockingPool : Threaded = .{};
     }
 
-    // The worker sets the outcome once: `.canceled` is an error the worker
-    // raised after a `cancel`.
-    FutureState :: enum { pending; ready; failed; canceled; }
-
-    // The worker and the awaiter both own the Future; `futRelease` frees it
-    // through `alloc` once `workerDone` and `consumed` are both set. A future
-    // that is never awaited is never freed.
-    Future :: struct ($R: Type, $E: Type) {
-        value: R;
-        state: FutureState = .pending;
-        err: E;
-        park: ParkToken;
-        task: *void = null;
-        canceled: atomic.Atomic(bool);
-        alloc: Allocator;
-        workerDone: bool = false;
-        consumed: bool = false;
-        // The return trace of the error the worker raised, for `await` to
-        // push again before it raises that error.
+    // The value of a task, or the error it raised and the return trace of
+    // that error.
+    FutureResult :: struct ($R: Type, $E: Type) {
+        value: R = ---;
+        err: E = ---;
+        failed: bool = false;
         returnTrace: trace.Ring;
     }
 
-    // `spawnRaw`'s argument. `run` captures the worker by value, so
-    // `workerEnv` keeps the worker's env reachable for freeing.
-    ThunkBox :: struct { run: Closure() -> void; workerEnv: *void = null; alloc: Allocator; }
+    // A task that `async` or `concurrent` started. A run inline leaves no
+    // task: the outcome is in the value. `await` or `cancel` it before the
+    // scope of the data that it reads ends.
+    Future :: struct ($R: Type, $E: Type) {
+        task: *void = null;
+        out: FutureResult(R, E);
 
-    // The one entry `spawnRaw` receives for every `async` instantiation.
-    sxRunBoxedClosure :: (arg: *void) {
-        b : *ThunkBox = arg.(*ThunkBox);
-        b.run();
-        a := b.alloc;
-        runEnv := b.run.env;
-        workerEnv := b.workerEnv;
-        a.deallocBytes(runEnv);
-        a.deallocBytes(workerEnv);
-        a.deallocBytes(b);
-    }
+        // Waits until the task returned, and gives its value or the error it
+        // raised. A second call gives the same outcome.
+        await :: (self: *Future(R, E)) -> (R, !E) {
+            if self.task != null {
+                context.io.await(self.task, bytesOf(*self.out));
+                self.task = null;
+            }
+            return self.outcome();
+        }
 
-    futRelease :: ufcs (f: *Future($R, $E)) {
-        if f.workerDone and f.consumed {
-            f.alloc.deallocBytes(f);
+        // Requests the cancel of the task, then awaits it.
+        cancel :: (self: *Future(R, E)) -> (R, !E) {
+            if self.task != null {
+                context.io.cancel(self.task, bytesOf(*self.out));
+                self.task = null;
+            }
+            return self.outcome();
+        }
+
+        outcome :: (self: *Future(R, E)) -> (R, !E) {
+            if self.out.failed {
+                trace.replay(*self.out.returnTrace);
+                raise self.out.err;
+            }
+            return self.out.value;
         }
     }
 
-    // The Future, its box, the completion env and the persisted worker env all
-    // come from `alloc`, which must outlive the future: until the worker has
-    // run and `await` has consumed the result.
-    async :: ufcs (io: Io, worker: $F/() -> ($R, !$E), alloc: Allocator = context.allocator) -> *Future(R, E) {
-        w := mem.closure(worker, alloc);
-        raw := alloc.allocBytes(@sizeOf(Future(R, E)));
-        f : *Future(R, E) = raw.(*Future(R, E));
-        f.state = .pending;
-        f.park = .{ handle = null };
-        f.canceled = atomic.Atomic(bool).init(false);
-        f.alloc = alloc;
-        f.workerDone = false;
-        f.consumed = false;
-        f.returnTrace = .{};
-        braw := alloc.allocBytes(@sizeOf(ThunkBox));
-        b : *ThunkBox = braw.(*ThunkBox);
-        b.workerEnv = w.env;
-        b.alloc = alloc;
-        b.run = mem.closure(||_{ f, w } {
-            f.value = w() catch |e| {
-                trace.save(*f.returnTrace);
-                f.err = e;
-                if f.canceled.load(.acquire) { f.state = .canceled; }
-                else { f.state = .failed; }
-                context.io.ready(f.park);
-                f.workerDone = true;
-                futRelease(f);   // may free `f`
+    bytesOf :: (p: *$T) -> []u8 {
+        return .{ ptr = @reinterpret([*]u8, p), len = @sizeOf(T) };
+    }
+
+    // Runs the callable in `ctx` and writes its outcome to `res`.
+    private runTask :: ($F: Type, $R: Type, $E: Type, ctx: *void, res: *void) {
+        out : *FutureResult(R, E) = res.(*FutureResult(R, E));
+        out.failed = false;
+        out.returnTrace = .{};
+        w : Closure() -> (R, !E) = ---;
+        inline match F {
+            case closure: w = ctx.(*Closure() -> (R, !E)).*;
+            else: w = .{ fnPtr = @callPtr(F), env = ctx };
+        }
+        out.value = w() catch |e| {
+            trace.save(*out.returnTrace);
+            out.err = e;
+            out.failed = true;
+            return;
+        };
+    }
+
+    private startOf :: ($F: Type, $R: Type, $E: Type) -> Closure(*void, *void) -> void {
+        return .{ fnPtr = @callPtr(@typeOf(|ctx: *void, res: *void|_{} { runTask(F, R, E, ctx, res); })), env = null };
+    }
+
+    // Runs the callable in `ctx`. A group task gives no value: an error it
+    // raises ends it.
+    private runGroupTask :: ($F: Type, $E: Type, ctx: *void) {
+        w : Closure() -> (void, !E) = ---;
+        inline match F {
+            case closure: w = ctx.(*Closure() -> (void, !E)).*;
+            else: w = .{ fnPtr = @callPtr(F), env = ctx };
+        }
+        w() catch {};
+    }
+
+    private groupStartOf :: ($F: Type, $E: Type) -> Closure(*void) -> void {
+        return .{ fnPtr = @callPtr(@typeOf(|ctx: *void|_{} { runGroupTask(F, E, ctx); })), env = null };
+    }
+
+    private envBytes :: (f: *$F) -> []u8 {
+        inline match F {
+            case closure: return bytesOf(f);
+            else: return .{ ptr = @reinterpret([*]u8, f), len = @sizeOf(@envType(F)) };
+        }
+    }
+
+    // Starts `f` as a task that can run at the same time as the caller.
+    // `context.io` decides how: inline, on a pool thread or on a fiber.
+    async :: (f: $F/() -> ($R, !$E)) -> Future(R, E) {
+        fut : Future(R, E) = .{ task = null };
+        env := f;
+        fut.task = context.io.async(bytesOf(*fut.out), envBytes(*env), startOf(F, R, E));
+        return fut;
+    }
+
+    // Starts `f` as a task that runs at the same time as the caller, never
+    // inline.
+    concurrent :: (f: $F/() -> ($R, !$E)) -> (Future(R, E), !IoErr.ConcurrencyUnavailable) {
+        fut : Future(R, E) = .{ task = null };
+        env := f;
+        fut.task = try context.io.concurrent(@sizeOf(FutureResult(R, E)), envBytes(*env), startOf(F, R, E));
+        return fut;
+    }
+
+    // Runs `f` on a pool thread of its own, and waits until it returned. A
+    // fiber that waits here parks, and the other fibers of its thread run.
+    blocking :: (f: $F/() -> ($R, !$E)) -> ($R, !E) {
+        fut : Future(R, E) = .{ task = null };
+        env := f;
+        t, e := blockingPool.concurrent(@sizeOf(FutureResult(R, E)), envBytes(*env), startOf(F, R, E));
+        if e {
+            startOf(F, R, E)(envBytes(*env).ptr, bytesOf(*fut.out).ptr);
+            return fut.outcome();
+        }
+        blockingPool.await(t, bytesOf(*fut.out));
+        return fut.outcome();
+    }
+
+    // The tasks that one owner awaits or cancels together. `await` or
+    // `cancel` the group before the scope of the data that its tasks read
+    // ends.
+    Group :: struct {
+        g: TaskGroup = .{};
+
+        // Starts `f` as a task of the group, inline where `context.io`
+        // cannot run it at the same time.
+        async :: (self: *Group, f: $F/() -> (void, !$E)) {
+            env := f;
+            context.io.groupAsync(*self.g, envBytes(*env), groupStartOf(F, E));
+        }
+
+        concurrent :: (self: *Group, f: $F/() -> (void, !$E)) -> !IoErr.ConcurrencyUnavailable {
+            env := f;
+            try context.io.groupConcurrent(*self.g, envBytes(*env), groupStartOf(F, E));
+        }
+
+        // Waits until each task of the group returned. A cancel request ends
+        // the wait with `Canceled`, and the tasks go on.
+        await :: (self: *Group) -> !IoErr.Canceled {
+            try context.io.groupAwait(*self.g, null);
+        }
+
+        // Requests the cancel of each task of the group, then waits until each
+        // returned.
+        cancel :: (self: *Group) {
+            context.io.groupCancel(*self.g, null);
+        }
+    }
+
+    // --- Cancel ---
+
+    // The cancellation point of a loop that does not wait.
+    checkCancel :: () -> !IoErr.Canceled {
+        try context.io.checkCancel();
+    }
+
+    // Arms again a request that a cancellation point gave.
+    recancel :: () {
+        context.io.recancel();
+    }
+
+    swapCancelProtection :: (new: CancelProtection) -> CancelProtection {
+        return context.io.swapCancelProtection(new);
+    }
+
+    // Gives true where the current task has a cancel request. The request
+    // stays for the next cancellation point.
+    cancelRequested :: () -> bool {
+        context.io.checkCancel() catch {
+            context.io.recancel();
+            return true;
+        };
+        return false;
+    }
+
+    // --- Operations ---
+
+    // Runs one operation on a stream, and gives the count of bytes it moved.
+    operate :: (op: Operation) -> (i64, !OpErr) {
+        return try context.io.operate(op);
+    }
+
+    // Runs `op` like `operate`, and gives `Timeout` where it does not
+    // complete before `timeout`.
+    operateTimeout :: (op: Operation, timeout: Timeout) -> (i64, !OpErr) {
+        entries : [1]BatchEntry = ---;
+        b := Batch{ entries = entries[0 .. 1] };
+        b.add(0, op);
+        b.awaitConcurrent(timeout) catch |e| {
+            b.cancel();
+            match e {
+                case .Canceled: raise .Canceled;
+                case .Timeout: raise .Timeout;
+                case .ConcurrencyUnavailable: raise .ConcurrencyUnavailable;
+            }
+        };
+        if err := entries[0].err { raise err; }
+        return entries[0].count;
+    }
+
+    // A `Writer` to the file, pipe or terminal `file` through `operate`, with
+    // cancel protection blocked: each write completes, and a cancel request
+    // stays for the next cancellation point. It holds up to 512 bytes until
+    // `flush`. A refused write, such as to a pipe whose reader is gone, drops
+    // the rest of the text.
+    FileWriter :: struct {
+        file: i64;
+        buf: [512]u8 = ---;
+        len: i64 = 0;
+
+        // Writes `head`, then `tail`, in as few writes as the file takes.
+        send :: (self: *FileWriter, head: []u8, tail: []u8) {
+            prev := context.io.swapCancelProtection(.blocked);
+            h := head;
+            t := tail;
+            while h.len + t.len > 0 {
+                parts : [1][]u8 = .[ t ];
+                n := context.io.operate(.fileWriteStreaming(.{ handle = self.file, header = h, data = parts[0 .. 1] })) catch 0;
+                if n <= 0 { break; }
+                if n >= h.len {
+                    t = t[n - h.len .. t.len];
+                    h = h[h.len .. h.len];
+                } else {
+                    h = h[n .. h.len];
+                }
+            }
+            _ = context.io.swapCancelProtection(prev);
+        }
+    }
+
+    impl Writer for FileWriter {
+        write :: (self: *FileWriter, s: string) -> void {
+            if self.len + s.len <= 512 {
+                if s.len > 0 { c.memcpy(*self.buf[self.len], s.ptr, s.len); }
+                self.len += s.len;
                 return;
+            }
+            held := self.len;
+            self.len = 0;
+            self.send(self.buf[0 .. held], s);
+        }
+
+        flush :: (self: *FileWriter) -> void {
+            if self.len == 0 { return; }
+            held := self.len;
+            self.len = 0;
+            self.send(self.buf[0 .. held], "");
+        }
+    }
+
+    // Marks the current task canceled with its protection blocked, so that
+    // the output of a crash gives no `Canceled`.
+    crashHandler :: () {
+        context.io.crashHandler();
+    }
+
+    // --- Time ---
+
+    sleep :: (timeout: Timeout) -> !IoErr.Canceled {
+        try context.io.sleep(timeout);
+    }
+
+    now :: (clock: Clock = .awake) -> Timestamp {
+        return context.io.now(clock);
+    }
+
+    clockResolution :: (clock: Clock = .awake) -> Duration {
+        return context.io.clockResolution(clock);
+    }
+
+    ms :: (n: i64) -> Timeout {
+        return .duration(.{ ns = n * 1_000_000 });
+    }
+
+    // The timeout that ends at `deadlineNs` on the clock of `time.monoNs`,
+    // or none.
+    untilNs :: (deadlineNs: ?i64) -> Timeout {
+        d := deadlineNs ?? { return .none; };
+        at := time.monoNs();
+        if d <= at { return .duration(.{ ns = 0 }); }
+        return .duration(.{ ns = d - at });
+    }
+
+    // Lets the other tasks of the thread run first. A cancel request stays
+    // for the next cancellation point.
+    yield :: () {
+        context.io.sleep(.duration(.{ ns = 0 })) catch { context.io.recancel(); };
+    }
+
+    // Bumps `word` and wakes one waiter of it.
+    wakeWord :: (word: *u32) {
+        _ = @atomicFetchAdd(u32, word, 1, .release);
+        context.io.futexWake(word, 1);
+    }
+
+    // --- Random ---
+
+    random :: (buffer: []u8) {
+        context.io.random(buffer);
+    }
+
+    randomSecure :: (buffer: []u8) {
+        context.io.randomSecure(buffer);
+    }
+
+    // --- Synchronization over the futex slots ---
+
+    // `Mutex.state`: unlocked; locked; locked with waiters.
+    private UNLOCKED  : u32 : 0;
+    private LOCKED    : u32 : 1;
+    private CONTENDED : u32 : 2;
+
+    // Works from a fiber and from a thread, under each `Io`.
+    Mutex :: struct {
+        state: u32 = 0;
+
+        tryLock :: (self: *Mutex) -> bool {
+            un := UNLOCKED;
+            lk := LOCKED;
+            return @atomicCmpxchg(u32, *self.state, un, lk, .acquire, .relaxed) == null;
+        }
+
+        // A canceled waiter can have taken the wake of an unlock: it passes
+        // the wake on before it raises.
+        lock :: (self: *Mutex) -> !IoErr.Canceled {
+            if self.tryLock() { return; }
+            while @atomicSwap(u32, *self.state, CONTENDED, .acquire) != UNLOCKED {
+                context.io.futexWait(*self.state, CONTENDED, .none) catch |e| {
+                    context.io.futexWake(*self.state, 1);
+                    raise e;
+                };
+            }
+        }
+
+        lockUncancelable :: (self: *Mutex) {
+            if self.tryLock() { return; }
+            while @atomicSwap(u32, *self.state, CONTENDED, .acquire) != UNLOCKED {
+                context.io.futexWaitUncancelable(*self.state, CONTENDED);
+            }
+        }
+
+        unlock :: (self: *Mutex) {
+            if @atomicSwap(u32, *self.state, UNLOCKED, .release) == CONTENDED {
+                context.io.futexWake(*self.state, 1);
+            }
+        }
+    }
+
+    // A wait of a `Condition` reads `seq`, unlocks the mutex, and waits while
+    // `seq` holds that value.
+    Condition :: struct {
+        seq: u32 = 0;
+
+        // A canceled waiter can have taken a `signal`: it signals again
+        // before it raises.
+        wait :: (self: *Condition, m: *Mutex) -> !IoErr.Canceled {
+            s := @atomicLoad(u32, *self.seq, .acquire);
+            m.unlock();
+            r := context.io.futexWait(*self.seq, s, .none);
+            m.lockUncancelable();
+            r catch |e| {
+                self.signal();
+                raise e;
             };
-            f.state = .ready;
-            context.io.ready(f.park);
-            f.workerDone = true;
-            futRelease(f);   // may free `f`
-        }, alloc);
-        f.task = io.spawnRaw(@reinterpret(*void, sxRunBoxedClosure), b, .{ cancelFlag = *f.canceled });
-        return f;
-    }
-
-    // Waits until the task settles, then gives back its value or the error it
-    // raised. A cancel of the awaiting task cancels the awaited one, and the
-    // wait goes on until that one settles.
-    // Consumes `f`: it may be freed before `await` returns, so a second
-    // `await` or a later `cancel(f)` is a use-after-free. One awaiter per future.
-    await :: ufcs (f: *Future($R, $E)) -> ($R, !E) {
-        if f.state == .pending and f.park.handle != null {
-            print("io: await — future already has an awaiter (one awaiter per future in the M:1 model)\n");
-            c.abort();
         }
-        while f.state == .pending {
-            // The awaiter of a canceled `f` can be canceled too, and the
-            // `suspendRaw` of a canceled task raises without parking.
-            if f.canceled.load(.acquire) { context.io.parkRaw(*f.park); }
-            else { context.io.suspendRaw(*f.park) catch { cancel(f); }; }
+
+        waitUncancelable :: (self: *Condition, m: *Mutex) {
+            s := @atomicLoad(u32, *self.seq, .acquire);
+            m.unlock();
+            context.io.futexWaitUncancelable(*self.seq, s);
+            m.lockUncancelable();
         }
-        ready := f.state == .ready;
-        v := f.value;
-        e := f.err;
-        if !ready { trace.replay(*f.returnTrace); }
-        f.consumed = true;
-        futRelease(f);   // may free `f`
-        if !ready { raise e; }
-        return v;
+
+        signal :: (self: *Condition) {
+            _ = @atomicFetchAdd(u32, *self.seq, 1, .release);
+            context.io.futexWake(*self.seq, 1);
+        }
+
+        broadcast :: (self: *Condition) {
+            _ = @atomicFetchAdd(u32, *self.seq, 1, .release);
+            context.io.futexWake(*self.seq, 4294967295);
+        }
     }
 
-    // The cancel flag is sticky: the worker's next suspend raises `.Canceled`,
-    // and a parked worker wakes to raise it. A settled future keeps its outcome.
-    cancel :: ufcs (f: *Future($R, $E)) {
-        f.canceled.store(true, .release);
-        // A settled future's fiber may already be reaped, so only a pending one is woken.
-        if f.state == .pending { context.io.ready(.{ handle = f.task }); }
+    // `Event.state`: not set; not set with waiters; set.
+    private UNSET   : u32 : 0;
+    private WAITING : u32 : 1;
+    private SET     : u32 : 2;
+
+    // One task, or a thread of the developer, sets it; the others wait for
+    // it. `set` can be called from any thread.
+    Event :: struct {
+        state: u32 = 0;
+
+        isSet :: (self: *Event) -> bool {
+            return @atomicLoad(u32, *self.state, .acquire) == SET;
+        }
+
+        wait :: (self: *Event) -> !IoErr.Canceled {
+            while true {
+                s := @atomicLoad(u32, *self.state, .acquire);
+                if s == SET { return; }
+                if s == UNSET {
+                    un := UNSET;
+                    wt := WAITING;
+                    if @atomicCmpxchg(u32, *self.state, un, wt, .acquire, .acquire) != null { continue; }
+                }
+                try context.io.futexWait(*self.state, WAITING, .none);
+            }
+        }
+
+        // Waits like `wait` until the timeout, and gives `Timeout` where the
+        // event is not set at its end.
+        waitTimeout :: (self: *Event, timeout: Timeout) -> !EventErr {
+            d := deadlineNsOf(timeout);
+            while true {
+                s := @atomicLoad(u32, *self.state, .acquire);
+                if s == SET { return; }
+                // A wait that ends at once leaves the state as it found it.
+                if dd := d { if time.monoNs() >= dd { raise .Timeout; } }
+                if s == UNSET {
+                    un := UNSET;
+                    wt := WAITING;
+                    if @atomicCmpxchg(u32, *self.state, un, wt, .acquire, .acquire) != null { continue; }
+                }
+                context.io.futexWait(*self.state, WAITING, untilNs(d)) catch { raise .Canceled; };
+            }
+        }
+
+        waitUncancelable :: (self: *Event) {
+            while true {
+                s := @atomicLoad(u32, *self.state, .acquire);
+                if s == SET { return; }
+                if s == UNSET {
+                    un := UNSET;
+                    wt := WAITING;
+                    if @atomicCmpxchg(u32, *self.state, un, wt, .acquire, .acquire) != null { continue; }
+                }
+                context.io.futexWaitUncancelable(*self.state, WAITING);
+            }
+        }
+
+        set :: (self: *Event) {
+            if @atomicSwap(u32, *self.state, SET, .release) == WAITING {
+                context.io.futexWake(*self.state, 4294967295);
+            }
+        }
+
+        // A set event becomes not set. An event with waiters keeps them.
+        reset :: (self: *Event) {
+            st := SET;
+            un := UNSET;
+            _ = @atomicCmpxchg(u32, *self.state, st, un, .release, .relaxed);
+        }
     }
 
-    // A cancellation point: raises `.Canceled` when the task is cancelled while asleep.
-    sleep :: ufcs (io: Io, ms: i64) -> !IoErr.Canceled {
-        try io.sleepUntil(io.nowNs() + ms * 1000000);
+    EventErr :: error { Timeout; Canceled }
+
+    // The deadline of `timeout` on the clock of `time.monoNs`, or null.
+    private deadlineNsOf :: (timeout: Timeout) -> ?i64 {
+        match timeout {
+            case .none: return null;
+            case .duration: |d| { return addNs(time.monoNs(), d.ns); }
+            case .deadline: |d| {
+                at := now(d.clock).ns;
+                if d.at.ns <= at { return time.monoNs(); }
+                return addNs(time.monoNs(), d.at.ns - at);
+            }
+        }
+        return null;
+    }
+
+    private MAX_NS : i64 : 9223372036854775807;
+
+    private addNs :: (at: i64, ns: i64) -> ?i64 {
+        if ns > 0 and ns > MAX_NS - at { return null; }
+        if ns < 0 and at < -MAX_NS - ns { return -MAX_NS; }
+        return at + ns;
+    }
+
+    // Counts permits: `wait` takes one, and waits while none is left.
+    Semaphore :: struct {
+        mutex: Mutex = .{};
+        cond: Condition = .{};
+        permits: i64 = 0;
+
+        wait :: (self: *Semaphore) -> !IoErr.Canceled {
+            try self.mutex.lock();
+            while self.permits == 0 {
+                self.cond.wait(*self.mutex) catch |e| {
+                    self.mutex.unlock();
+                    raise e;
+                };
+            }
+            self.permits -= 1;
+            self.mutex.unlock();
+        }
+
+        post :: (self: *Semaphore) {
+            self.mutex.lockUncancelable();
+            self.permits += 1;
+            self.mutex.unlock();
+            self.cond.signal();
+        }
+    }
+
+    // Many readers or one writer.
+    RwLock :: struct {
+        mutex: Mutex = .{};
+        cond: Condition = .{};
+        readers: i64 = 0;
+        writer: bool = false;
+
+        lockShared :: (self: *RwLock) -> !IoErr.Canceled {
+            try self.mutex.lock();
+            while self.writer {
+                self.cond.wait(*self.mutex) catch |e| {
+                    self.mutex.unlock();
+                    raise e;
+                };
+            }
+            self.readers += 1;
+            self.mutex.unlock();
+        }
+
+        unlockShared :: (self: *RwLock) {
+            self.mutex.lockUncancelable();
+            self.readers -= 1;
+            last := self.readers == 0;
+            self.mutex.unlock();
+            if last { self.cond.broadcast(); }
+        }
+
+        lock :: (self: *RwLock) -> !IoErr.Canceled {
+            try self.mutex.lock();
+            while self.writer or self.readers > 0 {
+                self.cond.wait(*self.mutex) catch |e| {
+                    self.mutex.unlock();
+                    raise e;
+                };
+            }
+            self.writer = true;
+            self.mutex.unlock();
+        }
+
+        unlock :: (self: *RwLock) {
+            self.mutex.lockUncancelable();
+            self.writer = false;
+            self.mutex.unlock();
+            self.cond.broadcast();
+        }
+    }
+
+    // Tasks whose values arrive in the order the tasks return. Each task
+    // gives one variant of the payload enum `U`. `buffer` holds a place for
+    // each task that has not been awaited.
+    Select :: struct ($U: Type) {
+        group: Group = .{};
+        queue: Queue(U);
+        outstanding: i64 = 0;
+
+        init :: (buffer: []U) -> Select(U) {
+            return .{ queue = Queue(U).init(buffer) };
+        }
+
+        // Starts `f` as a task of the select. Its value becomes variant `v`
+        // of `U`.
+        async :: (self: *Select(U), $v: i64, f: $F/() -> $R) {
+            self.outstanding += 1;
+            q := *self.queue;
+            self.group.async(||_{ q, f } { putVariant(U, v, q, f()); });
+        }
+
+        // Starts `f` like `async`, never inline.
+        concurrent :: (self: *Select(U), $v: i64, f: $F/() -> $R) -> !IoErr.ConcurrencyUnavailable {
+            q := *self.queue;
+            try self.group.concurrent(||_{ q, f } { putVariant(U, v, q, f()); });
+            self.outstanding += 1;
+        }
+
+        // Waits for the value of the next task that returns.
+        await :: (self: *Select(U)) -> (U, !IoErr.Canceled) {
+            u := self.queue.getOne() catch { raise .Canceled; };
+            self.outstanding -= 1;
+            return u;
+        }
+
+        // Requests the cancel of each task that did not return, and waits
+        // until each returned.
+        cancel :: (self: *Select(U)) {
+            self.queue.close();
+            self.group.cancel();
+        }
+    }
+
+    private putVariant :: ($U: Type, $v: i64, q: *Queue(U), x: $P) {
+        q.putOne(@variant(U, v, x)) catch {};
+    }
+
+    QueueErr :: error { Canceled; Closed }
+
+    // A bounded queue of `T` over a buffer of the caller. Producers wait while
+    // it is full and consumers while it is empty. `close` ends the waits.
+    Queue :: struct ($T: Type) {
+        buffer: []T;
+        head: i64 = 0;
+        len: i64 = 0;
+        closed: bool = false;
+        mutex: Mutex = .{};
+        notEmpty: Condition = .{};
+        notFull: Condition = .{};
+
+        init :: (buffer: []T) -> Queue(T) {
+            return .{ buffer = buffer };
+        }
+
+        putOne :: (self: *Queue(T), item: T) -> !QueueErr {
+            self.mutex.lock() catch { raise .Canceled; };
+            while self.len == self.buffer.len and !self.closed {
+                self.notFull.wait(*self.mutex) catch {
+                    self.mutex.unlock();
+                    raise .Canceled;
+                };
+            }
+            if self.closed {
+                self.mutex.unlock();
+                raise .Closed;
+            }
+            self.buffer[(self.head + self.len) % self.buffer.len] = item;
+            self.len += 1;
+            self.mutex.unlock();
+            self.notEmpty.signal();
+        }
+
+        getOne :: (self: *Queue(T)) -> (T, !QueueErr) {
+            self.mutex.lock() catch { raise .Canceled; };
+            while self.len == 0 and !self.closed {
+                self.notEmpty.wait(*self.mutex) catch {
+                    self.mutex.unlock();
+                    raise .Canceled;
+                };
+            }
+            if self.len == 0 {
+                self.mutex.unlock();
+                raise .Closed;
+            }
+            item := self.buffer[self.head];
+            self.head = (self.head + 1) % self.buffer.len;
+            self.len -= 1;
+            self.mutex.unlock();
+            self.notFull.signal();
+            return item;
+        }
+
+        // Ends each wait of a producer, and of a consumer once the queue is
+        // empty.
+        close :: (self: *Queue(T)) {
+            self.mutex.lockUncancelable();
+            self.closed = true;
+            self.mutex.unlock();
+            self.notEmpty.broadcast();
+            self.notFull.broadcast();
+        }
     }
 }

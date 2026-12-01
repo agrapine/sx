@@ -102,7 +102,8 @@ the import can stand in for the canonical declaration:
 A contract need not be a type: an `@` name also declares a function, under the
 same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
-Memory), `@sqrt` / `@sin` / `@cos` / `@floor` / `@exp`, `@isComptime`
+Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
+(wrapped by `modules/std/math.sx`), `@isComptime`
 (§Compile-time Evaluation, `@isComptime()`).
 `@panic` is ordinary sx: a body written in the owning module, over the stderr
 writer and `@isComptime`. So is the postfix assertion's spelled form, `@cast`
@@ -1798,7 +1799,10 @@ structural on the argument tuple after alias resolution — no
 display-name truncation participates in any symbol or cache key.
 
 **Emission points.** Vtables emit on first use of a pair. Marker/empty
-vtables are emitted like any other. The `(typeId, Q) → vtable-or-null`
+vtables are emitted like any other. A slot holds its method's thunk only
+when a call in the program dispatches that slot of the interface. Every
+other slot is null, and its method is compiled only if code calls it
+directly. The `(typeId, Q) → vtable-or-null`
 re-erasure table of §6.4 emits per target interface when a re-erasure
 to `Q`, a runtime conformance `is` against `Q`, or a `p.(?Q)` probe on
 an erased receiver exists. The result handle reuses `p`'s ctx and
@@ -2290,7 +2294,7 @@ An optional takes one of four shapes:
 - `{ T, i1 }` — payload plus a presence flag, for a `T` with no spare null state (`?i32`, `?Point`).
 - One pointer word, null when absent (`?*T`, `?[*:X]T`, `?((i64) -> i64)`).
 - The child's own bytes, whose LEADING pointer word is null when absent (`?[]T`, `?string`, `?[:X]T`, `?Closure`, `?I`). `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
-- The storage word of an integer narrower than that word, signed or unsigned (`?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?@int(7, .unsigned))` is 1.
+- The storage word of an integer narrower than that word, signed or unsigned (`?u63` / `?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?u7)` is 1.
 
 #### Implicit Wrapping
 A value of type `T` implicitly converts to `?T`:
@@ -2528,6 +2532,11 @@ SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self)
 
 - `@library "name"` must be assigned to a named constant. The library is passed
   to the linker (`-lname` on Unix, `name.lib` on Windows).
+- `@framework "Name"` passes `-framework Name` to the linker of an Apple target.
+  On a macOS host, `sx run` loads each framework that the program declares
+  before `main` starts, so the Objective-C runtime finds the classes of a
+  framework that no C symbol of the program names. A framework that the host
+  does not have (UIKit on macOS) is skipped.
 - `extern lib_ref` declares a function (or `<name> : <type> extern;` a data
   global) as an external C symbol. The library reference is optional: when present
   it is passed to the linker (`-lname` on Unix); when omitted, the symbol must
@@ -2578,11 +2587,11 @@ scaled := v * 2.0;  // [2.0, 6.0, 4.0]
 neg := -v;           // [-1.0, -3.0, -2.0]
 ```
 
-**Comparison**: `==`, `!=`, `<`, `<=`, `>` and `>=` on two vectors of one type compare lane by lane. The value is a `@Vector(N, bool)` with one bool for each lane, never one `bool`. A scalar operand converts to the lane type and is broadcast, as in arithmetic. A chain (`lo <= v <= hi`) ands its comparisons lane by lane. Unsigned lanes compare unsigned, float lanes compare as floats. The comparison lowers to one `icmp` or `fcmp` on the LLVM vector. A `@Vector(N, bool)` holds one byte for each lane in memory, 0 or 1, as a `bool` does, and `&`, `|`, `^` and `~` on it work lane by lane. `@bitMask` turns it into an integer with one bit for each lane (§Vectors, builtins).
+**Comparison**: `==`, `!=`, `<`, `<=`, `>` and `>=` on two vectors of one type compare lane by lane. The value is a `@Vector(N, bool)` with one bool for each lane, never one `bool`. A scalar operand converts to the lane type and is broadcast, as in arithmetic. A chain (`lo <= v <= hi`) ands its comparisons lane by lane. Unsigned lanes compare unsigned, float lanes compare as floats. The comparison lowers to one `icmp` or `fcmp` on the LLVM vector. A `@Vector(N, bool)` holds one byte for each lane in memory, 0 or 1, as a `bool` does, and `&`, `|`, `^` and `~` on it work lane by lane. `simd.mask` (`modules/std/simd.sx`) turns it into an integer with one bit for each lane (§Vectors, builtins).
 ```sx
 bytes : @Vector(4, u8) = .[0x41, 0xc3, 0x3a, 0xa9];
 high := bytes >= 0x80;   // [false, true, false, true]
-@bitMask(high)           // 0b1010, an @int(4, .unsigned)
+simd.mask(high)          // 0b1010, an @int(4, .unsigned)
 ```
 
 **Element access**: `.x`, `.y`, `.z`, `.w` (aliases `.r`, `.g`, `.b`, `.a`) extract single components. A string of those letters is a shuffle: one letter is a scalar; two or more letters on a `@Vector` yield `@Vector(N, T)` in letter order. Position letters (`xyzw`) and colour letters (`rgba`) are two sets — a name uses one set (`v.xy`, `v.rgba`; not `v.xr`). Letters may repeat on a read (`v.xx`). A letter past the receiver's length is a compile error.
@@ -2607,9 +2616,10 @@ v.xy = .[3.0, 4.0];
 v[0]    // first element
 ```
 
-**Built-in `@sqrt`**: Calls LLVM `llvm.sqrt.f32`/`.f64` intrinsic.
+**Vector math**: `modules/std/math.sx` intrinsics (`math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.fma`, `math.sin`, `math.cos`, `math.exp`, `math.log`, `math.pow`, …) also operate lane-wise on `@Vector(N, f32)` and `@Vector(N, f64)` via LLVM vector intrinsics.
 ```sx
-s := @sqrt(9.0);     // 3.0
+@import "modules/std/math.sx";
+s := math.sqrt(9.0);     // 3.0
 ```
 
 ### Function Types
@@ -5855,8 +5865,8 @@ mem :: scope {
 
 // std/io.sx
 io :: scope {
-    cBlocking : CBlocking = .{};
-    @context.extend io: Io = cBlocking;
+    threaded : Threaded = .{};
+    @context.extend io: Io = threaded;
 }
 ```
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
@@ -6004,9 +6014,9 @@ compiler-API surface (`@rawIntern`, `@rawFindType`, `@buildOptions`, `@onBuild`,
 all. Calling one from the runtime call graph is a compile-time error that prints
 the path from the root that reached it.
 
-Dispatch is not the same as stage-availability. `@sqrt` and `@atomicLoad` are both
+Dispatch is not the same as stage-availability. `@mathSqrt` and `@atomicLoad` are both
 lowered. The evaluator interprets the atomic ops, and evaluates the `call_builtin`
-that `@sqrt` lowers to, so `@run @sqrt(x)` is a compile-time constant.
+that `@mathSqrt` lowers to, so `@run math.sqrt(x)` is a compile-time constant.
 
 Language primitives are **not** intrinsics: `string`, `@Vector`, `@Array` and
 `@Slice` are resolved by name by the type system like `int` / `bool` / `f64`.
@@ -6060,20 +6070,19 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `{:spec}` formats numeric arguments with grammar `[,][.N][f|%]` (`{:}` is `{}`). `,` inserts thousands commas in the integer part (`{:,}` keeps the default rendering). `f` writes fixed decimal places with exact round-half-to-even rounding from the binary value (`N` defaults to 6, up to 1,000,000, and `.N` requires `f` or `%`). `%` multiplies a float by `100.0` in `f64` (widening `f32` first) and an integer by 100 exactly, formats the result with `f` rules, and appends `%` (an overflowing float product writes `inf%` or `-inf%`, and a NaN writes `nan%`). A malformed specifier or a non-numeric static argument is a compile error, and a non-numeric `any` panics at runtime. `Writer` exposes the same renderers as `writeGrouped(w, val)`, `writeFixed(w, val, prec, grouped = false)`, and `writePercent(w, val, prec, grouped = false)`.
 
 ### Math
-- `@sqrt(x: $T) -> T` — square root (maps to LLVM intrinsic)
-- `@sin(x: $T) -> T` — sine (maps to LLVM intrinsic)
-- `@cos(x: $T) -> T` — cosine (maps to LLVM intrinsic)
-- `@floor(x: $T) -> T` — floor (maps to LLVM intrinsic)
-- `@exp(x: $T) -> T` — e raised to `x` (maps to libm `exp` / `expf`)
+- `modules/std/math.sx` (`math :: scope`, explicit import) provides scalar/vector math and 3D linear algebra:
+  - Hardware-backed LLVM intrinsics (`f32`, `f64`, and float `@Vector`; `math.abs` also accepts signed integers and signed-int vectors via `llvm.abs`; matching `@run` comptime evaluation for scalars and vectors): `math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.copySign`, `math.fma`.
+  - Overflow-detecting, checked, and saturating integer arithmetic (hardware LLVM intrinsics `llvm.{s,u}{add,sub,mul}.with.overflow` and `llvm.{s,u}{add,sub}.sat`, with matching `@run` comptime evaluation for scalars and vectors): `math.addOverflow`, `math.subOverflow`, `math.mulOverflow` (return `(T, bool)` wrapping result + overflow flag), `math.checkedAdd`, `math.checkedSub`, `math.checkedMul` (return `?T`, `null` on overflow), `math.saturatingAdd`, `math.saturatingSub` (clamp to `[T.min, T.max]`; accept scalar integers and integer `@Vector(N, T)`), and `math.saturatingMul` (scalar integers).
+  - Transcendentals: `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos`, `math.atan`, `math.atan2`, `math.exp`, `math.exp2`, `math.log`, `math.log2`, `math.log10`, `math.pow`, `math.hypot`, `math.toRadians`, `math.toDegrees`.
+  - IEEE-754 classification & generic helpers: `math.isNaN`, `math.isInf`, `math.isFinite`, `math.min`, `math.max`, `math.clamp`, `math.lerp`, `math.sign`, plus untyped constants `math.PI`, `math.TAU`, `math.E`, `math.SQRT2`, `math.DEG2RAD`, `math.RAD2DEG`.
+  - Linear algebra: `math.Vec2`, `math.Vec3`, `math.Vec4`, `math.Quat`, `math.Mat4` (with `at`/`set`/`row`/`col`/`fromRows`/`fromCols`/`transpose`/`toRowMajor`/`fromRowMajor`, SIMD `mul`, `lookAt`), and `math.ClipSpace` (`OPENGL`, `ZERO_TO_ONE`, `REVERSE_Z`, `VULKAN`) passed to `Mat4.ortho` and `Mat4.perspective`.
 
 ### Memory
-- `malloc(size: i64) -> *void` — allocate `size` bytes of heap memory
-- `free(ptr: *void) -> void` — release a `malloc` allocation
-- `memcpy(dst: *void, src: *void, size: i64) -> *void` — copy `size` bytes from `src` to `dst`
-- `memset(dst: *void, val: i64, size: i64) -> void` — fill `size` bytes at `dst` with `val`
+- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`.
+- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
-- `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — one typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error. Both carry the `@` sigil: they are compiler-maintained contracts (§Lexical Structure, The `@` namespace) declared by `modules/std/core.sx`, and the unprefixed spellings are ordinary identifiers a program may bind.
+- `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
 
 - `@vaStart(list: *@VaList)` / `@vaArg($T: Type, list: *@VaList) -> T` / `@vaCopy(dst: *@VaList, src: *@VaList)` / `@vaEnd(list: *@VaList)` — the C-variadic cursor: `@vaStart` opens one over the tail arguments of the definition being lowered, `@vaArg` reads the next and advances, `@vaCopy` forks a second cursor at the first's position, and `@vaEnd` closes one. `@VaList` is opaque, owned by the function that declares it, and cannot escape the frame whose tail it reads; `T` is the type the C default argument promotions leave in the slot. A C `va_list` parameter is written by value as `ap: @VaList` in an effective-C signature and passed as the place it names; sx-internal forwarding is `ap: *@VaList`. Full rules under §Variadic Functions, The C-Variadic Tail. All five carry the `@` sigil: they are compiler-maintained contracts (§Lexical Structure, The `@` namespace) declared by `modules/std/core.sx`.
 
@@ -6120,17 +6129,33 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 
 ### Vectors
 - `@Vector($N: int, $T: Type) -> Type` — returns an LLVM vector type of `N` elements of type `T`
-- `@bitMask(lanes: @Vector(N, bool)) -> @int(N, .unsigned)` — the lanes of a vector of bool as the bits of an integer: bit i is lane i, so lane 0 is the lowest bit. `N` is 1 to 64. With `@ctz` it gives the first lane that is true: `@ctz(@bitMask(bytes == ':'))`. It lowers to a bitcast of the `<N x i1>` to an `iN`, with no loop over the lanes. An argument that is not a `@Vector(N, bool)` of 1 to 64 lanes is a compile-time error. `modules/std/core.sx` declares it.
+- `modules/std/simd.sx` (`simd :: scope`, explicit import) provides SIMD helpers over `@Vector(N, T)` and LLVM vector intrinsics: `simd.load($V, ptr)` / `simd.store(ptr, v)` (unaligned vector memory access), `simd.splat($V, value)` (broadcast scalar across all lanes), `simd.mask(lanes)` (`@Vector(N, bool)` of 1..64 lanes to `@int(N, .unsigned)` where bit `i` is lane `i`), `simd.any` / `simd.none` / `simd.all` / `simd.countTrue` / `simd.firstTrue` / `simd.lastTrue`, `simd.select(cond, a, b)` (lane-wise select), `simd.min` / `simd.max` (lane-wise min/max on numeric vectors), and `simd.reduceAdd` / `simd.reduceMin` / `simd.reduceMax` (horizontal reductions). Invalid vector or lane types are compile-time errors.
 
 ### Arrays
 - `@Array($N: int, $T: Type) -> Type` — returns the fixed array type `[N]T`
 
 ### Slices
 - `@Slice($T: Type, $Len: Type) -> Type` — returns the fat-pointer type `{ptr, Len}`; `@Slice(T, i64)` is `[]T`
+- `modules/std/slice.sx` (`slice :: scope`, explicit import) provides generic sequence, search, trimming, splitting, transformation, and sorting algorithms over `[]$T` (and therefore `string`, since `string` is `[]u8`):
+  - Access & compare: `slice.first`, `slice.last`, `slice.equal`, `slice.compare` (lexicographical `< 0`/`0`/`> 0`, `c.memcmp` fast path for `u8`/`string`), `slice.startsWith`, `slice.endsWith`.
+  - Search & count: `slice.indexOf`, `slice.lastIndexOf` (16-byte SIMD fast paths for `u8`/`string`), `slice.indexOfSlice`, `slice.lastIndexOfSlice`, `slice.contains`, `slice.containsSlice`, `slice.count`, `slice.countSlice`.
+  - Zero-allocation trimming & splitting: `slice.trim`, `slice.trimLeft`, `slice.trimRight`, `slice.trimPrefix`, `slice.trimSuffix`, `slice.split` (`SplitIter`), `slice.splitScalar` (`SplitScalarIter`).
+  - Allocating builders (`context.allocator`): `slice.join`, `slice.concat`, `slice.repeat`, `slice.replace`.
+  - In-place transforms & sorting: `slice.reverse`, `slice.rotateLeft`, `slice.rotateRight`, `slice.isSorted`, `slice.isSortedBy`, `slice.sort` (in-place introsort: $O(n \log n)$ worst-case, $O(1)$ space, handles numeric types and `string`), `slice.sortBy`, `slice.binarySearch`, `slice.binarySearchBy`, `slice.lowerBound`, `slice.upperBound`, `slice.partitionPoint`.
+- `modules/std/ascii.sx` (`ascii :: scope`, explicit import) provides zero-table ASCII byte predicates (`ascii.isAscii`, `isSpace`, `isDigit`, `isHexDigit`, `isAlpha`, `isAlnum`, `isUpper`, `isLower`, `isPrintable`, `isControl`, `toLowerByte`, `toUpperByte`) and text helpers (`ascii.trimSpace`, `trimSpaceLeft`, `trimSpaceRight`, `lines` zero-alloc `\n`/`\r\n` iterator, `equalIgnoreCase`, `toLower`, `toUpper`, `toLowerInPlace`, `toUpperInPlace`).
+- `modules/std/strconv.sx` (`strconv :: scope`, explicit import) provides zero-allocation string ↔ number/bool conversion with typed `strconv.ParseError` (`.Empty`, `.InvalidSyntax`, `.Overflow`, `.InvalidBase`):
+  - Parsing: `strconv.parseInt($T, s, base = 10)` and `parseIntPrefix` (all 1..=64-bit signed/unsigned integers, bases `2..=36` or `0` for `0x`/`0b`/`0o` auto-detection, hardware overflow detection), `strconv.parseFloat($T, s)` and `parseFloatPrefix` (exact round-to-nearest-even `f32`/`f64` with Clinger fast path, zero-double-rounding `decimal.toF32`/`toF64` fallback, C99 hex floats `0x1.8p+3`, and case-insensitive `inf`/`infinity`/`nan`; saturates past `T.max` to `±inf`), and `strconv.parseBool(s)`.
+  - Buffer formatting: `strconv.formatInt(buf, value, base = 10) -> ?string`, `strconv.formatFloat(buf, value) -> ?string` (shortest round-trip decimal), `strconv.formatBool(buf, value) -> ?string`.
+- `modules/std/unicode.sx` (`unicode :: scope`, explicit import) provides Unicode 16.0.0 support:
+  - `unicode.utf8`: `REPLACEMENT`, `Decoded`, `isValidScalar`, `byteLen`, `seqLen`, `isCharBoundary`, `floorCharBoundary`, `ceilCharBoundary`, `encode`, `decode`, `decodeLossy`, `decodeLast`, `decodeLastLossy`, `valid` (16-byte SIMD ASCII fast path), `count` (16-byte SIMD non-continuation byte count), `nthByteIndex`, zero-alloc iterators `codePoints` (`CodePointIter` with `.next`/`nextStrict`/`nextBack`) and `slices` (`SliceIter`), plus predicate helpers `trimFunc`, `trimLeftFunc`, `trimRightFunc`, `indexFunc`, `lastIndexFunc`.
+  - `unicode.utf16`: `lenFromUtf8`, `utf8Len`, `encode`, `encodeAlloc`, `decode`, `decodeLossy`, `decodeAlloc`, `decodeLossyAlloc` (full surrogate-pair handling).
+  - Compact binary-searched Unicode 16.0.0 scalar properties & simple 1:1 case mapping/folding (inline ASCII fast path): `unicode.isValidScalar`, `isSurrogate`, `isWhitespace`, `isControl`, `isLetter`, `isDigit`, `isNumber`, `isUpper`, `isLower`, `isTitle`, `isMark`, `isPunctuation`, `isSymbol`, `toLowerChar`, `toUpperChar`, `foldChar`, `charWidth`, `displayWidth`, plus UTF-8 string helpers `unicode.trimSpace`, `trimSpaceLeft`, `trimSpaceRight`, `toLower`, `toUpper`, `equalFold`.
 
 ### Integers
 - `@int($N: int, .signed | .unsigned) -> Type` — returns the integer type of width `N` (1 to 64); `@int(8, .signed)` is `i8`
-- `@clz(x: $T) -> i64` / `@ctz(x: $T) -> i64` / `@popCount(x: $T) -> i64` — the leading zero bits, the trailing zero bits and the set bits of the integer `x`, counted within the width of `T`: `@clz(0x10.(u8))` is 3, and a negative `x` counts its two's-complement bits (`@popCount(-1.(i8))` is 8). An `x` of 0 has as many leading and as many trailing zero bits as `T` is wide (`@clz(0.(u64))` and `@ctz(0.(u64))` are 64), and no set bits. They lower to `llvm.ctlz`, `llvm.cttz` and `llvm.ctpop`, and the evaluator gives the same counts. An `x` that is not an integer is a compile-time error. `modules/std/core.sx` declares them.
+- `u7`, `u15`, `u31`, `u63` — narrow unsigned aliases in `modules/std/core.sx` (re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`, `@int(31, .unsigned)`, and `@int(63, .unsigned)`.
+- `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10.(u8))` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
+- `modules/std/endian.sx` (`endian :: scope`, explicit import) provides byte-order conversion (`endian.Order` `.little`/`.big`, `endian.native`, `endian.toOrder`/`fromOrder`, `endian.toLittle`/`fromLittle`, `endian.toBig`/`fromBig`), unaligned slice reads/writes (`endian.read($T, src, $order)`, `endian.write(dst, value, $order)`), fixed-size byte encoding (`endian.bytes(value, $order)`), and `Writer` streaming (`endian.writeEndian` / UFCS `w.writeEndian(value, $order)`) for 8/16/32/64-bit integers and IEEE-754 floats (`f32`, `f64`).
 
 ---
 
@@ -6243,7 +6268,9 @@ response := format(...);       // mutable, runtime
 `@isComptime() -> bool` answers which machine is running the code: `true` under
 the comptime evaluator, `false` in compiled code. One lowered body serves both
 stages, so the answer is the backend's rather than a fold — in the binary the
-call folds to `false` and a `if @isComptime() { … }` branch is dead. It carries
+call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
+into the binary, and a function that only such an arm calls is not in the
+runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
 the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
 namespace) declared by `modules/std/core.sx`, which uses it in `@panic` to exit
 the compiler where a compiled panic aborts.
@@ -6297,6 +6324,8 @@ is an ordinary type reference to that declaration.
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
+| `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
+| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 
 These are used with `inline if` for compile-time conditional compilation:
 
@@ -6361,12 +6390,17 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `ui :: gfx.widgets.ui;` aliases a scope. `impl` heads accept qualified paths:
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
-Scope qualification does not enter link or runtime symbol names; those names
-are bare. Entry-point selection and export collisions follow the program's
-ordinary rules. `@typeName` and diagnostics use the bare declared name, and
-every registered type participates in the runtime type tables. An `impl` is
-visible by reachability of its declaring file. `@context.extend` contributes
-to the program-wide Context (§5).
+Scope qualification does not enter link or runtime symbol names. A function has
+its bare name, or the name it gives, as its symbol when it is `extern` or
+`export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
+`Java_…` JNI method, and the implementation of an Objective-C method. The
+symbol of any other function is `sx.` followed by its name. No C symbol has
+that name, so no C function and no runtime call that LLVM emits by name
+(`round` for `llvm.round`, `memcpy`) binds to it. Entry-point selection and
+export collisions follow the program's ordinary rules. `@typeName` and
+diagnostics use the bare declared name, and every registered type participates
+in the runtime type tables. An `impl` is visible by reachability of its
+declaring file. `@context.extend` contributes to the program-wide Context (§5).
 
 ### Identity and Scope Views
 
@@ -6608,14 +6642,14 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       time / posix / thread / socket / event / compress /
                       deflate / zlib / gzip / png / zip scopes and names the
                       remaining module imports
-modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
+modules/std/          mem.sx (CAllocator, GPA, Arena, LocalArena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
-                      random.sx, xml.sx, log.sx, trace.sx, test.sx
+                      random.sx, xml.sx, log.sx, trace.sx, test.sx,
+                      bits.sx, simd.sx, endian.sx, math.sx (and math/ submodules),
+                      slice.sx, ascii.sx, strconv.sx, unicode.sx (and unicode/ submodules)
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
                       raylib.sx, sdl3.sx
-modules/math/         scalar.sx, vector2.sx, matrix44.sx — import the
-                      directory: @import "modules/math"
 modules/build.sx      @BuildOptions — compile-time build configuration (§10.5)
 modules/platform/     bundle.sx, uikit.sx, android.sx, sdl3.sx, ... —
                       windowing/bundling backends
@@ -6728,10 +6762,10 @@ string `json.stringify` returns; an unescaped `string` is a view into `src`.
 http :: scope {
     ..@import "modules/std/http/types.sx";
     ..@import "modules/std/http/tls.sx";
-    ..@import "modules/std/http/fiber.sx";
     ..@import "modules/std/http/router.sx";
     ..@import "modules/std/http/server.sx";
     ..@import "modules/std/http/client.sx";
+    ..@import "modules/std/http/h2.sx";
 }
 ```
 
@@ -6748,10 +6782,61 @@ imports are legal. `std.sx` does not contain `http`: programs import
 ### Commands
 
 ```
-sx run <file.sx>       Compile and run
-sx build <file.sx>     Compile to binary
-sx lsp                 Start language server (LSP)
+sx run <file.sx>             Compile and run
+sx build <file.sx>           Compile to binary
+sx test [options] [paths...] Discover and run `@test` blocks
+sx lsp                       Start language server (LSP)
 ```
+
+### Testing (`@test` and `sx test`)
+
+Tests are first-class declarations with an implicit inferred error channel
+(`-> !`) and zero runtime cost in normal builds (`sx build` / `sx run` prune
+all `@test` bodies before lowering and set `@host.isTest == false`).
+
+```sx
+@import "modules/std.sx";
+
+@test("addition", stage = .both) {
+    try test.expectEqual(2 + 2, 4);
+}
+
+@test("opt out of leak check", checkLeaks = false, serial = true) { ... }
+@test("planned work", skip = "tracked in issue #42") { ... }
+```
+
+`@test("name", ...)` is legal at file top level, inside `scope { ... }` (where
+it has access to file-local `private` declarations), and inside module-scope
+`inline if` / `inline match` / `inline for`. `private @test(...)` is a parse
+error. Named options (all optional, at most once each):
+
+- `stage = .runtime` (default) | `.comptime` | `.both` — controls whether the
+  test runs in native AOT workers, in the compiler's comptime VM, or both.
+- `checkLeaks = true` (default) | `false` — wraps each runtime test in a
+  `TrackingAllocator` (`context.allocator`) and fails on any unfreed allocation.
+- `serial = false` (default) | `true` — runs exclusively after the parallel
+  worker pool drains.
+- `skip = ?string` (default `null`) — statically skips the test with a reason.
+
+`sx test [options] [paths...]` defaults to `.`, walks directories recursively
+(unless `--shallow`), skips hidden/build directories and files containing no
+`@test`, and executes only tests authored in targeted files (imported
+dependencies do not contribute tests). Composable flags:
+
+- `path.sx::pattern` — target a file and add a filter pattern
+- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
+- `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
+- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`
+
+Assertion, allocation-stats, temporary-directory, golden-file, and formatting
+helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
+`test.expectNotEqual`, `test.expectApproxEqual`, `test.expectError`,
+`test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
+`test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`,
+`test.printTo`). `test.printTo(out, fmt, ..args)` formats like `print` into the
+`StringBuilder` at `out`.
+Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
+compiled test table to `modules/test_runner.sx`.
 
 Warnings are reported on a **successful** compile too, before the program runs;
 a warnings-only build still exits 0.
@@ -6761,7 +6846,7 @@ a warnings-only build still exits 0.
 | Flag | Description |
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
-| `--cpu <name>` | CPU name (default: generic) |
+| `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: generic). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
 | `-o <path>` | Output path (overrides `outputPath`) |
 
@@ -6869,7 +6954,16 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
-through the host-FFI dispatch in
+on the machine that runs the compiler. At compile time each `fs` function and
+`fs.File` method takes its `if @isComptime()` arm, which calls the
+`@comptimeFs*` intrinsics of
+[library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
+comptime evaluator services them on the libc of that machine, with its flags,
+layouts and errno, whatever the target of the build: a `@run` of an Android or
+Windows build on a macOS host reads and writes the macOS files as a macOS
+build does. A host error becomes the member of the same name of the
+intrinsic's error set, else its `Unexpected` member with the host errno. Any other
+extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).
 
@@ -7557,12 +7651,14 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 ### I/O channels
 
 ```sx
-IoErr :: error { Failed; Canceled }
+IoErr :: error { Failed; Canceled; ConcurrencyUnavailable }
 ```
 
-`Io.suspendRaw` is `-> !IoErr.Canceled`. An async worker is a failable nullary
-callable (`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`), and
-`io.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
+`Io.futexWait` is `-> !IoErr.Canceled`. `io.concurrent` raises
+`ConcurrencyUnavailable` where `context.io` cannot run the task at the same
+time as its caller. An async worker is a failable nullary
+callable (`io.async(|| -> (i64, !IoErr) try compute(a, b))`), and
+`Future.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
 the worker ends and gives back its value or the error it raised. The return
 trace of that error starts with the worker's frames, then the frame of the
 `raise` in `await`. A cancel is seen at the worker's next suspend, which raises

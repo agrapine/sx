@@ -26,7 +26,7 @@ def main():
         def measure(index):
             result = subprocess.run(
                 [str(binaries[index]), "build", "--time", "-o",
-                 str(Path(scratch) / "http"), "examples/http/1633-http-server.sx"],
+                 str(Path(scratch) / "http"), "tests/h2-server-interop/server.sx"],
                 cwd=root, capture_output=True, text=True,
             )
             if result.returncode:

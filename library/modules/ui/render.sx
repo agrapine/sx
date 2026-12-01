@@ -1,10 +1,11 @@
 @import "modules/std.sx";
-@import "modules/math";
+@import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/paragraph.sx";
+@import "modules/ui/bidi.sx";
 @import "modules/ui/path.sx";
 
 RenderNodeType :: enum {
@@ -45,6 +46,9 @@ SceneGradient :: struct {
 // The most stops a gradient holds.
 GRADIENT_STOPS :: 32;
 
+// How far italic text set in an upright face leans: about 12 degrees.
+SYNTHETIC_SLANT :f32: 0.21;
+
 RenderNode :: struct {
     type: RenderNodeType;
     frame: Frame;
@@ -59,23 +63,27 @@ RenderNode :: struct {
 
     // Text: the glyphs are laid out in the frame's space, baselines included,
     // each an index of its own face, and take the em of `face`, the face the
-    // text is set in; null for fontless glyphs.
+    // text is set in; null for fontless glyphs. Each glyph leans right by
+    // `slant` for each point it rises above its baseline.
     text: string;
     glyphs: []PositionedGlyph;
     face: ?*Face = null;
     fontSize: f32;
+    slant: f32 = 0.0;
 
-    // Image
+    // Image: the texture `textureId`, or the one the renderer makes of
+    // `bitmap`, read from `uvMin` to `uvMax`.
     textureId: u32;
     uvMin: Point;
     uvMax: Point;
+    bitmap: ?*Bitmap = null;
 
     // Mesh: a triangle range of the renderer's current mesh — rigid or
     // skinned, per node type — transformed by `meshTransform` into clip
     // space and tinted with `meshTint`.
     meshIndexFirst: i32;
     meshIndexCount: i32;
-    meshTransform: Mat4;
+    meshTransform: math.Mat4;
     meshTint: Color;
 
     // Path: runs of the tree's path lists. A fill is drawn under `fillRule`;
@@ -109,6 +117,21 @@ RenderNode :: struct {
 
     depth: i64;
 }
+
+// Pixels a view draws: RGBA, 8 bits a channel and straight alpha, rows
+// top-down and tightly packed. The renderer keeps one texture for each
+// `id`, so two bitmaps of one id hold the same pixels. `nextBitmapId` gives
+// an id that no other bitmap of the process holds.
+Bitmap :: struct {
+    id: u64;
+    width: i64;
+    height: i64;
+    pixels: string;
+}
+
+private gBitmapIds : u64 = 0;
+
+nextBitmapId :: () -> u64 => @atomicFetchAdd(u64, *gBitmapIds, 1, .acqRel) + 1;
 
 // Where a path node's verbs, points and dash lengths sit in its tree's lists.
 PathRange :: struct {
@@ -177,7 +200,7 @@ RenderTree :: struct {
                 first := self.gradientStops.len;
                 at : f32 = 0.0;
                 for stop in ramp.stops {
-                    at = max(at, min(stop.at, 1.0));
+                    at = math.max(at, math.min(stop.at, 1.0));
                     self.gradientStops.append(.{ at = at, color = stop.color });
                 }
                 self.gradients.append(.{
@@ -245,6 +268,7 @@ FocusRegion :: struct {
     onText: ?Closure(string) = null;
     onComposition: ?Closure(*CompositionEvent) = null;
     onDeleteBackward: ?Closure() = null;
+    onDeleteForward: ?Closure() = null;
     keyboard: ?TextInputTraits = null;
     session: ?*TextInputSession = null;
 }
@@ -298,6 +322,10 @@ PanDirection :: enum {
     left;
     // Either way along x.
     horizontal;
+    // Downward, away from a top edge.
+    down;
+    // Any way.
+    any;
 }
 
 PanPhase :: enum {
@@ -347,6 +375,126 @@ PinchRegion :: struct {
     onPinch: ?Closure(*PinchGesture) = null;
 }
 
+// A region a secondary click or a long press opens a context menu over,
+// paint-ordered like the other regions: the top one under the pointer takes
+// it, and `onContext` hears where the pointer went down.
+ContextRegion :: struct {
+    id: u64;
+    frame: Frame;
+    onContext: Closure(Point);
+}
+
+// A view a pointer drags inside the app, paint-ordered like the other
+// regions: a drag that lifts it carries `items`.
+DragRegion :: struct {
+    id: u64;
+    frame: Frame;
+    items: []DropItem;
+}
+
+// A view a drag drops on, paint-ordered like the other regions: the top one
+// under the point of a drop takes it.
+DropRegion :: struct {
+    id: u64;
+    frame: Frame;
+    onDrop: Closure(*Drop);
+}
+
+// Where an end of a selection lies: the text, by its place among the texts
+// of its selection area in the order they were declared, and the byte of
+// that text.
+SelectionPoint :: struct {
+    text: i64 = 0;
+    byte: i64 = 0;
+
+    before :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
+        self.text < other.text or (self.text == other.text and self.byte < other.byte);
+
+    same :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
+        self.text == other.text and self.byte == other.byte;
+}
+
+// The two ends of a selection: the `anchor` stays where it began, and the
+// `focus` follows what moves it. Either can come first in the text.
+SelectionEnds :: struct {
+    anchor: SelectionPoint = .{};
+    focus: SelectionPoint = .{};
+
+    start :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.focus else self.anchor;
+
+    end :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.anchor else self.focus;
+
+    empty :: (self: SelectionEnds) -> bool => self.anchor.same(self.focus);
+}
+
+SelectPhase :: enum {
+    // A mouse's primary button went down. `clicks` counts it with the presses
+    // just before it at its place.
+    press;
+    // A touch or a pen held still for `LONG_PRESS_NS`.
+    hold;
+    // A touch or a pen lifted inside the slop before it held.
+    tap;
+    // The pointer that pressed or held moved.
+    drag;
+    release;
+    cancel;
+}
+
+// What the router hands a select region. `at` is where the pointer is, and
+// `extend` whether shift was held at the press.
+SelectGesture :: struct {
+    phase: SelectPhase;
+    at: Point = .{ x = 0.0, y = 0.0 };
+    pointer: PointerId = .{ value = 0 };
+    clicks: i64 = 1;
+    extend: bool = false;
+    timeNs: i64 = 0;
+}
+
+// A region a pointer selects text in, paint-ordered like the other regions.
+// `hitsBefore` and `pansBefore` count the hit and pan regions declared
+// before it: the ones declared after it lie over it, and a pointer that
+// goes down on one of them selects nothing.
+SelectRegion :: struct {
+    id: u64;
+    frame: Frame;
+    hitsBefore: i64;
+    pansBefore: i64;
+    onSelect: Closure(*SelectGesture);
+}
+
+// A text a selection runs through, declared by the text view that draws it
+// in a selection area, in reading order. Laid out from `runs` in
+// `direction` at the width of `frame`, it is the paragraph the view draws.
+SelectableText :: struct {
+    area: u64;
+    frame: Frame;
+    text: string;
+    runs: []TextRun;
+    direction: TextDirection;
+}
+
+// What a selection area hands the texts it holds while they render: its id,
+// its selection, if it holds one, and the tint of the selected text. The
+// texts count themselves and write back where the selection's ends draw and
+// the box that holds the tint where it shows, in the frame's points.
+SelectionScope :: struct {
+    area: u64;
+    ends: ?SelectionEnds = null;
+    tint: Paint;
+    count: i64 = 0;
+    anchorCaret: ?Frame = null;
+    focusCaret: ?Frame = null;
+    bounds: ?Frame = null;
+}
+
+// The frame of a view an overlay is placed against.
+AnchorRegion :: struct {
+    id: u64;
+    frame: Frame;
+}
+
 SpokenToggle :: struct {
     label: string = "";
     on: bool = false;
@@ -365,6 +513,7 @@ Spoken :: enum {
     text: string;
     heading: string;
     button: string;
+    link: string;
     image: string;
     toggle: SpokenToggle;
     choice: SpokenChoice;
@@ -402,15 +551,23 @@ RenderContext :: struct {
     // intersection of the box of every clip around it.
     clips: [CLIP_STACK]Frame = @default;
     clipCount: i64 = 0;
-    // Optional hit/focus/scroll/pan/pinch/spoken sinks: the frame loop points
-    // these at the committed snapshot's lists; null (the default) makes
-    // declarations no-ops.
+    // Optional hit/focus/scroll/pan/pinch/context/drag/drop/anchor/spoken/
+    // select sinks: the frame loop points these at the committed snapshot's
+    // lists; null (the default) makes declarations no-ops.
     hits: *List(HitRegion) = null;
     focuses: *List(FocusRegion) = null;
     scrolls: *List(ScrollRegion) = null;
     pans: *List(PanRegion) = null;
     pinches: *List(PinchRegion) = null;
+    contexts: *List(ContextRegion) = null;
+    drags: *List(DragRegion) = null;
+    drops: *List(DropRegion) = null;
+    anchors: *List(AnchorRegion) = null;
     spokens: *List(SpokenRegion) = null;
+    selects: *List(SelectRegion) = null;
+    selectables: *List(SelectableText) = null;
+    // The selection area the texts drawn now are in.
+    selection: ?*SelectionScope = null;
 
     init :: (tree: *RenderTree) -> RenderContext {
         RenderContext{
@@ -436,12 +593,12 @@ RenderContext :: struct {
         }
     }
 
-    focusRegion :: (self: *RenderContext, id: u64, frame: Frame, onKey: ?Closure(*KeyEvent) = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, session: ?*TextInputSession = null) {
+    focusRegion :: (self: *RenderContext, id: u64, frame: Frame, onKey: ?Closure(*KeyEvent) = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, onDeleteForward: ?Closure() = null, session: ?*TextInputSession = null) {
         if self.focuses == null { return; }
         if f := self.bounded(frame) {
             self.focuses.append(.{ id = id, frame = f, onKey = onKey, onText = onText,
                 onComposition = onComposition, onDeleteBackward = onDeleteBackward,
-                keyboard = keyboard, session = session });
+                onDeleteForward = onDeleteForward, keyboard = keyboard, session = session });
         }
     }
 
@@ -464,6 +621,77 @@ RenderContext :: struct {
         if f := self.bounded(frame) {
             self.pinches.append(.{ id = id, frame = f, onPinch = onPinch });
         }
+    }
+
+    contextRegion :: (self: *RenderContext, id: u64, frame: Frame, onContext: Closure(Point)) {
+        if self.contexts == null { return; }
+        if f := self.bounded(frame) {
+            self.contexts.append(.{ id = id, frame = f, onContext = onContext });
+        }
+    }
+
+    dragRegion :: (self: *RenderContext, id: u64, frame: Frame, items: []DropItem) {
+        if self.drags == null { return; }
+        if f := self.bounded(frame) {
+            self.drags.append(.{ id = id, frame = f, items = items });
+        }
+    }
+
+    dropRegion :: (self: *RenderContext, id: u64, frame: Frame, onDrop: Closure(*Drop)) {
+        if self.drops == null { return; }
+        if f := self.bounded(frame) {
+            self.drops.append(.{ id = id, frame = f, onDrop = onDrop });
+        }
+    }
+
+    anchor :: (self: *RenderContext, id: u64, frame: Frame) {
+        if self.anchors == null { return; }
+        if f := self.bounded(frame) {
+            self.anchors.append(.{ id = id, frame = f });
+        }
+    }
+
+    selectRegion :: (self: *RenderContext, id: u64, frame: Frame, onSelect: Closure(*SelectGesture)) {
+        if self.selects == null { return; }
+        if f := self.bounded(frame) {
+            hits : i64 = 0;
+            if self.hits != null { hits = self.hits.len; }
+            pans : i64 = 0;
+            if self.pans != null { pans = self.pans.len; }
+            self.selects.append(.{ id = id, frame = f, hitsBefore = hits, pansBefore = pans, onSelect = onSelect });
+        }
+    }
+
+    // Declares `text`, which `para` lays out over `frame`, to the selection
+    // area it is drawn in, and tints the part of it the area's selection
+    // holds behind its glyphs. Outside a selection area it does nothing.
+    selectable :: (self: *RenderContext, frame: Frame, para: *Paragraph, text: string, runs: []TextRun, direction: TextDirection) {
+        sel := self.selection ?? return;
+        k := sel.count;
+        sel.count += 1;
+        if self.selectables != null {
+            self.selectables.append(.{ area = sel.area, frame = frame, text = text, runs = runs, direction = direction });
+        }
+        ends := sel.ends ?? return;
+        if ends.anchor.text == k { sel.anchorCaret = caretIn(frame, para, ends.anchor.byte); }
+        if ends.focus.text == k { sel.focusCaret = caretIn(frame, para, ends.focus.byte); }
+        start := ends.start();
+        end := ends.end();
+        if k < start.text or k > end.text { return; }
+        lo := if k == start.text then math.min(start.byte, text.len) else 0;
+        hi := if k == end.text then math.min(end.byte, text.len) else text.len;
+        if lo >= hi { return; }
+        boxes := para.spanBoxes(lo, hi);
+        for b in boxes {
+            box := Frame.make(frame.origin.x + b.origin.x, frame.origin.y + b.origin.y, b.size.width, b.size.height);
+            self.addRect(box, sel.tint);
+            if shown := self.bounded(box) {
+                grown := shown;
+                if bounds := sel.bounds { grown = bounds.union(shown); }
+                sel.bounds = grown;
+            }
+        }
+        boxes.deinit();
     }
 
     // What the view over `frame` says, and the id of the hit region it acts
@@ -563,19 +791,74 @@ RenderContext :: struct {
 
     // One line of text.
     addText :: (self: *RenderContext, frame: Frame, text: string, fontSize: f32, color: Paint, font: Font = .{}) {
-        self.addParagraph(frame, paragraphFor(text, fontSize, null, font), fontSize, color);
+        self.addParagraph(frame, paragraphFor(text, fontSize, null, font), color);
     }
 
+    // Every glyph of `para` in `color`, a node for each face and size in
+    // turn. The box a gradient runs across is `frame`.
+    addParagraph :: (self: *RenderContext, frame: Frame, para: *Paragraph, color: Paint) {
+        fill := self.tree.keepPaint(color, frame);
+        i : i64 = 0;
+        while i < para.runs.len {
+            r := para.runs.items[i];
+            j := i + 1;
+            while j < para.runs.len and para.runs.items[j].face == r.face and para.runs.items[j].size == r.size { j += 1; }
+            self.addGlyphs(frame, para, para.runs.items[i..j], fill, 0.0);
+            i = j;
+        }
+    }
+
+    // `para`, laid out from `runs`, drawn in the styles of its runs: the
+    // backgrounds, then the glyphs, then the underlines and strikethroughs.
+    // Italic text set in a face that is not italic leans by `SYNTHETIC_SLANT`.
     // The box a gradient runs across is `frame`.
-    addParagraph :: (self: *RenderContext, frame: Frame, para: *Paragraph, fontSize: f32, color: Paint) {
+    addRichText :: (self: *RenderContext, frame: Frame, para: *Paragraph, runs: []TextRun) {
+        for r in para.runs {
+            if bg := runs[r.run].style.background {
+                self.addRect(Frame.make(frame.origin.x + r.x, frame.origin.y + r.baseline - r.metrics.ascent, r.width, r.metrics.height), bg);
+            }
+        }
+        i : i64 = 0;
+        while i < para.runs.len {
+            r := para.runs.items[i];
+            j := i + 1;
+            while j < para.runs.len and para.runs.items[j].run == r.run { j += 1; }
+            style := runs[r.run].style;
+            slant : f32 = 0.0;
+            if style.font.italic {
+                if face := r.face { if !face.italic { slant = SYNTHETIC_SLANT; } }
+            }
+            self.addGlyphs(frame, para, para.runs.items[i..j], self.tree.keepPaint(style.color, frame), slant);
+            i = j;
+        }
+        for r in para.runs {
+            style := runs[r.run].style;
+            m := r.metrics;
+            x := frame.origin.x + r.x;
+            baseline := frame.origin.y + r.baseline;
+            if style.underline {
+                self.addRect(Frame.make(x, baseline - m.underline.position, r.width, m.underline.thickness), style.color);
+            }
+            if style.strikethrough {
+                self.addRect(Frame.make(x, baseline - m.strikethrough.position, r.width, m.strikethrough.thickness), style.color);
+            }
+        }
+    }
+
+    // One node for glyph runs that follow each other in `para`'s glyphs and
+    // share a face and a size.
+    addGlyphs :: (self: *RenderContext, frame: Frame, para: *Paragraph, rs: []GlyphRun, fill: NodePaint, slant: f32) {
+        first := rs[0].firstGlyph;
+        last := rs[rs.len - 1];
         self.tree.add(.{
             type = .text,
             frame = frame,
             text = para.text,
-            glyphs = para.glyphs.items,
-            face = para.face,
-            fontSize = fontSize,
-            fill = self.tree.keepPaint(color, frame),
+            glyphs = para.glyphs.items[first..last.firstGlyph + last.glyphCount],
+            face = rs[0].face,
+            fontSize = rs[0].size,
+            slant = slant,
+            fill = fill,
             opacity = self.opacity,
             depth = self.depth,
         });
@@ -599,11 +882,26 @@ RenderContext :: struct {
         self.depth += 1;
     }
 
+    // The part of `bitmap` from `uvMin` to `uvMax` stretched over `frame`.
+    // The bitmap lives until the frame after next commits.
+    addBitmap :: (self: *RenderContext, frame: Frame, bitmap: *Bitmap, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.tree.add(.{
+            type = .image,
+            frame = frame,
+            bitmap = bitmap,
+            uvMin = uvMin,
+            uvMax = uvMax,
+            opacity = self.opacity,
+            depth = self.depth,
+        });
+        self.depth += 1;
+    }
+
     // Draw a triangle range of the mesh the renderer holds (UIRenderer.setMesh).
     // `transform` takes mesh positions all the way to clip space, so the node
     // carries no frame; depth testing is on for the range and off again after
     // it.
-    addMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: Mat4, tint: Color) {
+    addMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color) {
         self.tree.add(.{
             type = .mesh,
             meshIndexFirst = indexFirst,
@@ -620,7 +918,7 @@ RenderContext :: struct {
     // (UIRenderer.setSkinnedMesh), skinned against the palette last given
     // to UIRenderer.setBonePalette. `transform` takes skinned positions to
     // clip space; depth testing is on for the range and off again after it.
-    addSkinnedMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: Mat4, tint: Color) {
+    addSkinnedMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color) {
         self.tree.add(.{
             type = .skinnedMesh,
             meshIndexFirst = indexFirst,
@@ -743,4 +1041,10 @@ RenderContext :: struct {
         });
         self.opacity = prevOpacity;
     }
+}
+
+// The caret at `byte` of `para`, laid out over `frame`, in the frame's points.
+private caretIn :: (frame: Frame, para: *Paragraph, byte: i64) -> Frame {
+    c := para.caretRect(math.min(byte, para.text.len));
+    Frame.make(frame.origin.x + c.origin.x, frame.origin.y + c.origin.y, c.size.width, c.size.height)
 }

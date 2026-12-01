@@ -1,0 +1,106 @@
+// Fibers on four threads of a core park, wake and cancel each other, in each
+// mode of the core. A wake or a cancel can reach a fiber while its thread
+// still puts the park in place: the fiber goes on once, after the park is in
+// place. Each round, a group of
+// tasks waits on a word with no deadline, and a cancel of the group ends
+// each task; ping and pong wake each other through two words; and a thread
+// that is no worker of the core wakes a fiber.
+@import "modules/std.sx";
+@import "modules/std/evented.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/park.sx";
+core :: @import "modules/std/core.sx";
+
+ROUNDS :: 300;
+TASKS :: 8;
+PINGS :: 2000;
+
+Shared :: struct {
+    k: *evented.Core;
+    never: u32 = 0;
+    canceled: i64 = 0;
+    ping: u32 = 0;
+    pong: u32 = 0;
+    outside: u32 = 0;
+}
+
+bytesOf :: (p: *$T) -> []u8 {
+    return .{ ptr = @reinterpret([*]u8, p), len = @sizeOf(T) };
+}
+
+outsider :: (arg: *void) -> *void abi(.c) {
+    s : *Shared = arg.(*Shared);
+    for i in 0..ROUNDS {
+        while @atomicLoad(u32, *s.outside, .acquire) != 1 {}
+        @atomicStore(u32, *s.outside, 2, .release);
+        park.wake(*s.outside, 1);
+    }
+    return null;
+}
+
+pingLoop :: (s: *Shared) {
+    for i in 0..PINGS {
+        v := (i + 1).(u32);
+        @atomicStore(u32, *s.ping, v, .release);
+        park.wake(*s.ping, 1);
+        while @atomicLoad(u32, *s.pong, .acquire) != v { s.k.wait(*s.pong, v - 1, null); }
+    }
+}
+
+pongLoop :: (s: *Shared) {
+    for i in 0..PINGS {
+        v := (i + 1).(u32);
+        while @atomicLoad(u32, *s.ping, .acquire) != v { s.k.wait(*s.ping, v - 1, null); }
+        @atomicStore(u32, *s.pong, v, .release);
+        park.wake(*s.pong, 1);
+    }
+}
+
+main :: () -> i64 {
+    if run(.pinned) != 0 { return 1; }
+    return run(.stealing);
+}
+
+run :: (mode: evented.Mode) -> i64 {
+    k : evented.Core = .{ threadLimit = 3, mode = mode };
+    k.setup() catch { print("no setup\n"); return 1; };
+    sh : Shared = .{ k = *k };
+    sp := *sh;
+    th := thread.Thread.spawn(outsider, sp) catch { return 1; };
+
+    waiter := mem.closure(|ctx: *void| {
+        s : *Shared = ctx.(**Shared).*;
+        while true {
+            _, e := s.k.waitCancelable(*s.never, 0, null);
+            if e { break; }
+        }
+        _ = @atomicFetchAdd(i64, *s.canceled, 1, .acqRel);
+    });
+    pinger := mem.closure(|ctx: *void| { pingLoop(ctx.(**Shared).*); });
+    ponger := mem.closure(|ctx: *void| { pongLoop(ctx.(**Shared).*); });
+
+    lost := 0;
+    for r in 0..ROUNDS {
+        g : core.TaskGroup = .{};
+        for i in 0..TASKS {
+            k.groupConcurrent(*g, bytesOf(*sp), waiter) catch { return 1; };
+        }
+        k.groupCancel(*g, null);
+
+        @atomicStore(u32, *sh.ping, 0, .release);
+        @atomicStore(u32, *sh.pong, 0, .release);
+        g2 : core.TaskGroup = .{};
+        k.groupConcurrent(*g2, bytesOf(*sp), pinger) catch { return 1; };
+        k.groupConcurrent(*g2, bytesOf(*sp), ponger) catch { return 1; };
+        k.groupAwait(*g2, null) catch {};
+
+        @atomicStore(u32, *sh.outside, 1, .release);
+        while @atomicLoad(u32, *sh.outside, .acquire) == 1 { k.wait(*sh.outside, 1, null); }
+        if @atomicLoad(u32, *sh.outside, .acquire) != 2 { lost += 1; }
+    }
+    th.join();
+    k.deinit();
+    print("{}: canceled {} of {} tasks\n", mode, sh.canceled, ROUNDS * TASKS);
+    print("ping-pong rounds: {}, outside wakes lost: {}\n", ROUNDS, lost);
+    0
+}

@@ -30,9 +30,9 @@ const types = @import("types.zig");
 const TypeId = types.TypeId;
 
 /// How an intrinsic call is dispatched. This describes DISPATCH, not
-/// stage-availability — the two are independent. `@sqrt` and `@atomicLoad` are
+/// stage-availability — the two are independent. `@mathSqrt` and `@atomicLoad` are
 /// both `.lower`. The VM interprets the atomic ops `@atomicLoad` lowers to,
-/// and evaluates the `call_builtin` that `@sqrt` lowers to.
+/// and evaluates the `call_builtin` that `@mathSqrt` lowers to.
 pub const Mode = enum {
     /// Handled at lowering — folded to a constant, or lowered to IR ops.
     lower,
@@ -96,18 +96,72 @@ pub const Id = enum(u16) {
     // ── build.sx — the BuildOptions surface (evaluate-only) ─────────────────
     @"@buildOptions",
     @"@onBuild",
-    // ── math/scalar.sx ──────────────────────────────────────────────────────
-    @"@sqrt",
-    @"@sin",
-    @"@cos",
-    @"@floor",
-    @"@exp",
-    // ── std/core.sx — bit scans ─────────────────────────────────────────────
-    @"@clz",
-    @"@ctz",
-    @"@popCount",
-    // ── std/core.sx — lane mask ─────────────────────────────────────────────
-    @"@bitMask",
+    // ── std/fs/comptime.sx — the file system of the build host (evaluate-only)
+    @"@comptimeFsOpen",
+    @"@comptimeFsClose",
+    @"@comptimeFsRead",
+    @"@comptimeFsWrite",
+    @"@comptimeFsSeek",
+    @"@comptimeFsSetLength",
+    @"@comptimeFsModifiedSeconds",
+    @"@comptimeFsAccess",
+    @"@comptimeFsCreateDir",
+    @"@comptimeFsDeleteFile",
+    @"@comptimeFsDeleteDir",
+    @"@comptimeFsRename",
+    @"@comptimeFsSetMode",
+    @"@comptimeFsSetModifiedSeconds",
+    @"@comptimeFsRealPath",
+    @"@comptimeFsSymLink",
+    @"@comptimeFsReadLink",
+    @"@comptimeFsOpenDir",
+    @"@comptimeFsReadDir",
+    @"@comptimeFsCloseDir",
+    // ── std/math/scalar.sx ──────────────────────────────────────────────────
+    @"@mathSqrt",
+    @"@mathAbs",
+    @"@mathFloor",
+    @"@mathCeil",
+    @"@mathTrunc",
+    @"@mathRound",
+    @"@mathCopySign",
+    @"@mathFma",
+    @"@mathSin",
+    @"@mathCos",
+    @"@mathTan",
+    @"@mathAsin",
+    @"@mathAcos",
+    @"@mathAtan",
+    @"@mathAtan2",
+    @"@mathExp",
+    @"@mathExp2",
+    @"@mathLog",
+    @"@mathLog2",
+    @"@mathLog10",
+    @"@mathPow",
+    // ── std/math/checked.sx ─────────────────────────────────────────────────
+    @"@mathAddOverflow",
+    @"@mathSubOverflow",
+    @"@mathMulOverflow",
+    @"@mathSaturatingAdd",
+    @"@mathSaturatingSub",
+    // ── std/bits.sx ─────────────────────────────────────────────────────────
+    @"@bitLeadingZeros",
+    @"@bitTrailingZeros",
+    @"@bitCountOnes",
+    @"@bitByteSwap",
+    @"@bitReverse",
+    @"@bitRotateLeft",
+    @"@bitRotateRight",
+    // ── std/simd.sx ─────────────────────────────────────────────────────────
+    @"@simdMask",
+    @"@simdSplat",
+    @"@simdSelect",
+    @"@simdMin",
+    @"@simdMax",
+    @"@simdReduceAdd",
+    @"@simdReduceMin",
+    @"@simdReduceMax",
     // ── std/atomic.sx ───────────────────────────────────────────────────────
     @"@atomicLoad",
     @"@atomicStore",
@@ -134,6 +188,8 @@ pub const Id = enum(u16) {
     @"@envType",
     @"@envOf",
     @"@callPtr",
+    // ── std/test.sx ─────────────────────────────────────────────────────────
+    @"@tests",
 };
 
 pub const Entry = struct {
@@ -159,11 +215,17 @@ pub const Entry = struct {
 };
 
 const core = "modules/std/core.sx";
+const mem = "modules/std/mem.sx";
+const bits = "modules/std/bits.sx";
+const simd = "modules/std/simd.sx";
 const meta = "modules/std/meta.sx";
-const scalar = "modules/math/scalar.sx";
+const math_scalar = "modules/std/math/scalar.sx";
+const math_checked = "modules/std/math/checked.sx";
 const atomic = "modules/std/atomic.sx";
 const compiler = "modules/compiler.sx";
 const build = "modules/build.sx";
+const test_mod = "modules/std/test.sx";
+pub const comptime_fs = "modules/std/fs/comptime.sx";
 
 /// The registry. Every `@` declaration in the library appears here
 /// exactly once, and every entry has a handler reachable from the dispatch
@@ -228,24 +290,82 @@ pub const entries = [_]Entry{
     .{ .id = .@"@buildOptions", .module = build, .name = "@buildOptions", .mode = .evaluate, .arity = 0 },
     .{ .id = .@"@onBuild", .module = build, .name = "@onBuild", .mode = .evaluate, .arity = 1 },
 
-    // ── math: lowered to a `call_builtin` the LLVM backend maps to an
-    // intrinsic / libm call. The VM evaluates the same ops (`@sqrt` / `@sin` /
-    // `@cos` / `@floor` / `@exp`), so `@run @sqrt(x)` is a compile-time constant.
-    .{ .id = .@"@sqrt", .module = scalar, .name = "@sqrt", .mode = .lower, .arity = 1 },
-    .{ .id = .@"@sin", .module = scalar, .name = "@sin", .mode = .lower, .arity = 1 },
-    .{ .id = .@"@cos", .module = scalar, .name = "@cos", .mode = .lower, .arity = 1 },
-    .{ .id = .@"@floor", .module = scalar, .name = "@floor", .mode = .lower, .arity = 1 },
-    .{ .id = .@"@exp", .module = scalar, .name = "@exp", .mode = .lower, .arity = 1 },
+    // ── std/fs/comptime.sx: the file system of the machine that runs the
+    // compiler. The VM services each on the host's libc, so a `@run` of a
+    // cross-target build reads and writes the host's files with the host's ABI.
+    .{ .id = .@"@comptimeFsOpen", .module = comptime_fs, .name = "@comptimeFsOpen", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsClose", .module = comptime_fs, .name = "@comptimeFsClose", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsRead", .module = comptime_fs, .name = "@comptimeFsRead", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsWrite", .module = comptime_fs, .name = "@comptimeFsWrite", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSeek", .module = comptime_fs, .name = "@comptimeFsSeek", .mode = .evaluate, .arity = 3 },
+    .{ .id = .@"@comptimeFsSetLength", .module = comptime_fs, .name = "@comptimeFsSetLength", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsModifiedSeconds", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsAccess", .module = comptime_fs, .name = "@comptimeFsAccess", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsCreateDir", .module = comptime_fs, .name = "@comptimeFsCreateDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsDeleteFile", .module = comptime_fs, .name = "@comptimeFsDeleteFile", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsDeleteDir", .module = comptime_fs, .name = "@comptimeFsDeleteDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsRename", .module = comptime_fs, .name = "@comptimeFsRename", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSetMode", .module = comptime_fs, .name = "@comptimeFsSetMode", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSetModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsSetModifiedSeconds", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsRealPath", .module = comptime_fs, .name = "@comptimeFsRealPath", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSymLink", .module = comptime_fs, .name = "@comptimeFsSymLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsReadLink", .module = comptime_fs, .name = "@comptimeFsReadLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsOpenDir", .module = comptime_fs, .name = "@comptimeFsOpenDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsReadDir", .module = comptime_fs, .name = "@comptimeFsReadDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsCloseDir", .module = comptime_fs, .name = "@comptimeFsCloseDir", .mode = .evaluate, .arity = 1 },
 
-    // ── bit scans: lowered to a `call_builtin` the LLVM backend maps to
-    // `llvm.ctlz` / `llvm.cttz` / `llvm.ctpop`, which the VM evaluates too.
-    .{ .id = .@"@clz", .module = core, .name = "@clz", .mode = .lower, .arity = 1, .ret = .i64 },
-    .{ .id = .@"@ctz", .module = core, .name = "@ctz", .mode = .lower, .arity = 1, .ret = .i64 },
-    .{ .id = .@"@popCount", .module = core, .name = "@popCount", .mode = .lower, .arity = 1, .ret = .i64 },
+    // ── math: lowered to `call_builtin` ops the LLVM backend maps to hardware
+    // LLVM intrinsics (`llvm.sqrt`, `llvm.fabs`, `llvm.abs`, `llvm.floor`,
+    // `llvm.ceil`, `llvm.trunc`, `llvm.round`, `llvm.copysign`, `llvm.fma`,
+    // `llvm.sin`/`cos`/`exp`/`exp2`/`log`/`log2`/`log10`/`pow`) or C99 libm
+    // (`tan`/`asin`/`acos`/`atan`/`atan2`), and the VM evaluates too.
+    .{ .id = .@"@mathSqrt", .module = math_scalar, .name = "@mathSqrt", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathAbs", .module = math_scalar, .name = "@mathAbs", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathFloor", .module = math_scalar, .name = "@mathFloor", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathCeil", .module = math_scalar, .name = "@mathCeil", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathTrunc", .module = math_scalar, .name = "@mathTrunc", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathRound", .module = math_scalar, .name = "@mathRound", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathCopySign", .module = math_scalar, .name = "@mathCopySign", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathFma", .module = math_scalar, .name = "@mathFma", .mode = .lower, .arity = 3 },
+    .{ .id = .@"@mathSin", .module = math_scalar, .name = "@mathSin", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathCos", .module = math_scalar, .name = "@mathCos", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathTan", .module = math_scalar, .name = "@mathTan", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathAsin", .module = math_scalar, .name = "@mathAsin", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathAcos", .module = math_scalar, .name = "@mathAcos", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathAtan", .module = math_scalar, .name = "@mathAtan", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathAtan2", .module = math_scalar, .name = "@mathAtan2", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathExp", .module = math_scalar, .name = "@mathExp", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathExp2", .module = math_scalar, .name = "@mathExp2", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathLog", .module = math_scalar, .name = "@mathLog", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathLog2", .module = math_scalar, .name = "@mathLog2", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathLog10", .module = math_scalar, .name = "@mathLog10", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@mathPow", .module = math_scalar, .name = "@mathPow", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathAddOverflow", .module = math_checked, .name = "@mathAddOverflow", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathSubOverflow", .module = math_checked, .name = "@mathSubOverflow", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathMulOverflow", .module = math_checked, .name = "@mathMulOverflow", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathSaturatingAdd", .module = math_checked, .name = "@mathSaturatingAdd", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@mathSaturatingSub", .module = math_checked, .name = "@mathSaturatingSub", .mode = .lower, .arity = 2 },
 
-    // ── lane mask: a `call_builtin` the LLVM backend maps to a bitcast of the
-    // `<N x i1>` to an `iN`. Its result type is `@int(N, .unsigned)`.
-    .{ .id = .@"@bitMask", .module = core, .name = "@bitMask", .mode = .lower, .arity = 1 },
+    // ── bits: lowered to `call_builtin` ops the LLVM backend maps to
+    // `llvm.ctlz` / `llvm.cttz` / `llvm.ctpop` / `llvm.bswap` /
+    // `llvm.bitreverse` / `llvm.fshl` / `llvm.fshr`, and the VM evaluates too.
+    .{ .id = .@"@bitLeadingZeros", .module = bits, .name = "@bitLeadingZeros", .mode = .lower, .arity = 1, .ret = .i64 },
+    .{ .id = .@"@bitTrailingZeros", .module = bits, .name = "@bitTrailingZeros", .mode = .lower, .arity = 1, .ret = .i64 },
+    .{ .id = .@"@bitCountOnes", .module = bits, .name = "@bitCountOnes", .mode = .lower, .arity = 1, .ret = .i64 },
+    .{ .id = .@"@bitByteSwap", .module = bits, .name = "@bitByteSwap", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@bitReverse", .module = bits, .name = "@bitReverse", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@bitRotateLeft", .module = bits, .name = "@bitRotateLeft", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@bitRotateRight", .module = bits, .name = "@bitRotateRight", .mode = .lower, .arity = 2 },
+
+    // ── simd: vector mask, splat, select, lane min/max, and horizontal reductions.
+    .{ .id = .@"@simdMask", .module = simd, .name = "@simdMask", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@simdSplat", .module = simd, .name = "@simdSplat", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@simdSelect", .module = simd, .name = "@simdSelect", .mode = .lower, .arity = 3 },
+    .{ .id = .@"@simdMin", .module = simd, .name = "@simdMin", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@simdMax", .module = simd, .name = "@simdMax", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@simdReduceAdd", .module = simd, .name = "@simdReduceAdd", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@simdReduceMin", .module = simd, .name = "@simdReduceMin", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@simdReduceMax", .module = simd, .name = "@simdReduceMax", .mode = .lower, .arity = 1 },
 
     // ── atomics: lowered to dedicated atomic IR ops. `.lower`, yet they DO
     // evaluate at comptime — the VM interprets the ops they lower to.
@@ -268,8 +388,8 @@ pub const entries = [_]Entry{
     // directly and `@run` sees an ordinary access. The `@` is part of the name:
     // these are compiler-maintained contracts (contracts.zig) as well as
     // intrinsics.
-    .{ .id = .@"@volatileLoad", .module = core, .name = "@volatileLoad", .mode = .lower, .arity = 2 },
-    .{ .id = .@"@volatileStore", .module = core, .name = "@volatileStore", .mode = .lower, .arity = 3 },
+    .{ .id = .@"@volatileLoad", .module = mem, .name = "@volatileLoad", .mode = .lower, .arity = 2 },
+    .{ .id = .@"@volatileStore", .module = mem, .name = "@volatileStore", .mode = .lower, .arity = 3 },
 
     // The persist primitives. `@envType` folds to a type, so it also answers
     // in a type-argument slot; `@envOf` carries its argument's env through at
@@ -291,6 +411,10 @@ pub const entries = [_]Entry{
     .{ .id = .@"@vaArg", .module = core, .name = "@vaArg", .mode = .lower, .arity = 2 },
     .{ .id = .@"@vaCopy", .module = core, .name = "@vaCopy", .mode = .lower, .arity = 2, .ret = .void },
     .{ .id = .@"@vaEnd", .module = core, .name = "@vaEnd", .mode = .lower, .arity = 1, .ret = .void },
+
+    // Test runner table: returns `[]@TestEntry` of active tests in test mode
+    // (empty slice outside test mode).
+    .{ .id = .@"@tests", .module = test_mod, .name = "@tests", .mode = .lower, .arity = 0 },
 };
 
 /// Look up an intrinsic by its declared name. `source_file` is the declaration's

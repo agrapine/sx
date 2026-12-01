@@ -1,0 +1,108 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+
+Shared :: struct {
+    mu: thread.Mutex = .{};
+    counter: i64 = 0;
+    gate: i64 = 0;
+}
+
+// Raw-thread entry: C->sx boundary, own fabricated context.
+bumpEntry :: (arg: *void) -> *void abi(.c) {
+    sh : *Shared = arg.(*Shared);
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        i := 0;
+        while i < 1000 {
+            sh.mu.lock();
+            sh.counter += 1;
+            sh.mu.unlock();
+            i += 1;
+        }
+    }
+    return null;
+}
+
+// Pool tasks are default-conv: they run inside a worker's context.
+AddArg :: struct {
+    sh: *Shared;
+    v: i64;
+}
+
+addTask :: (arg: usize) {
+    a : *AddArg = @reinterpret(*AddArg, arg);
+    a.sh.mu.lock();
+    a.sh.counter += a.v;
+    a.sh.mu.unlock();
+}
+
+// Holds its worker hostage until the gate opens (backpressure case).
+gateTask :: (arg: usize) {
+    sh : *Shared = @reinterpret(*Shared, arg);
+    while true {
+        sh.mu.lock();
+        g := sh.gate;
+        sh.mu.unlock();
+        if g != 0 { return; }
+    }
+}
+
+gateTaskNoop :: (arg: usize) {}
+
+// Raw threads contend on a Mutex, the Pool runs each submitted task once across
+// its workers, a full backlog refuses a submit, and deinit joins with queued
+// work finished.
+@test("threads, the pool, and backpressure") {
+    sh : Shared = .{};
+    try sh.mu.setup();
+
+    ths : [4]thread.Thread = ---;
+    i := 0;
+    while i < 4 {
+        ths[i] = try thread.Thread.spawn(bumpEntry, *sh);
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        ths[i].join();
+        i += 1;
+    }
+    try test.expectEqual(sh.counter, 4000);
+
+    // Each of 100 tasks adds its index + 1.
+    sh.counter = 0;
+    pool : thread.Pool = .{};
+    try pool.setup(4, 128);
+    args : [*]AddArg = (context.allocator.allocBytes(100 * @sizeOf(AddArg))).([*]AddArg);
+    defer context.allocator.deallocBytes(args);
+    n := 0;
+    while n < 100 {
+        args[n] = AddArg{ sh = *sh, v = (n + 1) };
+        try test.expect(pool.submit(addTask, @reinterpret(usize, *args[n])), "submit refused");
+        n += 1;
+    }
+    pool.deinit();
+    try test.expectEqual(sh.counter, 5050);
+
+    // One worker held at the gate, so a backlog of 2 fills.
+    sh.gate = 0;
+    p2 : thread.Pool = .{};
+    try p2.setup(1, 2);
+    try test.expect(p2.submit(gateTask, @reinterpret(usize, *sh)));
+    spins := 0;
+    taken := false;
+    while !taken and spins < 100000000 {
+        p2.mu.lock();
+        taken = p2.len == 0;
+        p2.mu.unlock();
+        spins += 1;
+    }
+    try test.expect(taken, "worker never took the gate task");
+    try test.expect(p2.submit(gateTaskNoop, 0));
+    try test.expect(p2.submit(gateTaskNoop, 0));
+    try test.expect(!p2.submit(gateTaskNoop, 0), "full backlog must refuse");
+    sh.mu.lock();
+    sh.gate = 1;
+    sh.mu.unlock();
+    p2.deinit();
+}

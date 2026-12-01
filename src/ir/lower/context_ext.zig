@@ -322,9 +322,6 @@ pub fn contextExtensionDefault(self: *Lowering, fname: []const u8, fty: types_mo
         const frame = Lowering.ConstValueFrame{ .value = de, .parent = self.context_default_frame };
         self.context_default_frame = &frame;
         defer self.context_default_frame = frame.parent;
-        const saved_edc = self.emitting_default_context;
-        self.emitting_default_context = true;
-        defer self.emitting_default_context = saved_edc;
         const saved = self.lexicalContext();
         defer self.restoreLexicalContext(saved);
         self.setDeclarationContext(de);

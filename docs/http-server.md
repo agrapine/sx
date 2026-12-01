@@ -27,7 +27,7 @@ main :: () -> i32 {
 `Server.run()` loops until `Server.stop()` is requested, then drains and returns;
 `Server.close()` frees everything. `Server.tick(maxWaitMs)` runs one bounded
 loop iteration — useful for driving the server and its clients in one thread
-(see `examples/http/1633-http-server.sx`).
+(see `library/modules/std/http/server.test.sx`).
 
 ---
 
@@ -49,8 +49,8 @@ Three dispatch models, chosen by `Config`:
 - **Inline** (default): handlers run on the loop thread, run-to-completion.
 - **Pool** (`threadPoolCount > 0`): handlers run on worker threads; slow
   handlers stop stalling the loop; hard `handlerTimeoutMs` enforcement.
-- **Fibers** (`Config.fibers`): handlers run as M:1 fibers ON the
-  loop thread. A fiber handler may block-style `req.readBody` — the fiber
+- **Fibers** (`Config.fibers`): handlers run as tasks of `context.io` ON
+  the loop thread. A fiber handler may block-style `req.readBody` — the fiber
   suspends and the loop wakes it when body bytes arrive — so
   `streamRequestBody` works WITHOUT a pool, while everything stays
   single-threaded (no locks in handler code, no thread-safe-allocator
@@ -59,23 +59,24 @@ Three dispatch models, chosen by `Config`:
   stays advisory). Setup:
 
   ```sx
-  fs :: @import "modules/std/http/fiber_sched.sx";   // opt-in: compiles the fiber runtime
-  …
-  runner := fs.SchedRunner.init();                   // must outlive the Server
-  cfg : http.Config = .{ …, streamRequestBody = true, fibers = runner };
-  srv, e := http.Server.init(cfg, handler, ctx);
-  … srv.run(); srv.close();
-  runner.deinit();                                   // caller owns the runner
+  ev : io.Evented = .{ threadLimit = 0 };
+  ev.setup() catch { … };
+  push .{ io = *ev } {
+      cfg : http.Config = .{ …, streamRequestBody = true, fibers = true };
+      srv, e := http.Server.init(cfg, handler, ctx);
+      … srv.run(); srv.close();
+  }
+  ev.deinit();
   ```
 
-  The provider (`fiber_sched.sx`) wraps `std/sched`, which has the
-  context-switch asm of aarch64 and x86-64. It is a direct import, never
-  re-exported, so a program without fibers does not compile that asm.
-  Fibers and a pool together are rejected (`HttpErr.Config`). A fiber
-  handler runs with the runner's scheduler as `context.io`:
-  `context.io.waitFd`, `context.io.sleep` and a client call park the
-  fiber, and the server's loop wakes it, because it watches the
-  scheduler's loop and its nearest timer. `resp.stream` producers follow
+  Each handler runs as a task of `context.io`, which runs `async` tasks on
+  the thread that starts them (`io.Evented` in `.pinned`, its default). The
+  loop of the server parks on its own descriptor while it waits, so the
+  handler tasks run. `run` and `close` run under the same `context.io`.
+  Fibers and a pool together are rejected (`HttpErr.Config`). A wait of a
+  handler through `context.io` (`context.io.waitFd`, `io.sleep`, a client
+  call) parks its task. `run` cancels the handler tasks that remain and
+  returns once each returned. `resp.stream` producers follow
   the INLINE lifetime contract (the fiber's stack is gone when the producer is
   pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
   guard-paged stack** — keep large buffers on the heap or the per-request
@@ -120,8 +121,10 @@ allocator and **never shares allocator state across threads**.
 - **The Server's constructing allocator must be thread-safe in pool mode**
   (`GPA`/malloc — never an `Arena`). The pool worker hand-off and the
   completion path touch it from multiple threads.
-- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena` and every
-  other context-flowing allocator is not** — never share one across threads.
+- **`GPA` is thread-safe** (malloc/free). **`Arena`
+  allocates from any thread** when its parent is thread-safe. Its `reset` and
+  `deinit` are not thread-safe. **Every other context-flowing allocator is not
+  thread-safe** — never share one across threads.
 - Connection read buffers live across ticks and are **reused** connection-to-
   connection (a buffer pool); they're freed at `Server.close()`.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
@@ -179,7 +182,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
   `Transfer-Encoding: chunked` without buffering it whole. The producer is a
   resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
   pulls one bounded piece at a time, backpressure-aware. See
-  `examples/http/1674-http-streaming.sx`.
+  `library/modules/std/http/server_streaming.test.sx`.
   - **Pool mode**: the producer is pumped **by the worker that ran the
     handler**, inside the request's scope — `ctx` may reference `req.*` views
     and per-request-arena allocations (they outlive every pull), and a slow
@@ -198,7 +201,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
 - **Request bodies (accumulated, the default)**: a `Content-Length` or
   `Transfer-Encoding: chunked` body is decoded into `Request.body`, bounded by
   `Config.maxBody` with early **413** rejection. See
-  `examples/http/1675-http-request-body.sx`.
+  `library/modules/std/http/wire.test.sx`.
 - **Request-body streaming** (`Config.streamRequestBody`, **pool mode
   only**): every body-carrying request is dispatched at HEADERS-COMPLETE with
   `Request.body == ""`; the handler pulls the decoded body incrementally —
@@ -228,7 +231,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
     block the loop thread that feeds it) — `Server.init` raises
     `HttpErr.Config`.
 
-  See `examples/http/1698-http-stream-request-body.sx`.
+  See `library/modules/std/http/server_streaming.test.sx`.
 
 ---
 
@@ -302,8 +305,120 @@ inbound message: a longer one fails the connection with 1009 and `recv` or
 while it reads, and holds its storage — and each Message's — in the
 `context.allocator` current at `connect`.
 
-See `examples/http/websocket-upgraded-route-frees-its-pool-worker.sx` and the
-other `websocket-*` examples.
+See `library/modules/std/http/websocket.test.sx`.
+
+---
+
+## Streamed responses and Server-Sent Events (client)
+
+`http.Client.recvStreamOn(conn)` reads the head of a response and gives a
+`ClientStream`. Its `next` gives the decoded body in parts as they come,
+and null at the end of the body:
+
+```sx
+s := http.Client.recvStreamOn(*conn) catch |e| { … };
+while true {
+    part := s.next() catch |e| { … };
+    bytes := part ?? break;     // a view, good until the next call
+    …
+}
+s.deinit();
+```
+
+- A part is a view into a 16 KiB window of wire bytes, or of decoded bytes
+  for a gzip or deflate body. The stream removes Content-Length, chunked
+  and close-delimited framing as `recvOn` does, and raises the same
+  `ClientErr`s.
+- `next` reads the connection only when neither the wire window nor the
+  decoder holds bytes of the body.
+- The stream reads through a copy of the handles of `conn`. Once `next`
+  gave null, `conn` carries the next request. A stream given up before its
+  end leaves `conn` for `closeConn` only.
+- `http.Client.fetchStream(method, url, extraHeaders, body, opts)` follows
+  redirects as `fetch` does, and gives the final response as a
+  `ClientStream` that owns its connection: `deinit` closes it.
+- `recvOn` and `fetch` read through a `ClientStream`. For them,
+  `ClientOpts.maxResponseBytes` bounds the head plus the decoded body. For a
+  stream, it bounds the head.
+
+## A request body in parts (client)
+
+The body of a request is an `http.ClientBody`: `.none`, `.bytes{text}`,
+which goes in one write with the head, or `.parts{*p}`. An
+`http.ClientParts` is a body that the client reads from a `Reader` and
+sends in parts. Each part is the bytes that one read puts in the buffer of
+the reader, so the length of that buffer sets the part size:
+
+```sx
+f := try fs.openFile(path, .read);
+defer f.close();
+total := try f.length();
+buf := mem.alloc(context.allocator, u8, 65536);
+defer mem.free(context.allocator, buf);
+r := f.reader(buf);
+onPart := |sent: i64|_{ total } -> bool {
+    print("{}%\n", sent * 100 / total);
+    true                         // false stops the request
+};
+parts : http.ClientParts = .{ source = *r.interface, length = total, progress = *onPart };
+res := try http.Client.fetch("PUT", url, "", .parts{*parts}, .{ ioTimeoutMs = 30000 });
+```
+
+- A body with a `length` goes with that Content-Length, and the client
+  reads no more of the source. A body with no `length` goes in the chunked
+  transfer coding, to the end of the source.
+- After each part, the client calls `progress` with `sent`, the bytes of
+  the body written. False stops the request: the call raises
+  `ClientErr.Stopped`. A source that fails, or that ends before `length`,
+  raises `ClientErr.Source`.
+- `ClientOpts.ioTimeoutMs` bounds each wait for the connection to take a
+  part, so a body on which no byte moves for that time fails with
+  `ClientErr.Send`.
+- After a raise, the connection can carry part of a request: `fetch` and
+  `ClientPool` close it, and a caller of `sendOn` closes its own.
+- A 307 or 308 after a body in parts comes back to the caller, because its
+  source was read. `ClientPool` sends a request again on a new connection
+  only when no byte of its body went out.
+
+See `examples/http/an-http-client-sends-a-request-body-in-parts-and-reports-each-part.sx`.
+
+`std/http/sse.sx` is a client of a `text/event-stream`, with the semantics
+of the EventSource of the WHATWG HTML standard:
+
+```sx
+es := sse.open("https://host/events", "Authorization: Bearer t\r\n", opts);
+while true {
+    part := es.next() catch |e| { … break; };   // Refused, Url, Header, Canceled
+    match part {
+        case .open: { … }                       // a connection opened
+        case .message: |m| { … }                // m.type, m.data, m.lastEventId
+        case .lost: |e| { … }                   // null: the stream ended
+    }
+}
+es.close();
+```
+
+- The first `next` connects. Each request sends `Accept: text/event-stream`
+  and `Cache-Control: no-cache`, and `Last-Event-ID` once an event set one.
+  A header line of the caller that names one of these is `Error.Header`.
+- A status other than 200, or a Content-Type other than
+  `text/event-stream`, closes the client and raises `Error.Refused` with the
+  status. A later `next` raises `Error.Closed`.
+- A connection that ends, or that cannot be made, gives `.lost`. The next
+  `next` waits `retryMs` (3000 at `open`, set by a `retry` field) through
+  `context.io`, then connects again. The last event ID carries over to the
+  new connection. Call `close` instead to stop.
+- The stream is read line by line: CR, LF and CRLF end a line, a leading
+  BOM and comment lines are skipped, `data` lines are joined by LF, and an
+  `id` that holds NUL is ignored. A blank line dispatches the event, unless
+  it has no data. An event that the stream ends before its blank line is
+  not given. Invalid UTF-8 is not replaced.
+- An Event's strings are good until the next call on the client.
+  `ClientOpts.maxResponseBytes` bounds the event that the client parses:
+  past it, the connection is `.lost` with `ClientErr.TooLarge`.
+
+See `library/modules/std/http/client.test.sx` and
+`library/modules/std/http/sse.test.sx`.
 
 ---
 
@@ -316,13 +431,16 @@ Over TLS, offer both protocols:
 
 ```sx
 ts.setAlpn(.["h2", "http/1.1"]);
-cfg : http.Config = .{ …, tls = *ts, fibers = runner, streamRequestBody = true };
+cfg : http.Config = .{ …, tls = *ts, fibers = true, streamRequestBody = true };
 ```
 
-An HTTP/2 connection leaves the loop's own read and write watches. A fiber of
-its own reads and writes the socket through `context.io`, and the handler of
-each stream runs on a fiber of its own. The frames, HPACK and flow control
-are those of the client in `std/http/h2.sx`. The handler is the same
+An HTTP/2 connection leaves the loop's own read and write watches. A task of
+its own is the one writer of the connection: it reads and writes the socket
+through `context.io`, encodes HPACK and keeps the flow control. The handler
+of each stream runs as a task of its own, on the thread of the connection. A
+handler that returns hands its response to the task of the connection, which
+writes the responses of the handlers that returned in one batch. The frames,
+HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
 `(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
@@ -347,11 +465,12 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   as the handler takes the bytes. With `streamRequestBody` false, the server
   reads the whole body, to `maxBody`, before the handler runs, and
   `req.body` holds it.
-- `resp.write` sends the head first, then the bytes in DATA frames that keep to
-  the windows of the stream and of the connection. It parks the fiber while a
-  window is empty or while the connection holds 256 KiB of frames that the
-  socket did not take yet. After the handler returns, the server sends
-  `resp.body`, then the trailers of `resp.addTrailer`, and ends the stream.
+- `resp.write` gives the bytes to the task of the connection, which sends the
+  head first, then the bytes in DATA frames that keep to the windows of the
+  stream and of the connection. It parks the fiber while 256 KiB of the bytes
+  of the stream wait for a window or for the socket. After the handler
+  returns, the server sends `resp.body`, then the trailers of
+  `resp.addTrailer`, and ends the stream.
   Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
   sends no trailers.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
@@ -367,14 +486,17 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   byte: `BodyErr.Canceled`, `BodyErr.Closed` or `BodyErr.Deadline`. A
   handler that keeps bytes of the body in a buffer of its own calls it
   before it uses them. Over HTTP/1.x it raises none.
-- A handler runs with the runner's scheduler as `context.io`, so it can call
-  another service and wait for it while the other streams go on.
+- A handler runs as a `concurrent` task of the `context.io` of the server,
+  so it can call another service and wait for it while the other streams
+  go on. It never runs inline on the thread of its connection: a stream
+  whose handler gets no task gets RST_STREAM REFUSED_STREAM. A RST_STREAM
+  of the peer cancels the task of the handler of the stream.
 
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
-so `h2MaxStreams` bounds the fibers that one peer can cause. A reset stream
-counts until its handler ends. A new stream waits while a reset handler
-unwinds, so that it is not refused.
+so `h2MaxStreams` bounds the fibers that one peer can cause. The connection
+takes the frame after a RST_STREAM once the canceled handler returned, so
+that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,
@@ -386,7 +508,7 @@ which ends once its last stream ends, within `shutdownTimeoutMs`.
 `tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
 against the server, over cleartext and TLS: many streams on one connection,
 bodies of megabytes both ways, flow control, and a reset stream. See also
-`examples/http/an-http-server-serves-http2-*.sx`.
+`library/modules/std/http/h2_server.test.sx`.
 
 ---
 
@@ -458,10 +580,10 @@ supported coding is required. Malformed framing/coding lists, unsupported
 codings, truncated streams, and checksum failures return `ClientErr.Recv`;
 insufficient decoded capacity returns `ClientErr.TooLarge`.
 
-See `examples/http/1719-http-content-encoding.sx` and the adjacent 1727–1730
-regressions for fixed/streamed coding, negotiation and range policy, framing
-matrices, mode parity, failure propagation, allocation unwind, and `.tgs`
-coverage.
+See `library/modules/std/http/encoding.test.sx` and
+`examples/http/1730-http-content-encoding-internals-hidden.sx` for
+fixed/streamed coding, negotiation and range policy, framing matrices, mode
+parity, failure propagation, allocation unwind, and visibility checks.
 
 ---
 
@@ -546,7 +668,7 @@ The listener is configured entirely from `Config`:
   `Addr` with `parseAddr` (numeric), `addrUnix`, and `resolve`
   (getaddrinfo — the DNS-capable one), plus `connectTo`/`bindTo`/
   `addrFamily`. End-to-end example:
-  `examples/http/1704-http-bind-ipv6-unix.sx`.
+  `library/modules/std/http/server.test.sx` (`bindAddrs`).
 
 ### Native TLS (HTTPS)
 
@@ -580,15 +702,25 @@ main :: () -> i32 {
 - `setupFiles(cert, key, alloc)` loads a PEM cert chain + private key from disk;
   `setup(certPem, keyPem, alloc)` takes the bytes directly. Both set the
   server up in place, since its config points into it. A bad cert/key raises
-  a `TlsErr` naming the step that failed (`Read`, `Seed`, `Cert`, `Key`,
-  `Config`) with nothing left to `deinit`, and the server accepts **no** TLS,
-  never plaintext.
+  a `TlsErr` naming the step that failed (`Read`, `Lock`, `Seed`, `Cert`,
+  `Key`, `Config`) with nothing left to `deinit`, and the server accepts **no**
+  TLS, never plaintext.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
   vendored + cross-compiled (no system mbedTLS); a `--self-contained` build
   links it statically into the binary — no per-target archive to ship.
 - **ALPN**: `server.setAlpn(protos)` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
+- **Several loops**: the loops of the SO_REUSEPORT pattern may share one
+  `TlsServer`. mbedTLS locks an RSA key for the whole of each private-key
+  operation. Thus a call of a session's `handshake` that selects an RSA
+  identity gives the handshake a copy of its key that no other call holds until
+  this call returns. A private-key operation of the handshake runs at the same
+  time as those of other handshakes when it runs in the call that gave its
+  copy, as the signature of a TLS 1.3 or ECDHE handshake does unless that call
+  stops before it. In a later call, such as the decryption of a TLS 1.2 RSA key
+  exchange, another call can hold the copy, and the lock of the copy then makes
+  the operations of the two calls run one after the other.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
   `addSniCert` for bytes) serves an extra identity when the client's SNI
   names `name` (exact, case-insensitive). No match falls back to the `setup`
@@ -603,9 +735,8 @@ main :: () -> i32 {
   deadline nor spin the loop.
 - TLS just terminates the transport: the handler, routing, streaming, keep-alive,
   and all limits work identically over the encrypted connection. End-to-end
-  examples: `examples/http/1679-http-tls-https.sx` (basics),
-  `…/1703-http-tls-alpn-sni-mtls.sx` (ALPN + SNI + mTLS),
-  `…/1702-http-tls-cross-direction-want.sx` (cross-direction wants at the seam).
+  tests: `library/modules/std/http/tls.test.sx` (basics, ALPN + SNI + mTLS,
+  cross-direction wants at the seam).
 
 Native TLS and a terminating reverse proxy are **both** supported — pick one.
 
@@ -737,7 +868,7 @@ rejected/timeout/5xx counters for abuse or saturation.
 
 ## Stability
 
-Every feature below has corpus coverage (`examples/http/*`) run on each build,
+Every feature below has test coverage (`library/modules/std/http/*.test.sx`) run on each build,
 subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Supported (stable API):**
@@ -783,6 +914,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
   bytes in storage from the `context.allocator` current at the read, until
   its `deinit`; `ClientOpts.maxResponseBytes` bounds them.
+  `recvStreamOn` and `fetchStream` give a `ClientStream` that reads the body
+  in parts, and `std/http/sse.sx` is a Server-Sent Events client on it.
   `ClientOpts.acceptCompression=false` retains the coded representation
   instead.
   `Client.fetch(method, url, extraHeaders, body, …)` adds URL parsing,
@@ -800,9 +933,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   answered, flow control in both directions, and `H2Err.Closed` for a
   request a GOAWAY or REFUSED_STREAM left out, which can go again on a new
   connection. Every DATA frame it reads counts against the connection's
-  window, which it hands back once half is used. End-to-end examples:
-  `examples/http/an-h2-connection-carries-requests-one-after-another.sx`,
-  `examples/http/an-h2-connection-hands-back-the-window-of-every-data-frame-it-reads.sx`.
+  window, which it hands back once half is used. End-to-end tests:
+  `library/modules/std/http/h2.test.sx`.
 
 **Not covered:**
 

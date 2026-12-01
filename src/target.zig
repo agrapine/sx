@@ -27,9 +27,11 @@ pub const JniClassEmission = struct {
 pub const TargetConfig = struct {
     /// Target triple (e.g. "aarch64-apple-darwin"). Null = host default.
     triple: ?[*:0]const u8 = null,
-    /// CPU name (e.g. "generic", "apple-m1"). Null = "generic".
+    /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = "generic" for sx
+    /// code and Clang's default CPU of the triple for `@import c`. `--cpu
+    /// native` becomes the host's name and features (`resolveCpu`).
     cpu: ?[*:0]const u8 = null,
-    /// CPU features string (e.g. "+avx2"). Null = "".
+    /// CPU features string (e.g. "+avx2,-sse4a"). Null = "".
     features: ?[*:0]const u8 = null,
     /// Optimization level.
     opt_level: OptLevel = .default,
@@ -86,6 +88,10 @@ pub const TargetConfig = struct {
     /// `chdir` shouldn't run in JIT mode because it would mutate the host
     /// sx process's CWD.
     is_aot: bool = false,
+    /// True when compiling a test binary (`sx test`). Exposes `@host.isTest == true`,
+    /// activates `@test(...)` blocks in targeted files, and hands the entry
+    /// point to the stdlib test runner instead of any user `main`.
+    is_test: bool = false,
     /// Keep the DWARF-bearing object file after linking (`--emit-obj`) so a
     /// debugger can step the binary: macOS resolves via the debug map → the
     /// `.o`; Linux carries DWARF in the binary directly. Implies `-O0` unless
@@ -241,6 +247,32 @@ pub const TargetConfig = struct {
         const dt = c.LLVMGetDefaultTargetTriple();
         defer c.LLVMDisposeMessage(dt);
         return std.mem.indexOf(u8, std.mem.span(dt), needle) != null;
+    }
+
+    /// Replaces `--cpu native` with the LLVM name and the features of the host
+    /// CPU, and `--cpu generic` with the default. A host that gives no
+    /// features (Apple Silicon) leaves `features` null. `native` with a target
+    /// of another architecture is `error.NativeCpuForeignArch`.
+    pub fn resolveCpu(self: *TargetConfig, allocator: std.mem.Allocator) !void {
+        const cpu = std.mem.span(self.cpu orelse return);
+        if (std.mem.eql(u8, cpu, "generic")) {
+            self.cpu = null;
+            return;
+        }
+        if (!std.mem.eql(u8, cpu, "native")) return;
+        const host_arch = switch (builtin.cpu.arch) {
+            .aarch64 => self.isAarch64(),
+            .x86_64 => self.isX86_64(),
+            else => self.triple == null,
+        };
+        if (!host_arch) return error.NativeCpuForeignArch;
+        const name = c.LLVMGetHostCPUName();
+        defer c.LLVMDisposeMessage(name);
+        const features = c.LLVMGetHostCPUFeatures();
+        defer c.LLVMDisposeMessage(features);
+        self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
+        const host_features = std.mem.span(features);
+        self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
     }
 
     pub fn getCpu(self: TargetConfig) [*:0]const u8 {
@@ -1023,6 +1055,8 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         for (libraries) |lib| {
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "-l{s}", .{lib}));
         }
+        // glibc keeps the C99 math functions that the math intrinsics call in libm.
+        if (target_config.isLinux()) try argv.append(allocator, "-lm");
 
         // Frameworks: only meaningful on Apple targets; silently ignored elsewhere.
         if (target_config.isMacOS()) {
@@ -1126,6 +1160,60 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 
     const final = out.toOwnedSlice(allocator) catch return;
     std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = html_path, .data = final }) catch {};
+}
+
+/// Build an Apple Darwin triple for `arch` using the host OS version suffix
+/// from `LLVMGetDefaultTargetTriple()`. Without the version suffix, `ld` warns
+/// about a missing platform load command.
+pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]const u8 {
+    const host = c.LLVMGetDefaultTargetTriple();
+    defer c.LLVMDisposeMessage(host);
+    const span = std.mem.span(host);
+    var it = std.mem.splitScalar(u8, span, '-');
+    _ = it.next();
+    _ = it.next();
+    const os_part = it.next() orelse "darwin";
+    const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin";
+    return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
+}
+
+/// Expand a `--target` shorthand alias into a null-terminated target triple,
+/// or return a copy of `raw` when it is already a triple.
+pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
+    const eql = std.mem.eql;
+    if (eql(u8, raw, "macos") or eql(u8, raw, "macos-arm"))
+        return macosTripleForArch(allocator, "aarch64");
+    if (eql(u8, raw, "macos-x86"))
+        return macosTripleForArch(allocator, "x86_64");
+    const expanded: []const u8 = if (eql(u8, raw, "wasm") or eql(u8, raw, "wasm32") or eql(u8, raw, "emscripten"))
+        "wasm32-unknown-emscripten"
+    else if (eql(u8, raw, "wasm64"))
+        "wasm64-unknown-emscripten"
+    else if (eql(u8, raw, "linux") or eql(u8, raw, "linux-x86"))
+        "x86_64-linux-gnu"
+    else if (eql(u8, raw, "linux-arm"))
+        "aarch64-linux-gnu"
+    else if (eql(u8, raw, "linux-musl"))
+        "x86_64-linux-musl"
+    else if (eql(u8, raw, "linux-musl-arm"))
+        "aarch64-linux-musl"
+    else if (eql(u8, raw, "windows"))
+        "x86_64-windows-msvc"
+    else if (eql(u8, raw, "windows-gnu"))
+        "x86_64-windows-gnu"
+    else if (eql(u8, raw, "ios") or eql(u8, raw, "ios-arm"))
+        "arm64-apple-ios15.0"
+    else if (eql(u8, raw, "ios-sim") or eql(u8, raw, "ios-sim-arm"))
+        "arm64-apple-ios15.0-simulator"
+    else if (eql(u8, raw, "ios-sim-x86"))
+        "x86_64-apple-ios15.0-simulator"
+    else if (eql(u8, raw, "android") or eql(u8, raw, "android-arm64"))
+        "aarch64-linux-android21"
+    else if (eql(u8, raw, "android-x86_64"))
+        "x86_64-linux-android21"
+    else
+        raw;
+    return allocator.dupeZ(u8, expanded);
 }
 
 /// Common library paths for the host OS, computed at comptime.

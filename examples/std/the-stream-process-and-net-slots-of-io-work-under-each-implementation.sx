@@ -1,0 +1,129 @@
+// The stream, process, memory map, stderr, parent handle and net slots of
+// `context.io` give the same results under `io.Threaded` and under the fiber
+// implementation of the host.
+@import "modules/std.sx";
+@import "modules/std/io.sx";
+@import "modules/std/core.sx";
+@import "modules/std/socket.sx";
+
+streams :: (label: string) -> !OpErr {
+    pair := try context.io.netSocketCreatePair(.{});
+    hello := "ping";
+    sent := try context.io.operate(.netWrite(.{ handle = pair[0], header = hello[0 .. 4], data = .[] }));
+    buf : [16]u8 = ---;
+    parts : [1][]u8 = .[ buf[0 .. 16] ];
+    got := try context.io.operate(.netRead(.{ handle = pair[1], data = parts[0 .. 1] }));
+    print("{}: pair sent {} read \"{}\"\n", label, sent, string{ ptr = *buf[0], len = got });
+
+    entries : [2]BatchEntry = ---;
+    entries[0] = .{ op = .netRead(.{ handle = pair[0], data = parts[0 .. 1] }), state = .submitted };
+    entries[1] = .{ op = .netRead(.{ handle = pair[1], data = parts[0 .. 1] }), state = .submitted };
+    b : Batch = .{ entries = entries[0 .. 2] };
+    context.io.batchAwaitConcurrent(*b, .duration(.{ ns = 20_000_000 })) catch |e| { print("{}: an idle batch: {}\n", label, e); };
+    pong := "pong";
+    _ = try context.io.operate(.netWrite(.{ handle = pair[1], header = pong[0 .. 4], data = .[] }));
+    try context.io.batchAwaitAsync(*b) catch { raise .Canceled; };
+    print("{}: batch {} {}, {} bytes\n", label, entries[0].state, entries[1].state, entries[0].count);
+    context.io.batchCancel(*b);
+    print("{}: canceled entry {}\n", label, entries[1].state);
+    context.io.netClose(pair[0 .. 2]);
+
+    local, ok := socket.parseAddr("127.0.0.1", 0);
+    listener := try context.io.netListenIp(*local, .{ reuseAddress = true });
+    port := socket.addrPort(*listener.address) ?? 0;
+    to, ok2 := socket.parseAddr("127.0.0.1", port);
+    client := try context.io.netConnectIp(*to, .{});
+    conn := try context.io.netAccept(listener.handle);
+    _ = try context.io.operate(.netSend(.{ handle = client.handle, data = hello[0 .. 4] }));
+    rparts : [1][]u8 = .[ buf[0 .. 16] ];
+    n := try context.io.operate(.netReceive(.{ handle = conn.handle, data = buf[0 .. 16] }));
+    print("{}: tcp received {} bytes, port found {}\n", label, n, port > 0);
+    try context.io.netShutdown(client.handle, .send);
+    eof := try context.io.operate(.netRead(.{ handle = conn.handle, data = rparts[0 .. 1] }));
+    print("{}: after shutdown read {}\n", label, eof);
+    socks : [3]i64 = .[ client.handle, conn.handle, listener.handle ];
+    context.io.netClose(socks[0 .. 3]);
+
+    refused, ok3 := socket.parseAddr("127.0.0.1", 1);
+    _, refusal := context.io.netConnectIp(*refused, .{});
+    if refusal { print("{}: connect to a closed port: {}\n", label, refusal); }
+
+    qbuf : [16]NetAddress = ---;
+    q := io.Queue(NetAddress).init(qbuf[0 .. 16]);
+    try context.io.netLookup("localhost", *q, .{ port = 80, family = .ip4 });
+    count := 0;
+    while true {
+        a := q.getOne() catch { break; };
+        if socket.addrPort(*a) == 80 { count += 1; }
+    }
+    print("{}: lookup gave addresses {}\n", label, count > 0);
+}
+
+processes :: (label: string) -> !ProcErr {
+    argv : [2]string = .[ "/bin/echo", "child" ];
+    child := try context.io.processSpawn(.{ argv = argv[0 .. 2], stdout = .pipe });
+    buf : [32]u8 = ---;
+    parts : [1][]u8 = .[ buf[0 .. 32] ];
+    n := context.io.operate(.fileReadStreaming(.{ handle = child.stdout?!, data = parts[0 .. 1] })) catch 0;
+    t := try context.io.childWait(*child);
+    print("{}: child said \"{}\" and ended {}\n", label, string{ ptr = *buf[0], len = n - 1 }, t);
+    context.io.childWait(*child) catch |e| { print("{}: wait again: {}\n", label, e); .unknown(0) };
+    files : [1]i64 = .[ child.stdout?!.(i64) ];
+    context.io.fileClose(files[0 .. 1]);
+
+    missing : [1]string = .[ "/nonexistent/program" ];
+    _ = context.io.processSpawn(.{ argv = missing[0 .. 1] }) catch |e| { print("{}: spawn of a missing program: {}\n", label, e); ChildProcess{} };
+
+    sleeper : [2]string = .[ "/bin/sleep", "10" ];
+    long := try context.io.processSpawn(.{ argv = sleeper[0 .. 2] });
+    context.io.childKill(*long);
+    print("{}: killed child ended {}\n", label, long.term);
+}
+
+files :: (label: string) -> !OpErr {
+    cwd := fs.cwd().handle;
+    f := try context.io.dirCreateFile(cwd, "/tmp/sx-io-slots-map", .{ read = true });
+    text := "mapped bytes";
+    parts : [1][]u8 = .[ text[0 .. 12] ];
+    _ = try context.io.fileWritePositional(f, "", parts[0 .. 1], 1, 0);
+    map := try context.io.fileMemoryMapCreate(f, .{ length = 12, write = true });
+    print("{}: map holds \"{}\"\n", label, string{ ptr = map.memory.ptr, len = map.memory.len });
+    map.memory[0] = 'M';
+    try context.io.fileMemoryMapWrite(*map);
+    try context.io.fileMemoryMapSetLength(*map, 6);
+    print("{}: map after length 6 holds \"{}\", file length {}\n", label, string{ ptr = map.memory.ptr, len = map.memory.len }, try context.io.fileLength(f));
+    context.io.fileMemoryMapDestroy(*map);
+    fl : [1]i64 = .[ f ];
+    context.io.fileClose(fl[0 .. 1]);
+    try context.io.dirDeleteFile(cwd, "/tmp/sx-io-slots-map");
+
+    pbuf : [1024]u8 = ---;
+    plen := try context.io.processCurrentPath(pbuf[0 .. 1024]);
+    elen := try context.io.processExecutablePath(pbuf[0 .. 1024]);
+    print("{}: current path and executable path found {} {}\n", label, plen > 0, elen > 0);
+
+    locked := context.io.lockStderr(.noColor) catch { raise .Canceled; };
+    other := context.io.tryLockStderr(null) catch { raise .Canceled; };
+    context.io.unlockStderr();
+    print("{}: stderr locked {} {}, second lock {}\n", label, locked.file, locked.mode, other != null);
+
+    d := context.io.inheritParentDir(0) catch |e| { print("{}: inherit stdin as a directory: {}\n", label, e); 0 };
+    _ = context.io.progressParentFile() catch |e| { print("{}: progress file: {}\n", label, e); 0 };
+}
+
+run :: (label: string) {
+    streams(label) catch |e| { print("{}: streams failed: {}\n", label, e); };
+    processes(label) catch |e| { print("{}: processes failed: {}\n", label, e); };
+    files(label) catch |e| { print("{}: files failed: {}\n", label, e); };
+}
+
+main :: () -> i64 {
+    run("threaded");
+    ev : io.Evented = .{};
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        run("evented");
+    }
+    ev.deinit();
+    0
+}

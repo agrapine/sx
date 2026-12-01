@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stress test for std/http: memory stability under sustained load.
 # Sends requests in rounds against a live server and reports RSS per round —
-# a flat RSS across rounds means no per-request leak (cf. the in-corpus leak
-# gate examples/http/1670). NOT part of `zig build test` (it needs a live
+# a flat RSS across rounds means no per-request leak (cf. lifecycle in
+# library/modules/std/http/server.test.sx). NOT part of `zig build test` (it needs a live
 # server + a load tool and runs longer than the corpus timeout).
 #
 # Usage: bash tests/stress-http.sh

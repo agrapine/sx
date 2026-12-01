@@ -640,7 +640,7 @@ Stream calls, saturated, 128 in flight:
 `bench.Bench` that `proto.emit` writes, and checks each answer. With the
 pingpong load, it makes one call at a time on one connection, with no
 scheduler. With the saturated load, it keeps 8 calls in flight on each of 16
-channels, each call on a fiber of one `sched.Scheduler` on one thread. The
+channels, each call on a fiber of one `io.Evented` on one thread. The
 calls of a channel run side by side on its one connection. The load
 generator uses 4 threads for the same load. The client takes the flags of
 the load generator and prints its line, with the processor time, the

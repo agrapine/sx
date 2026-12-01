@@ -1,0 +1,400 @@
+// The fluent library's multi-line text editor.
+//
+// `textEditor(session)` is the view of a `TextInputSession` that holds lines,
+// as a field is the view of one that holds a line: the session is the
+// document, and its history is what undo and redo walk. The editor wraps the
+// text to its width and is as tall as its lines, no fewer than `minLines` and
+// no more than `maxLines` of them, unless what holds it proposes a height.
+// Lines taller than the editor scroll under its clip: a wheel and a drag move
+// them, and an edit or a move of the caret scrolls the caret into view.
+//
+// The marked run of an IME shows at the caret under a rule, and the caret in
+// it. Out of a mark the caret shows while the editor holds the focus and
+// nothing is selected, and a selection is tinted behind its text. A
+// placeholder shows while the document is empty.
+//
+// A mouse press puts the caret at the pointer, and its drag selects from
+// there; under shift the press moves the end of the selection that moved
+// last. Two and three clicks select the word and the paragraph. A touch tap
+// puts the caret at the touch, and a touch that holds selects the word. A
+// press, a tap and a hold take the focus and commit a live mark.
+//
+// The keys of a host with a keyboard move the caret: left and right by a
+// scalar, up and down by a line at the x the caret keeps, and to the start
+// above the first line and the end below the last. Under shift they move the
+// end of the selection that moved last. Copy and cut hand the selection to
+// the environment's clipboard, and paste types what it holds. While a mark is
+// live the keys are the IME's. Typed text and the delete intents go to the
+// session's ops.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/focus.sx";
+@import "modules/ui/fluent/wire.sx";
+@import "modules/ui/fluent/environment.sx";
+@import "modules/ui/fluent/motion.sx";
+@import "modules/ui/fluent/components.sx";
+@import "modules/ui/fluent/selection.sx";
+
+// Points per wheel unit.
+private WHEEL_STEP :: 40.0;
+
+// The x the caret keeps as it moves up and down, and the byte it moved to.
+private CaretGoal :: struct {
+    x: f32;
+    byte: i64;
+}
+
+// The selection, the length and the mark of the document an editor scrolled
+// its caret into view for.
+private CaretSeen :: struct {
+    anchor: i64;
+    caret: i64;
+    len: i64;
+    marked: i64;
+    markedSel: i64;
+
+    of :: (doc: *TextInputSession) -> CaretSeen => CaretSeen{
+        anchor = doc.anchor,
+        caret = doc.caret,
+        len = doc.committed.len,
+        marked = doc.marked.len,
+        markedSel = doc.markedSelStart,
+    };
+
+    same :: (self: CaretSeen, other: CaretSeen) -> bool =>
+        self.anchor == other.anchor and self.caret == other.caret and self.len == other.len
+            and self.marked == other.marked and self.markedSel == other.markedSel;
+}
+
+// What an editor keeps between builds: how far its text is scrolled, the end
+// of the selection that stays while the other moves, the caret's x, and the
+// document its caret was last scrolled into view for.
+private EditorState :: struct {
+    motion: ScrollMotion = .{};
+    pivot: ?i64 = null;
+    goal: ?CaretGoal = null;
+    seen: ?CaretSeen = null;
+}
+
+// The committed text with the marked run at the caret.
+private shownText :: (doc: *TextInputSession) -> string {
+    if !doc.isComposing() { return doc.committedText(); }
+    committed := doc.committedText();
+    out := List(u8){};
+    for b in committed[..doc.caret] { out.append(b); }
+    for b in doc.markedText() { out.append(b); }
+    for b in committed[doc.caret..] { out.append(b); }
+    out.items
+}
+
+// The end of the selection that stays: the pivot while it is an end of the
+// selection, the anchor otherwise.
+private pivotOf :: (doc: *TextInputSession, st: *EditorState) -> i64 {
+    if p := st.pivot {
+        if p == doc.anchor or p == doc.caret { return p; }
+    }
+    doc.anchor
+}
+
+// The end of the selection that moves.
+private activeOf :: (doc: *TextInputSession, st: *EditorState) -> i64 =>
+    if pivotOf(doc, st) == doc.anchor then doc.caret else doc.anchor;
+
+// The byte of the shown text the caret draws at: in the mark while one is
+// live.
+private caretByte :: (doc: *TextInputSession, st: *EditorState) -> i64 =>
+    if doc.isComposing() then doc.caret + doc.markedSelStart else activeOf(doc, st);
+
+// The editor as its handlers reach it: the frame it drew in, and what it
+// draws its text with.
+private EditorText :: struct {
+    doc: *TextInputSession;
+    st: *EditorState;
+    id: ElementId;
+    frame: Frame;
+    fontSize: f32;
+    font: Font;
+
+    paragraph :: (self: EditorText) -> *Paragraph =>
+        paragraphFor(shownText(self.doc), self.fontSize, self.frame.size.width, self.font);
+
+    // A point in the root's points, in the space of the paragraph.
+    local :: (self: EditorText, p: Point) -> Point =>
+        Point{ x = p.x - self.frame.origin.x, y = p.y - self.frame.origin.y + self.st.motion.offset };
+
+    // The caret at `at`; with `extend`, the end of the selection that moves.
+    moveTo :: (self: EditorText, at: i64, extend: bool) {
+        if !extend {
+            self.doc.select(at, at);
+            self.st.pivot = null;
+            return;
+        }
+        p := pivotOf(self.doc, self.st);
+        self.doc.select(math.min(p, at), math.max(p, at));
+        self.st.pivot = p;
+    }
+
+    // The caret a line up or down, at the x it keeps.
+    moveLine :: (self: EditorText, down: bool, extend: bool) {
+        para := self.paragraph();
+        from := activeOf(self.doc, self.st);
+        x := para.caretRect(from).origin.x;
+        if g := self.st.goal {
+            if g.byte == from { x = g.x; }
+        }
+        row := para.lineOf(from) + (if down then 1 else -1);
+        at : i64 = 0;
+        if row >= para.lines.len {
+            at = self.doc.committed.len;
+        } else if row >= 0 {
+            line := para.lines.items[row];
+            at = para.indexAt(Point{ x = x, y = line.top + line.height * 0.5 });
+        }
+        self.moveTo(at, extend);
+        self.st.goal = CaretGoal{ x = x, byte = at };
+    }
+
+    // Selects the word, or with `paragraph` the paragraph, under a point in
+    // the root's points.
+    selectUnit :: (self: EditorText, p: Point, paragraph: bool) {
+        text := self.doc.committedText();
+        if text.len == 0 { return; }
+        unit := textUnitAt(text, self.paragraph().clusterAt(self.local(p)), paragraph);
+        self.doc.select(unit.lo, unit.hi);
+        self.st.pivot = unit.lo;
+    }
+
+    // A pointer takes the editor: the focus comes to it, and a live mark is
+    // committed.
+    take :: (self: EditorText) {
+        if context.fluentFocus != null { context.fluentFocus.requestFocus(self.id); }
+        self.doc.commitMarked();
+    }
+
+    pointer :: (self: EditorText, g: *SelectGesture) {
+        match g.phase {
+            case .press: {
+                self.take();
+                if g.clicks >= 2 {
+                    self.selectUnit(g.at, g.clicks >= 3);
+                } else {
+                    self.moveTo(self.paragraph().indexAt(self.local(g.at)), g.extend);
+                }
+            }
+            case .hold: {
+                self.take();
+                self.selectUnit(g.at, false);
+            }
+            case .tap: {
+                self.take();
+                self.moveTo(self.paragraph().indexAt(self.local(g.at)), false);
+            }
+            case .drag: self.moveTo(self.paragraph().indexAt(self.local(g.at)), true);
+            else: {}
+        }
+    }
+
+    key :: (self: EditorText, e: *KeyEvent) {
+        doc := self.doc;
+        if doc.isComposing() { return; }
+        shift := e.header.modifiers.shift;
+        match e.logical {
+            case .left: {
+                if shift {
+                    self.moveTo(doc.scalarBefore(activeOf(doc, self.st)), true);
+                } else {
+                    doc.stepBackward();
+                    self.st.pivot = null;
+                }
+            }
+            case .right: {
+                if shift {
+                    self.moveTo(doc.scalarAfter(activeOf(doc, self.st)), true);
+                } else {
+                    doc.stepForward();
+                    self.st.pivot = null;
+                }
+            }
+            case .up: self.moveLine(false, shift);
+            case .down: self.moveLine(true, shift);
+            case .selectAll: {
+                doc.select(0, doc.committed.len);
+                self.st.pivot = null;
+            }
+            case .copy: { _ = copySelection(doc); }
+            case .cut: {
+                if copySelection(doc) { doc.deleteBackward(); }
+            }
+            case .paste: pasteInto(doc);
+            case .undo: doc.undo();
+            case .redo: doc.redo();
+            else: {}
+        }
+    }
+
+    // A gesture's movement on screen: the text follows a drag and a page,
+    // and a wheel unit is `WHEEL_STEP`.
+    scroll :: (self: EditorText, g: *ScrollGesture) {
+        m := *self.st.motion;
+        match g.phase {
+            case .wheel: m.wheel(-g.delta.y * WHEEL_STEP);
+            case .dragStart: m.press(-g.delta.y, g.timeNs);
+            case .dragMove: m.drag(-g.delta.y, g.timeNs);
+            case .dragEnd: m.release(-g.delta.y, g.timeNs);
+            case .cancel: m.cancel();
+            case .page: m.wheel(-g.delta.y);
+        }
+    }
+}
+
+TextEditor :: @OpenVariant(View) {
+    session: *TextInputSession;
+    state: *EditorState;
+    id: ElementId = .{};
+    focused: bool = false;
+    placeholder: string = "";
+    // What assistive technology reads the editor as.
+    label: string = "";
+    minLines: i64 = 1;
+    maxLines: ?i64 = null;
+    fontSize: f32 = context.fluentFontSize;
+    family: ?string = context.fluentFontFamily;
+    weight: i64 = context.fluentFontWeight;
+    features: FontFeatures = context.fluentFontFeatures;
+    color: Color = palette().text;
+    placeholderColor: Color = palette().mutedText;
+    selectionColor: Color = palette().accent.withAlpha(SELECTION_ALPHA);
+    keyboardType: KeyboardType = .text;
+    capitals: ?TextCapitals = null;
+    correction: ?bool = null;
+
+    font :: (self: *TextEditor) -> Font => Font{ family = self.family, weight = self.weight, features = self.features };
+
+    paragraphAt :: (self: *TextEditor, width: ?f32) -> *Paragraph =>
+        paragraphFor(shownText(self.session), self.fontSize, width, self.font());
+
+    // A placeholder that shows is as tall as its own lines.
+    fit :: (self: *TextEditor, proposal: ProposedSize) -> Size {
+        para := self.paragraphAt(proposal.width);
+        if self.session.committed.len == 0 and !self.session.isComposing() and self.placeholder.len > 0 {
+            para = paragraphFor(self.placeholder, self.fontSize, proposal.width, self.font());
+        }
+        line := para.lines.items[0].height;
+        h := math.max(para.size.height, line * self.minLines.(f32));
+        if most := self.maxLines { h = math.min(h, line * most.(f32)); }
+        Size{
+            width = proposal.width ?? (para.size.width + CARET_WIDTH),
+            height = proposal.height ?? h,
+        }
+    }
+
+    // The scroll moves once a frame here, and then takes the caret into view
+    // where the document changed since it last did.
+    layout :: (self: *TextEditor, bounds: Frame) {
+        doc := self.session;
+        st := self.state;
+        para := self.paragraphAt(bounds.size.width);
+        h := bounds.size.height;
+        span := ScrollSpan{ end = para.size.height - h };
+        m := *st.motion;
+        m.move(*span, h);
+        seen := CaretSeen.of(doc);
+        if was := st.seen {
+            if was.same(seen) { return; }
+        }
+        st.seen = seen;
+        caret := para.caretRect(caretByte(doc, st));
+        if caret.origin.y < m.offset {
+            m.offset = caret.origin.y;
+        } else if caret.maxY() > m.offset + h {
+            m.offset = caret.maxY() - h;
+        } else {
+            return;
+        }
+        m.travel = 0.0;
+        m.velocity = 0.0;
+        m.overscroll = 0.0;
+        _ = span.bound(m);
+    }
+
+    // The regions are declared before the text draws under the clip. The
+    // scroll region is declared only while the lines are taller than the
+    // editor, so a drag on one that does not scroll moves what holds it.
+    render :: (self: *TextEditor, rc: *RenderContext, frame: Frame) {
+        doc := self.session;
+        st := self.state;
+        ed := EditorText{ doc = doc, st = st, id = self.id, frame = frame, fontSize = self.fontSize, font = self.font() };
+        para := self.paragraphAt(frame.size.width);
+        rc.hitRegion(self.id.value, frame, null, mem.closure(||_{ id = self.id } {
+            context.fluentFocus.requestFocus(id)
+        }));
+        rc.selectRegion(self.id.value, frame, mem.closure(|g: *SelectGesture|_{ ed } { ed.pointer(g) }));
+        if para.size.height > frame.size.height {
+            rc.scrollRegion(self.id.value, frame, mem.closure(|g: *ScrollGesture|_{ ed } { ed.scroll(g) }));
+        }
+        rc.focusRegion(self.id.value, frame,
+            mem.closure(|e: *KeyEvent|_{ ed } { ed.key(e) }),
+            mem.closure(|s: string|_{ doc } { doc.insert(s) }),
+            TextInputTraits{ keyboardType = self.keyboardType, capitals = self.capitals, correction = self.correction },
+            mem.closure(|e: *CompositionEvent|_{ doc } {
+                doc.setMarked(e.marked, e.selectionStart, e.selectionEnd)
+            }),
+            mem.closure(||_{ doc } { doc.deleteBackward() }),
+            mem.closure(||_{ doc } { doc.deleteForward() }),
+            doc);
+        rc.say(frame, .field(self.label), self.id.value);
+
+        text := Frame.make(frame.origin.x, frame.origin.y + st.motion.pull().place(-st.motion.offset), frame.size.width, para.size.height);
+        rc.pushClip(frame);
+        if doc.hasSelection() and !doc.isComposing() {
+            boxes := para.spanBoxes(doc.anchor, doc.caret);
+            for b in boxes { rc.addRect(placed(text, b), self.selectionColor); }
+            boxes.deinit();
+        }
+        if doc.committed.len == 0 and !doc.isComposing() and self.placeholder.len > 0 {
+            hint := paragraphFor(self.placeholder, self.fontSize, frame.size.width, self.font());
+            rc.addParagraph(Frame.make(text.origin.x, text.origin.y, frame.size.width, hint.size.height), hint, self.placeholderColor);
+        }
+        rc.addParagraph(text, para, self.color);
+        if doc.isComposing() {
+            boxes := para.spanBoxes(doc.caret, doc.caret + doc.marked.len);
+            for b in boxes {
+                box := placed(text, b);
+                rc.addRect(Frame.make(box.origin.x, box.maxY() - PREEDIT_RULE_HEIGHT, box.size.width, PREEDIT_RULE_HEIGHT), self.color);
+            }
+            boxes.deinit();
+        }
+        at := placed(text, para.caretRect(caretByte(doc, st)));
+        caret := Frame.make(at.origin.x, at.origin.y, CARET_WIDTH, at.size.height);
+        if doc.isComposing() or (self.focused and !doc.hasSelection()) { rc.addRect(caret, self.color); }
+        rc.popClip();
+        doc.fieldFrame = frame;
+        doc.caretFrame = caret;
+    }
+}
+
+// A box of a paragraph laid out at `text`, in the root's points.
+private placed :: (text: Frame, box: Frame) -> Frame =>
+    Frame.make(text.origin.x + box.origin.x, text.origin.y + box.origin.y, box.size.width, box.size.height);
+
+// The one way a session becomes an editor. The id and what the editor keeps
+// between builds are this call site's.
+textEditor :: (session: *TextInputSession, placeholder: string = "", minLines: i64 = 1, maxLines: ?i64 = null, label: string = "", fontSize: f32 = context.fluentFontSize, color: Color = palette().text, keyboardType: KeyboardType = .text, capitals: ?TextCapitals = null, correction: ?bool = null, family: ?string = context.fluentFontFamily, weight: i64 = context.fluentFontWeight, features: FontFeatures = context.fluentFontFeatures, site: SiteId = siteOf(@caller)) -> TextEditor {
+    id := elementId(site);
+    TextEditor{
+        session = session, state = useState(EditorState, .{}, site).ptr, id = id, focused = isFocused(id),
+        placeholder = placeholder, label = label, minLines = minLines, maxLines = maxLines,
+        fontSize = fontSize, family = family, weight = weight, features = features, color = color,
+        keyboardType = keyboardType, capitals = capitals, correction = correction,
+    }
+}

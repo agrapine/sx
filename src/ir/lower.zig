@@ -62,6 +62,7 @@ const lower_build_block = @import("lower/build_block.zig");
 const lower_juxtaposition = @import("lower/juxtaposition.zig");
 const lower_open_set = @import("lower/open_set.zig");
 const lower_bound = @import("lower/bound.zig");
+const lower_tests = @import("lower/tests.zig");
 
 const TypeId = types.TypeId;
 const StringId = types.StringId;
@@ -210,6 +211,15 @@ pub const ProtocolConcreteKey = struct {
     protocol: TypeId,
     protocol_name: types.StringId,
     concrete: TypeId,
+};
+
+/// The identity that a call through an erased value dispatches on.
+pub const ProtocolKey = struct {
+    /// Exact nullary-protocol nominal identity. A parameterized runtime
+    /// instance has none, and its canonical mangled `protocol_name` tells it
+    /// apart.
+    protocol: ?TypeId,
+    protocol_name: types.StringId,
 };
 
 /// Identity key for one method supplied by an explicit, non-parameterized
@@ -688,6 +698,9 @@ pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
 /// A literal belongs to the body forming it, including inside initializer thunks.
 pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
 
+/// A written literal an env type was named for, and the file it is written in.
+pub const EnvLambda = struct { lam: *const ast.Lambda, source_file: ?[]const u8 };
+
 /// How many `poison`s a body holds that no reported error explains, and where
 /// the first one is.
 pub const PoisonSite = struct {
@@ -711,6 +724,8 @@ pub const FoldBody = union(enum) {
     lambda: struct { func: FuncId, key: LambdaKey },
     /// A compile-time evaluation's wrapper: its reader lowers a new one.
     wrapper: FuncId,
+    /// A protocol thunk: its vtable slot is null until a fill makes it again.
+    thunk: struct { func: FuncId, vtable: *lower_protocol.ConcreteVtable, slot: usize },
     /// A `@run` module constant: it leaves the program index, and its global
     /// no longer runs `wrapper`, which has a record of its own.
     constant: struct { declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId },
@@ -722,6 +737,7 @@ pub const FoldBody = union(enum) {
             .instance => |i| i.func,
             .lambda => |l| l.func,
             .wrapper => |f| f,
+            .thunk => |t| t.func,
             .constant => |c| c.wrapper,
         };
     }
@@ -734,10 +750,19 @@ pub const FoldRefusal = struct {
     func: FuncId,
 };
 
+/// A call through a protocol that a fold attempt lowered before its first
+/// wait: the body that holds it, and the slot it reads.
+pub const FoldDispatch = struct {
+    func: FuncId,
+    dispatch: *const lower_protocol.ProtocolDispatch,
+    slot: usize,
+};
+
 /// Where a fold attempt's records begin.
 pub const FoldMark = struct {
     bodies: usize,
     refusals: usize,
+    dispatches: usize,
 };
 
 /// A top-level nominal author's location: its declaring environment when
@@ -775,6 +800,8 @@ pub const Lowering = struct {
     /// of typing that operand's subtree.
     lowered_operation: ?LoweredOperation = null,
     block_counter: u32 = 0,
+    /// How many times each name `lower_closure.literalName` gave was asked again.
+    literal_names: std.StringHashMapUnmanaged(u32) = .empty,
     comptime_counter: u32 = 0,
     /// Hands out `BindingId`s to every scope this lowering builds. It is NOT
     /// part of the per-body state the nested-body guards save and restore: an
@@ -824,6 +851,9 @@ pub const Lowering = struct {
     /// The refusals of a return nothing typed that the fold attempts in
     /// progress reported before their first wait.
     fold_refusals: std.ArrayList(FoldRefusal) = .empty,
+    /// The calls through a protocol that the fold attempts in progress lowered
+    /// before their first wait.
+    fold_dispatches: std.ArrayList(FoldDispatch) = .empty,
     /// The slot of each lambda a fold attempt returned to its stub, by its
     /// literal and the body forming it.
     returned_lambdas: std.AutoHashMapUnmanaged(LambdaKey, FuncId) = .empty,
@@ -933,9 +963,10 @@ pub const Lowering = struct {
     /// `@BuildBlock` formation sites, in mint order; a per-site implementor type
     /// carries its one-based index as its nominal id.
     block_sites: std.ArrayList(lower_build_block.Site) = .empty,
-    /// The site id minted for a source block, so two monomorphizations of one
-    /// enclosing generic function form at the SAME site (§4.2).
-    block_site_ids: std.AutoHashMapUnmanaged(*const Node, u32) = .empty,
+    /// The site id minted for a source block within a lowered function, so two
+    /// monomorphizations of one enclosing generic function keep separate capture
+    /// envs while sharing their indexed `@SourceSite` (§4.2).
+    block_site_ids: std.AutoHashMapUnmanaged(lower_build_block.SiteKey, u32) = .empty,
     /// Active build replays, innermost last (spec §7.3). A standalone expression
     /// statement is offered to the top scope's sink; an empty stack means no
     /// interception at all.
@@ -1119,6 +1150,16 @@ pub const Lowering = struct {
     trace_push_fid: ?FuncId = null, // extern `sx_trace_push` (from library/vendors/sx_trace_runtime/sx_trace.c)
     trace_clear_fid: ?FuncId = null, // extern `sx_trace_clear`
     needs_trace_runtime: bool = false, // set when lowering emits a trace push/clear; signals Compilation to auto-link sx_trace.c
+    /// Canonical file paths whose `@test(...)` declarations should be compiled
+    /// when `target_config.is_test` is true.
+    test_target_files: []const []const u8 = &.{},
+    /// File path → source bytes (from Compilation), used to compute line numbers for `@test(...)`.
+    import_sources: ?*const std.StringHashMap([:0]const u8) = null,
+    /// Active `@test(...)` declarations collected during Pass 0a in test mode.
+    collected_tests: std.ArrayList(CollectedTest) = .empty,
+    /// Global backing `@tests() -> []@TestEntry`, lazily reserved and populated by `lowerTests`.
+    test_entries_slice_gid: ?inst_mod.GlobalId = null,
+    test_entry_slice_ty: ?TypeId = null,
     marked_error_expr: ?struct { node: *const Node, pure_only: bool } = null,
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
@@ -1133,12 +1174,14 @@ pub const Lowering = struct {
     /// The inline call of a comptime function being typed or lowered.
     inline_call: ?lower_returns.InlineCall = null,
     /// The literal each such env type was named for.
-    env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
+    env_lambdas: std.AutoHashMap(TypeId, EnvLambda),
     /// The callable signature each such literal was formed against, which a
     /// function materialized from its env type types its parameters from.
     env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
-    /// The env type whose function is being materialized on demand.
-    materializing_lambda: ?TypeId = null,
+    /// The env types whose functions are being materialized on demand. A
+    /// lambda that another one's lowering reaches materializes too; only the
+    /// same env type again is refused.
+    materializing_lambdas: std.AutoHashMap(TypeId, void),
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
@@ -1225,13 +1268,6 @@ pub const Lowering = struct {
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
-    /// True while folding a context field's default
-    /// (`contextExtensionDefault`). The built-in allocator infrastructure
-    /// (`CAllocator`/`Allocator`/`Context`) is resolved as compiler internals,
-    /// independent of the user program's import STYLE (a `std :: @import` puts
-    /// `CAllocator` behind a namespace edge from `main`, so the user-visibility
-    /// gate would reject it) — so the bare TYPE leaf falls open here.
-    emitting_default_context: bool = false,
     /// Set once `assembleContext` has extended the registered Context struct
     /// (possibly EARLY, from a scan-time type-fn eval; the assembly is
     /// reconciling, so this only gates default-context emission).
@@ -1346,7 +1382,8 @@ pub const Lowering = struct {
     /// returning it); this map carries the full value Ref so a lowering-time
     /// consumer can read the whole bound value (`comptimeValueRefNamed`).
     comptime_value_ref_bindings: ?std.StringHashMap(Ref) = null,
-    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, []const FuncId),
+    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, *lower_protocol.ConcreteVtable),
+    protocol_dispatch: std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch),
     protocol_vtable_type_map: std.StringHashMap(TypeId), // protocol name → vtable struct TypeId
     protocol_vtable_type_by_type: std.AutoHashMap(TypeId, TypeId),
     protocol_vtable_global_map: std.AutoHashMap(ProtocolConcreteKey, inst_mod.GlobalId),
@@ -1509,6 +1546,70 @@ pub const Lowering = struct {
     };
 
     pub const ConstValueFrame = struct { value: *const Node, parent: ?*const ConstValueFrame };
+
+    pub const CollectedTest = struct {
+        name: []const u8,
+        scope: []const u8,
+        file: []const u8,
+        line: i32,
+        stage: ast.TestStage,
+        check_leaks: bool,
+        serial: bool,
+        skip: ?[]const u8,
+        body_fn_name: []const u8,
+        body_decl_node: *ast.Node,
+        fn_decl: *ast.FnDecl,
+    };
+
+    pub fn isTestMode(self: *const Lowering) bool {
+        return if (self.target_config) |tc| tc.is_test else false;
+    }
+
+    pub fn isTestRunnerFile(self: *const Lowering, file: ?[]const u8) bool {
+        const f = file orelse return false;
+        for (self.stdlib_paths) |root| {
+            const candidate = contracts.candidatePath(self.alloc, root, "modules/test_runner.sx") catch continue;
+            if (imports_mod.sameFileIdentity(self.alloc, f, candidate)) return true;
+        }
+        return false;
+    }
+
+    pub fn isTestRunnerFn(self: *const Lowering, fd: *const ast.FnDecl) bool {
+        return self.isTestRunnerFile(fd.body.source_file orelse self.current_source_file);
+    }
+
+    pub fn isTestTargetFile(self: *const Lowering, file: []const u8) bool {
+        if (self.test_target_files.len == 0) return true;
+        for (self.test_target_files) |target| {
+            if (std.mem.eql(u8, file, target)) return true;
+            if (imports_mod.sameFileIdentity(self.alloc, file, target)) return true;
+        }
+        return false;
+    }
+
+    pub fn ensureTestEntriesSliceGlobal(self: *Lowering) ?struct { gid: inst_mod.GlobalId, ty: TypeId } {
+        if (self.test_entries_slice_gid) |gid| {
+            return .{ .gid = gid, .ty = self.test_entry_slice_ty.? };
+        }
+        const entry_ty = self.module.types.findByName(self.module.types.internString("@TestEntry")) orelse return null;
+        const slice_ty = self.module.types.sliceOf(entry_ty);
+        const init_fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+        init_fields[0] = .null_val;
+        init_fields[1] = .{ .int = 0 };
+        const gid = self.module.addGlobal(.{
+            .name = self.module.types.internString("__sx_test_entries_slice"),
+            .ty = slice_ty,
+            .init_val = .{ .aggregate = init_fields },
+            .is_const = true,
+            .is_extern = false,
+        });
+        self.test_entries_slice_gid = gid;
+        self.test_entry_slice_ty = slice_ty;
+        return .{ .gid = gid, .ty = slice_ty };
+    }
+
+    pub const collectActiveTests = lower_tests.collectActiveTests;
+    pub const lowerTests = lower_tests.lowerTests;
 
     pub const StructConstInfo = struct {
         value: *const Node,
@@ -2219,7 +2320,8 @@ pub const Lowering = struct {
             .struct_instance_bindings = std.StringHashMap(InstanceBindings).init(module.alloc),
             .struct_instance_template = std.StringHashMap([]const u8).init(module.alloc),
             .struct_instance_author = std.StringHashMap(*const ast.StructDecl).init(module.alloc),
-            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, []const FuncId).init(module.alloc),
+            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, *lower_protocol.ConcreteVtable).init(module.alloc),
+            .protocol_dispatch = std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch).init(module.alloc),
             .protocol_vtable_type_map = std.StringHashMap(TypeId).init(module.alloc),
             .protocol_vtable_type_by_type = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
             .protocol_vtable_global_map = std.AutoHashMap(ProtocolConcreteKey, inst_mod.GlobalId).init(module.alloc),
@@ -2239,8 +2341,9 @@ pub const Lowering = struct {
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
             .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
             .instance_owners = instances.Cache(u32).init(module.alloc),
-            .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
+            .env_lambdas = std.AutoHashMap(TypeId, EnvLambda).init(module.alloc),
             .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
+            .materializing_lambdas = std.AutoHashMap(TypeId, void).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
@@ -4718,7 +4821,7 @@ pub const Lowering = struct {
 
     /// Where the records of a fold attempt beginning now start.
     pub fn foldMark(self: *const Lowering) FoldMark {
-        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len };
+        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len, .dispatches = self.fold_dispatches.items.len };
     }
 
     /// End the fold attempt whose records start at `mark`; `outer` holds when
@@ -4738,13 +4841,14 @@ pub const Lowering = struct {
         defer if (!outer or self.expansion.awaiting()) {
             self.fold_bodies.shrinkRetainingCapacity(mark.bodies);
             self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
+            self.fold_dispatches.shrinkRetainingCapacity(mark.dispatches);
         };
         if (!self.expansion.awaiting()) return;
         self.dropReportsSince(self.speculation);
         for (self.awaited_bodies.items) |fid| self.module.discardToStub(fid);
         self.dropLambdaEntries(self.awaited_bodies.items);
 
-        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..]);
+        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..], self.fold_dispatches.items[mark.dispatches..]);
         defer set.deinit(self.alloc);
         if (!set.any) return;
         var joined = true;
@@ -4774,6 +4878,11 @@ pub const Lowering = struct {
                     self.module.discardToStub(fid);
                     _ = self.poisons_before_error.remove(fid);
                 },
+                .thunk => |b| {
+                    self.module.discardToStub(b.func);
+                    _ = self.poisons_before_error.remove(b.func);
+                    b.vtable.slots[b.slot] = null;
+                },
                 .constant => |b| {
                     self.program_index.dropFact(.global, b.declaration);
                     self.module.globals.items[b.global.index()].comptime_func = null;
@@ -4796,14 +4905,15 @@ pub const Lowering = struct {
     /// them return to their stubs.
     const ReturnSet = struct {
         bodies: []const FoldBody,
+        dispatches: []const FoldDispatch,
         returned: []bool,
         by_func: std.AutoHashMapUnmanaged(FuncId, usize) = .empty,
         by_global: std.AutoHashMapUnmanaged(inst_mod.GlobalId, usize) = .empty,
         any: bool = false,
 
         /// Each body that holds a `poison` no error explains returns.
-        fn init(l: *Lowering, bodies: []const FoldBody) ReturnSet {
-            var set = ReturnSet{ .bodies = bodies, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
+        fn init(l: *Lowering, bodies: []const FoldBody, dispatches: []const FoldDispatch) ReturnSet {
+            var set = ReturnSet{ .bodies = bodies, .dispatches = dispatches, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
             for (bodies, set.returned, 0..) |body, *r, i| {
                 r.* = l.poisons_before_error.contains(body.func());
                 set.any = set.any or r.*;
@@ -4820,8 +4930,9 @@ pub const Lowering = struct {
         }
 
         /// Whether the function `fid` names a returned body or constant: by a
-        /// call, a closure, a function reference, or a read of a global that
-        /// is such a constant or whose initializer names such a body.
+        /// call, a closure, a function reference, a call through a protocol
+        /// slot whose thunk is such a body, or a read of a global that is such
+        /// a constant or whose initializer names such a body.
         fn names(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
             for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| switch (i.op) {
                 .call => |c| if (set.reaches(l, c.callee)) return true,
@@ -4830,6 +4941,17 @@ pub const Lowering = struct {
                 .global_get, .global_addr => |g| if (set.globalNames(l, g)) return true,
                 else => {},
             };
+            for (set.dispatches) |d| {
+                if (d.func == fid and set.slotReturned(d)) return true;
+            }
+            return false;
+        }
+
+        fn slotReturned(set: *const ReturnSet, d: FoldDispatch) bool {
+            for (set.bodies, set.returned) |body, r| {
+                if (!r or body != .thunk) continue;
+                if (body.thunk.vtable.dispatch == d.dispatch and body.thunk.slot == d.slot) return true;
+            }
             return false;
         }
 
@@ -4859,7 +4981,8 @@ pub const Lowering = struct {
         fn constantNames(set: *const ReturnSet, l: *Lowering, value: inst_mod.ConstantValue) bool {
             return switch (value) {
                 .func_ref => |f| set.reaches(l, f),
-                .vtable => |ids| for (ids) |f| {
+                .vtable => |ids| for (ids) |slot| {
+                    const f = slot orelse continue;
                     if (set.reaches(l, f)) break true;
                 } else false,
                 .aggregate => |elems| for (elems) |e| {
@@ -5382,6 +5505,7 @@ pub const Lowering = struct {
     pub const runGlobalType = lower_comptime.runGlobalType;
     pub const lowerComptimeSideEffect = lower_comptime.lowerComptimeSideEffect;
     pub const lowerComptimeCall = lower_comptime.lowerComptimeCall;
+    pub const lowerComptimeUfcsCall = lower_comptime.lowerComptimeUfcsCall;
     pub const lowerComptimeMethodCallArgs = lower_comptime.lowerComptimeMethodCallArgs;
     pub const bindComptimeValueParams = lower_comptime.bindComptimeValueParams;
     pub const recordComptimeTag = lower_comptime.recordComptimeTag;
@@ -5433,6 +5557,7 @@ pub const Lowering = struct {
     pub const selectGlobalAuthor = lower_comptime.selectGlobalAuthor;
     pub const lookupGlobal = lower_comptime.lookupGlobal;
     pub const authorGlobal = lower_comptime.authorGlobal;
+    pub const selectedGlobalType = lower_comptime.selectedGlobalType;
     pub const visibleAuthor = lower_comptime.visibleAuthor;
     pub const foldConstAggLen = lower_comptime.foldConstAggLen;
     pub const foldFieldInt = lower_comptime.foldFieldInt;
@@ -5903,8 +6028,11 @@ pub const Lowering = struct {
     pub const tryLowerReflectionCall = lower_call.tryLowerReflectionCall;
     pub const tryLowerAtomicIntrinsic = lower_call.tryLowerAtomicIntrinsic;
     pub const tryLowerVolatileIntrinsic = lower_call.tryLowerVolatileIntrinsic;
-    pub const tryLowerBitScanIntrinsic = lower_call.tryLowerBitScanIntrinsic;
+    pub const tryLowerBitIntrinsic = lower_call.tryLowerBitIntrinsic;
+    pub const tryLowerSimdIntrinsic = lower_call.tryLowerSimdIntrinsic;
+    pub const tryLowerMathIntrinsic = lower_call.tryLowerMathIntrinsic;
     pub const bitMaskType = lower_call.bitMaskType;
+    pub const vectorElemType = lower_call.vectorElemType;
     pub const runtimeBinding = lower_binding.runtimeBinding;
     pub const traceFrameType = lower_binding.traceFrameType;
     pub const isMetaMember = lower_binding.isMetaMember;

@@ -1899,3 +1899,49 @@ test "a scope spread operand is a path rather than an expression" {
     var parser = try Parser.init(arena.allocator(), "..geo();");
     try std.testing.expectError(error.ParseError, parser.parse());
 }
+
+test "parse @test declarations and options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(),
+        \\@test("basic") { x := 1; }
+        \\@test("comptime parity", stage = .both, checkLeaks = false, serial = true, skip = "wip") { }
+        \\@test("comptime only", stage = .comptime) { }
+    );
+    const root = try parser.parse();
+    const decls = root.data.root.decls;
+    try std.testing.expectEqual(@as(usize, 3), decls.len);
+
+    const t0 = decls[0].data.test_decl;
+    try std.testing.expectEqualStrings("basic", t0.name);
+    try std.testing.expectEqual(ast.TestStage.runtime, t0.stage);
+    try std.testing.expect(t0.check_leaks);
+    try std.testing.expect(!t0.serial);
+    try std.testing.expect(t0.skip == null);
+
+    const t1 = decls[1].data.test_decl;
+    try std.testing.expectEqualStrings("comptime parity", t1.name);
+    try std.testing.expectEqual(ast.TestStage.both, t1.stage);
+    try std.testing.expect(!t1.check_leaks);
+    try std.testing.expect(t1.serial);
+    try std.testing.expectEqualStrings("wip", t1.skip.?);
+
+    const t2 = decls[2].data.test_decl;
+    try std.testing.expectEqual(ast.TestStage.comptime_, t2.stage);
+}
+
+test "reject private @test and invalid @test options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bad_cases = [_][:0]const u8{
+        "private @test(\"x\") {}",
+        "@test(\"x\", unknown = true) {}",
+        "@test(\"x\", stage = .bogus) {}",
+        "@test(\"x\", stage = .runtime, stage = .both) {}",
+        "@test(\"x\", checkLeaks = 1) {}",
+    };
+    for (bad_cases) |src| {
+        var parser = try Parser.init(arena.allocator(), src);
+        try std.testing.expectError(error.ParseError, parser.parse());
+    }
+}

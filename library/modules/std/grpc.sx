@@ -22,8 +22,8 @@
 grpc :: scope {
     @import "modules/std.sx";
     @import "modules/std/core.sx";
+    @import "modules/std/endian.sx";
     @import "modules/std/http.sx";
-    fibers :: @import "modules/std/http/fiber_sched.sx";
 
     // A status other than OK, with the status message as its payload.
     Error :: error {
@@ -140,7 +140,6 @@ grpc :: scope {
             fields = .{ allocator = a },
             bin = .{ allocator = a },
             spare = .{ allocator = a },
-            waiting = .{ allocator = a },
         }
     }
 
@@ -193,10 +192,10 @@ grpc :: scope {
         bin: List(u8);
         // Calls that ended, kept with their buffers for the calls after them.
         spare: List(*Call);
-        // A call opens the connection. The calls that wait for it park on
-        // `waiting`.
+        // A call opens the connection. The calls that wait for it wait on
+        // `connectWord`.
         connecting: bool = false;
-        waiting: List(ParkToken);
+        connectWord: u32 = 0;
 
         // Closes the connections of the channel. Its calls must be done or
         // closed first.
@@ -210,7 +209,6 @@ grpc :: scope {
                 self.a.deallocBytes(call);
             }
             self.spare.deinit();
-            self.waiting.deinit();
             self.fields.deinit();
             self.bin.deinit();
             mem.free(self.a, self.host);
@@ -435,7 +433,8 @@ grpc :: scope {
             // the deadline is rounded up, so the connect does not end before
             // the deadline.
             if d := deadline {
-                left := (d - time.monoNs() + 999999) / 1000000;
+                now := time.monoNs();
+                left := if d <= now then 0 else (d - now) / 1000000 + 1;
                 if bound == null or left < bound { bound = left; }
             }
             if b := bound { opts.connectTimeoutMs = if b > 0 then b else 1; }
@@ -451,30 +450,23 @@ grpc :: scope {
                     p.* = conn;
                 }
             }
-            self.connecting = false;
-            for w in self.waiting.items { context.io.ready(w); }
-            self.waiting.clear();
-            if f := failure { try fail(self.status(f, deadline)); }
+            // The calls that wait for the connect see the connection once
+            // they wake.
             self.conn = p;
+            self.connecting = false;
+            _ = @atomicFetchAdd(u32, *self.connectWord, 1, .release);
+            context.io.futexWake(*self.connectWord, 4294967295);
+            if f := failure { try fail(self.status(f, deadline)); }
             p
         }
 
         // Parks the call until the call that opens the connection is done,
         // or until `deadline`.
         awaitConnect :: (self: *Channel, deadline: ?i64) -> !Error {
-            io := context.io;
-            park := io.currentPark();
-            self.waiting.append(park);
-            timer : ?TimerToken = null;
-            if d := deadline { timer = io.armTimer(d, park); }
+            seen := @atomicLoad(u32, *self.connectWord, .acquire);
             canceled := false;
-            io.suspendRaw(*park) catch { canceled = true; };
-            if t := timer { io.cancelTimer(t); }
-            for w, i in self.waiting.items, 0.. {
-                if w.handle != park.handle { continue; }
-                self.waiting.items[i] = self.waiting.items[self.waiting.len - 1];
-                self.waiting.len = self.waiting.len - 1;
-                break;
+            if self.connecting {
+                context.io.futexWait(*self.connectWord, seen, io.untilNs(deadline)) catch { canceled = true; };
             }
             if canceled { raise .Cancelled{"the call was cancelled"}; }
             if d := deadline {
@@ -805,7 +797,7 @@ grpc :: scope {
             flag := bytes[0];
             if flag != 0 and flag != 1 { try self.fail(Status{ code = 13, message = "the response holds an invalid compression flag" }); }
             if flag == 1 and self.recvEncoding == .identity { try self.fail(Status{ code = 13, message = "the response holds a compressed message with no grpc-encoding" }); }
-            n := (bytes[1].(i64) << 24) | (bytes[2].(i64) << 16) | (bytes[3].(i64) << 8) | bytes[4].(i64);
+            n := endian.read(u32, bytes[1..], .big).(i64);
             max := self.channel.options.maxMessageBytes;
             limit := if flag == 1 then wireBound(max) else max;
             if n > limit {
@@ -830,10 +822,7 @@ grpc :: scope {
 
     private prefixFlag :: (p: []u8, flag: u8, n: i64) {
         p[0] = flag;
-        p[1] = (n >> 24).(u8);
-        p[2] = (n >> 16).(u8);
-        p[3] = (n >> 8).(u8);
-        p[4] = n.(u8);
+        endian.write(p[1..], n.(u32), .big);
     }
 
     private wireBound :: (max: i64) -> i64 {
@@ -1264,13 +1253,14 @@ grpc :: scope {
     private Core :: struct {
         a: Allocator;
         options: ServerOptions;
-        runner: fibers.SchedRunner;
         http: http.Server = ---;
         methods: List(Method);
     }
 
     // A gRPC server: one http.Server with one loop on one thread, which
-    // serves each call on a fiber of its own. See docs/grpc.md.
+    // serves each call as a task of `context.io`. `run` and `close` run under
+    // an `Io` whose `async` tasks stay on the calling thread (`io.Evented`
+    // in `.pinned`). See docs/grpc.md.
     Server :: struct {
         core: *Core;
 
@@ -1280,17 +1270,16 @@ grpc :: scope {
         init :: (options: ServerOptions = .{}) -> (Server, !Error) {
             a := context.allocator;
             core := mem.create(a, Core);
-            core.* = Core{ a = a, options = options, runner = fibers.SchedRunner.init(), methods = .{ allocator = a } };
+            core.* = Core{ a = a, options = options, methods = .{ allocator = a } };
             cfg : http.Config = .{
                 port = options.port, bindAddr = options.bindAddr, reusePort = options.reusePort,
-                tls = options.tls, fibers = *core.runner, streamRequestBody = true,
+                tls = options.tls, fibers = true, streamRequestBody = true,
                 h2MaxStreams = options.maxStreams, maxConn = options.maxConnections,
                 h2KeepaliveIntervalMs = options.keepaliveIntervalMs,
                 h2KeepaliveTimeoutMs = options.keepaliveTimeoutMs,
             };
             srv, e := http.Server.init(cfg, serve, @reinterpret(usize, core));
             if e {
-                core.runner.deinit();
                 core.methods.deinit();
                 a.deallocBytes(core);
                 raise Error.Unavailable{concat("the server cannot listen on port ", intToString(options.port))};
@@ -1325,7 +1314,6 @@ grpc :: scope {
         close :: (self: *Server) {
             core := self.core;
             core.http.close();
-            core.runner.deinit();
             for m in core.methods.items {
                 mem.free(core.a, m.path);
                 mem.free(core.a, m.run);
@@ -1369,8 +1357,9 @@ grpc :: scope {
         // The one message of the request of a unary call, or of a call that
         // streams from the server.
         request :: (self: *ServerCall, $T: Type/proto.Message) -> (T, !Error) {
-            bytes := (try self.next()) ?? { raise Error.Internal{"the request holds no message"}; };
-            if (try self.next()) != null { raise Error.Internal{"the request holds more than one message"}; }
+            got, last := try self.message();
+            bytes := got ?? { raise Error.Internal{"the request holds no message"}; };
+            if !last and (try self.next()) != null { raise Error.Internal{"the request holds more than one message"}; }
             try decode(T, bytes)
         }
 
@@ -1383,23 +1372,31 @@ grpc :: scope {
         // The bytes of the next message of the request, one copy from
         // context.allocator, or null at the end of the request.
         next :: (self: *ServerCall) -> (?[]u8, !Error) {
+            got, _ := try self.message();
+            got
+        }
+
+        // The bytes of the next message of the request, as `next` gives
+        // them, and true where the request ended right after the message.
+        message :: (self: *ServerCall) -> (?[]u8, bool, !Error) {
             stream := self.req.stream?!;
             while true {
-                bytes, ended := stream.peek() catch |e| { try fault(e); return null; };
+                bytes, ended := stream.peek() catch |e| { try fault(e); return null, true; };
                 if bytes.len >= 5 {
                     flag := bytes[0];
                     if flag != 0 and flag != 1 { raise Error.Internal{"the request holds an invalid compression flag"}; }
                     if flag == 1 and self.recvEncoding == .identity { raise Error.Internal{"the request holds a compressed message with no grpc-encoding"}; }
-                    n := (bytes[1].(i64) << 24) | (bytes[2].(i64) << 16) | (bytes[3].(i64) << 8) | bytes[4].(i64);
+                    n := endian.read(u32, bytes[1..], .big).(i64);
                     limit := if flag == 1 then wireBound(self.max) else self.max;
                     if n > limit {
                         raise Error.ResourceExhausted{concat("the request holds a message of ", intToString(n), " bytes, more than the ", intToString(self.max), " that the server takes")};
                     }
                     if bytes.len >= 5 + n {
+                        last := ended and bytes.len == 5 + n;
                         if flag == 0 {
                             msg := mem.clone(context.allocator, bytes[5 .. 5 + n]);
                             stream.consume(5 + n);
-                            return msg;
+                            return msg, last;
                         }
                         payload := string{ ptr = *bytes.ptr[5], len = n };
                         msg := gzip.decode(payload, self.max, context.allocator) catch |e| {
@@ -1410,16 +1407,16 @@ grpc :: scope {
                             raise Error.Internal{"the compressed request message does not decode"};
                         };
                         stream.consume(5 + n);
-                        return msg;
+                        return msg, last;
                     }
                 }
                 if ended {
                     if bytes.len > 0 { raise Error.Internal{"the request ends inside a message"}; }
-                    return null;
+                    return null, true;
                 }
                 stream.waitData() catch |e| { try fault(e); };
             }
-            null
+            return null, true;
         }
 
         // Sends `m`, after the head of the response where it is the first.
@@ -1436,13 +1433,12 @@ grpc :: scope {
                 comp := gzip.encode(raw) catch { raise Error.Internal{"the response message does not compress"}; };
                 defer mem.free(context.allocator, comp);
                 if s := self.req.stream {
-                    frame := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); null };
-                    if p := frame {
-                        prefixFlag(p, 1, comp.len);
-                        c.memcpy(*p[5], comp.ptr, comp.len);
-                        self.answered = true;
-                        return;
-                    }
+                    p := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); return; };
+                    prefixFlag(p, 1, comp.len);
+                    c.memcpy(*p[5], comp.ptr, comp.len);
+                    self.answered = true;
+                    s.commit(self.resp) catch |e| { try fault(e); };
+                    return;
                 }
                 self.out.clear();
                 self.out.ensureCapacity(5 + comp.len);
@@ -1454,15 +1450,28 @@ grpc :: scope {
                 self.resp.write(self.out.items) catch |e| { try fault(e); };
                 return;
             }
+            // The one message of a unary answer is the body of the
+            // response, which the connection writes once the handler
+            // returned: it comes from the allocator of the response, which
+            // outlives an allocator that an interceptor pushes.
             if s := self.req.stream {
-                frame := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); null };
-                if p := frame {
+                if self.info.kind == .unary or self.info.kind == .clientStream {
+                    s.check() catch |e| { try fault(e); return; };
+                    p := mem.alloc(self.resp.h2Headers.allocator, u8, 5 + n);
                     prefix(p, n);
                     w := proto.Writer.init(p[5 .. 5 + n]);
                     m.encode(*w);
                     self.answered = true;
+                    self.resp.body = p;
                     return;
                 }
+                p := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); return; };
+                prefix(p, n);
+                w := proto.Writer.init(p[5 .. 5 + n]);
+                m.encode(*w);
+                self.answered = true;
+                s.commit(self.resp) catch |e| { try fault(e); };
+                return;
             }
             self.out.clear();
             self.out.ensureCapacity(5 + n);

@@ -1,0 +1,924 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/grpc.sx";
+@import "modules/std/test.sx";
+guide     :: @import "grpc/testdata/guide.pb.sx";
+guideIfce :: @import "grpc/testdata/guide-interface.pb.sx";
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    push .{ allocator = gpa, io = *ev } { server.run(); }
+    ev.deinit();
+    null
+}
+
+grpcServerCalls :: scope {
+    Atlas :: struct {}
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            if req.latitude == 0 { raise grpc.Error.NotFound{"no feature at latitude 0"}; }
+            guide.Feature{ name = format("the feature at {}", req.latitude), location = req }
+        }
+
+        listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+            _ := self;
+            lo := req.lo ?? guide.Point{};
+            hi := req.hi ?? guide.Point{};
+            for lat in lo.latitude..hi.latitude {
+                try responses.send(.{ name = format("f{}", lat) });
+            }
+        }
+
+        routeChat :: (self: *Atlas, requests: grpc.Recv(guide.Point), responses: grpc.Send(guide.Point)) -> !grpc.Error {
+            _ := self;
+            while p := try requests.recv() {
+                try responses.send(.{ latitude = p.latitude * 2 });
+            }
+        }
+    }
+
+    @test("grpc.Server serves unary, server-stream, bidi-stream, and Unimplemented defaults") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+        defer {
+            server.stop();
+            t.join();
+            server.close();
+        }
+
+        target := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        defer ch.close();
+        client := guide.GuideClient{ channel = *ch };
+
+        callArena := mem.Arena.init(context.allocator, 16384);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            f := try client.getFeature(.{ latitude = 7 });
+            try test.expectEqual(f.name, "the feature at 7");
+            try test.expectEqual(f.location?!.latitude, 7);
+
+            _, none := client.getFeature(.{});
+            try test.expect(none == .NotFound, "latitude 0 raises NotFound");
+            try test.expectEqual(@errorPayload(none, grpc.Error.NotFound).(string), "no feature at latitude 0");
+
+            features := try client.listFeatures(.{ lo = .{ latitude = 1 }, hi = .{ latitude = 4 } });
+            try test.expectEqual((try features.recv())?!.name, "f1");
+            try test.expectEqual((try features.recv())?!.name, "f2");
+            try test.expectEqual((try features.recv())?!.name, "f3");
+            try test.expect((try features.recv()) == null, "listFeatures ended");
+            features.close();
+
+            chat := try client.routeChat();
+            for i in 1..4 {
+                try chat.send(.{ latitude = i.(i32) });
+                p := try chat.recv();
+                try test.expectEqual(p?!.latitude, (i * 2).(i32));
+            }
+            try chat.closeSend();
+            try test.expect((try chat.recv()) == null, "routeChat ended");
+            chat.close();
+
+            route := try client.recordRoute();
+            try route.send(.{ latitude = 1 });
+            _, left := route.finish();
+            try test.expect(left == .Unimplemented, "omitted method raises Unimplemented");
+            try test.expectEqual(@errorPayload(left, grpc.Error.Unimplemented).(string), "method RecordRoute not implemented");
+
+            req := guide.Point{};
+            _, unknown := ch.unary(guide.Feature, "/guide.Guide/Nope", *req);
+            try test.expect(unknown == .Unimplemented, "unknown method raises Unimplemented");
+            try test.expectEqual(@errorPayload(unknown, grpc.Error.Unimplemented).(string), "unknown method Nope for service guide.Guide");
+        }
+    }
+}
+
+grpcServerStatusPlacement :: scope {
+    Atlas :: struct {}
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            grpc.header("x-served-by", "atlas");
+            grpc.trailer("x-cost", "3");
+            if req.latitude == 0 { raise grpc.Error.NotFound{"no feature at 0: ünïcode 100%"}; }
+            guide.Feature{ name = "a feature" }
+        }
+    }
+
+    appendFields :: (out: *StringBuilder, list: []http.H2Header) {
+        for f in list { out.write(format("    {}: {}\n", f.name, f.value)); }
+    }
+
+    call :: (out: *StringBuilder, conn: *http.H2Conn, latitude: i32) -> ! {
+        p := guide.Point{ latitude = latitude };
+        n := p.size();
+        frame := mem.alloc(context.allocator, u8, 5 + n);
+        defer mem.free(context.allocator, frame);
+        frame[0] = 0; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+        frame[4] = n.(u8);
+        w := proto.Writer.init(frame[5 ..]);
+        p.encode(*w);
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/GetFeature", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+        ] }, true);
+        defer s.close();
+        try s.send(frame, true);
+        out.write(format("latitude {}:\n", latitude));
+        while true {
+            part := try s.next();
+            match part {
+                case .head: |h| {
+                    out.write(format("  HEADERS, status {}, ends the stream: {}\n", h.status, h.end));
+                    appendFields(out, h.fields);
+                    if h.end { break; }
+                }
+                case .data: |d| {
+                    out.write(format("  DATA of {} bytes\n", d.bytes.len));
+                    if d.end { break; }
+                }
+                case .trailers: |tr| {
+                    out.write("  HEADERS that end the stream\n");
+                    appendFields(out, tr);
+                    break;
+                }
+            }
+        }
+    }
+
+    @test("grpc.Server sends grpc-status in trailers on OK and trailers-only head on early error") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+        defer {
+            server.stop();
+            t.join();
+            server.close();
+        }
+
+        conn := try http.H2Conn.open("127.0.0.1", server.port(), .{ ioTimeoutMs = 5000 });
+        defer conn.close();
+
+        arena := mem.Arena.init(context.allocator, 8192);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            out := StringBuilder.init();
+            try call(*out, *conn, 1);
+            try call(*out, *conn, 0);
+            expected := "latitude 1:\n  HEADERS, status 200, ends the stream: false\n    content-type: application/grpc\n    x-served-by: atlas\n  DATA of 16 bytes\n  HEADERS that end the stream\n    grpc-status: 0\n    x-cost: 3\nlatitude 0:\n  HEADERS, status 200, ends the stream: true\n    content-type: application/grpc\n    content-length: 0\n    x-served-by: atlas\n    grpc-status: 5\n    grpc-message: no feature at 0: %C3%BCn%C3%AFcode 100%25\n    x-cost: 3\n";
+            try test.expectEqual(out.finish(), expected);
+        }
+    }
+}
+
+grpcHandlerContext :: scope {
+    Atlas :: struct {
+        port: i64 = 0;
+        outerToken: bool = false;
+        outerDeadline: bool = false;
+        innerToken: bool = false;
+        innerDeadline: bool = false;
+        innerRaised: bool = false;
+        innerMs: i64 = 0;
+    }
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            incoming := context.grpcIncoming?!;
+            if req.latitude == 2 {
+                self.innerToken = incoming.header("x-token") != null;
+                self.innerDeadline = context.grpcDeadline != null;
+                wake := time.monoNs() + 5000 * 1000000;
+                d := context.grpcDeadline ?? wake;
+                io.sleep(io.untilNs(if d < wake then d else wake)) catch { raise grpc.Error.Cancelled{"the call was cancelled"}; };
+                raise grpc.Error.DeadlineExceeded{"the inner call waited for its deadline"};
+            }
+            self.outerToken = (incoming.header("x-token") ?? "") == "t-1";
+            self.outerDeadline = context.grpcDeadline != null;
+            ch := try grpc.dial(format("127.0.0.1:{}", self.port));
+            defer ch.close();
+            client := guide.GuideClient{ channel = *ch };
+            start := time.monoNs();
+            _, e := client.getFeature(.{ latitude = 2 });
+            self.innerMs = (time.monoNs() - start) / 1000000;
+            if e {
+                self.innerRaised = e == .DeadlineExceeded;
+                raise e;
+            }
+            guide.Feature{ name = "no deadline" }
+        }
+    }
+
+    @test("gRPC handler inherits caller deadline into nested calls without forwarding caller metadata") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        atlas.port = server.port();
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        target := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        client := guide.GuideClient{ channel = *ch };
+
+        callArena := mem.Arena.init(context.allocator, 4096);
+        defer callArena.deinit();
+        start := time.monoNs();
+        push .{ allocator = callArena } {
+            push .{ grpcDeadline = grpc.within(300), grpcOutgoing = .[.{ name = "x-token", value = "t-1" }] } {
+                _, e := client.getFeature(.{ latitude = 1 });
+                try test.expect(e == .DeadlineExceeded, "outer call raises DeadlineExceeded");
+            }
+        }
+        took := (time.monoNs() - start) / 1000000;
+        ch.close();
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expect(took >= 300 and took < 1000, "outer call ended near deadline");
+        try test.expect(atlas.outerToken, "outer saw token");
+        try test.expect(atlas.outerDeadline, "outer saw deadline");
+        try test.expect(!atlas.innerToken, "inner did not inherit caller token");
+        try test.expect(atlas.innerDeadline, "inner inherited deadline");
+        try test.expect(atlas.innerRaised, "inner raised DeadlineExceeded");
+        try test.expect(atlas.innerMs < 1000, "inner finished promptly");
+    }
+}
+
+grpcTimeoutOverflow :: scope {
+    Atlas :: struct { noDeadline: bool = false; }
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := req;
+            self.noDeadline = context.grpcDeadline == null;
+            guide.Feature{ name = "far" }
+        }
+    }
+
+    @test("grpc-timeout past i64.max nanoseconds gives handler no deadline") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        conn := try http.H2Conn.open("127.0.0.1", server.port(), .{ ioTimeoutMs = 5000 });
+        p := guide.Point{ latitude = 1 };
+        n := p.size();
+        frame := mem.alloc(context.allocator, u8, 5 + n);
+        defer mem.free(context.allocator, frame);
+        frame[0] = 0; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+        frame[4] = n.(u8);
+        w := proto.Writer.init(frame[5 ..]);
+        p.encode(*w);
+
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/GetFeature", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+            .{ name = "grpc-timeout", value = "99999999H" },
+        ] }, true);
+        try s.send(frame, true);
+        bytes := 0;
+        trailerStatus := false;
+        done := false;
+        while !done {
+            part := try s.next();
+            match part {
+                case .head: |h| { done = h.end; }
+                case .data: |d| { bytes += d.bytes.len; done = d.end; }
+                case .trailers: |fields| {
+                    for f in fields {
+                        if f.name == "grpc-status" and f.value == "0" { trailerStatus = true; }
+                    }
+                    done = true;
+                }
+            }
+        }
+        s.close();
+        conn.close();
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expect(trailerStatus, "grpc-status 0 in trailers");
+        try test.expect(bytes > 0, "response holds message");
+        try test.expect(atlas.noDeadline, "handler had no deadline");
+    }
+}
+
+grpcBufferedRecvFault :: scope {
+    Atlas :: struct {
+        received: [2]i64 = .[0, 0];
+        deadlineRaised: bool = false;
+        cancelRaised: bool = false;
+    }
+
+    impl guide.Guide for Atlas {
+        recordRoute :: (self: *Atlas, requests: grpc.Recv(guide.Point)) -> (guide.Summary, !grpc.Error) {
+            i := if context.grpcDeadline != null then 0 else 1;
+            while true {
+                p := requests.recv() catch |e| {
+                    if i == 0 { self.deadlineRaised = e == .DeadlineExceeded; } else { self.cancelRaised = e == .Cancelled; }
+                    raise e;
+                };
+                if p == null { break; }
+                self.received[i] += 1;
+                io.sleep(io.untilNs(time.monoNs() + 400 * 1000000)) catch {};
+            }
+            guide.Summary{}
+        }
+    }
+
+    points :: () -> []u8 {
+        p := guide.Point{ latitude = 1 };
+        n := p.size();
+        out := mem.alloc(context.allocator, u8, 3 * (5 + n));
+        for k in 0..3 {
+            at := k * (5 + n);
+            out[at] = 0; out[at + 1] = 0; out[at + 2] = 0; out[at + 3] = 0;
+            out[at + 4] = n.(u8);
+            w := proto.Writer.init(out[at + 5 .. at + 5 + n]);
+            p.encode(*w);
+        }
+        out
+    }
+
+    @test("deadline or client reset makes server recv raise even with buffered messages") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        frame := points();
+        defer mem.free(context.allocator, frame);
+        conn := try http.H2Conn.open("127.0.0.1", server.port(), .{ ioTimeoutMs = 5000 });
+
+        start := time.monoNs();
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/RecordRoute", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+            .{ name = "grpc-timeout", value = "200m" },
+        ] }, true);
+        try s.send(frame, false);
+        part := try s.next();
+        took := (time.monoNs() - start) / 1000000;
+        gotStatus4 := false;
+        match part {
+            case .head: |h| {
+                for f in h.fields {
+                    if f.name == "grpc-status" and f.value == "4" { gotStatus4 = true; }
+                }
+            }
+            else: {}
+        }
+        s.close();
+
+        r := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/RecordRoute", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+        ] }, true);
+        try r.send(frame, false);
+        io.sleep(io.untilNs(time.monoNs() + 100 * 1000000)) catch {};
+        r.close();
+        conn.close();
+
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expect(gotStatus4, "deadline call returned grpc-status 4");
+        try test.expect(took >= 200 and took < 1000, "deadline call ended near 200ms");
+        try test.expectEqual(atlas.received[0], 1);
+        try test.expect(atlas.deadlineRaised, "handler recv raised DeadlineExceeded");
+        try test.expectEqual(atlas.received[1], 1);
+        try test.expect(atlas.cancelRaised, "handler recv raised Cancelled");
+    }
+}
+
+grpcHandlerResetDeadline :: scope {
+    Atlas :: struct {
+        sent: i64 = 0;
+        sendRaised: bool = false;
+        received: i64 = 0;
+        recvRaised: bool = false;
+    }
+
+    impl guide.Guide for Atlas {
+        listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+            _ := req;
+            while true {
+                responses.send(.{ name = "f" }) catch |e| {
+                    self.sendRaised = e == .Cancelled;
+                    raise e;
+                };
+                self.sent += 1;
+            }
+        }
+
+        recordRoute :: (self: *Atlas, requests: grpc.Recv(guide.Point)) -> (guide.Summary, !grpc.Error) {
+            while true {
+                p := requests.recv() catch |e| {
+                    self.recvRaised = e == .DeadlineExceeded;
+                    raise e;
+                };
+                if p == null { break; }
+                self.received += 1;
+            }
+            guide.Summary{}
+        }
+    }
+
+    @test("RST_STREAM cancels server send and grpc-timeout fails blocked server recv") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        target := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        client := guide.GuideClient{ channel = *ch };
+        callArena := mem.Arena.init(context.allocator, 8192);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            features := try client.listFeatures(.{});
+            for _ in 0..3 {
+                f := try features.recv();
+                try test.expectEqual(f?!.name, "f");
+            }
+            features.close();
+        }
+        ch.close();
+
+        conn := try http.H2Conn.open("127.0.0.1", server.port(), .{ ioTimeoutMs = 5000 });
+        p := guide.Point{ latitude = 1 };
+        n := p.size();
+        frame := mem.alloc(context.allocator, u8, 5 + n);
+        defer mem.free(context.allocator, frame);
+        frame[0] = 0; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+        frame[4] = n.(u8);
+        w := proto.Writer.init(frame[5 ..]);
+        p.encode(*w);
+
+        start := time.monoNs();
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/RecordRoute", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+            .{ name = "grpc-timeout", value = "200m" },
+        ] }, true);
+        try s.send(frame, false);
+        part := try s.next();
+        took := (time.monoNs() - start) / 1000000;
+        statusOk := false;
+        msgOk := false;
+        match part {
+            case .head: |h| {
+                for f in h.fields {
+                    if f.name == "grpc-status" and f.value == "4" { statusOk = true; }
+                    if f.name == "grpc-message" and f.value == "the deadline passed before the call was done" { msgOk = true; }
+                }
+            }
+            else: {}
+        }
+        s.close();
+        conn.close();
+
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expect(statusOk and msgOk, "grpc-status 4 and message returned");
+        try test.expect(took >= 200 and took < 1000, "ended near 200ms");
+        try test.expect(atlas.sent >= 3, "sent at least 3");
+        try test.expect(atlas.sendRaised, "send raised Cancelled");
+        try test.expectEqual(atlas.received, 1);
+        try test.expect(atlas.recvRaised, "recv raised DeadlineExceeded");
+    }
+}
+
+grpcServerInterceptor :: scope {
+    Atlas :: struct {}
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            if req.latitude == 0 { raise grpc.Error.NotFound{"no feature at latitude 0"}; }
+            guide.Feature{ name = "a feature" }
+        }
+
+        listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+            _ := self; _ := req;
+            try responses.send(.{ name = "one" });
+            try responses.send(.{ name = "two" });
+        }
+    }
+
+    ran : [4]i64 = .[0, 0, 0, 0];
+    raised : [4]i64 = .[0, 0, 0, 0];
+    refused : i64 = 0;
+
+    guard :: (info: *grpc.Info, next: grpc.Next) -> !grpc.Error {
+        if (info.incoming.header("x-key") ?? "") != "open" {
+            refused += 1;
+            raise grpc.Error.PermissionDenied{concat("no key for ", info.path)};
+        }
+        k := info.kind.(i64);
+        ran[k] += 1;
+        next() catch |e| {
+            raised[k] += 1;
+            raise e;
+        };
+    }
+
+    @test("grpc.Server interceptor wraps unary and streaming calls and rejects unauthorized requests") {
+        ran = .[0, 0, 0, 0];
+        raised = .[0, 0, 0, 0];
+        refused = 0;
+
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", intercept = guard });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        target := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        client := guide.GuideClient{ channel = *ch };
+
+        callArena := mem.Arena.init(context.allocator, 16384);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            _, bare := client.getFeature(.{ latitude = 1 });
+            try test.expect(bare == .PermissionDenied, "missing key refused");
+            try test.expectEqual(@errorPayload(bare, grpc.Error.PermissionDenied).(string), "no key for /guide.Guide/GetFeature");
+
+            push .{ grpcOutgoing = .[.{ name = "x-key", value = "open" }] } {
+                f := try client.getFeature(.{ latitude = 1 });
+                try test.expectEqual(f.name, "a feature");
+
+                _, none := client.getFeature(.{});
+                try test.expect(none == .NotFound, "NotFound propagated");
+
+                features := try client.listFeatures(.{});
+                try test.expectEqual((try features.recv())?!.name, "one");
+                try test.expectEqual((try features.recv())?!.name, "two");
+                try test.expect((try features.recv()) == null, "listFeatures ended");
+                features.close();
+
+                chat := try client.routeChat();
+                try chat.closeSend();
+                _, left := chat.recv();
+                try test.expect(left == .Unimplemented, "omitted bidi raises Unimplemented");
+                chat.close();
+            }
+        }
+
+        ch.close();
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expectEqual(refused, 1);
+        try test.expectEqual(ran[0], 2);
+        try test.expectEqual(raised[0], 1);
+        try test.expectEqual(ran[1], 1);
+        try test.expectEqual(raised[1], 0);
+        try test.expectEqual(ran[2], 0);
+        try test.expectEqual(raised[2], 0);
+        try test.expectEqual(ran[3], 1);
+        try test.expectEqual(raised[3], 1);
+    }
+}
+
+grpcInterfaceService :: scope {
+    Atlas :: struct { prefix: string; }
+
+    impl guideIfce.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guideIfce.Point) -> (guideIfce.Feature, !grpc.Error) {
+            guideIfce.Feature{ name = format("{} {}", self.prefix, req.latitude) }
+        }
+    }
+
+    @test("gRPC service registered through interface value dispatches implemented and default methods") {
+        atlas := Atlas{ prefix = "the feature at" };
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guideIfce.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+        defer {
+            server.stop();
+            t.join();
+            server.close();
+        }
+
+        target := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        defer ch.close();
+        client := guideIfce.GuideClient{ channel = *ch };
+
+        callArena := mem.Arena.init(context.allocator, 8192);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            f := try client.getFeature(.{ latitude = 7 });
+            try test.expectEqual(f.name, "the feature at 7");
+            features := try client.listFeatures(.{});
+            _, left := features.recv();
+            features.close();
+            try test.expect(left == .Unimplemented, "default method raises Unimplemented");
+        }
+    }
+}
+
+grpcGzip :: scope {
+    Atlas :: struct {}
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            n := req.longitude.(i64);
+            if n <= 0 { n = 64; }
+            name := context.allocator.alloc(u8, n);
+            for i in 0..n { name[i] = ('a' + (i % 4)).(u8); }
+            guide.Feature{ name = name, location = req }
+        }
+
+        listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+            _ := self; _ := req;
+            for i in 0..3 {
+                try responses.send(.{ name = format("compressed-feature-{}", i) });
+            }
+        }
+
+        recordRoute :: (self: *Atlas, requests: grpc.Recv(guide.Point)) -> (guide.Summary, !grpc.Error) {
+            _ := self;
+            count : i32 = 0;
+            while p := try requests.recv() { _ := p; count += 1; }
+            guide.Summary{ pointCount = count }
+        }
+    }
+
+    @test("gRPC gzip compression round-trips and enforces maxMessageBytes on decompressed payloads") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", encoding = .gzip, maxMessageBytes = 256 });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+        defer {
+            server.stop();
+            t.join();
+            server.close();
+        }
+
+        addr := format("127.0.0.1:{}", server.port());
+        defer mem.free(context.allocator, addr);
+        ch := try grpc.dial(addr, .{ encoding = .gzip });
+        defer ch.close();
+        client := guide.GuideClient{ channel = *ch };
+
+        callArena := mem.Arena.init(context.allocator, 16384);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            f := try client.getFeature(.{ latitude = 11, longitude = 1000 });
+            try test.expectEqual(f.name.len, 1000);
+            try test.expectEqual(f.location?!.latitude, 11);
+
+            stream := try client.listFeatures(.{});
+            try test.expectEqual((try stream.recv())?!.name, "compressed-feature-0");
+            try test.expectEqual((try stream.recv())?!.name, "compressed-feature-1");
+            try test.expectEqual((try stream.recv())?!.name, "compressed-feature-2");
+            try test.expect((try stream.recv()) == null, "stream ended");
+            stream.close();
+        }
+
+        {
+            smallClient := try grpc.dial(addr, .{ encoding = .gzip, maxMessageBytes = 128 });
+            defer smallClient.close();
+            sc := guide.GuideClient{ channel = *smallClient };
+            push .{ allocator = callArena } {
+                _, tooBigResp := sc.getFeature(.{ latitude = 1, longitude = 2000 });
+                try test.expect(tooBigResp == .ResourceExhausted, "client decompressed limit");
+            }
+        }
+
+        {
+            bigName := context.allocator.alloc(u8, 2000);
+            defer context.allocator.free(bigName);
+            for i in 0..2000 { bigName[i] = 'z'; }
+            bigReq := guide.Feature{ name = bigName };
+            push .{ allocator = callArena } {
+                _, tooBigReq := ch.unary(guide.Feature, "/guide.Guide/GetFeature", *bigReq);
+                try test.expect(tooBigReq == .ResourceExhausted, "server decompressed limit");
+            }
+        }
+
+        {
+            rawCh := try grpc.dial(addr);
+            defer rawCh.close();
+            rawClient := guide.GuideClient{ channel = *rawCh };
+            push .{ allocator = callArena } {
+                push .{ grpcOutgoing = .[.{ name = "grpc-encoding", value = "zstd" }] } {
+                    _, badEnc := rawClient.getFeature(.{ latitude = 1 });
+                    try test.expect(badEnc == .Unimplemented, "unknown encoding rejected");
+                }
+            }
+        }
+    }
+}
+
+grpcKeepalive :: scope {
+    SlowAtlas :: struct {}
+
+    impl guide.Guide for SlowAtlas {
+        getFeature :: (self: *SlowAtlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            if req.longitude > 0 {
+                io.sleep(io.untilNs(time.monoNs() + req.longitude.(i64) * 1000000)) catch {
+                    raise grpc.Error.Cancelled{"cancelled"};
+                };
+            }
+            guide.Feature{ name = "alive", location = req }
+        }
+    }
+
+    SilentPeer :: struct {
+        listener: i32;
+        sawPing: bool = false;
+        closed: bool = false;
+    }
+
+    ReadErr :: error { Eof; Failed; }
+
+    readExact :: (fd: i32, dst: []u8) -> !ReadErr {
+        got := 0;
+        while got < dst.len {
+            k := c.read(fd, *dst[got], dst.len - got);
+            if k == 0 { raise .Eof; }
+            if k < 0 {
+                if socket.errno() == posix.EINTR { continue; }
+                raise .Failed;
+            }
+            got += k;
+        }
+    }
+
+    writeFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        socket.sendNoSigpipe(fd, *head[0], 9);
+        if payload.len > 0 { socket.sendNoSigpipe(fd, payload.ptr, payload.len); }
+    }
+
+    silentServerMain :: (arg: *void) -> *void abi(.c) {
+        p : *SilentPeer = arg;
+        gpa := GPA.init();
+        push .{ allocator = gpa } {
+            addr : socket.SockAddr = ---;
+            addrLen : u32 = 16;
+            fd := socket.accept(p.listener) catch -1;
+            if fd < 0 { return null; }
+            defer c.close(fd);
+            socket.setIoTimeout(fd, 2000);
+            pre : [24]u8 = ---;
+            readExact(fd, pre[..]) catch { return null; };
+            writeFrame(fd, 0x4, 0, 0, .[]);
+            head : [9]u8 = ---;
+            discard : [256]u8 = ---;
+            while true {
+                readExact(fd, head[..]) catch |e| {
+                    p.closed = e == .Eof;
+                    break;
+                };
+                length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+                kind := head[3].(i64);
+                flags := head[4].(i64);
+                rem := length;
+                while rem > 0 {
+                    chunk := if rem < 256 then rem else 256;
+                    readExact(fd, discard[0 .. chunk]) catch |e| {
+                        p.closed = e == .Eof;
+                        rem = -1;
+                        break;
+                    };
+                    rem -= chunk;
+                }
+                if rem < 0 { break; }
+                if kind == 0x6 and (flags & 0x1) == 0 { p.sawPing = true; }
+            }
+        }
+        null
+    }
+
+    @test("gRPC keepalive PINGs preserve slow live calls and close silent clients and servers") {
+        atlas := SlowAtlas{};
+        server := try grpc.Server.init(.{
+            port = 0, bindAddr = "127.0.0.1",
+            keepaliveIntervalMs = 80, keepaliveTimeoutMs = 120,
+        });
+        guide.registerGuide(*server, *atlas);
+        st := try thread.Thread.spawn(serveMain, *server);
+
+        // 1. Live slow call outlasts keepalive interval + timeout
+        {
+            addr := format("127.0.0.1:{}", server.port());
+            defer mem.free(context.allocator, addr);
+            ch := try grpc.dial(addr, .{ keepaliveIntervalMs = 80, keepaliveTimeoutMs = 120 });
+            defer ch.close();
+            client := guide.GuideClient{ channel = *ch };
+            callArena := mem.Arena.init(context.allocator, 4096);
+            defer callArena.deinit();
+            push .{ allocator = callArena } {
+                f := try client.getFeature(.{ latitude = 1, longitude = 300 });
+                try test.expectEqual(f.name, "alive");
+            }
+        }
+
+        // 2. Server closes silent client
+        {
+            saddr := socket.sockaddrIn(server.port(), 0x0100007F);
+            cfd := try socket.connect(*saddr);
+            defer c.close(cfd);
+            socket.setIoTimeout(cfd, 2000);
+            preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            socket.sendNoSigpipe(cfd, preface.ptr, preface.len);
+            writeFrame(cfd, 0x4, 0, 0, .[]);
+            serverStart := time.monoNs();
+            serverPinged := false;
+            serverGoaway := false;
+            serverClosed := false;
+            head : [9]u8 = ---;
+            discard : [256]u8 = ---;
+            while true {
+                readExact(cfd, head[..]) catch |e| {
+                    serverClosed = e == .Eof;
+                    break;
+                };
+                length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+                kind := head[3].(i64);
+                flags := head[4].(i64);
+                rem := length;
+                while rem > 0 {
+                    chunk := if rem < 256 then rem else 256;
+                    readExact(cfd, discard[0 .. chunk]) catch |e| {
+                        serverClosed = e == .Eof;
+                        rem = -1;
+                        break;
+                    };
+                    rem -= chunk;
+                }
+                if rem < 0 { break; }
+                if kind == 0x6 and (flags & 0x1) == 0 { serverPinged = true; }
+                if kind == 0x7 { serverGoaway = true; }
+            }
+            serverTook := (time.monoNs() - serverStart) / 1000000;
+            try test.expect(serverPinged and serverGoaway and serverClosed, "server pinged, sent GOAWAY, and closed");
+            try test.expect(serverTook >= 150 and serverTook < 1500, "server keepalive close timely");
+        }
+
+        server.stop();
+        st.join();
+        server.close();
+
+        // 3. Client closes silent server
+        {
+            listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(listener >= 0, "listener");
+            defer c.close(listener);
+            laddr, _ := socket.parseAddr("127.0.0.1", 0);
+            socket.bindTo(listener, *laddr);
+            socket.listen(listener, 4);
+            lport := socket.localPort(listener)?!;
+            peer := SilentPeer{ listener = listener };
+            pt := try thread.Thread.spawn(silentServerMain, *peer);
+
+            deadAddr := format("127.0.0.1:{}", lport);
+            defer mem.free(context.allocator, deadAddr);
+            deadCh := try grpc.dial(deadAddr, .{ keepaliveIntervalMs = 80, keepaliveTimeoutMs = 80 });
+            deadClient := guide.GuideClient{ channel = *deadCh };
+            callArena := mem.Arena.init(context.allocator, 4096);
+            defer callArena.deinit();
+            start := time.monoNs();
+            push .{ allocator = callArena } {
+                _, deadErr := deadClient.getFeature(.{ latitude = 1 });
+                try test.expect(deadErr == .Unavailable, "silent server raises Unavailable");
+            }
+            took := (time.monoNs() - start) / 1000000;
+            deadCh.close();
+            pt.join();
+            try test.expect(took >= 140 and took < 1500, "client keepalive close timely");
+            try test.expect(peer.sawPing and peer.closed, "peer saw ping and closed");
+        }
+    }
+}

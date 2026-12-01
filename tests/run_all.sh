@@ -44,8 +44,8 @@ echo "  -> ok"
 
 # `zig build test` is the sole regression runner: unit tests + the example
 # corpus + the LSP sweep all live in it. no_build_noise.sh runs it and also
-# asserts it stays silent on success.
-run_check "tests + corpus (quiet on success)" ./tests/no_build_noise.sh
+# asserts it prints only the corpus progress on success.
+run_check "tests + corpus (only progress on success)" ./tests/no_build_noise.sh
 run_check "corpus ignores an ambient stdlib"  ./tests/stdlib_pairing.sh
 run_check "shim compile carries the target"   ./tests/shim_target_flags.sh
 run_check "macOS build reads no SDK header"   ./tests/macos_bundled_libc.sh
@@ -54,6 +54,8 @@ run_check "resolver-target xfail set"         ./tests/resolver-target/run_resolv
 run_check "wasm32 function values"            ./tests/wasm_function_values.sh
 run_check "ir-dump honours --target"          ./tests/ir_dump_target.sh
 run_check "install.sh verifies SHA256"        ./tests/install_sh.sh
+run_check "sx test CLI & runner"              ./tests/sx_test_cli.sh
+run_check "library tests (sx test)"           ./zig-out/bin/sx test library
 
 if [[ $QUICK -eq 0 ]]; then
     # Rebuilds in every optimize mode. Debug-only testing is how both the

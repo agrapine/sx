@@ -1,0 +1,592 @@
+@import "modules/std.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+@import "vendors/fcm/fcm.sx";
+
+fcmTest :: scope {
+    PROJECT :: fcm.Project{
+        id = "sx-test",
+        number = "123456789012",
+        appId = "1:123456789012:android:00ff",
+        apiKey = "test-key",
+    };
+
+    Fake :: struct {
+        kind: string;
+        text: string = "";
+        on: *Fake = null;
+        keys: List(string) = .{};
+        values: List(*Fake) = .{};
+        body: string = "";
+        answer: string = "";
+        queue: List(*Fake) = .{};
+    }
+
+    gActivity := Fake{ kind = "activity" };
+    gApp := Fake{ kind = "application" };
+    gView := Fake{ kind = "view" };
+    gReceiver := Fake{ kind = "receiver" };
+
+    gOut : *test.Golden = null;
+    gNoBackup : string = "";
+    gKept : string = "";
+    gLogMu : c.MutexBuf = .{};
+    gAlloc : Allocator = mem.cAllocator;
+
+    gClassMissing := false;
+    gCreateStatus : i32 = 200;
+    gGenerateStatus : i32 = 200;
+    gOffline := false;
+    gPlayServices := true;
+    gBindRefused := false;
+    gPlayErrors : List(string) = .{};
+    gWhole := true;
+    gInstallations := 0;
+    gPending : ?*Fake = null;
+    gAttached : atomic.Atomic(i32) = .{ value = 0 };
+    gDetached : atomic.Atomic(i32) = .{ value = 0 };
+
+    gConnected : *void = null;
+    gHandle : *void = null;
+    gReceive : *void = null;
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gVmTable : [8]*void = ---;
+    gVmTablePtr : *void = null;
+
+    log :: ($fmt: string, ..$args) {
+        c.pthread_mutex_lock(*gLogMu);
+        defer c.pthread_mutex_unlock(*gLogMu);
+        out := gOut;
+        @insert buildFormat(fmt, "out");
+    }
+
+    keep :: (value: Fake) -> *Fake { mem.make(gAlloc, value) }
+    text :: (s: string) -> *Fake { keep(Fake{ kind = "string", text = s }) }
+    fakeOf :: (ref: i64) -> *Fake { @reinterpret(*Fake, ref) }
+    textOf :: (ref: i64) -> string {
+        if ref == 0 { return "null"; }
+        fakeOf(ref).text
+    }
+
+    put :: (f: *Fake, key: string, value: *Fake) {
+        f.keys.allocator = gAlloc;
+        f.values.allocator = gAlloc;
+        f.keys.append(key);
+        f.values.append(value);
+    }
+
+    get :: (f: *Fake, key: string) -> ?*Fake {
+        for k, i in f.keys.items, 0.. { if k == key { return f.values.items[i]; } }
+        null
+    }
+
+    describe :: (f: *Fake) -> string {
+        if f.kind != "bundle" { return f.text; }
+        push .{ allocator = gAlloc } {
+            out := "{";
+            for k, i in f.keys.items, 0.. {
+                if i > 0 { out = concat(out, ", "); }
+                out = concat(out, format("{}: {}", k, describe(f.values.items[i])));
+            }
+            return concat(out, "}");
+        }
+    }
+
+    InstallationRequest :: struct { fid: string; appId: string; authVersion: string; }
+
+    BLOCKED :: "{\"error\":{\"code\":403,\"message\":\"Requests from this Android client application <empty> are blocked.\",\"status\":\"PERMISSION_DENIED\"}}";
+
+    isFid :: (fid: string) -> bool {
+        if fid.len != 22 { return false; }
+        if fid[0] < 'c' or fid[0] > 'f' { return false; }
+        for ch in fid {
+            if !(('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9') or ch == '-' or ch == '_') { return false; }
+        }
+        true
+    }
+
+    serve :: (connection: *Fake) -> i32 {
+        push .{ allocator = gAlloc } {
+            url := connection.text;
+            log("  POST {}\n", url);
+            if gWhole {
+                for k, i in connection.keys.items, 0.. { log("    {}: {}\n", k, connection.values.items[i].text); }
+            }
+            if url.len > 9 and url[url.len - 9 ..] == ":generate" {
+                if gGenerateStatus != 200 {
+                    connection.answer = format("{{\"error\":{{\"code\":{}}}}}", gGenerateStatus);
+                    return gGenerateStatus;
+                }
+                connection.answer = "{\"token\":\"auth-refreshed\",\"expiresIn\":\"604800s\"}";
+                return 200;
+            }
+            if gWhole {
+                request := json.parse(InstallationRequest, connection.body) catch {
+                    log("    a body that is no installation request\n");
+                    return 400;
+                };
+                log("    fid {}, appId {}, authVersion {}\n", if isFid(request.fid) then "a new FID" else request.fid, request.appId, request.authVersion);
+            }
+            if gCreateStatus != 200 {
+                connection.answer = BLOCKED;
+                return gCreateStatus;
+            }
+            gInstallations += 1;
+            n := gInstallations;
+            connection.answer = format("{{\"fid\":\"fid-{}\",\"refreshToken\":\"refresh-{}\",\"authToken\":{{\"token\":\"auth-{}\",\"expiresIn\":\"604800s\"}}}}", n, n, n);
+            return 200;
+        }
+    }
+
+    answerRegister :: (env: *void, message: *Fake) {
+        push .{ allocator = gAlloc } {
+            data := get(message, "data")?!;
+            extras := get(data, "data")?!;
+            fid := get(extras, "appid")?!.text;
+            if gWhole {
+                log("  Play services gets {} {}\n", get(message, "what")?!.text, describe(data));
+            } else {
+                log("  Play services gets {} under {}\n", fid, get(extras, "Goog-Firebase-Installations-Auth")?!.text);
+            }
+            result := keep(Fake{ kind = "bundle" });
+            if gPlayErrors.len > 0 {
+                put(result, "error", text(gPlayErrors.items[0]));
+                gPlayErrors.remove(0);
+            } else {
+                put(result, "registration_id", text(format("token-for-{}", fid)));
+            }
+            reply := keep(Fake{ kind = "bundle" });
+            put(reply, "data", result);
+            answer := keep(Fake{ kind = "message" });
+            put(answer, "data", reply);
+            call := get(message, "replyTo")?!.on.on;
+            gHandle.((*void, *void, *void) -> bool abi(.c))(env, call, answer);
+        }
+    }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", obj.(*Fake).kind) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { if gPending == null then 0 else 1 }
+    fakeExceptionOccurred :: (env: *void) -> ?*void abi(.c) { gPending }
+    fakeExceptionClear :: (env: *void) abi(.c) { gPending = null; }
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeFieldId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internField(name, sig) }
+    fakeStaticInt :: (env: *void, cls: *void, field: *void) -> i32 abi(.c) {
+        if androidStubs.handleName(field) == "SDK_INT" { return 33; }
+        17301659
+    }
+    fakeIntField :: (env: *void, obj: *void, field: *void) -> i32 abi(.c) { 0 }
+    fakeSetIntField :: (env: *void, obj: *void, field: *void, value: i32) abi(.c) {
+        push .{ allocator = gAlloc } { put(obj.(*Fake), androidStubs.handleName(field), text(format("{}", value))); }
+    }
+    fakeObjectField :: (env: *void, obj: *void, field: *void) -> ?*void abi(.c) {
+        if v := get(obj.(*Fake), androidStubs.handleName(field)) { return v; }
+        null
+    }
+    fakeSetObjectField :: (env: *void, obj: *void, field: *void, value: *void) abi(.c) {
+        put(obj.(*Fake), androidStubs.handleName(field), value.(*Fake));
+    }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        path := androidStubs.handleName(cls);
+        if path == "java/net/URL" { return keep(Fake{ kind = "url", text = textOf(@vaArg(i64, *ap)) }); }
+        if path == "java/util/Scanner" { return keep(Fake{ kind = "scanner", text = fakeOf(@vaArg(i64, *ap)).text }); }
+        if path == "android/os/Bundle" { return keep(Fake{ kind = "bundle" }); }
+        if path == "android/os/Handler" {
+            _ = @vaArg(i64, *ap);
+            return keep(Fake{ kind = "handler", on = fakeOf(@vaArg(i64, *ap)) });
+        }
+        if path == "android/os/Messenger" {
+            target := fakeOf(@vaArg(i64, *ap));
+            if target.kind == "binder" { return keep(Fake{ kind = "playServices" }); }
+            return keep(Fake{ kind = "messenger", on = target });
+        }
+        if path == "android/content/Intent" { return keep(Fake{ kind = "intent", text = textOf(@vaArg(i64, *ap)) }); }
+        keep(Fake{ kind = path })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        push .{ allocator = gAlloc } {
+            name := androidStubs.handleName(mid);
+            self := obj.(*Fake);
+            if name == "getClassLoader" { return keep(Fake{ kind = "classLoader" }); }
+            if name == "loadClass" {
+                loaded := textOf(@vaArg(i64, *ap));
+                if gClassMissing {
+                    gPending = keep(Fake{ kind = "throwable", text = format("java.lang.ClassNotFoundException: {}", loaded) });
+                    return null;
+                }
+                return keep(Fake{ kind = "class", text = loaded });
+            }
+            if name == "newInstance" { return keep(Fake{ kind = self.text }); }
+            if name == "getNoBackupFilesDir" { return keep(Fake{ kind = "file", text = gNoBackup }); }
+            if name == "getAbsolutePath" { return text(self.text); }
+            if name == "getApplicationContext" { return *gApp; }
+            if name == "getPackageName" { return text("co.example.app"); }
+            if name == "getPackageManager" { return keep(Fake{ kind = "packageManager" }); }
+            if name == "getPackageInfo" {
+                _ = @vaArg(i64, *ap);
+                flags := @vaArg(i32, *ap);
+                info := keep(Fake{ kind = "packageInfo" });
+                if flags == 0x40 {
+                    signers := keep(Fake{ kind = "signature[]" });
+                    signers.queue.allocator = gAlloc;
+                    signers.queue.append(keep(Fake{ kind = "signature" }));
+                    put(info, "signatures", signers);
+                }
+                return info;
+            }
+            if name == "toByteArray" { return keep(Fake{ kind = "byte[]", text = "the app's certificate" }); }
+            if name == "digest" {
+                if self.text != "SHA-1" or fakeOf(@vaArg(i64, *ap)).text != "the app's certificate" { return keep(Fake{ kind = "byte[]", text = "?" }); }
+                sha1 := gAlloc.alloc(u8, 20);
+                for i in 0..20 { sha1[i] = ((i * 0x11 + 0x0A) & 0xFF).(u8); }
+                return keep(Fake{ kind = "byte[]", text = sha1 });
+            }
+            if name == "openConnection" { return keep(Fake{ kind = "connection", text = self.text }); }
+            if name == "getOutputStream" {
+                if gOffline {
+                    gPending = keep(Fake{ kind = "throwable", text = "java.net.UnknownHostException: Unable to resolve host \"firebaseinstallations.googleapis.com\"" });
+                    return null;
+                }
+                return keep(Fake{ kind = "output", on = self });
+            }
+            if name == "getInputStream" or name == "getErrorStream" { return keep(Fake{ kind = "stream", text = self.answer }); }
+            if name == "useDelimiter" { return obj; }
+            if name == "next" { return text(self.text); }
+            if name == "toString" { return text(self.text); }
+            if name == "setPackage" { put(self, "package", fakeOf(@vaArg(i64, *ap))); return obj; }
+            if name == "poll" {
+                if self.queue.len == 0 { return null; }
+                item := self.queue.items[0];
+                self.queue.remove(0);
+                return item;
+            }
+            if name == "getData" or name == "getBundle" or name == "getString" or name == "getStringExtra" {
+                key := if name == "getData" then "data" else textOf(@vaArg(i64, *ap));
+                if v := get(self, key) { return v; }
+                return null;
+            }
+            if name == "setContentTitle" { put(self, "title", fakeOf(@vaArg(i64, *ap))); return obj; }
+            if name == "setContentText" { put(self, "body", fakeOf(@vaArg(i64, *ap))); return obj; }
+            if name == "getSystemService" { return keep(Fake{ kind = "notificationManager" }); }
+            if name == "getLaunchIntentForPackage" { return keep(Fake{ kind = "launchIntent" }); }
+            return obj;
+        }
+    }
+
+    fakeCallStaticObjectMethod :: (env: *void, cls: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "valueOf" { return keep(Fake{ kind = "timeUnit", text = textOf(@vaArg(i64, *ap)) }); }
+        if name == "obtain" { return keep(Fake{ kind = "message" }); }
+        if name == "getMainLooper" { return keep(Fake{ kind = "looper" }); }
+        if name == "getInstance" { return keep(Fake{ kind = "messageDigest", text = textOf(@vaArg(i64, *ap)) }); }
+        keep(Fake{ kind = name })
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> u8 abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "add" {
+            self.queue.allocator = gAlloc;
+            self.queue.append(fakeOf(@vaArg(i64, *ap)));
+            return 1;
+        }
+        if name == "hasNext" { return if self.text.len > 0 then 1 else 0; }
+        if name == "isOrderedBroadcast" { return 1; }
+        if name == "bindService" {
+            intent := fakeOf(@vaArg(i64, *ap));
+            connection := fakeOf(@vaArg(i64, *ap));
+            log("  bindService({} in {})\n", intent.text, get(intent, "package")?!.text);
+            if !gPlayServices { return 0; }
+            if gBindRefused {
+                gPending = keep(Fake{ kind = "throwable", text = "java.lang.SecurityException: Not allowed to bind to service Intent { act=com.google.android.c2dm.intent.REGISTER pkg=com.google.android.gms }" });
+                return 0;
+            }
+            gConnected.((*void, *void, *void, *void) -> void abi(.c))(env, connection, keep(Fake{ kind = "componentName" }), keep(Fake{ kind = "binder" }));
+            return 1;
+        }
+        log("  {}.{}()\n", self.kind, name);
+        0
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void) -> i32 abi(.c) {
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "getResponseCode" {
+            status := serve(self);
+            log("  → {} {}\n", status, self.answer);
+            return status;
+        }
+        0
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "setRequestProperty" or name == "putString" or name == "putBundle" {
+            key := textOf(@vaArg(i64, *ap));
+            put(self, key, fakeOf(@vaArg(i64, *ap)));
+            return;
+        }
+        if name == "write" { self.on.body = fakeOf(@vaArg(i64, *ap)).text; return; }
+        if name == "setData" { put(self, "data", fakeOf(@vaArg(i64, *ap))); return; }
+        if name == "send" { answerRegister(env, fakeOf(@vaArg(i64, *ap))); return; }
+        if name == "unbindService" { log("  unbindService\n"); return; }
+        if name == "notify" {
+            tag := textOf(@vaArg(i64, *ap));
+            _ = @vaArg(i32, *ap);
+            notification := fakeOf(@vaArg(i64, *ap));
+            log("  shows {}: {} / {}\n", tag, get(notification, "title")?!.text, get(notification, "body")?!.text);
+            return;
+        }
+        if name == "setResultCode" { log("  setResultCode({})\n", @vaArg(i32, *ap)); return; }
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) {
+        s := gAlloc.alloc(u8, len);
+        for i in 0..len { s[i] = units[i].(u8); }
+        text(s)
+    }
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 abi(.c) { s.(*Fake).text.len.(i32) }
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) abi(.c) {
+        t := s.(*Fake).text;
+        for i in 0..len { buf[i] = t[start + i]; }
+    }
+    fakeArrayLength :: (env: *void, array: *void) -> i32 abi(.c) { array.(*Fake).text.len.(i32) }
+    fakeObjectArrayElement :: (env: *void, array: *void, index: i32) -> ?*void abi(.c) {
+        items := array.(*Fake).queue;
+        if index >= items.len { return null; }
+        items.items[index]
+    }
+    fakeNewByteArray :: (env: *void, len: i32) -> *void abi(.c) {
+        keep(Fake{ kind = "byte[]", text = gAlloc.alloc(u8, len) })
+    }
+    fakeByteArrayRegion :: (env: *void, array: *void, start: i32, len: i32, buf: [*]u8) abi(.c) {
+        t := array.(*Fake).text;
+        for i in 0..len { buf[i] = t[start + i]; }
+    }
+    fakeSetByteArrayRegion :: (env: *void, array: *void, start: i32, len: i32, buf: [*]u8) abi(.c) {
+        t := array.(*Fake).text;
+        for i in 0..len { t[start + i] = buf[i]; }
+    }
+
+    fakeGetJavaVM :: (env: *void, vm: **void) -> i32 abi(.c) {
+        vm.* = (*gVmTablePtr).(*void);
+        0
+    }
+    fakeAttachCurrentThread :: (vm: *void, env: **void, args: *void) -> i32 abi(.c) {
+        gAttached.store(1, .seqCst);
+        env.* = (*gTablePtr).(*void);
+        0
+    }
+    fakeDetachCurrentThread :: (vm: *void) -> i32 abi(.c) {
+        gDetached.store(1, .seqCst);
+        0
+    }
+
+    register :: (plat: *AndroidPlatform) {
+        gAttached.store(0, .seqCst);
+        gDetached.store(0, .seqCst);
+        plat.registerForPush();
+        sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+        answered := false;
+        while !answered {
+            for e in plat.pollEvents() {
+                match e {
+                    case .pushToken: |token| { log("  pushToken {}\n", token); answered = true; }
+                    case .pushTokenFailed: |reason| { log("  pushTokenFailed {}\n", reason); answered = true; }
+                    else: {}
+                }
+            }
+            c.usleep(1000);
+        }
+        if gAttached.load(.seqCst) == 0 { return; }
+        while gDetached.load(.seqCst) == 0 { c.usleep(1000); }
+    }
+
+    kept :: () {
+        log("  keeps {}\n", fs.readFile(gKept) catch "nothing");
+    }
+
+    receive :: (env: *void, extras: []string) {
+        intent := keep(Fake{ kind = "intent" });
+        i := 0;
+        while i < extras.len {
+            put(intent, extras[i], text(extras[i + 1]));
+            i += 2;
+        }
+        gReceive.((*void, *void, *void, *void) -> void abi(.c))(env, *gReceiver, *gActivity, intent);
+    }
+}
+
+@test("FCM acquires installation and Play services push token and displays received pushes", serial = true) {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(context.allocator, 512 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        c.pthread_mutex_init(*fcmTest.gLogMu, null);
+        fcmTest.gOut = *g;
+        fcmTest.gAlloc = context.allocator;
+        fcmTest.gNoBackup = tmp.path;
+        fcmTest.gKept = pathJoin(tmp.path, "sx-fcm.json");
+        fcmTest.gClassMissing = false;
+        fcmTest.gCreateStatus = 200;
+        fcmTest.gGenerateStatus = 200;
+        fcmTest.gOffline = false;
+        fcmTest.gPlayServices = true;
+        fcmTest.gBindRefused = false;
+        fcmTest.gPlayErrors = .{};
+        fcmTest.gWhole = true;
+        fcmTest.gInstallations = 0;
+        fcmTest.gPending = null;
+        defer { fcmTest.gOut = null; }
+
+        fcmTest.gTable[6] = @reinterpret(*void, fcmTest.fakeFindClass);
+        fcmTest.gTable[15] = @reinterpret(*void, fcmTest.fakeExceptionOccurred);
+        fcmTest.gTable[17] = @reinterpret(*void, fcmTest.fakeExceptionClear);
+        fcmTest.gTable[19] = @reinterpret(*void, fcmTest.fakePushFrame);
+        fcmTest.gTable[20] = @reinterpret(*void, fcmTest.fakePopFrame);
+        fcmTest.gTable[21] = @reinterpret(*void, fcmTest.fakeRef);
+        fcmTest.gTable[22] = @reinterpret(*void, fcmTest.fakeDropRef);
+        fcmTest.gTable[23] = @reinterpret(*void, fcmTest.fakeDropRef);
+        fcmTest.gTable[28] = @reinterpret(*void, fcmTest.fakeNewObject);
+        fcmTest.gTable[31] = @reinterpret(*void, fcmTest.fakeObjectClass);
+        fcmTest.gTable[33] = @reinterpret(*void, fcmTest.fakeMethodId);
+        fcmTest.gTable[34] = @reinterpret(*void, fcmTest.fakeCallObjectMethod);
+        fcmTest.gTable[37] = @reinterpret(*void, fcmTest.fakeCallBooleanMethod);
+        fcmTest.gTable[49] = @reinterpret(*void, fcmTest.fakeCallIntMethod);
+        fcmTest.gTable[61] = @reinterpret(*void, fcmTest.fakeCallVoidMethod);
+        fcmTest.gTable[94] = @reinterpret(*void, fcmTest.fakeFieldId);
+        fcmTest.gTable[95] = @reinterpret(*void, fcmTest.fakeObjectField);
+        fcmTest.gTable[100] = @reinterpret(*void, fcmTest.fakeIntField);
+        fcmTest.gTable[104] = @reinterpret(*void, fcmTest.fakeSetObjectField);
+        fcmTest.gTable[109] = @reinterpret(*void, fcmTest.fakeSetIntField);
+        fcmTest.gTable[113] = @reinterpret(*void, fcmTest.fakeMethodId);
+        fcmTest.gTable[114] = @reinterpret(*void, fcmTest.fakeCallStaticObjectMethod);
+        fcmTest.gTable[144] = @reinterpret(*void, fcmTest.fakeFieldId);
+        fcmTest.gTable[150] = @reinterpret(*void, fcmTest.fakeStaticInt);
+        fcmTest.gTable[163] = @reinterpret(*void, fcmTest.fakeNewString);
+        fcmTest.gTable[164] = @reinterpret(*void, fcmTest.fakeGetStringLength);
+        fcmTest.gTable[171] = @reinterpret(*void, fcmTest.fakeArrayLength);
+        fcmTest.gTable[173] = @reinterpret(*void, fcmTest.fakeObjectArrayElement);
+        fcmTest.gTable[176] = @reinterpret(*void, fcmTest.fakeNewByteArray);
+        fcmTest.gTable[200] = @reinterpret(*void, fcmTest.fakeByteArrayRegion);
+        fcmTest.gTable[208] = @reinterpret(*void, fcmTest.fakeSetByteArrayRegion);
+        fcmTest.gTable[219] = @reinterpret(*void, fcmTest.fakeGetJavaVM);
+        fcmTest.gTable[220] = @reinterpret(*void, fcmTest.fakeGetStringRegion);
+        fcmTest.gTable[228] = @reinterpret(*void, fcmTest.fakeExceptionCheck);
+        fcmTest.gTablePtr = (*fcmTest.gTable[0]).(*void);
+        fcmTest.gVmTable[4] = @reinterpret(*void, fcmTest.fakeAttachCurrentThread);
+        fcmTest.gVmTable[5] = @reinterpret(*void, fcmTest.fakeDetachCurrentThread);
+        fcmTest.gVmTablePtr = (*fcmTest.gVmTable[0]).(*void);
+        env := (*fcmTest.gTablePtr).(*void);
+
+        program := c.dlopen(null, c.RTLD_NOW)?!;
+        fcmTest.gConnected = c.dlsym(program, "Java_co_swipelab_sx_fcm_SxFcmCall_sx_1onServiceConnected")?!;
+        fcmTest.gHandle = c.dlsym(program, "Java_co_swipelab_sx_fcm_SxFcmCall_sx_1handleMessage")?!;
+        fcmTest.gReceive = c.dlsym(program, "Java_co_swipelab_sx_fcm_SxFcmReceiver_sx_1onReceive")?!;
+
+        plat := AndroidPlatform{ pushRegistrar = fcm.registrar(fcmTest.PROJECT) };
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.textInput = AndroidTextInput{ env = env, view = *fcmTest.gView, inputMethods = env, autofill = null };
+        plat.wakeFd = androidStubs.WAKE_FD;
+
+        fcmTest.log("a first launch makes an installation and keeps it:\n");
+        fcmTest.register(*plat);
+        fcmTest.kept();
+
+        fcmTest.log("a later launch buys the kept installation an auth token:\n");
+        fcmTest.register(*plat);
+
+        fcmTest.gWhole = false;
+        fcmTest.log("a kept installation the service no longer knows:\n");
+        fcmTest.gGenerateStatus = 401;
+        fcmTest.register(*plat);
+        fcmTest.kept();
+        fcmTest.log("the service fails to refresh it:\n");
+        fcmTest.gGenerateStatus = 500;
+        fcmTest.register(*plat);
+        fcmTest.gGenerateStatus = 200;
+
+        fcmTest.log("the service refuses a new installation:\n");
+        fs.deleteFile(fcmTest.gKept) catch {};
+        fcmTest.gCreateStatus = 403;
+        fcmTest.register(*plat);
+        fcmTest.gCreateStatus = 200;
+        fcmTest.log("the device is offline:\n");
+        fcmTest.gOffline = true;
+        fcmTest.register(*plat);
+        fcmTest.gOffline = false;
+
+        fcmTest.log("Play services refuses the sender:\n");
+        fcmTest.gPlayErrors.append("INVALID_SENDER");
+        fcmTest.register(*plat);
+        fcmTest.log("Play services resets the installation:\n");
+        fcmTest.gPlayErrors.append("RST");
+        fcmTest.register(*plat);
+        fcmTest.kept();
+        fcmTest.log("Play services resets the new installation too:\n");
+        fcmTest.gPlayErrors.append("INSTANCE_ID_RESET");
+        fcmTest.gPlayErrors.append("RST");
+        fcmTest.register(*plat);
+        fcmTest.log("Play services refuses the bind:\n");
+        fcmTest.gBindRefused = true;
+        fcmTest.register(*plat);
+        fcmTest.gBindRefused = false;
+        fcmTest.log("a device without Play services:\n");
+        fcmTest.gPlayServices = false;
+        fcmTest.register(*plat);
+        fcmTest.log("an APK without fcm's classes:\n");
+        fcmTest.gClassMissing = true;
+        fcmTest.register(*plat);
+        fcmTest.gClassMissing = false;
+        fcmTest.gPlayServices = true;
+        fcmTest.log("a kept file that holds no whole installation:\n");
+        fs.writeFile(fcmTest.gKept, "{\"fid\":\"fid-6\"}") catch {};
+        fcmTest.register(*plat);
+        fcmTest.kept();
+
+        fcmTest.log("a push with a notification:\n");
+        fcmTest.receive(env, .["gcm.notification.title", "Your move", "gcm.notification.body", "Ana played e4", "gcm.notification.tag", "match-42", "google.message_id", "0:1700000000000000%abc"]);
+        fcmTest.log("one with no tag:\n");
+        fcmTest.receive(env, .["gcm.notification.title", "Your move", "gcm.notification.body", "Ben played d4", "google.message_id", "0:1700000000000001%abc"]);
+        fcmTest.log("a data-only push:\n");
+        fcmTest.receive(env, .["move", "e4", "google.message_id", "0:1700000000000002%abc"]);
+
+        try g.expect("expected/android_fcm.txt");
+    }
+}

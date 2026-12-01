@@ -1,0 +1,126 @@
+// The compose library's per-site state.
+//
+// A `useState` call site owns one entry in the root's store, keyed the way an
+// element is: the site's fingerprint folded with that site's occurrence in the
+// build. The build that first reaches the site fills the entry from `default`;
+// every rebuild that reaches it again is handed back what the last one left.
+//
+// A `State(T)` borrows its entry's payload. The borrow stands until a committed
+// build stops reaching the site, which is when the entry goes.
+@import "modules/std.sx";
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/ui/testdata/compose/identity.sx";
+
+@import "modules/std/c.sx";
+
+State :: struct ($T: Type) {
+    ptr: *T;
+
+    get :: (self: State(T)) -> T => self.ptr.*;
+    set :: (self: State(T), value: T) {
+        self.ptr.* = value;
+    }
+}
+
+// The domain separates state keys from the element ids the same sites mint.
+STATE_DOMAIN :: "ui.compose.state.v1";
+
+// One site's persistent storage. `ty` is compared on every rebind, so a site
+// whose payload type changes is refused rather than reinterpreted.
+StateEntry :: struct {
+    key: u64 = 0;
+    ty: Type;
+    size: i64 = 0;
+    data: [*]u8;
+    claimed: bool = false;
+}
+
+// The per-root store. Entries are individually allocated, so a claim's pointer
+// stands while the entries list grows around it.
+StateStore :: struct {
+    entries: List(*StateEntry) = .{};
+    gpa: Allocator;
+    inBuild: bool = false;
+
+    init :: (gpa: Allocator) -> StateStore => .{ entries = .{ allocator = gpa }, gpa = gpa };
+
+    beginBuild :: (self: *StateStore) {
+        for e in self.entries {
+            e.claimed = false;
+        }
+        self.inBuild = true;
+    }
+
+    // A site the committed build did not reach loses its entry: state lasts
+    // exactly as long as the element claiming it.
+    commitBuild :: (self: *StateStore) {
+        self.inBuild = false;
+        i := 0;
+        while i < self.entries.len {
+            e := self.entries.items[i];
+            if e.claimed {
+                i += 1;
+            } else {
+                self.release(e);
+                self.entries.swapRemove(i)
+            }
+        }
+    }
+
+    teardown :: (self: *StateStore) {
+        for e in self.entries {
+            self.release(e)
+        }
+        self.entries.len = 0;
+        self.entries.deinit()
+    }
+
+    release :: (self: *StateStore, e: *StateEntry) {
+        self.gpa.deallocBytes(e.data);
+        self.gpa.deallocBytes(e)
+    }
+
+    find :: (self: *StateStore, key: u64) -> ?*StateEntry {
+        for e in self.entries {
+            if e.key == key then return e
+        }
+        null
+    }
+}
+
+@context.extend composeState: *StateStore = null;
+
+// Claims the storage this call site owns for the build in progress.
+useState :: ($T: Type, default: T, site: SiteId = siteOf(@caller)) -> State(T) {
+    process.assert(context.composeUi != null and context.composeState != null,
+        "useState outside a compose build — push .{ composeUi = *root.identity, composeState = *root.store }");
+    store := context.composeState;
+    process.assert(store.inBuild, "useState outside a build transaction — call beginBuild first");
+
+    hasher := siteHasher(site, STATE_DOMAIN);
+    hasher.writeU64Le(context.composeUi.nextOccurrence(site.key).(u64));
+    key := hasher.state;
+
+    if e := store.find(key) {
+        if e.ty != T or e.size != @sizeOf(T) {
+            print("useState at {}:{} changed payload type between builds\n", site.file, site.line);
+            process.exit(1)
+        }
+        e.claimed = true;
+        return State(T){ ptr = @reinterpret(*T, e.data) };
+    }
+
+    e : *StateEntry = mem.create(store.gpa, StateEntry);
+    e.* = StateEntry{
+        key = key,
+        ty = T,
+        size = @sizeOf(T),
+        data = @reinterpret([*]u8, mem.create(store.gpa, T)),
+        claimed = true,
+    };
+    seed := default;
+    c.memcpy(e.data, *seed, @sizeOf(T));
+    store.entries.append(e);
+    State(T){ ptr = @reinterpret(*T, e.data) }
+}

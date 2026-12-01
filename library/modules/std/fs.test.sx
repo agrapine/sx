@@ -1,0 +1,249 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+@import "modules/std/core.sx";
+
+inline if @host.os != .windows {
+    posixAbi :: @import "modules/std/fs/posix_abi.sx";
+
+    readTimes :: (file: *fs.File) -> (i64, i64, bool) {
+        raw : [256]u8 = @default;
+        if c.fstat(file.fd.(i32), *raw[0]) != 0 { return 0, 0, false; }
+        accessOffset := 0;
+        modifiedOffset := 0;
+        inline if @host.os == .macos or @host.os == .ios {
+            accessOffset = 32;
+            modifiedOffset = 48;
+        } else {
+            inline if @host.os == .linux or @host.os == .android {
+                accessOffset = 72;
+                modifiedOffset = 88;
+            } else {
+                return 0, 0, false;
+            }
+        }
+        access : i64 = 0;
+        modified : i64 = 0;
+        c.memcpy(*access, *raw[accessOffset], @sizeOf(i64));
+        c.memcpy(*modified, *raw[modifiedOffset], @sizeOf(i64));
+        return access, modified, true;
+    }
+
+    @test("setModifiedSeconds sets the modified time and keeps the access time") {
+        dir := try test.tmpDir();
+        defer dir.deinit();
+        path := pathJoin(dir.path, "mtime");
+        defer mem.free(context.allocator, path);
+        try fs.writeFile(path, "mtime");
+        initialAccess : i64 = 1700000001;
+        initialModified : i64 = 1700000002;
+        targetModified : i64 = 1700000100;
+        initial : [2]c.Timespec = .[
+            .{ sec = initialAccess, nsec = 0 },
+            .{ sec = initialModified, nsec = 0 },
+        ];
+        pathZ := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, pathZ);
+        try test.expectEqual(posixAbi.fsPosixUtimensat(posixAbi.FS_POSIX_AT_FDCWD, pathZ, *initial[0], 0), 0);
+        try fs.setModifiedSeconds(path, targetModified);
+        file := try fs.openFile(path, .read);
+        publicModified := try fs.modifiedSeconds(*file);
+        access, modified, rawOk := readTimes(*file);
+        file.close();
+        try fs.deleteFile(path);
+        try test.expectEqual(publicModified, targetModified);
+        try test.expect(rawOk);
+        try test.expectEqual(access, initialAccess);
+        try test.expectEqual(modified, targetModified);
+        missing := pathJoin(dir.path, "missing");
+        defer mem.free(context.allocator, missing);
+        failure := fs.setModifiedSeconds(missing, targetModified);
+        try test.expectError(failure, OpErr.FileNotFound);
+    }
+}
+
+// A pipe is a file whose size the system does not report.
+@test("readFile reads a pipe to its end") {
+    fds : [2]c.Fd = ---;
+    try test.expectEqual(c.pipe(*fds), 0);
+    text := "the bytes of a pipe\n";
+    c.write(fds[1], text.ptr, text.len);
+    c.close(fds[1]);
+    path := format("/dev/fd/{}", fds[0].(i32));
+    defer mem.free(context.allocator, path);
+    got := try fs.readFile(path);
+    defer mem.free(context.allocator, got);
+    try test.expectEqual(got, text);
+    c.close(fds[0]);
+}
+
+listed :: (names: []string, name: string) -> bool {
+    for n in names { if n == name { return true; } }
+    false
+}
+
+release :: (names: []string) {
+    for n in names { mem.free(context.allocator, n); }
+    mem.free(context.allocator, names);
+}
+
+// The entries include a dot file and a nested directory, and leave out `.`
+// and `..`. The slice and each name are the caller's, an empty directory's
+// slice too, and what is no directory lists as null.
+@test("listDir names a directory's entries") {
+    dir := try test.tmpDir();
+    defer dir.deinit();
+    root := dir.path;
+    emptyDir := pathJoin(root, "nested/empty");
+    defer mem.free(context.allocator, emptyDir);
+    file := pathJoin(root, "file");
+    defer mem.free(context.allocator, file);
+    dot := pathJoin(root, ".dot");
+    defer mem.free(context.allocator, dot);
+    missing := pathJoin(root, "missing");
+    defer mem.free(context.allocator, missing);
+    try fs.createDirAll(emptyDir);
+    try fs.writeFile(file, "");
+    try fs.writeFile(dot, "");
+    gpa := mem.GPA.init();
+    tracker := mem.TrackingAllocator.init(gpa);
+    push .{ allocator = tracker } {
+        names := try fs.listDir(root);
+        try test.expectEqual(names.len, 3);
+        try test.expect(listed(names, "file"));
+        try test.expect(listed(names, ".dot"));
+        try test.expect(listed(names, "nested"));
+        release(names);
+        empty := try fs.listDir(emptyDir);
+        try test.expectEqual(empty.len, 0);
+        release(empty);
+        _, notDir := fs.listDir(file);
+        try test.expectError(notDir, OpErr.NotDir);
+        _, absent := fs.listDir(missing);
+        try test.expectError(absent, OpErr.FileNotFound);
+    }
+    try test.expectEqual(tracker.leakCount(), 0);
+}
+
+expectResolved :: (root: string, path: string, want: ?string, site: @SourceSite = @caller) -> !test.TestError {
+    full := pathJoin(root, path);
+    defer mem.free(context.allocator, full);
+    resolved, err := fs.realPath(full);
+    if w := want {
+        if err { try test.fail(path, site); return; }
+        got := resolved;
+        defer mem.free(context.allocator, got);
+        canonical := fs.realPath(root) catch "";
+        defer mem.free(context.allocator, canonical);
+        try test.expect(got.len > canonical.len and got[0 .. canonical.len] == canonical and got[canonical.len] == '/', got, site);
+        try test.expectEqual(got[canonical.len + 1 ..], w, site);
+    } else {
+        try test.expectError(err, OpErr.FileNotFound, site);
+    }
+}
+
+// The answer is absolute, with `..` and symlinks resolved, and null when the
+// path does not exist.
+@test("realPath resolves dot-dot and symlinks") {
+    dir := try test.tmpDir();
+    defer dir.deinit();
+    root := dir.path;
+    repo := pathJoin(root, "ws/repo");
+    defer mem.free(context.allocator, repo);
+    outside := pathJoin(root, "outside");
+    defer mem.free(context.allocator, outside);
+    escape := pathJoin(root, "ws/escape");
+    defer mem.free(context.allocator, escape);
+    try fs.createDirAll(repo);
+    try fs.createDirAll(outside);
+    try fs.symlink("../outside", escape);
+    resolved : string = try fs.realPath(root);
+    defer mem.free(context.allocator, resolved);
+    try test.expectEqual(resolved[0], '/'.(u8));
+    try expectResolved(root, "ws/repo/../repo", "ws/repo");
+    try expectResolved(root, "ws/escape", "outside");
+    try expectResolved(root, "ws/missing", null);
+}
+
+// The PATH_MAX buffer comes from `context.allocator` and returns to it. An
+// allocator that cannot fund the buffer leaves no answer.
+@test("realPath resolves into storage from the context allocator") {
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    push .{ allocator = tracker } {
+        got : string = try fs.realPath(".");
+        try test.expectEqual(got[0], '/'.(u8));
+        try test.expectEqual(tracker.leakCount(), 1);
+        mem.free(context.allocator, got);
+    }
+    try test.expectEqual(tracker.allocCount.load(.relaxed), 3);
+    try test.expectEqual(tracker.leakCount(), 0);
+    try test.expect(tracker.totalAllocBytes.load(.relaxed) >= 1024);
+    stackBuf : [256]u8 = ---;
+    small := mem.BufAlloc.init(*stackBuf[0], 256);
+    push .{ allocator = small } {
+        _, err := fs.realPath(".");
+        try test.expectError(err, OpErr.SystemResources);
+    }
+}
+
+expectLink :: (root: string, target: string, path: string, site: @SourceSite = @caller) -> !test.TestError {
+    full := pathJoin(root, path);
+    defer mem.free(context.allocator, full);
+    fs.symlink(target, full) catch { try test.fail(path, site); };
+}
+
+expectLinkErr :: (root: string, target: string, path: string, want: $Tag, site: @SourceSite = @caller) -> !test.TestError {
+    full := pathJoin(root, path);
+    defer mem.free(context.allocator, full);
+    err := fs.symlink(target, full);
+    try test.expectError(err, want, site);
+}
+
+expectReadLink :: (root: string, path: string, want: string, body: string, site: @SourceSite = @caller) -> !test.TestError {
+    full := pathJoin(root, path);
+    defer mem.free(context.allocator, full);
+    target := fs.readLink(full) catch { try test.fail(path, site); return; };
+    defer mem.free(context.allocator, target);
+    try test.expectEqual(target, want, site);
+    got := fs.readFile(full) catch { try test.fail(path, site); return; };
+    defer mem.free(context.allocator, got);
+    try test.expectEqual(got, body, site);
+}
+
+expectReadLinkErr :: (root: string, path: string, want: $Tag, site: @SourceSite = @caller) -> !test.TestError {
+    full := pathJoin(root, path);
+    defer mem.free(context.allocator, full);
+    target, err := fs.readLink(full);
+    if !err { mem.free(context.allocator, target); }
+    try test.expectError(err, want, site);
+}
+
+// A link holds its target as given, `fs.move` renames a new link over the
+// current one in one step, and each refusal names why.
+@test("symlink makes, reads and replaces a link") {
+    dir := try test.tmpDir();
+    defer dir.deinit();
+    root := dir.path;
+    paths := .["bin/1", "bin/2", "locked", "bin/1/tool", "bin/2/tool", "next", "current"];
+    full : [7]string = ---;
+    for p, i in paths, 0.. { full[i] = pathJoin(root, p); }
+    defer for f in full { mem.free(context.allocator, f); };
+    try fs.createDirAll(full[0]);
+    try fs.createDirAll(full[1]);
+    try fs.createDirAll(full[2]);
+    try fs.setMode(full[2], 365);
+    defer fs.setMode(full[2], 493) catch {};
+    try fs.writeFile(full[3], "one\n");
+    try fs.writeFile(full[4], "two\n");
+
+    try expectLink(root, "bin/1/tool", "current");
+    try expectReadLink(root, "current", "bin/1/tool", "one\n");
+    try expectLinkErr(root, "bin/2/tool", "current", OpErr.PathAlreadyExists);
+    try expectLink(root, "bin/2/tool", "next");
+    try fs.move(full[5], full[6]);
+    try expectReadLink(root, "current", "bin/2/tool", "two\n");
+    try test.expect(!(fs.exists(full[5]) catch false));
+    try expectLinkErr(root, "tool", "missing/link", OpErr.FileNotFound);
+    try expectLinkErr(root, "tool", "locked/link", OpErr.AccessDenied);
+    try expectReadLinkErr(root, "bin/1/tool", OpErr.NotLink);
+    try expectReadLinkErr(root, "absent", OpErr.FileNotFound);
+}

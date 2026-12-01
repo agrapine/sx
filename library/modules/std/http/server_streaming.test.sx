@@ -1,0 +1,633 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/test.sx";
+
+private contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i := 0;
+    while i + needle.len <= hay.len {
+        j := 0;
+        ok := true;
+        while j < needle.len { if hay[i + j] != needle[j] { ok = false; break; } j += 1; }
+        if ok { return true; }
+        i += 1;
+    }
+    false
+}
+
+private dialPort :: (port: i64) -> i32 {
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    fd := socket.connect(*addr) catch { return -1; };
+    if !socket.setNonblocking(fd) { c.close(fd); return -1; }
+    fd
+}
+
+private numAfter :: (hay: string, key: string) -> i64 {
+    i := 0;
+    while i + key.len <= hay.len {
+        j := 0;
+        ok := true;
+        while j < key.len { if hay[i + j] != key[j] { ok = false; break; } j += 1; }
+        if ok {
+            p := i + key.len;
+            v : i64 = 0;
+            d : i64 = 0;
+            while p < hay.len and hay[p] >= 48 and hay[p] <= 57 {
+                v = v * 10 + (hay[p] - 48);
+                p += 1;
+                d += 1;
+            }
+            if d == 0 { return -1; }
+            return v;
+        }
+        i += 1;
+    }
+    -1
+}
+
+private sendAll :: (srv: *http.Server, fd: i32, s: string) {
+    sent : i64 = 0;
+    while sent < s.len {
+        n, we := socket.writeNb(fd, *s.ptr[sent], s.len - sent);
+        if !we { sent += n; }
+        srv.tick(1) catch {};
+    }
+}
+
+private readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+    total : i64 = 0;
+    t : i64 = 0;
+    while t < 20000 {
+        srv.tick(1) catch {};
+        n, re := socket.readNb(fd, *rbuf[total], cap - total);
+        if !re { total += n; }
+        else if re == .Closed { return total; }
+        resp := string{ ptr = rbuf, len = total };
+        he := -1;
+        i := 0;
+        while i + 3 < resp.len {
+            if resp[i] == 13 and resp[i + 1] == 10 and resp[i + 2] == 13 and resp[i + 3] == 10 { he = i + 4; break; }
+            i += 1;
+        }
+        if he >= 0 {
+            cl := numAfter(resp, "Content-Length: ");
+            if cl >= 0 and total >= he + cl { return total; }
+        }
+        t += 1;
+    }
+    0
+}
+
+chunkedOutput :: scope {
+    BODY_LEN :: 200000;
+
+    bodyByte :: (i: i64) -> u8 => ((i * 31 + 7) % 256).(u8);
+
+    streamProducer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64 {
+        if offset >= BODY_LEN { return 0; }
+        n := dstCap;
+        if offset + n > BODY_LEN { n = BODY_LEN - offset; }
+        i : i64 = 0;
+        while i < n { dst[i] = bodyByte(offset + i); i += 1; }
+        n
+    }
+
+    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/big" {
+            resp.setContentType("application/octet-stream");
+            resp.stream(streamProducer, 0);
+            return;
+        }
+        if req.path == "/small" {
+            resp.body = "hello fixed body";
+            return;
+        }
+        resp.status = 404;
+        resp.body = "nope";
+    }
+
+    headerEnd :: (buf: [*]u8, len: i64) -> i64 {
+        i : i64 = 0;
+        while i + 3 < len {
+            if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10 { return i; }
+            i += 1;
+        }
+        -1
+    }
+
+    chunkedComplete :: (buf: [*]u8, len: i64) -> bool {
+        if headerEnd(buf, len) < 0 or len < 5 { return false; }
+        e := len - 5;
+        buf[e] == 48 and buf[e + 1] == 13 and buf[e + 2] == 10 and buf[e + 3] == 13 and buf[e + 4] == 10
+    }
+
+    dechunk :: (buf: [*]u8, len: i64, out: [*]u8, outCap: i64) -> i64 {
+        he := headerEnd(buf, len);
+        if he < 0 { return -1; }
+        p := he + 4;
+        outlen : i64 = 0;
+        while p < len {
+            sz : i64 = 0;
+            saw := false;
+            while p < len and buf[p] != 13 {
+                ch := buf[p];
+                d : i64 = -1;
+                if ch >= 48 and ch <= 57 { d = ch - 48; }
+                else if ch >= 97 and ch <= 102 { d = ch - 97 + 10; }
+                else if ch >= 65 and ch <= 70 { d = ch - 65 + 10; }
+                else { return -1; }
+                sz = sz * 16 + d;
+                saw = true;
+                p += 1;
+            }
+            if !saw or p + 1 >= len or buf[p] != 13 or buf[p + 1] != 10 { return -1; }
+            p += 2;
+            if sz == 0 { return outlen; }
+            if p + sz > len or outlen + sz > outCap { return -1; }
+            m : i64 = 0;
+            while m < sz { out[outlen + m] = buf[p + m]; m += 1; }
+            outlen += sz;
+            p += sz;
+            if p + 1 >= len or buf[p] != 13 or buf[p + 1] != 10 { return -1; }
+            p += 2;
+        }
+        -1
+    }
+
+    @test("streamed 200 KB chunked output reassembles byte-exact and preserves keep-alive", serial = true) {
+        cfg : http.Config = .{
+            port = 0,
+            timeoutRequestMs = 4000,
+            timeoutKeepaliveMs = 4000,
+            requestCount = 50,
+            maxConn = 8,
+        };
+        srv := try http.Server.init(cfg, handler, 0);
+        defer srv.close();
+
+        cap : i64 = BODY_LEN + 65536;
+        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        defer context.allocator.deallocBytes(rbuf);
+        dbuf : [*]u8 = context.allocator.allocBytes(BODY_LEN + 16);
+        defer context.allocator.deallocBytes(dbuf);
+
+        c1 := dialPort(srv.cfg.port);
+        try test.expect(c1 >= 0, "dial c1");
+        req := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+        c.write(c1, req.ptr, req.len);
+        total : i64 = 0;
+        tries := 0;
+        done := false;
+        while tries < 200000 and !done {
+            srv.tick(2) catch {};
+            n, re := socket.readNb(c1, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if chunkedComplete(rbuf, total) { done = true; }
+            tries += 1;
+        }
+        c.close(c1);
+        resp := string{ ptr = rbuf, len = total };
+        try test.expect(done and contains(resp, "Transfer-Encoding: chunked") and contains(resp, "HTTP/1.1 200 OK"), "chunked head");
+        try test.expectEqual(dechunk(rbuf, total, dbuf, BODY_LEN + 16), BODY_LEN);
+        i : i64 = 0;
+        while i < BODY_LEN {
+            try test.expectEqual(dbuf[i], bodyByte(i));
+            i += 1;
+        }
+
+        c2 := dialPort(srv.cfg.port);
+        try test.expect(c2 >= 0, "dial c2");
+        reqSmall := "GET /small HTTP/1.1\r\nHost: t\r\n\r\n";
+        c.write(c2, reqSmall.ptr, reqSmall.len);
+        total = 0;
+        tries = 0;
+        got := false;
+        while tries < 4000 and !got {
+            srv.tick(2) catch {};
+            n, re := socket.readNb(c2, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if contains(string{ ptr = rbuf, len = total }, "hello fixed body") { got = true; }
+            tries += 1;
+        }
+        c.close(c2);
+        s := string{ ptr = rbuf, len = total };
+        try test.expect(got and contains(s, "HTTP/1.1 200 OK") and contains(s, "Content-Length: 16") and !contains(s, "Transfer-Encoding"), "fixed fast path");
+
+        c3 := dialPort(srv.cfg.port);
+        try test.expect(c3 >= 0, "dial c3");
+        defer c.close(c3);
+        c.write(c3, req.ptr, req.len);
+        total = 0;
+        tries = 0;
+        done = false;
+        while tries < 200000 and !done {
+            srv.tick(2) catch {};
+            n, re := socket.readNb(c3, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if chunkedComplete(rbuf, total) { done = true; }
+            tries += 1;
+        }
+        try test.expect(done and contains(string{ ptr = rbuf, len = total }, "Connection: keep-alive"), "keep-alive chunked");
+        try test.expectEqual(dechunk(rbuf, total, dbuf, BODY_LEN + 16), BODY_LEN);
+
+        c.write(c3, reqSmall.ptr, reqSmall.len);
+        total = 0;
+        tries = 0;
+        got = false;
+        while tries < 4000 and !got {
+            srv.tick(2) catch {};
+            n, re := socket.readNb(c3, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if contains(string{ ptr = rbuf, len = total }, "hello fixed body") { got = true; }
+            tries += 1;
+        }
+        try test.expect(got, "keep-alive follow-up");
+    }
+}
+
+streamRequestBody :: scope {
+    CL_BODY_LEN :: 200000;
+    CH1 :: 50000;
+    CH2 :: 100;
+    CH3 :: 70000;
+    COUNT_SENT :: 10000;
+
+    Obs :: struct {
+        countRc: i64 = -99;
+        countGot: i64 = 0;
+        rejectRan: i64 = 0;
+        extRc: i64 = -99;
+        extGot: i64 = 0;
+    }
+
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        obs : *Obs = @reinterpret(*Obs, ctx);
+        if req.path == "/sum" or req.path == "/slowsum" {
+            if req.path == "/slowsum" { c.usleep(60000); }
+            scratch : [8192]u8 = ---;
+            total : i64 = 0;
+            h : i64 = 0;
+            while true {
+                n := req.readBody(*scratch[0], 8192);
+                if n <= 0 { break; }
+                i : i64 = 0;
+                while i < n { h = (h * 31 + scratch[i]) % 1000000007; i += 1; }
+                total += n;
+            }
+            resp.body = concat("len=", concat(intToString(total), concat(" sum=", intToString(h))));
+            return;
+        }
+        if req.path == "/reject" {
+            scratch : [4096]u8 = ---;
+            req.readBody(*scratch[0], 4096);
+            obs.rejectRan = 1;
+            resp.status = 413;
+            resp.body = "too big";
+            return;
+        }
+        if req.path == "/count" {
+            scratch : [4096]u8 = ---;
+            got : i64 = 0;
+            rc : i64 = 0;
+            while true {
+                rc = req.readBody(*scratch[0], 4096);
+                if rc <= 0 { break; }
+                got += rc;
+            }
+            obs.countRc = rc;
+            obs.countGot = got;
+            resp.body = "counted";
+            return;
+        }
+        if req.path == "/countb" {
+            scratch : [4096]u8 = ---;
+            got : i64 = 0;
+            rc : i64 = 0;
+            while true {
+                rc = req.readBody(*scratch[0], 4096);
+                if rc <= 0 { break; }
+                got += rc;
+            }
+            obs.extRc = rc;
+            obs.extGot = got;
+            resp.body = "counted-b";
+            return;
+        }
+        resp.body = "pong";
+    }
+
+    @test("streamRequestBody streams CL and chunked bodies with backpressure, early reject, and fault propagation") {
+        obs : Obs = .{};
+        cap : i64 = 65536;
+        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        defer context.allocator.deallocBytes(rbuf);
+
+        cfg : http.Config = .{
+            port = 0,
+            timeoutRequestMs = 5000,
+            timeoutKeepaliveMs = 5000,
+            requestCount = 50,
+            maxConn = 4,
+            maxBody = 4096,
+            threadPoolCount = 2,
+            threadPoolBacklog = 16,
+            handlerTimeoutMs = 5000,
+            streamRequestBody = true,
+        };
+        srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+
+        body : [*]u8 = context.allocator.allocBytes(CL_BODY_LEN);
+        defer context.allocator.deallocBytes(body);
+        sum1 : i64 = 0;
+        i : i64 = 0;
+        while i < CL_BODY_LEN {
+            body[i] = ((i * 13 + 7) % 251).(u8);
+            sum1 = (sum1 * 31 + body[i]) % 1000000007;
+            i += 1;
+        }
+        bodyS := string{ ptr = body, len = CL_BODY_LEN };
+
+        c1 := dialPort(srv.cfg.port);
+        try test.expect(c1 >= 0, "dial c1");
+        sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
+        sendAll(*srv, c1, string{ ptr = body, len = 70001 });
+        sendAll(*srv, c1, string{ ptr = *body[70001], len = 59999 });
+        sendAll(*srv, c1, string{ ptr = *body[130000], len = CL_BODY_LEN - 130000 });
+        r1 := readResponse(*srv, c1, rbuf, cap);
+        resp1 := string{ ptr = rbuf, len = r1 };
+        try test.expect(contains(resp1, "HTTP/1.1 200 OK"), "case1 200");
+        try test.expectEqual(numAfter(resp1, "len="), CL_BODY_LEN);
+        try test.expectEqual(numAfter(resp1, "sum="), sum1);
+
+        ch1 : [*]u8 = context.allocator.allocBytes(CH1);
+        defer context.allocator.deallocBytes(ch1);
+        ch2 : [*]u8 = context.allocator.allocBytes(CH2);
+        defer context.allocator.deallocBytes(ch2);
+        ch3 : [*]u8 = context.allocator.allocBytes(CH3);
+        defer context.allocator.deallocBytes(ch3);
+        sum2 : i64 = 0;
+        i = 0;
+        while i < CH1 { ch1[i] = ((i * 3 + 1) % 251).(u8); sum2 = (sum2 * 31 + ch1[i]) % 1000000007; i += 1; }
+        i = 0;
+        while i < CH2 { ch2[i] = ((i * 5 + 2) % 251).(u8); sum2 = (sum2 * 31 + ch2[i]) % 1000000007; i += 1; }
+        i = 0;
+        while i < CH3 { ch3[i] = ((i * 11 + 5) % 251).(u8); sum2 = (sum2 * 31 + ch3[i]) % 1000000007; i += 1; }
+
+        sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n");
+        sendAll(*srv, c1, "c350\r\n");
+        sendAll(*srv, c1, string{ ptr = ch1, len = 30000 });
+        sendAll(*srv, c1, string{ ptr = *ch1[30000], len = CH1 - 30000 });
+        sendAll(*srv, c1, "\r\n64;n=2\r\n");
+        sendAll(*srv, c1, string{ ptr = ch2, len = CH2 });
+        sendAll(*srv, c1, "\r\n11170\r\n");
+        sendAll(*srv, c1, string{ ptr = ch3, len = CH3 });
+        sendAll(*srv, c1, "\r\n0\r\nX-Trail: yes\r\n\r\n");
+        r2 := readResponse(*srv, c1, rbuf, cap);
+        resp2 := string{ ptr = rbuf, len = r2 };
+        c.close(c1);
+        try test.expect(contains(resp2, "HTTP/1.1 200 OK"), "case2 200");
+        try test.expectEqual(numAfter(resp2, "len="), CH1 + CH2 + CH3);
+        try test.expectEqual(numAfter(resp2, "sum="), sum2);
+
+        c3 := dialPort(srv.cfg.port);
+        try test.expect(c3 >= 0, "dial c3");
+        sendAll(*srv, c3, "POST /slowsum HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
+        sendAll(*srv, c3, bodyS);
+        r3 := readResponse(*srv, c3, rbuf, cap);
+        resp3 := string{ ptr = rbuf, len = r3 };
+        c.close(c3);
+        try test.expect(contains(resp3, "HTTP/1.1 200 OK"), "case3 200");
+        try test.expectEqual(numAfter(resp3, "len="), CL_BODY_LEN);
+        try test.expectEqual(numAfter(resp3, "sum="), sum1);
+
+        c4 := dialPort(srv.cfg.port);
+        try test.expect(c4 >= 0, "dial c4");
+        sendAll(*srv, c4, "POST /reject HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+        sendAll(*srv, c4, string{ ptr = body, len = 8192 });
+        r4 := readResponse(*srv, c4, rbuf, cap);
+        resp4 := string{ ptr = rbuf, len = r4 };
+        c.close(c4);
+        try test.expect(contains(resp4, "HTTP/1.1 413") and contains(resp4, "Connection: close"), "case4 413 close");
+
+        c4b := dialPort(srv.cfg.port);
+        try test.expect(c4b >= 0, "dial c4b");
+        sendAll(*srv, c4b, "POST /countb HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n");
+        sendAll(*srv, c4b, "3\r\nabc\r\n");
+        sendAll(*srv, c4b, "5;a\rb\r\n");
+        r4b := readResponse(*srv, c4b, rbuf, cap);
+        resp4b := string{ ptr = rbuf, len = r4b };
+        c.close(c4b);
+        try test.expect(contains(resp4b, "counted-b") and contains(resp4b, "Connection: close"), "case4b bare CR");
+
+        c5 := dialPort(srv.cfg.port);
+        try test.expect(c5 >= 0, "dial c5");
+        sendAll(*srv, c5, "POST /count HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+        sendAll(*srv, c5, string{ ptr = body, len = COUNT_SENT });
+        t : i64 = 0;
+        while t < 20000 and srv.inFlight() == 0 { srv.tick(1) catch {}; t += 1; }
+        c.close(c5);
+        t = 0;
+        while t < 20000 and srv.inFlight() > 0 { srv.tick(1) catch {}; t += 1; }
+
+        c6 := dialPort(srv.cfg.port);
+        try test.expect(c6 >= 0, "dial c6");
+        sendAll(*srv, c6, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        r6 := readResponse(*srv, c6, rbuf, cap);
+        resp6 := string{ ptr = rbuf, len = r6 };
+        c.close(c6);
+        try test.expect(contains(resp6, "HTTP/1.1 200 OK") and contains(resp6, "pong"), "health");
+
+        srv.close();
+        try test.expectEqual(obs.rejectRan, 1);
+        try test.expectEqual(obs.extRc, -1);
+        try test.expectEqual(obs.extGot, 3);
+        try test.expectEqual(obs.countRc, -1);
+        try test.expectEqual(obs.countGot, COUNT_SENT);
+    }
+}
+
+producerOffLoop :: scope {
+    clib :: @library "c";
+    pthread_self :: () -> usize extern clib;
+
+    STREAM_TOTAL :: 1000000;
+    BIG_TOTAL :: 4194304;
+
+    Obs :: struct {
+        prodTid: usize = 0;
+        mainTid: usize = 0;
+    }
+
+    StreamState :: struct {
+        seed: i64 = 0;
+        total: i64 = 0;
+        obs: *Obs = null;
+    }
+
+    checksum :: (s: string) -> i64 {
+        h : i64 = 0;
+        i := 0;
+        while i < s.len { h = (h * 31 + s[i]) % 1000000007; i += 1; }
+        h
+    }
+
+    producer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64 {
+        st : *StreamState = @reinterpret(*StreamState, ctx);
+        if st.obs.prodTid == 0 { st.obs.prodTid = pthread_self(); }
+        left := st.total - offset;
+        if left <= 0 { return 0; }
+        n := if dstCap < left then dstCap else left;
+        i : i64 = 0;
+        while i < n {
+            dst[i] = ((st.seed + (offset + i) * 7) % 251).(u8);
+            i += 1;
+        }
+        n
+    }
+
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/stream" or req.path == "/big" or req.path == "/slowbig" {
+            obs : *Obs = @reinterpret(*Obs, ctx);
+            if req.path == "/slowbig" { c.usleep(300000); }
+            st := mem.make(context.allocator, StreamState{
+                seed = checksum(req.body),
+                total = if req.path == "/stream" then STREAM_TOTAL else BIG_TOTAL,
+                obs = obs,
+            });
+            resp.stream(producer, @reinterpret(usize, st));
+            return;
+        }
+        resp.body = "pong";
+    }
+
+    readChunked :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+        total : i64 = 0;
+        t : i64 = 0;
+        while t < 200000 {
+            srv.tick(1) catch {};
+            n, re := socket.readNb(fd, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { return total; }
+            if total >= 5
+                and rbuf[total - 5] == 48 and rbuf[total - 4] == 13 and rbuf[total - 3] == 10
+                and rbuf[total - 2] == 13 and rbuf[total - 1] == 10 {
+                return total;
+            }
+            t += 1;
+        }
+        0
+    }
+
+    dechunkCheck :: (body: string, seed: i64, expectTotal: i64) -> bool {
+        p : i64 = 0;
+        total : i64 = 0;
+        while true {
+            size : i64 = 0;
+            digits : i64 = 0;
+            while p < body.len {
+                ch := body[p];
+                hv : i64 = -1;
+                if ch >= 48 and ch <= 57 { hv = ch - 48; }
+                else if ch >= 97 and ch <= 102 { hv = ch - 97 + 10; }
+                else if ch >= 65 and ch <= 70 { hv = ch - 65 + 10; }
+                if hv < 0 { break; }
+                size = size * 16 + hv;
+                digits += 1;
+                p += 1;
+            }
+            if digits == 0 or p + 1 >= body.len or body[p] != 13 or body[p + 1] != 10 { return false; }
+            p += 2;
+            if size == 0 { break; }
+            if p + size + 1 >= body.len { return false; }
+            i : i64 = 0;
+            while i < size {
+                v : u8 = ((seed + (total + i) * 7) % 251).(u8);
+                if body[p + i] != v { return false; }
+                i += 1;
+            }
+            total += size;
+            p += size;
+            if body[p] != 13 or body[p + 1] != 10 { return false; }
+            p += 2;
+        }
+        total == expectTotal
+    }
+
+    @test("stream producers run off the loop thread on workers and abort cleanly on disconnect or close") {
+        obs : Obs = .{};
+        obs.mainTid = pthread_self();
+        cap : i64 = 1310720;
+        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        defer context.allocator.deallocBytes(rbuf);
+
+        cfg : http.Config = .{
+            port = 0,
+            timeoutRequestMs = 5000,
+            timeoutKeepaliveMs = 5000,
+            requestCount = 50,
+            maxConn = 4,
+            threadPoolCount = 1,
+            threadPoolBacklog = 16,
+            handlerTimeoutMs = 5000,
+        };
+        srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+
+        seed := checksum("seed-abc");
+        c1 := dialPort(srv.cfg.port);
+        try test.expect(c1 >= 0, "dial c1");
+        sendAll(*srv, c1, "POST /stream HTTP/1.1\r\nHost: t\r\nContent-Length: 8\r\n\r\nseed-abc");
+        r1 := readChunked(*srv, c1, rbuf, cap);
+        resp1 := string{ ptr = rbuf, len = r1 };
+        try test.expect(contains(resp1, "HTTP/1.1 200 OK") and contains(resp1, "Transfer-Encoding: chunked"), "case1 head");
+        he := -1;
+        i : i64 = 0;
+        while i + 3 < r1 {
+            if rbuf[i] == 13 and rbuf[i + 1] == 10 and rbuf[i + 2] == 13 and rbuf[i + 3] == 10 { he = i + 4; break; }
+            i += 1;
+        }
+        try test.expect(he >= 0 and dechunkCheck(string{ ptr = *rbuf[he], len = r1 - he }, seed, STREAM_TOTAL), "case1 bytes");
+
+        sendAll(*srv, c1, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        r2 := readResponse(*srv, c1, rbuf, cap);
+        c.close(c1);
+        try test.expect(contains(string{ ptr = rbuf, len = r2 }, "pong"), "case2 keep-alive");
+
+        c2 := dialPort(srv.cfg.port);
+        try test.expect(c2 >= 0, "dial c2");
+        sendAll(*srv, c2, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
+        got : i64 = 0;
+        t : i64 = 0;
+        while t < 20000 and got < 65536 {
+            srv.tick(1) catch {};
+            n, re := socket.readNb(c2, *rbuf[0], 16384);
+            if !re { got += n; }
+            else if re == .Closed { break; }
+            t += 1;
+        }
+        c.close(c2);
+        t = 0;
+        while t < 20000 and srv.inFlight() > 0 { srv.tick(1) catch {}; t += 1; }
+
+        c3 := dialPort(srv.cfg.port);
+        try test.expect(c3 >= 0, "dial c3");
+        sendAll(*srv, c3, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        r4 := readResponse(*srv, c3, rbuf, cap);
+        c.close(c3);
+        try test.expect(contains(string{ ptr = rbuf, len = r4 }, "pong"), "case4 worker survived");
+
+        c5 := dialPort(srv.cfg.port);
+        try test.expect(c5 >= 0, "dial c5");
+        sendAll(*srv, c5, "GET /slowbig HTTP/1.1\r\nHost: t\r\n\r\n");
+        t = 0;
+        while t < 50 { srv.tick(1) catch {}; t += 1; }
+
+        srv.close();
+        c.close(c5);
+        try test.expect(obs.prodTid != 0 and obs.prodTid != obs.mainTid, "producer ran off loop thread");
+    }
+}

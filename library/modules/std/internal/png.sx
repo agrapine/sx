@@ -5,6 +5,7 @@
 
 @import "modules/std/core.sx";
 @import "modules/std/compress.sx";
+@import "modules/std/endian.sx";
 @import "modules/std/encoding.sx";
 @import "modules/std/internal/compress.sx";
 
@@ -149,9 +150,10 @@ private paeth :: (a: i64, b: i64, c: i64) -> i64 {
     c
 }
 
-// 8-bit, non-interlaced, color types 0/2/4/6 (what `pngEncodeBytes`
-// emits, plus filters 1-4 for files written by other encoders). Every
-// chunk CRC is verified; anything outside this envelope rejects loudly.
+// Every color type at every bit depth PNG allows, interlaced or not, with
+// the transparency of a tRNS chunk. Gray and truecolor keep their channels,
+// a tRNS chunk adds alpha, a palette expands to RGB or RGBA, and 16-bit
+// samples keep their high byte. Every chunk CRC is verified.
 pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
     if data.len < 8 { raise .TruncatedData; }
     sig : [8]u8 = .[137, 80, 78, 71, 13, 10, 26, 10];
@@ -163,38 +165,46 @@ pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
 
     width := 0;
     height := 0;
-    channels := 0;
+    bits := 0;
+    ct := 0;
+    interlaced := false;
+    palette : string = "";
+    trns : string = "";
     sawIhdr := false;
     sawIend := false;
     idatTotal := 0;
 
     // Pass 1: validate every chunk (length bounds + CRC), parse IHDR,
-    // sum the IDAT payload.
+    // keep PLTE and tRNS, sum the IDAT payload.
     off := 8;
     while off < data.len {
         if off + 12 > data.len { raise .TruncatedData; }
-        len := encoding.readU32Be(data, off);
+        len := endian.read(u32, data[off..], .big).(i64);
         if len < 0 or off + 12 + len > data.len { raise .TruncatedData; }
         kind := data[off + 4..off + 8];
         payload := data[off + 8..off + 8 + len];
-        expect := encoding.readU32Be(data, off + 8 + len);
+        expect := endian.read(u32, data[off + 8 + len..], .big).(i64);
         actual := crc32(kind);
         actual = crc32(payload, actual);
         if (actual & 0xffffffff) != expect { raise .ChecksumMismatch; }
         if kind == "IHDR" {
             if len != 13 { raise .UnsupportedFormat; }
-            width = encoding.readU32Be(payload, 0);
-            height = encoding.readU32Be(payload, 4);
-            bit := payload[8].(i64);
-            ct := payload[9].(i64);
-            if bit != 8 or payload[10] != 0 or payload[11] != 0 { raise .UnsupportedFormat; }
-            if payload[12] != 0 { raise .UnsupportedFormat; }   // Adam7
-            if ct == 0 { channels = 1; }
-            else if ct == 2 { channels = 3; }
-            else if ct == 4 { channels = 2; }
-            else if ct == 6 { channels = 4; }
-            else { raise .UnsupportedFormat; }                  // palette etc.
+            width = endian.read(u32, payload, .big).(i64);
+            height = endian.read(u32, payload[4..], .big).(i64);
+            bits = payload[8].(i64);
+            ct = payload[9].(i64);
+            if payload[10] != 0 or payload[11] != 0 or payload[12] > 1 { raise .UnsupportedFormat; }
+            interlaced = payload[12] == 1;
+            valid := false;
+            if ct == 0 { valid = bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16; }
+            else if ct == 3 { valid = bits == 1 or bits == 2 or bits == 4 or bits == 8; }
+            else if ct == 2 or ct == 4 or ct == 6 { valid = bits == 8 or bits == 16; }
+            if !valid { raise .UnsupportedFormat; }
             sawIhdr = true;
+        } else if kind == "PLTE" {
+            palette = payload;
+        } else if kind == "tRNS" {
+            trns = payload;
         } else if kind == "IDAT" {
             idatTotal += len;
         } else if kind == "IEND" {
@@ -204,6 +214,19 @@ pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
         off += 12 + len;
     }
     if !sawIhdr or !sawIend or width < 1 or height < 1 { raise .TruncatedData; }
+    if ct == 3 and (palette.len < 3 or palette.len % 3 != 0) { raise .UnsupportedFormat; }
+
+    samples := if ct == 0 or ct == 3 then 1 else if ct == 2 then 3 else if ct == 4 then 2 else 4;
+    pixelBits := samples * bits;
+    // The distance the filters reach back, in bytes.
+    bpp := if pixelBits < 8 then 1 else pixelBits / 8;
+    passes := if interlaced then 7 else 1;
+    need := 0;
+    for k in 0..passes {
+        pw := passExtent(width, k, interlaced, true);
+        ph := passExtent(height, k, interlaced, false);
+        if pw > 0 and ph > 0 { need += (1 + (pw * pixelBits + 7) / 8) * ph; }
+    }
 
     // Pass 2: concatenate the zlib stream.
     if idatTotal < 1 { raise .TruncatedData; }
@@ -213,7 +236,7 @@ pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
     at := 0;
     off = 8;
     while true {
-        len := encoding.readU32Be(data, off);
+        len := endian.read(u32, data[off..], .big).(i64);
         kind := data[off + 4..off + 8];
         if kind == "IEND" { break; }
         if kind == "IDAT" {
@@ -227,9 +250,6 @@ pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
         off += 12 + len;
     }
 
-    rowBytes := width * channels;
-    filteredRowBytes := rowBytes + 1;
-    need := filteredRowBytes * height;
     filtered := decompressExact(idat, need, alloc) catch |e| {
         alloc.deallocBytes(idatRaw);
         raise .DecompressionFailed;
@@ -240,40 +260,118 @@ pngDecodeBytes :: (data: string, alloc: Allocator) -> (DecodedPng, !DecodeErr) {
         raise .TruncatedData;
     }
 
-    outRaw := alloc.allocBytes(rowBytes * height);
+    alpha := ct == 4 or ct == 6 or trns.len > 0;
+    channels := if ct == 0 then (if alpha then 2 else 1) else if ct == 4 then 2 else if alpha then 4 else 3;
+    outRaw := alloc.allocBytes(width * height * channels);
     if outRaw == null {
         alloc.deallocBytes(filtered.ptr);
         raise .AllocationFailed;
     }
-    out := string{ ptr = outRaw, len = rowBytes * height };
+    out := string{ ptr = outRaw, len = width * height * channels };
 
-    bpp := channels;
-    r := 0;
-    while r < height {
-        f := filtered[r * filteredRowBytes].(i64);
-        if f < 0 or f > 4 {
-            alloc.deallocBytes(filtered.ptr);
-            alloc.deallocBytes(outRaw);
-            raise .InvalidFilter;
+    // Each pass unfilters in place, then its pixels go to their places.
+    base := 0;
+    for k in 0..passes {
+        pw := passExtent(width, k, interlaced, true);
+        ph := passExtent(height, k, interlaced, false);
+        if pw == 0 or ph == 0 { continue; }
+        rowBytes := (pw * pixelBits + 7) / 8;
+        stride := rowBytes + 1;
+        for r in 0..ph {
+            row := base + r * stride;
+            f := filtered[row].(i64);
+            if f > 4 {
+                alloc.deallocBytes(filtered.ptr);
+                alloc.deallocBytes(outRaw);
+                raise .InvalidFilter;
+            }
+            for c in 0..rowBytes {
+                x := filtered[row + 1 + c].(i64);
+                a : i64 = if c >= bpp then filtered[row + 1 + c - bpp] else 0;
+                b : i64 = if r > 0 then filtered[row - stride + 1 + c] else 0;
+                cc : i64 = if r > 0 and c >= bpp then filtered[row - stride + 1 + c - bpp] else 0;
+                v := x;
+                if f == 1 { v = x + a; }
+                else if f == 2 { v = x + b; }
+                else if f == 3 { v = x + (a + b) / 2; }
+                else if f == 4 { v = x + paeth(a, b, cc); }
+                filtered.ptr[row + 1 + c] = (v & 0xff).(u8);
+            }
+            y := if interlaced then ADAM7_Y0[k].(i64) + r * ADAM7_DY[k].(i64) else r;
+            for i in 0..pw {
+                px := if interlaced then ADAM7_X0[k].(i64) + i * ADAM7_DX[k].(i64) else i;
+                o := (y * width + px) * channels;
+                src := filtered[row + 1..row + 1 + rowBytes];
+                if ct == 3 {
+                    idx := sample(src, i, bits);
+                    if 3 * idx + 2 < palette.len {
+                        out.ptr[o] = palette[3 * idx];
+                        out.ptr[o + 1] = palette[3 * idx + 1];
+                        out.ptr[o + 2] = palette[3 * idx + 2];
+                    } else {
+                        out.ptr[o] = 0;
+                        out.ptr[o + 1] = 0;
+                        out.ptr[o + 2] = 0;
+                    }
+                    if alpha { out.ptr[o + 3] = if idx < trns.len then trns[idx] else 255; }
+                } else if ct == 0 {
+                    g := sample(src, i, bits);
+                    out.ptr[o] = scaled(g, bits).(u8);
+                    if alpha {
+                        key : ?i64 = if trns.len >= 2 then (trns[0].(i64) << 8) | trns[1].(i64) else null;
+                        out.ptr[o + 1] = if key == g then 0 else 255;
+                    }
+                } else {
+                    // Truecolor and the alphas, 8 or 16 bits a sample.
+                    step := bits / 8;
+                    for s in 0..samples { out.ptr[o + s] = src[(i * samples + s) * step]; }
+                    if ct == 2 and alpha {
+                        same := trns.len >= 6;
+                        for s in 0..3 {
+                            v := if step == 2 then (src[(i * 3 + s) * 2].(i64) << 8) | src[(i * 3 + s) * 2 + 1].(i64) else src[i * 3 + s].(i64);
+                            if trns.len >= 6 and v != ((trns[2 * s].(i64) << 8) | trns[2 * s + 1].(i64)) { same = false; }
+                        }
+                        out.ptr[o + 3] = if same then 0 else 255;
+                    }
+                }
+            }
         }
-        c := 0;
-        while c < rowBytes {
-            x := filtered[r * filteredRowBytes + 1 + c].(i64);
-            a : i64 = if c >= bpp then out[r * rowBytes + c - bpp] else 0;
-            b : i64 = if r > 0 then out[(r - 1) * rowBytes + c] else 0;
-            cc : i64 = if r > 0 and c >= bpp then out[(r - 1) * rowBytes + c - bpp] else 0;
-            v := x;
-            if f == 1 { v = x + a; }
-            else if f == 2 { v = x + b; }
-            else if f == 3 { v = x + (a + b) / 2; }
-            else if f == 4 { v = x + paeth(a, b, cc); }
-            out.ptr[r * rowBytes + c] = (v & 0xff).(u8);
-            c += 1;
-        }
-        r += 1;
+        base += ph * stride;
     }
     alloc.deallocBytes(filtered.ptr);
 
     result : DecodedPng = .{ pixels = out, width = width, height = height, channels = channels };
     result
+}
+
+private ADAM7_X0 : [7]u8 : .[0, 4, 0, 2, 0, 1, 0];
+private ADAM7_Y0 : [7]u8 : .[0, 0, 4, 0, 2, 0, 1];
+private ADAM7_DX : [7]u8 : .[8, 8, 4, 4, 2, 2, 1];
+private ADAM7_DY : [7]u8 : .[8, 8, 8, 4, 4, 2, 2];
+
+// How many pixels pass `k` takes along an axis `extent` long.
+private passExtent :: (extent: i64, k: i64, interlaced: bool, across: bool) -> i64 {
+    if !interlaced { return extent; }
+    first := if across then ADAM7_X0[k].(i64) else ADAM7_Y0[k].(i64);
+    step := if across then ADAM7_DX[k].(i64) else ADAM7_DY[k].(i64);
+    if extent <= first { return 0; }
+    (extent - first + step - 1) / step
+}
+
+// Sample `i` of a row of `bits`-bit samples, high bits first; a 16-bit
+// sample whole.
+private sample :: (row: string, i: i64, bits: i64) -> i64 {
+    if bits == 8 { return row[i].(i64); }
+    if bits == 16 { return (row[2 * i].(i64) << 8) | row[2 * i + 1].(i64); }
+    per := 8 / bits;
+    byte := row[i / per].(i64);
+    shift := 8 - bits * (i % per + 1);
+    (byte >> shift) & ((1 << bits) - 1)
+}
+
+// A gray sample of `bits` bits at 8 bits.
+private scaled :: (v: i64, bits: i64) -> i64 {
+    if bits == 16 { return v >> 8; }
+    if bits == 8 { return v; }
+    v * 255 / ((1 << bits) - 1)
 }

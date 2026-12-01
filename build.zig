@@ -71,6 +71,11 @@ pub fn build(b: *std.Build) void {
         .file = b.path("library/vendors/sx_trace_runtime/sx_trace.c"),
         .flags = &.{},
     });
+    // The worker slot of the fiber scheduler, linked for the same reason.
+    mod.addCSourceFile(.{
+        .file = b.path("library/vendors/sx_fiber_runtime/sx_fiber.c"),
+        .flags = &.{},
+    });
     const target_os = target.result.os.tag;
 
     var cpp_flags: std.ArrayList([]const u8) = .empty;
@@ -298,6 +303,8 @@ pub fn build(b: *std.Build) void {
         "sx_trace_swap",
         "sx_jni_env_tl_get",
         "sx_jni_env_tl_set",
+        "sx_fiber_worker",
+        "sx_fiber_set_worker",
     }) |sym| {
         exe.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
     }
@@ -359,10 +366,7 @@ pub fn build(b: *std.Build) void {
     // paths, comma-separated. Empty = run every example. Use it to verify or
     // regenerate (-Dupdate-goldens) a specific example without re-running (or
     // clobbering the snapshots of) the rest of the corpus; a named example with
-    // no snapshots yet has them recorded by -Dupdate-goldens. Because the value is
-    // baked into the corpus options module, changing it also busts the cached
-    // test-run result (the runner enumerates .sx/expected files at RUNTIME, so a
-    // bare snapshot edit alone would otherwise be served from cache).
+    // no snapshots yet has them recorded by -Dupdate-goldens.
     const name_filter = b.option(
         []const u8,
         "name",
@@ -377,11 +381,33 @@ pub fn build(b: *std.Build) void {
     if (target_os == .linux) mod_tests.rdynamic = true;
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
-    // src/corpus_run.test.zig spawns the installed `sx` binary per example, so
-    // the mod test binary must not run until `zig-out/bin/sx` + `zig-out/library`
-    // are installed. This is what folds the full example regression suite
-    // into `zig build test` — no shell script, just a Zig test.
+    // Tests in src/corpus_run.test.zig, src/cli.test.zig and
+    // src/bench_report.test.zig spawn the installed `sx`, so the mod test
+    // binary must not run until `zig-out/bin/sx` + `zig-out/library` are
+    // installed.
     run_mod_tests.step.dependOn(b.getInstallStep());
+
+    // The example sweep is the `main` of src/corpus_run.test.zig, built as its
+    // own executable, and its run inherits stdio. The build runner shows the
+    // stderr of a test binary only when it ends, and draws no progress on a
+    // pipe: only an inherited run puts the sweep's progress lines on a pipe
+    // while it runs. An inherited run also runs on each `zig build test`,
+    // which the sweep needs: it reads examples/ and library/, and the build
+    // cache does not track them.
+    const corpus = b.addExecutable(.{
+        .name = "corpus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/corpus_run.test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    corpus.root_module.addOptions("corpus_paths", corpus_opts);
+    const run_corpus = b.addRunArtifact(corpus);
+    run_corpus.stdio = .inherit;
+    run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_corpus.step.dependOn(b.getInstallStep());
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
@@ -414,6 +440,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests + the example regression suite");
     test_step.dependOn(&run_lex_tests.step);
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_corpus.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&imports_linux_check.step);
     test_step.dependOn(&b.addFmt(.{

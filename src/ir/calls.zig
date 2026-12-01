@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
+const contracts = @import("../contracts.zig");
 const types = @import("types.zig");
 const type_bridge = @import("type_bridge.zig");
 const lower = @import("lower.zig");
@@ -195,17 +196,50 @@ pub const CallResolver = struct {
                 }
                 break :blk scoped;
             };
+            if (contracts.isTypeConstructor(bare_name)) {
+                return refl(bare_name, .type_value);
+            }
             if (Lowering.resolveBuiltin(bare_name)) |bid| {
                 const rt: TypeId = switch (bid) {
-                    .sqrt, .sin, .cos, .floor, .exp => blk: {
-                        if (c.args.len > 0) {
-                            const arg_ty = self.l.inferExprType(c.args[0]);
-                            if (arg_ty == .f32) break :blk TypeId.f32;
-                        }
-                        break :blk TypeId.f64;
+                    .math_sqrt,
+                    .math_abs,
+                    .math_floor,
+                    .math_ceil,
+                    .math_trunc,
+                    .math_round,
+                    .math_copysign,
+                    .math_fma,
+                    .math_sin,
+                    .math_cos,
+                    .math_tan,
+                    .math_asin,
+                    .math_acos,
+                    .math_atan,
+                    .math_atan2,
+                    .math_exp,
+                    .math_exp2,
+                    .math_log,
+                    .math_log2,
+                    .math_log10,
+                    .math_pow,
+                    .math_saturating_add,
+                    .math_saturating_sub,
+                    => if (c.args.len >= 1) self.l.inferExprType(c.args[0]) else .unresolved,
+                    .math_add_overflow,
+                    .math_sub_overflow,
+                    .math_mul_overflow,
+                    => blk: {
+                        if (c.args.len < 1) break :blk .unresolved;
+                        const inner = self.l.inferExprType(c.args[0]);
+                        if (inner == .unresolved) break :blk .unresolved;
+                        break :blk self.l.module.types.internProduct(&.{ inner, .bool }, null);
                     },
-                    .@"@sizeOf", .@"@alignOf", .clz, .ctz, .pop_count => .i64,
-                    .bit_mask => if (c.args.len == 1) self.l.bitMaskType(self.l.inferExprType(c.args[0])) orelse .unresolved else .unresolved,
+                    .@"@sizeOf", .@"@alignOf", .bit_leading_zeros, .bit_trailing_zeros, .bit_count_ones => .i64,
+                    .bit_byte_swap, .bit_reverse, .bit_rotate_left, .bit_rotate_right => if (c.args.len >= 1) self.l.inferExprType(c.args[0]) else .unresolved,
+                    .simd_mask => if (c.args.len == 1) self.l.bitMaskType(self.l.inferExprType(c.args[0])) orelse .unresolved else .unresolved,
+                    .simd_select => if (c.args.len >= 2) self.l.inferExprType(c.args[1]) else .unresolved,
+                    .simd_min, .simd_max => if (c.args.len >= 1) self.l.inferExprType(c.args[0]) else .unresolved,
+                    .simd_reduce_add, .simd_reduce_min, .simd_reduce_max => if (c.args.len == 1) self.l.vectorElemType(self.l.inferExprType(c.args[0])) orelse .unresolved else .unresolved,
                     else => .unresolved,
                 };
                 return .{ .kind = .builtin, .return_type = rt, .target = .{ .builtin = bid } };
@@ -239,7 +273,7 @@ pub const CallResolver = struct {
                 const set = self.l.intCastErrorSet() orelse return refl(bare_name, .unresolved);
                 return refl(bare_name, self.l.module.types.internFailable(target, set));
             }
-            if (std.mem.eql(u8, bare_name, "@as") or std.mem.eql(u8, bare_name, "@reinterpret")) {
+            if (std.mem.eql(u8, bare_name, "@as") or std.mem.eql(u8, bare_name, "@reinterpret") or std.mem.eql(u8, bare_name, "@simdSplat")) {
                 const target = if (c.args.len == 2 and self.l.isStaticTypeArg(c.args[0]))
                     self.l.resolveTypeArg(c.args[0])
                 else

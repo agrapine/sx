@@ -1561,12 +1561,10 @@ test "comptime_vm tryEval: pure function → Value; unsupported → null" {
     const v = ok_eval.completed() orelse return error.VmShouldHaveHandledIt;
     try std.testing.expectEqual(@as(i64, 42), v.int);
 
-    // fn bad() { vec_splat(...) }  → an unported op → tryEval yields null. The VM
-    // bails loudly on any op it does not model (never a silent default); vec_splat
-    // is a stable example of one.
+    // fn bad() { va_start(...) } → runtime-only op → tryEval yields null.
     var fb2 = Fb.init(alloc, &.{}, .void);
     const c0 = fb2.block(&.{});
-    _ = fb2.add(c0, inst(.{ .vec_splat = .{ .operand = ref(0) } }, .void));
+    _ = fb2.add(c0, inst(.{ .va_start = .{ .operand = ref(0) } }, .void));
     _ = fb2.add(c0, inst(.ret_void, .void));
     const bad_id = module.addFunction(fb2.func);
 
@@ -1574,7 +1572,7 @@ test "comptime_vm tryEval: pure function → Value; unsupported → null" {
     defer bad_eval.destroy();
     try std.testing.expect(bad_eval.completed() == null);
     try std.testing.expectEqualStrings(
-        "the compile-time evaluator has no implementation of 'vec_splat'",
+        "the compile-time evaluator has no implementation of 'va_start'",
         vm.last_bail_reason orelse "",
     );
 }
@@ -1617,12 +1615,12 @@ test "comptime_vm exec: division by zero and unsupported op bail loudly" {
         try std.testing.expectEqual(@as(i64, 4), toI64(try v.run(&fb.func, &.{ fromI64(12), fromI64(3) })));
         try std.testing.expectError(error.DivisionByZero, v.run(&fb.func, &.{ fromI64(12), fromI64(0) }));
     }
-    // A not-yet-ported op (vec_splat) → Unsupported with the op name in `detail`.
+    // Runtime-only op (va_start) → Unsupported with the op name in `detail`.
     {
         var fb = Fb.init(std.testing.allocator, &.{}, .void);
         defer fb.deinit();
         const b0 = fb.block(&.{});
-        _ = fb.add(b0, inst(.{ .vec_splat = .{ .operand = ref(0) } }, .void));
+        _ = fb.add(b0, inst(.{ .va_start = .{ .operand = ref(0) } }, .void));
         _ = fb.add(b0, inst(.ret_void, .void));
 
         var v = vm.Vm.init(std.testing.allocator);
@@ -1630,7 +1628,7 @@ test "comptime_vm exec: division by zero and unsupported op bail loudly" {
         defer v.deinit();
         try std.testing.expectError(error.Unsupported, v.run(&fb.func, &.{}));
         try std.testing.expectEqualStrings(
-            "the compile-time evaluator has no implementation of 'vec_splat'",
+            "the compile-time evaluator has no implementation of 'va_start'",
             v.detail.?,
         );
     }

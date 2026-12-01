@@ -941,15 +941,16 @@ pub const Analyzer = struct {
                 if (call_node.callee.data == .field_access) {
                     if (self.fn_signatures.get(call_node.callee.data.field_access.field)) |sig| return sig.return_type;
                 }
-                // Built-in: sqrt/sin/cos/exp returns same type as argument
+                // Built-in: math intrinsics return same type as first argument,
+                // except `@math*Overflow` which return `(T, bool)`.
                 const base = baseName(callee_name);
-                if (std.mem.eql(u8, base, "@sqrt") or
-                    std.mem.eql(u8, base, "@sin") or
-                    std.mem.eql(u8, base, "@cos") or
-                    std.mem.eql(u8, base, "@exp"))
-                {
-                    if (call_node.args.len > 0) return self.inferExprType(call_node.args[0]);
-                    return .f64;
+                if (std.mem.startsWith(u8, base, "@math")) {
+                    const first_ty: Type = if (call_node.args.len > 0) self.inferExprType(call_node.args[0]) else .f64;
+                    if (std.mem.endsWith(u8, base, "Overflow")) {
+                        const fields = self.allocator.dupe(Type, &.{ first_ty, .boolean }) catch return .unresolved;
+                        return .{ .tuple_type = .{ .field_types = fields, .field_names = null } };
+                    }
+                    return first_ty;
                 }
                 return Type.unresolved;
             },
@@ -1689,6 +1690,11 @@ pub const Analyzer = struct {
             },
             .caller_site => {}, // leaf marker — no sub-nodes
             .error_directive => {}, // leaf marker — module-scope expansion owns the emit
+            .test_decl => |td| {
+                try self.pushScope();
+                try self.analyzeNode(td.body);
+                self.popScope();
+            },
             .catch_expr => |ce| {
                 try self.analyzeNode(ce.operand);
                 try self.pushScope();
@@ -2210,6 +2216,9 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .break_expr, .continue_expr => {},
         .caller_site => {},
         .error_directive => {},
+        .test_decl => |td| {
+            if (findNodeAtOffset(td.body, offset)) |found| return found;
+        },
         .assignment => |asgn| {
             if (findNodeAtOffset(asgn.target, offset)) |found| return found;
             if (findNodeAtOffset(asgn.value, offset)) |found| return found;

@@ -32,6 +32,15 @@ pub const sink_method = "expression";
 /// The contract a sink implements.
 const contracts_build_sink = "@BuildSink";
 
+/// Cache key for a `@BuildBlock` formation site: one site per (source block,
+/// enclosing function) so distinct monomorphizations of a generic function keep
+/// their own capture types, capture IR refs, and env layout while reporting the
+/// same `@SourceSite`.
+pub const SiteKey = struct {
+    node: *const Node,
+    func: ?inst_mod.FuncId,
+};
+
 /// One formation site: what the compiler minted a block implementor FOR. The
 /// body belongs to the site rather than to the value, so the value carries only
 /// the capture environment and `run` can replay the body wherever it is received.
@@ -142,11 +151,13 @@ pub fn binderType(
     return self.module.types.buildBlockImplementorType(protocol, siteFor(self, arg, protocol));
 }
 
-/// The formation site for the trailing block `arg`, minted once per source
-/// block: two monomorphizations of one enclosing generic function form at the
-/// same site (§4.2).
+/// The formation site for the trailing block `arg`, minted once per
+/// `(arg, enclosing function)` so two monomorphizations of an enclosing generic
+/// function keep their own capture types/refs and env layout while still
+/// sharing the same source-site identity (`record.indexed`, §4.2).
 fn siteFor(self: *Lowering, arg: *const Node, protocol: TypeId) u32 {
-    if (self.block_site_ids.get(arg)) |id| return id;
+    const key = SiteKey{ .node = arg, .func = self.builder.cursor.func };
+    if (self.block_site_ids.get(key)) |id| return id;
     const src = arg.source_file orelse self.current_source_file;
     const loc = if (self.diagnostics) |d| d.locate(src, arg.span.start) else null;
     const indexed = if (self.site_index) |idx| idx.get(arg) else null;
@@ -188,7 +199,7 @@ fn siteFor(self: *Lowering, arg: *const Node, protocol: TypeId) u32 {
     }) catch unreachable;
     // Site ids are one-based: 0 is the formation request.
     const id: u32 = @intCast(self.block_sites.items.len);
-    self.block_site_ids.put(self.alloc, arg, id) catch unreachable;
+    self.block_site_ids.put(self.alloc, key, id) catch unreachable;
     return id;
 }
 

@@ -1,0 +1,1047 @@
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+LOOPBACK :u32: 0x0100007F;
+
+srvEntry :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        srv.run();
+    }
+    return null;
+}
+
+urlAt :: (buf: []u8, scheme: string, port: i64, path: string) -> string {
+    fw := FixedWriter.init(buf);
+    fw.write(scheme);
+    fw.write("://127.0.0.1:");
+    writeInt(fw, port);
+    fw.write(path);
+    return buf[..fw.len];
+}
+
+writeAll :: (fd: i32, data: string) -> bool {
+    at : i64 = 0;
+    while at < data.len {
+        n := c.write(fd, *data.ptr[at], data.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+clientBasic :: scope {
+    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := ctx;
+        if req.path == "/hello" { resp.body = "world"; return; }
+        if req.path == "/echo"  { resp.body = req.body; return; }
+        resp.status = 404;
+        resp.body = "nope";
+    }
+
+    @test("blocking client GET, POST echo, 404, header lookup, and TooLarge") {
+        cfg : http.Config = .{ port = 0 };
+        srv := try http.Server.init(cfg, handler, 0);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            srv.close();
+        }
+
+        r1 := try http.Client.request(LOOPBACK, srv.cfg.port, .{ path = "/hello", host = "t" });
+        defer r1.deinit();
+        try test.expectEqual(r1.status, 200);
+        try test.expectEqual(r1.body, "world");
+
+        r2 := try http.Client.request(LOOPBACK, srv.cfg.port, .{ method = "POST", path = "/echo", host = "t", body = .bytes{"ping-pong"} });
+        defer r2.deinit();
+        try test.expectEqual(r2.status, 200);
+        try test.expectEqual(r2.body, "ping-pong");
+        try test.expectEqual(r2.header("content-length"), "9");
+
+        r3 := try http.Client.request(LOOPBACK, srv.cfg.port, .{ path = "/missing", host = "t" });
+        defer r3.deinit();
+        try test.expectEqual(r3.status, 404);
+
+        _, e4 := http.Client.request(LOOPBACK, srv.cfg.port, .{ path = "/hello", host = "t" }, 16);
+        try test.expect(e4 == .TooLarge, "bounded GET raises TooLarge");
+    }
+}
+
+clientTransport :: scope {
+    CHUNK_TOTAL :: 100000;
+
+    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := ctx;
+        if req.path == "/chunky" {
+            resp.stream(chunkyProducer, 0);
+            return;
+        }
+        resp.body = "pong";
+    }
+
+    chunkyProducer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64 {
+        _ := ctx;
+        if offset >= CHUNK_TOTAL { return 0; }
+        n := CHUNK_TOTAL - offset;
+        if n > 8192 { n = 8192; }
+        if n > dstCap { n = dstCap; }
+        i : i64 = 0;
+        while i < n {
+            dst[i] = (((offset + i) * 7 + 13) % 251).(u8);
+            i += 1;
+        }
+        return n;
+    }
+
+    muteEntry :: (arg: *void) -> *void abi(.c) {
+        lfd : *i32 = arg;
+        conn := socket.accept(lfd.*) catch -1;
+        hold : [1]u8 = ---;
+        _ := c.read(conn, *hold[0], 1);
+        if conn >= 0 { c.close(conn); }
+        return null;
+    }
+
+    checkBody :: (body: string) -> bool {
+        if body.len != CHUNK_TOTAL { return false; }
+        i : i64 = 0;
+        while i < CHUNK_TOTAL {
+            if body[i] != ((i * 7 + 13) % 251).(u8) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    @test("client transport: resolve, unix, chunked, TLS verify, and timeouts") {
+        cfg : http.Config = .{ port = 0, bindAddr = "::", timeoutRequestMs = 5000, maxConn = 16 };
+        srv := try http.Server.init(cfg, handler, 0);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            srv.close();
+        }
+
+        // A. resolver dialing
+        optsPlain : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        connA := try http.Client.open("localhost", srv.cfg.port, optsPlain);
+        {
+            defer http.Client.closeConn(*connA);
+            try http.Client.sendOn(*connA, .{ host = "t" });
+            ra := try http.Client.recvOn(*connA);
+            defer ra.deinit();
+            try test.expectEqual(ra.status, 200);
+            try test.expectEqual(ra.body, "pong");
+        }
+
+        // C. chunked response, then keep-alive reuse
+        connC := try http.Client.open("127.0.0.1", srv.cfg.port, optsPlain);
+        {
+            defer http.Client.closeConn(*connC);
+            try http.Client.sendOn(*connC, .{ path = "/chunky", host = "t" });
+            rvc := try http.Client.recvOn(*connC);
+            defer rvc.deinit();
+            try test.expectEqual(rvc.status, 200);
+            try test.expect(checkBody(rvc.body), "chunked body matches");
+
+            try http.Client.sendOn(*connC, .{ host = "t" });
+            rc2 := try http.Client.recvOn(*connC);
+            defer rc2.deinit();
+            try test.expectEqual(rc2.status, 200);
+            try test.expectEqual(rc2.body, "pong");
+        }
+
+        optsSmall := optsPlain;
+        optsSmall.maxResponseBytes = 4096;
+        connC2 := try http.Client.open("127.0.0.1", srv.cfg.port, optsSmall);
+        {
+            defer http.Client.closeConn(*connC2);
+            try http.Client.sendOn(*connC2, .{ path = "/chunky", host = "t" });
+            _, rce2 := http.Client.recvOn(*connC2);
+            try test.expect(rce2 == .TooLarge, "bounded chunked response raises TooLarge");
+        }
+
+        // B. unix-socket dialing
+        {
+            tmp := try test.tmpDir();
+            defer tmp.deinit();
+            sockPath := concat(tmp.path, "/http.sock");
+            defer context.allocator.deallocBytes(sockPath.ptr);
+            ucfg : http.Config = .{ unixPath = sockPath, timeoutRequestMs = 5000, maxConn = 8 };
+            usrv := try http.Server.init(ucfg, handler, 0);
+            ut := try thread.Thread.spawn(srvEntry, *usrv);
+            defer {
+                usrv.stop();
+                ut.join();
+                usrv.close();
+            }
+            uaddr, uok := socket.addrUnix(sockPath);
+            try test.expect(uok, "addrUnix");
+            connU := try http.Client.openAddr(*uaddr, optsPlain);
+            defer http.Client.closeConn(*connU);
+            try http.Client.sendOn(*connU, .{ host = "t" });
+            ru := try http.Client.recvOn(*connU);
+            defer ru.deinit();
+            try test.expectEqual(ru.status, 200);
+            try test.expectEqual(ru.body, "pong");
+        }
+
+        // D. TLS trust verification, wrong trust refusal, and insecure mode
+        {
+            ts : tlsp.TlsServer = .{};
+            try ts.setupFiles("library/modules/std/http/testdata/tls-transport/cert.pem",
+                              "library/modules/std/http/testdata/tls-transport/key.pem",
+                              context.allocator);
+            defer ts.deinit();
+            tcfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
+            tcfg.tls = *ts;
+            tsrv := try http.Server.init(tcfg, handler, 0);
+            tt := try thread.Thread.spawn(srvEntry, *tsrv);
+            defer {
+                tsrv.stop();
+                tt.join();
+                tsrv.close();
+            }
+
+            tcc : tlsp.TlsClientConfig = .{};
+            try tcc.setupFiles("library/modules/std/http/testdata/tls-transport/cert.pem", context.allocator);
+            defer tcc.deinit();
+            optsTls : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
+                                           tls = *tcc, tlsHost = "client-transport.test" };
+            connT := try http.Client.open("127.0.0.1", tsrv.cfg.port, optsTls);
+            {
+                defer http.Client.closeConn(*connT);
+                try http.Client.sendOn(*connT, .{ host = "t" });
+                rt := try http.Client.recvOn(*connT);
+                defer rt.deinit();
+                try test.expectEqual(rt.status, 200);
+                try test.expectEqual(rt.body, "pong");
+            }
+
+            wcc : tlsp.TlsClientConfig = .{};
+            try wcc.setupFiles("library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-cert.pem", context.allocator);
+            defer wcc.deinit();
+            optsBad : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
+                                           tls = *wcc, tlsHost = "client-transport.test" };
+            connW, ew := http.Client.open("127.0.0.1", tsrv.cfg.port, optsBad);
+            if !ew { http.Client.closeConn(*connW); }
+            try test.expect(if ew then true else false, "wrong trust anchor rejected");
+
+            icc : tlsp.TlsClientConfig = .{};
+            try icc.setup(.insecure);
+            defer icc.deinit();
+            optsIns : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
+                                           tls = *icc, tlsHost = "whatever.test" };
+            connI := try http.Client.open("127.0.0.1", tsrv.cfg.port, optsIns);
+            {
+                defer http.Client.closeConn(*connI);
+                try http.Client.sendOn(*connI, .{ host = "t" });
+                ri := try http.Client.recvOn(*connI);
+                defer ri.deinit();
+                try test.expectEqual(ri.status, 200);
+            }
+        }
+
+        // E. connect timeout into a saturated listen queue
+        {
+            holdL := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(holdL >= 0, "holdL socket");
+            defer c.close(holdL);
+            haddr := socket.sockaddrIn(0, LOOPBACK);
+            try test.expectEqual(socket.bind(holdL, *haddr, 16), 0);
+            try test.expectEqual(socket.listen(holdL, 1), 0);
+            holdPort := socket.localPort(holdL) ?? { return test.expect(false, "holdPort"); };
+            pend : [24]i32 = ---;
+            pi_ : i64 = 0;
+            while pi_ < 24 {
+                pfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+                socket.setNonblocking(pfd);
+                pa, _ := socket.parseAddr("127.0.0.1", holdPort);
+                socket.connectTo(pfd, *pa);
+                pend[pi_] = pfd;
+                pi_ += 1;
+            }
+            defer {
+                k : i64 = 0;
+                while k < 24 { c.close(pend[k]); k += 1; }
+            }
+            optsCt : http.ClientOpts = .{ connectTimeoutMs = 500, ioTimeoutMs = 1000 };
+            connE, ee := http.Client.open("127.0.0.1", holdPort, optsCt);
+            if !ee { http.Client.closeConn(*connE); }
+        }
+
+        // F. io timeout on accepted-but-mute peer
+        {
+            muteL := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(muteL >= 0, "muteL socket");
+            maddr := socket.sockaddrIn(0, LOOPBACK);
+            try test.expectEqual(socket.bind(muteL, *maddr, 16), 0);
+            try test.expectEqual(socket.listen(muteL, 4), 0);
+            mutePort := socket.localPort(muteL) ?? { c.close(muteL); return test.expect(false, "mutePort"); };
+            muteBox := muteL;
+            mt := try thread.Thread.spawn(muteEntry, *muteBox);
+            optsIo : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 500 };
+            connF, ef := http.Client.open("127.0.0.1", mutePort, optsIo);
+            if ef { c.close(muteL); return test.expect(false, "open mute peer"); }
+            try http.Client.sendOn(*connF, .{ host = "t" });
+            rf, rfe := http.Client.recvOn(*connF);
+            if !rfe { rf.deinit(); }
+            http.Client.closeConn(*connF);
+            c.close(muteL);
+            mt.join();
+            try test.expect(if rfe then true else false, "mute peer times out");
+        }
+    }
+}
+
+clientFetch :: scope {
+    handlerA :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/hello" { resp.body = "fetched"; return; }
+        if req.path == "/r1" {
+            resp.status = 302;
+            resp.addHeader("Location", "/r2");
+            resp.body = "hop";
+            return;
+        }
+        if req.path == "/r2" {
+            resp.status = 302;
+            resp.addHeader("Location", "/final");
+            resp.body = "hop";
+            return;
+        }
+        if req.path == "/final" {
+            if req.method == "GET" and req.body.len == 0 { resp.body = "final-get"; return; }
+            if req.method == "POST" { resp.body = concat("final-post:", req.body); return; }
+            resp.body = "final-other";
+            return;
+        }
+        if req.path == "/r303" {
+            resp.status = 303;
+            resp.addHeader("Location", "/final");
+            resp.body = "see-other";
+            return;
+        }
+        if req.path == "/r307" {
+            resp.status = 307;
+            resp.addHeader("Location", "/final");
+            resp.body = "preserve";
+            return;
+        }
+        if req.path == "/loop" {
+            resp.status = 302;
+            resp.addHeader("Location", "/loop");
+            resp.body = "again";
+            return;
+        }
+        if req.path == "/xhost" {
+            resp.status = 302;
+            resp.addHeader("Location", format("http://localhost:{}/final", ctx));
+            resp.body = "hop-host";
+            return;
+        }
+        resp.body = "pong";
+    }
+
+    handlerB :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := ctx;
+        if req.path == "/final" { resp.body = "b-final"; return; }
+        resp.status = 404;
+        resp.body = "b-404";
+    }
+
+    @test("fetch redirects, https dialer gate, and pool reuse/redial") {
+        cfgB : http.Config = .{ port = 0, bindAddr = "::", timeoutRequestMs = 5000, maxConn = 8 };
+        srvB := try http.Server.init(cfgB, handlerB, 0);
+        tb := try thread.Thread.spawn(srvEntry, *srvB);
+        defer {
+            srvB.stop();
+            tb.join();
+            srvB.close();
+        }
+
+        cfgA : http.Config = .{ port = 0, timeoutRequestMs = 5000, timeoutKeepaliveMs = 250, maxConn = 16 };
+        srvA := try http.Server.init(cfgA, handlerA, srvB.cfg.port.(usize));
+        ta := try thread.Thread.spawn(srvEntry, *srvA);
+        defer {
+            srvA.stop();
+            ta.join();
+            srvA.close();
+        }
+
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        urlBufs : [6][64]u8 = ---;
+        hello := urlAt(urlBufs[0][..], "http", srvA.cfg.port, "/hello");
+        r1url := urlAt(urlBufs[1][..], "http", srvA.cfg.port, "/r1");
+        r303 := urlAt(urlBufs[2][..], "http", srvA.cfg.port, "/r303");
+        r307 := urlAt(urlBufs[3][..], "http", srvA.cfg.port, "/r307");
+        loop := urlAt(urlBufs[4][..], "http", srvA.cfg.port, "/loop");
+        xhost := urlAt(urlBufs[5][..], "http", srvA.cfg.port, "/xhost");
+
+        // A. plain fetch
+        r1 := try http.Client.fetch("GET", hello, "", .none, opts);
+        defer r1.deinit();
+        try test.expectEqual(r1.status, 200);
+        try test.expectEqual(r1.body, "fetched");
+
+        // B. redirects: 302 chain, 303->GET, 307 preserves POST
+        r2 := try http.Client.fetch("GET", r1url, "", .none, opts);
+        defer r2.deinit();
+        try test.expectEqual(r2.status, 200);
+        try test.expectEqual(r2.body, "final-get");
+
+        r3 := try http.Client.fetch("POST", r303, "", .bytes{"payload"}, opts);
+        defer r3.deinit();
+        try test.expectEqual(r3.status, 200);
+        try test.expectEqual(r3.body, "final-get");
+
+        r4 := try http.Client.fetch("POST", r307, "", .bytes{"payload"}, opts);
+        defer r4.deinit();
+        try test.expectEqual(r4.status, 200);
+        try test.expectEqual(r4.body, "final-post:payload");
+
+        // A 307 after a body in parts comes back: its source was read.
+        {
+            at := 0;
+            text := "payload";
+            fill := |r: *core.Reader, out: []u8|_{ at = *at, text } -> (i64, !core.OpErr) {
+                n := text.len - at.*;
+                if n > out.len { n = out.len; }
+                c.memcpy(out.ptr, *text.ptr[at.*], n);
+                at.* += n;
+                return n;
+            };
+            buf := mem.alloc(context.allocator, u8, 4);
+            defer mem.free(context.allocator, buf);
+            source : core.Reader = .{ buffer = buf, stream = *fill };
+            parts : http.ClientParts = .{ source = *source, length = 7 };
+            r5 := try http.Client.fetch("POST", r307, "", .parts{*parts}, opts);
+            defer r5.deinit();
+            try test.expectEqual(r5.status, 307);
+            try test.expectEqual(r5.body, "preserve");
+        }
+
+        // C. loop capped; maxRedirects = 0 returns 3xx
+        _, e5 := http.Client.fetch("GET", loop, "", .none, opts);
+        try test.expect(e5 == .Redirect, "redirect loop returns Redirect");
+        opts0 := opts;
+        opts0.maxRedirects = 0;
+        r6 := try http.Client.fetch("GET", r1url, "", .none, opts0);
+        defer r6.deinit();
+        try test.expectEqual(r6.status, 302);
+
+        // F. cross-host redirect
+        r7 := try http.Client.fetch("GET", xhost, "", .none, opts);
+        defer r7.deinit();
+        try test.expectEqual(r7.status, 200);
+        try test.expectEqual(r7.body, "b-final");
+
+        // E. pooling: five fetches ride one conn, then redial after eviction
+        {
+            acceptsBefore := srvA.stats().acceptedTotal;
+            pool := http.ClientPool.init(opts);
+            defer pool.close();
+            k : i64 = 0;
+            while k < 5 {
+                rp := try pool.fetch("GET", hello, "", .none);
+                defer rp.deinit();
+                try test.expectEqual(rp.status, 200);
+                try test.expectEqual(rp.body, "fetched");
+                k += 1;
+            }
+            st1 := srvA.stats();
+            try test.expectEqual(st1.acceptedTotal, acceptsBefore + 1);
+            base := st1.acceptedTotal;
+
+            rp2 := try pool.fetch("GET", hello, "", .none);
+            defer rp2.deinit();
+            try test.expectEqual(srvA.stats().acceptedTotal, base);
+
+            c.usleep(500 * 1000);
+            rp3 := try pool.fetch("GET", hello, "", .none);
+            defer rp3.deinit();
+            try test.expectEqual(rp3.status, 200);
+            try test.expectEqual(rp3.body, "fetched");
+            try test.expectEqual(srvA.stats().acceptedTotal, base + 1);
+        }
+
+        // D. https gated on a dialer
+        {
+            ts : tlsp.TlsServer = .{};
+            try ts.setupFiles("library/modules/std/http/testdata/tls-transport/cert.pem",
+                              "library/modules/std/http/testdata/tls-transport/key.pem",
+                              context.allocator);
+            defer ts.deinit();
+            cfgT : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
+            cfgT.tls = *ts;
+            srvT := try http.Server.init(cfgT, handlerA, 0);
+            tt := try thread.Thread.spawn(srvEntry, *srvT);
+            defer {
+                srvT.stop();
+                tt.join();
+                srvT.close();
+            }
+
+            tcc : tlsp.TlsClientConfig = .{};
+            try tcc.setupFiles("library/modules/std/http/testdata/tls-transport/cert.pem", context.allocator);
+            defer tcc.deinit();
+            tlsUrlBuf : [64]u8 = ---;
+            helloTls := urlAt(tlsUrlBuf[..], "https", srvT.cfg.port, "/hello");
+            optsTls := opts;
+            optsTls.tls = *tcc;
+            optsTls.tlsHost = "client-transport.test";
+
+            rt := try http.Client.fetch("GET", helloTls, "", .none, optsTls);
+            defer rt.deinit();
+            try test.expectEqual(rt.status, 200);
+            try test.expectEqual(rt.body, "fetched");
+
+            tlsAccepts0 := srvT.stats().acceptedTotal;
+            tpool := http.ClientPool.init(optsTls);
+            defer tpool.close();
+            rq1 := try tpool.fetch("GET", helloTls, "", .none);
+            defer rq1.deinit();
+            rq2 := try tpool.fetch("GET", helloTls, "", .none);
+            defer rq2.deinit();
+            try test.expectEqual(rq1.status, 200);
+            try test.expectEqual(rq2.status, 200);
+            try test.expectEqual(srvT.stats().acceptedTotal, tlsAccepts0 + 1);
+
+            _, en := http.Client.fetch("GET", helloTls, "", .none, opts);
+            try test.expect(en == .Tls, "https without dialer raises Tls");
+        }
+    }
+}
+
+resetIsClosed :: scope {
+    @test("peer RST before any response byte is classified as Closed") {
+        lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        try test.expect(lfd >= 0, "listener socket");
+        defer c.close(lfd);
+        one : i32 = 1;
+        socket.setsockopt(lfd, socket.SOL_SOCKET, socket.SO_REUSEADDR, *one, 4);
+        addr := socket.sockaddrIn(0, LOOPBACK);
+        try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+        try test.expectEqual(socket.listen(lfd, 4), 0);
+        port := socket.localPort(lfd) ?? { return test.expect(false, "localPort"); };
+
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 2000 };
+        conn := try http.Client.open("127.0.0.1", port, opts);
+        defer http.Client.closeConn(*conn);
+
+        afd := socket.accept(lfd) catch -1;
+        try test.expect(afd >= 0, "accept");
+
+        try http.Client.sendOn(*conn, .{ path = "/hello", host = "127.0.0.1" });
+        c.usleep(100 * 1000);
+        c.close(afd);
+        c.usleep(100 * 1000);
+
+        r, re := http.Client.recvOn(*conn);
+        if !re { r.deinit(); }
+        try test.expect(re == .Closed, "reset before first byte raises Closed");
+    }
+}
+
+signalResumes :: scope {
+    clib :: @library "c";
+    siginterrupt :: (sig: i32, flag: i32) -> i32 extern clib;
+    pthread_self :: () -> usize extern clib;
+    pthread_kill :: (thread: usize, sig: i32) -> i32 extern clib;
+
+    BODY_LEN :: 1 << 20;
+
+    onSignal :: (sig: i32) abi(.c) {
+        _ := sig;
+    }
+
+    Release :: enum { drainListener; drainPeer; respond; }
+
+    Helper :: struct {
+        target: usize;
+        fd: i32;
+        release: Release;
+        done: atomic.Atomic(bool);
+    }
+
+    helperEntry :: (arg: *void) -> *void abi(.c) {
+        h : *Helper = arg;
+        i := 0;
+        while i < 20 {
+            pthread_kill(h.target, process.SIGPIPE);
+            c.usleep(2000);
+            i += 1;
+        }
+        if h.release == .drainListener {
+            while !h.done.load(.acquire) {
+                fd := socket.accept(h.fd) catch -1;
+                if fd >= 0 { c.close(fd); } else { c.usleep(1000); }
+            }
+        } else if h.release == .drainPeer {
+            sink : [65536]u8 = ---;
+            while c.read(h.fd, *sink[0], 65536) > 0 {}
+        } else {
+            resp := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+            c.write(h.fd, resp.ptr, resp.len);
+        }
+        return null;
+    }
+
+    connectCase :: (opts: http.ClientOpts) -> ! {
+        l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        try test.expect(l >= 0, "listener socket");
+        defer c.close(l);
+        la := socket.sockaddrIn(0, LOOPBACK);
+        try test.expectEqual(socket.bind(l, *la, 16), 0);
+        try test.expectEqual(socket.listen(l, 1), 0);
+        port := socket.localPort(l) ?? { return test.expect(false, "port"); };
+        pend : [24]i32 = ---;
+        i := 0;
+        while i < 24 {
+            pend[i] = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            socket.setNonblocking(pend[i]);
+            pa, _ := socket.parseAddr("127.0.0.1", port);
+            socket.connectTo(pend[i], *pa);
+            i += 1;
+        }
+        defer {
+            k := 0;
+            while k < 24 { c.close(pend[k]); k += 1; }
+        }
+        socket.setNonblocking(l);
+        h : Helper = .{ target = pthread_self(), fd = l, release = .drainListener, done = atomic.Atomic(bool).init(false) };
+        t := try thread.Thread.spawn(helperEntry, *h);
+        a, _ := socket.parseAddr("127.0.0.1", port);
+        conn, e := http.Client.openAddr(*a, opts);
+        h.done.store(true, .release);
+        t.join();
+        if !e { http.Client.closeConn(*conn); }
+        try test.expect(!e, "connect resumed after EINTR");
+    }
+
+    @test("blocking client connect, send, and recv resume after EINTR", serial = true) {
+        siginterrupt(process.SIGPIPE, 1);
+        c.signal(process.SIGPIPE, @reinterpret(usize, onSignal));
+        defer {
+            c.signal(process.SIGPIPE, 0);
+            siginterrupt(process.SIGPIPE, 0);
+        }
+
+        try connectCase(.{ connectTimeoutMs = 60000 });
+        try connectCase(.{});
+
+        // send into full socket buffer
+        {
+            pair : [2]i32 = ---;
+            try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+            body := mem.alloc(context.allocator, u8, BODY_LEN);
+            defer context.allocator.deallocBytes(body.ptr);
+            i := 0;
+            while i < BODY_LEN { body[i] = 'x'; i += 1; }
+            h : Helper = .{ target = pthread_self(), fd = pair[1], release = .drainPeer, done = atomic.Atomic(bool).init(false) };
+            t := try thread.Thread.spawn(helperEntry, *h);
+            e := http.Client.send(pair[0], .{ method = "POST", host = "t", body = .bytes{string{ ptr = body.ptr, len = BODY_LEN }} });
+            c.close(pair[0]);
+            t.join();
+            c.close(pair[1]);
+            try test.expect(!e, "send resumed after EINTR");
+        }
+
+        // recv before response arrives
+        {
+            pair : [2]i32 = ---;
+            try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+            h : Helper = .{ target = pthread_self(), fd = pair[1], release = .respond, done = atomic.Atomic(bool).init(false) };
+            t := try thread.Thread.spawn(helperEntry, *h);
+            r, e := http.Client.recv(pair[0]);
+            t.join();
+            c.close(pair[0]);
+            c.close(pair[1]);
+            try test.expect(!e, "recv resumed after EINTR");
+            defer r.deinit();
+            try test.expectEqual(r.status, 200);
+            try test.expectEqual(r.body, "pong");
+        }
+    }
+}
+
+clientStream :: scope {
+    @test("ClientStream yields each chunked part before the rest arrives") {
+        pair : [2]i32 = ---;
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        defer c.close(pair[0]);
+        defer c.close(pair[1]);
+
+        conn : http.ClientConn = .{ fd = pair[0] };
+        try test.expect(writeAll(pair[1], "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n"), "write first chunk");
+        s := try http.Client.recvStreamOn(*conn);
+        {
+            defer s.deinit();
+            try test.expectEqual(s.status, 200);
+            first := try s.next();
+            try test.expectEqual(first ?? "", "hello ");
+            try test.expect(writeAll(pair[1], "5\r\nworld\r\n0\r\n\r\n"), "write second chunk");
+            second := try s.next();
+            try test.expectEqual(second ?? "", "world");
+            eof := try s.next();
+            try test.expect(eof == null, "stream ended");
+        }
+
+        try test.expect(writeAll(pair[1], "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"), "write next response");
+        r := try http.Client.recvOn(*conn);
+        defer r.deinit();
+        try test.expectEqual(r.body, "pong");
+    }
+}
+
+gzipClientStream :: scope {
+    DATA_LEN :: 40000;
+    WINDOW :: 16384;
+
+    writeHex :: (sb: *StringBuilder, n: i64) {
+        digits := "0123456789abcdef";
+        buf : [16]u8 = ---;
+        len : i64 = 0;
+        v := n;
+        if v == 0 {
+            sb.write("0");
+            return;
+        }
+        while v > 0 {
+            buf[len] = digits[v % 16];
+            v /= 16;
+            len += 1;
+        }
+        while len > 0 {
+            len -= 1;
+            sb.write(string{ ptr = *buf[len], len = 1 });
+        }
+    }
+
+    decodedBeforeTheRest :: (input: string, window: string) -> ?i64 {
+        d := gzip.Decoder.init() catch { return null; };
+        defer d.deinit();
+        p := d.read(input, window) catch { return null; };
+        if p.consumed != input.len or p.status != .needOutput { return null; }
+        total := p.produced;
+        while p.status == .needOutput {
+            p = d.read("", window) catch { return null; };
+            total += p.produced;
+        }
+        total
+    }
+
+    @test("gzip ClientStream drains decoder output before reading connection") {
+        data := mem.alloc(context.allocator, u8, DATA_LEN);
+        defer mem.free(context.allocator, data);
+        i : i64 = 0;
+        while i < DATA_LEN { data[i] = ('a' + (i / 7) % 3).(u8); i += 1; }
+        gz := try gzip.encode(data);
+        defer mem.free(context.allocator, gz);
+
+        window := mem.alloc(context.allocator, u8, WINDOW);
+        defer mem.free(context.allocator, window);
+        cut : i64 = 0;
+        expect : i64 = 0;
+        k : i64 = 1;
+        while k < gz.len and cut == 0 {
+            if n := decodedBeforeTheRest(gz[0 .. k], window) { cut = k; expect = n; }
+            k += 1;
+        }
+        try test.expect(cut > 0, "found cut leaving bytes in decoder");
+
+        firstSb := StringBuilder.init();
+        firstSb.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n");
+        writeHex(*firstSb, cut);
+        firstSb.write("\r\n");
+        firstSb.write(gz[0 .. cut]);
+        firstSb.write("\r\n");
+        first := firstSb.finish();
+        defer mem.free(context.allocator, first);
+
+        tailSb := StringBuilder.init();
+        writeHex(*tailSb, gz.len - cut);
+        tailSb.write("\r\n");
+        tailSb.write(gz[cut ..]);
+        tailSb.write("\r\n0\r\n\r\n");
+        tail := tailSb.finish();
+        defer mem.free(context.allocator, tail);
+
+        got := mem.alloc(context.allocator, u8, DATA_LEN);
+        defer mem.free(context.allocator, got);
+
+        pair : [2]i32 = ---;
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        defer c.close(pair[0]);
+        defer c.close(pair[1]);
+        try test.expect(socket.setNonblocking(pair[0]), "setNonblocking");
+
+        conn : http.ClientConn = .{ fd = pair[0], ioTimeoutMs = 1000 };
+        try test.expect(writeAll(pair[1], first), "write first chunk");
+
+        s := try http.Client.recvStreamOn(*conn);
+        defer s.deinit();
+        try test.expectEqual(s.status, 200);
+        try test.expect(s.decodedFrom == .gzip, "decodedFrom gzip");
+
+        total : i64 = 0;
+        while total < expect {
+            part := try s.next();
+            p := part ?? { return test.expect(false, "ended early before rest"); };
+            c.memcpy(*got[total], p.ptr, p.len);
+            total += p.len;
+        }
+
+        try test.expect(writeAll(pair[1], tail), "write rest");
+        while true {
+            part := try s.next();
+            p := part ?? break;
+            try test.expect(total + p.len <= DATA_LEN, "decoded fits DATA_LEN");
+            c.memcpy(*got[total], p.ptr, p.len);
+            total += p.len;
+        }
+        try test.expectEqual(total, DATA_LEN);
+        j : i64 = 0;
+        while j < DATA_LEN {
+            try test.expectEqual(got[j], data[j]);
+            j += 1;
+        }
+    }
+}
+
+fetchRelativeRedirect :: scope {
+    answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := ctx;
+        if req.path == "/r" {
+            resp.status = 302;
+            resp.addHeader("Location", "/t#frag");
+            return;
+        }
+        resp.body = format("path={}", req.path);
+    }
+
+    @test("pooled fetch follows relative redirect without its fragment") {
+        srv := try http.Server.init(.{ port = 0, timeoutRequestMs = 5000 }, answer, 0);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            srv.close();
+        }
+        pool := http.ClientPool.init(.{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        defer pool.close();
+        urlBuf : [64]u8 = ---;
+        url := urlAt(urlBuf[..], "http", srv.cfg.port, "/r");
+        r := try pool.fetch("GET", url, "", .none);
+        defer r.deinit();
+        try test.expectEqual(r.body, "path=/t");
+    }
+}
+
+fetchReturnsHops :: scope {
+    answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        portPtr : *i64 = @reinterpret(*i64, ctx);
+        if req.path == "/echo" { resp.body = req.body; return; }
+        if req.path == "/absolute" {
+            resp.status = 302;
+            resp.addHeader("Location", format("http://127.0.0.1:{}/to-whoami", portPtr.*));
+            return;
+        }
+        if req.path == "/to-whoami" {
+            resp.status = 302;
+            resp.addHeader("Location", "/whoami");
+            return;
+        }
+        if req.path == "/to-echo" {
+            resp.status = 307;
+            resp.addHeader("Location", "/echo");
+            return;
+        }
+        resp.body = format("auth={}", http.findHeader(req, "authorization"));
+    }
+
+    @test("fetch returns every redirect hop to its allocator") {
+        port : i64 = 0;
+        srv := try http.Server.init(.{ port = 0, timeoutRequestMs = 5000 }, answer, @reinterpret(usize, *port));
+        port = srv.cfg.port;
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            srv.close();
+        }
+
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        urlBufs : [3][64]u8 = ---;
+        echo := urlAt(urlBufs[0][..], "http", port, "/echo");
+        absolute := urlAt(urlBufs[1][..], "http", port, "/absolute");
+        toEcho := urlAt(urlBufs[2][..], "http", port, "/to-echo");
+
+        tracker := mem.TrackingAllocator.init(context.allocator);
+        whoami := "";
+        echoed := "";
+        push .{ allocator = tracker } {
+            h := try http.Client.fetch("POST", echo, "", .bytes{"Authorization: tok\r\n"}, opts);
+            defer h.deinit();
+            r := try http.Client.fetch("GET", absolute, h.body, .none, opts);
+            defer r.deinit();
+            whoami = if r.body == "auth=tok" then "auth=tok" else "wrong body";
+
+            b := try http.Client.fetch("POST", echo, "", .bytes{"payload-0123456789"}, opts);
+            defer b.deinit();
+            pool := http.ClientPool.init(opts);
+            defer pool.close();
+            rp := try pool.fetch("POST", toEcho, "", .bytes{b.body});
+            defer rp.deinit();
+            echoed = if rp.body == "payload-0123456789" then "payload-0123456789" else "wrong body";
+        }
+        try test.expectEqual(whoami, "auth=tok");
+        try test.expectEqual(echoed, "payload-0123456789");
+        try test.expect(tracker.allocCount.load(.relaxed) > 0, "fetch allocated through tracker");
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+fetchCallerHeaders :: scope {
+    echo :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/link" {
+            resp.body = format("http://127.0.0.1:{}/same", ctx);
+            return;
+        }
+        if req.path == "/same" {
+            resp.status = 302;
+            resp.addHeader("Location", "/whoami");
+            return;
+        }
+        if req.path == "/away" {
+            resp.status = 302;
+            resp.addHeader("Location", format("http://127.0.0.1:{}/whoami", ctx));
+            return;
+        }
+        resp.body = format("auth={} trace={}", http.findHeader(req, "authorization"), http.findHeader(req, "x-trace"));
+    }
+
+    @test("fetch sends caller headers and restricts Authorization to initial origin") {
+        other := try http.Server.init(.{ port = 0, timeoutRequestMs = 5000 }, echo, 0);
+        to := try thread.Thread.spawn(srvEntry, *other);
+        defer {
+            other.stop();
+            to.join();
+            other.close();
+        }
+        srv := try http.Server.init(.{ port = 0, timeoutRequestMs = 5000 }, echo, other.cfg.port.(usize));
+        ts := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            ts.join();
+            srv.close();
+        }
+
+        port := srv.cfg.port;
+        headers := "Authorization: Bearer t0k\r\nX-Trace: 7\r\n";
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        urlBufs : [3][64]u8 = ---;
+        whoamiUrl := urlAt(urlBufs[0][..], "http", port, "/whoami");
+        linkUrl := urlAt(urlBufs[1][..], "http", port, "/link");
+        awayUrl := urlAt(urlBufs[2][..], "http", port, "/away");
+
+        pool := http.ClientPool.init(opts);
+        rp := try pool.fetch("GET", whoamiUrl, headers, .none);
+        pool.close();
+        defer rp.deinit();
+        try test.expectEqual(rp.body, "auth=Bearer t0k trace=7");
+
+        rl := try http.Client.fetch("GET", linkUrl, "", .none, opts);
+        defer rl.deinit();
+        rs := try http.Client.fetch("GET", rl.body, headers, .none, opts);
+        defer rs.deinit();
+        try test.expectEqual(rs.body, "auth=Bearer t0k trace=7");
+
+        ra := try http.Client.fetch("GET", awayUrl, headers, .none, opts);
+        defer ra.deinit();
+        try test.expectEqual(ra.body, "auth= trace=7");
+
+        accepted := srv.stats().acceptedTotal;
+        rb, eb := http.Client.fetch("GET", whoamiUrl, "X-Trace: 7\nInjected: 1\r\n", .none, opts);
+        if !eb { rb.deinit(); }
+        try test.expect(eb == .Header, "bare LF raises Header");
+        try test.expectEqual(srv.stats().acceptedTotal - accepted, 0);
+    }
+}
+
+clientParts :: scope {
+    @test("a body in parts whose source ends before its length raises Source") {
+        pair : [2]i32 = ---;
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        defer c.close(pair[0]);
+        defer c.close(pair[1]);
+        given := false;
+        fill := |r: *core.Reader, out: []u8|_{ given = *given } -> (i64, !core.OpErr) {
+            if given.* { return 0; }
+            given.* = true;
+            c.memcpy(out.ptr, "hello".ptr, 5);
+            return 5;
+        };
+        buf := mem.alloc(context.allocator, u8, 16);
+        defer mem.free(context.allocator, buf);
+        source : core.Reader = .{ buffer = buf, stream = *fill };
+        parts : http.ClientParts = .{ source = *source, length = 10 };
+        conn : http.ClientConn = .{ fd = pair[0] };
+        e := http.Client.sendOn(*conn, .{ method = "PUT", host = "t", body = .parts{*parts} });
+        try test.expect(e == .Source, "a short source raises Source");
+        try test.expectEqual(parts.sent, 5);
+    }
+
+    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := ctx;
+        resp.body = format("{} bytes", req.body.len);
+    }
+
+    @test("a pool drops the connection of a body in parts that stopped") {
+        cfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
+        srv := try http.Server.init(cfg, handler, 0);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            srv.close();
+        }
+        urlBuf : [64]u8 = ---;
+        url := urlAt(urlBuf[..], "http", srv.cfg.port, "/upload");
+        pool := http.ClientPool.init(.{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        defer pool.close();
+
+        r1 := try pool.fetch("GET", url, "", .none);
+        defer r1.deinit();
+        try test.expectEqual(r1.body, "0 bytes");
+        accepted := srv.stats().acceptedTotal;
+
+        at := 0;
+        fill := |r: *core.Reader, out: []u8|_{ at = *at } -> (i64, !core.OpErr) {
+            n := 64 - at.*;
+            if n > out.len { n = out.len; }
+            c.memset(out.ptr, 'x', n);
+            at.* += n;
+            return n;
+        };
+        buf := mem.alloc(context.allocator, u8, 16);
+        defer mem.free(context.allocator, buf);
+        source : core.Reader = .{ buffer = buf, stream = *fill };
+        stop := |sent: i64| -> bool { sent < 32 };
+        parts : http.ClientParts = .{ source = *source, length = 64, progress = stop };
+        _, e := pool.fetch("PUT", url, "", .parts{*parts});
+        try test.expect(e == .Stopped, "a false progress raises Stopped");
+        try test.expectEqual(parts.sent, 32);
+
+        r3 := try pool.fetch("GET", url, "", .none);
+        defer r3.deinit();
+        try test.expectEqual(r3.body, "0 bytes");
+        try test.expectEqual(srv.stats().acceptedTotal, accepted + 1);
+    }
+}

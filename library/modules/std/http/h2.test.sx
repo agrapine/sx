@@ -1,0 +1,1202 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/h2_server.sx";
+@import "modules/std/test.sx";
+@import "../grpc/testdata/peer.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+..io;
+
+CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-transport/key.pem";
+HOST :: "client-transport.test";
+
+bytesOf :: (hex: string) -> []u8 {
+    out := context.allocator.alloc(u8, hex.len / 2);
+    for i in 0..out.len {
+        out[i] = ((encoding.hexValue(hex[2 * i])?! << 4) | encoding.hexValue(hex[2 * i + 1])?!).(u8);
+    }
+    out
+}
+
+hpackRfc7541 :: scope {
+    decodeRun :: (out: *StringBuilder, title: string, blocks: []string) {
+        out.write(format("{}\n", title));
+        decoder := http.HpackDecoder.init();
+        defer decoder.deinit();
+        for hex in blocks {
+            fields : List(http.H2Header) = .{};
+            decoder.decode(bytesOf(hex), *fields) catch |e| {
+                out.write(format("  refused: {}\n", @errorName(e)));
+                continue;
+            };
+            for f in fields.items { out.write(format("  {}: {}\n", f.name, f.value)); }
+            out.write(format("  table size {}\n", decoder.size));
+        }
+    }
+
+    @test("HPACK decoder handles RFC 7541 C.3-C.6, dynamic eviction, refusals, and hpackEncode round-trip") {
+        arena := mem.Arena.init(context.allocator, 32768);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            out := StringBuilder.init();
+            decodeRun(*out, "C.3", .[
+                "828684410f7777772e6578616d706c652e636f6d",
+                "828684be58086e6f2d6361636865",
+                "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+            ]);
+            decodeRun(*out, "C.4", .[
+                "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+                "828684be5886a8eb10649cbf",
+                "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+            ]);
+            decodeRun(*out, "C.5", .[
+                "3fe1014803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+                "4803333037c1c0bf",
+                "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+            ]);
+            decodeRun(*out, "C.6", .[
+                "3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+                "4883640effc1c0bf",
+                "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+            ]);
+            decodeRun(*out, "refusals", .["be", "01811f", "018118"]);
+
+            block := http.hpackEncode(.[
+                .{ name = ":method", value = "POST" },
+                .{ name = ":path", value = "/3/device/ab12" },
+                .{ name = "authorization", value = "bearer t" },
+                .{ name = "apns-topic", value = "co.example.app" },
+            ]);
+            hexOut := StringBuilder.init();
+            for b in block {
+                digits : [2]u8 = .[encoding.hexDigit(b >> 4), encoding.hexDigit(b & 0xF)];
+                hexOut.write(digits[..]);
+            }
+            out.write(format("encoded {}\n", hexOut.finish()));
+            decoder := http.HpackDecoder.init();
+            defer decoder.deinit();
+            fields : List(http.H2Header) = .{};
+            try decoder.decode(block, *fields);
+            for f in fields.items { out.write(format("  {}: {}\n", f.name, f.value)); }
+            out.write(format("  table size {}\n", decoder.size));
+
+            expected := "C.3\n  :method: GET\n  :scheme: http\n  :path: /\n  :authority: www.example.com\n  table size 57\n  :method: GET\n  :scheme: http\n  :path: /\n  :authority: www.example.com\n  cache-control: no-cache\n  table size 110\n  :method: GET\n  :scheme: https\n  :path: /index.html\n  :authority: www.example.com\n  custom-key: custom-value\n  table size 164\nC.4\n  :method: GET\n  :scheme: http\n  :path: /\n  :authority: www.example.com\n  table size 57\n  :method: GET\n  :scheme: http\n  :path: /\n  :authority: www.example.com\n  cache-control: no-cache\n  table size 110\n  :method: GET\n  :scheme: https\n  :path: /index.html\n  :authority: www.example.com\n  custom-key: custom-value\n  table size 164\nC.5\n  :status: 302\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:21 GMT\n  location: https://www.example.com\n  table size 222\n  :status: 307\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:21 GMT\n  location: https://www.example.com\n  table size 222\n  :status: 200\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:22 GMT\n  location: https://www.example.com\n  content-encoding: gzip\n  set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n  table size 215\nC.6\n  :status: 302\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:21 GMT\n  location: https://www.example.com\n  table size 222\n  :status: 307\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:21 GMT\n  location: https://www.example.com\n  table size 222\n  :status: 200\n  cache-control: private\n  date: Mon, 21 Oct 2013 20:13:22 GMT\n  location: https://www.example.com\n  content-encoding: gzip\n  set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n  table size 215\nrefusals\n  refused: H2Err.Protocol\n  :authority: a\n  table size 0\n  refused: H2Err.Protocol\nencoded 83040e2f332f6465766963652f616231320f08086265617265722074000a61706e732d746f7069630e636f2e6578616d706c652e617070\n  :method: POST\n  :path: /3/device/ab12\n  authorization: bearer t\n  apns-topic: co.example.app\n  table size 0\n";
+            try test.expectEqual(out.finish(), expected);
+        }
+    }
+}
+
+hpackStatic :: scope {
+    @test("hpackEncode writes static entries as indexes and static names by first index") {
+        arena := mem.Arena.init(context.allocator, 16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            decoder := http.HpackDecoder.init();
+            defer decoder.deinit();
+            entries : [62]http.H2Header = ---;
+            for i in 1..62 {
+                block : [1]u8 = .[(0x80 | i).(u8)];
+                fields : List(http.H2Header) = .{};
+                try decoder.decode(block[..], *fields);
+                entries[i] = fields.items[0];
+            }
+            whole := 0;
+            named := 0;
+            for i in 1..62 {
+                block := http.hpackEncode(.[entries[i]]);
+                if block.len == 1 and block[0] == (0x80 | i).(u8) { whole += 1; }
+                first := i;
+                while first > 1 and entries[first - 1].name == entries[i].name { first -= 1; }
+                literal := http.hpackEncode(.[.{ name = entries[i].name, value = "x" }]);
+                index := if literal[0] < 0x0f then literal[0].(i64) else 0x0f + literal[1];
+                if index == first { named += 1; }
+            }
+            try test.expectEqual(whole, 61);
+            try test.expectEqual(named, 61);
+        }
+    }
+}
+
+h2Sequential :: scope {
+    FIRST_HEAD  :: "3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3";
+    SECOND_HEAD :: "4883640effc1c0bf";
+
+    TlsPeer :: struct {
+        tls: *tlsp.TlsServer;
+        listener: i32;
+        arena: mem.Arena;
+        log: StringBuilder;
+    }
+
+    readExact :: (conn: http.TlsConn, n: i64) -> ?[]u8 {
+        out := context.allocator.alloc(u8, n);
+        got := 0;
+        while got < n {
+            k, step := conn.read(*out[got], n - got);
+            if step != http.TlsStep.Done { return null; }
+            got += k;
+        }
+        out
+    }
+
+    readFrame :: (conn: http.TlsConn) -> ?Frame {
+        head := readExact(conn, 9) ?? { return null; };
+        length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+        payload := readExact(conn, length) ?? { return null; };
+        Frame{
+            kind = head[3],
+            flags = head[4],
+            stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+            payload = payload,
+        }
+    }
+
+    writeFrame :: (conn: http.TlsConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        conn.write(*head[0], 9);
+        if payload.len > 0 { conn.write(payload.ptr, payload.len); }
+    }
+
+    u32Bytes :: (v: i64) -> [4]u8 => .[(v >> 24).(u8), (v >> 16).(u8), (v >> 8).(u8), v.(u8)];
+
+    takeRequest :: (p: *TlsPeer, conn: http.TlsConn, decoder: *http.HpackDecoder) -> ?i64 {
+        stream := 0;
+        body := 0;
+        while true {
+            f := readFrame(conn) ?? { return null; };
+            if f.kind == 0x4 {
+                if (f.flags & 1) != 0 { p.log.write("  settings acked\n"); } else { p.log.write(format("  client settings {} bytes\n", f.payload.len)); }
+                continue;
+            }
+            if f.kind == 0x6 {
+                p.log.write(format("  ping answered: {} {}\n", (f.flags & 1) != 0, string{ ptr = f.payload.ptr, len = f.payload.len }));
+                continue;
+            }
+            if f.kind == 0x1 {
+                stream = f.stream;
+                fields : List(http.H2Header) = .{};
+                decoder.decode(f.payload, *fields) catch { return null; };
+                p.log.write(format("  stream {}:", stream));
+                for h in fields.items { p.log.write(format(" {}={}", h.name, h.value)); }
+                p.log.write("\n");
+                if (f.flags & 1) != 0 { break; }
+                continue;
+            }
+            if f.kind == 0x0 {
+                body += f.payload.len;
+                took := u32Bytes(f.payload.len);
+                writeFrame(conn, 0x8, 0, 0, took[..]);
+                if body == 65535 {
+                    p.log.write("  the client stopped at the stream's window\n");
+                    window := u32Bytes(65535);
+                    writeFrame(conn, 0x8, 0, stream, window[..]);
+                }
+                if (f.flags & 1) != 0 { break; }
+            }
+        }
+        p.log.write(format("  body {} bytes\n", body));
+        stream
+    }
+
+    peerMain :: (arg: *void) -> *void abi(.c) {
+        p : *TlsPeer = arg;
+        push .{ allocator = p.arena } {
+            p.log = StringBuilder.init();
+            addr : socket.SockAddr = ---;
+            addrLen : u32 = 16;
+            fd := socket.accept(p.listener) catch -1;
+            if first := p.tls.accept(fd) {
+                first.handshake();
+                first.close();
+            }
+            c.close(fd);
+
+            fd = socket.accept(p.listener) catch -1;
+            conn := p.tls.accept(fd) ?? { c.close(fd); return null; };
+            defer { conn.close(); c.close(fd); }
+            if conn.handshake() != http.TlsStep.Done { p.log.write("handshake failed\n"); return null; }
+            preface := readExact(conn, PREFACE_LEN) ?? { return null; };
+            p.log.write(format("preface {}\n", string{ ptr = preface.ptr, len = 3 }));
+            settings : [6]u8 = .[0, 0x5, 0, 0, 0x40, 0];
+            writeFrame(conn, 0x4, 0, 0, settings[..]);
+            writeFrame(conn, 0x6, 0, 0, "pingpong");
+            decoder := http.HpackDecoder.init();
+
+            stream := takeRequest(p, conn, *decoder) ?? { return null; };
+            writeFrame(conn, 0x1, 0x4, stream, bytesOf(FIRST_HEAD));
+            padded : [9]u8 = .[3, 'f', 'i', 'r', 's', 't', 0, 0, 0];
+            writeFrame(conn, 0x0, 0x1 | 0x8, stream, padded[..]);
+
+            stream = takeRequest(p, conn, *decoder) ?? { return null; };
+            head := bytesOf(SECOND_HEAD);
+            writeFrame(conn, 0x1, 0, stream, head[..3]);
+            writeFrame(conn, 0x9, 0x4, stream, head[3..]);
+            writeFrame(conn, 0x0, 0x1, stream, "second");
+
+            stream = takeRequest(p, conn, *decoder) ?? { return null; };
+            ok : [1]u8 = .[0x88];
+            writeFrame(conn, 0x1, 0x4 | 0x1, stream, ok[..]);
+
+            stream = takeRequest(p, conn, *decoder) ?? { return null; };
+            code := u32Bytes(2);
+            writeFrame(conn, 0x3, 0, stream, code[..]);
+
+            stream = takeRequest(p, conn, *decoder) ?? { return null; };
+            goaway : [8]u8 = .[0, 0, 0, (stream - 2).(u8), 0, 0, 0, 0];
+            writeFrame(conn, 0x7, 0, 0, goaway[..]);
+
+            while readFrame(conn) != null {}
+            p.log.write("the client closed the connection\n");
+        }
+        null
+    }
+
+    @test("H2Conn carries sequential TLS requests, HPACK continuations, padding, flow control, RST, and GOAWAY") {
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(CERT, KEY, context.allocator);
+        defer ts.deinit();
+        ts.setAlpn(.["h2"]);
+        plain : tlsp.TlsClientConfig = .{};
+        try plain.setupFiles(CERT, context.allocator);
+        defer plain.deinit();
+        roots := try fs.readFile(CERT);
+        defer context.allocator.deallocBytes(roots.ptr);
+        h2 : tlsp.TlsClientConfig = .{};
+        try h2.setup(.ca{roots}, alpn = .["h2"]);
+        defer h2.deinit();
+
+        listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        try test.expect(listener >= 0, "listener");
+        defer c.close(listener);
+        addr, _ := socket.parseAddr("127.0.0.1", 0);
+        socket.bindTo(listener, *addr);
+        socket.listen(listener, 4);
+        port := socket.localPort(listener)?!;
+
+        peer := TlsPeer{ tls = *ts, listener = listener, arena = mem.Arena.init(context.allocator, 32768), log = StringBuilder.init() };
+        defer peer.arena.deinit();
+        t := try thread.Thread.spawn(peerMain, *peer);
+
+        refused, re := http.H2Conn.open("127.0.0.1", port, .{ tls = *plain, tlsHost = HOST, ioTimeoutMs = 3000 });
+        if !re { refused.close(); }
+        try test.expect(re == .Tls, "no ALPN raises H2Err.Tls");
+
+        tracker := mem.TrackingAllocator.init(context.allocator);
+        push .{ allocator = tracker } {
+            conn := try http.H2Conn.open("127.0.0.1", port, .{ tls = *h2, tlsHost = HOST, ioTimeoutMs = 3000 });
+            defer conn.close();
+
+            r1 := try conn.request(.{ method = "POST", authority = HOST, path = "/one", headers = .[.{ name = "content-type", value = "application/json" }], body = "{\"a\":1}" });
+            defer r1.deinit();
+            try test.expectEqual(r1.status, 302);
+            try test.expectEqual(r1.body, "first");
+            try test.expectEqual(r1.headers.len, 3);
+            try test.expectEqual(r1.headers.items[0].value, "private");
+            try test.expectEqual(r1.headers.items[2].value, "https://www.example.com");
+
+            r2 := try conn.request(.{ authority = HOST, path = "/two" });
+            defer r2.deinit();
+            try test.expectEqual(r2.status, 307);
+            try test.expectEqual(r2.body, "second");
+
+            big := context.allocator.alloc(u8, 70000);
+            defer context.allocator.free(big);
+            for i in 0..big.len { big[i] = 'x'; }
+            r3 := try conn.request(.{ method = "PUT", authority = HOST, path = "/three", body = big });
+            defer r3.deinit();
+            try test.expectEqual(r3.status, 200);
+
+            r4, e4 := conn.request(.{ authority = HOST, path = "/four" });
+            if !e4 { r4.deinit(); }
+            try test.expect(e4 == http.H2Err.Reset, "stream 7 reset");
+            try test.expectEqual(@errorPayload(e4, http.H2Err.Reset).(i64), 2);
+
+            r5, e5 := conn.request(.{ authority = HOST, path = "/five" });
+            if !e5 { r5.deinit(); }
+            try test.expect(e5 == http.H2Err.Closed, "stream 9 after GOAWAY raises Closed");
+
+            r6, e6 := conn.request(.{ authority = HOST, path = "/six" });
+            if !e6 { r6.deinit(); }
+            try test.expect(e6 == http.H2Err.Closed, "stream after GOAWAY raises Closed");
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+
+        t.join();
+        expectedPeer := "preface PRI\n  client settings 6 bytes\n  stream 1: :method=POST :scheme=https :authority=client-transport.test :path=/one content-type=application/json\n  body 7 bytes\n  settings acked\n  ping answered: true pingpong\n  stream 3: :method=GET :scheme=https :authority=client-transport.test :path=/two\n  body 0 bytes\n  stream 5: :method=PUT :scheme=https :authority=client-transport.test :path=/three\n  the client stopped at the stream's window\n  body 70000 bytes\n  stream 7: :method=GET :scheme=https :authority=client-transport.test :path=/four\n  body 0 bytes\n  stream 9: :method=GET :scheme=https :authority=client-transport.test :path=/five\n  body 0 bytes\nthe client closed the connection\n";
+        try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+    }
+}
+
+h2WindowUpdate :: scope {
+    BODY :: 16000;
+
+    TlsPeer :: struct {
+        tls: *tlsp.TlsServer;
+        listener: i32;
+        window: i64 = 65535;
+        arena: mem.Arena;
+        log: StringBuilder;
+    }
+
+    readExact :: (conn: http.TlsConn, n: i64) -> ?[]u8 {
+        out := context.allocator.alloc(u8, n);
+        got := 0;
+        while got < n {
+            k, step := conn.read(*out[got], n - got);
+            if step != http.TlsStep.Done { return null; }
+            got += k;
+        }
+        out
+    }
+
+    readFrame :: (conn: http.TlsConn) -> ?Frame {
+        head := readExact(conn, 9) ?? { return null; };
+        length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+        payload := readExact(conn, length) ?? { return null; };
+        Frame{
+            kind = head[3],
+            flags = head[4],
+            stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+            payload = payload,
+        }
+    }
+
+    writeAll :: (conn: http.TlsConn, bytes: []u8) {
+        at := 0;
+        while at < bytes.len {
+            n, step := conn.write(*bytes[at], bytes.len - at);
+            if step != http.TlsStep.Done { return; }
+            at += n;
+        }
+    }
+
+    writeFrame :: (conn: http.TlsConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        writeAll(conn, head[..]);
+        writeAll(conn, payload);
+    }
+
+    windowUpdate :: (p: *TlsPeer, f: Frame) {
+        n := (f.payload[0].(i64) << 24) | (f.payload[1].(i64) << 16) | (f.payload[2].(i64) << 8) | f.payload[3].(i64);
+        if f.stream == 0 {
+            p.window += n;
+            p.log.write(format("  the client handed back {} bytes of the connection's window\n", n));
+        } else {
+            p.log.write(format("  the client handed back {} bytes of stream {}'s window\n", n, f.stream));
+        }
+    }
+
+    takeRequest :: (p: *TlsPeer, conn: http.TlsConn) -> ?i64 {
+        while true {
+            f := readFrame(conn) ?? { return null; };
+            if f.kind == 0x8 { windowUpdate(p, f); }
+            if f.kind == 0x1 {
+                p.log.write(format("  stream {}\n", f.stream));
+                return f.stream;
+            }
+        }
+        null
+    }
+
+    sendBody :: (p: *TlsPeer, conn: http.TlsConn, stream: i64, flags: i64) -> bool {
+        if p.window < BODY { p.log.write(format("  the connection's window is down to {} bytes\n", p.window)); }
+        while p.window < BODY {
+            f := readFrame(conn) ?? { return false; };
+            if f.kind == 0x8 { windowUpdate(p, f); }
+        }
+        body := context.allocator.alloc(u8, BODY);
+        for i in 0..BODY { body[i] = 'x'; }
+        writeFrame(conn, 0x0, flags, stream, body);
+        p.window -= BODY;
+        true
+    }
+
+    peerMain :: (arg: *void) -> *void abi(.c) {
+        p : *TlsPeer = arg;
+        push .{ allocator = p.arena } {
+            p.log = StringBuilder.init();
+            addr : socket.SockAddr = ---;
+            addrLen : u32 = 16;
+            fd := socket.accept(p.listener) catch -1;
+            conn := p.tls.accept(fd) ?? { c.close(fd); return null; };
+            defer { conn.close(); c.close(fd); }
+            if conn.handshake() != http.TlsStep.Done { p.log.write("handshake failed\n"); return null; }
+            if readExact(conn, PREFACE_LEN) == null { return null; }
+            writeFrame(conn, 0x4, 0, 0, .[]);
+
+            ok : [1]u8 = .[0x88];
+            served := true;
+            for i in 0..7 {
+                stream := takeRequest(p, conn) ?? { break; };
+                writeFrame(conn, 0x1, 0x4, stream, ok[..]);
+                if i == 5 {
+                    served = sendBody(p, conn, stream, 0) and sendBody(p, conn, stream, 0) and sendBody(p, conn, stream, 0x1);
+                } else {
+                    served = sendBody(p, conn, stream, 0x1);
+                }
+                if !served { break; }
+            }
+            if served {
+                while f := readFrame(conn) {
+                    if f.kind == 0x8 { windowUpdate(p, f); }
+                }
+                p.log.write("the client closed the connection\n");
+            } else {
+                p.log.write("the client left a body unsent\n");
+            }
+        }
+        null
+    }
+
+    @test("H2Conn returns connection window for every DATA frame including TooLarge streams") {
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(CERT, KEY, context.allocator);
+        defer ts.deinit();
+        ts.setAlpn(.["h2"]);
+        roots := try fs.readFile(CERT);
+        defer context.allocator.deallocBytes(roots.ptr);
+        h2 : tlsp.TlsClientConfig = .{};
+        try h2.setup(.ca{roots}, alpn = .["h2"]);
+        defer h2.deinit();
+
+        listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        try test.expect(listener >= 0, "listener");
+        defer c.close(listener);
+        addr, _ := socket.parseAddr("127.0.0.1", 0);
+        socket.bindTo(listener, *addr);
+        socket.listen(listener, 4);
+        port := socket.localPort(listener)?!;
+
+        peer := TlsPeer{ tls = *ts, listener = listener, arena = mem.Arena.init(context.allocator, 65536), log = StringBuilder.init() };
+        defer peer.arena.deinit();
+        t := try thread.Thread.spawn(peerMain, *peer);
+
+        conn := try http.H2Conn.open("127.0.0.1", port, .{ tls = *h2, tlsHost = HOST, ioTimeoutMs = 3000, maxResponseBytes = BODY });
+        for path in .["/one", "/two", "/three", "/four", "/five"] {
+            res := try conn.request(.{ authority = HOST, path = path });
+            defer res.deinit();
+            try test.expectEqual(res.status, 200);
+            try test.expectEqual(res.body.len, BODY);
+        }
+        r6, e6 := conn.request(.{ authority = HOST, path = "/six" });
+        if !e6 { r6.deinit(); }
+        try test.expect(e6 == .TooLarge, "/six raises TooLarge");
+        r7 := try conn.request(.{ authority = HOST, path = "/seven" });
+        defer r7.deinit();
+        try test.expectEqual(r7.status, 200);
+        try test.expectEqual(r7.body.len, BODY);
+        conn.close();
+
+        t.join();
+        expectedPeer := "  stream 1\n  stream 3\n  stream 5\n  the client handed back 48000 bytes of the connection's window\n  stream 7\n  stream 9\n  stream 11\n  the connection's window is down to 1535 bytes\n  the client handed back 48000 bytes of the connection's window\n  stream 13\n  the client handed back 48000 bytes of the connection's window\nthe client closed the connection\n";
+        try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+    }
+}
+
+h2PriorKnowledge :: scope {
+    peerMain :: (arg: *void) -> *void abi(.c) {
+        p : *Peer = arg;
+        push .{ allocator = p.arena } {
+            if !p.accept() { return null; }
+            r := p.request() ?? { return null; };
+            p.headers(r.stream, .[.{ name = ":status", value = "413" }], 0x1);
+            r = p.request() ?? { return null; };
+            p.headers(r.stream, .[.{ name = ":status", value = "200" }], 0);
+            p.write(0x0, 0x1, r.stream, "small");
+            p.close();
+        }
+        null
+    }
+
+    @test("cleartext H2Conn speaks HTTP/2 by prior knowledge and resets early-answered upload") {
+        peer := Peer.open();
+        defer peer.deinit();
+        t := try thread.Thread.spawn(peerMain, *peer);
+
+        conn := try http.H2Conn.open("127.0.0.1", socket.localPort(peer.listener)?!, .{ ioTimeoutMs = 3000 });
+        big := context.allocator.alloc(u8, 100000);
+        defer context.allocator.free(big);
+        for i in 0..big.len { big[i] = 'x'; }
+
+        r1 := try conn.request(.{ method = "PUT", authority = "peer.test", path = "/big", body = big });
+        defer r1.deinit();
+        try test.expectEqual(r1.status, 413);
+        try test.expectEqual(r1.body.len, 0);
+
+        r2 := try conn.request(.{ authority = "peer.test", path = "/small" });
+        defer r2.deinit();
+        try test.expectEqual(r2.status, 200);
+        try test.expectEqual(r2.body.len, 5);
+        conn.close();
+
+        t.join();
+        expectedPeer := "preface PRI\nstream 1: :method=PUT :scheme=http :authority=peer.test :path=/big\n  the client reset stream 1 with the code 8\nstream 3: :method=GET :scheme=http :authority=peer.test :path=/small\nthe client closed the connection\n";
+        try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+    }
+}
+
+h2CoalesceWrites :: scope {
+    KINDS :: .["DATA", "HEADERS", "PRIORITY", "RST_STREAM", "SETTINGS", "PUSH_PROMISE", "PING", "GOAWAY", "WINDOW_UPDATE", "CONTINUATION"];
+
+    pair :: () -> [2]i32 {
+        fds : [2]i32 = .[-1, -1];
+        socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
+        socket.setNonblocking(fds[0]);
+        socket.setNonblocking(fds[1]);
+        fds
+    }
+
+    nextDatagram :: (fd: i32, buf: []u8) -> []u8 {
+        while true {
+            n := c.read(fd, buf.ptr, buf.len);
+            if n > 0 { return buf[0 .. n]; }
+            context.io.waitFd(fd, .read, null) catch { return buf[0 .. 0]; };
+        }
+        buf[0 .. 0]
+    }
+
+        recordWrite :: (out: *StringBuilder, n: i64, bytes: []u8) -> i64 {
+        out.write("  write ");
+        nb : [16]u8 = ---;
+        nfw := FixedWriter.init(nb[..]);
+        writeInt(nfw, n);
+        out.write(nb[..nfw.len]);
+        out.write(":");
+        at := 0;
+        if bytes.len >= http.H2_PREFACE.len and bytes[0 .. 3] == "PRI" {
+            out.write(" preface");
+            at = http.H2_PREFACE.len;
+        }
+        ended := 0;
+        while at + 9 <= bytes.len {
+            length := http.h2Length(bytes[at ..]);
+            kind := bytes[at + 3].(i64);
+            flags := bytes[at + 4].(i64);
+            stream := http.h2U32(bytes, at + 5);
+            out.write(" ");
+            out.write(KINDS[kind]);
+            if stream != 0 {
+                out.write(" ");
+                sb : [16]u8 = ---;
+                sfw := FixedWriter.init(sb[..]);
+                writeInt(sfw, stream);
+                out.write(sb[..sfw.len]);
+            }
+            if kind == http.H2_SETTINGS and (flags & http.H2_FLAG_ACK) != 0 { out.write(" ack"); }
+            if (kind == http.H2_DATA or kind == http.H2_HEADERS) and (flags & http.H2_FLAG_END_STREAM) != 0 { ended += 1; }
+            at += 9 + length;
+        }
+        out.write("\n");
+        ended
+    }
+
+    takeWrites :: (out: *StringBuilder, fd: i32) {
+        buf : [4096]u8 = ---;
+        ended := 0;
+        writes := 0;
+        while ended < 3 {
+            bytes := nextDatagram(fd, buf[..]);
+            writes += 1;
+            ended += recordWrite(out, writes, bytes);
+        }
+    }
+
+    putFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head := http.h2FrameHead(payload.len, kind, flags, stream);
+        http.h2Put(out, head[..]);
+        http.h2Put(out, payload);
+    }
+
+    Call :: struct {
+        conn: *http.H2Conn;
+        path: string;
+        status: i64 = 0;
+    }
+
+    call :: (arg: *void) {
+        cl : *Call = arg;
+        s := cl.conn.start(.{ method = "POST", authority = "peer", path = cl.path }, true) catch { return; };
+        defer s.close();
+        s.send("ping", true) catch { return; };
+        part := s.next() catch { return; };
+        match part {
+            case .head: |head| { cl.status = head.status; }
+            else: {}
+        }
+    }
+
+    ClientPeerCtx :: struct {
+        fd: i32;
+        log: *StringBuilder;
+    }
+
+    clientPeer :: (arg: *void) {
+        p : *ClientPeerCtx = arg;
+        takeWrites(p.log, p.fd);
+        out : List(u8) = .{};
+        defer out.deinit();
+        status : [1]u8 = .[0x88];
+        for id in .[1, 3, 5] { putFrame(*out, http.H2_HEADERS, http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM, id, status[..]); }
+        socket.writeNb(p.fd, out.items.ptr, out.len) catch { return; };
+    }
+
+    answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := req; _ := ctx;
+        resp.body = "pong";
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) { _ := ctx; _ := slot; _ := gen; }
+
+    ServerPeer :: struct {
+        fd: i32;
+        conn: *H2ServerConn;
+        log: *StringBuilder;
+    }
+
+    serverPeer :: (arg: *void) {
+        p : *ServerPeer = arg;
+        out : List(u8) = .{};
+        defer out.deinit();
+        http.h2Put(*out, http.H2_PREFACE);
+        putFrame(*out, http.H2_SETTINGS, 0, 0, .[]);
+        block : [9]u8 = .[0x82, 0x86, 0x84, 0x01, 0x04, 'p', 'e', 'e', 'r'];
+        for id in .[1, 3, 5] { putFrame(*out, http.H2_HEADERS, http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM, id, block[..]); }
+        socket.writeNb(p.fd, out.items.ptr, out.len) catch { return; };
+        takeWrites(p.log, p.fd);
+        p.conn.stop();
+        p.conn.kick();
+    }
+
+    @test("HTTP/2 client and server coalesce frames of multiple ready streams into one write, and a lone stream writes at once") {
+        logArena := mem.Arena.init(context.allocator, 8192);
+        defer logArena.deinit();
+        clientLog := StringBuilder.init();
+        serverLog := StringBuilder.init();
+
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
+            fds := pair();
+            h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
+            h.inbuf.ensureCapacity(9 + http.H2_DEFAULT_FRAME_SIZE);
+            http.h2Put(*h.outbuf, http.H2_PREFACE);
+            h.queueFrame(http.H2_SETTINGS, 0, 0, .[]);
+            cp := ClientPeerCtx{ fd = fds[1], log = *clientLog };
+            calls : [3]Call = .[.{ conn = *h, path = "/one" }, .{ conn = *h, path = "/two" }, .{ conn = *h, path = "/three" }];
+            push .{ allocator = logArena } {
+                // clientPeer logs into logArena, while H2Conn uses h.a (context.allocator outside)
+            }
+            // Run under outer allocator so H2Conn leaks are still caught; free logArena separately.
+            pg.async(||_{ a = *cp } { clientPeer(a); });
+            for i in 0..3 { pg.async(||_{ a = *calls[i] } { call(a); }); }
+            pg.await() catch {};
+            h.close();
+            c.close(fds[1]);
+            for i in 0..3 { try test.expectEqual(calls[i].status, 200); }
+
+            sfds := pair();
+            opts := H2ServeOpts{
+                handler = answer, appCtx = 0, maxStreams = 100, idleTimeoutMs = 0, writeTimeoutMs = 0,
+                streamBody = false, maxBody = 1024, maxHeaderBlock = 16384, serverName = "",
+                ended = ended, endedCtx = 0, slot = 0, gen = 0,
+            };
+            conn := H2ServerConn.open(context.allocator, sfds[0], null, opts, "");
+            peer := ServerPeer{ fd = sfds[1], conn = conn, log = *serverLog };
+            pg.async(||_{ a = conn } { h2ServeConn(a); });
+            pg.async(||_{ a = *peer } { serverPeer(a); });
+            pg.await() catch {};
+            c.close(sfds[1]);
+        }
+
+        // Verify coalesced frames and free builders.
+        cStr := clientLog.finish();
+        defer mem.free(context.allocator, cStr);
+        sStr := serverLog.finish();
+        defer mem.free(context.allocator, sStr);
+        try test.expectEqual(cStr, "  write 1: preface SETTINGS HEADERS 1 DATA 1\n  write 2: HEADERS 3 DATA 3 HEADERS 5 DATA 5\n");
+        try test.expectEqual(sStr, "  write 1: SETTINGS\n  write 2: SETTINGS ack HEADERS 1 DATA 1 HEADERS 3 DATA 3 HEADERS 5 DATA 5\n");
+    }
+}
+
+h2StopBeforeWrite :: scope {
+    KINDS :: .["DATA", "HEADERS", "PRIORITY", "RST_STREAM", "SETTINGS", "PUSH_PROMISE", "PING", "GOAWAY", "WINDOW_UPDATE", "CONTINUATION"];
+
+    putFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head := http.h2FrameHead(payload.len, kind, flags, stream);
+        http.h2Put(out, head[..]);
+        http.h2Put(out, payload);
+    }
+
+    stopAndAnswer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := req;
+        conn : *H2ServerConn = @reinterpret(*H2ServerConn, ctx);
+        conn.stop();
+        conn.kick();
+        resp.body = "pong";
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) { _ := ctx; _ := slot; _ := gen; }
+
+    request :: (arg: *void) {
+        fd := arg.(*i32).*;
+        out : List(u8) = .{};
+        defer out.deinit();
+        http.h2Put(*out, http.H2_PREFACE);
+        putFrame(*out, http.H2_SETTINGS, 0, 0, .[]);
+        block : [9]u8 = .[0x82, 0x86, 0x84, 0x01, 0x04, 'p', 'e', 'e', 'r'];
+        putFrame(*out, http.H2_HEADERS, http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM, 1, block[..]);
+        socket.writeNb(fd, out.items.ptr, out.len) catch { return; };
+    }
+
+    @test("H2ServerConn stopped while handlers run ends before writing answers") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        writes := 0;
+        firstKind : i64 = -1;
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
+            fds : [2]i32 = .[-1, -1];
+            socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
+            socket.setNonblocking(fds[0]);
+            socket.setNonblocking(fds[1]);
+            opts := H2ServeOpts{
+                handler = stopAndAnswer, appCtx = 0, maxStreams = 100, idleTimeoutMs = 100, writeTimeoutMs = 0,
+                streamBody = false, maxBody = 1024, maxHeaderBlock = 16384, serverName = "",
+                ended = ended, endedCtx = 0, slot = 0, gen = 0,
+            };
+            conn := H2ServerConn.open(context.allocator, fds[0], null, opts, "");
+            conn.opts.appCtx = @reinterpret(usize, conn);
+            peerFd := fds[1];
+            pg.async(||_{ a = conn } { h2ServeConn(a); });
+            pg.async(||_{ a = *peerFd } { request(a); });
+            pg.await() catch {};
+            buf : [4096]u8 = ---;
+            while true {
+                n := c.read(fds[1], *buf[0], buf.len);
+                if n <= 0 { break; }
+                writes += 1;
+                if writes == 1 and n >= 9 { firstKind = buf[3].(i64); }
+            }
+            c.close(fds[1]);
+        }
+        try test.expectEqual(writes, 1);
+        try test.expectEqual(firstKind, http.H2_SETTINGS);
+    }
+}
+
+h2DeadlineWindow :: scope {
+    FRAMES :: 400;
+    PAYLOAD :: 100;
+    TAKEN :: 320;
+
+    serve :: (arg: *void) -> *void abi(.c) {
+        p : *Peer = arg;
+        push .{ allocator = p.arena } {
+            if !p.accept() { return null; }
+            one := p.request() ?? { return null; };
+            if p.request() == null { return null; }
+            p.headers(one.stream, .[.{ name = ":status", value = "200" }], 0);
+            payload := context.allocator.alloc(u8, PAYLOAD);
+            c.memset(payload.ptr, 'x', PAYLOAD);
+            for i in 0..FRAMES {
+                p.write(0x0, if i == FRAMES - 1 then 0x1 else 0, one.stream, payload);
+            }
+            p.close();
+        }
+        null
+    }
+
+    @test("stream past its deadline dispatches buffered frames to sibling stream and sends WINDOW_UPDATE") {
+        peer := Peer.open();
+        defer peer.deinit();
+        t := try thread.Thread.spawn(serve, *peer);
+
+        port := socket.localPort(peer.listener)?!;
+        conn := try http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 3000 });
+        one := try conn.start(.{ authority = "peer", path = "/one" });
+        three := try conn.start(.{ authority = "peer", path = "/three" }, deadline = time.monoNs() + 100 * 1000000);
+        io.sleep(io.untilNs(time.monoNs() + 200 * 1000000)) catch {};
+
+        got := 0;
+        frames := 0;
+        ended := false;
+        while !ended and frames < TAKEN {
+            part := try one.next();
+            match part {
+                case .data: |d| {
+                    got += d.bytes.len;
+                    ended = d.end;
+                    frames += 1;
+                }
+                else: {}
+            }
+        }
+        _, late := three.next();
+        try test.expect(late == .Deadline, "stream 3 past deadline raises Deadline");
+
+        while !ended {
+            part := try one.next();
+            match part {
+                case .data: |d| {
+                    got += d.bytes.len;
+                    ended = d.end;
+                }
+                else: {}
+            }
+        }
+        try test.expectEqual(got, FRAMES * PAYLOAD);
+        three.close();
+        one.close();
+        conn.close();
+
+        t.join();
+        expectedPeer := "preface PRI\nstream 1: :method=GET :scheme=http :authority=peer :path=/one\nstream 3: :method=GET :scheme=http :authority=peer :path=/three\n  the client reset stream 3 with the code 8\nthe client closed the connection\n";
+        try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+    }
+}
+
+h2WriteDeadline :: scope {
+    KINDS :: .["DATA", "HEADERS", "PRIORITY", "RST_STREAM", "SETTINGS", "PUSH_PROMISE", "PING", "GOAWAY", "WINDOW_UPDATE", "CONTINUATION"];
+
+    Call :: struct {
+        conn: *http.H2Conn;
+        deadline: i64;
+        sendDeadline: bool = false;
+    }
+
+    call :: (arg: *void) {
+        cl : *Call = arg;
+        cl.deadline = time.monoNs() + 100000000;
+        s := cl.conn.start(.{ method = "POST", authority = "peer", path = "/" }, true, cl.deadline) catch { return; };
+        defer s.close();
+        s.send("ping", true) catch |e| {
+            if e == .Deadline { cl.sendDeadline = true; }
+            return;
+        };
+        s.next() catch { return; };
+    }
+
+    busy :: (arg: *void) {
+        cl : *Call = arg;
+        while time.monoNs() <= cl.deadline {}
+    }
+
+    @test("H2 write whose deadline passes while sibling fibers run writes nothing and raises Deadline") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        cl := Call{ conn = null, deadline = 0 };
+        writes := 0;
+        frameSummary := StringBuilder.init();
+
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
+            fds : [2]i32 = .[-1, -1];
+            socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
+            socket.setNonblocking(fds[0]);
+            socket.setNonblocking(fds[1]);
+            h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
+            http.h2Put(*h.outbuf, http.H2_PREFACE);
+            h.queueFrame(http.H2_SETTINGS, 0, 0, .[]);
+            // A write yields to the sibling fibers where another stream is
+            // open.
+            other := h.start(.{ method = "POST", authority = "peer", path = "/other" }, true) catch { @panic("no stream"); };
+            cl.conn = *h;
+            pg.async(||_{ a = *cl } { call(a); });
+            pg.async(||_{ a = *cl } { busy(a); });
+            pg.await() catch {};
+            buf : [4096]u8 = ---;
+            while true {
+                n := c.read(fds[1], *buf[0], buf.len);
+                if n <= 0 { break; }
+                writes += 1;
+                bytes := buf[0 .. n];
+                at := 0;
+                if bytes.len >= http.H2_PREFACE.len and bytes[0 .. 3] == "PRI" {
+                    frameSummary.write("preface");
+                    at = http.H2_PREFACE.len;
+                }
+                while at + 9 <= bytes.len {
+                    length := http.h2Length(bytes[at ..]);
+                    stream := http.h2U32(bytes, at + 5);
+                    frameSummary.write(" ");
+                    frameSummary.write(KINDS[bytes[at + 3].(i64)]);
+                    if stream != 0 {
+                        frameSummary.write(" ");
+                        numBuf : [16]u8 = ---;
+                        fw := FixedWriter.init(numBuf[..]);
+                        writeInt(fw, stream);
+                        frameSummary.write(numBuf[..fw.len]);
+                    }
+                    at += 9 + length;
+                }
+            }
+            other.close();
+            h.close();
+            c.close(fds[1]);
+        }
+
+        summaryStr := frameSummary.finish();
+        defer mem.free(context.allocator, summaryStr);
+        try test.expect(cl.sendDeadline, "send raised H2Err.Deadline");
+        try test.expectEqual(writes, 1);
+        try test.expectEqual(summaryStr, "preface SETTINGS HEADERS 1 HEADERS 3 DATA 3 RST_STREAM 3");
+    }
+}
+
+inline if @host.os == .macos {
+    h2PartIsolation :: scope {
+        FRAME :: 16384;
+        BODY :: 8 * 1024 * 1024;
+
+        sendData :: (p: *Peer, stream: i64, byte: u8, flags: i64) {
+            payload := context.allocator.alloc(u8, FRAME);
+            c.memset(payload.ptr, byte, FRAME);
+            p.write(0x0, flags, stream, payload);
+        }
+
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                a := p.request() ?? { return null; };
+                cc := p.request() ?? { return null; };
+                p.headers(a.stream, .[.{ name = ":status", value = "200" }], 0);
+                p.headers(cc.stream, .[.{ name = ":status", value = "200" }], 0);
+                sendData(p, cc.stream, 'c', 0);
+                sendData(p, a.stream, 'a', 0);
+                io.sleep(io.ms(500)) catch {};
+                sendData(p, a.stream, 'a', 0);
+                io.sleep(io.ms(100)) catch {};
+                sendData(p, cc.stream, 'c', 0x1);
+                io.sleep(io.ms(100)) catch {};
+                p.write(0x0, 0x1, a.stream, .[]);
+                p.close();
+            }
+            null
+        }
+
+        recordPart :: (out: *StringBuilder, name: string, part: http.H2Part) {
+            match part {
+                case .head: |h| { out.write(format("{}: the head, status {}\n", name, h.status)); }
+                case .data: |d| {
+                    if d.bytes.len == 0 {
+                        out.write(format("{}: the end\n", name));
+                        return;
+                    }
+                    for b in d.bytes {
+                        if b != d.bytes[0] {
+                            out.write(format("{}: {} bytes, not all one byte\n", name, d.bytes.len));
+                            return;
+                        }
+                    }
+                    out.write(format("{}: {} bytes of {}{}\n", name, d.bytes.len, string{ ptr = d.bytes.ptr, len = 1 }, if d.end then ", the end" else ""));
+                }
+                case .trailers: { out.write(format("{}: the trailers\n", name)); }
+            }
+        }
+
+        recordAll :: (out: *StringBuilder, name: string, s: *http.H2Stream) -> !http.H2Err {
+            while true {
+                part := try s.next();
+                recordPart(out, name, part);
+                match part {
+                    case .data: |d| { if d.end { return; } }
+                    else: {}
+                }
+            }
+        }
+
+        @test("H2Part holds its own stream bytes after another stream reads while socket is full") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            port := socket.localPort(peer.listener)?!;
+            conn := try http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 5000 });
+            pconn := *conn;
+
+            logArena := mem.Arena.init(context.allocator, 8192);
+            defer logArena.deinit();
+            out := StringBuilder.init(logArena);
+            pout := *out;
+            pLogArena := *logArena;
+
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                g : io.Group = .{};
+                pg := *g;
+                pg.async(||_{ pconn, pout, pLogArena } {
+                    a := pconn.start(.{ authority = "peer", path = "/a" }) catch { return; };
+                    defer a.close();
+                    cs := pconn.start(.{ authority = "peer", path = "/c" }) catch { return; };
+                    defer cs.close();
+                    for _ in 0..2 {
+                        part := a.next() catch { return; };
+                        push .{ allocator = pLogArena.* } { recordPart(pout, "a", part); }
+                    }
+                    sender := io.async(||_{ pconn } -> (i64, !http.H2Err) {
+                        b := try pconn.start(.{ method = "POST", authority = "peer", path = "/b" }, more = true);
+                        defer b.close();
+                        body := context.allocator.alloc(u8, BODY);
+                        defer context.allocator.free(body);
+                        c.memset(body.ptr, 'b', BODY);
+                        try b.send(body, false);
+                        BODY
+                    });
+                    io.sleep(io.ms(300)) catch {};
+                    _, se := sender.cancel();
+                    push .{ allocator = pLogArena.* } { pout.write(format("the sender: {}\n", se)); }
+                    reader := io.async(||_{ cs, pout, pLogArena } -> (i64, !http.H2Err) {
+                        while true {
+                            part := try cs.next();
+                            push .{ allocator = pLogArena.* } { recordPart(pout, "c", part); }
+                            match part {
+                                case .data: |d| { if d.end { return 0; } }
+                                else: {}
+                            }
+                        }
+                        0
+                    });
+                    while true {
+                        part := a.next() catch { break; };
+                        push .{ allocator = pLogArena.* } { recordPart(pout, "a", part); }
+                        match part {
+                            case .data: |d| { if d.end { break; } }
+                            else: {}
+                        }
+                    }
+                    _, re := reader.await();
+                    _ := re;
+                });
+                pg.await() catch {};
+            }
+            conn.close();
+            t.join();
+
+            expected := "a: the head, status 200\na: 16384 bytes of a\nthe sender: H2Err.Canceled\nc: the head, status 200\nc: 16384 bytes of c\na: 16384 bytes of a\nc: 16384 bytes of c, the end\na: the end\n";
+            try test.expectEqual(string{ ptr = out.bytes.ptr, len = out.bytes.len }, expected);
+            expectedPeer := "preface PRI\nstream 1: :method=GET :scheme=http :authority=peer :path=/a\nstream 3: :method=GET :scheme=http :authority=peer :path=/c\nthe client closed the connection\n";
+            try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+        }
+    }
+
+    h2ResetSameTurn :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                a := p.request() ?? { return null; };
+                p.headers(a.stream, .[.{ name = ":status", value = "200" }], 0);
+                io.sleep(io.ms(100)) catch {};
+                head : [5]u8 = .[0, 0x40, 0, 0x0, 0];
+                socket.sendNoSigpipe(p.fd, *head[0], 5);
+                p.close();
+            }
+            null
+        }
+
+        @test("stream reset by sibling fiber ends read in same loop turn when socket becomes ready") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            port := socket.localPort(peer.listener)?!;
+            conn := try http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 2000 });
+            pconn := *conn;
+
+            gotStatus : i64 = 0;
+            resetCode : i64 = -1;
+            pStatus := *gotStatus;
+            pReset := *resetCode;
+
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                g : io.Group = .{};
+                pg := *g;
+                pg.async(||_{ pconn, pStatus, pReset } {
+                    a := pconn.start(.{ authority = "peer", path = "/a" }) catch { return; };
+                    defer a.close();
+                    head := a.next() catch { return; };
+                    match head {
+                        case .head: |h| { pStatus.* = h.status; }
+                        else: {}
+                    }
+                    resetter := io.async(||_{ a } -> (i64, !IoErr) {
+                        try io.sleep(io.ms(100));
+                        a.cancel();
+                        0
+                    });
+                    busy := io.async(|| -> (i64, !IoErr) {
+                        try io.sleep(io.ms(50));
+                        end := time.monoNs() + 200 * 1000000;
+                        while time.monoNs() < end {}
+                        0
+                    });
+                    _, e := a.next();
+                    if e == http.H2Err.Reset { pReset.* = @errorPayload(e, http.H2Err.Reset).(i64); }
+                    _, re := resetter.await();
+                    _ := re;
+                    _, be := busy.await();
+                    _ := be;
+                });
+                pg.await() catch {};
+            }
+            conn.close();
+            t.join();
+
+            try test.expectEqual(gotStatus, 200);
+            try test.expectEqual(resetCode, 8);
+            expectedPeer := "preface PRI\nstream 1: :method=GET :scheme=http :authority=peer :path=/a\n  the client reset stream 1 with the code 8\nthe client closed the connection\n";
+            try test.expectEqual(string{ ptr = peer.log.bytes.ptr, len = peer.log.bytes.len }, expectedPeer);
+        }
+    }
+}
+
+h2CloseTwice :: scope {
+    @test("an H2 stream closed twice leaves the other streams of its connection open") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            fds : [2]i32 = .[-1, -1];
+            socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]);
+            socket.setNonblocking(fds[0]);
+            socket.setNonblocking(fds[1]);
+            h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
+            a := h.start(.{ method = "POST", authority = "peer", path = "/a" }, true) catch { @panic("no stream a"); };
+            b := h.start(.{ method = "POST", authority = "peer", path = "/b" }, true) catch { @panic("no stream b"); };
+            bid := b.id;
+            a.close();
+            a.close();
+            open := h.streams.len;
+            found := h.find(bid) == b;
+            b.close();
+            h.close();
+            c.close(fds[1]);
+            try test.expectEqual(open, 1);
+            try test.expect(found, "the other stream is in the table");
+        }
+    }
+}

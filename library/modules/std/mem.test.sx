@@ -1,0 +1,135 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+
+Pair :: struct { a: i32; b: i32; }
+
+@test("copy, fill, compare, and swap match between runtime and comptime", stage = .both) {
+    // copy & equal (bytes + ints + floats + structs)
+    src : [6]u8 = .[1, 2, 3, 4, 5, 6];
+    dst : [8]u8 = @default;
+    n := mem.copy(dst[1..], src[..]);
+    try test.expect(n == 6);
+    try test.expect(dst[0] == 0 and dst[1] == 1 and dst[6] == 6 and dst[7] == 0);
+    try test.expect(mem.equal(dst[1..7], src[..]));
+    try test.expect(!mem.equal(dst[0..6], src[..]));
+
+    // Overlap-safe move (both directions)
+    buf : [6]i32 = .[10, 20, 30, 40, 50, 60];
+    moved1 := mem.move(buf[2..6], buf[0..4]);
+    try test.expect(moved1 == 4);
+    want1 : [6]i32 = .[10, 20, 10, 20, 30, 40];
+    try test.expect(mem.equal(buf[..], want1[..]));
+
+    moved2 := mem.move(buf[0..4], buf[2..6]);
+    try test.expect(moved2 == 4);
+    want2 : [6]i32 = .[10, 20, 30, 40, 30, 40];
+    try test.expect(mem.equal(buf[..], want2[..]));
+
+    // fill, zero, zeroValue
+    bytes : [5]u8 = @default;
+    mem.fill(bytes[..], 0xAB.(u8));
+    try test.expect(bytes[0] == 0xAB and bytes[4] == 0xAB);
+    mem.zero(bytes[1..4]);
+    try test.expect(bytes[0] == 0xAB and bytes[1] == 0 and bytes[3] == 0 and bytes[4] == 0xAB);
+
+    ints : [4]i64 = @default;
+    mem.fill(ints[..], 77);
+    try test.expect(ints[0] == 77 and ints[3] == 77);
+    mem.zero(ints[..]);
+    try test.expect(ints[0] == 0 and ints[3] == 0);
+
+    pair := Pair{ a = 9, b = 11 };
+    mem.zeroValue(*pair);
+    try test.expect(pair.a == 0 and pair.b == 0);
+
+    // Float slice equality handles -0.0 == +0.0 and NaN != NaN properly
+    fa : [2]f64 = .[0.0, 1.5];
+    fb : [2]f64 = .[-0.0, 1.5];
+    try test.expect(mem.equal(fa[..], fb[..]));
+    nan := 0.0 / 0.0;
+    fn1 : [1]f64 = .[nan];
+    try test.expect(!mem.equal(fn1[..], fn1[..]));
+
+    // Struct slice equality
+    pa : [2]Pair = .[.{ a = 1, b = 2 }, .{ a = 3, b = 4 }];
+    pb : [2]Pair = .[.{ a = 1, b = 2 }, .{ a = 3, b = 4 }];
+    try test.expect(mem.equal(pa[..], pb[..]));
+
+    // swap
+    x := 100;
+    y := 200;
+    mem.swap(*x, *y);
+    try test.expect(x == 200 and y == 100);
+
+    // Alignment helpers (signed & unsigned)
+    try test.expect(mem.alignUp(0, 8) == 0);
+    try test.expect(mem.alignUp(1, 8) == 8);
+    try test.expect(mem.alignUp(8, 8) == 8);
+    try test.expect(mem.alignUp(9, 8) == 16);
+    try test.expect(mem.alignUp(13.(usize), 16.(usize)) == 16.(usize));
+    try test.expect(mem.alignDown(15, 8) == 8);
+    try test.expect(mem.alignDown(16, 8) == 16);
+    try test.expect(mem.isAligned(0, 8) and mem.isAligned(24, 8) and !mem.isAligned(25, 8));
+
+    // Volatile wrapper & free functions
+    reg := mem.Volatile(i32).init(41);
+    v := reg.load();
+    reg.store(v + 1);
+    try test.expect(reg.load() == 42);
+    slot : i64 = 10;
+    mem.volatileStore(*slot, mem.volatileLoad(*slot) + 5);
+    try test.expect(mem.volatileLoad(*slot) == 15);
+}
+
+fallbackAlloc : Allocator = cAllocator;
+
+@test("the C allocator is the one mem names and allocates through an Allocator value") {
+    try test.expect(*cAllocator == *mem.cAllocator);
+    p := fallbackAlloc.allocBytes(16);
+    try test.expect(p != null);
+    fallbackAlloc.deallocBytes(p);
+}
+
+@test("std.sx spreads mem so its functions dot-call on an Allocator") {
+    p := context.allocator.create(i64);
+    p.* = 7;
+    try test.expectEqual(p.*, 7);
+    context.allocator.free(p);
+}
+
+@test("std.sx spreads mem so a static method head on GPA resolves bare") {
+    gpa := GPA.init();
+    values := alloc(gpa, i64, 1);
+    values[0] = 7;
+    try test.expectEqual(values[0], 7);
+    free(gpa, values);
+}
+
+TrackWork :: struct {
+    alloc: Allocator;
+    done: i64 = 0;
+}
+
+trackWorker :: (arg: *void) -> *void abi(.c) {
+    w : *TrackWork = arg.(*TrackWork);
+    push .{ allocator = w.alloc } {
+        for i in 0..20000 {
+            p := context.allocator.allocBytes(32);
+            context.allocator.deallocBytes(p);
+            w.done += 1;
+        }
+    }
+    return null;
+}
+
+@test("four threads allocate through the allocator of a test at the same time") {
+    work : [4]TrackWork = ---;
+    threads : [4]thread.Thread = ---;
+    for i in 0..4 { work[i] = .{ alloc = context.allocator }; }
+    for i in 0..4 { threads[i] = try thread.Thread.spawn(trackWorker, *work[i]); }
+    for i in 0..4 { threads[i].join(); }
+    total := 0;
+    for i in 0..4 { total += work[i].done; }
+    try test.expectEqual(total, 80000);
+    if t := test.state.activeTracker { try test.expect(t.allocCount.load(.relaxed) >= 80000); }
+}

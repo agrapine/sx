@@ -229,7 +229,7 @@ test "protocols: registerParamImpl flags a same-file duplicate impl" {
 
 // ── Planning (lookup-only; emission stays in Lowering) ───────────────
 
-test "protocols: protocolMethodInfos lists the methods to materialize thunks for" {
+test "protocols: protocolMethodInfos lists the methods of a protocol" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -242,7 +242,6 @@ test "protocols: protocolMethodInfos lists the methods to materialize thunks for
     const pd = ast.ProtocolDecl{ .name = "Drawable", .methods = &methods };
     l.registerProtocolDecl(&pd);
 
-    // The registry knows exactly which methods getOrCreateThunks must thunk.
     const infos = pr.protocolMethodInfos(null, "Drawable").?;
     try std.testing.expectEqual(@as(usize, 2), infos.len);
     try std.testing.expectEqualStrings("draw", infos[0].name);
