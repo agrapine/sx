@@ -1,0 +1,251 @@
+// What the user picks in the file picker and in the photo picker, and what a
+// drag from another app drops on the view, reach a UIKit app as
+// `PlatformEvent.picked` and `PlatformEvent.drop`. The UIKit host runs here
+// on macOS. The file picker hands the shell's delegate copies of the files,
+// which the delegate gives to `queuePickedFiles`. The photo picker hands it
+// PHPickerResults, and the drop interaction a UIDropSession of UIDragItems:
+// the host loads their item providers on the providers' queues, copies each
+// file before the provider deletes it, and sends the event on the main queue
+// once all loaded. Stand-ins answer for the results, the session and its
+// items, which have no public constructor. The item providers are real.
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/uikit.sx";
+
+CFRunLoopRunInMode :: (mode: *void, seconds: f64, returnAfterSourceHandled: u8) -> i32 extern;
+kCFRunLoopDefaultMode : *void extern;
+
+ItemSource :: @ObjcClass("NSItemProvider", extends = NSObject) extern {
+    alloc :: () -> *ItemSource;
+    initWithObject :: (self: *Self, object: *void) -> *NSItemProvider;
+    // Nil for a file that is not there.
+    initWithContentsOfURL :: (self: *Self, url: *NSURL) -> ?*NSItemProvider;
+    setSuggestedName :: (self: *Self, name: *NSString);
+}
+
+Remover :: @ObjcClass("NSFileManager", extends = NSObject) extern {
+    defaultManager :: () -> *Remover;
+    removeItemAtPath_error :: (self: *Self, path: *NSString, failure: ?*void) -> BOOL;
+}
+
+SxPhotoResult :: @ObjcClass("SxPhotoResult", extends = NSObject) export {
+    held: *NSItemProvider;
+
+    alloc :: () -> *SxPhotoResult;
+    init  :: (self: *SxPhotoResult) -> *SxPhotoResult;
+
+    itemProvider :: (self: *Self) -> *NSItemProvider { self.held }
+}
+
+SxDragItem :: @ObjcClass("SxDragItem", extends = NSObject) export {
+    held: *NSItemProvider;
+
+    alloc :: () -> *SxDragItem;
+    init  :: (self: *SxDragItem) -> *SxDragItem;
+
+    itemProvider :: (self: *Self) -> *NSItemProvider { self.held }
+}
+
+SxDropSession :: @ObjcClass("SxDropSession", extends = NSObject) export {
+    held: *NSArray;
+    x: f64;
+    y: f64;
+
+    alloc :: () -> *SxDropSession;
+    init  :: (self: *SxDropSession) -> *SxDropSession;
+
+    items :: (self: *Self) -> *NSArray { self.held }
+    locationInView :: (self: *Self, view: *void) -> CGPoint { CGPoint{ x = self.x, y = self.y } }
+}
+
+gPlat : *UIKitPlatform = null;
+gDir : string = "";
+
+// A file of the example's own, with `text` in it.
+source :: (name: string, text: string) -> string {
+    path := concat(gDir, concat("/", name));
+    fs.writeFile(path, text) catch { print("could not write {}\n", path); };
+    path
+}
+
+// A provider of the file at `path`, whose source names it `name`.
+fileProvider :: (path: string, name: string) -> *NSItemProvider {
+    p := ItemSource.alloc().initWithContentsOfURL(NSURL.fileURLWithPath(nsstring(path)))?!;
+    p.(*void).(*ItemSource).setSuggestedName(nsstring(name));
+    p
+}
+
+// Where the host copies a loaded file: the temporary directory's `sx-items`.
+copies :: () -> string => concat(NSTemporaryDirectory().stringByAppendingPathComponent(nsstring("sx-items")).UTF8String()[0..], "/");
+
+describe :: (f: FileItem, origin: string) {
+    text := fs.readFile(f.path) catch "";
+    defer context.allocator.free(text);
+    under := copies();
+    defer context.allocator.free(under);
+    place := if f.path == origin then "where the picker put it" else if slice.startsWith(f.path, under) then "a copy the host made" else f.path;
+    print("\n    {} ({}), {}, holds \"{}\"", f.name, f.type, place, text);
+}
+
+// The copy goes with the directory the host made for it.
+discard :: (f: FileItem) {
+    end := f.path.len - f.name.len - 1;
+    Remover.defaultManager().removeItemAtPath_error(nsstring(f.path[0..end]), null);
+}
+
+// Lets the main run loop run, which the loads come back on, until the host
+// queued an event or ten seconds pass.
+waitForEvent :: () {
+    for 0..1000 {
+        if gPlat.events.len > 0 { return; }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0);
+    }
+}
+
+gOrigins : []string = .[];
+
+frame :: () {
+    print("  the frame reads");
+    read := false;
+    for e in gPlat.pollEvents() {
+        match e {
+            case .picked: |files| {
+                print(" .picked with {} files", files.len);
+                for f, i in files, 0.. {
+                    describe(f, gOrigins[i]);
+                    if f.path != gOrigins[i] { discard(f); }
+                }
+                read = true;
+            }
+            case .dropOver: |at| {
+                print(" .dropOver at {},{}", at.x.(i64), at.y.(i64));
+                read = true;
+            }
+            case .dropExit: {
+                print(" .dropExit");
+                read = true;
+            }
+            case .drop: |d| {
+                print(" .drop at {},{} with {} items", d.at.x.(i64), d.at.y.(i64), d.items.len);
+                for item in d.items {
+                    match item {
+                        case .text: |t| print("\n    text \"{}\"", t);
+                        case .url: |u| print("\n    url {}", u);
+                        case .file: |f| {
+                            describe(f, "");
+                            discard(f);
+                        }
+                    }
+                }
+                read = true;
+            }
+            else: {}
+        }
+    }
+    if !read { print(" nothing"); }
+    print("\n");
+}
+
+// A session the caller releases.
+session :: (x: f64, y: f64, items: *NSArray) -> *SxDropSession {
+    s := SxDropSession.alloc().init();
+    s.held = items;
+    s.x = x;
+    s.y = y;
+    s
+}
+
+moved :: (s: *SxDropSession) {
+    gPlat.dropMoved(null, s.(*void).(*UIDropSession));
+    s.release();
+}
+
+main :: () {
+    gDir = concat(NSTemporaryDirectory().UTF8String()[0..], "sx-pick-example");
+    fs.createDirAll(gDir) catch {};
+    report := source("report.pdf", "%PDF quarterly figures");
+    notes := source("notes.txt", "Meeting at nine");
+    photo := source("photo.png", "PNG harbour at dawn");
+    sunset := source("sunset.jpg", "JPEG sunset");
+
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    push .{ allocator = tracker } {
+        plat : UIKitPlatform = .{ frameClosure = frame, hasFrameClosure = true };
+        gPlat = *plat;
+        plat.bounds = .{ width = 1024.0, height = 1366.0 };
+
+        print("the user picks two files in the file picker\n");
+        urls := NSMutableArray.alloc().initWithCapacity(2);
+        urls.addObject(NSURL.fileURLWithPath(nsstring(report)));
+        urls.addObject(NSURL.fileURLWithPath(nsstring(notes)));
+        gOrigins = .[report, notes];
+        plat.queuePickedFiles(urls);
+        urls.release();
+        plat.runFrame();
+
+        print("the user closes the file picker\n");
+        plat.queuePickedFiles(NSArray.array());
+        plat.runFrame();
+
+        print("the user picks two photos in the photo picker\n");
+        // A stand-in holds no reference to its provider: the providers go
+        // once the host took its own.
+        photos := .[fileProvider(photo, "harbour"), fileProvider(sunset, "sunset.jpg")];
+        results := NSMutableArray.alloc().initWithCapacity(2);
+        for p in photos {
+            r := SxPhotoResult.alloc().init();
+            r.held = p;
+            results.addObject(r);
+            r.release();
+        }
+        gOrigins = .["", ""];
+        plat.loadPickedPhotos(results);
+        results.release();
+        for p in photos { p.release(); }
+        waitForEvent();
+        plat.runFrame();
+
+        print("a drag from another app moves over the view, twice in one frame, and leaves\n");
+        none := NSArray.array();
+        moved(session(100.0, 200.0, none));
+        moved(session(140.0, 260.0, none));
+        plat.runFrame();
+        plat.dropLeft();
+        plat.runFrame();
+
+        print("a drag of a text, a link and a file comes back and drops\n");
+        items := NSMutableArray.alloc().initWithCapacity(3);
+        providers := .[
+            ItemSource.alloc().initWithObject(nsstring("Ship it")),
+            ItemSource.alloc().initWithObject(NSURL.URLWithString(nsstring("https://example.com/spec"))?!),
+            fileProvider(report, "report.pdf"),
+        ];
+        for p in providers {
+            item := SxDragItem.alloc().init();
+            item.held = p;
+            items.addObject(item);
+            item.release();
+        }
+        moved(session(300.0, 420.0, items));
+        dropping := session(300.0, 420.0, items);
+        plat.loadDrop(null, dropping.(*void).(*UIDropSession));
+        dropping.release();
+        items.release();
+        for p in providers { p.release(); }
+        plat.runFrame();
+        waitForEvent();
+        plat.runFrame();
+        plat.runFrame();
+
+        plat.events.deinit();
+        plat.batch.deinit();
+        plat.imeQueue.deinit();
+    }
+    print("blocks the picks and the drop left allocated: {}\n", tracker.leakCount());
+    Remover.defaultManager().removeItemAtPath_error(nsstring(gDir), null);
+}
