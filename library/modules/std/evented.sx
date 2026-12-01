@@ -460,14 +460,14 @@ evented :: scope {
         outerRing: *trace.Ring = null;
         // The next core of the list of the watchdog.
         watchNext: *Core = null;
-        // The referent of the `Io` handle of the core: the core, or the
-        // `io.Backed` that holds it.
-        front: *void = null;
+        // The `Io` handle of the core: the core, or the `io.Backed` that
+        // holds it. The reactor fibers run under it.
+        front: Io = ---;
         gap4: [park.LINE]u8 = ---;
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
-            self.front = self.(*void);
+            self.front = self;
             if l := self.threadLimit { if l < 0 { raise .Failed; } }
             if l := self.stallLimitMs { if l <= 0 or l > MAX_STALL_MS { raise .Failed; } }
             if limit := self.syncLimit {
@@ -2561,18 +2561,19 @@ evented :: scope {
     // --- Tier-1 readiness primitives ---------------------------------------------
     // A std protocol server on a fiber of a `.pinned` worker watches its
     // descriptors on the loop of that worker, on each backend. The worker
-    // calls `op.handler` on its reactor fiber at each change of the readiness
-    // of the descriptor, with the READY bits of `event` in `res` and
-    // `event.READY_MORE` in `flags` while the watch stays. A handler that
-    // parks goes on as a fiber, and a standby reactor takes the loop. A
-    // descriptor under a watch takes no wait of `Io` on the same worker: the
-    // owner reads and writes it with non-blocking calls until EAGAIN.
+    // calls `op.handler` on its reactor fiber at each arrival of bytes on
+    // the descriptor, with the READY bits of `event` in `res` and
+    // `event.READY_MORE` in `flags` while the watch stays. A write that gives
+    // EAGAIN arms `watchWriteOnce` with a second op. A handler that parks
+    // goes on as a fiber, and a standby reactor takes the loop. A descriptor
+    // under a watch takes no wait of `Io` on the same worker: the owner reads
+    // and writes it with non-blocking calls until EAGAIN.
 
     // The core of `context.io` where it runs in `.pinned` and the calling
     // thread is one of its workers, or null.
     activeCore :: () -> ?*Core {
         w := currentWorker();
-        if w == null or w.core.front != context.io.(*void) or w.core.mode != .pinned { return null; }
+        if w == null or w.core.front.(*void) != context.io.(*void) or w.core.mode != .pinned { return null; }
         return w.core;
     }
 
@@ -2583,22 +2584,38 @@ evented :: scope {
         return w;
     }
 
-    // Watches `fd` on the loop of the calling worker of `core` until
-    // `unwatchReady`. False where the calling thread is no `.pinned` worker
-    // of `core`, or where the loop refuses `fd`. On io_uring the watch holds
-    // the file of `fd` open until its last event.
+    // Watches `fd` for reading on the loop of the calling worker of `core`
+    // until `unwatchReady`. False where the calling thread is no `.pinned`
+    // worker of `core`, or where the loop refuses `fd`. On io_uring the
+    // watch holds the file of `fd` open until its last event.
     watchReady :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
         w := readyWorker(core) ?? { return false; };
         return w.loop.watchReady(fd, op);
     }
 
-    // Ends the watch of `fd` on the loop of the calling worker of `core`.
-    // True where a last event of `op` follows: on io_uring, one with no
-    // READY_MORE, until which `op` stays in place. On epoll and kqueue the
-    // watch ends at once, and no event of `op` follows.
+    // Sends one event to `op`, an op that is not the op of the watch, once
+    // `fd` can take bytes. `fd` is under a `watchReady` of the calling
+    // worker of `core`.
+    watchWriteOnce :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.watchWriteOnce(fd, op);
+    }
+
+    // Ends the watch of `fd` on the loop of the calling worker of `core`,
+    // before its last event. True where a last event of `op` follows: on
+    // io_uring, one with no READY_MORE, until which `op` stays in place. On
+    // epoll and kqueue the watch and its `watchWriteOnce` end at once, and
+    // no event of either op follows.
     unwatchReady :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
         w := readyWorker(core) ?? { return false; };
         return w.loop.unwatchReady(fd, op);
+    }
+
+    // Ends the `watchWriteOnce` of `fd` with `op`, before its event. True
+    // where the event of `op` follows: on io_uring.
+    unwatchWriteOnce :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.unwatchWriteOnce(fd, op);
     }
 
     // With `disabled`, a ring takes no submission before `Loop.start`: the
@@ -2754,8 +2771,8 @@ evented :: scope {
     }
 
     // Runs the loop of `w` on its reactor fiber, the context of the loop
-    // since `idleCtx` was booted, under the default context with the core
-    // as its `io`. The first switch of the first fiber starts the loop of
+    // since `idleCtx` was booted, under the default context with the front
+    // `Io` of the core as its `io`. The first switch of the first fiber starts the loop of
     // thread 0, and the switch after a detach starts the standby reactor:
     // the loop does first what the fiber before it left pending. A reactor
     // fiber that a handler detached goes on as a fiber, and returns here
@@ -2766,7 +2783,7 @@ evented :: scope {
         setCurrent(w, null);
         settlePrev(w);
         ctx := context;
-        ctx.io = w.core;
+        ctx.io = w.core.front;
         push ctx { idleLoop(w, me); }
         if w.reactorFiber != me {
             me.pending = .done;
@@ -3095,7 +3112,7 @@ evented :: scope {
             ev := w.evs[w.evAt];
             w.evAt += 1;
             if op := ev.op {
-                if ev.ready and w.loop.readyOp(ev.fd) != op { continue; }
+                if ev.ready and w.loop.readyGen(ev.fd) != ev.readyGen { continue; }
                 if h := op.handler {
                     if w.standbyReactor != null { setCurrent(w, me); }
                     beat(w);
