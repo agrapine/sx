@@ -1,0 +1,80 @@
+// An `http.Server` with `streamRequestBody` under an `io.Evented` runs the
+// handler of a streamed request on the reactor path of its worker. The
+// handler reads the body from the read buffer of the connection, and parks
+// while the next part of the body has not arrived. After the first request,
+// a request takes no allocation from the allocator of the server.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+Count :: struct {
+    allocs: i64 = 0;
+}
+impl Allocator for Count {
+    allocBytes :: (self: *Count, size: i64) -> *void {
+        self.allocs += 1;
+        return c.malloc(size);
+    }
+    deallocBytes :: (self: *Count, ptr: *void) {
+        c.free(ptr);
+    }
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    total : i64 = 0;
+    buf : [64]u8 = ---;
+    while true {
+        n := req.readBody(*buf[0], 64);
+        if n <= 0 { break; }
+        total += n;
+    }
+    resp.body = if total == 30 then "got 30" else "short";
+}
+
+send :: (fd: i64, text: string) -> bool {
+    _ = context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] })) catch { return false; };
+    return true;
+}
+
+// Sends one chunked upload in two parts, with a pause between them, and
+// reads the response.
+upload :: (fd: i64) -> bool {
+    if !send(fd, "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n0123456789abcde\r\n") { return false; }
+    io.sleep(io.ms(20)) catch {};
+    if !send(fd, "f\r\nfedcba987654321\r\n0\r\n\r\n") { return false; }
+    buf : [512]u8 = ---;
+    parts : [1][]u8 = .[buf[0 .. 512]];
+    n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { return false; };
+    got := buf[0 .. n];
+    want := "got 30";
+    return n >= want.len and got[n - want.len .. n] == want;
+}
+
+main :: () -> i64 {
+    count : Count = .{};
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv : http.Server = ---;
+        push .{ allocator = *count } {
+            s, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, fibers = true, streamRequestBody = true }, route, 0);
+            if e { return 1; }
+            srv = s;
+        }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        conn := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        print("the first upload gets its answer: {}\n", upload(conn.handle));
+        before := count.allocs;
+        print("the second upload gets its answer: {}\n", upload(conn.handle));
+        print("allocations for the second upload: {}\n", count.allocs - before);
+        socks : [1]i64 = .[conn.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

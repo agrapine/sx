@@ -689,9 +689,17 @@ private ReqArena :: struct {
 private InlineReq :: struct {
     srv: *Server;
     slot: i64;
+    gen: i64;
     ra: *ReqArena;
     isHead: bool;
     detached: bool = false;
+}
+
+// The `BodyReadFn` of a request whose handler reads its streamed body on
+// the reactor path (ctx = the *InlineReq).
+private bodyInlineRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
+    ir : *InlineReq = @reinterpret(*InlineReq, ctx);
+    return ir.srv.readBodyInline(ir.slot, ir.gen, dst, cap);
 }
 
 private onInlineDetach :: (ctx: *void) {
@@ -699,17 +707,20 @@ private onInlineDetach :: (ctx: *void) {
     srv := ir.srv;
     conn: *Conn = *srv.conns[ir.slot];
     ir.detached = true;
-    conn.state = CONN_HANDLING;
     conn.headReq = ir.isHead;
+    conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
+    srv.hotArena = null;
+    // A handler that reads its body keeps the read watch: its events wake
+    // the reader. The handler deadline starts at the end of the body.
+    if conn.state == CONN_BODY { return; }
+    conn.state = CONN_HANDLING;
     conn.handlerDeadline = 0;
     if srv.cfg.handlerTimeoutMs > 0 {
         conn.handlerDeadline = srv.deadlineIn(srv.cfg.handlerTimeoutMs);
         srv.armSlot(ir.slot, conn.handlerDeadline);
     }
-    conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
     srv.readOff(ir.slot);
     srv.tlsWantDrop(ir.slot);
-    srv.hotArena = null;
 }
 
 // True where the calling fiber is the reactor fiber of its worker: the
@@ -831,6 +842,15 @@ private BodyChan :: struct {
             a.deallocBytes(self);
         }
     }
+}
+
+// Takes up to `n` decoded body bytes from the front of the read buffer of
+// `conn`: into its channel, or with no channel into `dst[at .. cap]`.
+private bodyTake :: (conn: *Conn, n: i64, dst: [*]u8, cap: i64, at: i64) -> i64 {
+    if conn.bchan != null { return conn.bchan.feed(conn.readBuf, n); }
+    k := if n < cap - at then n else cap - at;
+    if k > 0 { c.memcpy(*dst[at], conn.readBuf, k); }
+    return k;
 }
 
 // The BodyReadFn the server wires into a streamed request's Request
@@ -2215,6 +2235,14 @@ Server :: struct {
             conn.bchan.release();
             conn.bchan = null;
         }
+        // A detached handler that reads its body gets -1 from the read once
+        // the gen below changes, and a cancel ends its other waits.
+        if f := conn.inlineFiber {
+            if conn.state == CONN_BODY {
+                io.wakeWord(*conn.fiberWord);
+                if f != evm.evented.currentFiber(self.core?!) { self.core?!.requestCancel(f); }
+            }
+        }
         // wake the conn's fiber so it observes the fault and unwinds
         // (its completion then fails the gen check and is skipped; the
         // runner reaps it at the next drive). A pending fiber completion
@@ -2417,7 +2445,10 @@ Server :: struct {
         if c.state == CONN_BODY {                   // streaming body inbound
             // a writable can also mean "retry the blocked TLS
             // read" — the pump's read cross-armed the write watch.
-            if readable or eof or (writable and c.tlsRdWantWrite) { self.bodyReady(slot); }
+            if readable or eof or (writable and c.tlsRdWantWrite) {
+                if c.bchan == null { io.wakeWord(*c.fiberWord); }
+                else { self.bodyReady(slot); }
+            }
             return;
         }
         if c.state == CONN_TLS_HANDSHAKE {          // drive the handshake on either readiness
@@ -2968,7 +2999,7 @@ Server :: struct {
     // bounded by the stall-refreshed delivery deadline, never in total).
     bodyEof :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
-        c.bchan.finish(false);
+        if c.bchan != null { c.bchan.finish(false); }
         // a fiber parked in readBody is woken by state changes too
         // (this eof may arrive with no byte progress this pump — e.g. the
         // trailer's final CRLF alone).
@@ -2984,11 +3015,10 @@ Server :: struct {
         // Reading just parked for the handler stretch —
         // drop any unresolved cross-direction want + cross-armed watch.
         self.tlsWantDrop(slot);
-        // Fiber mode keeps handlerDeadline 0 (cooperative — the sweep can
-        // never preempt a fiber, and arming here would only push a spurious
-        // heap hint).
-        if self.cfg.handlerTimeoutMs > 0 and !self.cfg.fibers {
-            c.handlerDeadline = event.deadlineIn(self.cfg.handlerTimeoutMs);
+        // A pool job, and a handler that parked on the reactor path, get a
+        // handler deadline. A handler task of the fiber mode has none.
+        if self.cfg.handlerTimeoutMs > 0 and (self.ps != null or c.inlineFiber != null) {
+            c.handlerDeadline = self.deadlineIn(self.cfg.handlerTimeoutMs);
             self.armSlot(slot, c.handlerDeadline);
         } else {
             c.handlerDeadline = 0;
@@ -3019,7 +3049,7 @@ Server :: struct {
         c.bodyMode = 0;
         c.closeAfter = true;
         c.lingerClose = true;   // the client is mid-upload: linger so the response lands
-        c.bchan.finish(true);
+        if c.bchan != null { c.bchan.finish(true); }
         if c.fiberOn { io.wakeWord(*c.fiberWord); }   // -1 to a parked reader
         self.st4xx += 1;
         self.emit(EventKind.PARSE_ERROR, slot, 400);
@@ -3029,23 +3059,27 @@ Server :: struct {
     }
 
     // Decode the body framing buffered at the front of readBuf and push
-    // the decoded bytes into the slot's channel, consuming what it decodes
+    // the decoded bytes into the slot's channel, or with no channel copy
+    // them to `dst` (at most `cap` bytes), consuming what it decodes
     // (memmove compaction — the front of readBuf is ALWAYS body framing
     // while CONN_BODY). Refreshes the delivery deadline on any progress
     // (stall-based timeout). Parks the read watch when the channel is full
     // with bytes still pending. On end-of-body: bodyEof (leftover bytes —
     // the next pipelined request — stay buffered for the completion drain).
-    pumpBody :: (self: *Server, slot: i64) {
+    // Gives the count of bytes copied to `dst`.
+    pumpBody :: (self: *Server, slot: i64, dst: [*]u8, cap: i64) -> i64 {
         conn: *Conn = *self.conns[slot];
         progressed := false;
+        got : i64 = 0;
         while conn.bodyMode != 0 {
             if conn.bodyMode == 1 {
                 // Content-Length countdown.
                 if conn.readLen == 0 { break; }
                 n := if conn.bodyRemaining < conn.readLen then conn.bodyRemaining else conn.readLen;
-                took := conn.bchan.feed(conn.readBuf, n);
+                took := bodyTake(conn, n, dst, cap, got);
                 if took > 0 {
                     progressed = true;
+                    got += if conn.bchan == null then took else 0;
                     rest := conn.readLen - took;
                     if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[took], rest); }
                     conn.readLen = rest;
@@ -3055,7 +3089,7 @@ Server :: struct {
                     self.bodyEof(slot);
                     break;
                 }
-                if took < n { self.bodyPark(slot); }
+                if took < n and conn.bchan != null { self.bodyPark(slot); }
                 break;   // pushed all buffered bytes; need more from the wire
             }
             // Chunked framing, one element per iteration.
@@ -3075,7 +3109,7 @@ Server :: struct {
                 if e + 1 >= conn.readLen { break; }   // CR at the buffer edge — need the LF
                 if conn.readBuf[e + 1] != '\n' {
                     self.bodyAbort(slot);          // bare CR in the size line
-                    return;
+                    return got;
                 }
                 size : i64 = 0;
                 digits : i64 = 0;
@@ -3092,7 +3126,7 @@ Server :: struct {
                 if !bad and (digits == 0 or (p < e and conn.readBuf[p] != ';')) { bad = true; }   // not ';' before CR
                 if bad {
                     self.bodyAbort(slot);
-                    return;
+                    return got;
                 }
                 consumed := e + 2;
                 rest := conn.readLen - consumed;
@@ -3113,9 +3147,10 @@ Server :: struct {
                 // the read buffer (or the channel) never needs to fit whole.
                 if conn.readLen == 0 { break; }
                 n := if conn.bodyRemaining < conn.readLen then conn.bodyRemaining else conn.readLen;
-                took := conn.bchan.feed(conn.readBuf, n);
+                took := bodyTake(conn, n, dst, cap, got);
                 if took > 0 {
                     progressed = true;
+                    got += if conn.bchan == null then took else 0;
                     rest := conn.readLen - took;
                     if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[took], rest); }
                     conn.readLen = rest;
@@ -3125,14 +3160,14 @@ Server :: struct {
                     conn.bchState = 2;   // the CRLF after the data
                     continue;
                 }
-                if took < n { self.bodyPark(slot); }
+                if took < n and conn.bchan != null { self.bodyPark(slot); }
                 break;
             }
             if conn.bchState == 2 {
                 if conn.readLen < 2 { break; }
                 if conn.readBuf[0] != '\r' or conn.readBuf[1] != '\n' {
                     self.bodyAbort(slot);
-                    return;
+                    return got;
                 }
                 rest := conn.readLen - 2;
                 if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[2], rest); }
@@ -3166,12 +3201,12 @@ Server :: struct {
             if te + 1 >= conn.readLen { break; }   // CR at the buffer edge — need the LF
             if conn.readBuf[te + 1] != '\n' {
                 self.bodyAbort(slot);           // bare CR in a trailer line
-                return;
+                return got;
             }
             conn.bodyRemaining += 1;
             if conn.bodyRemaining > self.cfg.maxHeaders {
                 self.bodyAbort(slot);
-                return;
+                return got;
             }
             rest := conn.readLen - (te + 2);
             if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[te + 2], rest); }
@@ -3187,6 +3222,47 @@ Server :: struct {
                 io.wakeWord(*self.conns[slot].fiberWord);
             }
         }
+        return got;
+    }
+
+    // The body read of a handler on the reactor path: decodes from the read
+    // buffer of the slot, and reads the socket where the buffer holds no
+    // whole framing element. Where the socket has no bytes, the handler
+    // parks on `fiberWord`: the first park detaches it from the reactor,
+    // and each read event of the slot wakes it. Gives > 0 bytes, 0 at the
+    // end of the body, -1 where the connection closed or the framing is bad.
+    readBodyInline :: (self: *Server, slot: i64, gen: i64, dst: [*]u8, cap: i64) -> i64 {
+        if cap <= 0 { return 0; }
+        c: *Conn = *self.conns[slot];
+        while true {
+            if c.gen != gen { return -1; }
+            if c.state != CONN_BODY { return 0; }
+            if c.bodyMode == 0 { return -1; }
+            seen := @atomicLoad(u32, *c.fiberWord, .acquire);
+            got := self.pumpBody(slot, dst, cap);
+            if got > 0 { return got; }
+            if c.state != CONN_BODY { return 0; }
+            if c.bodyMode == 0 { return -1; }
+            if c.readLen == c.readCap and !self.growReadBuf(slot, 0) {
+                self.bodyAbort(slot);
+                return -1;
+            }
+            nq, re := self.connRead(slot, *c.readBuf[c.readLen], c.readCap - c.readLen);
+            if re == .WouldBlock {
+                canceled := false;
+                context.io.futexWait(*c.fiberWord, seen, .none) catch { canceled = true; };
+                if canceled { return -1; }
+                continue;
+            }
+            if re {
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                return -1;
+            }
+            self.stBytesIn += nq;
+            c.readLen += nq;
+        }
+        return -1;
     }
 
     // Readiness on a CONN_BODY slot: pump what is buffered, then read more.
@@ -3197,7 +3273,7 @@ Server :: struct {
     bodyReady :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
         while true {
-            self.pumpBody(slot);
+            _ = self.pumpBody(slot, null, 0);
             if c.state != CONN_BODY { return; }   // end-of-body → CONN_HANDLING
             if c.bodyParked { return; }          // channel full — parked
             if c.bodyMode == 0 { return; }       // aborted (bad framing)
@@ -3235,7 +3311,7 @@ Server :: struct {
             if c.state == CONN_BODY and c.bodyParked {
                 c.bodyParked = false;
                 self.bodyParkedN -= 1;
-                self.pumpBody(i);
+                _ = self.pumpBody(i, null, 0);
                 // Still streaming and not re-parked → hungry for wire bytes.
                 if c.state == CONN_BODY and !c.bodyParked and c.bodyMode != 0 {
                     are := false;
@@ -3926,6 +4002,45 @@ Server :: struct {
             isHead := asciiIeq(req.method, "head");
             req.deadlineMs = self.cfg.handlerTimeoutMs;
 
+            // On the reactor fiber the handler reads the body from the read
+            // buffer of the slot. The header bytes go to the request arena
+            // first: the body bytes take the front of the read buffer.
+            if self.core != null and self.ps == null and onReactor() {
+                ra := self.takeArena() ?? {
+                    self.respondErrorClose(slot, 503);
+                    return false;
+                };
+                hdrTotal := he + 4;
+                raw : [*]u8 = mem.alloc(*ra.arena, u8, hdrTotal).ptr;
+                if raw == null {
+                    self.respondErrorClose(slot, 503);
+                    return false;
+                }
+                c.memcpy(raw, conn.readBuf, hdrTotal);
+                req.body = "";
+                req.method = string{ ptr = raw, len = req.method.len };
+                if !pathStaticRoot { req.path = string{ ptr = *raw[pathOff], len = req.path.len }; }
+                if authLen > 0 { req.authority = string{ ptr = *raw[authOff], len = authLen }; }
+                req.version = string{ ptr = *raw[vs], len = req.version.len };
+                req.headersRaw = string{ ptr = *raw[hdrStart], len = req.headersRaw.len };
+                if teCount > 0 {
+                    conn.bodyMode = 2;
+                    conn.bchState = 0;
+                    conn.bodyRemaining = 0;
+                } else {
+                    conn.bodyMode = 1;
+                    conn.bodyRemaining = clen;
+                }
+                conn.state = CONN_BODY;
+                conn.handlerDeadline = 0;
+                rest := conn.readLen - hdrTotal;
+                if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
+                conn.readLen = rest;
+                conn.resetParse();
+                self.setDeadline(slot, self.cfg.timeoutRequestMs);
+                return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
+            }
+
             ch := mem.make(self.ownAlloc, BodyChan{ alloc = self.ownAlloc });
             ch.mu.setup() catch {
                 self.ownAlloc.deallocBytes(ch);
@@ -4015,7 +4130,7 @@ Server :: struct {
             self.setDeadline(slot, self.cfg.timeoutRequestMs);
             // Pump whatever body framing already arrived with the headers
             // (may complete the body immediately → CONN_HANDLING).
-            self.pumpBody(slot);
+            _ = self.pumpBody(slot, null, 0);
             return false;
         }
 
@@ -4217,7 +4332,7 @@ Server :: struct {
         // and only then start sending (memmove, overlap-safe).
         // (The handler field must be loaded — `self.handler(...)` would
         // be parsed as a dot-call on a function named `handler`.)
-        if reactor { return self.serveOnReactor(slot, *req, keep, isHead, total); }
+        if reactor { return self.serveOnReactor(slot, *req, keep, isHead, total, false); }
         h := self.handler;
         resp : Response = .{};
         reqArena := mem.Arena.init(self.ownAlloc, 65536);
@@ -4253,14 +4368,20 @@ Server :: struct {
     // fiber (`onInlineDetach`): the slot then waits in CONN_HANDLING, and the
     // response attaches where the connection is still the one of the
     // request. Off the reactor fiber, a pipelined request after it runs as
-    // a handler task.
-    serveOnReactor :: (self: *Server, slot: i64, req: *Request, keep: bool, isHead: bool, total: i64) -> bool {
+    // a handler task. With `streamed`, the slot is in CONN_BODY and the
+    // handler reads the body through `req.readBody`. A handler that answers
+    // before the end of the body closes the connection after the response.
+    serveOnReactor :: (self: *Server, slot: i64, req: *Request, keep: bool, isHead: bool, total: i64, streamed: bool) -> bool {
         ra := self.takeArena() ?? {
             self.respondErrorClose(slot, 503);
             return false;
         };
-        ir : InlineReq = .{ srv = self, slot = slot, ra = ra, isHead = isHead };
         gen := self.conns[slot].gen;
+        ir : InlineReq = .{ srv = self, slot = slot, gen = gen, ra = ra, isHead = isHead };
+        if streamed {
+            req.bodyReadFn = bodyInlineRead;
+            req.bodyReadCtx = @reinterpret(usize, *ir);
+        }
         w := evm.evented.currentWorker();
         w.inlineDetachFn = onInlineDetach;
         w.inlineDetachCtx = *ir;
@@ -4268,6 +4389,8 @@ Server :: struct {
         h := self.handler;
         resp : Response = .{};
         live := false;
+        early := false;
+        refused : ?Upgrade = null;
         push .{ allocator = *ra.arena } {
             h(req, *resp, self.ctx);
             if !ir.detached {
@@ -4276,7 +4399,21 @@ Server :: struct {
                 w.activeReqArena = null;
             }
             conn: *Conn = *self.conns[slot];
-            live = conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING);
+            live = conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
+            kp := keep;
+            if live and conn.state == CONN_BODY {
+                early = true;
+                kp = false;
+                self.readOff(slot);
+                self.tlsWantDrop(slot);
+                conn.readLen = 0;
+                conn.bodyMode = 0;
+                conn.lingerClose = true;
+                if up := resp.upgrade {
+                    refused = up;
+                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                }
+            }
             if live {
                 if resp.upgrade != null {
                     self.stageSwitch(slot, *resp);
@@ -4284,7 +4421,7 @@ Server :: struct {
                     encoding := prepareContentEncoding(req, *resp,
                         self.cfg.compressResponses, self.cfg.compressMinSize,
                         self.cfg.compressLevel, context.allocator);
-                    self.serializeResponse(slot, *resp, keep, isHead, encoding);
+                    self.serializeResponse(slot, *resp, kp, isHead, encoding);
                 }
             }
         }
@@ -4293,6 +4430,9 @@ Server :: struct {
         if up := resp.upgrade {
             sw := Switch{ upgrade = up, arena = .reactor(ra) };
             if live { conn.switched = sw; } else { dropSwitch(sw); }
+            if !detached { self.hotArena = null; }
+        } else if up := refused {
+            dropSwitch(Switch{ upgrade = up, arena = .reactor(ra) });
             if !detached { self.hotArena = null; }
         } else {
             self.giveArena(ra, detached);
@@ -4309,11 +4449,11 @@ Server :: struct {
         if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
         conn.readLen = rest;
         conn.resetParse();
-        if detached {
+        if detached or streamed {
             conn.state = CONN_READING;
             self.setDeadline(slot, self.cfg.timeoutRequestMs);
             rae := false;
-            self.readOn(slot) catch { rae = true; };
+            if !early { self.readOn(slot) catch { rae = true; }; }
             if rae {
                 self.emit(EventKind.READ_FAULT, slot, 0);
                 self.connClose(slot);
