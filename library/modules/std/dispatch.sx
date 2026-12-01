@@ -22,16 +22,17 @@
 // Each slot but `futexWake` and `crashHandler` runs on a fiber of the
 // instance. A build with safety checks panics where one does not.
 //
-// `setup` makes the calling code the first fiber, and `deinit` waits for the
-// other fibers, then brings the first fiber back to the thread of `setup`:
+// `setup` makes the calling code the first fiber and gives it to the queue,
+// and `deinit` waits for the other fibers, then brings the first fiber back
+// to the thread of `setup`:
 //
 //     d : io.Dispatch = .{};
 //     try d.setup();
 //     push .{ io = *d } { try serve(); }
 //     d.deinit();
 //
-// While the first fiber is parked, the thread of `setup` waits in `deinit`'s
-// semaphore and runs nothing. An app whose main thread runs a run loop
+// From `setup` to `deinit`, the thread of `setup` waits on a semaphore and
+// runs nothing. An app whose main thread runs a run loop
 // (UIKit, AppKit) does not call `setup` on that thread: it keeps the main
 // thread for its run loop, and calls `setup`, the work and `deinit` in a
 // `thread.Thread` of its own, which waits while the fibers run on GCD.
@@ -77,8 +78,8 @@ dispatch :: scope {
     TIME_FOREVER : u64 : 0xFFFFFFFFFFFFFFFF;
     PROC_EXIT : usize : 0x80000000;
 
-    // The stack of the loop that the thread of `setup` runs while the first
-    // fiber runs on GCD.
+    // The stack that the thread of `setup` runs on while the first fiber
+    // runs on GCD.
     HOME_STACK :: 65536;
     // The context and result bytes of a task that the top of the stack of
     // its fiber holds, at most. Larger bytes come from the allocator.
@@ -118,7 +119,7 @@ dispatch :: scope {
         parkCancelable: bool = false;
         d: *Dispatch = null;
         // The context that the fiber switches to when it parks: the block
-        // that runs it, or the loop of the thread of `setup`.
+        // that runs it, or the thread of `setup`.
         carrier: *fib.fiber.FiberCtx = null;
         // `NONE`, `REQUESTED`, or `TAKEN` once a cancellation point gave
         // `Canceled`: the cancel word of the first fiber.
@@ -206,7 +207,8 @@ dispatch :: scope {
         // Every fiber record but the first, linked by `block`'s owner list.
         all: *FiberLink = null;
 
-        // Makes the calling code the first fiber of the instance.
+        // Makes the calling code the first fiber of the instance, which
+        // returns from `setup` as a block of the queue.
         setup :: (self: *Dispatch) -> !IoErr.Failed {
             if self.leewayNs < 0 { raise .Failed; }
             attr : *void = null;
@@ -240,6 +242,8 @@ dispatch :: scope {
             self.first = first;
             self.live.store(1, .release);
             setCurrent(first);
+            first.pending = .yield;
+            switchOut(first);
         }
 
         // The fiber of the calling thread, which runs a slot of `self`.
@@ -1461,20 +1465,21 @@ dispatch :: scope {
         }
     }
 
-    // The loop of the thread of `setup`: it runs the first fiber until the
-    // fiber parks, then waits until `deinit` asks for it.
+    // The thread of `setup` once the first fiber yielded in `setup`: it gives
+    // the fiber to the queue, waits until `deinit` asks for it, then runs the
+    // fiber for the rest of `deinit`.
     homeEntry :: (d: *Dispatch) abi(.c) {
-        while true {
-            f := d.first;
-            setCurrent(null);
-            trace.swap(*d.homeRing);
-            if !settle(f) { dispatch_semaphore_wait(d.exitSem, TIME_FOREVER); }
-            f.carrier = *d.homeCtx;
-            f.state.store(stateWord(seqOf(f.state.load(.relaxed)), RUNNING), .relaxed);
-            setCurrent(f);
-            trace.swap(*f.ring);
-            fib.fiber.swapContext(*d.homeCtx, *f.ctx);
-        }
+        f := d.first;
+        setCurrent(null);
+        trace.swap(*d.homeRing);
+        _ = settle(f);
+        dispatch_semaphore_wait(d.exitSem, TIME_FOREVER);
+        f.carrier = *d.homeCtx;
+        f.state.store(stateWord(seqOf(f.state.load(.relaxed)), RUNNING), .relaxed);
+        setCurrent(f);
+        trace.swap(*f.ring);
+        fib.fiber.swapContext(*d.homeCtx, *f.ctx);
+        c.abort();
     }
 
     fiberEntry :: (f: *Fiber) abi(.c) {
