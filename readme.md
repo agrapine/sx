@@ -564,6 +564,19 @@ rc.pinchRegion(id.value, frame, mem.closure(|g: *fluent.PinchGesture|_{ chart } 
 
 A finger that goes down in a pinch region while another finger lies in it makes the region's pinch with that finger. The first finger can already pan the region or drag a list that holds it: the pan ends `.cancelled` and the list's drag is cancelled, so the list stops. A lift of either finger ends the pinch, and a cancel cancels it; the finger left down does nothing more. With one finger down, a pinch region changes nothing. Outside a pinch, a region serves one finger at a time: a finger that goes down takes no button, list or pan region where another finger holds one under it, so two fingers on one button tap it once. A trackpad's pinch arrives as `InputEvent.pinch`, with its scale since it began, and reaches the pinch region under the pointer. The UIKit host hands Fluent each touch as a pointer of its own. An Android Activity hands each `MotionEvent` to `sxAndroidPushMotionEvent(plat, event)`, which takes every pointer the event names with its id. The SDL host hands on the trackpad's pinch at the pointer.
 
+**Fluent drag and drop** — `fluent.draggable(view, items)` makes a view a drag source that carries `fluent.DropItem`s (`.text`, `.url`, `.file`), and `fluent.dropTarget(view, onDrop)` makes a view a drop target, whose closure gets a `fluent.Drop`: the point where it lands and the items:
+
+```sx
+target := fluent.elementId();
+fill := if fluent.isDropTargeted(target) then fluent.palette().accent else fluent.palette().surface;
+fluent.dropTarget(fluent.place(fluent.Label{ text = "Done" }, fluent.Mod{ bg = fill }),
+    mem.closure(|d: *fluent.Drop| { board.move(d.items) }), id = target);
+```
+
+A mouse drags a draggable view once it leaves the slop, before a list or a pan region takes the pointer. A touch or a pen lifts it once it holds still for `fluent.LONG_PRESS_NS`, where no context menu opens, and a touch that moves first scrolls the list as before. While a pointer carries the view, a copy of it follows the pointer over the tree, `fluent.isDragged(id)` holds for the source, and `fluent.isDropTargeted(id)` for the top drop target under the pointer. The release hands the target the items the source declares in the frame of the release. A release on no target, or a cancel, drops nothing. A drag from another app reaches the same targets through the root: the app hands `PlatformEvent.dropOver`, `dropExit` and `drop` to `root.dropOver(at)`, `root.dropExit()` and `root.drop(d)`.
+
+**File and photo pickers, and drops from other apps** — on a `UIKitPlatform`. `pickFiles(types, multiple)` shows the file picker for the Uniform Type Identifiers given (`.["public.item"]` for any file), and `pickPhotos(multiple)` the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo. What the user picks arrives as `PlatformEvent.picked`, a `[]FileItem` with the `path` of a copy the app owns, the `name` the user saw and the `type`; a picker the user closed picks no file. On iPad the view takes a drop from another app: `dropOver(at)` follows the drag, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host loaded them, a link or a text as itself and anything else as a copy of its file in the temporary directory. The Android and SDL hosts have no pickers and take no drop.
+
 **Fluent hover** — a build reads `fluent.isHovered(id)` beside `fluent.isPressed(id)`, under the id an element declares its hit region with, and styles the element by the pointer over it:
 
 ```sx
