@@ -29,8 +29,6 @@ sx = os.path.join(repo, 'zig-out', 'bin', 'sx')
 cats = (sys.argv[1] if len(sys.argv) > 1 else 'concurrency,http').split(',')
 only = sys.argv[2] if len(sys.argv) > 2 else None
 work = tempfile.mkdtemp(prefix='io-dispatch-sweep-')
-# An example reads its data files by paths from the root of the repository.
-os.symlink(os.path.join(repo, 'examples'), os.path.join(work, 'examples'))
 impl = re.compile(r'io\.(Evented|Kqueue) = \.\{([^}]*)\}')
 
 def dispatchOf(src):
@@ -74,7 +72,8 @@ for cat in cats:
         path = os.path.join(work, cat + '__' + name)
         open(path, 'w').write(new)
         try:
-            p = subprocess.run([sx, 'run', path], cwd=work, capture_output=True, timeout=180)
+            # An example reads files by paths from the root of the repository.
+            p = subprocess.run([sx, 'run', path], cwd=repo, capture_output=True, timeout=180)
             got, code, err = p.stdout.decode(errors='replace'), p.returncode, p.stderr.decode(errors='replace')
         except subprocess.TimeoutExpired:
             got, code, err = '', -1, 'timeout'
