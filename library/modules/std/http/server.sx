@@ -422,17 +422,17 @@ private DlEntry :: struct {
 private ConnOp :: struct {
     op: event.RingOp = .{};
     srv: *Server = null;
-    slot: i64 = -1;
+    slot: ?i64 = null;
 }
 
 private onConnRead :: (op: *event.RingOp, res: i32, flags: u32) {
     o := op.(*void).(*ConnOp);
-    o.srv.connReadReady(o.slot, res, flags);
+    o.srv.connReadReady(o.slot?!, res, flags);
 }
 
 private onConnWrite :: (op: *event.RingOp, res: i32, flags: u32) {
     o := op.(*void).(*ConnOp);
-    o.srv.connWriteReady(o.slot, res);
+    o.srv.connWriteReady(o.slot?!, res);
 }
 
 private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
@@ -452,18 +452,23 @@ private Conn :: struct {
     // `readPaused`: the server takes no read event. `readPending`: bytes
     // arrived that no read took until EAGAIN. `redrive`: the slot is on the
     // list of `Server.redriveHead`. `rdLive`, `writeInFlight`: an event of
-    // the op follows. `draining`: the slot closed, and it is free once
-    // the last event of each op came.
+    // the op follows. `writeCanceling`: the cancel of the write watch is
+    // sent. `draining`: the slot closed, and it is free once the last event
+    // of each op came. `closeFd`: the descriptor of a draining slot, which
+    // closes at that last event.
     rop: ConnOp = .{};
     wop: ConnOp = .{};
     watching: bool = false;
     readPaused: bool = false;
     readPending: bool = false;
     redrive: bool = false;
-    redriveNext: i64 = -1;
+    redrivePrev: ?i64 = null;
+    redriveNext: ?i64 = null;
     rdLive: bool = false;
     writeInFlight: bool = false;
+    writeCanceling: bool = false;
     draining: bool = false;
+    closeFd: ?i32 = null;
     // deadline value of this conn's live heap entry (0 = none).
     // Kept so a deadline EXTENSION doesn't push a second entry — the live
     // (earlier) entry re-arms itself from the current deadline when it
@@ -1331,10 +1336,20 @@ Server :: struct {
     lop: ConnOp = .{};
     lopWatching: bool = false;
     lopLive: bool = false;
+    // The listener descriptor that closes at the last event of its watch.
+    lfdClose: ?i32 = null;
     // The closed slots that wait for the last event of a watch, and the
     // slots whose read step runs again (`Conn.redrive`).
     drainingN: i64 = 0;
-    redriveHead: i64 = -1;
+    redriveHead: ?i64 = null;
+    // The `Upgrade.take` calls that did not return.
+    handOverN: i64 = 0;
+    // The end of the wait of `driveWorker` on `loopWord`, on the clock of
+    // `event.deadlineIn`, while it waits. A deadline before it wakes the
+    // wait.
+    waitUntil: ?i64 = null;
+    // The value of `loopWord` before the last pumps of `driveWorker`.
+    loopSeen: u32 = 0;
     conns: [*]Conn = null;
     ownAlloc: Allocator;
     // The handler's third argument is `ctx`, an opaque word the app
@@ -1458,6 +1473,12 @@ Server :: struct {
         if c.hqDeadline == 0 or dl < c.hqDeadline {
             self.heapPush(dl, slot, c.gen);
             c.hqDeadline = dl;
+            if until := self.waitUntil {
+                if dl < until {
+                    self.waitUntil = null;
+                    io.wakeWord(*self.loopWord);
+                }
+            }
         }
     }
 
@@ -1799,11 +1820,7 @@ Server :: struct {
                 return;
             }
             c.readPaused = false;
-            if c.readPending and !c.redrive {
-                c.redrive = true;
-                c.redriveNext = self.redriveHead;
-                self.redriveHead = slot;
-            }
+            if c.readPending { self.scheduleRedrive(slot); }
             return;
         }
         try self.loop.addRead(c.fd, slot);
@@ -1823,7 +1840,7 @@ Server :: struct {
     readDrop :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
         if core := self.core {
-            if c.writeInFlight { c.writeInFlight = evm.evented.unwatchWriteOnce(core, c.fd, *c.wop.op); }
+            self.writeCancel(slot);
             if c.watching {
                 c.watching = false;
                 c.rdLive = evm.evented.unwatchReady(core, c.fd, *c.rop.op);
@@ -1854,12 +1871,20 @@ Server :: struct {
     }
 
     writeOff :: (self: *Server, slot: i64) {
-        c: *Conn = *self.conns[slot];
-        if core := self.core {
-            if c.writeInFlight { c.writeInFlight = evm.evented.unwatchWriteOnce(core, c.fd, *c.wop.op); }
+        if self.core != null {
+            self.writeCancel(slot);
             return;
         }
-        self.loop.delWrite(c.fd);
+        self.loop.delWrite(self.conns[slot].fd);
+    }
+
+    // Ends the write watch of the connection in `slot` under a worker loop.
+    // A watch whose cancel is sent takes no second cancel.
+    writeCancel :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if !c.writeInFlight or c.writeCanceling { return; }
+        c.writeInFlight = evm.evented.unwatchWriteOnce(self.core?!, c.fd, *c.wop.op);
+        c.writeCanceling = c.writeInFlight;
     }
 
     wakeLoop :: (self: *Server) {
@@ -1891,7 +1916,7 @@ Server :: struct {
         }
         if !c.watching or (res & (event.READY_IN | event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) == 0 { return; }
         c.readPending = true;
-        if c.readPaused { return; }
+        if c.readPaused and !(c.state == CONN_WRITING and c.tlsWrWantRead) { return; }
         self.dispatchReady(slot, true, false, (res & (event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) != 0);
         self.redriveAll();
     }
@@ -1901,6 +1926,7 @@ Server :: struct {
     connWriteReady :: (self: *Server, slot: i64, res: i32) {
         c: *Conn = *self.conns[slot];
         c.writeInFlight = false;
+        c.writeCanceling = false;
         if c.state == CONN_FREE or !c.watching {
             self.settleDrain(slot);
             return;
@@ -1922,24 +1948,57 @@ Server :: struct {
     // A closed slot whose ops gave their last events goes back to the free
     // list.
     settleDrain :: (self: *Server, slot: i64) {
-        c: *Conn = *self.conns[slot];
-        if !c.draining or c.rdLive or c.writeInFlight { return; }
-        c.draining = false;
+        conn: *Conn = *self.conns[slot];
+        if !conn.draining or conn.rdLive or conn.writeInFlight { return; }
+        if fd := conn.closeFd {
+            conn.closeFd = null;
+            c.close(fd);
+        }
+        conn.draining = false;
         self.drainingN -= 1;
-        c.nextFree = self.freeHead;
+        conn.nextFree = self.freeHead;
         self.freeHead = slot;
         if self.drainingN == 0 { io.wakeWord(*self.loopWord); }
+    }
+
+    // Puts the slot on the redrive list once.
+    scheduleRedrive :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if c.redrive { return; }
+        c.redrive = true;
+        c.redrivePrev = null;
+        c.redriveNext = self.redriveHead;
+        if h := self.redriveHead { self.conns[h].redrivePrev = slot; }
+        self.redriveHead = slot;
+    }
+
+    unlinkRedrive :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if !c.redrive { return; }
+        if p := c.redrivePrev { self.conns[p].redriveNext = c.redriveNext; }
+        else { self.redriveHead = c.redriveNext; }
+        if n := c.redriveNext { self.conns[n].redrivePrev = c.redrivePrev; }
+        c.redrive = false;
+        c.redrivePrev = null;
+        c.redriveNext = null;
+    }
+
+    // After a response under a worker loop: a connection that waits for a
+    // request runs its read step again where bytes arrived that no read
+    // took.
+    redriveIfPending :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if (c.state == CONN_KEEPALIVE or c.state == CONN_READING) and c.watching and !c.readPaused and c.readPending {
+            self.scheduleRedrive(slot);
+        }
     }
 
     // Runs the read step of each connection whose read events came back
     // while bytes waited.
     redriveAll :: (self: *Server) {
-        while self.redriveHead >= 0 {
-            slot := self.redriveHead;
+        while slot := self.redriveHead {
             c: *Conn = *self.conns[slot];
-            self.redriveHead = c.redriveNext;
-            c.redriveNext = -1;
-            c.redrive = false;
+            self.unlinkRedrive(slot);
             if c.state != CONN_FREE and c.watching and !c.readPaused and c.readPending {
                 self.dispatchReady(slot, true, false, false);
             }
@@ -1950,17 +2009,24 @@ Server :: struct {
         if (flags & event.READY_MORE) == 0 {
             if !self.lopWatching {
                 self.lopLive = false;
+                if fd := self.lfdClose {
+                    self.lfdClose = null;
+                    c.close(fd);
+                }
                 io.wakeWord(*self.loopWord);
                 return;
             }
-            // The loop ended a watch that the server did not end.
-            if !evm.evented.watchReady(self.core?!, self.lfd, *self.lop.op) {
-                self.lopWatching = false;
+            // The loop ended a watch that the server did not end. An error
+            // of the listener stops the server: a new watch of it gives the
+            // error again.
+            self.lopWatching = false;
+            if res <= 0 or (res & event.READY_ERR) != 0 or !evm.evented.watchReady(self.core?!, self.lfd, *self.lop.op) {
                 self.emit(EventKind.LISTEN_ERROR, -1, 0);
                 self.stopping.store(true, .release);
                 io.wakeWord(*self.loopWord);
                 return;
             }
+            self.lopWatching = true;
         }
         if !self.lopWatching or self.lfdRemoved { return; }
         self.acceptReady();
@@ -2048,12 +2114,16 @@ Server :: struct {
         }
         dropSwitch(conn.switched);
         conn.switched = null;
+        self.unlinkRedrive(slot);
         if conn.fd >= 0 {
             if conn.state != CONN_H2 {
                 self.readDrop(slot);
-                if conn.writeArmed { self.writeOff(slot); }
+                if conn.writeArmed and self.core == null { self.writeOff(slot); }
             }
-            c.close(conn.fd);
+            // A watch whose last event follows holds the file on io_uring:
+            // the descriptor closes at that event.
+            if conn.rdLive or conn.writeInFlight { conn.closeFd = conn.fd; }
+            else { c.close(conn.fd); }
             // A real connection occupied this slot — count the close and
             // surface it. Slots swept while already CONN_FREE (close()'s
             // teardown) carry fd < 0 and are not double-counted.
@@ -2225,10 +2295,10 @@ Server :: struct {
             // drains the fd) and may leave the slot in ANY state (close,
             // recycle, dispatch → CONN_BODY/CONN_HANDLING, linger) —
             // re-routing the remaining bits against the ORIGINAL state
-            // ladder would misdeliver them. Stop here: both
-            // backends are level-triggered, so anything unconsumed
-            // (e.g. a writable for a response drain) re-surfaces at the
-            // next wait.
+            // ladder would misdeliver them. Stop here: a writable that
+            // the slot still needs comes again (the loop of `tick` is
+            // level-triggered, and a worker loop arms the write watch again
+            // while `writeArmed`).
             self.readMore(slot);
             return;
         }
@@ -2260,7 +2330,7 @@ Server :: struct {
         c: *Conn = *self.conns[slot];
         self.readDrop(slot);
         if c.writeArmed {
-            self.writeOff(slot);
+            if self.core == null { self.writeOff(slot); }
             c.writeArmed = false;
         }
         c.state = CONN_H2;
@@ -2458,7 +2528,8 @@ Server :: struct {
             } else {
                 self.loop.delRead(self.lfd);
             }
-            c.close(self.lfd);
+            if self.lopLive { self.lfdClose = self.lfd; }
+            else { c.close(self.lfd); }
             self.lfd = -1;
             self.lfdRemoved = true;
             // stop() means "accept no more" — remove the AF_UNIX
@@ -2560,6 +2631,7 @@ Server :: struct {
         if !evm.evented.watchReady(core, self.lfd, *self.lop.op) { return false; }
         self.core = core;
         self.lopWatching = true;
+        self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
         self.loop.delRead(self.lfd);
         self.loop.flush() catch {};
         while !self.stopping.load(.acquire) { self.driveWorker(1000); }
@@ -2572,8 +2644,13 @@ Server :: struct {
             i += 1;
         }
         self.fiberTasks.cancel();
-        // `close` frees the ops that the last events of the watches name.
-        while self.drainingN > 0 or self.lopLive { self.driveWorker(50); }
+        // `close` frees the ops that the last events of the watches name,
+        // and the server that a parked `Upgrade.take` returns to.
+        while true {
+            seen := @atomicLoad(u32, *self.loopWord, .acquire);
+            if self.drainingN == 0 and !self.lopLive and self.handOverN == 0 { break; }
+            context.io.futexWaitUncancelable(*self.loopWord, seen);
+        }
         self.core = null;
         return true;
     }
@@ -2583,18 +2660,25 @@ Server :: struct {
     // evictions, the body and stream pumps that a task woke, and the
     // handler tasks that ended.
     driveWorker :: (self: *Server, maxWaitMs: i64) {
-        seen := @atomicLoad(u32, *self.loopWord, .acquire);
-        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead < 0 and (!self.stopping.load(.acquire) or self.stopBegun) {
+        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and (!self.stopping.load(.acquire) or self.stopBegun) {
             waitMs := maxWaitMs;
             if self.dheapLen > 0 {
                 left := event.remainingMs(self.dheap[0].deadline);
                 if left < waitMs { waitMs = left; }
             }
-            if waitMs > 0 {
+            if @atomicLoad(u32, *self.loopWord, .acquire) != self.loopSeen {
+                // A wake came during the last pumps: the worker polls its
+                // loop before the pumps run again.
+                io.yield();
+            } else if waitMs > 0 {
+                self.waitUntil = event.deadlineIn(waitMs);
                 // A cancel of the task of `run` stops the server.
-                context.io.futexWait(*self.loopWord, seen, io.untilNs(time.monoNs() + waitMs * 1000000)) catch { self.stopping.store(true, .release); };
+                context.io.futexWait(*self.loopWord, self.loopSeen, io.untilNs(time.monoNs() + waitMs * 1000000)) catch { self.stopping.store(true, .release); };
+                self.waitUntil = null;
             }
         }
+        // A wake during the pumps below ends the next wait at once.
+        self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
         self.sweepDeadlines();
         self.resumeBodyPumps();
         self.resumeStreamPumps();
@@ -3179,6 +3263,7 @@ Server :: struct {
                 // a blocked TLS READ cross-armed it — that retry still
                 // needs writability, and its routing does real work.)
                 c.tlsWrWantRead = true;
+                c.readPending = false;
                 if c.writeArmed and !c.tlsRdWantWrite {
                     self.writeOff(slot);
                     c.writeArmed = false;
@@ -4485,10 +4570,11 @@ Server :: struct {
             c.state = CONN_READING;
             self.setDeadline(slot, self.cfg.timeoutRequestMs);
             self.serveBuffered(slot);
-            return;
+        } else {
+            c.state = CONN_KEEPALIVE;
+            self.setDeadline(slot, self.cfg.timeoutKeepaliveMs);
         }
-        c.state = CONN_KEEPALIVE;
-        self.setDeadline(slot, self.cfg.timeoutKeepaliveMs);
+        self.redriveIfPending(slot);
     }
 
     // Give a drained 101's connection to its Upgrade.take. Bytes the client
@@ -4496,23 +4582,34 @@ Server :: struct {
     // buffers); the slot lets go of the socket and the TLS session and is
     // freed with the request scope once take returns.
     handOver :: (self: *Server, slot: i64) {
-        c: *Conn = *self.conns[slot];
-        sw := c.switched?!;
-        c.switched = null;
+        conn: *Conn = *self.conns[slot];
+        sw := conn.switched?!;
+        conn.switched = null;
         self.tlsWantDrop(slot);
         self.readDrop(slot);
-        link : Link = .{ fd = c.fd, tls = c.tls, pending = string{ ptr = c.readBuf, len = c.readLen } };
-        c.fd = -1;
-        c.tls = null;
+        // The slot is free before `take`, which can park: the bytes past the
+        // request go with a copy.
+        pending : []u8 = .[];
+        if conn.readLen > 0 {
+            pending = mem.alloc(self.ownAlloc, u8, conn.readLen);
+            c.memcpy(pending.ptr, conn.readBuf, conn.readLen);
+        }
+        link : Link = .{ fd = conn.fd, tls = conn.tls, pending = string{ ptr = pending.ptr, len = pending.len } };
+        conn.fd = -1;
+        conn.tls = null;
         self.stClosed += 1;
         self.emit(EventKind.UPGRADE, slot, 0);
+        self.connClose(slot);
+        self.handOverN += 1;
         take := sw.upgrade.take;
         push .{ allocator = self.ownAlloc } {
             take(sw.upgrade.state, link);
         }
-        self.connClose(slot);
+        self.handOverN -= 1;
+        if pending.len > 0 { self.ownAlloc.deallocBytes(pending.ptr); }
         arena := sw.arena;
         arena.deinit();
+        if self.handOverN == 0 { io.wakeWord(*self.loopWord); }
     }
 
     // ── lingering close ─────────────────────────────────────────

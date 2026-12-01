@@ -1,0 +1,85 @@
+// An `http.Server` on the loop of an `io.Evented` worker gives a switched
+// connection to `Upgrade.take` once the 101 head drained. A take that parks
+// holds the end of `run`: the server stops once the take returned, also
+// where its drain time ends first.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+Flags :: struct {
+    taken: bool = false;
+    takeDone: bool = false;
+    pad: string = "";
+}
+
+take :: (state: *void, link: http.Link) {
+    f : *Flags = state;
+    f.taken = true;
+    io.sleep(io.ms(200)) catch {};
+    socks : [1]i64 = .[link.fd.(i64)];
+    context.io.netClose(socks[0 .. 1]);
+    f.takeDone = true;
+}
+
+drop :: (state: *void) {}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    f : *Flags = @reinterpret(*Flags, ctx);
+    resp.status = 101;
+    resp.addHeader("Upgrade", "probe");
+    resp.addHeader("Connection", "Upgrade");
+    resp.extraHeaders = concat(resp.extraHeaders, f.pad);
+    resp.upgrade = .{ take = take, drop = drop, state = f };
+}
+
+main :: () -> i64 {
+    // A head larger than a socket buffer drains on write events of the
+    // worker loop.
+    PAD :: 4 * 1024 * 1024;
+    raw := context.allocator.allocBytes(PAD + 9);
+    pad := string{ ptr = raw.([*]u8), len = PAD + 9 };
+    head := "X-Pad: ";
+    i : i64 = 0;
+    while i < head.len { pad.ptr[i] = head[i]; i += 1; }
+    while i < PAD + 7 { pad.ptr[i] = 'a'; i += 1; }
+    pad.ptr[PAD + 7] = '\r';
+    pad.ptr[PAD + 8] = '\n';
+    flags : Flags = .{ pad = pad };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", fibers = true, maxConn = 4, shutdownTimeoutMs = 10 }, route, @reinterpret(usize, *flags));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        client := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        text := "GET /up HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\n\r\n";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = text[0 .. text.len] })) catch { return 1; };
+        io.sleep(io.ms(50)) catch {};
+        buf : [65536]u8 = ---;
+        got : i64 = 0;
+        while got <= PAD {
+            parts : [1][]u8 = .[buf[0 .. 65536]];
+            n := io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), .duration(.{ ns = 2000000000 })) catch { break; };
+            if n <= 0 { break; }
+            got += n;
+        }
+        waits : i64 = 0;
+        while !flags.taken and waits < 2000 {
+            io.sleep(io.ms(1)) catch {};
+            waits += 1;
+        }
+        print("take started: {}\n", flags.taken);
+        srv.stop();
+        g.await() catch {};
+        print("run returned after the take returned: {}\n", flags.takeDone);
+        while !flags.takeDone { io.sleep(io.ms(10)) catch {}; }
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.close();
+    }
+    ev.deinit();
+    context.allocator.deallocBytes(raw);
+    0
+}
