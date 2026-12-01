@@ -577,6 +577,15 @@ A mouse drags a draggable view once it leaves the slop, before a list or a pan r
 
 **File and photo pickers, and drops from other apps** — on a `UIKitPlatform`. `pickFiles(types, multiple)` shows the file picker for the Uniform Type Identifiers given (`.["public.item"]` for any file), and `pickPhotos(multiple)` the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo. What the user picks arrives as `PlatformEvent.picked`, a `[]FileItem` with the `path` of a copy the app owns, the `name` the user saw and the `type`; a picker the user closed picks no file. On iPad the view takes a drop from another app: `dropOver(at)` follows the drag, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host loaded them, a link or a text as itself and anything else as a copy of its file in the temporary directory. The Android and SDL hosts have no pickers and take no drop.
 
+**Dictation** — on a `UIKitPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
+
+```sx
+button("Dictate", mem.closure(|| { plat.dictate(draft); }));
+button("Stop", mem.closure(|| { plat.stopDictation(); }));
+```
+
+The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and a move of the app to the background stops the microphone as `stopDictation()` does. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now, or `.failed` with the reason of the system. The session stays until then. The Android and SDL hosts do not dictate.
+
 **Fluent hover** — a build reads `fluent.isHovered(id)` beside `fluent.isPressed(id)`, under the id an element declares its hit region with, and styles the element by the pointer over it:
 
 ```sx
