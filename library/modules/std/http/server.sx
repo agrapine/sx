@@ -1221,7 +1221,7 @@ private runFiberJob :: (arg: usize) {
                     conn.bodyParked = false;
                     srv.bodyParkedN -= 1;
                 } else {
-                    srv.loop.delRead(conn.fd);
+                    srv.readOff(job.slot);
                 }
                 conn.readLen = 0;
                 conn.bodyMode = 0;
@@ -1728,6 +1728,24 @@ Server :: struct {
     // ── slot management ──────────────────────────────────────────────
 
     // pop the free-list head — O(1), no scan. -1 = at maxConn.
+    // ── readiness interest of a connection ──────────────────────────
+
+    readOn :: (self: *Server, slot: i64) -> !event.Error {
+        try self.loop.addRead(self.conns[slot].fd, slot);
+    }
+
+    readOff :: (self: *Server, slot: i64) {
+        self.loop.delRead(self.conns[slot].fd);
+    }
+
+    writeOn :: (self: *Server, slot: i64) -> !event.Error {
+        try self.loop.addWrite(self.conns[slot].fd, slot);
+    }
+
+    writeOff :: (self: *Server, slot: i64) {
+        self.loop.delWrite(self.conns[slot].fd);
+    }
+
     freeSlot :: (self: *Server) -> i64 {
         s := self.freeHead;
         if s >= 0 {
@@ -1811,8 +1829,8 @@ Server :: struct {
         conn.switched = null;
         if conn.fd >= 0 {
             if conn.state != CONN_H2 {
-                self.loop.delRead(conn.fd);
-                if conn.writeArmed { self.loop.delWrite(conn.fd); }
+                self.readOff(slot);
+                if conn.writeArmed { self.writeOff(slot); }
             }
             c.close(conn.fd);
             // A real connection occupied this slot — count the close and
@@ -1926,46 +1944,8 @@ Server :: struct {
                 continue;
             }
             slot := ev.udata;
-            c: *Conn = *self.conns[slot];
-            if c.state == CONN_FREE or c.fd != ev.fd { continue; }   // stale event for a recycled slot
-            if c.state == CONN_HANDLING { continue; }   // buffer frozen until the worker finishes
-            if c.state == CONN_BODY {                   // streaming body inbound
-                // a writable can also mean "retry the blocked TLS
-                // read" — the pump's read cross-armed the write watch.
-                if ev.readable or ev.eof or (ev.writable and c.tlsRdWantWrite) { self.bodyReady(slot); }
-                continue;
-            }
-            if c.state == CONN_TLS_HANDSHAKE {          // drive the handshake on either readiness
-                if ev.readable or ev.writable or ev.eof { self.driveHandshake(slot); }
-                continue;
-            }
-            if c.state == CONN_LINGER {                 // discard until EOF
-                if ev.readable or ev.eof { self.lingerDrain(slot); }
-                continue;
-            }
-            if ev.writable and c.tlsRdWantWrite {
-                // the writable IS the blocked TLS read's retry signal.
-                // readMore consumes the event's readable too (its loop
-                // drains the fd) and may leave the slot in ANY state (close,
-                // recycle, dispatch → CONN_BODY/CONN_HANDLING, linger) —
-                // re-routing the remaining bits against the ORIGINAL state
-                // ladder would misdeliver them. Stop here: both
-                // backends are level-triggered, so anything unconsumed
-                // (e.g. a writable for a response drain) re-surfaces at the
-                // next wait.
-                self.readMore(slot);
-                continue;
-            }
-            if ev.writable and c.state == CONN_WRITING {
-                self.writeMore(slot);
-                continue;
-            }
-            if ev.readable or ev.eof {
-                // readability resumes a write blocked on a
-                // read-direction TLS want; otherwise it is inbound data.
-                if c.state == CONN_WRITING and c.tlsWrWantRead { self.writeMore(slot); }
-                else { self.readMore(slot); }
-            }
+            if self.conns[slot].fd != ev.fd { continue; }   // stale event for a recycled slot
+            self.dispatchReady(slot, ev.readable, ev.writable, ev.eof);
         }
 
         // Deadline eviction — after I/O, so a request that just arrived
@@ -1992,6 +1972,50 @@ Server :: struct {
         return;
     }
 
+    // Runs the step of the connection in `slot` that its readiness gives.
+    dispatchReady :: (self: *Server, slot: i64, readable: bool, writable: bool, eof: bool) {
+        c: *Conn = *self.conns[slot];
+        if c.state == CONN_FREE { return; }
+        if c.state == CONN_HANDLING { return; }   // buffer frozen until the worker finishes
+        if c.state == CONN_BODY {                   // streaming body inbound
+            // a writable can also mean "retry the blocked TLS
+            // read" — the pump's read cross-armed the write watch.
+            if readable or eof or (writable and c.tlsRdWantWrite) { self.bodyReady(slot); }
+            return;
+        }
+        if c.state == CONN_TLS_HANDSHAKE {          // drive the handshake on either readiness
+            if readable or writable or eof { self.driveHandshake(slot); }
+            return;
+        }
+        if c.state == CONN_LINGER {                 // discard until EOF
+            if readable or eof { self.lingerDrain(slot); }
+            return;
+        }
+        if writable and c.tlsRdWantWrite {
+            // the writable IS the blocked TLS read's retry signal.
+            // readMore consumes the event's readable too (its loop
+            // drains the fd) and may leave the slot in ANY state (close,
+            // recycle, dispatch → CONN_BODY/CONN_HANDLING, linger) —
+            // re-routing the remaining bits against the ORIGINAL state
+            // ladder would misdeliver them. Stop here: both
+            // backends are level-triggered, so anything unconsumed
+            // (e.g. a writable for a response drain) re-surfaces at the
+            // next wait.
+            self.readMore(slot);
+            return;
+        }
+        if writable and c.state == CONN_WRITING {
+            self.writeMore(slot);
+            return;
+        }
+        if readable or eof {
+            // readability resumes a write blocked on a
+            // read-direction TLS want; otherwise it is inbound data.
+            if c.state == CONN_WRITING and c.tlsWrWantRead { self.writeMore(slot); }
+            else { self.readMore(slot); }
+        }
+    }
+
     // close the slot of each HTTP/2 connection that ended by itself.
     finalizeH2 :: (self: *Server) {
         if self.h2EndedN == 0 { return; }
@@ -2006,9 +2030,9 @@ Server :: struct {
     // its own, with the bytes it read so far.
     startH2 :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
-        self.loop.delRead(c.fd);
+        self.readOff(slot);
         if c.writeArmed {
-            self.loop.delWrite(c.fd);
+            self.writeOff(slot);
             c.writeArmed = false;
         }
         c.state = CONN_H2;
@@ -2068,7 +2092,7 @@ Server :: struct {
                     // conn stays read-parked: inbound is discard-only
                     // until the linger close.
                     rae := false;
-                    self.loop.addRead(c.fd, i) catch { rae = true; };
+                    self.readOn(i) catch { rae = true; };
                     if rae {
                         self.emit(EventKind.READ_FAULT, i, 0);
                         self.connClose(i);
@@ -2340,7 +2364,7 @@ Server :: struct {
             self.stAccepted += 1;
             self.emit(EventKind.ACCEPT, slot, 0);
             are := false;
-            self.loop.addRead(fd, slot) catch { are = true; };
+            self.readOn(slot) catch { are = true; };
             if are {
                 self.emit(EventKind.ACCEPT_FAULT, slot, 0);
                 self.connClose(slot);
@@ -2377,7 +2401,7 @@ Server :: struct {
         if step == TlsStep.WantWrite {
             if !c.writeArmed {
                 awe := false;
-                self.loop.addWrite(c.fd, slot) catch { awe = true; };
+                self.writeOn(slot) catch { awe = true; };
                 if awe {
                     self.emit(EventKind.TLS_HANDSHAKE_FAULT, slot, 0);
                     self.connClose(slot);
@@ -2389,7 +2413,7 @@ Server :: struct {
         }
         // No longer waiting on writability — drop the write watch if held.
         if c.writeArmed {
-            self.loop.delWrite(c.fd);
+            self.writeOff(slot);
             c.writeArmed = false;
         }
         if step == TlsStep.WantRead { return; }   // read watch stays armed
@@ -2423,7 +2447,7 @@ Server :: struct {
     bodyPark :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
         if c.bodyParked { return; }
-        self.loop.delRead(c.fd);
+        self.readOff(slot);
         c.bodyParked = true;
         self.bodyParkedN += 1;
     }
@@ -2445,7 +2469,7 @@ Server :: struct {
             c.bodyParked = false;
             self.bodyParkedN -= 1;
         } else {
-            self.loop.delRead(c.fd);
+            self.readOff(slot);
         }
         c.state = CONN_HANDLING;
         // Reading just parked for the handler stretch —
@@ -2476,7 +2500,7 @@ Server :: struct {
             c.bodyParked = false;
             self.bodyParkedN -= 1;
         } else {
-            self.loop.delRead(c.fd);
+            self.readOff(slot);
         }
         // Reading stops for good on this slot (it idles
         // for the owed completion) — a live cross-armed write watch would
@@ -2706,7 +2730,7 @@ Server :: struct {
                 // Still streaming and not re-parked → hungry for wire bytes.
                 if c.state == CONN_BODY and !c.bodyParked and c.bodyMode != 0 {
                     are := false;
-                    self.loop.addRead(c.fd, i) catch { are = true; };
+                    self.readOn(i) catch { are = true; };
                     if are {
                         self.emit(EventKind.READ_FAULT, i, 0);
                         self.connClose(i);
@@ -2777,7 +2801,7 @@ Server :: struct {
         if !c.tlsRdWantWrite { return; }
         c.tlsRdWantWrite = false;
         if c.writeArmed and c.state != CONN_WRITING {
-            self.loop.delWrite(c.fd);
+            self.writeOff(slot);
             c.writeArmed = false;
         }
     }
@@ -2798,7 +2822,7 @@ Server :: struct {
         if !c.tlsRdWantWrite { return; }
         c.tlsRdWantWrite = false;
         if c.writeArmed {
-            self.loop.delWrite(c.fd);
+            self.writeOff(slot);
             c.writeArmed = false;
         }
     }
@@ -2819,7 +2843,7 @@ Server :: struct {
                 c.tlsRdWantWrite = true;
                 if !c.writeArmed {
                     awe := false;
-                    self.loop.addWrite(c.fd, slot) catch { awe = true; };
+                    self.writeOn(slot) catch { awe = true; };
                     if awe { raise socket.Error.Closed; }
                     c.writeArmed = true;
                 }
@@ -2855,7 +2879,7 @@ Server :: struct {
                 // needs writability, and its routing does real work.)
                 c.tlsWrWantRead = true;
                 if c.writeArmed and !c.tlsRdWantWrite {
-                    self.loop.delWrite(c.fd);
+                    self.writeOff(slot);
                     c.writeArmed = false;
                 }
                 raise socket.Error.WouldBlock;
@@ -2919,7 +2943,7 @@ Server :: struct {
                     // otherwise spin the loop), discard the over-cap bytes,
                     // and close once the in-flight response finishes.
                     if c.state == CONN_WRITING {
-                        self.loop.delRead(c.fd);
+                        self.readOff(slot);
                         c.readLen = 0;
                         c.resetParse();
                         c.closeAfter = true;
@@ -3653,7 +3677,7 @@ Server :: struct {
             // readable event instantly every tick (100% CPU for the whole
             // handler runtime). drainCompletions re-arms on attach; the
             // 504 sweep path deliberately does NOT (it always closes).
-            self.loop.delRead(conn.fd);
+            self.readOff(slot);
             return false;
         }
 
@@ -3877,7 +3901,7 @@ Server :: struct {
                     conn.bodyParked = false;
                     self.bodyParkedN -= 1;
                 } else {
-                    self.loop.delRead(conn.fd);
+                    self.readOff(done.slot);
                 }
                 conn.readLen = 0;
                 conn.resetParse();
@@ -3900,7 +3924,7 @@ Server :: struct {
             // re-arm: inbound is discard-only until the linger close.)
             if !early {
                 rae := false;
-                self.loop.addRead(conn.fd, done.slot) catch { rae = true; };
+                self.readOn(done.slot) catch { rae = true; };
                 if rae {
                     self.ownAlloc.deallocBytes(done.out.buf);
                     // the chan is NOT attached yet, so the
@@ -4066,7 +4090,7 @@ Server :: struct {
                     // read watch delivers the retry.
                     if !c.writeArmed and !c.tlsWrWantRead {
                         awe := false;
-                        self.loop.addWrite(c.fd, slot) catch { awe = true; };
+                        self.writeOn(slot) catch { awe = true; };
                         if awe {                             // arming the write watch failed
                             self.emit(EventKind.WRITE_FAULT, slot, 0);
                             self.connClose(slot);
@@ -4101,7 +4125,7 @@ Server :: struct {
                 // staged would spin the loop. (unless a blocked TLS
                 // READ owns the cross-armed watch — its retry needs it.)
                 if c.writeArmed and !c.tlsRdWantWrite {
-                    self.loop.delWrite(c.fd);
+                    self.writeOff(slot);
                     c.writeArmed = false;
                 }
                 c.state = CONN_WRITING;
@@ -4130,7 +4154,7 @@ Server :: struct {
         }
         // keep the watch when a blocked TLS read cross-armed it.
         if c.writeArmed and !c.tlsRdWantWrite {
-            self.loop.delWrite(c.fd);
+            self.writeOff(slot);
             c.writeArmed = false;
         }
         // free only per-response buffers (pool attach, stream
@@ -4175,7 +4199,7 @@ Server :: struct {
         sw := c.switched?!;
         c.switched = null;
         self.tlsWantDrop(slot);
-        self.loop.delRead(c.fd);
+        self.readOff(slot);
         link : Link = .{ fd = c.fd, tls = c.tls, pending = string{ ptr = c.readBuf, len = c.readLen } };
         c.fd = -1;
         c.tls = null;
@@ -4207,7 +4231,7 @@ Server :: struct {
         self.tlsWantDrop(slot);
         context.io.netShutdown(c.fd, .send) catch {};
         are := false;
-        self.loop.addRead(c.fd, slot) catch { are = true; };
+        self.readOn(slot) catch { are = true; };
         if are {   // can't watch the fd: fall back to the abrupt close
             self.connClose(slot);
             return;
