@@ -1,0 +1,1674 @@
+// `io.Dispatch`: the `Io` of Grand Central Dispatch, for macOS, iOS and the
+// other Apple targets.
+//
+// A task is a fiber. A fiber runs as a block on one GCD queue, concurrent
+// unless `serial` holds: a fiber that becomes ready goes to the queue, and GCD
+// picks the thread. A fiber can park on one thread and go on on another.
+// The instance has no ready queue of its own.
+//
+// - A futex wait parks in the process-wide wait table of `park`. A wake from
+//   any thread gives the fiber to the queue.
+// - A socket, a pipe or a terminal takes a non-blocking attempt, then a READ
+//   or a WRITE dispatch source continues the fiber.
+// - `sleep`, a futex timeout and the timeout of a batch are a dispatch timer.
+// - `childWait` waits on a PROC source, then reaps the child.
+// - File, directory, process and memory map work is a blocking call on the
+//   thread of the fiber. GCD adds threads while its threads block, up to its
+//   own limit, so a blocking call stops no other fiber.
+// - A cancel request makes a cancelable park ready: the fiber cancels its
+//   sources and gives `Canceled`. A blocking call gets no signal: the next
+//   cancellation point gives `Canceled`.
+//
+// Each slot but `futexWake` and `crashHandler` runs on a fiber of the
+// instance. A build with safety checks panics where one does not.
+//
+// `setup` makes the calling code the first fiber and gives it to the queue,
+// and `deinit` waits for the other fibers, then brings the first fiber back
+// to the thread of `setup`:
+//
+//     d : io.Dispatch = .{};
+//     try d.setup();
+//     push .{ io = *d } { try serve(); }
+//     d.deinit();
+//
+// From `setup` to `deinit`, the thread of `setup` waits on a semaphore and
+// runs nothing. An app whose main thread runs a run loop
+// (UIKit, AppKit) does not call `setup` on that thread: it keeps the main
+// thread for its run loop, and calls `setup`, the work and `deinit` in a
+// `thread.Thread` of its own, which waits while the fibers run on GCD.
+dispatch :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/trace.sx";
+    @import "modules/std/park.sx";
+    @import "modules/std/random.sx";
+    @import "modules/std/threaded.sx";
+    @import "modules/std/sysio.sx";
+    @import "modules/std/posix.sx";
+    @import "modules/std/socket.sx";
+    fib :: @import "modules/std/fiber.sx";
+
+    // --- Grand Central Dispatch (libdispatch, in libSystem) ---
+
+    dispatch_queue_create :: (label: [*:0]u8, attr: *void) -> *void extern c.libc;
+    dispatch_async_f :: (queue: *void, ctx: *void, work: (*void) -> void abi(.c)) extern c.libc;
+    dispatch_source_create :: (kind: *void, handle: usize, mask: usize, queue: *void) -> *void extern c.libc;
+    dispatch_set_context :: (obj: *void, ctx: *void) extern c.libc;
+    dispatch_source_set_event_handler_f :: (source: *void, handler: (*void) -> void abi(.c)) extern c.libc;
+    dispatch_source_set_cancel_handler_f :: (source: *void, handler: (*void) -> void abi(.c)) extern c.libc;
+    dispatch_source_set_timer :: (source: *void, start: u64, interval: u64, leeway: u64) extern c.libc;
+    dispatch_source_cancel :: (source: *void) extern c.libc;
+    dispatch_resume :: (obj: *void) extern c.libc;
+    dispatch_release :: (obj: *void) extern c.libc;
+    dispatch_barrier_sync_f :: (queue: *void, ctx: *void, work: (*void) -> void abi(.c)) extern c.libc;
+    dispatch_time :: (when: u64, delta: i64) -> u64 extern c.libc;
+    dispatch_semaphore_create :: (value: i64) -> *void extern c.libc;
+    dispatch_semaphore_wait :: (sem: *void, timeout: u64) -> i64 extern c.libc;
+    dispatch_semaphore_signal :: (sem: *void) -> i64 extern c.libc;
+
+    _dispatch_queue_attr_concurrent : u8 extern;
+    _dispatch_source_type_read : u8 extern;
+    _dispatch_source_type_write : u8 extern;
+    _dispatch_source_type_proc : u8 extern;
+    _dispatch_source_type_timer : u8 extern;
+
+    TIME_NOW : u64 : 0;
+    TIME_FOREVER : u64 : 0xFFFFFFFFFFFFFFFF;
+    PROC_EXIT : usize : 0x80000000;
+
+    // The stack that the thread of `setup` runs on while the first fiber
+    // runs on GCD.
+    HOME_STACK :: 65536;
+    // The context and result bytes of a task that the top of the stack of
+    // its fiber holds, at most. Larger bytes come from the allocator.
+    TASK_BYTES :: 4096;
+
+    // The low 4 bits of `Fiber.state`. The bits above count the parks of the
+    // fiber: a claim names the park it ends, and a claim of a park that
+    // ended does nothing. A fiber that parks is `PARKING` until its thread
+    // switched off its stack, then `PARKED`. A claim of a `PARKING` fiber
+    // makes it `NOTIFIED`, and the thread runs it again at once. `PARKING_C`
+    // and `PARKED_C` are the same states of a park that a cancel request
+    // ends.
+    READY     : u32 : 0;
+    RUNNING   : u32 : 1;
+    PARKED    : u32 : 2;
+    DONE      : u32 : 3;
+    PARKING   : u32 : 4;
+    NOTIFIED  : u32 : 5;
+    PARKING_C : u32 : 6;
+    PARKED_C  : u32 : 7;
+
+    NONE      : u32 : 0;
+    REQUESTED : u32 : 1;
+    TAKEN     : u32 : 2;
+
+    GROUP_COUNT   : u32 : 0x7fffffff;
+    GROUP_WAITERS : u32 : 0x80000000;
+
+    // What the thread does once a fiber switched off its stack.
+    Pending :: enum { none; park; yield; done; exit; }
+
+    Fiber :: struct {
+        ctx: fib.fiber.FiberCtx = ---;
+        state: atomic.Atomic(u32) = .{ value = 0 };
+        pending: Pending = .none;
+        protection: CancelProtection = .unblocked;
+        parkCancelable: bool = false;
+        d: *Dispatch = null;
+        // The context that the fiber switches to when it parks: the block
+        // that runs it, or the thread of `setup`.
+        carrier: *fib.fiber.FiberCtx = null;
+        // `NONE`, `REQUESTED`, or `TAKEN` once a cancellation point gave
+        // `Canceled`: the cancel word of the first fiber.
+        cancel: atomic.Atomic(u32) = .{ value = 0 };
+        // The cancel word in force: `cancel`, or the word of the task.
+        cs: *atomic.Atomic(u32) = null;
+        task: *Task = null;
+        pw: park.Waiter = .{};
+        next: *Fiber = null;
+        // The block of the stack, and its top. The first fiber runs on the
+        // stack of the thread of `setup`, and holds no block.
+        stackBlock: *void = null;
+        top: u64 = 0;
+        // The stack top that the fiber starts at: below it, the context and
+        // result bytes of its task.
+        bootTop: u64 = 0;
+        dctx: Context = ---;
+        rec: Task = .{};
+        ring: trace.Ring = .{};
+        block: *void = null;
+    }
+
+    // A task that `async`, `concurrent` or a group starts. The record is in
+    // its fiber.
+    Task :: struct {
+        start: Closure(*void, *void) -> void = ---;
+        groupStart: Closure(*void) -> void = ---;
+        ctx: *void = null;
+        result: *void = null;
+        fiber: *Fiber = null;
+        // 1 once the task returned. `await` waits on it.
+        done: atomic.Atomic(u32) = .{ value = 0 };
+        cancel: atomic.Atomic(u32) = .{ value = 0 };
+        group: *TaskGroup = null;
+        groupPrev: *Task = null;
+        groupNext: *Task = null;
+        // The fiber goes back to the free list when it returned and, for a
+        // task that is not of a group, when `await` took the result: the
+        // last of the two does it.
+        refs: atomic.Atomic(u32) = .{ value = 0 };
+        heap: *void = null;
+    }
+
+    // One dispatch source of one park of `fiber`. The fiber and the cancel
+    // handler each hold a reference: the last one releases the source and
+    // frees the record. `fired` is set before the event handler claims the
+    // fiber. `canceled` is set once the cancel handler runs: GCD reads the
+    // descriptor of a READ or WRITE source until then.
+    Watch :: struct {
+        fiber: *Fiber = null;
+        seq: u32 = 0;
+        source: *void = null;
+        refs: atomic.Atomic(u32) = .{ value = 2 };
+        fired: atomic.Atomic(u32) = .{ value = 0 };
+        canceled: atomic.Atomic(u32) = .{ value = 0 };
+        d: *Dispatch = null;
+    }
+
+    Dispatch :: struct {
+        allocator: Allocator = mem.cAllocator;
+        // A serial queue: the fibers run one at a time, in the order they
+        // become ready.
+        serial: bool = false;
+        // How late a timer of the instance can fire, so that GCD can group
+        // the wakes of the system.
+        leewayNs: i64 = 0;
+        queue: *void = null;
+        exitSem: *void = null;
+        first: *Fiber = null;
+        homeCtx: fib.fiber.FiberCtx = ---;
+        homeBlock: *void = null;
+        homeRing: trace.Ring = .{};
+        outerRing: *trace.Ring = null;
+        // The fibers that did not return, the first fiber included. The
+        // fiber that takes it to 1 wakes `deinit`, and reads the instance no
+        // more.
+        live: atomic.Atomic(u32) = .{ value = 0 };
+        // The sources whose records are not freed yet. `deinit` waits until
+        // none is left.
+        watches: atomic.Atomic(u32) = .{ value = 0 };
+        // The fibers that returned. Their records stay until `deinit`: a
+        // late event handler of a source can read the state of a fiber.
+        freeLock: park.Lock = .{};
+        free: *Fiber = null;
+        // Every fiber record but the first, linked by `block`'s owner list.
+        all: *FiberLink = null;
+
+        // Makes the calling code the first fiber of the instance, which
+        // returns from `setup` as a block of the queue.
+        setup :: (self: *Dispatch) -> !IoErr.Failed {
+            if self.leewayNs < 0 { raise .Failed; }
+            attr : *void = null;
+            if !self.serial { attr = (*_dispatch_queue_attr_concurrent).(*void); }
+            self.queue = dispatch_queue_create("sx.io.Dispatch", attr);
+            if self.queue == null { raise .Failed; }
+            self.exitSem = dispatch_semaphore_create(0);
+            if self.exitSem == null {
+                dispatch_release(self.queue);
+                raise .Failed;
+            }
+            self.homeBlock = self.allocator.allocBytes(HOME_STACK + 16);
+            first := newRecord(self);
+            if self.homeBlock == null or first == null {
+                if self.homeBlock != null { self.allocator.deallocBytes(self.homeBlock); }
+                if first != null { self.allocator.deallocBytes(first.block); }
+                dispatch_release(self.exitSem);
+                dispatch_release(self.queue);
+                raise .Failed;
+            }
+            self.free = null;
+            self.all = null;
+            self.watches.store(0, .relaxed);
+            top := (@reinterpret(usize, self.homeBlock).(u64) + HOME_STACK.(u64)) & ~(15).(u64);
+            bootContext(*self.homeCtx, top, @reinterpret(u64, homeEntry), @reinterpret(usize, self));
+            first.state.store(RUNNING, .relaxed);
+            first.cs = *first.cancel;
+            first.carrier = *self.homeCtx;
+            self.homeRing = .{};
+            self.outerRing = trace.swap(*first.ring);
+            self.first = first;
+            self.live.store(1, .release);
+            setCurrent(first);
+            first.pending = .yield;
+            switchOut(first);
+        }
+
+        // The fiber of the calling thread, which runs a slot of `self`.
+        on :: (self: *Dispatch) -> *Fiber {
+            f := currentFiber() ?? { @panic("io.Dispatch: a slot runs on a thread that runs no fiber of the instance"); };
+            inline if @host.safety {
+                if f.d != self { @panic("io.Dispatch: a slot runs on a fiber of another instance"); }
+            }
+            return f;
+        }
+
+        // Waits until each fiber but the first returned, then brings the
+        // first fiber back to the thread of `setup`. The barrier returns once
+        // no block of the queue runs: a block that ended a fiber or dropped a
+        // source can still run after the count it decremented reached its
+        // end.
+        deinit :: (self: *Dispatch) {
+            f := self.on();
+            while true {
+                n := self.live.load(.acquire);
+                if n <= 1 { break; }
+                self.wait(f, *self.live.value, n, null);
+            }
+            f.pending = .exit;
+            switchOut(f);
+            setCurrent(null);
+            while true {
+                n := self.watches.load(.acquire);
+                if n == 0 { break; }
+                park.waitThread(*self.watches.value, n, null);
+            }
+            dispatch_barrier_sync_f(self.queue, null, keepNothing);
+            dispatch_release(self.queue);
+            dispatch_release(self.exitSem);
+            l := self.all;
+            while l != null {
+                nxt := l.next;
+                g := l.fiber;
+                if g.rec.heap != null { self.allocator.deallocBytes(g.rec.heap); }
+                freeStack(self, g);
+                self.allocator.deallocBytes(g.block);
+                self.allocator.deallocBytes(l.(*void));
+                l = nxt;
+            }
+            self.all = null;
+            self.free = null;
+            self.allocator.deallocBytes(self.homeBlock);
+            self.outerRing.* = f.ring;
+            trace.swap(self.outerRing);
+            self.allocator.deallocBytes(f.block);
+            self.first = null;
+        }
+
+        // --- tasks ---
+
+        newTask :: (self: *Dispatch, ctx: []u8, resultLen: i64, refs: u32) -> *Task {
+            f := takeFiber(self);
+            if f == null { return null; }
+            t := *f.rec;
+            t.fiber = f;
+            t.done = .{ value = 0 };
+            t.cancel = .{ value = NONE };
+            t.group = null;
+            t.groupPrev = null;
+            t.groupNext = null;
+            t.refs = .{ value = refs };
+            t.heap = null;
+            ctxLen := mem.alignUp(ctx.len, 16);
+            need := ctxLen + mem.alignUp(resultLen, 16);
+            top := f.top;
+            bytes : [*]u8 = null;
+            if need > TASK_BYTES {
+                t.heap = self.allocator.allocBytes(need);
+                if t.heap == null {
+                    recycle(self, f);
+                    return null;
+                }
+                bytes = t.heap.([*]u8);
+            } else {
+                top -= need.(u64);
+                bytes = @reinterpret([*]u8, top);
+            }
+            t.ctx = bytes;
+            t.result = *bytes[ctxLen];
+            if ctx.len > 0 { c.memcpy(t.ctx, ctx.ptr, ctx.len); }
+            f.bootTop = top;
+            f.task = t;
+            f.cs = *t.cancel;
+            return t;
+        }
+
+        // Gives the fiber to the queue. `f.cs` keeps its value: a group
+        // cancel can reach the task before its fiber starts.
+        launch :: (self: *Dispatch, f: *Fiber) {
+            mem.shareContextArena();
+            f.dctx = context;
+            f.ring = .{};
+            f.pending = .none;
+            f.d = self;
+            f.cancel.store(NONE, .relaxed);
+            f.protection = .unblocked;
+            f.parkCancelable = false;
+            bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
+            self.live.fetchAdd(1, .relaxed);
+            f.state.store(stateWord(seqOf(f.state.load(.relaxed)), READY), .release);
+            dispatch_async_f(self.queue, f, resumeBlock);
+        }
+
+        async :: (self: *Dispatch, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void {
+            _ = self.on();
+            t := self.newTask(ctx, result.len, 2);
+            if t == null {
+                threaded.runInline(start, ctx.ptr, result.ptr);
+                return null;
+            }
+            t.start = start;
+            self.launch(t.fiber);
+            return t;
+        }
+
+        concurrent :: (self: *Dispatch, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) {
+            _ = self.on();
+            t := self.newTask(ctx, resultLen, 2);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.start = start;
+            self.launch(t.fiber);
+            return t;
+        }
+
+        // Waits until the task returned, copies its result to `result`, and
+        // frees the task.
+        await :: (self: *Dispatch, task: *void, result: []u8) {
+            f := self.on();
+            t : *Task = task.(*Task);
+            while t.done.load(.acquire) == 0 { self.wait(f, *t.done.value, 0, null); }
+            if result.len > 0 { c.memcpy(result.ptr, t.result, result.len); }
+            if t.refs.fetchSub(1, .acqRel) == 1 { recycle(self, t.fiber); }
+        }
+
+        cancel :: (self: *Dispatch, task: *void, result: []u8) {
+            _ = self.on();
+            self.requestTaskCancel(task.(*Task));
+            self.await(task, result);
+        }
+
+        // Asks the task to stop at its next cancellation point. Its fiber
+        // becomes ready where it is in a cancelable park.
+        requestTaskCancel :: (self: *Dispatch, t: *Task) {
+            _ = t.cancel.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
+            if t.done.load(.acquire) != 0 { return; }
+            f := t.fiber;
+            if f.task == t { cancelFiber(f); }
+        }
+
+        groupAsync :: (self: *Dispatch, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) {
+            _ = self.on();
+            t := self.newTask(ctx, 0, 1);
+            if t == null {
+                threaded.runGroupInline(start, ctx.ptr);
+                return;
+            }
+            t.groupStart = start;
+            join(g, t);
+            self.launch(t.fiber);
+        }
+
+        groupConcurrent :: (self: *Dispatch, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
+            _ = self.on();
+            t := self.newTask(ctx, 0, 1);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.groupStart = start;
+            join(g, t);
+            self.launch(t.fiber);
+        }
+
+        // Waits until each task of `g` returned. A cancel request ends the
+        // wait with `Canceled`, and the tasks go on.
+        groupAwait :: (self: *Dispatch, g: *TaskGroup, token: *void) -> !IoErr.Canceled {
+            f := self.on();
+            while true {
+                if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
+                n := markWaiter(g) ?? { return; };
+                try self.waitCancelable(f, *g.state, n, null);
+            }
+        }
+
+        groupCancel :: (self: *Dispatch, g: *TaskGroup, token: *void) {
+            f := self.on();
+            if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
+            park.lockWord(*g.lock);
+            t := g.token.(*Task);
+            while t != null {
+                self.requestTaskCancel(t);
+                t = t.groupNext;
+            }
+            park.unlockWord(*g.lock);
+            while true {
+                n := markWaiter(g) ?? { return; };
+                self.wait(f, *g.state, n, null);
+            }
+        }
+
+        // --- cancel ---
+
+        recancel :: (self: *Dispatch) {
+            f := self.on();
+            _ = f.cs.compareExchange(TAKEN, REQUESTED, .relaxed, .relaxed);
+        }
+
+        swapCancelProtection :: (self: *Dispatch, new: CancelProtection) -> CancelProtection {
+            f := self.on();
+            old := f.protection;
+            f.protection = new;
+            return old;
+        }
+
+        checkCancel :: (self: *Dispatch) -> !IoErr.Canceled {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+        }
+
+        // The panic path calls it on any thread.
+        crashHandler :: (self: *Dispatch) {
+            f := currentFiber() ?? { return; };
+            f.protection = .blocked;
+            f.cs.store(REQUESTED, .release);
+        }
+
+        // --- futex ---
+
+        futexWait :: (self: *Dispatch, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled {
+            f := self.on();
+            try self.waitCancelable(f, ptr, expected, threaded.deadlineOf(timeout));
+        }
+
+        futexWaitUncancelable :: (self: *Dispatch, ptr: *u32, expected: u32) {
+            f := self.on();
+            self.wait(f, ptr, expected, null);
+        }
+
+        // Any thread can call it.
+        futexWake :: (self: *Dispatch, ptr: *u32, maxWaiters: u32) {
+            park.wake(ptr, maxWaiters);
+        }
+
+        // Parks `f` while `*addr` holds `expected`, until a wake of `addr` or
+        // the deadline. It can return for no reason. Gives true where a wake
+        // ended the park.
+        wait :: (self: *Dispatch, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64) -> bool {
+            return self.parkOn(f, addr, expected, deadlineNs, false);
+        }
+
+        // Parks like `wait`, and gives `Canceled` where `f` has a cancel
+        // request, before the park or after it.
+        waitCancelable :: (self: *Dispatch, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64) -> (bool, !IoErr.Canceled) {
+            if takeRequest(f) { raise .Canceled; }
+            woken := self.parkOn(f, addr, expected, deadlineNs, f.protection == .unblocked);
+            if takeRequest(f) { raise .Canceled; }
+            return woken;
+        }
+
+        parkOn :: (self: *Dispatch, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
+            seq := beginPark(f, cancelable);
+            rec := *f.pw;
+            rec.addr = addr;
+            rec.state.store(park.IDLE, .relaxed);
+            if !park.enqueue(rec, expected) {
+                abortPark(f, seq);
+                return false;
+            }
+            tm : *Watch = null;
+            if dl := deadlineNs {
+                tm = self.watchTimer(f, seq, dl);
+                if tm == null {
+                    abortPark(f, seq);
+                    return park.leave(rec) == .released;
+                }
+            }
+            f.pending = .park;
+            switchOut(f);
+            if tm != null { unwatch(tm); }
+            return park.leave(rec) == .released;
+        }
+
+        // --- time and random ---
+
+        now :: (self: *Dispatch, clock: Clock) -> Timestamp {
+            _ = self.on();
+            return threaded.clockNow(clock);
+        }
+
+        clockResolution :: (self: *Dispatch, clock: Clock) -> Duration {
+            _ = self.on();
+            ts : c.Timespec = .{};
+            c.clock_getres(threaded.clockId(clock), *ts);
+            return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
+        }
+
+        // A dispatch timer. A zero duration gives the fiber to the end of the
+        // queue.
+        sleep :: (self: *Dispatch, timeout: Timeout) -> !IoErr.Canceled {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            if threaded.zeroDuration(timeout) {
+                f.pending = .yield;
+                switchOut(f);
+                return;
+            }
+            dl := threaded.deadlineOf(timeout) ?? {
+                while true {
+                    _ = beginPark(f, f.protection == .unblocked);
+                    f.pending = .park;
+                    switchOut(f);
+                    if takeRequest(f) { raise .Canceled; }
+                }
+                return;
+            };
+            while park.monoNs() < dl {
+                seq := beginPark(f, f.protection == .unblocked);
+                tm := self.watchTimer(f, seq, dl);
+                if tm == null {
+                    abortPark(f, seq);
+                    park.sleepTo(dl);
+                    return;
+                }
+                f.pending = .park;
+                switchOut(f);
+                unwatch(tm);
+                if takeRequest(f) { raise .Canceled; }
+            }
+        }
+
+        random :: (self: *Dispatch, buffer: []u8) {
+            _ = self.on();
+            threaded.fillRandom(buffer);
+        }
+
+        randomSecure :: (self: *Dispatch, buffer: []u8) {
+            _ = self.on();
+            random.osFill(buffer);
+        }
+
+        // --- sources ---
+
+        // A source of `kind` on `handle` that claims the park `seq` of `f`
+        // when it fires. Null where GCD gives no source.
+        watch :: (self: *Dispatch, f: *Fiber, seq: u32, kind: *void, handle: usize, mask: usize) -> *Watch {
+            w := mem.create(self.allocator, Watch);
+            if w == null { return null; }
+            w.* = .{ fiber = f, seq = seq, d = self };
+            w.source = dispatch_source_create(kind, handle, mask, self.queue);
+            if w.source == null {
+                self.allocator.deallocBytes(w.(*void));
+                return null;
+            }
+            dispatch_set_context(w.source, w);
+            dispatch_source_set_event_handler_f(w.source, watchFired);
+            dispatch_source_set_cancel_handler_f(w.source, watchCanceled);
+            self.watches.fetchAdd(1, .relaxed);
+            return w;
+        }
+
+        watchFd :: (self: *Dispatch, f: *Fiber, seq: u32, fd: i32, want: FdWant) -> *Watch {
+            kind := if want == .write then (*_dispatch_source_type_write).(*void) else (*_dispatch_source_type_read).(*void);
+            w := self.watch(f, seq, kind, fd.(usize), 0);
+            if w != null { dispatch_resume(w.source); }
+            return w;
+        }
+
+        watchTimer :: (self: *Dispatch, f: *Fiber, seq: u32, deadlineNs: i64) -> *Watch {
+            w := self.watch(f, seq, (*_dispatch_source_type_timer).(*void), 0, 0);
+            if w == null { return null; }
+            now := park.monoNs();
+            left := if deadlineNs <= now then 0 else deadlineNs - now;
+            dispatch_source_set_timer(w.source, dispatch_time(TIME_NOW, left), TIME_FOREVER, self.leewayNs.(u64));
+            dispatch_resume(w.source);
+            return w;
+        }
+
+        // Cancels the READ or WRITE source `w` of `f`, and parks `f` until the
+        // cancel handler of `w` ran: then the descriptor can be closed.
+        unwatchFd :: (self: *Dispatch, f: *Fiber, w: *Watch) {
+            dispatch_source_cancel(w.source);
+            while w.canceled.load(.acquire) == 0 { self.wait(f, *w.canceled.value, 0, null); }
+            dropWatch(w);
+        }
+
+        // --- operations ---
+
+        // A socket, a pipe or a terminal: an attempt that waits for nothing,
+        // then a READ or WRITE source. A regular file, an ioctl and the
+        // descriptors 1 and 2 take a blocking call.
+        operate :: (self: *Dispatch, op: Operation) -> (i64, !OpErr) {
+            f := self.on();
+            mode := sysio.streamModeOf(op);
+            if takeRequest(f) { raise .Canceled; }
+            if mode == .sync { return try sysio.operate(self, op); }
+            fd := sysio.handleOf(op).(i32);
+            while true {
+                if n := try sysio.operateNow(self, op, mode) { return n; }
+                _ = self.parkFd(f, fd, sysio.wantOf(op), null) catch { raise .Canceled; };
+            }
+            return 0;
+        }
+
+        // Parks `f` until a source reports `fd` ready for `want`, or until
+        // the clock of `time.monoNs` reaches `deadlineNs`. A cancel request
+        // ends the wait with `Canceled`. A descriptor that GCD does not watch
+        // is ready: the next call on it gives the error. A deadline that GCD
+        // gives no timer for ends the wait with `.timedOut`.
+        parkFd :: (self: *Dispatch, f: *Fiber, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
+            if takeRequest(f) { raise .Canceled; }
+            if fd < 0 { return .ready; }
+            while true {
+                if dl := deadlineNs { if park.monoNs() >= dl { return .timedOut; } }
+                seq := beginPark(f, f.protection == .unblocked);
+                w := self.watchFd(f, seq, fd, want);
+                if w == null {
+                    abortPark(f, seq);
+                    return .ready;
+                }
+                tm : *Watch = null;
+                if dl := deadlineNs {
+                    tm = self.watchTimer(f, seq, dl);
+                    if tm == null {
+                        abortPark(f, seq);
+                        self.unwatchFd(f, w);
+                        return .timedOut;
+                    }
+                }
+                f.pending = .park;
+                switchOut(f);
+                ready := w.fired.load(.acquire) != 0;
+                if tm != null { unwatch(tm); }
+                self.unwatchFd(f, w);
+                if takeRequest(f) { raise .Canceled; }
+                if ready { return .ready; }
+            }
+            return .timedOut;
+        }
+
+        // Parks `f` like `parkFd` until `fd` is ready for one of `wants`, a
+        // wake of `word`, or the deadline. Where `word` does not hold
+        // `expected`, it gives `.woken` at once. A `.woken` can come with no
+        // wake. A descriptor that a poll finds ready, closed included, is
+        // ready with no source: GCD gives a source on a closed descriptor
+        // that never fires. A source or a timer that GCD does not give ends
+        // the wait with `.woken`.
+        parkFdOrWake :: (self: *Dispatch, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            if fd < 0 { return .ready; }
+            if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
+            if dl := deadlineNs { if park.monoNs() >= dl { return .timedOut; } }
+            pfd : sysio.PollFd = .{ fd = fd };
+            if wants.read { pfd.events |= sysio.POLLIN; }
+            if wants.write { pfd.events |= sysio.POLLOUT; }
+            if sysio.poll(*pfd, 1, 0) > 0 { return .ready; }
+            seq := beginPark(f, f.protection == .unblocked);
+            rec := *f.pw;
+            rec.addr = word;
+            rec.state.store(park.IDLE, .relaxed);
+            if !park.enqueue(rec, expected) {
+                abortPark(f, seq);
+                return .woken;
+            }
+            rd : *Watch = null;
+            wr : *Watch = null;
+            tm : *Watch = null;
+            got := true;
+            if wants.read {
+                rd = self.watchFd(f, seq, fd, .read);
+                got = rd != null;
+            }
+            if got and wants.write {
+                wr = self.watchFd(f, seq, fd, .write);
+                got = wr != null;
+            }
+            if got {
+                if dl := deadlineNs {
+                    tm = self.watchTimer(f, seq, dl);
+                    got = tm != null;
+                }
+            }
+            if got {
+                f.pending = .park;
+                switchOut(f);
+            } else {
+                abortPark(f, seq);
+            }
+            ready := (rd != null and rd.fired.load(.acquire) != 0) or (wr != null and wr.fired.load(.acquire) != 0);
+            // The waits of `unwatchFd` park on the record of `f`.
+            released := park.leave(rec) == .released;
+            if tm != null { unwatch(tm); }
+            if rd != null { self.unwatchFd(f, rd); }
+            if wr != null { self.unwatchFd(f, wr); }
+            if !got { return .woken; }
+            if takeRequest(f) { raise .Canceled; }
+            if ready { return .ready; }
+            if released { return .woken; }
+            if dl := deadlineNs { if park.monoNs() >= dl { return .timedOut; } }
+            return .woken;
+        }
+
+        // Attempts each submitted entry of `b` without a wait, and runs a file
+        // entry as a blocking call. Where none completed, parks on one source
+        // for each entry that would wait and on one timer for `deadlineNs`,
+        // until the first of them fires. The sources end inside the call.
+        awaitBatch :: (self: *Dispatch, b: *Batch, deadlineNs: ?i64) -> !BatchErr {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            ws := mem.alloc(self.allocator, *Watch, b.entries.len);
+            if ws.ptr == null { raise .ConcurrencyUnavailable; }
+            defer mem.free(self.allocator, ws);
+            while true {
+                n := 0;
+                done := 0;
+                for i in 0..b.entries.len {
+                    e : *BatchEntry = *b.entries[i];
+                    if e.state != .submitted { continue; }
+                    mode := sysio.streamModeOf(e.op);
+                    got : ?i64 = null;
+                    if mode == .sync {
+                        got = sysio.operate(self, e.op) catch |err| {
+                            if err == .Canceled { raise .Canceled; }
+                            e.err = err;
+                            e.state = .completed;
+                            done += 1;
+                            continue;
+                        };
+                    } else {
+                        got = sysio.operateNow(self, e.op, mode) catch |err| {
+                            if err == .Canceled { raise .Canceled; }
+                            e.err = err;
+                            e.state = .completed;
+                            done += 1;
+                            continue;
+                        };
+                    }
+                    if k := got {
+                        e.count = k;
+                        e.err = null;
+                        e.state = .completed;
+                        done += 1;
+                    } else {
+                        n += 1;
+                    }
+                }
+                if done > 0 or n == 0 { return; }
+                if dl := deadlineNs { if park.monoNs() >= dl { raise .Timeout; } }
+                seq := beginPark(f, f.protection == .unblocked);
+                k := 0;
+                for i in 0..b.entries.len {
+                    e : *BatchEntry = *b.entries[i];
+                    if e.state != .submitted { continue; }
+                    fd := sysio.handleOf(e.op).(i32);
+                    if fd < 0 { continue; }
+                    w := self.watchFd(f, seq, fd, sysio.wantOf(e.op));
+                    if w == null {
+                        abortPark(f, seq);
+                        for j in 0..k { self.unwatchFd(f, ws[j]); }
+                        raise .ConcurrencyUnavailable;
+                    }
+                    ws[k] = w;
+                    k += 1;
+                }
+                tm : *Watch = null;
+                if dl := deadlineNs {
+                    tm = self.watchTimer(f, seq, dl);
+                    if tm == null {
+                        abortPark(f, seq);
+                        for j in 0..k { self.unwatchFd(f, ws[j]); }
+                        raise .ConcurrencyUnavailable;
+                    }
+                }
+                f.pending = .park;
+                switchOut(f);
+                if tm != null { unwatch(tm); }
+                for j in 0..k { self.unwatchFd(f, ws[j]); }
+                if takeRequest(f) { raise .Canceled; }
+            }
+        }
+
+        batchAwaitAsync :: (self: *Dispatch, b: *Batch) -> !IoErr.Canceled {
+            self.awaitBatch(b, null) catch |e| {
+                if e == .Canceled { raise .Canceled; }
+                try self.runFirst(b);
+            };
+        }
+
+        // Runs the first submitted entry of `b` to its completion.
+        runFirst :: (self: *Dispatch, b: *Batch) -> !IoErr.Canceled {
+            for i in 0..b.entries.len {
+                e : *BatchEntry = *b.entries[i];
+                if e.state != .submitted { continue; }
+                e.count = self.operate(e.op) catch |err| {
+                    if err == .Canceled { raise .Canceled; }
+                    e.err = err;
+                    e.state = .completed;
+                    return;
+                };
+                e.err = null;
+                e.state = .completed;
+                return;
+            }
+        }
+
+        batchAwaitConcurrent :: (self: *Dispatch, b: *Batch, timeout: Timeout) -> !BatchErr {
+            try self.awaitBatch(b, threaded.deadlineOf(timeout));
+        }
+
+        // The sources of a batch end inside the await that made them: the
+        // cancel drops the entries that did not complete.
+        batchCancel :: (self: *Dispatch, b: *Batch) {
+            _ = self.on();
+            for i in 0..b.entries.len {
+                if b.entries[i].state == .submitted { b.entries[i].state = .unused; }
+            }
+        }
+
+        // --- directories ---
+
+        // The cancellation point before a blocking call.
+        beginOp :: (self: *Dispatch) -> !OpErr.Canceled {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+        }
+
+        dirCreateDir :: (self: *Dispatch, dir: i64, path: string, permissions: u32) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirCreateDir(self, dir, path, permissions);
+        }
+        dirCreateDirPath :: (self: *Dispatch, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirCreateDirPath(self, dir, path, permissions);
+        }
+        dirCreateDirPathOpen :: (self: *Dispatch, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirCreateDirPathOpen(self, dir, path, permissions, options);
+        }
+        dirOpenDir :: (self: *Dispatch, dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirOpenDir(self, dir, path, options);
+        }
+        dirStat :: (self: *Dispatch, dir: i64) -> (FileStat, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirStat(self, dir);
+        }
+        dirStatFile :: (self: *Dispatch, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirStatFile(self, dir, path, options);
+        }
+        dirAccess :: (self: *Dispatch, dir: i64, path: string, options: AccessOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirAccess(self, dir, path, options);
+        }
+        dirCreateFile :: (self: *Dispatch, dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirCreateFile(self, dir, path, options);
+        }
+        dirCreateFileAtomic :: (self: *Dispatch, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirCreateFileAtomic(self, dir, path, options);
+        }
+        dirOpenFile :: (self: *Dispatch, dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirOpenFile(self, dir, path, options);
+        }
+        dirClose :: (self: *Dispatch, dirs: []i64) {
+            _ = self.on();
+            sysio.dirClose(self, dirs);
+        }
+        dirRead :: (self: *Dispatch, reader: *DirReader, entries: []DirEntry) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirRead(self, reader, entries);
+        }
+        dirRealPath :: (self: *Dispatch, dir: i64, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirRealPath(self, dir, out);
+        }
+        dirRealPathFile :: (self: *Dispatch, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirRealPathFile(self, dir, path, out);
+        }
+        dirDeleteFile :: (self: *Dispatch, dir: i64, path: string) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirDeleteFile(self, dir, path);
+        }
+        dirDeleteDir :: (self: *Dispatch, dir: i64, path: string) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirDeleteDir(self, dir, path);
+        }
+        dirRename :: (self: *Dispatch, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirRename(self, oldDir, oldPath, newDir, newPath);
+        }
+        dirRenamePreserve :: (self: *Dispatch, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirRenamePreserve(self, oldDir, oldPath, newDir, newPath);
+        }
+        dirSymLink :: (self: *Dispatch, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSymLink(self, dir, target, path, flags);
+        }
+        dirReadLink :: (self: *Dispatch, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.dirReadLink(self, dir, path, out);
+        }
+        dirSetOwner :: (self: *Dispatch, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSetOwner(self, dir, uid, gid);
+        }
+        dirSetFileOwner :: (self: *Dispatch, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSetFileOwner(self, dir, path, uid, gid, options);
+        }
+        dirSetPermissions :: (self: *Dispatch, dir: i64, permissions: u32) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSetPermissions(self, dir, permissions);
+        }
+        dirSetFilePermissions :: (self: *Dispatch, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSetFilePermissions(self, dir, path, permissions, options);
+        }
+        dirSetTimestamps :: (self: *Dispatch, dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirSetTimestamps(self, dir, path, options);
+        }
+        dirHardLink :: (self: *Dispatch, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.dirHardLink(self, oldDir, oldPath, newDir, newPath, options);
+        }
+
+        // --- files ---
+
+        fileStat :: (self: *Dispatch, file: i64) -> (FileStat, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileStat(self, file);
+        }
+        fileLength :: (self: *Dispatch, file: i64) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileLength(self, file);
+        }
+        fileClose :: (self: *Dispatch, files: []i64) {
+            _ = self.on();
+            sysio.fileClose(self, files);
+        }
+        fileWritePositional :: (self: *Dispatch, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileWritePositional(self, file, header, data, splat, offset);
+        }
+        fileWriteFileStreaming :: (self: *Dispatch, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileWriteFileStreaming(self, file, header, reader, limit);
+        }
+        fileWriteFilePositional :: (self: *Dispatch, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileWriteFilePositional(self, file, header, reader, limit, offset);
+        }
+        fileReadPositional :: (self: *Dispatch, file: i64, data: [][]u8, offset: i64) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileReadPositional(self, file, data, offset);
+        }
+        fileSeekBy :: (self: *Dispatch, file: i64, offset: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSeekBy(self, file, offset);
+        }
+        fileSeekTo :: (self: *Dispatch, file: i64, offset: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSeekTo(self, file, offset);
+        }
+        fileSync :: (self: *Dispatch, file: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSync(self, file);
+        }
+        fileIsTty :: (self: *Dispatch, file: i64) -> (bool, !OpErr.Canceled) {
+            try self.beginOp();
+            return try sysio.fileIsTty(self, file);
+        }
+        fileEnableAnsiEscapeCodes :: (self: *Dispatch, file: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileEnableAnsiEscapeCodes(self, file);
+        }
+        fileSupportsAnsiEscapeCodes :: (self: *Dispatch, file: i64) -> (bool, !OpErr.Canceled) {
+            try self.beginOp();
+            return try sysio.fileSupportsAnsiEscapeCodes(self, file);
+        }
+        fileSetLength :: (self: *Dispatch, file: i64, length: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSetLength(self, file, length);
+        }
+        fileSetOwner :: (self: *Dispatch, file: i64, uid: ?u32, gid: ?u32) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSetOwner(self, file, uid, gid);
+        }
+        fileSetPermissions :: (self: *Dispatch, file: i64, permissions: u32) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSetPermissions(self, file, permissions);
+        }
+        fileSetTimestamps :: (self: *Dispatch, file: i64, options: SetTimestampsOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileSetTimestamps(self, file, options);
+        }
+        fileLock :: (self: *Dispatch, file: i64, lock: FileLock) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileLock(self, file, lock);
+        }
+        fileTryLock :: (self: *Dispatch, file: i64, lock: FileLock) -> (bool, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileTryLock(self, file, lock);
+        }
+        fileUnlock :: (self: *Dispatch, file: i64) {
+            _ = self.on();
+            sysio.fileUnlock(self, file);
+        }
+        fileDowngradeLock :: (self: *Dispatch, file: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileDowngradeLock(self, file);
+        }
+        fileRealPath :: (self: *Dispatch, file: i64, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileRealPath(self, file, out);
+        }
+        fileHardLink :: (self: *Dispatch, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileHardLink(self, file, dir, path, options);
+        }
+
+        // --- memory maps ---
+
+        fileMemoryMapCreate :: (self: *Dispatch, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr) {
+            try self.beginOp();
+            return try sysio.fileMemoryMapCreate(self, file, options);
+        }
+        fileMemoryMapDestroy :: (self: *Dispatch, map: *MemoryMap) {
+            _ = self.on();
+            sysio.fileMemoryMapDestroy(self, map);
+        }
+        fileMemoryMapSetLength :: (self: *Dispatch, map: *MemoryMap, length: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileMemoryMapSetLength(self, map, length);
+        }
+        fileMemoryMapRead :: (self: *Dispatch, map: *MemoryMap) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileMemoryMapRead(self, map);
+        }
+        fileMemoryMapWrite :: (self: *Dispatch, map: *MemoryMap) -> !OpErr {
+            try self.beginOp();
+            try sysio.fileMemoryMapWrite(self, map);
+        }
+
+        // --- processes and stderr ---
+
+        processExecutableOpen :: (self: *Dispatch, options: OpenFileOptions) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.processExecutableOpen(self, options);
+        }
+        processExecutablePath :: (self: *Dispatch, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.processExecutablePath(self, out);
+        }
+        // Waits through the wait table.
+        lockStderr :: (self: *Dispatch, mode: ?TerminalMode) -> (LockedStderr, !IoErr.Canceled) {
+            _ = self.on();
+            return try sysio.lockStderr(self, mode);
+        }
+        tryLockStderr :: (self: *Dispatch, mode: ?TerminalMode) -> (?LockedStderr, !IoErr.Canceled) {
+            _ = self.on();
+            return try sysio.tryLockStderr(self, mode);
+        }
+        unlockStderr :: (self: *Dispatch) {
+            _ = self.on();
+            sysio.unlockStderr(self);
+        }
+        processCurrentPath :: (self: *Dispatch, out: []u8) -> (i64, !OpErr) {
+            try self.beginOp();
+            return try sysio.processCurrentPath(self, out);
+        }
+        processSetCurrentDir :: (self: *Dispatch, dir: i64) -> !OpErr {
+            try self.beginOp();
+            try sysio.processSetCurrentDir(self, dir);
+        }
+        processSetCurrentPath :: (self: *Dispatch, path: string) -> !OpErr {
+            try self.beginOp();
+            try sysio.processSetCurrentPath(self, path);
+        }
+        processReplace :: (self: *Dispatch, options: ReplaceOptions) -> !ProcErr {
+            self.beginOp() catch { raise .Canceled; };
+            try sysio.processReplace(self, options);
+        }
+        processSpawn :: (self: *Dispatch, options: SpawnOptions) -> (ChildProcess, !ProcErr) {
+            self.beginOp() catch { raise .Canceled; };
+            return try sysio.processSpawn(self, options);
+        }
+
+        // A PROC source with EXIT, then the reap of the child.
+        childWait :: (self: *Dispatch, child: *ChildProcess) -> (ChildTerm, !ProcErr) {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            while true {
+                if t := try sysio.reap(self, child, sysio.WNOHANG) { return t; }
+                pid := child.pid ?? { raise .NoChild; };
+                seq := beginPark(f, f.protection == .unblocked);
+                w := self.watch(f, seq, (*_dispatch_source_type_proc).(*void), pid.(usize), PROC_EXIT);
+                if w == null {
+                    abortPark(f, seq);
+                    return try sysio.childWait(self, child);
+                }
+                dispatch_resume(w.source);
+                // A child that ended before the source watched it is reaped
+                // here.
+                early := sysio.reap(self, child, sysio.WNOHANG) catch |e| {
+                    abortPark(f, seq);
+                    unwatch(w);
+                    raise e;
+                };
+                if t := early {
+                    abortPark(f, seq);
+                    unwatch(w);
+                    return t;
+                }
+                f.pending = .park;
+                switchOut(f);
+                unwatch(w);
+                if takeRequest(f) { raise .Canceled; }
+            }
+            raise .NoChild;
+        }
+
+        // Sends SIGTERM, then waits for the child with cancel blocked.
+        childKill :: (self: *Dispatch, child: *ChildProcess) {
+            f := self.on();
+            pid := child.pid ?? { return; };
+            c.kill(pid, sysio.SIGTERM);
+            old := f.protection;
+            f.protection = .blocked;
+            _ = self.childWait(child) catch .unknown(0);
+            f.protection = old;
+        }
+
+        // --- handles from the parent process ---
+
+        progressParentFile :: (self: *Dispatch) -> (i64, !InheritErr) {
+            _ = self.on();
+            return try sysio.progressParentFile(self);
+        }
+        inheritParentDir :: (self: *Dispatch, handle: i64) -> (i64, !InheritErr) {
+            _ = self.on();
+            return try sysio.inheritParentDir(self, handle);
+        }
+        inheritParentFile :: (self: *Dispatch, handle: i64) -> (i64, !InheritErr) {
+            _ = self.on();
+            return try sysio.inheritParentFile(self, handle);
+        }
+
+        // --- net ---
+
+        netListenIp :: (self: *Dispatch, address: *NetAddress, options: ListenOptions) -> (NetSocket, !OpErr) {
+            _ = self.on();
+            return try sysio.netListenIp(self, address, options, true);
+        }
+
+        netAccept :: (self: *Dispatch, server: i64) -> (NetSocket, !OpErr) {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            while true {
+                if sysio.readyNow(server, .read) {
+                    if s := try sysio.acceptOnce(self, server, true) { return s; }
+                }
+                _ = self.parkFd(f, server.(i32), .read, null) catch { raise .Canceled; };
+            }
+            raise .Unsupported;
+        }
+
+        netBindIp :: (self: *Dispatch, address: *NetAddress, options: BindOptions) -> (NetSocket, !OpErr) {
+            _ = self.on();
+            return try sysio.netBindIp(self, address, options);
+        }
+
+        netConnectIp :: (self: *Dispatch, address: *NetAddress, options: ConnectOptions) -> (NetSocket, !OpErr) {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, true);
+            self.connectFd(f, fd, address, threaded.deadlineOf(options.timeout)) catch |e| {
+                c.close(fd);
+                raise e;
+            };
+            return .{ handle = fd, address = address.* };
+        }
+
+        connectFd :: (self: *Dispatch, f: *Fiber, fd: i32, address: *NetAddress, deadlineNs: ?i64) -> !OpErr {
+            if try sysio.connectStart(self, fd, address) { return; }
+            r := self.parkFd(f, fd, .write, deadlineNs) catch { raise .Canceled; };
+            if r == .timedOut { raise .Timeout; }
+            try sysio.connectResult(fd);
+        }
+
+        netListenUnix :: (self: *Dispatch, address: *NetAddress, options: UnixListenOptions) -> (i64, !OpErr) {
+            _ = self.on();
+            return try sysio.netListenUnix(self, address, options, true);
+        }
+
+        netConnectUnix :: (self: *Dispatch, address: *NetAddress) -> (i64, !OpErr) {
+            f := self.on();
+            if takeRequest(f) { raise .Canceled; }
+            fd := try sysio.newSocket(self, sysio.AF_UNIX, .stream, true);
+            self.connectFd(f, fd, address, null) catch |e| {
+                c.close(fd);
+                raise e;
+            };
+            return fd.(i64);
+        }
+
+        netSocketCreatePair :: (self: *Dispatch, options: CreatePairOptions) -> ([2]i64, !OpErr) {
+            _ = self.on();
+            return try sysio.netSocketCreatePair(self, options);
+        }
+
+        // The socket side waits through `operate`; the file side is a
+        // blocking call.
+        netWriteFile :: (self: *Dispatch, handle: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
+            _ = self.on();
+            return try sysio.netWriteFile(self, handle, header, reader, limit);
+        }
+
+        netClose :: (self: *Dispatch, sockets: []i64) {
+            _ = self.on();
+            sysio.netClose(self, sockets);
+        }
+
+        netShutdown :: (self: *Dispatch, handle: i64, how: ShutdownHow) -> !OpErr {
+            _ = self.on();
+            try sysio.netShutdown(self, handle, how);
+        }
+
+        netInterfaceNameResolve :: (self: *Dispatch, name: *InterfaceName) -> (NetInterface, !OpErr) {
+            _ = self.on();
+            return try sysio.netInterfaceNameResolve(self, name);
+        }
+
+        netInterfaceName :: (self: *Dispatch, iface: NetInterface) -> (InterfaceName, !OpErr) {
+            _ = self.on();
+            return try sysio.netInterfaceName(self, iface);
+        }
+
+        // A blocking `getaddrinfo`.
+        netLookup :: (self: *Dispatch, host: string, results: *void, options: LookupOptions) -> !OpErr {
+            try self.beginOp();
+            try sysio.netLookup(self, host, results, options);
+        }
+    }
+
+    // A link of `Dispatch.all`.
+    FiberLink :: struct {
+        fiber: *Fiber = null;
+        next: *FiberLink = null;
+    }
+
+    // --- the fiber of the calling thread ---
+
+    // 0: no key. 1: a thread makes the key. 2: the key exists.
+    keyState : atomic.Atomic(u32) = .{ value = 0 };
+    fiberKey : u64 = 0;
+
+    keepNothing :: (p: *void) abi(.c) {}
+
+    // The thread-local slot is read again at each call: a fiber can go on
+    // on another thread after it parks.
+    makeKey :: () {
+        if keyState.load(.acquire) == 2 { return; }
+        if keyState.compareExchange(0, 1, .acquire, .acquire) == null {
+            c.pthread_key_create(*fiberKey, keepNothing);
+            keyState.store(2, .release);
+        }
+        while keyState.load(.acquire) != 2 {}
+    }
+
+    // The fiber of an `io.Dispatch` that runs on the calling thread, or
+    // null.
+    currentFiber :: () -> ?*Fiber {
+        if keyState.load(.acquire) != 2 { return null; }
+        p := c.pthread_getspecific(fiberKey);
+        if p == null { return null; }
+        return p.(*Fiber);
+    }
+
+    setCurrent :: (f: *Fiber) {
+        makeKey();
+        c.pthread_setspecific(fiberKey, f);
+    }
+
+    // --- parks ---
+
+    stateWord :: (seq: u32, st: u32) -> u32 { return (seq << 4) | st; }
+    seqOf :: (w: u32) -> u32 { return w >> 4; }
+
+    // The fiber `f` begins a park, and gives the count of the park. The
+    // caller adds its waits next, then switches off the stack.
+    beginPark :: (f: *Fiber, cancelable: bool) -> u32 {
+        seq := (seqOf(f.state.load(.relaxed)) + 1) & 0x0fffffff;
+        f.parkCancelable = cancelable;
+        f.state.store(stateWord(seq, if cancelable then PARKING_C else PARKING), .seqCst);
+        return seq;
+    }
+
+    // Ends a park of `f` that did not switch off the stack. A claim of it
+    // that came first does nothing more.
+    abortPark :: (f: *Fiber, seq: u32) {
+        f.state.store(stateWord(seq, RUNNING), .release);
+    }
+
+    // Gives true where the caller is to give `f` to the queue: `f` was in
+    // the park `seq`, `PARKED`. A `PARKING` fiber becomes `NOTIFIED`, and its
+    // thread runs it again once it switched off its stack. With
+    // `cancelOnly`, only a park that a cancel request ends is claimed.
+    claimAt :: (f: *Fiber, seq: u32, cancelOnly: bool) -> bool {
+        while true {
+            w := f.state.load(.seqCst);
+            if seqOf(w) != seq { return false; }
+            s := w & 15;
+            if cancelOnly and s != PARKED_C and s != PARKING_C { return false; }
+            if s == PARKED or s == PARKED_C {
+                if f.state.compareExchange(w, stateWord(seq, READY), .acqRel, .acquire) == null { return true; }
+            } else if s == PARKING or s == PARKING_C {
+                if f.state.compareExchange(w, stateWord(seq, NOTIFIED), .acqRel, .acquire) == null { return false; }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // The claim of the wait table: the record of `f` is in the table only
+    // during its current park.
+    claimEntry :: (fiber: *void, owner: *void) -> bool {
+        f := fiber.(*Fiber);
+        return claimAt(f, seqOf(f.state.load(.seqCst)), false);
+    }
+
+    readyEntry :: (fiber: *void, owner: *void, waker: ?*void) {
+        resumeLater(fiber.(*Fiber));
+    }
+
+    // Gives the claimed fiber `f` to the queue.
+    resumeLater :: (f: *Fiber) {
+        dispatch_async_f(f.d.queue, f, resumeBlock);
+    }
+
+    // A cancel request ends a cancelable park of `f`. The caller stored the
+    // request with `.seqCst` before.
+    cancelFiber :: (f: *Fiber) {
+        if claimAt(f, seqOf(f.state.load(.seqCst)), true) { resumeLater(f); }
+    }
+
+    takeRequest :: (f: *Fiber) -> bool {
+        if f.protection == .blocked { return false; }
+        if f.cs.load(.relaxed) != REQUESTED { return false; }
+        return f.cs.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
+    }
+
+    // The event handler of a source: the source fires once.
+    watchFired :: (ctx: *void) abi(.c) {
+        w := ctx.(*Watch);
+        dispatch_source_cancel(w.source);
+        w.fired.store(1, .release);
+        if claimAt(w.fiber, w.seq, false) { resumeLater(w.fiber); }
+    }
+
+    // The cancel handler of a source: the last callback of the source.
+    watchCanceled :: (ctx: *void) abi(.c) {
+        w := ctx.(*Watch);
+        w.canceled.store(1, .release);
+        park.wake(*w.canceled.value, 1);
+        dropWatch(w);
+    }
+
+    // The fiber gives up its source `w`, and reads it no more.
+    unwatch :: (w: *Watch) {
+        dispatch_source_cancel(w.source);
+        dropWatch(w);
+    }
+
+    dropWatch :: (w: *Watch) {
+        if w.refs.fetchSub(1, .acqRel) != 1 { return; }
+        d := w.d;
+        dispatch_release(w.source);
+        d.allocator.deallocBytes(w.(*void));
+        if d.watches.fetchSub(1, .acqRel) == 1 { park.wake(*d.watches.value, 1); }
+    }
+
+    // --- switching ---
+
+    switchOut :: (f: *Fiber) {
+        fib.fiber.swapContext(*f.ctx, f.carrier);
+    }
+
+    bootContext :: (ctx: *fib.fiber.FiberCtx, top: u64, entry: u64, arg: usize) {
+        ctx.regs[fib.fiber.CTX_FIBER] = arg;
+        ctx.regs[fib.fiber.CTX_ENTRY] = entry;
+        ctx.regs[fib.fiber.CTX_FP] = 0;
+        fib.fiber.bootFrame(ctx, top);
+    }
+
+    // The block of the queue that runs the ready fiber `arg` until it parks
+    // or returns, then does what it left pending.
+    resumeBlock :: (arg: *void) abi(.c) {
+        f := arg.(*Fiber);
+        cr : fib.fiber.FiberCtx = ---;
+        again := true;
+        while again {
+            f.carrier = *cr;
+            f.state.store(stateWord(seqOf(f.state.load(.relaxed)), RUNNING), .relaxed);
+            setCurrent(f);
+            outer := trace.swap(*f.ring);
+            fib.fiber.swapContext(*cr, *f.ctx);
+            trace.swap(outer);
+            setCurrent(null);
+            again = settle(f);
+        }
+    }
+
+    // The thread of `setup` once the first fiber yielded in `setup`: it gives
+    // the fiber to the queue, waits until `deinit` asks for it, then runs the
+    // fiber for the rest of `deinit`.
+    homeEntry :: (d: *Dispatch) abi(.c) {
+        f := d.first;
+        setCurrent(null);
+        trace.swap(*d.homeRing);
+        _ = settle(f);
+        dispatch_semaphore_wait(d.exitSem, TIME_FOREVER);
+        f.carrier = *d.homeCtx;
+        f.state.store(stateWord(seqOf(f.state.load(.relaxed)), RUNNING), .relaxed);
+        setCurrent(f);
+        trace.swap(*f.ring);
+        fib.fiber.swapContext(*d.homeCtx, *f.ctx);
+        c.abort();
+    }
+
+    fiberEntry :: (f: *Fiber) abi(.c) {
+        push f.dctx { runTask(f.d, f.task); }
+        f.pending = .done;
+        switchOut(f);
+        c.abort();
+    }
+
+    // Runs the work of `t`. A task of a group leaves the group, and the last
+    // one wakes the waiters of the group; another task sets `done` for its
+    // awaiter.
+    runTask :: (d: *Dispatch, t: *Task) {
+        if t.group != null {
+            t.groupStart(t.ctx);
+            g := t.group;
+            before := part(g, t);
+            if (before & GROUP_COUNT) == 1 and (before & GROUP_WAITERS) != 0 { park.wake(*g.state, 4294967295); }
+            return;
+        }
+        t.start(t.ctx, t.result);
+        t.done.store(1, .release);
+        park.wake(*t.done.value, 1);
+    }
+
+    // Does what `f` left pending when it switched off its stack. Gives true
+    // where the thread is to run `f` again at once.
+    settle :: (f: *Fiber) -> bool {
+        p := f.pending;
+        f.pending = .none;
+        match p {
+            case .none: return false;
+            case .park: return !publish(f);
+            case .yield: {
+                f.state.store(stateWord(seqOf(f.state.load(.relaxed)), READY), .release);
+                resumeLater(f);
+                return false;
+            }
+            case .done: {
+                d := f.d;
+                f.state.store(stateWord(seqOf(f.state.load(.relaxed)), DONE), .release);
+                t := f.task;
+                if t == null or t.group != null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(d, f); }
+                liveAddr := *d.live.value;
+                if d.live.fetchSub(1, .acqRel) == 2 { park.wake(liveAddr, 1); }
+                return false;
+            }
+            case .exit: {
+                dispatch_semaphore_signal(f.d.exitSem);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // The last step of a park: `PARKED` or `PARKED_C` goes out, and another
+    // thread can run `f`. Gives false where a claim, or a cancel request of a
+    // cancelable park, came first: then `f` runs again.
+    publish :: (f: *Fiber) -> bool {
+        while true {
+            w := f.state.load(.seqCst);
+            seq := seqOf(w);
+            s := w & 15;
+            if s == NOTIFIED {
+                f.state.store(stateWord(seq, READY), .release);
+                return false;
+            }
+            if s == PARKING_C and f.cs.load(.seqCst) == REQUESTED {
+                if f.state.compareExchange(w, stateWord(seq, READY), .acqRel, .acquire) == null { return false; }
+                continue;
+            }
+            to := if s == PARKING_C then PARKED_C else PARKED;
+            if f.state.compareExchange(w, stateWord(seq, to), .acqRel, .acquire) == null { return true; }
+        }
+        return true;
+    }
+
+    // --- groups ---
+
+    join :: (g: *TaskGroup, t: *Task) {
+        park.lockWord(*g.lock);
+        t.group = g;
+        t.groupPrev = null;
+        t.groupNext = g.token.(*Task);
+        if t.groupNext != null { t.groupNext.groupPrev = t; }
+        g.token = t;
+        @atomicFetchAdd(u32, *g.state, 1, .release);
+        park.unlockWord(*g.lock);
+    }
+
+    // Takes `t` out of `g`, and gives the state of `g` before. The last task
+    // clears the waiter bit.
+    part :: (g: *TaskGroup, t: *Task) -> u32 {
+        park.lockWord(*g.lock);
+        if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
+        if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
+        park.unlockWord(*g.lock);
+        before := @atomicLoad(u32, *g.state, .relaxed);
+        while true {
+            after := before - 1;
+            if (after & GROUP_COUNT) == 0 { after = 0; }
+            seen := @atomicCmpxchg(u32, *g.state, before, after, .acqRel, .acquire) ?? { return before; };
+            before = seen;
+        }
+        return before;
+    }
+
+    // Sets the waiter bit of `g` where it has a task, and gives the state to
+    // wait on, or null where it has none.
+    markWaiter :: (g: *TaskGroup) -> ?u32 {
+        n := @atomicLoad(u32, *g.state, .acquire);
+        while (n & GROUP_COUNT) != 0 {
+            if (n & GROUP_WAITERS) != 0 { return n; }
+            seen := @atomicCmpxchg(u32, *g.state, n, n | GROUP_WAITERS, .acqRel, .acquire) ?? { return n | GROUP_WAITERS; };
+            n = seen;
+        }
+        return null;
+    }
+
+    // --- fibers and stacks ---
+
+    // A record that starts at a cache line, with no stack, or null where
+    // the allocator gives no block.
+    newRecord :: (d: *Dispatch) -> *Fiber {
+        block := d.allocator.allocBytes(@sizeOf(Fiber) + park.LINE);
+        if block == null { return null; }
+        f := @reinterpret(*Fiber, mem.alignUp(@reinterpret(usize, block), park.LINE.(usize)));
+        f.* = .{};
+        f.block = block;
+        f.d = d;
+        f.cs = *f.cancel;
+        f.pw = .{ kind = .fiber, fiber = f, owner = d, claim = claimEntry, ready = readyEntry };
+        return f;
+    }
+
+    // A fiber that returned, or a new one with a guarded stack. Null where
+    // the allocator gives no block.
+    takeFiber :: (d: *Dispatch) -> *Fiber {
+        d.freeLock.lock();
+        f := d.free;
+        if f != null { d.free = f.next; }
+        d.freeLock.unlock();
+        if f != null {
+            f.next = null;
+            return f;
+        }
+        f = newRecord(d);
+        if f == null { return null; }
+        l := mem.create(d.allocator, FiberLink);
+        if l == null {
+            d.allocator.deallocBytes(f.block);
+            return null;
+        }
+        // A guard page at the low end of the stack faults on an overflow.
+        f.stackBlock = d.allocator.allocBytes(fib.fiber.GUARD * 2 + fib.fiber.STACK);
+        if f.stackBlock == null {
+            d.allocator.deallocBytes(l.(*void));
+            d.allocator.deallocBytes(f.block);
+            return null;
+        }
+        guard := mem.alignUp(@reinterpret(usize, f.stackBlock), fib.fiber.GUARD.(usize));
+        c.mprotect(@reinterpret(*void, guard), fib.fiber.GUARD, fib.fiber.PROT_NONE);
+        f.top = (guard + fib.fiber.GUARD.(usize) + fib.fiber.STACK.(usize)).(u64);
+        l.* = .{ fiber = f };
+        d.freeLock.lock();
+        l.next = d.all;
+        d.all = l;
+        d.freeLock.unlock();
+        return f;
+    }
+
+    // Gives the fiber that returned to the free list.
+    recycle :: (d: *Dispatch, f: *Fiber) {
+        if f.rec.heap != null {
+            d.allocator.deallocBytes(f.rec.heap);
+            f.rec.heap = null;
+        }
+        f.task = null;
+        d.freeLock.lock();
+        f.next = d.free;
+        d.free = f;
+        d.freeLock.unlock();
+    }
+
+    freeStack :: (d: *Dispatch, f: *Fiber) {
+        if f.stackBlock == null { return; }
+        guard := mem.alignUp(@reinterpret(usize, f.stackBlock), fib.fiber.GUARD.(usize));
+        c.mprotect(@reinterpret(*void, guard), fib.fiber.GUARD, fib.fiber.PROT_RW);
+        d.allocator.deallocBytes(f.stackBlock);
+        f.stackBlock = null;
+    }
+}
