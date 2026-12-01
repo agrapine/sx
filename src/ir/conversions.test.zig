@@ -126,6 +126,7 @@ test "conversions: a function pointer erases to a Closure of its signature" {
     try std.testing.expectEqual(Plan.function_to_closure, cr.classify(tt.functionTypeVariadic(&.{.i64}, .i64, .c, false), closure));
     try std.testing.expectEqual(Plan.closure_signature_reject, cr.classify(tt.functionTypeVariadic(&.{.i64}, .i64, .c, true), closure));
     try std.testing.expectEqual(Plan.closure_signature_reject, cr.classify(tt.functionType(&.{.i32}, .i64), closure));
+    try std.testing.expectEqual(Plan.none, cr.classify(tt.functionType(&.{tt.ptrTo(.i64)}, .void), tt.initImplementorType(.i64, 1)));
 }
 
 test "conversions: classify selects protocol erasure for a concrete source" {

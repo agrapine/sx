@@ -176,13 +176,15 @@ pub const CoercionResolver = struct {
             if (self.l.module.types.get(src_ty) == .closure and self.l.module.types.get(dst_ty) == .function) {
                 return .closure_to_fn_reject;
             }
-            // A function pointer erases with the pointer as the env word. A
-            // C-variadic tail and an `@Init(T)` marker are signatures no
-            // function pointer shares with a `Closure`.
-            if (self.l.module.types.get(src_ty) == .function and self.l.module.types.get(dst_ty) == .closure) {
+            // A function pointer erases with the pointer as the env word. An
+            // `@Init(T)` is no `Closure` a function erases to, and no
+            // `Closure` has a C-variadic tail.
+            if (self.l.module.types.get(src_ty) == .function and self.l.module.types.get(dst_ty) == .closure and
+                self.l.module.types.get(dst_ty).closure.init_target == null)
+            {
                 const have = self.l.module.types.get(src_ty).function;
                 const want = self.l.module.types.get(dst_ty).closure;
-                if (have.is_c_variadic or want.init_target != null or have.pack_start != want.pack_start or
+                if (have.is_c_variadic or have.pack_start != want.pack_start or
                     !self.l.module.types.sameTypes(have.params, want.params) or !self.l.module.types.sameType(have.ret, want.ret))
                     return .closure_signature_reject;
                 return .function_to_closure;
