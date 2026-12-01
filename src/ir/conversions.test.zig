@@ -112,6 +112,22 @@ test "conversions: integer aliases use target widths and functions retain their 
     try std.testing.expectEqual(Plan.none, cr.classify(sx, .isize));
 }
 
+test "conversions: a function pointer erases to a Closure of its signature" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var module = ir_mod.Module.init(arena.allocator());
+    defer module.deinit();
+    var l = Lowering.init(&module);
+    const cr = CoercionResolver{ .l = &l };
+    const tt = &module.types;
+
+    const closure = tt.closureType(&.{.i64}, .i64);
+    try std.testing.expectEqual(Plan.function_to_closure, cr.classify(tt.functionType(&.{.i64}, .i64), closure));
+    try std.testing.expectEqual(Plan.function_to_closure, cr.classify(tt.functionTypeVariadic(&.{.i64}, .i64, .c, false), closure));
+    try std.testing.expectEqual(Plan.closure_signature_reject, cr.classify(tt.functionTypeVariadic(&.{.i64}, .i64, .c, true), closure));
+    try std.testing.expectEqual(Plan.closure_signature_reject, cr.classify(tt.functionType(&.{.i32}, .i64), closure));
+}
+
 test "conversions: classify selects protocol erasure for a concrete source" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

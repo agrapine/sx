@@ -2060,6 +2060,9 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             }
             return refusedCoercion(self, dst_ty);
         },
+        // The function pointer IS the env word, and its signature's thunk calls
+        // through it: the pair is {thunk, pointer}.
+        .function_to_closure => return self.builder.closureCreate(self.fnPointerThunk(src_ty), val, dst_ty),
         // An empty-env unique erases like a bare function does: the lowered
         // function already takes the env slot, so the pair is {fn, null}.
         .unique_to_closure => {

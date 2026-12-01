@@ -1074,20 +1074,39 @@ fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
     self.builder.finalize();
 }
 
+/// Ends a trampoline by calling the function pointer `callee` of type `ty`
+/// with the trampoline's parameters from `first_arg` on.
+fn endCallThrough(self: *Lowering, first_arg: u32, callee: Ref, ty: TypeId, info: types.TypeInfo.FunctionInfo) void {
+    var args = std.ArrayList(Ref).empty;
+    defer args.deinit(self.alloc);
+    if (self.fnPtrTypeWantsCtx(ty)) args.append(self.alloc, Ref.fromIndex(0)) catch unreachable;
+    for (info.params, 0..) |_, i| args.append(self.alloc, Ref.fromIndex(first_arg + @as(u32, @intCast(i)))) catch unreachable;
+    const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
+    const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
+    endTrampoline(self, result, info.ret);
+}
+
 /// `@callPtr` for a bare function type: the env holds the pointer, and the
 /// trampoline loads it and calls through.
 fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInfo) FuncId {
     const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_fnptr", info.params, info.ret);
-    const callee = self.builder.load(trampolineEnv(self), ty);
-    var args = std.ArrayList(Ref).empty;
-    defer args.deinit(self.alloc);
-    if (self.fnPtrTypeWantsCtx(ty)) args.append(self.alloc, Ref.fromIndex(0)) catch unreachable;
-    for (info.params, 0..) |_, i| args.append(self.alloc, Ref.fromIndex(t.first_arg + @as(u32, @intCast(i)))) catch unreachable;
-    const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
-    const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
-    endTrampoline(self, result, info.ret);
+    endCallThrough(self, t.first_arg, self.builder.load(trampolineEnv(self), ty), ty, info);
     self.builder.restoreCursor(saved);
+    return t.id;
+}
+
+/// The thunk a function pointer of type `ty` erases to `Closure` through. The
+/// env word IS the pointer, so the thunk calls the env. One per signature.
+pub fn fnPointerThunk(self: *Lowering, ty: TypeId) FuncId {
+    if (self.fn_pointer_thunks.get(ty)) |fid| return fid;
+    const info = self.module.types.get(ty).function;
+    const saved = self.builder.cursor;
+    const t = beginTrampoline(self, "__fnptr_thunk", info.params, info.ret);
+    const callee = self.builder.emit(.{ .bitcast = .{ .operand = trampolineEnv(self), .from = self.module.types.ptrTo(.void), .to = ty } }, ty);
+    endCallThrough(self, t.first_arg, callee, ty, info);
+    self.builder.restoreCursor(saved);
+    self.fn_pointer_thunks.put(ty, t.id) catch @panic("out of memory");
     return t.id;
 }
 

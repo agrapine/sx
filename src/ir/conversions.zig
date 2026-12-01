@@ -33,6 +33,7 @@ pub const CoercionResolver = struct {
         closure_to_fn_reject, // closure value → bare fn-ptr (diagnostic, returns operand)
         closure_signature_reject,
         function_signature_reject,
+        function_to_closure, // function pointer → Closure ({thunk, the pointer})
         unique_to_closure, // empty-env unique lambda → Closure ({fn, null})
         unique_to_closure_reject, // capturing unique lambda → Closure (diagnostic; the env has no home)
         lambda_ptr_to_closure, // *F, F a unique lambda → Closure borrowing the env the pointer names
@@ -174,6 +175,17 @@ pub const CoercionResolver = struct {
             }
             if (self.l.module.types.get(src_ty) == .closure and self.l.module.types.get(dst_ty) == .function) {
                 return .closure_to_fn_reject;
+            }
+            // A function pointer erases with the pointer as the env word. A
+            // C-variadic tail and an `@Init(T)` marker are signatures no
+            // function pointer shares with a `Closure`.
+            if (self.l.module.types.get(src_ty) == .function and self.l.module.types.get(dst_ty) == .closure) {
+                const have = self.l.module.types.get(src_ty).function;
+                const want = self.l.module.types.get(dst_ty).closure;
+                if (have.is_c_variadic or want.init_target != null or have.pack_start != want.pack_start or
+                    !self.l.module.types.sameTypes(have.params, want.params) or !self.l.module.types.sameType(have.ret, want.ret))
+                    return .closure_signature_reject;
+                return .function_to_closure;
             }
             // A unique lambda erases only when its env is empty: the pair is
             // {fn, null} and nothing has to be stored anywhere.

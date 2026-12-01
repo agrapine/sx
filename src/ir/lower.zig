@@ -864,6 +864,8 @@ pub const Lowering = struct {
     /// The `@callPtr` trampoline synthesized for a callable type, so one type
     /// persists through one trampoline however many times `closure` erases it.
     persist_trampolines: std.AutoHashMap(TypeId, inst_mod.FuncId),
+    /// The thunk each function-pointer type erases to `Closure` through.
+    fn_pointer_thunks: std.AutoHashMap(TypeId, inst_mod.FuncId),
     /// The function `==` calls for a struct or payload enum, in the order the
     /// functions were opened.
     equality_functions: std.AutoArrayHashMapUnmanaged(TypeId, inst_mod.FuncId) = .empty,
@@ -2305,6 +2307,7 @@ pub const Lowering = struct {
             .lifted_callables = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
             .persist_trampolines = std.AutoHashMap(TypeId, inst_mod.FuncId).init(module.alloc),
+            .fn_pointer_thunks = std.AutoHashMap(TypeId, inst_mod.FuncId).init(module.alloc),
             .open_sets = std.AutoHashMap(*const ast.OpenSetDecl, lower_open_set.Set).init(module.alloc),
             .open_set_by_type = std.AutoHashMap(TypeId, *const ast.OpenSetDecl).init(module.alloc),
             .open_variant_of = std.AutoHashMap(TypeId, *const ast.OpenSetDecl).init(module.alloc),
@@ -6271,6 +6274,7 @@ pub const Lowering = struct {
     // --- lower/closure.zig (lower_closure) ---
     pub const lowerLambda = lower_closure.lowerLambda;
     pub const createBareFnTrampoline = lower_closure.createBareFnTrampoline;
+    pub const fnPointerThunk = lower_closure.fnPointerThunk;
     pub const createClosureToBareFnAdapter = lower_closure.createClosureToBareFnAdapter;
     pub const collectCaptures = lower_closure.collectCaptures;
     pub const uniqueLambdaOf = lower_closure.uniqueLambdaOf;
