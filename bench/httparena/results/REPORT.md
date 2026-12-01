@@ -1,6 +1,6 @@
 # HttpArena: sx against the top 10 entries
 
-Host `be`, HttpArena `6905cb898b70`, sx `ad238fd13618`. Server CPUs `0-7`, load generator CPUs `8-15`, 8 load generator threads, best of 3 runs of 5s. bench/httparena/README.md says how the run is made.
+Host `be`, HttpArena `6905cb898b70`, sx `4c99848babc8`. Server CPUs `0-7`, load generator CPUs `8-15`, 8 load generator threads, best of 3 runs of 5s. bench/httparena/README.md says how the run is made.
 
 On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rate. There the rank comes from the CPU time per request of the entries that held 95% of the rate, and `sx / leader` is the CPU time per request of the leader divided by that of sx. On `json-comp` the rank comes from the effective RPS, `rps * (min B/resp / B/resp)^2`, where B/resp is the bytes per response, and `sx / leader` is the effective RPS of sx divided by that of the leader. On the other profiles `sx / leader` is the RPS of sx divided by that of the leader.
 
@@ -8,27 +8,27 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 
 | Profile | Conns | sx RPS | sx rank | Leader | Leader RPS | sx / leader |
 |---|---:|---:|---:|---|---:|---:|
-| baseline | 4096 | 1,055,891 | 9 of 10 | okena | 1,775,521 | 0.59 |
-| limited-conn | 4096 | 880,176 | 9 of 10 | cinatra | 1,537,321 | 0.57 |
-| json-comp | 4096 | 116,204 | 2 of 10 | proa | 263,178 | 0.30 |
-| json-comp | 16384 | 102,693 | 2 of 10 | proa | 215,867 | 0.33 |
-| json-tls | 4096 | 254,524 | 10 of 10 | cnetmod | 663,946 | 0.38 |
-| 8gbit | 512 | 48,461 | 10 of 10 | okena | 49,190 | 0.25 |
-| latency-10k | 1024 | 9,968 | 10 of 10 | cnetmod | 9,970 | 0.29 |
-| latency-1m | 1024 | 997,282 | 10 of 10 | okena | 997,153 | 0.45 |
-| baseline-h2 | 256 | 277,857 | 6 of 7 | okena | 7,254,722 | 0.04 |
-| baseline-h2 | 1024 | 208,952 | 6 of 7 | okena | 6,714,448 | 0.03 |
-| static-h2 | 256 | 45,550 | 7 of 7 | okena | 816,253 | 0.06 |
-| static-h2 | 1024 | 38,799 | 7 of 7 | okena | 718,432 | 0.05 |
-| baseline-h2c | 256 | 292,738 | 5 of 6 | okena | 7,671,746 | 0.04 |
-| baseline-h2c | 1024 | 228,339 | 5 of 6 | okena | 7,259,881 | 0.03 |
-| baseline-h2c | 4096 | 209,549 | 5 of 6 | okena | 6,886,842 | 0.03 |
-| json-h2c | 1024 | 201,017 | 5 of 6 | okena | 2,662,376 | 0.08 |
-| json-h2c | 4096 | 230,669 | 5 of 6 | okena | 2,603,911 | 0.09 |
-| unary-grpc | 256 | 294,277 | 4 of 4 | cnetmod | 4,022,039 | 0.07 |
-| unary-grpc | 1024 | 232,598 | 4 of 4 | cnetmod | 3,855,236 | 0.06 |
-| unary-grpc-tls | 256 | 276,964 | 4 of 4 | cnetmod | 3,852,970 | 0.07 |
-| unary-grpc-tls | 1024 | 208,838 | 4 of 4 | cnetmod | 3,650,510 | 0.06 |
+| baseline | 4096 | 1,142,974 | 9 of 10 | okena | 1,775,521 | 0.64 |
+| limited-conn | 4096 | 975,546 | 7 of 10 | cinatra | 1,537,321 | 0.63 |
+| json-comp | 4096 | 118,937 | 2 of 10 | proa | 263,178 | 0.31 |
+| json-comp | 16384 | 109,532 | 2 of 10 | proa | 215,867 | 0.35 |
+| json-tls | 4096 | 275,082 | 10 of 10 | cnetmod | 663,946 | 0.41 |
+| 8gbit | 512 | 48,222 | 10 of 10 | okena | 49,190 | 0.25 |
+| latency-10k | 1024 | 9,970 | 10 of 10 | cnetmod | 9,970 | 0.32 |
+| latency-1m | 1024 | 997,481 | 10 of 10 | okena | 997,153 | 0.45 |
+| baseline-h2 | 256 | 3,577,900 | 4 of 7 | okena | 7,254,722 | 0.49 |
+| baseline-h2 | 1024 | 2,709,211 | 4 of 7 | okena | 6,714,448 | 0.40 |
+| static-h2 | 256 | 47,956 | 7 of 7 | okena | 816,253 | 0.06 |
+| static-h2 | 1024 | 42,846 | 7 of 7 | okena | 718,432 | 0.06 |
+| baseline-h2c | 256 | 3,915,297 | 4 of 6 | okena | 7,671,746 | 0.51 |
+| baseline-h2c | 1024 | 3,071,555 | 4 of 6 | okena | 7,259,881 | 0.42 |
+| baseline-h2c | 4096 | 3,008,261 | 4 of 6 | okena | 6,886,842 | 0.44 |
+| json-h2c | 1024 | 1,073,956 | 3 of 6 | okena | 2,662,376 | 0.40 |
+| json-h2c | 4096 | 1,004,850 | 4 of 6 | okena | 2,603,911 | 0.39 |
+| unary-grpc | 256 | 3,556,984 | 3 of 4 | cnetmod | 4,022,039 | 0.88 |
+| unary-grpc | 1024 | 2,630,749 | 3 of 4 | cnetmod | 3,855,236 | 0.68 |
+| unary-grpc-tls | 256 | 2,861,821 | 3 of 4 | cnetmod | 3,852,970 | 0.74 |
+| unary-grpc-tls | 1024 | 2,274,418 | 3 of 4 | cnetmod | 3,650,510 | 0.62 |
 | echo-ws | 512 | not run | - | proa | 2,920,535 | - |
 | echo-ws | 4096 | not run | - | cnetmod | 2,406,946 | - |
 | echo-ws | 16384 | not run | - | proa | 1,671,988 | - |
@@ -37,7 +37,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | echo-ws-pipeline | 16384 | not run | - | proa | 24,538,864 | - |
 | echo-ws-limited | 512 | not run | - | proa | 1,876,559 | - |
 | echo-ws-limited | 4096 | not run | - | cinatra | 1,491,826 | - |
-| async | 24000 | 365,099 | 10 of 10 | proa | 965,321 | 0.38 |
+| async | 24000 | 779,547 | 6 of 10 | proa | 965,321 | 0.81 |
 
 ## baseline, 4096 connections
 
@@ -51,7 +51,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 6 | proa | 1,249,253 | 486.9% | 5.65 ms | 148.0 MiB | 6,246,269 |
 | 7 | dusty-tuned | 1,246,866 | 506.2% | 24.20 ms | 210.0 MiB | 6,234,333 |
 | 8 | ntex | 1,172,716 | 488.0% | 3.80 ms | 183.0 MiB | 5,863,584 |
-| 9 | **sx** | 1,055,891 | 506.1% | 4.63 ms | 192.0 MiB | 5,279,455 |
+| 9 | **sx** | 1,142,974 | 489.4% | 4.06 ms | 212.0 MiB | 5,714,870 |
 | 10 | fulmine | 1,019,035 | 543.1% | 6.75 ms | 344.0 MiB | 5,095,179 |
 
 ## limited-conn, 4096 connections
@@ -64,9 +64,9 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 4 | actix | 1,143,370 | 521.8% | 108.30 ms | 130.0 MiB | 5,716,851 |
 | 5 | cnetmod | 1,127,526 | 491.5% | 7.90 ms | 313.0 MiB | 5,637,633 |
 | 6 | morojs | 1,109,630 | 556.6% | 10.90 ms | 833.0 MiB | 5,548,151 |
-| 7 | proa | 964,893 | 523.8% | 7.21 ms | 188.0 MiB | 4,824,469 |
-| 8 | ntex | 925,581 | 509.6% | 7.08 ms | 184.0 MiB | 4,627,908 |
-| 9 | **sx** | 880,176 | 529.0% | 11.00 ms | 231.0 MiB | 4,400,884 |
+| 7 | **sx** | 975,546 | 521.8% | 8.90 ms | 246.0 MiB | 4,877,733 |
+| 8 | proa | 964,893 | 523.8% | 7.21 ms | 188.0 MiB | 4,824,469 |
+| 9 | ntex | 925,581 | 509.6% | 7.08 ms | 184.0 MiB | 4,627,908 |
 | 10 | fulmine | 866,142 | 537.5% | 16.00 ms | 355.0 MiB | 4,330,712 |
 
 ## json-comp, 4096 connections
@@ -74,7 +74,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | # | Framework | RPS | CPU% | p99 | RSS | 2xx | B/resp | Effective RPS |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|
 | 1 | proa | 263,178 | 647.7% | 23.80 ms | 200.0 MiB | 1,315,893 | 1,514 | 263,178 |
-| 2 | **sx** | 116,204 | 672.9% | 62.00 ms | 237.0 MiB | 581,022 | 1,824 | 80,100 |
+| 2 | **sx** | 118,937 | 674.1% | 61.40 ms | 254.0 MiB | 594,686 | 1,825 | 81,924 |
 | 3 | okena | 395,906 | 591.4% | 232.60 ms | 150.0 MiB | 1,979,533 | - | - |
 | 4 | cinatra | 280,407 | 620.4% | 23.00 ms | 130.0 MiB | 1,402,035 | - | - |
 | 5 | ntex | 238,284 | 614.7% | 24.60 ms | 190.0 MiB | 1,191,424 | - | - |
@@ -89,7 +89,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | # | Framework | RPS | CPU% | p99 | RSS | 2xx | B/resp | Effective RPS |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|
 | 1 | proa | 215,867 | 503.5% | 442.50 ms | 632.0 MiB | 1,079,338 | 1,513 | 215,867 |
-| 2 | **sx** | 102,693 | 602.5% | 815.90 ms | 580.0 MiB | 513,465 | 1,823 | 70,698 |
+| 2 | **sx** | 109,532 | 649.0% | 727.20 ms | 606.0 MiB | 547,661 | 1,824 | 75,361 |
 | 3 | okena | 328,783 | 564.4% | 711.50 ms | 677.0 MiB | 1,643,915 | - | - |
 | 4 | cinatra | 257,128 | 526.2% | 166.90 ms | 443.0 MiB | 1,285,641 | - | - |
 | 5 | ntex | 229,085 | 640.2% | 174.10 ms | 353.0 MiB | 1,145,429 | - | - |
@@ -112,7 +112,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 7 | ntex | 474,521 | 619.0% | 242.09 ms | 246.0 MiB | 2,420,450 |
 | 8 | fulmine | 451,156 | 613.6% | 187.53 ms | 346.0 MiB | 2,288,767 |
 | 9 | cinatra | 413,901 | 616.1% | 211.23 ms | 231.0 MiB | 2,101,776 |
-| 10 | **sx** | 254,524 | 666.4% | 2,000.00 ms | 362.0 MiB | 1,290,739 |
+| 10 | **sx** | 275,082 | 651.5% | 2,000.00 ms | 418.0 MiB | 1,392,593 |
 
 ## 8gbit, 512 connections
 
@@ -127,7 +127,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 7 | proa | 49,112 | 83.3% | 0.09 ms | 80.0 MiB | 245,649 | 16.629 | 98.2% |
 | 8 | fulmine | 49,247 | 117.8% | 0.18 ms | 409.0 MiB | 246,322 | 20.707 | 98.5% |
 | 9 | morojs | 49,174 | 158.9% | 0.24 ms | 912.0 MiB | 245,968 | 26.082 | 98.4% |
-| 10 | **sx** | 48,461 | 295.4% | 120.10 ms | 165.0 MiB | 242,461 | 55.117 | 96.9% |
+| 10 | **sx** | 48,222 | 285.1% | 119.71 ms | 189.0 MiB | 241,254 | 54.230 | 96.4% |
 
 ## latency-10k, 1024 connections
 
@@ -142,7 +142,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 7 | actix | 9,977 | 13.6% | 0.14 ms | 63.0 MiB | 199,562 | 14.009 | 99.8% |
 | 8 | fulmine | 9,966 | 17.1% | 0.15 ms | 300.0 MiB | 199,338 | 16.567 | 99.7% |
 | 9 | morojs | 9,974 | 23.5% | 0.14 ms | 777.0 MiB | 199,490 | 19.462 | 99.7% |
-| 10 | **sx** | 9,968 | 32.2% | 0.09 ms | 138.0 MiB | 199,376 | 33.207 | 99.7% |
+| 10 | **sx** | 9,970 | 28.6% | 0.14 ms | 162.0 MiB | 199,410 | 29.779 | 99.7% |
 
 ## latency-1m, 1024 connections
 
@@ -157,7 +157,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 7 | actix | 997,305 | 418.8% | 0.20 ms | 63.0 MiB | 19,949,522 | 4.176 | 99.7% |
 | 8 | fulmine | 996,887 | 442.5% | 2.99 ms | 311.0 MiB | 19,941,240 | 4.374 | 99.7% |
 | 9 | dusty-tuned | 996,920 | 537.8% | 0.06 ms | 60.0 MiB | 19,942,055 | 5.306 | 99.7% |
-| 10 | **sx** | 997,282 | 653.2% | 0.68 ms | 142.0 MiB | 19,948,991 | 6.585 | 99.7% |
+| 10 | **sx** | 997,481 | 659.9% | 0.28 ms | 165.0 MiB | 19,952,610 | 6.638 | 99.8% |
 
 ## baseline-h2, 256 connections
 
@@ -166,9 +166,9 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 7,254,722 | 338.4% | 2.09 ms | 158.0 MiB | 36,563,800 |
 | 2 | cnetmod | 6,670,813 | 495.8% | 2.52 ms | 123.0 MiB | 33,620,900 |
 | 3 | morojs | 5,608,273 | 670.5% | 10.70 ms | 804.0 MiB | 28,265,700 |
-| 4 | proa | 2,357,157 | 710.1% | 13.88 ms | 145.0 MiB | 11,856,500 |
-| 5 | actix | 1,437,281 | 719.6% | 20.47 ms | 193.0 MiB | 7,243,900 |
-| 6 | **sx** | 277,857 | 692.7% | 157.86 ms | 896.0 MiB | 1,400,400 |
+| 4 | **sx** | 3,577,900 | 706.8% | 10.63 ms | 714.0 MiB | 18,068,400 |
+| 5 | proa | 2,357,157 | 710.1% | 13.88 ms | 145.0 MiB | 11,856,500 |
+| 6 | actix | 1,437,281 | 719.6% | 20.47 ms | 193.0 MiB | 7,243,900 |
 | 7 | fulmine | 221,825 | 712.7% | 191.13 ms | 1,740.8 MiB | 1,135,000 |
 
 ## baseline-h2, 1024 connections
@@ -178,9 +178,9 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 6,714,448 | 338.9% | 17.77 ms | 210.0 MiB | 34,109,400 |
 | 2 | cnetmod | 6,216,804 | 490.9% | 18.06 ms | 261.0 MiB | 31,519,200 |
 | 3 | morojs | 5,251,358 | 647.2% | 38.50 ms | 838.0 MiB | 26,676,900 |
-| 4 | proa | 2,210,375 | 698.3% | 60.99 ms | 468.0 MiB | 11,184,500 |
-| 5 | actix | 1,355,996 | 705.2% | 96.49 ms | 574.0 MiB | 6,874,900 |
-| 6 | **sx** | 208,952 | 684.6% | 746.48 ms | 2,355.2 MiB | 1,057,300 |
+| 4 | **sx** | 2,709,211 | 698.1% | 345.03 ms | 2,150.4 MiB | 13,735,700 |
+| 5 | proa | 2,210,375 | 698.3% | 60.99 ms | 468.0 MiB | 11,184,500 |
+| 6 | actix | 1,355,996 | 705.2% | 96.49 ms | 574.0 MiB | 6,874,900 |
 | 7 | fulmine | 197,779 | 696.0% | 386.58 ms | 2,150.4 MiB | 1,046,100 |
 
 ## static-h2, 256 connections
@@ -193,7 +193,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 4 | proa | 373,209 | 666.0% | 29.09 ms | 237.0 MiB | 1,884,788 |
 | 5 | actix | 174,714 | 594.5% | 114.67 ms | 1,536.0 MiB | 888,604 |
 | 6 | fulmine | 106,050 | 716.3% | 151.24 ms | 1,945.6 MiB | 537,024 |
-| 7 | **sx** | 45,550 | 704.3% | 239.01 ms | 2,457.6 MiB | 229,623 |
+| 7 | **sx** | 47,956 | 713.6% | 224.20 ms | 570.0 MiB | 241,795 |
 
 ## static-h2, 1024 connections
 
@@ -205,7 +205,7 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 4 | morojs | 288,401 | 622.1% | 2,100.00 ms | 4,505.6 MiB | 1,462,195 |
 | 5 | actix | 165,339 | 588.2% | 443.99 ms | 2,048.0 MiB | 874,183 |
 | 6 | fulmine | 87,359 | 705.0% | 473.67 ms | 2,867.2 MiB | 454,336 |
-| 7 | **sx** | 38,799 | 677.9% | 952.27 ms | 7,577.6 MiB | 196,339 |
+| 7 | **sx** | 42,846 | 694.1% | 871.41 ms | 1,843.2 MiB | 217,733 |
 
 ## baseline-h2c, 256 connections
 
@@ -214,8 +214,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 7,671,746 | 336.0% | 1.87 ms | 157.0 MiB | 38,665,600 |
 | 2 | cnetmod | 7,119,045 | 495.0% | 2.65 ms | 111.0 MiB | 35,808,800 |
 | 3 | morojs | 5,859,146 | 642.1% | 15.70 ms | 800.0 MiB | 29,530,100 |
-| 4 | proa | 2,429,444 | 713.7% | 14.50 ms | 161.0 MiB | 12,244,400 |
-| 5 | **sx** | 292,738 | 672.9% | 145.42 ms | 1,024.0 MiB | 1,475,400 |
+| 4 | **sx** | 3,915,297 | 708.0% | 9.88 ms | 778.0 MiB | 19,733,100 |
+| 5 | proa | 2,429,444 | 713.7% | 14.50 ms | 161.0 MiB | 12,244,400 |
 | 6 | fulmine | 244,308 | 713.2% | 490.94 ms | 1,843.2 MiB | 1,253,900 |
 
 ## baseline-h2c, 1024 connections
@@ -225,8 +225,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 7,259,881 | 335.5% | 9.73 ms | 199.0 MiB | 36,807,600 |
 | 2 | cnetmod | 6,731,535 | 471.8% | 20.32 ms | 220.0 MiB | 34,196,200 |
 | 3 | morojs | 5,672,559 | 625.8% | 35.98 ms | 834.0 MiB | 28,816,600 |
-| 4 | proa | 2,309,388 | 700.8% | 55.31 ms | 432.0 MiB | 11,708,600 |
-| 5 | **sx** | 228,339 | 611.3% | 969.06 ms | 2,764.8 MiB | 1,155,400 |
+| 4 | **sx** | 3,071,555 | 694.1% | 44.19 ms | 2,662.4 MiB | 15,603,500 |
+| 5 | proa | 2,309,388 | 700.8% | 55.31 ms | 432.0 MiB | 11,708,600 |
 | 6 | fulmine | 218,169 | 698.0% | 2,670.00 ms | 2,764.8 MiB | 1,174,000 |
 
 ## baseline-h2c, 4096 connections
@@ -236,8 +236,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 6,886,842 | 323.9% | 35.26 ms | 365.0 MiB | 35,329,500 |
 | 2 | cnetmod | 6,492,626 | 465.8% | 73.68 ms | 659.0 MiB | 33,372,100 |
 | 3 | morojs | 5,487,859 | 590.5% | 108.20 ms | 930.0 MiB | 28,207,600 |
-| 4 | proa | 2,174,980 | 673.5% | 204.75 ms | 1,843.2 MiB | 11,135,900 |
-| 5 | **sx** | 209,549 | 665.2% | 4,580.00 ms | 4,915.2 MiB | 1,070,800 |
+| 4 | **sx** | 3,008,261 | 678.6% | 428.52 ms | 9,932.8 MiB | 15,402,300 |
+| 5 | proa | 2,174,980 | 673.5% | 204.75 ms | 1,843.2 MiB | 11,135,900 |
 | 6 | fulmine | 202,764 | 696.9% | 2,440.00 ms | 4,505.6 MiB | 1,152,200 |
 
 ## json-h2c, 1024 connections
@@ -246,9 +246,9 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 |---:|---|---:|---:|---:|---:|---:|
 | 1 | okena | 2,662,376 | 653.7% | 20.63 ms | 220.0 MiB | 13,498,530 |
 | 2 | cnetmod | 1,174,808 | 673.7% | 50.03 ms | 335.0 MiB | 5,979,776 |
-| 3 | morojs | 1,015,637 | 711.9% | 62.64 ms | 972.0 MiB | 5,149,280 |
-| 4 | proa | 742,449 | 651.5% | 48.06 ms | 284.0 MiB | 3,756,832 |
-| 5 | **sx** | 201,017 | 651.4% | 227.97 ms | 3,379.2 MiB | 1,027,200 |
+| 3 | **sx** | 1,073,956 | 683.5% | 36.50 ms | 1,638.4 MiB | 5,444,960 |
+| 4 | morojs | 1,015,637 | 711.9% | 62.64 ms | 972.0 MiB | 5,149,280 |
+| 5 | proa | 742,449 | 651.5% | 48.06 ms | 284.0 MiB | 3,756,832 |
 | 6 | fulmine | 171,468 | 680.1% | 1,570.00 ms | 1,843.2 MiB | 891,200 |
 
 ## json-h2c, 4096 connections
@@ -258,8 +258,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 1 | okena | 2,603,911 | 642.6% | 142.46 ms | 468.0 MiB | 13,280,739 |
 | 2 | cnetmod | 1,141,793 | 678.6% | 200.14 ms | 1,024.0 MiB | 5,845,984 |
 | 3 | morojs | 1,007,448 | 707.7% | 206.99 ms | 1,433.6 MiB | 5,148,064 |
-| 4 | proa | 707,493 | 635.7% | 192.50 ms | 1,126.4 MiB | 3,629,440 |
-| 5 | **sx** | 230,669 | 662.0% | 2,070.00 ms | 5,529.6 MiB | 1,176,416 |
+| 4 | **sx** | 1,004,850 | 672.0% | 345.96 ms | 6,144.0 MiB | 5,144,832 |
+| 5 | proa | 707,493 | 635.7% | 192.50 ms | 1,126.4 MiB | 3,629,440 |
 | 6 | fulmine | 157,561 | 675.0% | 879.10 ms | 2,457.6 MiB | 852,992 |
 
 ## unary-grpc, 256 connections
@@ -268,8 +268,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 |---:|---|---:|---:|---:|---:|---:|
 | 1 | cnetmod | 4,022,039 | 260.3% | 3.70 ms | 125.0 MiB | 20,311,300 |
 | 2 | okena | 3,702,361 | 315.0% | 3.71 ms | 162.0 MiB | 18,659,900 |
-| 3 | proa | 1,736,250 | 716.5% | 19.77 ms | 198.0 MiB | 8,750,700 |
-| 4 | **sx** | 294,277 | 671.1% | 130.44 ms | 979.0 MiB | 1,486,100 |
+| 3 | **sx** | 3,556,984 | 695.2% | 13.36 ms | 816.0 MiB | 17,927,200 |
+| 4 | proa | 1,736,250 | 716.5% | 19.77 ms | 198.0 MiB | 8,750,700 |
 
 ## unary-grpc, 1024 connections
 
@@ -277,8 +277,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 |---:|---|---:|---:|---:|---:|---:|
 | 1 | cnetmod | 3,855,236 | 261.1% | 19.14 ms | 290.0 MiB | 19,584,600 |
 | 2 | okena | 3,571,751 | 321.7% | 14.95 ms | 220.0 MiB | 18,144,500 |
-| 3 | proa | 1,658,698 | 693.7% | 75.05 ms | 536.0 MiB | 8,409,600 |
-| 4 | **sx** | 232,598 | 646.0% | 749.43 ms | 2,560.0 MiB | 1,181,600 |
+| 3 | **sx** | 2,630,749 | 680.3% | 47.71 ms | 2,764.8 MiB | 13,337,900 |
+| 4 | proa | 1,658,698 | 693.7% | 75.05 ms | 536.0 MiB | 8,409,600 |
 
 ## unary-grpc-tls, 256 connections
 
@@ -286,8 +286,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 |---:|---|---:|---:|---:|---:|---:|
 | 1 | cnetmod | 3,852,970 | 277.5% | 3.63 ms | 137.0 MiB | 19,457,500 |
 | 2 | okena | 3,581,758 | 326.9% | 4.30 ms | 165.0 MiB | 18,123,700 |
-| 3 | proa | 1,685,248 | 721.1% | 22.34 ms | 197.0 MiB | 8,476,800 |
-| 4 | **sx** | 276,964 | 671.9% | 144.09 ms | 793.0 MiB | 1,395,900 |
+| 3 | **sx** | 2,861,821 | 708.7% | 15.48 ms | 713.0 MiB | 14,452,200 |
+| 4 | proa | 1,685,248 | 721.1% | 22.34 ms | 197.0 MiB | 8,476,800 |
 
 ## unary-grpc-tls, 1024 connections
 
@@ -295,8 +295,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 |---:|---|---:|---:|---:|---:|---:|
 | 1 | cnetmod | 3,650,510 | 293.1% | 31.24 ms | 336.0 MiB | 18,581,100 |
 | 2 | okena | 3,383,182 | 338.6% | 24.19 ms | 229.0 MiB | 17,220,400 |
-| 3 | proa | 1,590,197 | 687.6% | 90.49 ms | 540.0 MiB | 8,062,300 |
-| 4 | **sx** | 208,838 | 666.7% | 718.55 ms | 2,457.6 MiB | 1,060,900 |
+| 3 | **sx** | 2,274,418 | 695.4% | 361.90 ms | 2,457.6 MiB | 11,531,300 |
+| 4 | proa | 1,590,197 | 687.6% | 90.49 ms | 540.0 MiB | 8,062,300 |
 
 ## echo-ws, 512 connections
 
@@ -387,8 +387,8 @@ On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rat
 | 3 | cinatra | 820,295 | 516.3% | 32.20 ms | 412.0 MiB | 8,202,953 |
 | 4 | cnetmod | 805,804 | 493.9% | 30.70 ms | 1,022.0 MiB | 8,058,047 |
 | 5 | actix | 790,087 | 524.2% | 31.10 ms | 764.0 MiB | 7,900,878 |
-| 6 | morojs | 774,073 | 537.8% | 43.10 ms | 1,331.2 MiB | 7,740,731 |
-| 7 | dusty-tuned | 756,392 | 522.7% | 138.20 ms | 1,228.8 MiB | 7,563,925 |
-| 8 | ntex | 740,382 | 524.0% | 37.50 ms | 656.0 MiB | 7,403,824 |
-| 9 | okena | 439,488 | 177.3% | 289.70 ms | 563.0 MiB | 4,394,880 |
-| 10 | **sx** | 365,099 | 592.6% | 86.10 ms | 1,433.6 MiB | 3,650,997 |
+| 6 | **sx** | 779,547 | 482.0% | 37.10 ms | 2,048.0 MiB | 7,795,472 |
+| 7 | morojs | 774,073 | 537.8% | 43.10 ms | 1,331.2 MiB | 7,740,731 |
+| 8 | dusty-tuned | 756,392 | 522.7% | 138.20 ms | 1,228.8 MiB | 7,563,925 |
+| 9 | ntex | 740,382 | 524.0% | 37.50 ms | 656.0 MiB | 7,403,824 |
+| 10 | okena | 439,488 | 177.3% | 289.70 ms | 563.0 MiB | 4,394,880 |

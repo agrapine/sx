@@ -1,0 +1,84 @@
+// On io_uring a multishot accept can make each connection a direct
+// descriptor: a slot of the file table of the ring, which the file table of
+// the process does not hold. Ring operations name the connection by its
+// slot. A send of two slices goes out as one SENDMSG. An install gives a
+// descriptor of the process for the slot, and the connection ends once the
+// slot and that descriptor are closed. A close of slot -1 gives false: the
+// ring would close the process descriptor 0 for it.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+ur :: @import "modules/std/net/uring.sx";
+
+// The last completion of an operation.
+Done :: struct {
+    op: event.RingOp = .{};
+    res: i32 = 0;
+    count: i64 = 0;
+    ended: bool = false;
+}
+
+onDone :: (op: *event.RingOp, res: i32, flags: u32) {
+    d : *Done = @reinterpret(*Done, op);
+    d.res = res;
+    d.count += 1;
+    if (flags & ur.IORING_CQE_F_MORE) == 0 { d.ended = true; }
+}
+
+waitFor :: (d: *Done, count: i64) {
+    while d.count < count { io.sleep(io.ms(1)) catch {}; }
+}
+
+main :: () -> i64 {
+    wild, ok := socket.parseAddr("127.0.0.1", 0);
+    if !ok { return 1; }
+    l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if socket.bindTo(l, *wild) != 0 or socket.listen(l, 4) != 0 { print("no listener\n"); return 1; }
+    port := socket.localPort(l) ?? { print("no port\n"); return 1; };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        if !evm.evented.registerDirect(*ev, 16) { print("no file table\n"); return 1; }
+        acc : Done = .{};
+        acc.op.handler = onDone;
+        _ = evm.evented.acceptMultiDirect(*ev, l, *acc.op);
+        at, _ := socket.parseAddr("127.0.0.1", port);
+        a := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        if socket.connectTo(a, *at) != 0 { print("no connect\n"); return 1; }
+        waitFor(*acc, 1);
+        slot := acc.res;
+        print("the connection is slot {}\n", slot);
+        if slot < 0 { return 1; }
+
+        sv : evm.evented.SendVec = ---;
+        sent : Done = .{};
+        sent.op.handler = onDone;
+        parts : [2][]u8 = .[ "hello, ", "world" ];
+        _ = evm.evented.sendVec(*ev, slot, parts[0 .. 2], *sv, *sent.op, true);
+        waitFor(*sent, 1);
+        buf : [16]u8 = ---;
+        n := c.read(a, *buf[0], 16);
+        print("one SENDMSG of {} bytes, the client reads \"{}\"\n", sent.res, string{ ptr = *buf[0], len = n });
+
+        inst : Done = .{};
+        inst.op.handler = onDone;
+        _ = evm.evented.installDirect(*ev, slot, *inst.op);
+        waitFor(*inst, 1);
+        fd := inst.res;
+        c.write(a, "ping".ptr, 4);
+        got := context.io.operate(.netReceive(.{ handle = fd, data = buf[0 .. 16] })) catch { -1 };
+        print("the installed descriptor reads \"{}\"\n", string{ ptr = *buf[0], len = got });
+
+        _ = evm.evented.closeDirect(*ev, slot);
+        c.close(fd);
+        end := context.io.operate(.netReceive(.{ handle = a, data = buf[0 .. 16] })) catch { -1 };
+        print("after both closes the client reads {} bytes\n", end);
+        print("a close of slot -1 gives {}\n", evm.evented.closeDirect(*ev, -1));
+
+        _ = evm.evented.cancelMulti(*ev, *acc.op);
+        while !acc.ended { io.sleep(io.ms(1)) catch {}; }
+        c.close(a);
+    }
+    ev.deinit();
+    c.close(l);
+    0
+}

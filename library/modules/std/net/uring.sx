@@ -111,6 +111,18 @@ SYS_io_uring_register :i64: 427;
 IORING_SETUP_CQSIZE       :u32: 0x8;
 IORING_SETUP_COOP_TASKRUN :u32: 0x100;
 IORING_SETUP_TASKRUN_FLAG :u32: 0x200;
+// R_DISABLED makes a ring that takes no submission until
+// IORING_REGISTER_ENABLE_RINGS. SUBMIT_ALL submits the entries after one that
+// fails. SINGLE_ISSUER lets only one thread submit: the thread that made the
+// ring, or the thread that enabled a disabled ring. DEFER_TASKRUN needs
+// SINGLE_ISSUER: the work of a completion runs only in an io_uring_enter of
+// that thread with IORING_ENTER_GETEVENTS. NO_SQARRAY removes the submission
+// array: entry i of the queue is slot i.
+IORING_SETUP_R_DISABLED    :u32: 0x40;
+IORING_SETUP_SUBMIT_ALL    :u32: 0x80;
+IORING_SETUP_SINGLE_ISSUER :u32: 0x1000;
+IORING_SETUP_DEFER_TASKRUN :u32: 0x2000;
+IORING_SETUP_NO_SQARRAY    :u32: 0x10000;
 
 // The submission flags. IORING_SQ_CQ_OVERFLOW is set while completions wait
 // in the kernel for room in the completion ring.
@@ -124,18 +136,26 @@ IORING_FEAT_EXT_ARG     :u32: 0x100;
 IORING_FEAT_CQE_SKIP    :u32: 0x800;
 
 // io_uring_enter flags.
-IORING_ENTER_GETEVENTS :u32: 0x1;
-IORING_ENTER_EXT_ARG   :u32: 0x8;
+IORING_ENTER_GETEVENTS      :u32: 0x1;
+IORING_ENTER_EXT_ARG        :u32: 0x8;
+// The fd of the enter is the index of a ring that the thread registered.
+IORING_ENTER_REGISTERED_RING :u32: 0x10;
 
 // mmap offsets of the two regions.
 IORING_OFF_SQ_RING :i64: 0;
 IORING_OFF_SQES    :i64: 0x10000000;
 
 // Opcodes.
+IORING_OP_READV        :u8: 1;
 IORING_OP_FSYNC        :u8: 3;
+IORING_OP_SENDMSG      :u8: 9;
+IORING_OP_SEND         :u8: 26;
+IORING_OP_RECV         :u8: 27;
 IORING_OP_POLL_ADD     :u8: 6;
 IORING_OP_POLL_REMOVE  :u8: 7;
+IORING_OP_ACCEPT       :u8: 13;
 IORING_OP_ASYNC_CANCEL :u8: 14;
+IORING_OP_CONNECT      :u8: 16;
 IORING_OP_OPENAT       :u8: 18;
 IORING_OP_CLOSE        :u8: 19;
 IORING_OP_STATX        :u8: 21;
@@ -148,8 +168,45 @@ IORING_OP_LINKAT       :u8: 39;
 IORING_OP_WAITID       :u8: 50;
 IORING_OP_FTRUNCATE    :u8: 55;
 IORING_OP_BIND         :u8: 56;
+IORING_OP_SEND_ZC      :u8: 47;
+IORING_OP_FIXED_FD_INSTALL :u8: 54;
 
-IORING_REGISTER_PROBE :i64: 8;
+IORING_REGISTER_PROBE        :i64: 8;
+IORING_REGISTER_FILES2       :i64: 13;
+IORING_REGISTER_PBUF_RING    :i64: 22;
+IORING_UNREGISTER_PBUF_RING  :i64: 23;
+IORING_REGISTER_ENABLE_RINGS :i64: 12;
+IORING_REGISTER_RING_FDS     :i64: 20;
+IORING_UNREGISTER_RING_FDS   :i64: 21;
+
+// struct io_uring_rsrc_update: an `offset` of u32.max asks the kernel for a
+// free index, and the kernel writes it there.
+RsrcUpdate :: struct {
+    offset: u32 = 0;
+    resv: u32 = 0;
+    data: u64 = 0;
+}
+
+// Enables the ring `fd`, which IORING_SETUP_R_DISABLED made: the calling
+// thread becomes its submitter.
+enableRing :: (fd: i32) -> bool {
+    return syscall(SYS_io_uring_register, fd.(i64), IORING_REGISTER_ENABLE_RINGS, 0, 0, 0, 0) >= 0;
+}
+
+// Registers the ring `fd` with the calling thread, and gives the index that
+// an enter of that thread with IORING_ENTER_REGISTERED_RING names it by.
+registerRing :: (fd: i32) -> ?i32 {
+    u : RsrcUpdate = .{ offset = 0xffffffff, data = fd.(u64) };
+    if syscall(SYS_io_uring_register, fd.(i64), IORING_REGISTER_RING_FDS, @reinterpret(usize, *u).(i64), 1, 0, 0) != 1 { return null; }
+    return u.offset.(i32);
+}
+
+// Gives the index `index` that `registerRing` of the calling thread gave for
+// the ring `fd` back.
+unregisterRing :: (fd: i32, index: i32) {
+    u : RsrcUpdate = .{ offset = index.(u32) };
+    _ = syscall(SYS_io_uring_register, fd.(i64), IORING_UNREGISTER_RING_FDS, @reinterpret(usize, *u).(i64), 1, 0, 0);
+}
 IO_URING_OP_SUPPORTED :u16: 1;
 
 // struct io_uring_probe with room for each opcode: a header of 16 bytes,
@@ -165,25 +222,36 @@ Probe :: struct {
 // The ring operations that `io.Uring` submits where the kernel runs them, and
 // otherwise runs as a syscall.
 RingOps :: struct {
-    bind: bool = false;
+    waitid: bool = false;
     ftruncate: bool = false;
+    bind: bool = false;
+    sendZc: bool = false;
+    fixedFdInstall: bool = false;
 }
 
 // The optional ring operations that the kernel of the ring `fd` runs, or null
-// where it lacks an opcode that `io.Uring` needs. The newest of those, WAITID,
-// came in Linux 6.7: the floor of `io.Uring`. FTRUNCATE came in Linux 6.9 and
-// BIND in Linux 6.11.
+// where it lacks an opcode that `io.Uring` needs. The newest of those,
+// MKDIRAT, SYMLINKAT and LINKAT, came in Linux 5.15: the floor of
+// `io.Uring`. SEND_ZC came in Linux 6.0, WAITID in 6.7, FIXED_FD_INSTALL in
+// 6.8, FTRUNCATE in 6.9 and BIND in 6.11.
 probeRingOps :: (fd: i32) -> ?RingOps {
-    ops : [14]u8 = .[ IORING_OP_FSYNC, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_ASYNC_CANCEL,
-        IORING_OP_OPENAT, IORING_OP_CLOSE, IORING_OP_STATX, IORING_OP_SHUTDOWN, IORING_OP_RENAMEAT,
-        IORING_OP_UNLINKAT, IORING_OP_MKDIRAT, IORING_OP_SYMLINKAT, IORING_OP_LINKAT, IORING_OP_WAITID ];
+    ops : [19]u8 = .[ IORING_OP_READV, IORING_OP_FSYNC, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE,
+        IORING_OP_SENDMSG, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_CONNECT, IORING_OP_OPENAT,
+        IORING_OP_CLOSE, IORING_OP_STATX, IORING_OP_SEND, IORING_OP_RECV, IORING_OP_SHUTDOWN,
+        IORING_OP_RENAMEAT, IORING_OP_UNLINKAT, IORING_OP_MKDIRAT, IORING_OP_SYMLINKAT, IORING_OP_LINKAT ];
     probe : Probe = .{};
     r := syscall(SYS_io_uring_register, fd.(i64), IORING_REGISTER_PROBE, @reinterpret(usize, *probe).(i64), 256, 0, 0);
     if r < 0 { return null; }
-    for op in ops[0 .. 14] {
+    for op in ops[0 .. 19] {
         if !probeRuns(*probe, op) { return null; }
     }
-    return RingOps{ bind = probeRuns(*probe, IORING_OP_BIND), ftruncate = probeRuns(*probe, IORING_OP_FTRUNCATE) };
+    return RingOps{
+        waitid = probeRuns(*probe, IORING_OP_WAITID),
+        ftruncate = probeRuns(*probe, IORING_OP_FTRUNCATE),
+        bind = probeRuns(*probe, IORING_OP_BIND),
+        sendZc = probeRuns(*probe, IORING_OP_SEND_ZC),
+        fixedFdInstall = probeRuns(*probe, IORING_OP_FIXED_FD_INSTALL),
+    };
 }
 
 probeRuns :: (probe: *Probe, op: u8) -> bool {
@@ -199,6 +267,82 @@ RENAME_NOREPLACE_UR :u32: 1;
 
 // Sqe.flags: post no completion when the operation succeeds.
 IOSQE_CQE_SKIP_SUCCESS :u8: 0x40;
+// Sqe.flags: Sqe.fd is the index of a direct descriptor in the file table
+// of the ring.
+IOSQE_FIXED_FILE :u8: 0x1;
+// Sqe.flags: the kernel picks the buffer of the operation from the buffer
+// group in Sqe.bufIndex.
+IOSQE_BUFFER_SELECT :u8: 0x20;
+
+// Sqe.ioprio of ACCEPT and RECV: the operation stays armed and posts a
+// completion for each connection or each receive, with IORING_CQE_F_MORE
+// while it stays armed.
+IORING_ACCEPT_MULTISHOT :u16: 0x1;
+IORING_RECV_MULTISHOT   :u16: 0x2;
+
+// Cqe.flags. F_BUFFER: the id of the buffer that the kernel picked is in the
+// bits from IORING_CQE_BUFFER_SHIFT. F_MORE: the operation posts more
+// completions.
+IORING_CQE_F_BUFFER     :u32: 0x1;
+IORING_CQE_F_MORE       :u32: 0x2;
+IORING_CQE_BUFFER_SHIFT :u32: 16;
+// The second completion of a SEND_ZC: the kernel holds the buffer no more.
+IORING_CQE_F_NOTIF      :u32: 0x8;
+
+// struct io_uring_buf: one entry of a buffer ring. The `resv` of entry 0 is
+// the tail of the ring, which the process writes.
+BufEntry :: struct {
+    addr: u64 = 0;
+    len: u32 = 0;
+    bid: u16 = 0;
+    resv: u16 = 0;
+}
+
+// struct io_uring_buf_reg.
+BufReg :: struct {
+    ringAddr: u64 = 0;
+    ringEntries: u32 = 0;
+    bgid: u16 = 0;
+    flags: u16 = 0;
+    resv: [3]u64 = @default;
+}
+
+// Registers the buffer ring of `entries` entries at `addr` (page-aligned) as
+// the buffer group `group` of the ring `fd`. False where the kernel refuses
+// it (before Linux 5.19, or a group that is in use).
+registerBufRing :: (fd: i32, addr: *void, entries: u32, group: u16) -> bool {
+    reg : BufReg = .{ ringAddr = @reinterpret(usize, addr).(u64), ringEntries = entries, bgid = group };
+    return syscall(SYS_io_uring_register, fd.(i64), IORING_REGISTER_PBUF_RING, @reinterpret(usize, *reg).(i64), 1, 0, 0) == 0;
+}
+
+// struct io_uring_rsrc_register. With IORING_RSRC_REGISTER_SPARSE, `nr`
+// empty slots.
+RsrcRegister :: struct {
+    nr: u32 = 0;
+    flags: u32 = 0;
+    resv2: u64 = 0;
+    data: u64 = 0;
+    tags: u64 = 0;
+}
+IORING_RSRC_REGISTER_SPARSE :u32: 0x1;
+
+// Sqe.spliceFdIn of an operation that makes a direct descriptor: the kernel
+// picks a free slot of the file table and gives its index in the result.
+// Slot `i` is `i + 1` there.
+IORING_FILE_INDEX_ALLOC :i32: -1;
+
+// Gives the ring `fd` a file table of `count` empty slots for direct
+// descriptors. False where the kernel refuses it (before Linux 5.19, or a
+// ring that has a table).
+registerSparseFiles :: (fd: i32, count: u32) -> bool {
+    reg : RsrcRegister = .{ nr = count, flags = IORING_RSRC_REGISTER_SPARSE };
+    return syscall(SYS_io_uring_register, fd.(i64), IORING_REGISTER_FILES2, @reinterpret(usize, *reg).(i64), @sizeOf(RsrcRegister), 0, 0) == 0;
+}
+
+unregisterBufRing :: (fd: i32, group: u16) {
+    reg : BufReg = .{ bgid = group };
+    _ = syscall(SYS_io_uring_register, fd.(i64), IORING_UNREGISTER_PBUF_RING, @reinterpret(usize, *reg).(i64), 1, 0, 0);
+}
 
 // poll(2) event bits: the mask of a poll request and of its result.
 POLLIN    :u32: 0x001;

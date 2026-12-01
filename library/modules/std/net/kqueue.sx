@@ -45,6 +45,8 @@ EV_ENABLE  :u16: 0x0004;
 EV_DISABLE :u16: 0x0008;
 EV_ONESHOT :u16: 0x0010;
 EV_CLEAR   :u16: 0x0020;
+EV_RECEIPT :u16: 0x0040;
+EV_DISPATCH:u16: 0x0080;
 EV_ERROR   :u16: 0x4000;
 EV_EOF     :u16: 0x8000;
 
@@ -53,11 +55,56 @@ kevChange :: (fd: i32, filter: i16, flags: u16, udata: i64) -> Kevent {
     return Kevent{ ident = fd.(usize), filter = filter, flags = flags, udata = udata.(usize) };
 }
 
+// Registers the read filter of `fd` on `kq` once, edge-triggered
+// (`EV_CLEAR`), with `udata`: for a server that owns each open and close of
+// its descriptors. The kernel reports the filter each time more bytes
+// arrive, so the owner reads until EAGAIN before it waits again. The
+// filter stays until the close of the descriptor.
+kqRegisterEdge :: (kq: i32, fd: i32, udata: i64) -> bool {
+    return kqApply(kq, kevChange(fd, EVFILT_READ, EV_ADD | EV_CLEAR, udata));
+}
+
+// Watches `fd` on `kq` for room to write once, with `udata`: the owner adds
+// it where a write would block, and the first report takes it away.
+kqWatchWriteOnce :: (kq: i32, fd: i32, udata: i64) -> bool {
+    return kqApply(kq, kevChange(fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, udata));
+}
+
 // Apply one registration change immediately (no event drain).
 // True on success. EINTR is retried.
 kqApply :: (kq: i32, change: Kevent) -> bool {
     ch := change;
     while kevent(kq, *ch, 1, null, 0, null) < 0 {
+        if posix.errno() != posix.EINTR { return false; }
+    }
+    return true;
+}
+
+// Applies the `nchanges` changes of `changes`, then drains ready events
+// into `events` like `kqWait`. A change that fails comes back as an event
+// with `EV_ERROR`, where `events` has room for it. An EINTR comes in the
+// wait for events, after the changes applied: the retry waits without
+// them.
+kqWaitChanges :: (kq: i32, changes: *Kevent, nchanges: i32, events: *Kevent, cap: i32, timeoutMs: i64) -> i32 {
+    ts : c.Timespec = .{ sec = timeoutMs / 1000, nsec = (timeoutMs % 1000) * 1000000 };
+    if ts.sec > i32.max { ts.sec = i32.max; }
+    n := if timeoutMs < 0
+        then kevent(kq, changes, nchanges, events, cap, null)
+        else kevent(kq, changes, nchanges, events, cap, *ts);
+    if n >= 0 { return n; }
+    if posix.errno() != posix.EINTR { return -1; }
+    return kqWait(kq, events, cap, timeoutMs);
+}
+
+// Applies the changes of `changes` now, without a wait and without
+// draining a ready event: each change gets `EV_RECEIPT`, and the entry of
+// each change comes back in its place with `EV_ERROR` and the errno in
+// `data`, 0 where it applied. False for a kevent failure.
+kqSubmit :: (kq: i32, changes: []Kevent) -> bool {
+    for i in 0..changes.len { changes[i].flags |= EV_RECEIPT; }
+    n := changes.len.(i32);
+    ts : c.Timespec = .{ sec = 0, nsec = 0 };
+    while kevent(kq, *changes[0], n, *changes[0], n, *ts) < 0 {
         if posix.errno() != posix.EINTR { return false; }
     }
     return true;

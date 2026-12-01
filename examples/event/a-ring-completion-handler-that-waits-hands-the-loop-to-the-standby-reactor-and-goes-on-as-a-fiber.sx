@@ -1,0 +1,97 @@
+// On io_uring a ring completion handler runs on the reactor fiber of its
+// worker. Where the handler waits, the worker calls the detach function of
+// its inline request and takes the request off, the standby reactor takes
+// the loop at the next completion, and the handler goes on as a fiber once
+// its wait ends. A handler that does not wait leaves the reactor in place.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+
+Slow :: struct {
+    op: event.RingOp = .{};
+    quick: *Quick = null;
+    arena: mem.LocalArena = ---;
+    reactor: *evm.evented.Fiber = null;
+    detaches: i64 = 0;
+    detachedFirst: bool = false;
+    quickRanMeanwhile: bool = false;
+    reactorChanged: bool = false;
+    requestTaken: bool = false;
+    standbyAgain: bool = false;
+    worker: i64 = -1;
+    done: bool = false;
+}
+
+Quick :: struct {
+    op: event.RingOp = .{};
+    ran: bool = false;
+    reactor: *evm.evented.Fiber = null;
+}
+
+onDetach :: (ctx: *void) {
+    s : *Slow = ctx.(*Slow);
+    s.detaches += 1;
+    s.detachedFirst = !s.quick.ran;
+}
+
+onSlow :: (op: *event.RingOp, res: i32, flags: u32) {
+    s : *Slow = @reinterpret(*Slow, op);
+    w := evm.evented.currentWorker();
+    s.reactor = w.reactorFiber;
+    w.inlineDetachFn = onDetach;
+    w.inlineDetachCtx = s;
+    w.activeReqArena = *s.arena;
+    io.sleep(io.ms(30)) catch {};
+    w = evm.evented.currentWorker();
+    s.quickRanMeanwhile = s.quick.ran;
+    s.reactorChanged = w.reactorFiber != s.reactor;
+    s.requestTaken = w.inlineDetachFn == null and w.inlineDetachCtx == null and w.activeReqArena == null;
+    s.standbyAgain = w.standbyReactor != null;
+    s.worker = evm.evented.currentWorkerIndex() ?? -1;
+    s.done = true;
+}
+
+onQuick :: (op: *event.RingOp, res: i32, flags: u32) {
+    q : *Quick = @reinterpret(*Quick, op);
+    q.ran = true;
+    q.reactor = evm.evented.currentWorker().reactorFiber;
+}
+
+main :: () -> i64 {
+    fds : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]) != 0 { return 1; }
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        q : Quick = .{};
+        q.op.handler = onQuick;
+        s : Slow = .{ quick = *q, arena = mem.LocalArena.init(context.allocator, 256) };
+        s.op.handler = onSlow;
+        msg := "ab";
+        if !evm.evented.sendQueued(*ev, fds[0], msg[0 .. 1], *s.op) { print("no ring\n"); return 1; }
+        _ = evm.evented.sendQueued(*ev, fds[0], msg[1 .. 2], *q.op);
+        turns := 0;
+        while !s.done {
+            io.sleep(io.ms(1)) catch {};
+            if s.detaches == 1 and !s.done { turns += 1; }
+        }
+        print("the handler waited, and the detach function ran {} time, before the next completion: {}\n", s.detaches, s.detachedFirst);
+        print("the next completion ran while the handler waited: {}\n", s.quickRanMeanwhile);
+        print("the first fiber ran while the handler waited: {}\n", turns > 0);
+        print("the standby reactor took the loop: {}\n", s.reactorChanged);
+        print("the worker took the inline request off: {}\n", s.requestTaken);
+        print("the worker holds a standby reactor again: {}\n", s.standbyAgain);
+        print("the handler went on as a fiber of worker {}\n", s.worker);
+
+        q2 : Quick = .{};
+        q2.op.handler = onQuick;
+        before := evm.evented.currentWorker().reactorFiber;
+        _ = evm.evented.sendQueued(*ev, fds[0], msg[0 .. 1], *q2.op);
+        while !q2.ran { io.sleep(io.ms(1)) catch {}; }
+        print("a handler that does not wait leaves the reactor in place: {}\n", q2.reactor == before and s.detaches == 1);
+        s.arena.deinit();
+    }
+    ev.deinit();
+    c.close(fds[0]);
+    c.close(fds[1]);
+    0
+}
