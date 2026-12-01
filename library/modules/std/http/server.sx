@@ -469,6 +469,10 @@ private Conn :: struct {
     writeCanceling: bool = false;
     draining: bool = false;
     closeFd: ?i32 = null;
+    // The fiber that goes on with a handler that parked on the reactor
+    // fiber, until it returns. The slot stays off the free list: the
+    // request views the read buffer.
+    inlineFiber: ?*evm.evented.Fiber = null;
     // deadline value of this conn's live heap entry (0 = none).
     // Kept so a deadline EXTENSION doesn't push a second entry — the live
     // (earlier) entry re-arms itself from the current deadline when it
@@ -612,19 +616,85 @@ private Conn :: struct {
 // `upgrade.state` stays valid while the 101 head drains.
 private Switch :: struct {
     upgrade: Upgrade;
-    arena: mem.Arena;
+    arena: SwitchArena;
+}
+
+// The request scope of a switch: the arena of a handler task, or the
+// request arena of a handler that ran on the reactor fiber.
+private SwitchArena :: enum {
+    task: mem.Arena;
+    reactor: *ReqArena;
+}
+
+private endSwitchArena :: (a: SwitchArena) {
+    match a {
+        case .task: |t| {
+            arena := t;
+            arena.deinit();
+        }
+        case .reactor: |r| { r.free(); }
+    }
+}
+
+private switchParent :: (a: SwitchArena) -> Allocator {
+    match a {
+        case .task: |t| { return t.parent; }
+        case .reactor: |r| { return r.arena.parent; }
+    }
 }
 
 // Let go of a switch before take: Upgrade.drop, then the request scope ends.
 private dropSwitch :: (sw: ?Switch) {
     if s := sw {
-        arena := s.arena;
         drop := s.upgrade.drop;
-        push .{ allocator = arena.parent } {
+        push .{ allocator = switchParent(s.arena) } {
             drop(s.upgrade.state);
         }
-        arena.deinit();
+        endSwitchArena(s.arena);
     }
+}
+
+// The request arena of a handler on the reactor fiber of a worker. The
+// server keeps one for the next request, and a list of free ones.
+private ReqArena :: struct {
+    arena: mem.LocalArena;
+    next: ?*ReqArena = null;
+
+    free :: (self: *ReqArena) {
+        parent := self.arena.parent;
+        self.arena.deinit();
+        mem.free(parent, self);
+    }
+}
+
+// A request whose handler runs on the reactor fiber of a worker. Where the
+// handler parks, `onInlineDetach` marks the connection as handled by the
+// fiber that goes on, and the server takes another request arena.
+private InlineReq :: struct {
+    srv: *Server;
+    slot: i64;
+    ra: *ReqArena;
+    detached: bool = false;
+}
+
+private onInlineDetach :: (ctx: *void) {
+    ir : *InlineReq = ctx;
+    srv := ir.srv;
+    conn: *Conn = *srv.conns[ir.slot];
+    ir.detached = true;
+    conn.state = CONN_HANDLING;
+    conn.handlerDeadline = 0;
+    conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
+    srv.readOff(ir.slot);
+    srv.tlsWantDrop(ir.slot);
+    srv.hotArena = null;
+}
+
+// True where the calling fiber is the reactor fiber of its worker: the
+// completion handler of an event runs on it.
+private onReactor :: () -> bool {
+    w := evm.evented.currentWorker();
+    return w != null and w.reactorFiber != null and w.current == w.reactorFiber;
 }
 
 // ── the loop→worker body channel ───────────────────────────────
@@ -1182,8 +1252,8 @@ private runHandlerJob :: (arg: usize) {
         }
     }
     switched : ?Switch = null;
-    if up := resp.upgrade { switched = Switch{ upgrade = up, arena = arena }; }
-    else if up := refused { dropSwitch(Switch{ upgrade = up, arena = arena }); }
+    if up := resp.upgrade { switched = Switch{ upgrade = up, arena = .task(arena) }; }
+    else if up := refused { dropSwitch(Switch{ upgrade = up, arena = .task(arena) }); }
     else { arena.deinit(); }
     // the handler is done reading — drop the job's channel reference
     // (the conn side still holds one until completion/close).
@@ -1290,11 +1360,11 @@ private runFiberJob :: (arg: usize) {
         }
     }
     if up := resp.upgrade {
-        sw := Switch{ upgrade = up, arena = arena };
+        sw := Switch{ upgrade = up, arena = .task(arena) };
         if attached { srv.conns[job.slot].switched = sw; }
         else { dropSwitch(sw); }
     } else if up := refused {
-        dropSwitch(Switch{ upgrade = up, arena = arena });
+        dropSwitch(Switch{ upgrade = up, arena = .task(arena) });
     } else {
         arena.deinit();
     }
@@ -1344,6 +1414,10 @@ Server :: struct {
     redriveHead: ?i64 = null;
     // The `Upgrade.take` calls that did not return.
     handOverN: i64 = 0;
+    // The request arena of the next handler on the reactor fiber, made at
+    // its first use, and the free request arenas.
+    hotArena: ?*ReqArena = null;
+    freeArenas: ?*ReqArena = null;
     // The end of the wait of `driveWorker` on `loopWord`, on the clock of
     // `event.deadlineIn`, while it waits. A deadline before it wakes the
     // wait.
@@ -1488,6 +1562,9 @@ Server :: struct {
     setDeadline :: (self: *Server, slot: i64, ms: i64) {
         c: *Conn = *self.conns[slot];
         c.deadline = event.deadlineIn(ms);
+        if self.core != null {
+            if t := evm.evented.tickNs() { c.deadline = t / 1000000 + ms; }
+        }
         self.armSlot(slot, c.deadline);
     }
 
@@ -1516,6 +1593,9 @@ Server :: struct {
     // second-change gives the RFC's "generated as close to the response as
     // practical" with one clock read per response.
     dateNow :: (self: *Server) -> string {
+        if self.core != null {
+            if d := evm.evented.imfDate() { return d; }
+        }
         now := time.nowSecs();
         if now != self.dateSecs {
             self.dateSecs = now;
@@ -1794,6 +1874,14 @@ Server :: struct {
         // an AF_UNIX listener's socket file is removed at teardown
         // (idempotent — stop() may have unlinked it already).
         if self.cfg.unixPath.len > 0 { fs.deleteFile(self.cfg.unixPath) catch {}; }
+        if hot := self.hotArena {
+            hot.free();
+            self.hotArena = null;
+        }
+        while f := self.freeArenas {
+            self.freeArenas = f.next;
+            f.free();
+        }
         self.loop.close();
     }
 
@@ -1949,7 +2037,7 @@ Server :: struct {
     // list.
     settleDrain :: (self: *Server, slot: i64) {
         conn: *Conn = *self.conns[slot];
-        if !conn.draining or conn.rdLive or conn.writeInFlight { return; }
+        if !conn.draining or conn.rdLive or conn.writeInFlight or conn.inlineFiber != null { return; }
         if fd := conn.closeFd {
             conn.closeFd = null;
             c.close(fd);
@@ -2151,7 +2239,7 @@ Server :: struct {
         conn.gen += 1;   // also invalidates every heap entry for this slot
         conn.hqDeadline = 0;
         if wasActive {
-            if conn.rdLive or conn.writeInFlight {
+            if conn.rdLive or conn.writeInFlight or conn.inlineFiber != null {
                 conn.draining = true;
                 self.drainingN += 1;
             } else {
@@ -2576,7 +2664,7 @@ Server :: struct {
     // cleanly; it does NOT call close() (the caller owns teardown, so a
     // fresh Server can be init'd and run() again in the same process).
     run :: (self: *Server) {
-        if self.cfg.fibers and self.ps == null {
+        if self.ps == null {
             if core := evm.evented.activeCore() {
                 if self.runOnWorker(core) { return; }
             }
@@ -2641,6 +2729,7 @@ Server :: struct {
         i : i64 = 0;
         while i < self.cfg.maxConn {
             if self.conns[i].state != CONN_FREE { self.connClose(i); }
+            if f := self.conns[i].inlineFiber { core.requestCancel(f); }
             i += 1;
         }
         self.fiberTasks.cancel();
@@ -3988,7 +4077,8 @@ Server :: struct {
         // suspension points make the conn's readBuf just as unsafe to
         // view as a worker's (the buffer stays frozen, but the copy keeps
         // one ownership rule for all non-inline dispatch).
-        if self.ps != null or self.cfg.fibers {
+        reactor := self.core != null and self.ps == null and onReactor();
+        if !reactor and (self.ps != null or self.cfg.fibers or self.core != null) {
             // 0.1: the job OWNS a copy of the raw request bytes. The worker
             // must never read the conn's readBuf after dispatch — a handler
             // timeout (sweepDeadlines) frees the slot mid-run, and a
@@ -4028,7 +4118,7 @@ Server :: struct {
             // cross-direction want with its cross-armed watch.
             self.tlsWantDrop(slot);
             conn.headReq = isHead;
-            if self.cfg.fibers {
+            if self.ps == null {
                 // (cooperative): no hard handler deadline — the loop
                 // cannot preempt a fiber it is hosting (inline semantics;
                 // Request.deadlineMs stays the advisory budget).
@@ -4077,6 +4167,7 @@ Server :: struct {
         // and only then start sending (memmove, overlap-safe).
         // (The handler field must be loaded — `self.handler(...)` would
         // be parsed as a dot-call on a function named `handler`.)
+        if reactor { return self.serveOnReactor(slot, *req, keep, isHead, total); }
         h := self.handler;
         resp : Response = .{};
         reqArena := mem.Arena.init(self.ownAlloc, 65536);
@@ -4093,7 +4184,7 @@ Server :: struct {
                 self.serializeResponse(slot, *resp, keep, isHead, encoding);
             }
         }
-        if up := resp.upgrade { conn.switched = Switch{ upgrade = up, arena = reqArena }; }
+        if up := resp.upgrade { conn.switched = Switch{ upgrade = up, arena = .task(reqArena) }; }
         else { reqArena.deinit(); }
         // A real request produced a response and begins sending: count it
         // served (inline path, loop thread). The pooled path counts in
@@ -4105,6 +4196,104 @@ Server :: struct {
         conn.resetParse();   // the next pipelined request now starts at 0
         self.writeMore(slot);
         return true;
+    }
+
+    // Runs the handler of the request in `slot` on the reactor fiber, with
+    // the request arena of the server. A handler that parks goes on as a
+    // fiber (`onInlineDetach`): the slot then waits in CONN_HANDLING, and the
+    // response attaches where the connection is still the one of the
+    // request. Off the reactor fiber, a pipelined request after it runs as
+    // a handler task.
+    serveOnReactor :: (self: *Server, slot: i64, req: *Request, keep: bool, isHead: bool, total: i64) -> bool {
+        ra := self.takeArena();
+        ir : InlineReq = .{ srv = self, slot = slot, ra = ra };
+        gen := self.conns[slot].gen;
+        w := evm.evented.currentWorker();
+        w.inlineDetachFn = onInlineDetach;
+        w.inlineDetachCtx = *ir;
+        w.activeReqArena = *ra.arena;
+        h := self.handler;
+        resp : Response = .{};
+        live := false;
+        push .{ allocator = *ra.arena } {
+            h(req, *resp, self.ctx);
+            if !ir.detached {
+                w.inlineDetachFn = null;
+                w.inlineDetachCtx = null;
+                w.activeReqArena = null;
+            }
+            conn: *Conn = *self.conns[slot];
+            live = conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING);
+            if live {
+                if resp.upgrade != null {
+                    self.stageSwitch(slot, *resp);
+                } else {
+                    encoding := prepareContentEncoding(req, *resp,
+                        self.cfg.compressResponses, self.cfg.compressMinSize,
+                        self.cfg.compressLevel, context.allocator);
+                    self.serializeResponse(slot, *resp, keep, isHead, encoding);
+                }
+            }
+        }
+        conn: *Conn = *self.conns[slot];
+        detached := ir.detached;
+        if detached { conn.inlineFiber = null; }
+        if up := resp.upgrade {
+            sw := Switch{ upgrade = up, arena = .reactor(ra) };
+            if live { conn.switched = sw; } else { dropSwitch(sw); }
+            if !detached { self.hotArena = null; }
+        } else {
+            self.giveArena(ra, detached);
+        }
+        if !live {
+            if detached { self.settleDrain(slot); }
+            return false;
+        }
+        self.stRequests += 1;
+        rest := conn.readLen - total;
+        if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
+        conn.readLen = rest;
+        conn.resetParse();
+        if detached {
+            conn.state = CONN_READING;
+            rae := false;
+            self.readOn(slot) catch { rae = true; };
+            if rae {
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                return false;
+            }
+        }
+        self.writeMore(slot);
+        return !detached;
+    }
+
+    // The request arena for the next handler on the reactor fiber.
+    takeArena :: (self: *Server) -> *ReqArena {
+        if hot := self.hotArena { return hot; }
+        if f := self.freeArenas {
+            self.freeArenas = f.next;
+            f.next = null;
+            self.hotArena = f;
+            return f;
+        }
+        ra := mem.create(self.ownAlloc, ReqArena);
+        ra.* = ReqArena{ arena = mem.LocalArena.init(self.ownAlloc, 65536) };
+        self.hotArena = ra;
+        return ra;
+    }
+
+    // The request arena `ra` after its handler returned: reset, the hot
+    // one again, or, after a detach, on the free list.
+    giveArena :: (self: *Server, ra: *ReqArena, detached: bool) {
+        ra.arena.reset();
+        if !detached { return; }
+        if self.hotArena == null {
+            self.hotArena = ra;
+            return;
+        }
+        ra.next = self.freeArenas;
+        self.freeArenas = ra;
     }
 
     // ── response serialization + write continuation ──────────────────
@@ -4607,8 +4796,7 @@ Server :: struct {
         }
         self.handOverN -= 1;
         if pending.len > 0 { self.ownAlloc.deallocBytes(pending.ptr); }
-        arena := sw.arena;
-        arena.deinit();
+        endSwitchArena(sw.arena);
         if self.handOverN == 0 { io.wakeWord(*self.loopWord); }
     }
 
