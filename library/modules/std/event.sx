@@ -84,6 +84,9 @@ event :: scope {
         op: ?*RingOp = null;
         res: i32 = 0;
         flags: u32 = 0;
+        // An event of `watchReady` on epoll or kqueue: `op` holds only while
+        // the loop still watches `fd` with it (`readyOp`).
+        ready: bool = false;
     }
 
     // A ring operation in flight. The kernel writes its result to `res`,
@@ -97,6 +100,19 @@ event :: scope {
         waiter: *void = null;
         handler: ?((*RingOp, i32, u32) -> void) = null;
     }
+
+    // The readiness bits that an event of `watchReady` gives in `res`: the
+    // values of POLLIN, POLLOUT, POLLERR, POLLHUP and POLLRDHUP of Linux.
+    // READY_RDHUP: the peer ended its stream. READY_HUP: both directions
+    // ended.
+    READY_IN    :i32: 0x1;
+    READY_OUT   :i32: 0x4;
+    READY_ERR   :i32: 0x8;
+    READY_HUP   :i32: 0x10;
+    READY_RDHUP :i32: 0x2000;
+    // The flag of an event of `watchReady` while the watch stays: the value
+    // of IORING_CQE_F_MORE.
+    READY_MORE  :u32: 0x2;
 
     inline if @host.os == .linux or @host.os == .android {
 
@@ -692,6 +708,8 @@ event :: scope {
         // A registration of `watchOnce`: the kernel ends it at its first
         // event.
         once: bool = false;
+        // A registration of `watchEdge`: its events go to `op`.
+        op: ?*RingOp = null;
     }
 
     // The most events of one `epoll_wait`.
@@ -801,6 +819,32 @@ event :: scope {
 
         // The loop's wake channel: an eventfd registered for EPOLLIN. wake()
         // from any thread writes the 8-byte counter, making wait() return an
+        // Registers `fd` edge-triggered for reading, the end of the stream
+        // and writing. Each event of `fd` goes to `op`. False where `fd`
+        // holds a registration.
+        watchEdge :: (self: *EpollLoop, fd: i32, op: *RingOp) -> bool {
+            if fd < 0 or self.regOf(fd) != null { return false; }
+            mask := ep.EPOLLIN | ep.EPOLLOUT | ep.EPOLLRDHUP | ep.EPOLLET;
+            if !ep.epCtl(self.epfd, ep.EPOLL_CTL_ADD, fd, mask) { return false; }
+            at := fd.(i64);
+            while self.regs.len <= at { self.regs.append(null); }
+            self.regs.items[at] = Reg{ mask = mask, op = op };
+            return true;
+        }
+
+        unwatchEdge :: (self: *EpollLoop, fd: i32) {
+            r := self.regOf(fd) ?? { return; };
+            if r.op == null { return; }
+            self.regs.items[fd.(i64)] = null;
+            ep.epCtl(self.epfd, ep.EPOLL_CTL_DEL, fd, 0);
+        }
+
+        // The op of the `watchEdge` of `fd`, or null.
+        readyOp :: (self: *EpollLoop, fd: i32) -> ?*RingOp {
+            r := self.regOf(fd) ?? { return null; };
+            return r.op;
+        }
+
         // Event carrying `udata` with `.user` set. (kqueue uses EVFILT_USER;
         // epoll's idiom is eventfd.) One registration serves the Loop's life.
         addWake :: (self: *EpollLoop, udata: i64) -> !Error {
@@ -843,6 +887,12 @@ event :: scope {
                     e.udata = self.wakeUdata;
                 } else {
                     if r := self.regOf(fd) {
+                        if o := r.op {
+                            e.op = o;
+                            e.ready = true;
+                            e.res = (evr.events & (ep.EPOLLIN | ep.EPOLLOUT | ep.EPOLLERR | ep.EPOLLHUP | ep.EPOLLRDHUP)).(i32);
+                            e.flags = READY_MORE;
+                        }
                         e.udata = r.udata;
                         if r.once { self.regs.items[fd.(i64)] = Reg{ udata = r.udata, once = true }; }
                     }
@@ -949,6 +999,38 @@ event :: scope {
             return true;
         }
 
+        // Watches `fd` for reading, the end of the stream and writing until
+        // `unwatchReady`. Each change of the readiness of `fd` is an event
+        // whose `op` is `op`, with the READY bits in `res` and READY_MORE in
+        // `flags`. A direction reports again only once it became ready again:
+        // the owner reads or writes until EAGAIN. On the ring it is a
+        // multishot POLL_ADD, which holds a reference to the file of `fd`:
+        // the file stays open until the last event of the watch.
+        watchReady :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
+            if self.ring != null {
+                return self.pushOp(.{ opcode = ur.IORING_OP_POLL_ADD, fd = fd, len = ur.IORING_POLL_ADD_MULTI, opFlags = ep.EPOLLIN | ep.EPOLLOUT | ep.EPOLLRDHUP }, op);
+            }
+            return self.poller.watchEdge(fd, op);
+        }
+
+        // Ends the watch of `fd`. True where a last event of `op` follows:
+        // on the ring, a completion with no READY_MORE, until which `op`
+        // stays in place. On epoll the watch ends at once.
+        unwatchReady :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
+            if self.ring != null {
+                self.ring?!.cancelOp(op);
+                return true;
+            }
+            self.poller.unwatchEdge(fd);
+            return false;
+        }
+
+        // The op that the loop watches `fd` with on epoll, or null.
+        readyOp :: (self: *Loop, fd: i32) -> ?*RingOp {
+            if self.ring != null { return null; }
+            return self.poller.readyOp(fd);
+        }
+
         // A loop on epoll only.
         initEpoll :: () -> (Loop, !Error) {
             p := try EpollLoop.init();
@@ -1050,6 +1132,8 @@ event :: scope {
     KqQueued :: struct {
         read: ?u32 = null;
         write: ?u32 = null;
+        // The op of the `watchReady` of the descriptor.
+        op: ?*RingOp = null;
     }
 
     Loop :: struct {
@@ -1137,6 +1221,54 @@ event :: scope {
             try self.queueChange(fd, write, kqb.EV_DELETE, 0);
         }
 
+        // Watches `fd` for reading, the end of the stream and writing until
+        // `unwatchReady`: an `EV_ADD | EV_CLEAR` of both filters in the
+        // `kevent` call of the next `wait`. Each event of a filter goes to
+        // `op`, with the READY bits in `res` and READY_MORE in `flags`. A
+        // filter reports again only once its direction became ready again:
+        // the owner reads or writes until EAGAIN.
+        watchReady :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
+            self.queueChange(fd, false, kqb.EV_ADD | kqb.EV_CLEAR, @reinterpret(usize, op).(i64)) catch { return false; };
+            self.queueChange(fd, true, kqb.EV_ADD | kqb.EV_CLEAR, @reinterpret(usize, op).(i64)) catch { return false; };
+            self.queued.items[fd.(i64)].op = op;
+            return true;
+        }
+
+        // Ends the watch of `fd` at once. False: no event of `op` follows.
+        unwatchReady :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
+            if fd < 0 or fd.(i64) >= self.queued.len or self.queued.items[fd.(i64)].op != op { return false; }
+            self.queued.items[fd.(i64)].op = null;
+            self.queueChange(fd, false, kqb.EV_DELETE, 0) catch {};
+            self.queueChange(fd, true, kqb.EV_DELETE, 0) catch {};
+            return false;
+        }
+
+        // The op that the loop watches `fd` with, or null.
+        readyOp :: (self: *Loop, fd: i32) -> ?*RingOp {
+            if fd < 0 or fd.(i64) >= self.queued.len { return null; }
+            return self.queued.items[fd.(i64)].op;
+        }
+
+        // `ev` as an event of the op that watches its descriptor, where one
+        // does.
+        readyEventOf :: (self: *Loop, ev: kqb.Kevent) -> Event {
+            e := eventOf(ev);
+            if ev.filter != kqb.EVFILT_READ and ev.filter != kqb.EVFILT_WRITE { return e; }
+            o := self.readyOp(e.fd) ?? { return e; };
+            e.op = o;
+            e.ready = true;
+            e.flags = READY_MORE;
+            if ev.filter == kqb.EVFILT_READ {
+                e.res = READY_IN;
+                if e.eof { e.res |= READY_RDHUP; }
+            } else {
+                e.res = READY_OUT;
+                if e.eof { e.res |= READY_HUP; }
+            }
+            if e.err { e.res |= READY_ERR; }
+            return e;
+        }
+
         // Applies the queued changes now, in one `kevent` call that does not
         // wait. An add that fails stays in the list for the next `wait`.
         submit :: (self: *Loop) -> !Error {
@@ -1189,7 +1321,7 @@ event :: scope {
                     m := 0;
                     while m < cap {
                         ev := self.failed.pop() ?? { break; };
-                        out[m] = eventOf(ev);
+                        out[m] = self.readyEventOf(ev);
                         m += 1;
                     }
                     return m;
@@ -1211,7 +1343,7 @@ event :: scope {
             for i in 0..n.(i64) {
                 ev := raw[i];
                 if (ev.flags & kqb.EV_ERROR) != 0 and (ev.flags & kqb.EV_DELETE) != 0 { continue; }
-                out[k] = eventOf(ev);
+                out[k] = self.readyEventOf(ev);
                 k += 1;
             }
             return k;
