@@ -416,15 +416,13 @@ private CONN_BODY      :u8: 7;   // headers dispatched to a pool worker, body
                          // bytes into the conn's BodyChan. At end-of-body
                          // the slot becomes CONN_HANDLING.
 
-// one deadline-heap entry (see Server.dheap). Entries are WAKE-UP
-// HINTS, not the source of truth: the sweep re-checks the conn's CURRENT
-// relevant deadline before evicting, so a stale entry (slot recycled,
-// deadline extended) costs one spurious pop — never a wrong eviction.
-private DlEntry :: struct {
-    deadline: i64 = 0;
-    slot: i64 = 0;
-    gen: i64 = 0;
-}
+// The deadline wheel of the connections: 4 levels of 64 buckets, one tick
+// per millisecond, a range of 2^24 ms (about 4.66 h). A bucket of level L
+// holds the slots whose deadline falls in one block of 64^L ticks. Bucket
+// WHEEL_DUE holds the slots that are due. A slot is in at most one bucket.
+WHEEL_LEVELS :: 4;
+WHEEL_DUE :: 256;
+WHEEL_RANGE :: 16777216;
 
 // A watch of the worker loop for the connection in `slot`, or for the
 // listener. `op` is first: a handler takes its `*RingOp` as the `*ConnOp`.
@@ -484,11 +482,13 @@ private Conn :: struct {
     // fiber, until it returns. The slot stays off the free list: the
     // request views the read buffer.
     inlineFiber: ?*evm.evented.Fiber = null;
-    // deadline value of this conn's live heap entry (0 = none).
-    // Kept so a deadline EXTENSION doesn't push a second entry — the live
-    // (earlier) entry re-arms itself from the current deadline when it
-    // pops. Bounds the heap at ~one entry per active conn.
-    hqDeadline: i64 = 0;
+    // The bucket of the deadline wheel that holds the slot, and the tick it
+    // is filed at. A deadline that moves later keeps the bucket: the sweep
+    // files the slot again from the deadline of its state.
+    wheelBucket: ?i64 = null;
+    wheelAt: i64 = 0;
+    wheelPrev: ?i64 = null;
+    wheelNext: ?i64 = null;
     readBuf: [*]u8 = null;   // grows toward config.readBufCap, reused across connections
     readCap: i64 = 0;
     readLen: i64 = 0;
@@ -1538,81 +1538,150 @@ Server :: struct {
     // completion wake exists in fiber mode), stalling the pipelined
     // response for the length of that wait.
     fiberSpawned: bool = false;
-    // Min-heap of deadline wake-up hints (DlEntry), loop-thread only. It
-    // serves the nearest-deadline, eviction, and handler-timeout queries
-    // without a per-tick full-array scan. Grown through ownAlloc
-    // (long-lived, must not bind a transient context.allocator).
-    dheap: [*]DlEntry = null;
-    dheapLen: i64 = 0;
-    dheapCap: i64 = 0;
+    // The bucket heads of the deadline wheel (WHEEL_DUE + 1 of them), from
+    // ownAlloc.
+    wheelHeads: [*]?i64 = null;
+    // A bit for each bucket of a level that holds a slot.
+    wheelOcc: [4]u64 = .[0, 0, 0, 0];
+    // The last tick that the wheel processed.
+    wheelNow: i64 = 0;
+    wheelCount: i64 = 0;
 
-    // ── deadline heap (loop-thread only) ────────────────────────────
+    // ── deadline wheel (loop-thread only) ───────────────────────────
 
-    heapPush :: (self: *Server, dl: i64, slot: i64, gen: i64) {
-        if self.dheapLen == self.dheapCap {
-            ncap := self.dheapCap * 2;
-            nb : [*]DlEntry = mem.alloc(self.ownAlloc, DlEntry, ncap).ptr;
-            i : i64 = 0;
-            while i < self.dheapLen { nb[i] = self.dheap[i]; i += 1; }
-            self.ownAlloc.deallocBytes(self.dheap);
-            self.dheap = nb;
-            self.dheapCap = ncap;
+    wheelLink :: (self: *Server, slot: i64, b: i64) {
+        c: *Conn = *self.conns[slot];
+        c.wheelBucket = b;
+        c.wheelPrev = null;
+        c.wheelNext = self.wheelHeads[b];
+        if h := self.wheelHeads[b] { self.conns[h].wheelPrev = slot; }
+        self.wheelHeads[b] = slot;
+        if b < WHEEL_DUE { self.wheelOcc[b >> 6] |= (1).(u64) << (b & 63).(u64); }
+        self.wheelCount += 1;
+    }
+
+    wheelUnlink :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        b := c.wheelBucket ?? { return; };
+        if p := c.wheelPrev { self.conns[p].wheelNext = c.wheelNext; }
+        else {
+            self.wheelHeads[b] = c.wheelNext;
+            if c.wheelNext == null and b < WHEEL_DUE { self.wheelOcc[b >> 6] &= ~((1).(u64) << (b & 63).(u64)); }
         }
-        i := self.dheapLen;
-        self.dheapLen += 1;
-        self.dheap[i] = DlEntry{ deadline = dl, slot = slot, gen = gen };
-        while i > 0 {
-            p := (i - 1) / 2;
-            if self.dheap[p].deadline <= self.dheap[i].deadline { break; }
-            tmp := self.dheap[p];
-            self.dheap[p] = self.dheap[i];
-            self.dheap[i] = tmp;
-            i = p;
+        if n := c.wheelNext { self.conns[n].wheelPrev = c.wheelPrev; }
+        c.wheelBucket = null;
+        c.wheelPrev = null;
+        c.wheelNext = null;
+        self.wheelCount -= 1;
+    }
+
+    // Files the slot at tick `at`: in the due bucket where `at` is not after
+    // the last processed tick, else in the bucket of the lowest level whose
+    // range holds it. A tick past the range files at the end of the range.
+    wheelFile :: (self: *Server, slot: i64, at: i64) {
+        now := self.wheelNow;
+        if at <= now {
+            self.conns[slot].wheelAt = at;
+            self.wheelLink(slot, WHEEL_DUE);
+            return;
+        }
+        f := at;
+        if f - now >= WHEEL_RANGE { f = now + WHEEL_RANGE - 1; }
+        self.conns[slot].wheelAt = f;
+        d := f - now;
+        lv : i64 = 3;
+        if d < 64 { lv = 0; } else if d < 4096 { lv = 1; } else if d < 262144 { lv = 2; }
+        self.wheelLink(slot, lv * 64 + ((f >> (6 * lv)) & 63));
+    }
+
+    // Files each slot of bucket `b` again from its tick.
+    wheelCascade :: (self: *Server, b: i64) {
+        while slot := self.wheelHeads[b] {
+            self.wheelUnlink(slot);
+            self.wheelFile(slot, self.conns[slot].wheelAt);
         }
     }
 
-    heapPop :: (self: *Server) -> DlEntry {
-        top := self.dheap[0];
-        self.dheapLen -= 1;
-        if self.dheapLen > 0 {
-            self.dheap[0] = self.dheap[self.dheapLen];
-            i : i64 = 0;
-            while true {
-                l := 2 * i + 1;
-                if l >= self.dheapLen { break; }
-                m := l;
-                r := l + 1;
-                if r < self.dheapLen and self.dheap[r].deadline < self.dheap[l].deadline { m = r; }
-                if self.dheap[i].deadline <= self.dheap[m].deadline { break; }
-                tmp := self.dheap[i];
-                self.dheap[i] = self.dheap[m];
-                self.dheap[m] = tmp;
-                i = m;
+    // Moves each slot filed at a tick up to `to` into the due bucket. A
+    // stretch with no filed slot below a level costs no step.
+    wheelAdvance :: (self: *Server, to: i64) {
+        while self.wheelNow < to {
+            o0 := self.wheelOcc[0];
+            if o0 == 0 {
+                if self.wheelOcc[1] == 0 and self.wheelOcc[2] == 0 and self.wheelOcc[3] == 0 {
+                    self.wheelNow = to;
+                    return;
+                }
+                m : i64 = 63;
+                if self.wheelOcc[1] == 0 {
+                    m = 4095;
+                    if self.wheelOcc[2] == 0 { m = 262143; }
+                }
+                nxt := self.wheelNow | m;
+                if nxt >= to {
+                    self.wheelNow = to;
+                    return;
+                }
+                self.wheelNow = nxt;
             }
+            t := self.wheelNow + 1;
+            self.wheelNow = t;
+            if (t & 63) == 0 {
+                if (t & 4095) == 0 {
+                    if (t & 262143) == 0 { self.wheelCascade(192 + ((t >> 18) & 63)); }
+                    self.wheelCascade(128 + ((t >> 12) & 63));
+                }
+                self.wheelCascade(64 + ((t >> 6) & 63));
+            }
+            self.wheelCascade(t & 63);
         }
-        return top;
     }
 
-    // Push a wake-up hint for `dl` unless the slot already has a live
-    // entry at-or-before it (an EXTENSION never pushes — the earlier
-    // entry re-arms itself from the current deadline when it pops).
+    // The first tick at which a slot of the wheel can come due: the tick of
+    // a level-0 bucket, or the start of the block of a bucket above it.
+    wheelFirst :: (self: *Server) -> ?i64 {
+        if self.wheelHeads[WHEEL_DUE] != null { return self.wheelNow; }
+        first : ?i64 = null;
+        lv : i64 = 0;
+        while lv < WHEEL_LEVELS {
+            occ := self.wheelOcc[lv];
+            if occ != 0 {
+                sh := 6 * lv;
+                block := self.wheelNow >> sh;
+                s := ((block + 1) & 63).(u64);
+                r := occ;
+                if s != 0 { r = (occ >> s) | (occ << (64 - s)); }
+                at := (block + 1 + @bitTrailingZeros(r)) << sh;
+                if f := first { if at < f { first = at; } } else { first = at; }
+            }
+            lv += 1;
+        }
+        return first;
+    }
+
+    // Files the slot at `dl` unless the wheel holds it at or before `dl`:
+    // a deadline that moves later costs no wheel work.
     armSlot :: (self: *Server, slot: i64, dl: i64) {
         c: *Conn = *self.conns[slot];
-        if c.hqDeadline == 0 or dl < c.hqDeadline {
-            self.heapPush(dl, slot, c.gen);
-            c.hqDeadline = dl;
-            if until := self.waitUntil {
-                if dl < until {
-                    self.waitUntil = null;
-                    io.wakeWord(*self.loopWord);
-                }
+        if c.wheelBucket != null and dl >= c.wheelAt { return; }
+        self.wheelUnlink(slot);
+        if self.wheelCount == 0 {
+            now := self.deadlineIn(0);
+            if now > self.wheelNow { self.wheelNow = now; }
+        }
+        self.wheelFile(slot, dl);
+        if until := self.waitUntil {
+            if dl < until {
+                self.waitUntil = null;
+                io.wakeWord(*self.loopWord);
             }
         }
     }
 
     // Set the conn's delivery/keepalive/linger deadline `ms` from now and
-    // arm the heap. EVERY c.deadline write goes through here — a deadline
-    // the heap never hears about would make its eviction unbounded-late.
+    // file it in the wheel. EVERY c.deadline write goes through here — a
+    // deadline the wheel never hears about would make its eviction
+    // unbounded-late.
     setDeadline :: (self: *Server, slot: i64, ms: i64) {
         c: *Conn = *self.conns[slot];
         c.deadline = self.deadlineIn(ms);
@@ -1774,15 +1843,18 @@ Server :: struct {
             slots[i].nextFree = if i + 1 < cfg.maxConn then i + 1 else -1;
             i += 1;
         }
-        dcap : i64 = 64;
-        dh : [*]DlEntry = mem.alloc(oa, DlEntry, dcap).ptr;
+        dh : [*]?i64 = mem.alloc(oa, ?i64, WHEEL_DUE + 1).ptr;
+        wi : i64 = 0;
+        while wi <= WHEEL_DUE {
+            dh[wi] = null;
+            wi += 1;
+        }
 
         ps : *PoolState = null;
         if cfg.threadPoolCount > 0 {
             ps = mem.make(oa, PoolState{});
             // Failure below this point must release what init already
-            // allocated (slots, dheap, ps, ps.done) — these late paths used
-            // to close only the fd and leak the rest .
+            // allocated (slots, wheelHeads, ps, ps.done).
             ps.mu.setup() catch {
                 oa.deallocBytes(ps);
                 oa.deallocBytes(slots);
@@ -1822,7 +1894,7 @@ Server :: struct {
         return Server{
             cfg = cfg, loop = lp, lfd = lfd, conns = slots,
             ownAlloc = oa, handler = handler, ctx = ctx, ps = ps,
-            freeHead = 0, dheap = dh, dheapCap = dcap,
+            freeHead = 0, wheelHeads = dh,
         };
     }
 
@@ -1903,11 +1975,10 @@ Server :: struct {
         }
         self.ownAlloc.deallocBytes(self.conns);
         self.conns = null;
-        if self.dheap != null {
-            self.ownAlloc.deallocBytes(self.dheap);
-            self.dheap = null;
-            self.dheapLen = 0;
-            self.dheapCap = 0;
+        if self.wheelHeads != null {
+            self.ownAlloc.deallocBytes(self.wheelHeads);
+            self.wheelHeads = null;
+            self.wheelCount = 0;
         }
 
         if self.ps != null {
@@ -2319,8 +2390,8 @@ Server :: struct {
         }
         conn.fd = -1;
         conn.state = CONN_FREE;
-        conn.gen += 1;   // also invalidates every heap entry for this slot
-        conn.hqDeadline = 0;
+        conn.gen += 1;
+        self.wheelUnlink(slot);
         if wasActive {
             if conn.rdLive or conn.writeInFlight or conn.inlineFiber != null {
                 conn.draining = true;
@@ -2359,15 +2430,14 @@ Server :: struct {
     // nearer, with no bound where it is null, and not at all where it is
     // negative), services every ready fd, then evicts expired connections.
     tick :: (self: *Server, maxWaitMs: ?i64) -> !HttpErr {
-        // The nearest wake-up hint is the heap min — O(1), not a
-        // full-slot scan. A stale top (recycled slot, extended
-        // deadline) only wakes the loop early; the sweep discards it.
+        // The first tick of the deadline wheel bounds the wait. A slot
+        // whose deadline moved later only wakes the loop early.
         waitMs := maxWaitMs;
         if w := waitMs {
             if w < 0 { waitMs = 0; }
         }
-        if self.dheapLen > 0 {
-            left := event.remainingMs(self.dheap[0].deadline);
+        if at := self.wheelFirst() {
+            left := event.remainingMs(at);
             if w := waitMs {
                 if left < w { waitMs = left; }
             } else {
@@ -2419,9 +2489,9 @@ Server :: struct {
         }
 
         // Deadline eviction — after I/O, so a request that just arrived
-        // under the wire is served, not evicted. Pop expired wake-up
-        // hints off the heap instead of scanning every slot; the conn's
-        // CURRENT relevant deadline decides, never the entry.
+        // under the wire is served, not evicted. The due slots of the
+        // deadline wheel are checked, not every slot; the conn's CURRENT
+        // relevant deadline decides, never the tick it was filed at.
         self.sweepDeadlines();
         // run every fiber made ready this tick (dispatch spawns,
         // body-pump wakes, eviction faults), then attach the responses
@@ -2510,6 +2580,7 @@ Server :: struct {
         }
         c.state = CONN_H2;
         c.deadline = 0;
+        self.wheelUnlink(slot);
         maxBody := if self.cfg.maxBody > 0 then self.cfg.maxBody else self.cfg.readBufCap;
         opts := H2ServeOpts{
             handler = self.handler, appCtx = self.ctx,
@@ -2581,27 +2652,25 @@ Server :: struct {
         }
     }
 
-    // enforce every deadline whose wake-up hint has expired. Pops the
-    // heap while its min is past; each pop re-checks the conn's CURRENT
-    // relevant deadline (relevantDeadline), so recycled slots (gen bump)
-    // and extended deadlines are discarded/re-armed — never mis-evicted.
-    // Carries both the delivery/keepalive/linger eviction semantics and the
-    // pool handler-timeout 504, in one pass over the deadline heap.
+    // Enforce every deadline that came due in the wheel. Each due slot is
+    // checked against its CURRENT relevant deadline (relevantDeadline), so
+    // an extended deadline is filed again, never mis-evicted. Carries both
+    // the delivery/keepalive/linger eviction semantics and the handler
+    // timeout 504, in one pass over the due slots.
     sweepDeadlines :: (self: *Server) {
-        while self.dheapLen > 0 and event.expired(self.dheap[0].deadline) {
-            e := self.heapPop();
-            c: *Conn = *self.conns[e.slot];
-            if c.gen != e.gen or c.state == CONN_FREE { continue; }   // recycled
-            if e.deadline == c.hqDeadline { c.hqDeadline = 0; }     // its live entry
-            rel := self.relevantDeadline(e.slot);
+        self.wheelAdvance(event.deadlineIn(0));
+        while slot := self.wheelHeads[WHEEL_DUE] {
+            self.wheelUnlink(slot);
+            c: *Conn = *self.conns[slot];
+            if c.state == CONN_FREE { continue; }
+            rel := self.relevantDeadline(slot);
             if rel == 0 { continue; }   // e.g. CONN_HANDLING with no handler deadline
             if !event.expired(rel) {
                 // The deadline moved on (keep-alive refresh, 504 window,
-                // state change) — re-arm the hint at the current value.
-                self.armSlot(e.slot, rel);
+                // state change): file the slot at the current value.
+                self.armSlot(slot, rel);
                 continue;
             }
-            slot := e.slot;
             st := c.state;
             failedBody := st == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null;
             // Handler-deadline enforcement (pool mode, and an inline handler
@@ -2621,7 +2690,6 @@ Server :: struct {
                 // slot, and the read watch stays paused until the close.
                 if f := c.inlineFiber {
                     c.gen += 1;
-                    c.hqDeadline = 0;
                     self.core?!.requestCancel(f);
                 }
                 // The worker owns its own COPY of the request bytes (see
@@ -2847,8 +2915,8 @@ Server :: struct {
     driveWorker :: (self: *Server, maxWaitMs: i64) {
         if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and (!self.stopping.load(.acquire) or self.stopBegun) {
             waitMs := maxWaitMs;
-            if self.dheapLen > 0 {
-                left := event.remainingMs(self.dheap[0].deadline);
+            if at := self.wheelFirst() {
+                left := event.remainingMs(at);
                 if left < waitMs { waitMs = left; }
             }
             if @atomicLoad(u32, *self.loopWord, .acquire) != self.loopSeen {
@@ -3028,6 +3096,7 @@ Server :: struct {
             self.armSlot(slot, c.handlerDeadline);
         } else {
             c.handlerDeadline = 0;
+            self.wheelUnlink(slot);
         }
     }
 
@@ -3294,6 +3363,8 @@ Server :: struct {
         if self.cfg.handlerTimeoutMs > 0 {
             c.handlerDeadline = self.deadlineIn(self.cfg.handlerTimeoutMs);
             self.armSlot(slot, c.handlerDeadline);
+        } else {
+            self.wheelUnlink(slot);
         }
     }
 
@@ -4320,6 +4391,7 @@ Server :: struct {
                 // cannot preempt a fiber it is hosting (inline semantics;
                 // Request.deadlineMs stays the advisory budget).
                 conn.handlerDeadline = 0;
+                self.wheelUnlink(slot);
                 conn.fiberOn = true;
                 self.fiberTasks.async(||_{ job } { runFiberJob(@reinterpret(usize, job)); });
                 self.fiberSpawned = true;   // tick re-drives until quiescent
