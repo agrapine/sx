@@ -326,8 +326,8 @@ evented :: scope {
         // wakes their waits, and the next call on each gives its error.
         refused: List(i32) = .{};
         // Bit `fd % 64` of word `fd / 64`: a read of the file of `fd` on this
-        // worker found that it takes no RWF_NOWAIT. A close through `Io`
-        // clears the bit on the worker of the close.
+        // worker found that it takes no RWF_NOWAIT. An open and a close
+        // through `Io` clear the bit on the worker of the call.
         plainReads: List(u64) = .{};
         thread: usize = 0;
         stealAt: i64 = 0;
@@ -1095,12 +1095,14 @@ evented :: scope {
                     if options.append { flags |= FS_POSIX_O_APPEND; }
                     if options.truncate { flags |= FS_POSIX_O_TRUNC; }
                     if options.exclusive { flags |= sysio.O_EXCL; }
-                    if fd := try ringOpen(self, dir, path, flags, options.permissions) { return fd; }
+                    if fd := try ringOpen(self, dir, path, flags, options.permissions) { forgetPlainRead(self, fd); return fd; }
                 }
             }
             took := try self.beginOp();
             defer self.endSync(took);
-            return try sysio.dirCreateFile(self, dir, path, options);
+            fd := try sysio.dirCreateFile(self, dir, path, options);
+            inline if @host.os == .linux { forgetPlainRead(self, fd); }
+            return fd;
         }
         dirCreateFileAtomic :: (self: *Core, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
             took := try self.beginOp();
@@ -1117,12 +1119,14 @@ evented :: scope {
                         case .readWrite: flags |= FS_POSIX_O_RDWR;
                     }
                     if !options.followSymlinks { flags |= sysio.O_NOFOLLOW; }
-                    if fd := try ringOpen(self, dir, path, flags, 0) { return fd; }
+                    if fd := try ringOpen(self, dir, path, flags, 0) { forgetPlainRead(self, fd); return fd; }
                 }
             }
             took := try self.beginOp();
             defer self.endSync(took);
-            return try sysio.dirOpenFile(self, dir, path, options);
+            fd := try sysio.dirOpenFile(self, dir, path, options);
+            inline if @host.os == .linux { forgetPlainRead(self, fd); }
+            return fd;
         }
         dirClose :: (self: *Core, dirs: []i64) {
             inline if @host.os == .linux {
@@ -1261,13 +1265,7 @@ evented :: scope {
         }
         fileClose :: (self: *Core, files: []i64) {
             inline if @host.os == .linux {
-                w := currentWorker();
-                if w != null and w.core == self {
-                    for f in files {
-                        word := f >> 6;
-                        if word < w.plainReads.len { w.plainReads.items[word] &= ~((1).(u64) << (f & 63).(u64)); }
-                    }
-                }
+                for f in files { forgetPlainRead(self, f); }
                 if files.len > 0 and ringClose(self, files[0]) {
                     for f in files[1 ..] { _ = ringClose(self, f); }
                     return;
@@ -1297,6 +1295,7 @@ evented :: scope {
                 iov : [sysio.IOV_MAX]sysio.IoVec = ---;
                 n := sysio.vecOf(*iov, data);
                 if n == 0 { return 0; }
+                self.checkCancel() catch { raise .Canceled; };
                 if got := try ringFileRead(self, file, *iov, n, offset) { return got; }
             }
             took := try self.beginOp();
@@ -1937,6 +1936,7 @@ evented :: scope {
                 while q != null {
                     nxt := q.cancelNext;
                     if q.cancelQueued.swap(0, .seqCst) == 2 {
+                        if q.rec.heap != null { self.allocator.deallocBytes(q.rec.heap); }
                         freeStack(self, q.stack);
                         freeFiber(self, q);
                     }
@@ -2115,16 +2115,27 @@ evented :: scope {
         }
 
         RWF_NOWAIT_UR :i64: 8;
+
+        // Clears the bit of `fd` in `plainReads` of the current worker, where
+        // the caller is a fiber of a worker of `core`.
+        forgetPlainRead :: (core: *Core, fd: i64) {
+            if fd < 0 { return; }
+            w := currentWorker();
+            if w == null or w.core != core { return; }
+            word := fd >> 6;
+            if word < w.plainReads.len { w.plainReads.items[word] &= ~((1).(u64) << (fd & 63).(u64)); }
+        }
         inline if @host.arch == .x86_64 { SYS_preadv2_UR :i64: 327; } else { SYS_preadv2_UR :i64: 286; }
 
         // Reads the `n` slices of `iov` at `offset` of `file`. A read that
         // the page cache takes runs on the thread (RWF_NOWAIT), and one that
         // waits for the device runs on the ring of the current worker. Null
-        // where the caller is no fiber of a worker on io_uring, where the
-        // file takes no RWF_NOWAIT, and where the completion is EAGAIN: the
-        // caller then runs the syscall.
+        // where the caller is no fiber of a worker on io_uring, where `file`
+        // or `offset` is negative (offset -1 reads at the cursor of the file
+        // in preadv2 and READV), where the file takes no RWF_NOWAIT, and
+        // where the completion is EAGAIN: the caller then runs the syscall.
         ringFileRead :: (core: *Core, file: i64, iov: *[sysio.IOV_MAX]sysio.IoVec, n: i32, offset: i64) -> (?i64, !OpErr) {
-            if !ringReady(core, ur.IORING_OP_READV) { return null; }
+            if file < 0 or offset < 0 or !ringReady(core, ur.IORING_OP_READV) { return null; }
             fd := sysio.fdOf(file);
             w := currentWorker();
             word := (fd >> 6).(i64);
@@ -3431,9 +3442,9 @@ evented :: scope {
     }
 
     // Pushes `f` on the cancel stack of its worker `o`, where it is not on
-    // it yet.
+    // it yet. A flag of 2 (the fiber returned on the stack) stays 2.
     pushCancel :: (o: *Worker, f: *Fiber) {
-        if f.cancelQueued.swap(1, .seqCst) != 0 { return; }
+        if f.cancelQueued.compareExchange(0, 1, .seqCst, .relaxed) != null { return; }
         while true {
             cur := o.cancels.load(.acquire);
             f.cancelNext = cur ?? null;
