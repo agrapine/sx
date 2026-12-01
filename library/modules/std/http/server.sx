@@ -366,6 +366,11 @@ private READ_BUF_INITIAL :: 16384;
 // limit).
 private WBUF_RETAIN_CAP :: 65536;
 
+// The first chunk of a request arena, and the most request arenas that a
+// server keeps free.
+private REQ_ARENA_FIRST :: 4096;
+private FREE_ARENAS_MAX :: 32;
+
 // consecutive tick()/wait() failures run() tolerates (with backoff +
 // LISTEN_ERROR emissions) before concluding the loop is dead and returning.
 private LOOP_FAULT_LIMIT :: 5;
@@ -1418,6 +1423,7 @@ Server :: struct {
     // its first use, and the free request arenas.
     hotArena: ?*ReqArena = null;
     freeArenas: ?*ReqArena = null;
+    freeArenasN: i64 = 0;
     // The end of the wait of `driveWorker` on `loopWord`, on the clock of
     // `event.deadlineIn`, while it waits. A deadline before it wakes the
     // wait.
@@ -1888,6 +1894,7 @@ Server :: struct {
             self.freeArenas = f.next;
             f.free();
         }
+        self.freeArenasN = 0;
         self.loop.close();
     }
 
@@ -2025,10 +2032,11 @@ Server :: struct {
             self.settleDrain(slot);
             return;
         }
+        gen := c.gen;
         if res >= 0 {
             self.dispatchReady(slot, false, true, (res & (event.READY_HUP | event.READY_ERR)) != 0);
         }
-        if c.state != CONN_FREE and c.watching and c.writeArmed and !c.writeInFlight {
+        if c.gen == gen and c.state != CONN_FREE and c.watching and c.writeArmed and !c.writeInFlight {
             awe := false;
             self.writeOn(slot) catch { awe = true; };
             if awe {
@@ -2043,11 +2051,12 @@ Server :: struct {
     // list.
     settleDrain :: (self: *Server, slot: i64) {
         conn: *Conn = *self.conns[slot];
-        if !conn.draining or conn.rdLive or conn.writeInFlight or conn.inlineFiber != null { return; }
+        if !conn.draining or conn.rdLive or conn.writeInFlight { return; }
         if fd := conn.closeFd {
             conn.closeFd = null;
             c.close(fd);
         }
+        if conn.inlineFiber != null { return; }
         conn.draining = false;
         self.drainingN -= 1;
         conn.nextFree = self.freeHead;
@@ -2397,13 +2406,13 @@ Server :: struct {
             return;
         }
         if writable and c.state == CONN_WRITING {
-            self.writeMore(slot);
+            self.writeMore(slot, false);
             return;
         }
         if readable or eof {
             // readability resumes a write blocked on a
             // read-direction TLS want; otherwise it is inbound data.
-            if c.state == CONN_WRITING and c.tlsWrWantRead { self.writeMore(slot); }
+            if c.state == CONN_WRITING and c.tlsWrWantRead { self.writeMore(slot, false); }
             else { self.readMore(slot); }
         }
     }
@@ -2495,7 +2504,7 @@ Server :: struct {
                 self.stRequests += 1;
                 c.state = CONN_READING;
                 self.setDeadline(i, self.cfg.timeoutRequestMs);
-                self.writeMore(i);
+                self.writeMore(i, false);
             }
             i += 1;
         }
@@ -2563,7 +2572,7 @@ Server :: struct {
                 // next sweep would kill the 504 before it drains.
                 c.state = CONN_WRITING;
                 self.setDeadline(slot, self.cfg.timeoutRequestMs);
-                self.writeMore(slot);
+                self.writeMore(slot, false);
             }
             // a lingering conn expiring is NORMAL linger completion
             // (the client never sent EOF within the window) — close it
@@ -2600,7 +2609,7 @@ Server :: struct {
     stop :: (self: *Server) {
         self.stopping.store(true, .release);
         // Break the wait of run() so it observes the flag.
-        if self.cfg.fibers or self.core != null { io.wakeWord(*self.loopWord); }
+        io.wakeWord(*self.loopWord);
         self.loop.wake();
     }
 
@@ -3231,7 +3240,7 @@ Server :: struct {
             if c.state == CONN_WRITING and c.streamWaiting {
                 c.streamWaiting = false;
                 self.streamWaitingN -= 1;
-                self.writeMore(i);
+                self.writeMore(i, false);
             }
             i += 1;
         }
@@ -3468,7 +3477,9 @@ Server :: struct {
     // next parse — a pending partial write pauses the drain and
     // writeMore resumes it).
     serveBuffered :: (self: *Server, slot: i64) {
-        while self.conns[slot].state == CONN_READING {
+        c: *Conn = *self.conns[slot];
+        gen := c.gen;
+        while c.gen == gen and c.state == CONN_READING {
             if !self.tryServeOne(slot) { return; }
         }
     }
@@ -4200,7 +4211,7 @@ Server :: struct {
         if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
         conn.readLen = rest;
         conn.resetParse();   // the next pipelined request now starts at 0
-        self.writeMore(slot);
+        self.writeMore(slot, true);
         return true;
     }
 
@@ -4211,7 +4222,10 @@ Server :: struct {
     // request. Off the reactor fiber, a pipelined request after it runs as
     // a handler task.
     serveOnReactor :: (self: *Server, slot: i64, req: *Request, keep: bool, isHead: bool, total: i64) -> bool {
-        ra := self.takeArena();
+        ra := self.takeArena() ?? {
+            self.respondErrorClose(slot, 503);
+            return false;
+        };
         ir : InlineReq = .{ srv = self, slot = slot, ra = ra };
         gen := self.conns[slot].gen;
         w := evm.evented.currentWorker();
@@ -4243,7 +4257,6 @@ Server :: struct {
         }
         conn: *Conn = *self.conns[slot];
         detached := ir.detached;
-        if detached { conn.inlineFiber = null; }
         if up := resp.upgrade {
             sw := Switch{ upgrade = up, arena = .reactor(ra) };
             if live { conn.switched = sw; } else { dropSwitch(sw); }
@@ -4251,6 +4264,9 @@ Server :: struct {
         } else {
             self.giveArena(ra, detached);
         }
+        // The slot of a detached handler stays draining until here: a
+        // `dropSwitch` above can park.
+        if detached { conn.inlineFiber = null; }
         if !live {
             if detached { self.settleDrain(slot); }
             return false;
@@ -4262,6 +4278,7 @@ Server :: struct {
         conn.resetParse();
         if detached {
             conn.state = CONN_READING;
+            self.setDeadline(slot, self.cfg.timeoutRequestMs);
             rae := false;
             self.readOn(slot) catch { rae = true; };
             if rae {
@@ -4270,36 +4287,52 @@ Server :: struct {
                 return false;
             }
         }
-        self.writeMore(slot);
-        return !detached;
+        // A detached handler is off the `serveBuffered` loop of the reactor:
+        // `writeMore` serves the pipelined requests after it.
+        self.writeMore(slot, !detached);
+        return !detached and conn.gen == gen and onReactor();
     }
 
-    // The request arena for the next handler on the reactor fiber.
-    takeArena :: (self: *Server) -> *ReqArena {
+    // The request arena for the next handler on the reactor fiber, or null
+    // where the allocator has no memory.
+    takeArena :: (self: *Server) -> ?*ReqArena {
         if hot := self.hotArena { return hot; }
         if f := self.freeArenas {
             self.freeArenas = f.next;
+            self.freeArenasN -= 1;
             f.next = null;
             self.hotArena = f;
             return f;
         }
         ra := mem.create(self.ownAlloc, ReqArena);
-        ra.* = ReqArena{ arena = mem.LocalArena.init(self.ownAlloc, 65536) };
+        if ra == null { return null; }
+        ra.* = ReqArena{ arena = mem.LocalArena.init(self.ownAlloc, REQ_ARENA_FIRST) };
         self.hotArena = ra;
         return ra;
     }
 
     // The request arena `ra` after its handler returned: reset, the hot
-    // one again, or, after a detach, on the free list.
+    // one again, or, after a detach, on the free list. An arena that keeps
+    // a chunk above `WBUF_RETAIN_CAP`, or that finds the free list full, is
+    // freed.
     giveArena :: (self: *Server, ra: *ReqArena, detached: bool) {
         ra.arena.reset();
         if !detached { return; }
-        if self.hotArena == null {
-            self.hotArena = ra;
-            return;
+        kept : i64 = 0;
+        if h := ra.arena.head.value { kept = h.cap; }
+        if kept <= WBUF_RETAIN_CAP {
+            if self.hotArena == null {
+                self.hotArena = ra;
+                return;
+            }
+            if self.freeArenasN < FREE_ARENAS_MAX {
+                ra.next = self.freeArenas;
+                self.freeArenas = ra;
+                self.freeArenasN += 1;
+                return;
+            }
         }
-        ra.next = self.freeArenas;
-        self.freeArenas = ra;
+        ra.free();
     }
 
     // ── response serialization + write continuation ──────────────────
@@ -4571,7 +4604,7 @@ Server :: struct {
             conn.resetParse();   // the next pipelined request now starts at 0
             conn.state = CONN_READING;
             self.setDeadline(done.slot, self.cfg.timeoutRequestMs);
-            self.writeMore(done.slot);
+            self.writeMore(done.slot, false);
         }
         self.ownAlloc.deallocBytes(batch);
     }
@@ -4660,8 +4693,12 @@ Server :: struct {
         return 1;
     }
 
-    writeMore :: (self: *Server, slot: i64) {
+    // Sends the staged response of `slot`. Where `inServe`, the caller is
+    // the `serveBuffered` loop, which serves the next pipelined request:
+    // the stack stays flat for a deep pipeline.
+    writeMore :: (self: *Server, slot: i64, inServe: bool) {
         c: *Conn = *self.conns[slot];
+        gen := c.gen;
         while true {
             while c.outSent < c.outLen {
                 nq, we := self.connWrite(slot, *c.outBuf[c.outSent], c.outLen - c.outSent);
@@ -4764,12 +4801,12 @@ Server :: struct {
             // pipelined bytes already buffered: keep serving
             c.state = CONN_READING;
             self.setDeadline(slot, self.cfg.timeoutRequestMs);
-            self.serveBuffered(slot);
+            if !inServe { self.serveBuffered(slot); }
         } else {
             c.state = CONN_KEEPALIVE;
             self.setDeadline(slot, self.cfg.timeoutKeepaliveMs);
         }
-        self.redriveIfPending(slot);
+        if c.gen == gen { self.redriveIfPending(slot); }
     }
 
     // Give a drained 101's connection to its Upgrade.take. Bytes the client
@@ -4778,17 +4815,21 @@ Server :: struct {
     // freed with the request scope once take returns.
     handOver :: (self: *Server, slot: i64) {
         conn: *Conn = *self.conns[slot];
-        sw := conn.switched?!;
-        conn.switched = null;
-        self.tlsWantDrop(slot);
-        self.readDrop(slot);
         // The slot is free before `take`, which can park: the bytes past the
         // request go with a copy.
         pending : []u8 = .[];
         if conn.readLen > 0 {
             pending = mem.alloc(self.ownAlloc, u8, conn.readLen);
+            if pending.ptr == null {
+                self.connClose(slot);
+                return;
+            }
             c.memcpy(pending.ptr, conn.readBuf, conn.readLen);
         }
+        sw := conn.switched?!;
+        conn.switched = null;
+        self.tlsWantDrop(slot);
+        self.readDrop(slot);
         link : Link = .{ fd = conn.fd, tls = conn.tls, pending = string{ ptr = pending.ptr, len = pending.len } };
         conn.fd = -1;
         conn.tls = null;
@@ -4898,6 +4939,6 @@ Server :: struct {
             self.serializeResponse(slot, *resp, false, false, .identity);
         }
         errArena.deinit();
-        self.writeMore(slot);
+        self.writeMore(slot, false);
     }
 }
