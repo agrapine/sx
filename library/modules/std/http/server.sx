@@ -459,7 +459,8 @@ private Conn :: struct {
     // Under a worker loop (`Server.core`): the read watch and the write
     // watch of the connection. `watching`: the read watch is on.
     // `readPaused`: the server takes no read event. `readPending`: bytes
-    // arrived that no read took until EAGAIN. `redrive`: the slot is on the
+    // arrived that no read took until EAGAIN. `readHup`: a read event gave
+    // the end of the stream or an error. `redrive`: the slot is on the
     // list of `Server.redriveHead`. `rdLive`, `writeInFlight`: an event of
     // the op follows. `writeCanceling`: the cancel of the write watch is
     // sent. `draining`: the slot closed, and it is free once the last event
@@ -470,6 +471,7 @@ private Conn :: struct {
     watching: bool = false;
     readPaused: bool = false;
     readPending: bool = false;
+    readHup: bool = false;
     redrive: bool = false;
     redrivePrev: ?i64 = null;
     redriveNext: ?i64 = null;
@@ -2046,8 +2048,10 @@ Server :: struct {
         }
         if !c.watching or (res & (event.READY_IN | event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) == 0 { return; }
         c.readPending = true;
+        hup := (res & (event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) != 0;
+        if hup { c.readHup = true; }
         if c.readPaused and !(c.state == CONN_WRITING and c.tlsWrWantRead) { return; }
-        self.dispatchReady(slot, true, false, (res & (event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) != 0);
+        self.dispatchReady(slot, true, false, hup);
         self.redriveAll();
     }
 
@@ -2293,6 +2297,7 @@ Server :: struct {
         }
         conn.readPaused = false;
         conn.readPending = false;
+        conn.readHup = false;
         conn.handlerDeadline = 0;
         conn.headReq = false;
         conn.readLen = 0;
@@ -3476,7 +3481,8 @@ Server :: struct {
                     return;
                 }
             }
-            nq, re := self.connRead(slot, *c.readBuf[c.readLen], c.readCap - c.readLen);
+            room := c.readCap - c.readLen;
+            nq, re := self.connRead(slot, *c.readBuf[c.readLen], room);
             if re == .WouldBlock { break; }
             if re {   // Closed or Fault — peer reset / EOF mid-request
                 self.emit(EventKind.READ_FAULT, slot, 0);
@@ -3485,6 +3491,14 @@ Server :: struct {
             }
             self.stBytesIn += nq;
             c.readLen += nq;
+            // A plaintext read that fills less than its room took all the
+            // bytes of the socket: a byte that comes after it gives a new
+            // read event. After an event that gave the end of the stream,
+            // the reads go on to the read of 0.
+            if nq < room and c.tls == null and !c.readHup {
+                c.readPending = false;
+                break;
+            }
         }
         self.serveBuffered(slot);
     }
