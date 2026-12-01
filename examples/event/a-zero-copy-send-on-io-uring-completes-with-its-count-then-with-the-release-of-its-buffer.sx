@@ -1,0 +1,64 @@
+// On io_uring a zero-copy send (SEND_ZC) of a fiber of a pinned worker
+// posts two completions: the count of bytes sent, with IORING_CQE_F_MORE,
+// then IORING_CQE_F_NOTIF once the kernel no longer reads the buffer. The
+// buffer stays in place until the second.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+ur :: @import "modules/std/net/uring.sx";
+
+SIZE :: 65536;
+
+Send :: struct {
+    op: event.RingOp = .{};
+    sent: i32 = 0;
+    more: bool = false;
+    released: bool = false;
+}
+
+onSend :: (op: *event.RingOp, res: i32, flags: u32) {
+    s : *Send = @reinterpret(*Send, op);
+    if (flags & ur.IORING_CQE_F_NOTIF) != 0 {
+        s.released = true;
+        return;
+    }
+    s.sent = res;
+    s.more = (flags & ur.IORING_CQE_F_MORE) != 0;
+}
+
+main :: () -> i64 {
+    wild, ok := socket.parseAddr("127.0.0.1", 0);
+    if !ok { return 1; }
+    l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if socket.bindTo(l, *wild) != 0 or socket.listen(l, 1) != 0 { print("no listener\n"); return 1; }
+    port := socket.localPort(l) ?? { print("no port\n"); return 1; };
+    at, _ := socket.parseAddr("127.0.0.1", port);
+    a := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if socket.connectTo(a, *at) != 0 { print("no connect\n"); return 1; }
+    b := socket.accept(l) catch { print("no accept\n"); return 1; };
+    data := mem.alloc(context.allocator, u8, SIZE);
+    for i in 0..SIZE { data[i] = (i % 251).(u8); }
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        s : Send = .{};
+        s.op.handler = onSend;
+        if !evm.evented.sendZc(*ev, a, data[0 .. SIZE], *s.op) { print("no ring\n"); return 1; }
+        buf : [4096]u8 = ---;
+        got := 0;
+        bad := 0;
+        while got < SIZE {
+            n := context.io.operate(.netReceive(.{ handle = b, data = buf[0 .. 4096] })) catch { -1 };
+            if n <= 0 { break; }
+            for i in 0..n { if buf[i] != ((got + i) % 251).(u8) { bad += 1; } }
+            got += n;
+        }
+        while !s.released { io.sleep(io.ms(1)) catch {}; }
+        print("sent {} with more {}, the receiver got {} bytes, {} differ, then the buffer was released\n", s.sent, s.more, got, bad);
+    }
+    ev.deinit();
+    mem.free(context.allocator, data);
+    c.close(a);
+    c.close(b);
+    c.close(l);
+    0
+}
