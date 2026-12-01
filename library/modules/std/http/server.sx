@@ -115,6 +115,11 @@ HttpErr :: error {
 // tear down a bound-but-unusable listener on an init
 // error path — a failed construction never reaches close()/stop(), so the
 // AF_UNIX socket file the bind just created must be removed HERE.
+// Adds `d` to a counter that one thread writes and other threads read.
+private countAdd :: (p: *i64, d: i64) {
+    @atomicStore(i64, p, @atomicLoad(i64, p, .relaxed) + d, .relaxed);
+}
+
 private closeListener :: (lfd: i32, unixPath: string) {
     c.close(lfd);
     if unixPath.len > 0 { fs.deleteFile(unixPath) catch {}; }
@@ -246,8 +251,11 @@ Config :: struct {
     shutdownTimeoutMs: i64 = 5000;
     // Observability hook (OPTIONAL — default null is silent, zero overhead
     // beyond a null check). When non-null it is
-    // called from the LOOP thread at every fault / key lifecycle site that
-    // otherwise closes silently: (ctx, kind, slot, detail). `detail` is the
+    // called on the thread of the loop at every fault / key lifecycle site
+    // that otherwise closes silently: (ctx, kind, slot, detail). Under
+    // `reusePort` on a core with more than one worker, each shard calls it
+    // on its own worker, so calls can run at the same time, and `slot` is
+    // an index in the slot table of that shard. `detail` is the
     // HTTP status for PARSE_ERROR, otherwise an errno-ish code or 0. The
     // signature mirrors the handler convention (fn-ptr + an opaque ctx word
     // the user gives init via onEventCtx). The user formats however they
@@ -1384,7 +1392,7 @@ private runFiberJob :: (arg: usize) {
                 // close + linger after the response drains.
                 if conn.bodyParked {
                     conn.bodyParked = false;
-                    srv.srv.bodyParkedN -= 1;
+                    srv.bodyParkedN -= 1;
                 } else {
                     srv.readOff(job.slot);
                 }
@@ -1518,10 +1526,6 @@ Server :: struct {
     // Set by stop() (possibly from another thread) and observed by each
     // shard between its turns.
     stopping: atomic.Atomic(bool) = .{ value = false };
-    // how many CONN_BODY slots have their read watch parked on a full
-    // body channel. Gates resumeBodyPumps' slot scan so the wake path
-    // stays O(1) when nothing is parked (the common case).
-    bodyParkedN: i64 = 0;
     // The shard on the listener of `init`: `tick` drives it, and `run`
     // runs it on the calling worker.
     shard: *WorkerServer = null;
@@ -1553,7 +1557,10 @@ Server :: struct {
             self.shards[k].addCounters(*st);
             k += 1;
         }
+        // The shards run during the reads: closedTotal can count a close of
+        // a connection whose accept came after the read of acceptedTotal.
         st.activeConns = st.acceptedTotal - st.closedTotal;
+        if st.activeConns < 0 { st.activeConns = 0; }
         return st;
     }
 
@@ -1857,13 +1864,16 @@ Server :: struct {
     startShards :: (self: *Server, core: *evm.evented.Core) {
         n := core.workerCount;
         if n < 2 or !self.cfg.reusePort or self.cfg.unixPath.len > 0 or self.shardN > 0 { return; }
+        if self.stopping.load(.acquire) { return; }
         me := evm.evented.currentWorkerIndex()?!;
         arr : [*]*WorkerServer = mem.alloc(self.ownAlloc, *WorkerServer, n).ptr;
         if arr == null { return; }
         arr[0] = self.shard;
+        // `cfg` holds the port that `init` bound.
+        cfg := self.cfg;
         k : i64 = 1;
         while k < n {
-            lfd := listenTcp(*self.cfg) catch { break; };
+            lfd := listenTcp(*cfg) catch { break; };
             arr[k] = newShard(self, self.ownAlloc, self.cfg.maxConn, lfd) ?? {
                 c.close(lfd);
                 break;
@@ -2004,7 +2014,8 @@ Server :: struct {
 // The part of a server that one worker loop runs: a listener, a slot table,
 // a deadline wheel, the request arenas and the counters. Only the task and
 // the handlers of its worker touch a shard, except `loopWord`, which
-// `Server.stop` and the handler tasks wake. The gaps keep the fields of a
+// `Server.stop` and the handler tasks wake, and the counters, which
+// `Server.stats` reads. The gaps keep the fields of a
 // shard off the cache lines of the memory beside it.
 WorkerServer :: struct {
     gap0: [park.LINE]u8 = ---;
@@ -2042,13 +2053,9 @@ WorkerServer :: struct {
     stopBegun: bool = false;
     lfdRemoved: bool = false;   // listener pulled from the loop / closed
 
-    // Counters. ALL of these are mutated ONLY from loop-thread code
-    // paths (acceptReady, readMore, respondErrorClose, connClose, the
-    // tick timeout-eviction sweep, drainCompletions, the 503 backpressure
-    // path). No worker thread ever touches them — in pooled mode a request
-    // is counted "served" when its completion is DRAINED on the loop thread
-    // (drainCompletions), never inside the worker — so no cross-thread
-    // atomics are needed. Server.stats sums them over the shards.
+    // Counters. Only the thread that runs the shard writes them
+    // (`countAdd`), so a write is a relaxed load and store, with no
+    // read-modify-write. `Server.stats` reads them from any thread.
     stAccepted: i64 = 0;
     stClosed: i64 = 0;
     stRequests: i64 = 0;
@@ -2066,6 +2073,10 @@ WorkerServer :: struct {
     // how many CONN_WRITING streams are paused on an empty worker-fed
     // channel (Conn.streamWaiting). Gates resumeStreamPumps' scan.
     streamWaitingN: i64 = 0;
+    // how many CONN_BODY slots have their read watch parked on a full
+    // body channel. Gates resumeBodyPumps' slot scan so the wake path
+    // stays O(1) when nothing is parked (the common case).
+    bodyParkedN: i64 = 0;
     // how many fibers have completed (serialized, awaiting attach).
     // Gates finalizeFibers after each drive.
     fiberDoneN: i64 = 0;
@@ -2283,14 +2294,11 @@ WorkerServer :: struct {
     }
 
     // Fire the optional event hook (no-op when unset — a single null check,
-    // zero allocation). Loop-thread only, like the counters.
+    // zero allocation). It runs on the worker of the shard.
     emit :: (self: *WorkerServer, ev: EventKind, slot: i64, detail: i64) {
         h := self.srv.cfg.onEvent;
         if h != null { h(self.srv.cfg.onEventCtx, ev, slot, detail); }
     }
-
-
-
 
     // ── slot management ──────────────────────────────────────────────
 
@@ -2551,7 +2559,7 @@ WorkerServer :: struct {
         if h := conn.h2 {
             conn.h2 = null;
             h.conn.stop();
-            self.stClosed += 1;
+            countAdd(*self.stClosed, 1);
             self.emit(EventKind.CLOSE, slot, 0);
             conn.fd = -1;
         }
@@ -2598,7 +2606,7 @@ WorkerServer :: struct {
         conn.fiberEarly = false;
         if conn.bodyParked {
             conn.bodyParked = false;
-            self.srv.bodyParkedN -= 1;
+            self.bodyParkedN -= 1;
         }
         conn.bodyMode = 0;
         conn.bodyRemaining = 0;
@@ -2633,7 +2641,7 @@ WorkerServer :: struct {
             // A real connection occupied this slot — count the close and
             // surface it. Slots swept while already CONN_FREE (close()'s
             // teardown) carry fd < 0 and are not double-counted.
-            self.stClosed += 1;
+            countAdd(*self.stClosed, 1);
             self.emit(EventKind.CLOSE, slot, 0);
         }
         if conn.outBuf != null {
@@ -2822,7 +2830,7 @@ WorkerServer :: struct {
                     continue;
                 }
             }
-            self.stRequests += 1;
+            countAdd(*self.stRequests, 1);
             c.state = CONN_READING;
             self.setDeadline(i, self.srv.cfg.timeoutRequestMs);
             self.writeMore(i, false);
@@ -2858,8 +2866,8 @@ WorkerServer :: struct {
             // completion fails the gen check in drainCompletions and is
             // discarded + freed — never a double-response or double-free.
             if st == CONN_HANDLING or failedBody {
-                self.stTimeouts += 1;
-                self.st5xx += 1;
+                countAdd(*self.stTimeouts, 1);
+                countAdd(*self.st5xx, 1);
                 self.emit(EventKind.HANDLER_TIMEOUT, slot, 504);
                 c.handlerDeadline = 0;
                 // A handler that parked on the reactor fiber still views the
@@ -2913,11 +2921,11 @@ WorkerServer :: struct {
             // mid-response CONN_WRITING stall stay wire-silent: nothing
             // is owed / a second response can't be spliced in.
             else if st == CONN_READING and c.readLen > 0 {
-                self.stTimeouts += 1;
+                countAdd(*self.stTimeouts, 1);
                 self.emit(EventKind.TIMEOUT, slot, 408);
                 self.sendErrorClose(slot, 408);
             } else {
-                self.stTimeouts += 1;
+                countAdd(*self.stTimeouts, 1);
                 self.emit(EventKind.TIMEOUT, slot, 0);
                 self.connClose(slot);
             }
@@ -3039,15 +3047,15 @@ WorkerServer :: struct {
     }
 
     addCounters :: (self: *WorkerServer, st: *Stats) {
-        st.acceptedTotal += self.stAccepted;
-        st.closedTotal += self.stClosed;
-        st.requestsServed += self.stRequests;
-        st.errors4xx += self.st4xx;
-        st.errors5xx += self.st5xx;
-        st.timeouts += self.stTimeouts;
-        st.rejected503 += self.stRejected;
-        st.bytesIn += self.stBytesIn;
-        st.bytesOut += self.stBytesOut;
+        st.acceptedTotal += @atomicLoad(i64, *self.stAccepted, .relaxed);
+        st.closedTotal += @atomicLoad(i64, *self.stClosed, .relaxed);
+        st.requestsServed += @atomicLoad(i64, *self.stRequests, .relaxed);
+        st.errors4xx += @atomicLoad(i64, *self.st4xx, .relaxed);
+        st.errors5xx += @atomicLoad(i64, *self.st5xx, .relaxed);
+        st.timeouts += @atomicLoad(i64, *self.stTimeouts, .relaxed);
+        st.rejected503 += @atomicLoad(i64, *self.stRejected, .relaxed);
+        st.bytesIn += @atomicLoad(i64, *self.stBytesIn, .relaxed);
+        st.bytesOut += @atomicLoad(i64, *self.stBytesOut, .relaxed);
     }
 
     // Closes each connection of the shard, and frees its buffers, its
@@ -3172,7 +3180,7 @@ WorkerServer :: struct {
             // BEFORE addRead, so if registration faults the matching connClose
             // (which counts/emits the close) is balanced by this accept (no
             // orphan CLOSE; closedTotal stays ≤ acceptedTotal).
-            self.stAccepted += 1;
+            countAdd(*self.stAccepted, 1);
             self.emit(EventKind.ACCEPT, slot, 0);
             are := false;
             self.readOn(slot) catch { are = true; };
@@ -3263,7 +3271,7 @@ WorkerServer :: struct {
         if c.bodyParked { return; }
         self.readOff(slot);
         c.bodyParked = true;
-        self.srv.bodyParkedN += 1;
+        self.bodyParkedN += 1;
     }
 
     // End-of-body: signal the channel, park the read watch for the
@@ -3281,7 +3289,7 @@ WorkerServer :: struct {
         c.bodyMode = 0;
         if c.bodyParked {
             c.bodyParked = false;
-            self.srv.bodyParkedN -= 1;
+            self.bodyParkedN -= 1;
         } else {
             self.readOff(slot);
         }
@@ -3312,7 +3320,7 @@ WorkerServer :: struct {
         c: *Conn = *self.conns[slot];
         if c.bodyParked {
             c.bodyParked = false;
-            self.srv.bodyParkedN -= 1;
+            self.bodyParkedN -= 1;
         } else {
             self.readOff(slot);
         }
@@ -3326,7 +3334,7 @@ WorkerServer :: struct {
         c.lingerClose = true;   // the client is mid-upload: linger so the response lands
         if c.bchan != null { c.bchan.finish(true); }
         if c.fiberOn { io.wakeWord(*c.fiberWord); }   // -1 to a parked reader
-        self.st4xx += 1;
+        countAdd(*self.st4xx, 1);
         self.emit(EventKind.PARSE_ERROR, slot, 400);
         // Give the worker's response time to materialize — the delivery
         // deadline may be mid-refresh-cycle from the aborted upload.
@@ -3542,7 +3550,7 @@ WorkerServer :: struct {
                 return self.bodyFailed(slot);
             }
             if nq < room and c.tls == null and !c.readHup { c.readPending = false; }
-            self.stBytesIn += nq;
+            countAdd(*self.stBytesIn, nq);
             c.readLen += nq;
         }
         return -1;
@@ -3597,7 +3605,7 @@ WorkerServer :: struct {
                 self.connClose(slot);   // faults + releases the channel
                 return;
             }
-            self.stBytesIn += nq;
+            countAdd(*self.stBytesIn, nq);
             c.readLen += nq;
         }
     }
@@ -3607,13 +3615,13 @@ WorkerServer :: struct {
     // the read watch if the pump wants more wire bytes. Gated on the
     // parked counter so the slot scan costs nothing when nothing is parked.
     resumeBodyPumps :: (self: *WorkerServer) {
-        if self.srv.bodyParkedN == 0 { return; }
+        if self.bodyParkedN == 0 { return; }
         i : i64 = 0;
         while i < self.srv.cfg.maxConn {
             c: *Conn = *self.conns[i];
             if c.state == CONN_BODY and c.bodyParked {
                 c.bodyParked = false;
-                self.srv.bodyParkedN -= 1;
+                self.bodyParkedN -= 1;
                 _ = self.pumpBody(i, null, 0);
                 // Still streaming and not re-parked → hungry for wire bytes.
                 if c.state == CONN_BODY and !c.bodyParked and c.bodyMode != 0 {
@@ -3813,7 +3821,7 @@ WorkerServer :: struct {
                 self.connClose(slot);
                 return false;
             }
-            self.stBytesOut += nq;
+            countAdd(*self.stBytesOut, nq);
             off += nq;
         }
         return true;
@@ -3847,7 +3855,7 @@ WorkerServer :: struct {
                         // observability as a 431-class parse fault (no
                         // second response is serialized — see above).
                         c.lingerClose = true;
-                        self.st4xx += 1;
+                        countAdd(*self.st4xx, 1);
                         self.emit(EventKind.PARSE_ERROR, slot, 431);
                         return;
                     }
@@ -3870,7 +3878,7 @@ WorkerServer :: struct {
                 self.connClose(slot);
                 return;
             }
-            self.stBytesIn += nq;
+            countAdd(*self.stBytesIn, nq);
             c.readLen += nq;
             // A plaintext read that fills less than its room took all the
             // bytes of the socket: a byte that comes after it gives a new
@@ -4658,7 +4666,7 @@ WorkerServer :: struct {
         // A real request produced a response and begins sending: count it
         // served (inline path, loop thread). The pooled path counts in
         // drainCompletions instead — never inside the worker.
-        self.stRequests += 1;
+        countAdd(*self.stRequests, 1);
         rest := conn.readLen - total;
         if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
         conn.readLen = rest;
@@ -4753,7 +4761,7 @@ WorkerServer :: struct {
             }
             return false;
         }
-        self.stRequests += 1;
+        countAdd(*self.stRequests, 1);
         rest := conn.readLen - total;
         if total > 0 and rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
         conn.readLen = rest;
@@ -4998,7 +5006,7 @@ WorkerServer :: struct {
             if early {
                 if conn.bodyParked {
                     conn.bodyParked = false;
-                    self.srv.bodyParkedN -= 1;
+                    self.bodyParkedN -= 1;
                 } else {
                     self.readOff(done.slot);
                 }
@@ -5080,7 +5088,7 @@ WorkerServer :: struct {
             // completion is drained — not inside the worker (avoids a
             // cross-thread counter bump). A stale completion (slot recycled)
             // was already skipped above and is not counted.
-            self.stRequests += 1;
+            countAdd(*self.stRequests, 1);
             // drop the served bytes (memmove — overlap-safe, and the
             // kernel-grade copy beats a byte loop on multi-KB pipelines)
             rest := conn.readLen - done.consumed;
@@ -5209,7 +5217,7 @@ WorkerServer :: struct {
                     self.connClose(slot);
                     return;
                 }
-                self.stBytesOut += nq;
+                countAdd(*self.stBytesOut, nq);
                 c.outSent += nq;
             }
             // current buffer fully sent. If streaming and not yet terminated,
@@ -5318,7 +5326,7 @@ WorkerServer :: struct {
         link : Link = .{ fd = conn.fd, tls = conn.tls, pending = string{ ptr = pending.ptr, len = pending.len } };
         conn.fd = -1;
         conn.tls = null;
-        self.stClosed += 1;
+        countAdd(*self.stClosed, 1);
         self.emit(EventKind.UPGRADE, slot, 0);
         self.connClose(slot);
         self.handOverN += 1;
@@ -5401,12 +5409,12 @@ WorkerServer :: struct {
         // server rejection (PARSE_ERROR, status in detail). All on the loop
         // thread — this is only ever called from the parse/read paths.
         if status == 503 {
-            self.stRejected += 1;
-            self.st5xx += 1;
+            countAdd(*self.stRejected, 1);
+            countAdd(*self.st5xx, 1);
             self.emit(EventKind.REJECTED_503, slot, status);
         } else {
-            if status >= 400 and status < 500 { self.st4xx += 1; }
-            else if status >= 500 { self.st5xx += 1; }
+            if status >= 400 and status < 500 { countAdd(*self.st4xx, 1); }
+            else if status >= 500 { countAdd(*self.st5xx, 1); }
             self.emit(EventKind.PARSE_ERROR, slot, status);
         }
         self.sendErrorClose(slot, status);
