@@ -1,0 +1,118 @@
+// `pushes.Apns` and `pushes.Fcm` send four messages to a local server over
+// TLS, HTTP/2 for APNs and HTTP/1.1 for FCM. APNs sends the data beside
+// `aps`, FCM in `data`. A message with no title and no body has no alert, no
+// sound and no FCM notification, and FCM sends no badge without a
+// notification.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/json.sx";
+@import "modules/std/pushes.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
+RSA_KEY :: "library/modules/std/http/testdata/tls-transport/key.pem";
+P256_KEY :: "library/modules/std/http/testdata/tls-ecdsa/key.pem";
+
+DEVICE :: "6a7f0e4b7c5d2a1e9f8b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081";
+
+received : StringBuilder = ---;
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    if req.path == "/token" {
+        resp.body = "{\"access_token\":\"at-1\",\"expires_in\":3599}";
+        return;
+    }
+    if req.path == "/v1/projects/sx-example/messages:send" {
+        received.write("  FCM ");
+        received.write(req.body);
+        received.write("\n");
+        resp.body = "{\"name\":\"projects/sx-example/messages/1\"}";
+        return;
+    }
+    received.write("  APNs");
+    for h in req.headers {
+        if h.name == "apns-push-type" or h.name == "apns-collapse-id" {
+            received.write(" ");
+            received.write(h.name);
+            received.write("=");
+            received.write(h.value);
+        }
+    }
+    received.write(" ");
+    received.write(req.body);
+    received.write("\n");
+}
+
+serve :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    push .{ allocator = gpa, io = *ev } { srv.run(); }
+    ev.deinit();
+    null
+}
+
+account :: (port: i64) -> string {
+    key := fs.readFile(RSA_KEY) catch { @panic("no RSA key"); };
+    out := StringBuilder.init();
+    w := json.Writer.init(out);
+    out.write("{\"project_id\":\"sx-example\",\"private_key\":");
+    w.str(string{ ptr = key.ptr, len = key.len });
+    out.write(",\"client_email\":\"sender@sx-example.iam.gserviceaccount.com\",\"token_uri\":");
+    uri := format("https://127.0.0.1:{}/token", port);
+    w.str(uri);
+    out.write("}");
+    mem.free(context.allocator, uri);
+    context.allocator.deallocBytes(key.ptr);
+    out.finish()
+}
+
+main :: () -> i32 {
+    received = StringBuilder.init();
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(CERT, RSA_KEY, context.allocator) catch { return 1; };
+    ts.setAlpn(.["h2", "http/1.1"]);
+    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true };
+    cfg.tls = *ts;
+    srv := http.Server.init(cfg, route, 0) catch { return 1; };
+    worker := thread.Thread.spawn(serve, *srv) catch { return 1; };
+    port := srv.cfg.port;
+
+    p256 := fs.readFile(P256_KEY) catch { return 1; };
+    apns : pushes.Apns = ---;
+    apns.setup(.{ key = string{ ptr = p256.ptr, len = p256.len }, keyId = "ABC123DEFG", teamId = "DEF123GHIJ", topic = "co.example.app" },
+        .insecure, .{ host = "127.0.0.1", port = port }) catch { return 1; };
+    context.allocator.deallocBytes(p256.ptr);
+    text := account(port);
+    endpoint := format("https://127.0.0.1:{}", port);
+    fcm : pushes.Fcm = ---;
+    fcm.setup(text, .insecure, endpoint) catch { return 1; };
+    mem.free(context.allocator, text);
+    mem.free(context.allocator, endpoint);
+
+    messages : [4]pushes.Message = .[
+        .{ title = "Your move", body = "Ana played e4", badge = 3, id = "match-42",
+           data = .[.{ key = "match", value = "42" }, .{ key = "move", value = "e4" }] },
+        .{ badge = 0 },
+        .{ badge = 2, id = "match-42", data = .[.{ key = "match", value = "42" }] },
+        .{ body = "Ana resigned" },
+    ];
+    for m in messages {
+        print("{}\n", m);
+        apns.send(DEVICE, m) catch |e| { print("  APNs: {}\n", @errorName(e)); };
+        fcm.send("fcm-token", m) catch |e| { print("  FCM: {}\n", @errorName(e)); };
+        got := received.finish();
+        print("{}", got);
+        mem.free(context.allocator, got);
+        received = StringBuilder.init();
+    }
+
+    apns.deinit();
+    fcm.deinit();
+    srv.stop();
+    worker.join();
+    srv.close();
+    ts.deinit();
+    0
+}
