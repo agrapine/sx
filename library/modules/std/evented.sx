@@ -26,8 +26,10 @@
 // of the fiber, so a wake on another thread never runs a fiber whose registers
 // are not saved yet.
 //
-// `setup` makes the calling code the first fiber. The loop of its thread runs
-// on a stack of its own.
+// `setup` makes the calling code the first fiber. The loop of each thread
+// runs on a reactor fiber of its worker. A ring completion handler runs on
+// that fiber, and where the handler parks, a standby fiber of the worker
+// takes the loop and the handler goes on as a fiber.
 evented :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/atomic.sx";
@@ -273,14 +275,44 @@ evented :: scope {
         // The bits of `park.Inbox.sticky` of the inbox.
         sticky: [park.SLOTS / 64]u64 = ---;
         localSlots: [park.SLOTS]park.ShardSlot = ---;
+        // The registers of the loop of the thread while a fiber runs.
         idleCtx: fib.fiber.FiberCtx = ---;
         // The trace ring of the loop of the thread, active while no fiber
         // runs, so that the loop writes no frame to the ring of a fiber.
         idleRing: trace.Ring = .{};
-        idleStack: Stack = ---;
-        // The running fiber, null while the loop runs or waits. Only the
-        // thread of the worker writes it, with `setCurrent`. The watchdog
-        // reads it.
+        // The fiber that runs the loop of the thread (`idleLoop`), and the
+        // fiber that takes the loop where a completion handler parks the
+        // reactor fiber (`detachReactor`). The worker holds a standby
+        // reactor again before the loop takes its next event.
+        reactorFiber: *Fiber = null;
+        standbyReactor: *Fiber = null;
+        // The request that a completion handler runs inline on the reactor
+        // fiber. Where the handler parks, the worker calls
+        // `inlineDetachFn(inlineDetachCtx)` on the stack of the reactor
+        // fiber before the switch, and sets the three fields to null: the
+        // request and its arena go on with the detached fiber. The function
+        // does not park.
+        inlineDetachFn: ?((*void) -> void) = null;
+        inlineDetachCtx: *void = null;
+        activeReqArena: ?*mem.LocalArena = null;
+        // The registers of the thread of a worker past 0 while its reactor
+        // fiber runs.
+        exitCtx: fib.fiber.FiberCtx = ---;
+        // The events of the last wait of the loop, and the index of the
+        // next event to take.
+        evs: [MAXEV]event.Event = ---;
+        evAt: i64 = 0;
+        evCount: i64 = 0;
+        // The clock of `time.monoNs` at the last return of a wait of the
+        // loop.
+        tickMonoNs: i64 = 0;
+        // The IMF-fixdate of the wall clock at the last wait return that
+        // began a new second, and the tick at which the next second begins.
+        date: [time.IMF_DATE_LEN]u8 = ---;
+        dateNextNs: i64 = 0;
+        // The running fiber, or the reactor fiber while a completion handler
+        // runs on it. Null while the loop runs or waits. Only the thread of
+        // the worker writes it, with `setCurrent`. The watchdog reads it.
         current: *Fiber = null;
         // Counts the switches to a fiber and the turns of the loop. Only the
         // thread of the worker writes it.
@@ -454,8 +486,16 @@ evented :: scope {
                 w := workerAt(self, i);
                 w.core = self;
                 w.index = i;
-                w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.idleRing = .{};
+                w.reactorFiber = null;
+                w.standbyReactor = null;
+                w.inlineDetachFn = null;
+                w.inlineDetachCtx = null;
+                w.activeReqArena = null;
+                w.evAt = 0;
+                w.evCount = 0;
+                w.dateNextNs = 0;
+                stampTick(w);
                 w.current = null;
                 w.cancels = .{ value = null };
                 w.prev = null;
@@ -518,18 +558,17 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             };
-            w0.idleStack = newStack(self, 0);
-            if w0.idleStack.block.ptr == null {
+            if !takeReactors(self, w0) {
                 inline if @host.os == .linux { w0.loop.stop(); }
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
             }
-            bootContext(*w0.idleCtx, w0.idleStack.top, @reinterpret(u64, idleEntry), @reinterpret(usize, w0));
+            bootContext(*w0.idleCtx, w0.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w0));
             w0.thread = c.pthread_self();
             main := newFiber(self);
             if main == null {
-                freeStack(self, w0.idleStack);
+                dropReactors(self, w0);
                 inline if @host.os == .linux { w0.loop.stop(); }
                 w0.loop.close();
                 self.dropWorkers();
@@ -1950,6 +1989,7 @@ evented :: scope {
                     freeFiber(self, g);
                     g = nxt;
                 }
+                dropReactors(self, w);
                 w.fdSlots.deinit();
                 w.refused.deinit();
                 w.plainReads.deinit();
@@ -1968,7 +2008,6 @@ evented :: scope {
                     park.returnShard(sh);
                 }
             }
-            freeStack(self, workerAt(self, 0).idleStack);
             freeSlabs(self);
             // The ring of the first fiber goes back to the ring of the caller
             // before the fiber is freed.
@@ -2596,6 +2635,7 @@ evented :: scope {
     // park, leaves nothing to settle.
     switchOut :: (f: *Fiber) {
         w := workerOf(f);
+        if f == w.reactorFiber { detachReactor(w, f); }
         pinned := w.core.mode == .pinned;
         if !pinned and w.wanted.load(.relaxed) != null { share(w); }
         if f.pending != .none { w.prev = f; }
@@ -2622,6 +2662,7 @@ evented :: scope {
     // `switchOut` of a fiber of the `.pinned` worker `w` in a local park,
     // which leaves nothing to settle.
     switchOutLocal :: (w: *Worker, f: *Fiber) {
+        if f == w.reactorFiber { detachReactor(w, f); }
         n : *Fiber = null;
         if w.turns < POLL_EVERY {
             n = popLocal(w);
@@ -2665,13 +2706,125 @@ evented :: scope {
         switchOut(f);
     }
 
-    // The first switch of the first fiber starts the loop of thread 0: the
-    // loop does first what that fiber left pending.
-    idleEntry :: (w: *Worker) abi(.c) {
+    // Runs the loop of `w` on its reactor fiber, the context of the loop
+    // since `idleCtx` was booted, under the default context with the core
+    // as its `io`. The first switch of the first fiber starts the loop of
+    // thread 0, and the switch after a detach starts the standby reactor:
+    // the loop does first what the fiber before it left pending. A reactor
+    // fiber that a handler detached goes on as a fiber, and returns here
+    // once its handler returned. The reactor fiber of a worker past 0
+    // returns to its thread once the loop stops.
+    reactorEntry :: (w: *Worker) abi(.c) {
+        me := w.reactorFiber;
         setCurrent(w, null);
         settlePrev(w);
-        idleLoop(w);
+        ctx := context;
+        ctx.io = w.core;
+        push ctx { idleLoop(w, me); }
+        if w.reactorFiber != me {
+            me.pending = .done;
+            switchOut(me);
+        } else if w.index != 0 {
+            fib.fiber.swapContext(*me.ctx, *w.exitCtx);
+        }
         c.abort();
+    }
+
+    // The reactor fiber `f` of `w` parks in a completion handler. The
+    // standby reactor takes the loop at the events that `f` did not take,
+    // and `f` goes on as a fiber of `w`, which counts it as started until it
+    // returns. The caller switches off the stack of `f` next.
+    detachReactor :: (w: *Worker, f: *Fiber) {
+        s := w.standbyReactor;
+        w.standbyReactor = null;
+        w.reactorFiber = s;
+        s.state.store(RUNNING, .relaxed);
+        bootContext(*w.idleCtx, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        f.ring = w.idleRing;
+        w.idleRing = .{};
+        w.started.store(w.started.load(.relaxed) + 1, .relaxed);
+        h := w.inlineDetachFn;
+        ctx := w.inlineDetachCtx;
+        w.inlineDetachFn = null;
+        w.inlineDetachCtx = null;
+        w.activeReqArena = null;
+        if detached := h { detached(ctx); }
+    }
+
+    // A fiber that can run the loop of `w`, or null where the core gives no
+    // fiber.
+    newReactor :: (core: *Core, w: *Worker) -> *Fiber {
+        f := takeFiber(core, w);
+        if f == null { return null; }
+        f.task = null;
+        f.core = core;
+        f.owner = w;
+        f.home = null;
+        f.pending = .none;
+        f.cancel.store(NONE, .relaxed);
+        f.cs = *f.cancel;
+        f.protection = .unblocked;
+        f.parkCancelable = false;
+        f.ring = .{};
+        f.state.store(RUNNING, .relaxed);
+        return f;
+    }
+
+    // Gives `w` its reactor fiber and its standby reactor.
+    takeReactors :: (core: *Core, w: *Worker) -> bool {
+        w.reactorFiber = newReactor(core, w);
+        if w.reactorFiber == null { return false; }
+        w.standbyReactor = newReactor(core, w);
+        if w.standbyReactor == null {
+            dropReactors(core, w);
+            return false;
+        }
+        return true;
+    }
+
+    dropReactors :: (core: *Core, w: *Worker) {
+        if w.reactorFiber != null {
+            freeStack(core, w.reactorFiber.stack);
+            freeFiber(core, w.reactorFiber);
+            w.reactorFiber = null;
+        }
+        if w.standbyReactor != null {
+            freeStack(core, w.standbyReactor.stack);
+            freeFiber(core, w.standbyReactor);
+            w.standbyReactor = null;
+        }
+    }
+
+    // Reads the clock into the tick of `w`, and formats the Date of `w`
+    // again where the tick reached the next second of the wall clock.
+    stampTick :: (w: *Worker) {
+        now := park.monoNs();
+        w.tickMonoNs = now;
+        if now < w.dateNextNs { return; }
+        real := threaded.clockNow(.real).ns;
+        frac := real % 1_000_000_000;
+        if frac < 0 { frac += 1_000_000_000; }
+        time.formatImfDate((real - frac) / 1_000_000_000, *w.date);
+        w.dateNextNs = now + 1_000_000_000 - frac;
+    }
+
+    // The tick of the worker of the calling thread: the clock of
+    // `time.monoNs` at the last return of a wait of its loop. Null on a
+    // thread that is no worker.
+    tickNs :: () -> ?i64 {
+        w := currentWorker();
+        if w == null { return null; }
+        return w.tickMonoNs;
+    }
+
+    // The Date of the worker of the calling thread: the IMF-fixdate of the
+    // wall clock at the last return of a wait of its loop that began a new
+    // second. It borrows the buffer of the worker, which the next wait of
+    // the loop can write. Null on a thread that is no worker.
+    imfDate :: () -> ?string {
+        w := currentWorker();
+        if w == null { return null; }
+        return string{ ptr = *w.date[0], len = time.IMF_DATE_LEN };
     }
 
     // Runs `f` on the thread of `w` until it parks or returns, then does what
@@ -2827,12 +2980,18 @@ evented :: scope {
         f.home = null;
     }
 
-    // The loop of a thread: runs ready fibers, then waits in the loop of the
-    // thread for a wake, a descriptor or a timer.
-    idleLoop :: (w: *Worker) {
+    // The loop of a thread, on `me`, the reactor fiber of `w`: takes the
+    // events of the last wait, runs ready fibers, then waits in the loop of
+    // the thread for a wake, a descriptor or a timer. Returns where the
+    // loop of a worker past 0 stops, and where a handler parked `me`: then
+    // `me` goes on as a fiber, and the standby reactor runs the loop.
+    idleLoop :: (w: *Worker, me: *Fiber) {
         core := w.core;
-        evs : [MAXEV]event.Event = ---;
         while true {
+            if w.standbyReactor == null { w.standbyReactor = newReactor(core, w); }
+            if !takeEvents(w, me) { return; }
+            if w.refused.len > 0 { fireRefused(w); }
+            fireTimers(w);
             beat(w);
             takeWakes(w);
             drainInbox(w);
@@ -2852,7 +3011,7 @@ evented :: scope {
             }
             n : i64 = 0;
             if busy or timeout == 0 or w.refused.len > 0 {
-                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, 0);
+                n2, e2 := w.loop.wait(.{ ptr = *w.evs[0], len = MAXEV }, 0);
                 if e2 { c.abort(); }
                 n = n2;
             } else {
@@ -2861,36 +3020,51 @@ evented :: scope {
                 if inb := w.inbox { idleInbox(w, inb); } else { w.idle.store(1, .seqCst); }
                 if stealing { core.idleCount.fetchAdd(1, .seqCst); }
                 if hasWork(w) { timeout = 0; }
-                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
+                n2, e2 := w.loop.wait(.{ ptr = *w.evs[0], len = MAXEV }, timeout);
                 if stealing { core.idleCount.fetchSub(1, .seqCst); }
                 if inb := w.inbox { inb.idle.store(0, .relaxed); } else { w.idle.store(0, .relaxed); }
                 if e2 { c.abort(); }
                 n = n2;
             }
-            for i in 0..n {
-                ev := evs[i];
-                if op := ev.op {
-                    if h := op.handler {
-                        h(op, ev.res, ev.flags);
-                        continue;
-                    }
-                    @atomicStore(u32, *op.done, 1, .release);
-                    if op.waiter == null {
-                        wakeOn(w, *op.done, 1);
-                        continue;
-                    }
-                    // A cancel can make the fiber ready before the completion.
-                    g : *Fiber = op.waiter.(*Fiber);
-                    st := g.state.load(.relaxed);
-                    if st == PARKED or st == PARKED_C { unparkLocal(w, g); }
+            w.evAt = 0;
+            w.evCount = n;
+            stampTick(w);
+        }
+    }
+
+    // Takes the events of the last wait of the loop of `w` that no reactor
+    // took yet. A completion handler runs on `me`, the reactor fiber, which
+    // is the current fiber of `w` while the worker holds a standby reactor:
+    // a wait of the handler then parks `me`. False where it did: `me` went
+    // on as a fiber, and the standby reactor takes the events after it.
+    takeEvents :: (w: *Worker, me: *Fiber) -> bool {
+        while w.evAt < w.evCount {
+            ev := w.evs[w.evAt];
+            w.evAt += 1;
+            if op := ev.op {
+                if h := op.handler {
+                    if w.standbyReactor != null { setCurrent(w, me); }
+                    beat(w);
+                    h(op, ev.res, ev.flags);
+                    if w.reactorFiber != me { return false; }
+                    setCurrent(w, null);
                     continue;
                 }
-                if ev.user { continue; }
-                takeFdEvent(w, ev);
+                @atomicStore(u32, *op.done, 1, .release);
+                if op.waiter == null {
+                    wakeOn(w, *op.done, 1);
+                    continue;
+                }
+                // A cancel can make the fiber ready before the completion.
+                g : *Fiber = op.waiter.(*Fiber);
+                st := g.state.load(.relaxed);
+                if st == PARKED or st == PARKED_C { unparkLocal(w, g); }
+                continue;
             }
-            if w.refused.len > 0 { fireRefused(w); }
-            fireTimers(w);
+            if ev.user { continue; }
+            takeFdEvent(w, ev);
         }
+        return true;
     }
 
     // In `.pinned` no thread writes `ready`, `home` or the inject queue.
@@ -3155,6 +3329,11 @@ evented :: scope {
             core.spawnLock.unlock();
             return false;
         };
+        if !takeReactors(core, v) {
+            v.loop.close();
+            core.spawnLock.unlock();
+            return false;
+        }
         if tail != null { tail.next = null; }
         v.ready.store(head, .release);
         holdLists(core, v);
@@ -3165,6 +3344,7 @@ evented :: scope {
             v.inbox = null;
             v.local = false;
             v.ready.store(null, .release);
+            dropReactors(core, v);
             v.loop.close();
             core.spawnLock.unlock();
             return false;
@@ -3366,7 +3546,8 @@ evented :: scope {
         }
         setWorker(w);
         trace.swap(*w.idleRing);
-        idleLoop(w);
+        bootContext(*w.idleCtx, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
         inline if @host.os == .linux { w.loop.stop(); }
         return null;
     }
