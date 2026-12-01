@@ -1,0 +1,205 @@
+// iOS-only: a chat composer, in fluent on a UIKitPlatform in Metal mode.
+// "Dictate" dictates what the user says into the composer's editor, and
+// "Stop" stops the microphone: the last words land as the recognizer gives
+// its final text. "Send" ends a dictation at once and sends what the
+// composer holds. The bundle states why the app hears the microphone and
+// recognizes speech, which the system shows as it asks.
+//
+// Build + run:
+//   sx build --target ios-sim examples/platform/a-uikit-app-dictates-a-message-into-its-composer.sx \
+//     -o /tmp/SxDictate --bundle /tmp/SxDictate.app \
+//     --bundle-id co.swipelab.sxdictate
+//   codesign --force --sign - --timestamp=none /tmp/SxDictate.app
+//   xcrun simctl install booted /tmp/SxDictate.app
+//   xcrun simctl launch --terminate-running-process booted co.swipelab.sxdictate
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/build.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+@framework "OpenGLES";
+
+HOST_FACE :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+STAGE_DIR :: ".sx-tmp/uikit-dictate";
+STAGE_FACE :: ".sx-tmp/uikit-dictate/Arial.ttf";
+BUNDLE_FACE :: "assets/Arial.ttf";
+
+// A host without the face builds an app without one; the runtime answers
+// that with a non-zero exit.
+configure :: () {
+    opts := @buildOptions();
+    opts.microphoneUsage = "The composer hears what you say to write it.";
+    opts.speechRecognitionUsage = "The composer turns what you say into text.";
+    opts.addAssetDir(STAGE_DIR, "assets");
+    if !(fs.exists(HOST_FACE) catch false) { return; }
+    fs.createDirAll(STAGE_DIR) catch { return; };
+    fs.copyFile(HOST_FACE, STAGE_FACE) catch {};
+}
+@run configure();
+
+FONT_SIZE :: 17.0;
+
+// The messages sent, the composer's session, whether a dictation goes, and
+// what the latest one that did not end `done` says.
+Chat :: struct {
+    sent: List(string);
+    draft: *fluent.TextInputSession;
+    dictating: bool = false;
+    notice: ?string = null;
+
+    send :: (self: *Chat) {
+        gPlat.cancelDictation();
+        text := self.draft.committedText();
+        if text.len == 0 { return; }
+        self.sent.append(self.sent.allocator.clone(text));
+        self.draft.select(0, text.len);
+        self.draft.deleteBackward();
+    }
+
+    ended :: (self: *Chat, how: DictationEnd) {
+        self.dictating = false;
+        if n := self.notice { self.sent.allocator.free(n); }
+        self.notice = match how {
+            case .done: null;
+            case .denied: self.sent.allocator.clone("Dictation needs the microphone and speech recognition.");
+            case .unavailable: self.sent.allocator.clone("Dictation is not available now.");
+            case .failed: |reason| self.sent.allocator.clone(reason);
+        };
+    }
+}
+
+gPlat     : *UIKitPlatform = null;
+gGpu      : *MetalGPU      = null;
+gRenderer : *UIRenderer    = null;
+gGlyphs   : *GlyphCache    = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gChat     : *Chat = null;
+
+button :: (title: string, onTap: Closure()) -> fluent.View {
+    v : fluent.View = fluent.tappable(fluent.place(fluent.Label{ text = title },
+        fluent.Mod{ bg = fluent.palette().surface, corner = 8.0, padding = fluent.EdgeInsets.symmetric(12.0, 8.0) }), onTap);
+    v
+}
+
+build :: () -> fluent.View {
+    insets := context.fluentSafeInsets;
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = fluent.palette().background };
+        fluent.place(fluent.vstack(12.0) {
+            for message in gChat.sent.items { fluent.Label{ text = message }; }
+            if n := gChat.notice { fluent.Label{ text = n }; }
+            fluent.place(fluent.textEditor(gChat.draft, placeholder = "Message", maxLines = 6),
+                fluent.Mod{ bg = fluent.palette().surface, corner = 8.0, padding = fluent.EdgeInsets.all(8.0) });
+            fluent.hstack(12.0) {
+                if gChat.dictating {
+                    button("Stop", mem.closure(|| { gPlat.stopDictation(); }));
+                } else {
+                    button("Dictate", mem.closure(|| {
+                        gChat.dictating = true;
+                        gPlat.dictate(gChat.draft);
+                    }));
+                }
+                button("Send", mem.closure(|| { gChat.send(); }));
+            };
+        }, fluent.Mod{ padding = fluent.EdgeInsets{ top = insets.top + 16.0, left = 16.0, bottom = 16.0, right = 16.0 } });
+    };
+    v
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+
+    // The layer is created during the scene connect, which fires after
+    // main() has returned into UIApplicationMain.
+    if gGpu.layer == null {
+        glLayer := gPlat.glLayer;
+        if glLayer == null { return; }
+        if !gGpu.init(glLayer, gPlat.pixelW, gPlat.pixelH) { return; }
+        gGlyphs.setDpiScale(fc.dpiScale);
+        gRenderer.dpiScale = fc.dpiScale;
+    }
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    // The session already applied the edits it reports, so its own arms
+    // stop here; the intake would apply them a second time.
+    for e in gPlat.pollEvents() {
+        match e {
+            case .input: |ie| {
+                match ie {
+                    case .text: |_| {}
+                    case .composition: |_| {}
+                    case .deleteBackward: |_| {}
+                    else: { gRoot.queue.push(ie); }
+                }
+            }
+            case .appearance: |appearance| { gRoot.appearance = appearance; }
+            case .dictationEnded: |how| { gChat.ended(how); }
+            else: {}
+        }
+    }
+    if gPlat.inBackground { return; }
+
+    backdrop := fluent.Theme{}.of(gRoot.appearance).background;
+    bg : ClearColor = .{ r = backdrop.rf(), g = backdrop.gf(), b = backdrop.bf(), a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gPlat.sampleKeyboard();
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame(time.monoNs());
+    }
+
+    if traits := gRoot.focus.keyboard() { gPlat.showKeyboard(traits); } else { gPlat.hideKeyboard(); }
+    gPlat.focusSession(gRoot.focus.session());
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId);
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    plat := mem.make(context.allocator, UIKitPlatform{ gpuMode = .metal });
+    if !plat.init("Sx Dictate", 0, 0) { return 1; }
+    gPlat = plat;
+    draft := mem.make(context.allocator, fluent.TextInputSession.init(*plat.imeQueue));
+    gChat = mem.make(context.allocator, Chat{ sent = .{ allocator = context.allocator }, draft = draft });
+
+    gGpu = mem.make(context.allocator, MetalGPU{});
+    if !gGpu.init(null, 0, 0) { return 1; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu.(GPU);
+    gRenderer.init();
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu.(GPU);
+    gGlyphs.init();
+    if !gGlyphs.addFace(BUNDLE_FACE, "Arial") { return 1; }
+    fluent.setGlobalFont(gGlyphs);
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gRoot.clipboard = plat.(fluent.Clipboard);
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    uikitAppRun(plat, frame);
+    plat.shutdown();
+    0
+}

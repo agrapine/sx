@@ -44,6 +44,18 @@
 // it, lets go of its tap, its drag and its pan, and drags it with every move
 // until the up. One that lifts inside the slop before it holds taps it.
 //
+// A mouse whose primary button goes down over a drag region lifts it once it
+// leaves the slop, before a pan region or a scroll region takes it. A touch or
+// a pen that goes down over one and holds still for `LONG_PRESS_NS`, where no
+// context region opens, lifts it. A pointer that lifts a drag region lets go
+// of its tap, its drag, its pan and its selection, and carries the region
+// until the up: a copy of the view follows it over the tree, and the top drop
+// region under it is targeted. The up hands what the drag region carries, as
+// the CURRENT snapshot declares it, to the top drop region there. A cancel,
+// or a frame that no longer declares the drag region, drops nothing. A drag
+// from another app that the host reports targets the top drop region under
+// it in the same way, and its drop reaches the top drop region at its point.
+//
 // A region serves one pointer at a time. A pointer that goes down and makes
 // no pinch takes no hit, scroll or pan region where another pointer holds
 // one under it: the top hit region, the top scroll region, or a pan region
@@ -159,7 +171,9 @@ HitTarget :: struct {
 // for good. `at` is where the pointer is. `selector` is the select region
 // under its down point: `holdable` while a long press may still hold it, and
 // `selecting` once the pointer presses or holds it, `selectMoved` once that
-// drag left the slop.
+// drag left the slop. `source` is the drag region under its down point while
+// the pointer may still lift it, by a long press while `liftable`, and
+// `carry` the drag region it lifted.
 private PointerSequence :: struct {
     pointer: PointerId = .{ value = 0 };
     element: ?u64 = null;
@@ -172,6 +186,9 @@ private PointerSequence :: struct {
     holdable: bool = false;
     selecting: bool = false;
     selectMoved: bool = false;
+    source: ?u64 = null;
+    liftable: bool = false;
+    carry: ?u64 = null;
     downNs: i64 = 0;
     down: Point = .{ x = 0.0, y = 0.0 };
     at: Point = .{ x = 0.0, y = 0.0 };
@@ -252,6 +269,8 @@ Router :: struct {
     under: ?u64 = null;
     // The pinch region a host's own pinch reaches until it ends.
     hostPinch: ?u64 = null;
+    // Where a drag from another app is over the root.
+    outside: ?Point = null;
     clicks: ?ClickRun = null;
 
     init :: (gpa: Allocator) -> Router => .{ sequences = .{ allocator = gpa }, pinches = .{ allocator = gpa } };
@@ -274,8 +293,16 @@ Router :: struct {
                     s.selecting = false;
                 }
             }
-            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable and !s.contextable and s.selector == null;
-            if pn := s.pan {
+            if sr := s.source {
+                if !Router.declaresDrag(snap, sr) {
+                    s.source = null;
+                    s.liftable = false;
+                }
+            }
+            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable and !s.contextable and s.selector == null and s.source == null;
+            if cr := s.carry {
+                gone = !Router.declaresDrag(snap, cr);
+            } else if pn := s.pan {
                 gone = !Router.declaresPan(snap, pn);
             } else if s.dragging {
                 gone = s.scroller == null;
@@ -321,6 +348,13 @@ Router :: struct {
 
     declaresSelect :: (snap: *CommittedUiSnapshot, id: u64) -> bool {
         for r in snap.selectList {
+            if r.id == id then return true
+        }
+        false
+    }
+
+    declaresDrag :: (snap: *CommittedUiSnapshot, id: u64) -> bool {
+        for r in snap.dragList {
             if r.id == id then return true
         }
         false
@@ -375,6 +409,127 @@ Router :: struct {
             i -= 1;
         }
         null
+    }
+
+    // The top drag region at a point.
+    dragTop :: (self: *Router, p: Point) -> ?*DragRegion {
+        i := self.snap.dragList.len - 1;
+        while i >= 0 {
+            r: *DragRegion = *self.snap.dragList.items[i];
+            if r.frame.contains(p) { return r; }
+            i -= 1;
+        }
+        null
+    }
+
+    // The top drop region at a point.
+    dropTop :: (self: *Router, p: Point) -> ?*DropRegion {
+        if self.snap == null then return null;
+        i := self.snap.dropList.len - 1;
+        while i >= 0 {
+            r: *DropRegion = *self.snap.dropList.items[i];
+            if r.frame.contains(p) { return r; }
+            i -= 1;
+        }
+        null
+    }
+
+    // Whether a pointer may lift, or carries, the drag region `id`.
+    dragHeld :: (self: *Router, id: u64) -> bool {
+        for s in self.sequences {
+            if sr := s.source { if sr == id then return true }
+            if cr := s.carry { if cr == id then return true }
+        }
+        false
+    }
+
+    // Where the view a pointer carries draws: the frame its drag region `id`
+    // declared in the committed frame, moved with the pointer from its down
+    // point. Null where no pointer carries it.
+    lifted :: (self: *Router, id: u64) -> ?Frame {
+        if self.snap == null then return null;
+        for s in self.sequences {
+            cr := s.carry ?? continue;
+            if cr != id then continue;
+            for r in self.snap.dragList {
+                if r.id == id { return r.frame.moved(s.at.sub(s.down)); }
+            }
+        }
+        null
+    }
+
+    // Whether a drag, a pointer's or another app's, is over the drop region
+    // `id`, as the top drop region there.
+    targeted :: (self: *Router, id: u64) -> bool {
+        for s in self.sequences {
+            if s.carry == null then continue;
+            if t := self.dropTop(s.at) { if t.id == id then return true }
+        }
+        if p := self.outside {
+            if t := self.dropTop(p) { return t.id == id; }
+        }
+        false
+    }
+
+    // The pointer lifts the drag region it may lift: it lets go of its tap,
+    // its drag, its pan and its selection.
+    lift :: (self: *Router, s: *PointerSequence, timeNs: i64) {
+        if s.dragging {
+            self.scroll(s.scroller?!, .cancel, Point.zero(), timeNs);
+            s.dragging = false;
+        }
+        if pn := s.pan {
+            self.pan(pn, .cancelled, s.last.sub(s.down), Point.zero(), timeNs);
+            s.pan = null;
+        }
+        if s.selecting {
+            self.select(s.selector?!, .cancel, s.at, s.pointer, 1, false, timeNs);
+            s.selecting = false;
+        }
+        s.carry = s.source;
+        s.source = null;
+        s.liftable = false;
+        s.element = null;
+        s.inside = false;
+        s.scroller = null;
+        s.pannable = false;
+        s.contextable = false;
+        s.selector = null;
+        s.holdable = false;
+    }
+
+    // Hands `items` to the top drop region at `at` in the CURRENT snapshot.
+    deliver :: (self: *Router, at: Point, items: []DropItem) {
+        t := self.dropTop(at) ?? return;
+        d := Drop{ at = at, items = items };
+        t.onDrop(*d);
+    }
+
+    // The pointer that carries the drag region `id` lets go at `at`.
+    land :: (self: *Router, id: u64, at: Point) {
+        for r in self.snap.dragList {
+            if r.id == id {
+                self.deliver(at, r.items);
+                return;
+            }
+        }
+    }
+
+    // A drag from another app moves over the root to `at`.
+    outsideOver :: (self: *Router, at: Point) {
+        self.outside = at;
+    }
+
+    // The drag from another app left the root without a drop.
+    outsideExit :: (self: *Router) {
+        self.outside = null;
+    }
+
+    // A drag from another app drops at its point.
+    outsideDrop :: (self: *Router, d: Drop) {
+        self.outside = null;
+        if self.snap == null then return;
+        self.deliver(d.at, d.items);
     }
 
     // The top select region at a point, unless a hit or a pan region
@@ -435,9 +590,15 @@ Router :: struct {
                     s.scroller = null;
                     s.pannable = false;
                     s.holdable = false;
+                    s.source = null;
+                    s.liftable = false;
                     r.onContext(s.down);
                     continue;
                 }
+            }
+            if s.liftable {
+                self.lift(s, nowNs);
+                continue;
             }
             if s.holdable {
                 s.holdable = false;
@@ -726,7 +887,14 @@ Router :: struct {
                 contextable := p.kind != .mouse and self.contextAt(p.position) != null;
                 selector : ?u64 = null;
                 if p.kind != .mouse or p.button == .primary { selector = self.selectAt(p.position); }
-                if element == null and scroller == null and !pannable and !pinchable and !contextable and selector == null then return;
+                source : ?u64 = null;
+                if p.kind != .mouse or p.button == .primary {
+                    if r := self.dragTop(p.position) {
+                        if !self.dragHeld(r.id) { source = r.id; }
+                    }
+                }
+                if p.kind == .mouse and source != null { selector = null; }
+                if element == null and scroller == null and !pannable and !pinchable and !contextable and selector == null and source == null then return;
                 self.drop(p.pointer, p.header.timeNs);
                 if pinchable {
                     if pair := self.pinchPair(p.position) {
@@ -741,6 +909,7 @@ Router :: struct {
                     pannable = false;
                     contextable = false;
                     selector = null;
+                    source = null;
                 }
                 pressing := p.kind == .mouse and selector != null;
                 if pressing {
@@ -757,6 +926,8 @@ Router :: struct {
                     selector = selector,
                     holdable = p.kind != .mouse and selector != null,
                     selecting = pressing,
+                    source = source,
+                    liftable = p.kind != .mouse and source != null,
                     downNs = p.header.timeNs,
                     down = p.position,
                     at = p.position,
@@ -780,9 +951,14 @@ Router :: struct {
                 i := self.find(p.pointer) ?? return;
                 s: *PointerSequence = *self.sequences.items[i];
                 s.at = p.position;
+                if s.carry != null then return;
                 if p.position.distance(s.down) > DRAG_SLOP {
                     s.contextable = false;
                     s.holdable = false;
+                    if s.liftable {
+                        s.liftable = false;
+                        s.source = null;
+                    }
                 }
                 if s.selecting {
                     if !s.selectMoved {
@@ -804,6 +980,10 @@ Router :: struct {
                 if pn := s.pan {
                     s.track(p.position, p.header.timeNs);
                     self.pan(pn, .changed, p.position.sub(s.down), s.velocity, p.header.timeNs);
+                    return;
+                }
+                if s.source != null and p.position.distance(s.down) > DRAG_SLOP {
+                    self.lift(s, p.header.timeNs);
                     return;
                 }
                 if s.pannable and p.position.distance(s.down) > DRAG_SLOP {
@@ -839,6 +1019,10 @@ Router :: struct {
                 i := self.find(p.pointer) ?? return;
                 s := self.sequences.items[i];
                 self.sequences.swapRemove(i);
+                if cr := s.carry {
+                    self.land(cr, p.position);
+                    return;
+                }
                 if s.dragging {
                     self.scroll(s.scroller?!, .dragEnd, p.position.sub(s.last), p.header.timeNs);
                     return;
@@ -894,6 +1078,20 @@ Router :: struct {
 isPressed :: (id: ElementId) -> bool {
     if context.fluentInput == null then return false;
     context.fluentInput.pressed(id.value)
+}
+
+// Whether a drag a pointer carries, or a drag from another app, is over the
+// drop region `id` as the top one there. With no router in context nothing
+// is targeted.
+isDropTargeted :: (id: ElementId) -> bool {
+    if context.fluentInput == null then return false;
+    context.fluentInput.targeted(id.value)
+}
+
+// Whether a pointer carries the drag region `id`.
+isDragged :: (id: ElementId) -> bool {
+    if context.fluentInput == null then return false;
+    context.fluentInput.lifted(id.value) != null
 }
 
 // The hover state a build reads to style an element by whether the pointer is
