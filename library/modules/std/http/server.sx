@@ -9,6 +9,7 @@
 @import "modules/std/time.sx";
 @import "modules/std/fs.sx";
 @import "modules/std/io.sx";
+private evm :: @import "modules/std/evented.sx";
 
 @import "modules/std/http/wire.sx";
 @import "modules/std/http/h2.sx";
@@ -416,13 +417,53 @@ private DlEntry :: struct {
     gen: i64 = 0;
 }
 
+// A watch of the worker loop for the connection in `slot`, or for the
+// listener. `op` is first: a handler takes its `*RingOp` as the `*ConnOp`.
+private ConnOp :: struct {
+    op: event.RingOp = .{};
+    srv: *Server = null;
+    slot: i64 = -1;
+}
+
+private onConnRead :: (op: *event.RingOp, res: i32, flags: u32) {
+    o := op.(*void).(*ConnOp);
+    o.srv.connReadReady(o.slot, res, flags);
+}
+
+private onConnWrite :: (op: *event.RingOp, res: i32, flags: u32) {
+    o := op.(*void).(*ConnOp);
+    o.srv.connWriteReady(o.slot, res);
+}
+
+private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
+    o := op.(*void).(*ConnOp);
+    o.srv.listenReady(res, flags);
+}
+
 private Conn :: struct {
     fd: i32 = -1;
     state: u8 = 0;
     // O(1) slot recycling: singly-linked free list threaded through
     // the slots (Server.freeHead → nextFree → … → -1). A slot is ON the
-    // list iff state == CONN_FREE.
+    // list iff state == CONN_FREE and it is not `draining`.
     nextFree: i64 = -1;
+    // Under a worker loop (`Server.core`): the read watch and the write
+    // watch of the connection. `watching`: the read watch is on.
+    // `readPaused`: the server takes no read event. `readPending`: bytes
+    // arrived that no read took until EAGAIN. `redrive`: the slot is on the
+    // list of `Server.redriveHead`. `rdLive`, `writeInFlight`: an event of
+    // the op follows. `draining`: the slot closed, and it is free once
+    // the last event of each op came.
+    rop: ConnOp = .{};
+    wop: ConnOp = .{};
+    watching: bool = false;
+    readPaused: bool = false;
+    readPending: bool = false;
+    redrive: bool = false;
+    redriveNext: i64 = -1;
+    rdLive: bool = false;
+    writeInFlight: bool = false;
+    draining: bool = false;
     // deadline value of this conn's live heap entry (0 = none).
     // Kept so a deadline EXTENSION doesn't push a second entry — the live
     // (earlier) entry re-arms itself from the current deadline when it
@@ -971,7 +1012,7 @@ private bodyFiberRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
             // A stalled pump parked the read watch; the sticky self-wake
             // fires resumeBodyPumps on the next tick, exactly like the
             // pool path's worker wake.
-            if wake { ch.lp.wake(); }
+            if wake { job.srv.wakeLoop(); }
             return n;
         }
         fa := ch.fault;
@@ -1284,6 +1325,16 @@ Server :: struct {
     cfg: Config;
     loop: event.Loop;
     lfd: i32 = -1;
+    // The core of the worker loop that watches the descriptors while `run`
+    // runs on one of its workers, or null where `run` waits on `loop`.
+    core: ?*evm.evented.Core = null;
+    lop: ConnOp = .{};
+    lopWatching: bool = false;
+    lopLive: bool = false;
+    // The closed slots that wait for the last event of a watch, and the
+    // slots whose read step runs again (`Conn.redrive`).
+    drainingN: i64 = 0;
+    redriveHead: i64 = -1;
     conns: [*]Conn = null;
     ownAlloc: Allocator;
     // The handler's third argument is `ctx`, an opaque word the app
@@ -1730,20 +1781,190 @@ Server :: struct {
     // pop the free-list head — O(1), no scan. -1 = at maxConn.
     // ── readiness interest of a connection ──────────────────────────
 
+    // Under a worker loop the read watch stays on from the first `readOn`
+    // until `readDrop`. `readOff` pauses the read events, and `readOn` runs
+    // the read step again where bytes arrived during the pause: an
+    // edge-triggered watch reports no bytes that arrived before.
     readOn :: (self: *Server, slot: i64) -> !event.Error {
-        try self.loop.addRead(self.conns[slot].fd, slot);
+        c: *Conn = *self.conns[slot];
+        if core := self.core {
+            if !c.watching {
+                c.rop.srv = self;
+                c.rop.slot = slot;
+                c.rop.op.handler = onConnRead;
+                c.readPaused = false;
+                c.readPending = false;
+                if !evm.evented.watchReady(core, c.fd, *c.rop.op) { raise .Register; }
+                c.watching = true;
+                return;
+            }
+            c.readPaused = false;
+            if c.readPending and !c.redrive {
+                c.redrive = true;
+                c.redriveNext = self.redriveHead;
+                self.redriveHead = slot;
+            }
+            return;
+        }
+        try self.loop.addRead(c.fd, slot);
     }
 
     readOff :: (self: *Server, slot: i64) {
+        if self.core != null {
+            self.conns[slot].readPaused = true;
+            return;
+        }
         self.loop.delRead(self.conns[slot].fd);
     }
 
+    // Ends the read interest of the connection in `slot` for good: its
+    // descriptor closes or goes to another owner. Under a worker loop this
+    // ends the write watch too.
+    readDrop :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if core := self.core {
+            if c.writeInFlight { c.writeInFlight = evm.evented.unwatchWriteOnce(core, c.fd, *c.wop.op); }
+            if c.watching {
+                c.watching = false;
+                c.rdLive = evm.evented.unwatchReady(core, c.fd, *c.rop.op);
+            }
+            c.readPaused = true;
+            c.readPending = false;
+            return;
+        }
+        self.loop.delRead(c.fd);
+    }
+
+    // Under a worker loop the write watch gives one event. While the
+    // server keeps `writeArmed`, the handler of that event arms it again.
+    // An armed watch, or the cancel of one whose event follows, takes no
+    // second arm: the handler of its event arms it.
     writeOn :: (self: *Server, slot: i64) -> !event.Error {
-        try self.loop.addWrite(self.conns[slot].fd, slot);
+        c: *Conn = *self.conns[slot];
+        if core := self.core {
+            if c.writeInFlight { return; }
+            c.wop.srv = self;
+            c.wop.slot = slot;
+            c.wop.op.handler = onConnWrite;
+            if !evm.evented.watchWriteOnce(core, c.fd, *c.wop.op) { raise .Register; }
+            c.writeInFlight = true;
+            return;
+        }
+        try self.loop.addWrite(c.fd, slot);
     }
 
     writeOff :: (self: *Server, slot: i64) {
-        self.loop.delWrite(self.conns[slot].fd);
+        c: *Conn = *self.conns[slot];
+        if core := self.core {
+            if c.writeInFlight { c.writeInFlight = evm.evented.unwatchWriteOnce(core, c.fd, *c.wop.op); }
+            return;
+        }
+        self.loop.delWrite(c.fd);
+    }
+
+    wakeLoop :: (self: *Server) {
+        if self.core != null {
+            io.wakeWord(*self.loopWord);
+            return;
+        }
+        self.loop.wake();
+    }
+
+    connReadReady :: (self: *Server, slot: i64, res: i32, flags: u32) {
+        c: *Conn = *self.conns[slot];
+        if (flags & event.READY_MORE) == 0 {
+            if !c.watching {
+                c.rdLive = false;
+                self.settleDrain(slot);
+                return;
+            }
+            // The loop ended a watch that the server did not end.
+            c.watching = false;
+            core := self.core?!;
+            if res <= 0 or (res & event.READY_ERR) != 0 or !evm.evented.watchReady(core, c.fd, *c.rop.op) {
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                self.redriveAll();
+                return;
+            }
+            c.watching = true;
+        }
+        if !c.watching or (res & (event.READY_IN | event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) == 0 { return; }
+        c.readPending = true;
+        if c.readPaused { return; }
+        self.dispatchReady(slot, true, false, (res & (event.READY_HUP | event.READY_RDHUP | event.READY_ERR)) != 0);
+        self.redriveAll();
+    }
+
+    // The event of the write watch of the connection in `slot`: readiness,
+    // or the cancel of `writeOff` (a negative `res`).
+    connWriteReady :: (self: *Server, slot: i64, res: i32) {
+        c: *Conn = *self.conns[slot];
+        c.writeInFlight = false;
+        if c.state == CONN_FREE or !c.watching {
+            self.settleDrain(slot);
+            return;
+        }
+        if res >= 0 {
+            self.dispatchReady(slot, false, true, (res & (event.READY_HUP | event.READY_ERR)) != 0);
+        }
+        if c.state != CONN_FREE and c.watching and c.writeArmed and !c.writeInFlight {
+            awe := false;
+            self.writeOn(slot) catch { awe = true; };
+            if awe {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+            }
+        }
+        self.redriveAll();
+    }
+
+    // A closed slot whose ops gave their last events goes back to the free
+    // list.
+    settleDrain :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if !c.draining or c.rdLive or c.writeInFlight { return; }
+        c.draining = false;
+        self.drainingN -= 1;
+        c.nextFree = self.freeHead;
+        self.freeHead = slot;
+        if self.drainingN == 0 { io.wakeWord(*self.loopWord); }
+    }
+
+    // Runs the read step of each connection whose read events came back
+    // while bytes waited.
+    redriveAll :: (self: *Server) {
+        while self.redriveHead >= 0 {
+            slot := self.redriveHead;
+            c: *Conn = *self.conns[slot];
+            self.redriveHead = c.redriveNext;
+            c.redriveNext = -1;
+            c.redrive = false;
+            if c.state != CONN_FREE and c.watching and !c.readPaused and c.readPending {
+                self.dispatchReady(slot, true, false, false);
+            }
+        }
+    }
+
+    listenReady :: (self: *Server, res: i32, flags: u32) {
+        if (flags & event.READY_MORE) == 0 {
+            if !self.lopWatching {
+                self.lopLive = false;
+                io.wakeWord(*self.loopWord);
+                return;
+            }
+            // The loop ended a watch that the server did not end.
+            if !evm.evented.watchReady(self.core?!, self.lfd, *self.lop.op) {
+                self.lopWatching = false;
+                self.emit(EventKind.LISTEN_ERROR, -1, 0);
+                self.stopping.store(true, .release);
+                io.wakeWord(*self.loopWord);
+                return;
+            }
+        }
+        if !self.lopWatching or self.lfdRemoved { return; }
+        self.acceptReady();
+        self.redriveAll();
     }
 
     freeSlot :: (self: *Server) -> i64 {
@@ -1829,7 +2050,7 @@ Server :: struct {
         conn.switched = null;
         if conn.fd >= 0 {
             if conn.state != CONN_H2 {
-                self.readOff(slot);
+                self.readDrop(slot);
                 if conn.writeArmed { self.writeOff(slot); }
             }
             c.close(conn.fd);
@@ -1860,9 +2081,16 @@ Server :: struct {
         conn.gen += 1;   // also invalidates every heap entry for this slot
         conn.hqDeadline = 0;
         if wasActive {
-            conn.nextFree = self.freeHead;
-            self.freeHead = slot;
+            if conn.rdLive or conn.writeInFlight {
+                conn.draining = true;
+                self.drainingN += 1;
+            } else {
+                conn.nextFree = self.freeHead;
+                self.freeHead = slot;
+            }
         }
+        conn.readPaused = false;
+        conn.readPending = false;
         conn.handlerDeadline = 0;
         conn.headReq = false;
         conn.readLen = 0;
@@ -2030,7 +2258,7 @@ Server :: struct {
     // its own, with the bytes it read so far.
     startH2 :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
-        self.readOff(slot);
+        self.readDrop(slot);
         if c.writeArmed {
             self.writeOff(slot);
             c.writeArmed = false;
@@ -2208,7 +2436,7 @@ Server :: struct {
     stop :: (self: *Server) {
         self.stopping.store(true, .release);
         // Break the wait of run() so it observes the flag.
-        if self.cfg.fibers { io.wakeWord(*self.loopWord); }
+        if self.cfg.fibers or self.core != null { io.wakeWord(*self.loopWord); }
         self.loop.wake();
     }
 
@@ -2222,7 +2450,14 @@ Server :: struct {
         if self.stopBegun { return; }
         self.stopBegun = true;
         if !self.lfdRemoved and self.lfd >= 0 {
-            self.loop.delRead(self.lfd);
+            if core := self.core {
+                if self.lopWatching {
+                    self.lopWatching = false;
+                    self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
+                }
+            } else {
+                self.loop.delRead(self.lfd);
+            }
             c.close(self.lfd);
             self.lfd = -1;
             self.lfdRemoved = true;
@@ -2270,6 +2505,11 @@ Server :: struct {
     // cleanly; it does NOT call close() (the caller owns teardown, so a
     // fresh Server can be init'd and run() again in the same process).
     run :: (self: *Server) {
+        if self.cfg.fibers and self.ps == null {
+            if core := evm.evented.activeCore() {
+                if self.runOnWorker(core) { return; }
+            }
+        }
         // a persistent tick()/wait() failure must not become a silent
         // hot spin. Count CONSECUTIVE failures, surface each through the
         // observability hook (LISTEN_ERROR, detail = the count), back off
@@ -2309,6 +2549,60 @@ Server :: struct {
         return;
     }
 
+    // `run` on the loop of the calling worker of `core`. The worker runs
+    // the handlers of the watches of the listener and of each connection,
+    // and this task evicts the connections past their deadlines and
+    // finalizes the handler tasks. False where the loop refuses the
+    // listener.
+    runOnWorker :: (self: *Server, core: *evm.evented.Core) -> bool {
+        self.lop.srv = self;
+        self.lop.op.handler = onListenReady;
+        if !evm.evented.watchReady(core, self.lfd, *self.lop.op) { return false; }
+        self.core = core;
+        self.lopWatching = true;
+        self.loop.delRead(self.lfd);
+        self.loop.flush() catch {};
+        while !self.stopping.load(.acquire) { self.driveWorker(1000); }
+        self.beginStop();
+        drainDeadline := event.deadlineIn(self.cfg.shutdownTimeoutMs);
+        while self.inFlight() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
+        i : i64 = 0;
+        while i < self.cfg.maxConn {
+            if self.conns[i].state != CONN_FREE { self.connClose(i); }
+            i += 1;
+        }
+        self.fiberTasks.cancel();
+        // `close` frees the ops that the last events of the watches name.
+        while self.drainingN > 0 or self.lopLive { self.driveWorker(50); }
+        self.core = null;
+        return true;
+    }
+
+    // One turn of `runOnWorker`: a wait of at most `maxWaitMs`, and less
+    // until the nearest deadline, for a wake of `loopWord`. Then the
+    // evictions, the body and stream pumps that a task woke, and the
+    // handler tasks that ended.
+    driveWorker :: (self: *Server, maxWaitMs: i64) {
+        seen := @atomicLoad(u32, *self.loopWord, .acquire);
+        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead < 0 and (!self.stopping.load(.acquire) or self.stopBegun) {
+            waitMs := maxWaitMs;
+            if self.dheapLen > 0 {
+                left := event.remainingMs(self.dheap[0].deadline);
+                if left < waitMs { waitMs = left; }
+            }
+            if waitMs > 0 {
+                // A cancel of the task of `run` stops the server.
+                context.io.futexWait(*self.loopWord, seen, io.untilNs(time.monoNs() + waitMs * 1000000)) catch { self.stopping.store(true, .release); };
+            }
+        }
+        self.sweepDeadlines();
+        self.resumeBodyPumps();
+        self.resumeStreamPumps();
+        self.finalizeFibers();
+        self.finalizeH2();
+        self.redriveAll();
+    }
+
     // ── accept ───────────────────────────────────────────────────────
 
     acceptReady :: (self: *Server) {
@@ -2335,14 +2629,14 @@ Server :: struct {
                 if socket.setsockopt(fd, socket.IPPROTO_TCP, socket.TCP_NODELAY, *one, 4) != 0 {
                     c.close(fd);
                     self.emit(EventKind.ACCEPT_FAULT, -1, 0);
-                    return;
+                    continue;
                 }
             }
             slot := self.freeSlot();
             if slot < 0 {                                // at maxConn: shed
                 c.close(fd);
                 self.emit(EventKind.ACCEPT_FAULT, -1, 0);
-                return;
+                continue;
             }
             c: *Conn = *self.conns[slot];
             if c.readBuf == null {
@@ -2416,7 +2710,10 @@ Server :: struct {
             self.writeOff(slot);
             c.writeArmed = false;
         }
-        if step == TlsStep.WantRead { return; }   // read watch stays armed
+        if step == TlsStep.WantRead {             // read watch stays armed
+            c.readPending = false;
+            return;
+        }
         if step == TlsStep.Done {
             if self.cfg.fibers {
                 if proto := c.tls.alpn() {
@@ -2850,6 +3147,7 @@ Server :: struct {
                 raise socket.Error.WouldBlock;
             }
             if step == TlsStep.WantRead {
+                c.readPending = false;
                 self.tlsRdWantClear(slot);
                 raise socket.Error.WouldBlock;
             }
@@ -2857,7 +3155,10 @@ Server :: struct {
             raise socket.Error.Closed;                      // Closed (close_notify) / Fatal → drop
         }
         nq, re := socket.readNb(c.fd, buf, cap);
-        if re == .WouldBlock { raise socket.Error.WouldBlock; }
+        if re == .WouldBlock {
+            c.readPending = false;
+            raise socket.Error.WouldBlock;
+        }
         if re { raise socket.Error.Closed; }                // Closed / Fault → drop
         return nq;
     }
@@ -4039,7 +4340,7 @@ Server :: struct {
             if step.status == .pending {
                 // Re-enter on the next loop turn, not recursively in this
                 // writable drain. This bounds cooperative work per tick.
-                self.loop.wake();
+                self.wakeLoop();
                 return 0;
             }
             if step.status == .data { produced = step.produced; }
@@ -4199,7 +4500,7 @@ Server :: struct {
         sw := c.switched?!;
         c.switched = null;
         self.tlsWantDrop(slot);
-        self.readOff(slot);
+        self.readDrop(slot);
         link : Link = .{ fd = c.fd, tls = c.tls, pending = string{ ptr = c.readBuf, len = c.readLen } };
         c.fd = -1;
         c.tls = null;
@@ -4252,7 +4553,10 @@ Server :: struct {
         scratch : [4096]u8 = ---;
         while true {
             nq, re := socket.readNb(c.fd, *scratch[0], 4096);
-            if re == .WouldBlock { return; }   // the socket is drained
+            if re == .WouldBlock {             // the socket is drained
+                c.readPending = false;
+                return;
+            }
             if re {                                 // EOF / reset: done
                 self.connClose(slot);
                 return;
