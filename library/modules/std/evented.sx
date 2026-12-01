@@ -2324,6 +2324,190 @@ evented :: scope {
             c.memcpy(*v, *b.raw[at], 4);
             return v;
         }
+
+        // --- Tier-1 ring primitives ---------------------------------------------
+        // A std protocol server on a fiber of a `.pinned` worker on io_uring
+        // submits operations on the ring of its worker with a RingOp whose
+        // `handler` is set. That worker calls the handler on its own thread
+        // once for each completion, with the result and the flags of the
+        // completion. The RingOp and the memory of the operation stay in place
+        // until its last completion: one with no IORING_CQE_F_MORE. Each
+        // function gives false where the caller is no fiber of a `.pinned`
+        // worker on io_uring.
+
+        tierWorker :: (core: *Core) -> ?*Worker {
+            if core.mode != .pinned or currentFiber(core) == null { return null; }
+            w := currentWorker();
+            if w.loop.ring == null { return null; }
+            return w;
+        }
+
+        // A ring of `count` receive buffers of `size` bytes that the kernel
+        // picks from for a receive of the buffer group `group` (PBUF_RING,
+        // Linux 5.19). Only the worker that set it up uses it.
+        BufRing :: struct {
+            entries: [*]ur.BufEntry = null;
+            bytes: [*]u8 = null;
+            count: i64 = 0;
+            size: i64 = 0;
+            group: u16 = 0;
+            // The tail that `recycle` moved, which `publish` gives the kernel.
+            tail: i64 = 0;
+            ringFd: i32 = -1;
+            allocator: Allocator = context.allocator;
+
+            buffer :: (br: *BufRing, bid: u16) -> [*]u8 {
+                return *br.bytes[bid.(i64) * br.size];
+            }
+
+            // Gives the buffer `bid` back to the kernel at the next `publish`.
+            // The tail is the `resv` of entry 0, so each field is written
+            // alone.
+            recycle :: (br: *BufRing, bid: u16) {
+                e : *ur.BufEntry = *br.entries[br.tail & (br.count - 1)];
+                e.addr = @reinterpret(usize, br.buffer(bid)).(u64);
+                e.len = br.size.(u32);
+                e.bid = bid;
+                br.tail += 1;
+            }
+
+            // The kernel sees the buffers of each `recycle` before it.
+            publish :: (br: *BufRing) {
+                @atomicStore(u16, *br.entries[0].resv, (br.tail & 0xffff).(u16), .release);
+            }
+
+            deinit :: (br: *BufRing) {
+                if br.entries == null { return; }
+                ur.unregisterBufRing(br.ringFd, br.group);
+                mem.pageAllocator.deallocBytes(br.entries);
+                br.allocator.deallocBytes(br.bytes);
+                br.entries = null;
+            }
+        }
+
+        // Sets up `br` on the ring of the worker of the calling fiber, with
+        // each of its `count` buffers (a power of 2, at most 32768) given to
+        // the kernel. False also where the kernel refuses the buffer ring.
+        setupBufRing :: (core: *Core, br: *BufRing, count: i64, size: i64, group: u16) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            if count <= 0 or count > 32768 or (count & (count - 1)) != 0 or size <= 0 or size > 0xffffffff { return false; }
+            ents := mem.pageAllocator.allocBytes(count * @sizeOf(ur.BufEntry));
+            if ents == null { return false; }
+            bytes := context.allocator.allocBytes(count * size);
+            if bytes == null {
+                mem.pageAllocator.deallocBytes(ents);
+                return false;
+            }
+            fd := w.loop.ring?!.fd;
+            if !ur.registerBufRing(fd, ents, count.(u32), group) {
+                context.allocator.deallocBytes(bytes);
+                mem.pageAllocator.deallocBytes(ents);
+                return false;
+            }
+            br.* = .{ entries = ents.([*]ur.BufEntry), bytes = bytes.([*]u8), count = count, size = size, group = group, ringFd = fd, allocator = context.allocator };
+            for i in 0..count { br.recycle(i.(u16)); }
+            br.publish();
+            return true;
+        }
+
+        // A multishot receive of `fd` into the buffers of `br`. Each
+        // completion gives the count of bytes (0 at the end of the stream, a
+        // negated errno at a failure), with IORING_CQE_F_BUFFER and the id of
+        // the buffer above IORING_CQE_BUFFER_SHIFT. A completion with no
+        // IORING_CQE_F_MORE ends the receive: -ENOBUFS where `br` had no free
+        // buffer, and the caller arms it again once it recycled buffers.
+        // With `direct`, `fd` is the index of a direct descriptor
+        // (`registerDirect`).
+        recvMulti :: (core: *Core, fd: i32, br: *BufRing, op: *event.RingOp, direct: bool = false) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_RECV, flags = ur.IOSQE_BUFFER_SELECT | fixedOf(direct), ioprio = ur.IORING_RECV_MULTISHOT, fd = fd, bufIndex = br.group }, op);
+        }
+
+        fixedOf :: (direct: bool) -> u8 { return if direct then ur.IOSQE_FIXED_FILE else 0; }
+
+        // A multishot accept of the listener `fd`. Each completion gives a
+        // new non-blocking, close-on-exec socket, or a negated errno.
+        acceptMulti :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_ACCEPT, ioprio = ur.IORING_ACCEPT_MULTISHOT, fd = fd, opFlags = SOCK_NONBLOCK_UR | SOCK_CLOEXEC_UR }, op);
+        }
+
+        // Gives the ring of the worker of the calling fiber a file table of
+        // `count` empty slots for direct descriptors: a descriptor that only
+        // the ring knows, which an operation names with no lookup in the
+        // file table of the process. False also where the kernel refuses it
+        // (before Linux 5.19, or a ring that has a table).
+        registerDirect :: (core: *Core, count: u32) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return ur.registerSparseFiles(w.loop.ring?!.fd, count);
+        }
+
+        // `acceptMulti` that makes each new connection a direct descriptor in
+        // a free slot of the table of `registerDirect`. Each completion gives
+        // the index of its slot, or a negated errno (-ENFILE where the table
+        // is full). The kernel refuses SOCK_CLOEXEC on a direct descriptor.
+        acceptMultiDirect :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_ACCEPT, ioprio = ur.IORING_ACCEPT_MULTISHOT, fd = fd, opFlags = SOCK_NONBLOCK_UR, spliceFdIn = ur.IORING_FILE_INDEX_ALLOC }, op);
+        }
+
+        // Closes the direct descriptor `slot`, with no completion.
+        closeDirect :: (core: *Core, slot: i32) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushQuiet(.{ opcode = ur.IORING_OP_CLOSE, flags = ur.IOSQE_CQE_SKIP_SUCCESS, spliceFdIn = slot + 1 });
+        }
+
+        // Makes a descriptor of the process for the direct descriptor `slot`
+        // (FIXED_FD_INSTALL, Linux 6.8), for code that takes an fd. The
+        // completion gives the new close-on-exec descriptor, or a negated
+        // errno. The slot stays.
+        installDirect :: (core: *Core, slot: i32, op: *event.RingOp) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_FIXED_FD_INSTALL, flags = ur.IOSQE_FIXED_FILE, fd = slot }, op);
+        }
+
+        // A send of `data` on `fd` that goes to the kernel with the next wait
+        // of the loop, with the sends queued before it. Its completion gives
+        // the count of bytes sent.
+        sendQueued :: (core: *Core, fd: i32, data: []u8, op: *event.RingOp, direct: bool = false) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_SEND, flags = fixedOf(direct), fd = fd, addr = @reinterpret(usize, data.ptr).(u64), len = ringLen(data.len), opFlags = MSG_NOSIGNAL_UR }, op);
+        }
+
+        // The message of a `sendVec`, which the kernel reads until the
+        // completion.
+        SendVec :: struct {
+            iov: [sysio.IOV_MAX]sysio.IoVec = ---;
+            msg: sysio.MsgHdr = ---;
+        }
+
+        // A send of the slices of `parts` (at most IOV_MAX) on `fd` as one
+        // SENDMSG, queued as `sendQueued` is. `v` holds the message until the
+        // completion, which gives the count of bytes sent.
+        sendVec :: (core: *Core, fd: i32, parts: [][]u8, v: *SendVec, op: *event.RingOp, direct: bool = false) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            n := sysio.vecOf(*v.iov, parts);
+            v.msg = sysio.msgOf(*v.iov[0], n);
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_SENDMSG, flags = fixedOf(direct), fd = fd, addr = @reinterpret(usize, *v.msg).(u64), len = 1, opFlags = MSG_NOSIGNAL_UR }, op);
+        }
+
+        // A send of `data` on `fd` from the pages of `data`, with no copy
+        // (SEND_ZC, Linux 6.0), for a send of 8 KiB or more. The first
+        // completion gives the count of bytes sent, with IORING_CQE_F_MORE
+        // where a second completion follows. The second has
+        // IORING_CQE_F_NOTIF: the kernel holds `data` until it.
+        sendZc :: (core: *Core, fd: i32, data: []u8, op: *event.RingOp, direct: bool = false) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_SEND_ZC, flags = fixedOf(direct), fd = fd, addr = @reinterpret(usize, data.ptr).(u64), len = ringLen(data.len), opFlags = MSG_NOSIGNAL_UR }, op);
+        }
+
+        // Asks the kernel to end the operation of `op`. Its last completion
+        // follows, with -ECANCELED where the cancel ended it.
+        cancelMulti :: (core: *Core, op: *event.RingOp) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            w.loop.cancelOp(op);
+            return true;
+        }
     }
 
     // With `disabled`, a ring takes no submission before `Loop.start`: the
@@ -2681,6 +2865,10 @@ evented :: scope {
             for i in 0..n {
                 ev := evs[i];
                 if op := ev.op {
+                    if h := op.handler {
+                        h(op, ev.res, ev.flags);
+                        continue;
+                    }
                     @atomicStore(u32, *op.done, 1, .release);
                     if op.waiter == null {
                         wakeOn(w, *op.done, 1);
