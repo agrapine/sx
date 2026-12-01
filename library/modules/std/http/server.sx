@@ -136,7 +136,7 @@ EventKind :: enum {
                     // detail = the CONSECUTIVE failure count. At
                     // LOOP_FAULT_LIMIT consecutive failures run() gives up
                     // and returns (see run).
-    HANDLER_TIMEOUT;// (pool mode) a CONN_HANDLING request overran
+    HANDLER_TIMEOUT;// (pool mode, or a parked handler on a worker loop) a CONN_HANDLING request overran
                     // handlerTimeoutMs: the loop sent 504 + closed the
                     // slot; the worker's late completion will be discarded.
     TLS_HANDSHAKE_FAULT;// a TLS handshake failed or the peer dropped
@@ -210,6 +210,10 @@ Config :: struct {
     //     (there is NO pthread_cancel — cancelling a thread mid-sx-allocation
     //     is unsafe — so the worker runs to completion, then its result is
     //     dropped). This is the real, testable guarantee.
+    //   • ON A WORKER LOOP (no pool, under a pinned core): a handler that
+    //     parks goes on as a fiber. Past its deadline, the connection gets a
+    //     504 and closes, and the fiber of the handler gets a cancel: its
+    //     parked `context.io` call returns `Canceled`.
     //   • INLINE MODE (threadPoolCount == 0): the handler runs ON the loop
     //     thread and CANNOT be preempted without signals. A hung inline
     //     handler hangs the WHOLE server — there is NO hard timeout. The
@@ -549,8 +553,9 @@ private Conn :: struct {
     lingerClose: bool = false;
     // Monotonic deadline for a handler running in the pool. Set when the
     // slot enters CONN_HANDLING (job submitted); checked by the tick sweep
-    // (which otherwise skips CONN_HANDLING for the delivery deadline). 0 =
-    // no handler timeout (handlerTimeoutMs disabled or inline mode).
+    // (which otherwise skips CONN_HANDLING for the delivery deadline), or
+    // when a handler parks on the reactor fiber of a worker. 0 = no handler
+    // timeout (handlerTimeoutMs disabled, or a handler that runs inline).
     handlerDeadline: i64 = 0;
     // streaming request body (CONN_BODY): the loop→worker channel plus
     // the incremental framing decoder's state. bodyMode: 0 = none, 1 =
@@ -689,6 +694,10 @@ private onInlineDetach :: (ctx: *void) {
     ir.detached = true;
     conn.state = CONN_HANDLING;
     conn.handlerDeadline = 0;
+    if srv.cfg.handlerTimeoutMs > 0 {
+        conn.handlerDeadline = srv.deadlineIn(srv.cfg.handlerTimeoutMs);
+        srv.armSlot(ir.slot, conn.handlerDeadline);
+    }
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
     srv.readOff(ir.slot);
     srv.tlsWantDrop(ir.slot);
@@ -2532,8 +2541,9 @@ Server :: struct {
             }
             slot := e.slot;
             st := c.state;
-            // Handler-deadline enforcement (pool mode — inline handlers
-            // run on THIS thread and can't be preempted). The worker is
+            // Handler-deadline enforcement (pool mode, and an inline handler
+            // that parked on the reactor fiber — an inline handler that runs
+            // can't be preempted). The worker is
             // still running (no safe pthread_cancel), so reply 504 and free
             // the slot. connClose bumps c.gen, so the worker's eventual
             // completion fails the gen check in drainCompletions and is
@@ -2543,6 +2553,14 @@ Server :: struct {
                 self.st5xx += 1;
                 self.emit(EventKind.HANDLER_TIMEOUT, slot, 504);
                 c.handlerDeadline = 0;
+                // A handler that parked on the reactor fiber still views the
+                // read buffer: the new generation keeps its response off the
+                // slot, and the read watch stays paused until the close.
+                if f := c.inlineFiber {
+                    c.gen += 1;
+                    c.hqDeadline = 0;
+                    self.core?!.requestCancel(f);
+                }
                 // The worker owns its own COPY of the request bytes (see
                 // HandlerJob), so freeing/reusing this slot and its read
                 // buffer is safe even while the worker still runs: it writes
