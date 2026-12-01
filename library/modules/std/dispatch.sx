@@ -61,6 +61,7 @@ dispatch :: scope {
     dispatch_source_cancel :: (source: *void) extern c.libc;
     dispatch_resume :: (obj: *void) extern c.libc;
     dispatch_release :: (obj: *void) extern c.libc;
+    dispatch_barrier_sync_f :: (queue: *void, ctx: *void, work: (*void) -> void abi(.c)) extern c.libc;
     dispatch_time :: (when: u64, delta: i64) -> u64 extern c.libc;
     dispatch_semaphore_create :: (value: i64) -> *void extern c.libc;
     dispatch_semaphore_wait :: (sem: *void, timeout: u64) -> i64 extern c.libc;
@@ -164,13 +165,15 @@ dispatch :: scope {
     // One dispatch source of one park of `fiber`. The fiber and the cancel
     // handler each hold a reference: the last one releases the source and
     // frees the record. `fired` is set before the event handler claims the
-    // fiber.
+    // fiber. `canceled` is set once the cancel handler runs: GCD reads the
+    // descriptor of a READ or WRITE source until then.
     Watch :: struct {
         fiber: *Fiber = null;
         seq: u32 = 0;
         source: *void = null;
         refs: atomic.Atomic(u32) = .{ value = 2 };
         fired: atomic.Atomic(u32) = .{ value = 0 };
+        canceled: atomic.Atomic(u32) = .{ value = 0 };
         d: *Dispatch = null;
     }
 
@@ -189,10 +192,10 @@ dispatch :: scope {
         homeBlock: *void = null;
         homeRing: trace.Ring = .{};
         outerRing: *trace.Ring = null;
-        // The fibers that did not return, the first fiber included.
-        live: atomic.Atomic(i64) = .{ value = 0 };
-        draining: atomic.Atomic(u32) = .{ value = 0 };
-        drained: atomic.Atomic(u32) = .{ value = 0 };
+        // The fibers that did not return, the first fiber included. The
+        // fiber that takes it to 1 wakes `deinit`, and reads the instance no
+        // more.
+        live: atomic.Atomic(u32) = .{ value = 0 };
         // The sources whose records are not freed yet. `deinit` waits until
         // none is left.
         watches: atomic.Atomic(u32) = .{ value = 0 };
@@ -205,6 +208,7 @@ dispatch :: scope {
 
         // Makes the calling code the first fiber of the instance.
         setup :: (self: *Dispatch) -> !IoErr.Failed {
+            if self.leewayNs < 0 { raise .Failed; }
             attr : *void = null;
             if !self.serial { attr = (*_dispatch_queue_attr_concurrent).(*void); }
             self.queue = dispatch_queue_create("sx.io.Dispatch", attr);
@@ -226,7 +230,6 @@ dispatch :: scope {
             self.free = null;
             self.all = null;
             self.watches.store(0, .relaxed);
-            self.draining.store(0, .relaxed);
             top := (@reinterpret(usize, self.homeBlock).(u64) + HOME_STACK.(u64)) & ~(15).(u64);
             bootContext(*self.homeCtx, top, @reinterpret(u64, homeEntry), @reinterpret(usize, self));
             first.state.store(RUNNING, .relaxed);
@@ -249,16 +252,17 @@ dispatch :: scope {
         }
 
         // Waits until each fiber but the first returned, then brings the
-        // first fiber back to the thread of `setup`.
+        // first fiber back to the thread of `setup`. The barrier returns once
+        // no block of the queue runs: a block that ended a fiber or dropped a
+        // source can still run after the count it decremented reached its
+        // end.
         deinit :: (self: *Dispatch) {
             f := self.on();
-            self.draining.store(1, .seqCst);
             while true {
-                self.drained.store(0, .seqCst);
-                if self.live.load(.seqCst) <= 1 { break; }
-                self.wait(f, *self.drained.value, 0, null);
+                n := self.live.load(.acquire);
+                if n <= 1 { break; }
+                self.wait(f, *self.live.value, n, null);
             }
-            self.draining.store(0, .relaxed);
             f.pending = .exit;
             switchOut(f);
             setCurrent(null);
@@ -267,12 +271,14 @@ dispatch :: scope {
                 if n == 0 { break; }
                 park.waitThread(*self.watches.value, n, null);
             }
+            dispatch_barrier_sync_f(self.queue, null, keepNothing);
             dispatch_release(self.queue);
             dispatch_release(self.exitSem);
             l := self.all;
             while l != null {
                 nxt := l.next;
                 g := l.fiber;
+                if g.rec.heap != null { self.allocator.deallocBytes(g.rec.heap); }
                 freeStack(self, g);
                 self.allocator.deallocBytes(g.block);
                 self.allocator.deallocBytes(l.(*void));
@@ -604,11 +610,19 @@ dispatch :: scope {
         watchTimer :: (self: *Dispatch, f: *Fiber, seq: u32, deadlineNs: i64) -> *Watch {
             w := self.watch(f, seq, (*_dispatch_source_type_timer).(*void), 0, 0);
             if w == null { return null; }
-            left := deadlineNs - park.monoNs();
-            if left < 0 { left = 0; }
+            now := park.monoNs();
+            left := if deadlineNs <= now then 0 else deadlineNs - now;
             dispatch_source_set_timer(w.source, dispatch_time(TIME_NOW, left), TIME_FOREVER, self.leewayNs.(u64));
             dispatch_resume(w.source);
             return w;
+        }
+
+        // Cancels the READ or WRITE source `w` of `f`, and parks `f` until the
+        // cancel handler of `w` ran: then the descriptor can be closed.
+        unwatchFd :: (self: *Dispatch, f: *Fiber, w: *Watch) {
+            dispatch_source_cancel(w.source);
+            while w.canceled.load(.acquire) == 0 { self.wait(f, *w.canceled.value, 0, null); }
+            dropWatch(w);
         }
 
         // --- operations ---
@@ -632,7 +646,8 @@ dispatch :: scope {
         // Parks `f` until a source reports `fd` ready for `want`, or until
         // the clock of `time.monoNs` reaches `deadlineNs`. A cancel request
         // ends the wait with `Canceled`. A descriptor that GCD does not watch
-        // is ready: the next call on it gives the error.
+        // is ready: the next call on it gives the error. A deadline that GCD
+        // gives no timer for ends the wait with `.timedOut`.
         parkFd :: (self: *Dispatch, f: *Fiber, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
             if takeRequest(f) { raise .Canceled; }
             if fd < 0 { return .ready; }
@@ -645,12 +660,19 @@ dispatch :: scope {
                     return .ready;
                 }
                 tm : *Watch = null;
-                if dl := deadlineNs { tm = self.watchTimer(f, seq, dl); }
+                if dl := deadlineNs {
+                    tm = self.watchTimer(f, seq, dl);
+                    if tm == null {
+                        abortPark(f, seq);
+                        self.unwatchFd(f, w);
+                        return .timedOut;
+                    }
+                }
                 f.pending = .park;
                 switchOut(f);
                 ready := w.fired.load(.acquire) != 0;
-                unwatch(w);
                 if tm != null { unwatch(tm); }
+                self.unwatchFd(f, w);
                 if takeRequest(f) { raise .Canceled; }
                 if ready { return .ready; }
             }
@@ -660,13 +682,20 @@ dispatch :: scope {
         // Parks `f` like `parkFd` until `fd` is ready for one of `wants`, a
         // wake of `word`, or the deadline. Where `word` does not hold
         // `expected`, it gives `.woken` at once. A `.woken` can come with no
-        // wake.
+        // wake. A descriptor that a poll finds ready, closed included, is
+        // ready with no source: GCD gives a source on a closed descriptor
+        // that never fires. A source or a timer that GCD does not give ends
+        // the wait with `.woken`.
         parkFdOrWake :: (self: *Dispatch, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
             f := self.on();
             if takeRequest(f) { raise .Canceled; }
             if fd < 0 { return .ready; }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
             if dl := deadlineNs { if park.monoNs() >= dl { return .timedOut; } }
+            pfd : sysio.PollFd = .{ fd = fd };
+            if wants.read { pfd.events |= sysio.POLLIN; }
+            if wants.write { pfd.events |= sysio.POLLOUT; }
+            if sysio.poll(*pfd, 1, 0) > 0 { return .ready; }
             seq := beginPark(f, f.protection == .unblocked);
             rec := *f.pw;
             rec.addr = word;
@@ -678,22 +707,34 @@ dispatch :: scope {
             rd : *Watch = null;
             wr : *Watch = null;
             tm : *Watch = null;
-            if wants.read { rd = self.watchFd(f, seq, fd, .read); }
-            if wants.write { wr = self.watchFd(f, seq, fd, .write); }
-            if dl := deadlineNs { tm = self.watchTimer(f, seq, dl); }
-            f.pending = .park;
-            switchOut(f);
-            ready := false;
-            if rd != null {
-                ready = rd.fired.load(.acquire) != 0;
-                unwatch(rd);
+            got := true;
+            if wants.read {
+                rd = self.watchFd(f, seq, fd, .read);
+                got = rd != null;
             }
-            if wr != null {
-                ready = ready or wr.fired.load(.acquire) != 0;
-                unwatch(wr);
+            if got and wants.write {
+                wr = self.watchFd(f, seq, fd, .write);
+                got = wr != null;
             }
-            if tm != null { unwatch(tm); }
+            if got {
+                if dl := deadlineNs {
+                    tm = self.watchTimer(f, seq, dl);
+                    got = tm != null;
+                }
+            }
+            if got {
+                f.pending = .park;
+                switchOut(f);
+            } else {
+                abortPark(f, seq);
+            }
+            ready := (rd != null and rd.fired.load(.acquire) != 0) or (wr != null and wr.fired.load(.acquire) != 0);
+            // The waits of `unwatchFd` park on the record of `f`.
             released := park.leave(rec) == .released;
+            if tm != null { unwatch(tm); }
+            if rd != null { self.unwatchFd(f, rd); }
+            if wr != null { self.unwatchFd(f, wr); }
+            if !got { return .woken; }
             if takeRequest(f) { raise .Canceled; }
             if ready { return .ready; }
             if released { return .woken; }
@@ -708,7 +749,7 @@ dispatch :: scope {
         awaitBatch :: (self: *Dispatch, b: *Batch, deadlineNs: ?i64) -> !BatchErr {
             f := self.on();
             if takeRequest(f) { raise .Canceled; }
-            ws := mem.alloc(self.allocator, *Watch, b.entries.len + 1);
+            ws := mem.alloc(self.allocator, *Watch, b.entries.len);
             if ws.ptr == null { raise .ConcurrencyUnavailable; }
             defer mem.free(self.allocator, ws);
             while true {
@@ -757,25 +798,25 @@ dispatch :: scope {
                     w := self.watchFd(f, seq, fd, sysio.wantOf(e.op));
                     if w == null {
                         abortPark(f, seq);
-                        for j in 0..k { unwatch(ws[j]); }
+                        for j in 0..k { self.unwatchFd(f, ws[j]); }
                         raise .ConcurrencyUnavailable;
                     }
                     ws[k] = w;
                     k += 1;
                 }
+                tm : *Watch = null;
                 if dl := deadlineNs {
-                    w := self.watchTimer(f, seq, dl);
-                    if w == null {
+                    tm = self.watchTimer(f, seq, dl);
+                    if tm == null {
                         abortPark(f, seq);
-                        for j in 0..k { unwatch(ws[j]); }
+                        for j in 0..k { self.unwatchFd(f, ws[j]); }
                         raise .ConcurrencyUnavailable;
                     }
-                    ws[k] = w;
-                    k += 1;
                 }
                 f.pending = .park;
                 switchOut(f);
-                for j in 0..k { unwatch(ws[j]); }
+                if tm != null { unwatch(tm); }
+                for j in 0..k { self.unwatchFd(f, ws[j]); }
                 if takeRequest(f) { raise .Canceled; }
             }
         }
@@ -1367,7 +1408,10 @@ dispatch :: scope {
 
     // The cancel handler of a source: the last callback of the source.
     watchCanceled :: (ctx: *void) abi(.c) {
-        dropWatch(ctx.(*Watch));
+        w := ctx.(*Watch);
+        w.canceled.store(1, .release);
+        park.wake(*w.canceled.value, 1);
+        dropWatch(w);
     }
 
     // The fiber gives up its source `w`, and reads it no more.
@@ -1472,11 +1516,8 @@ dispatch :: scope {
                 f.state.store(stateWord(seqOf(f.state.load(.relaxed)), DONE), .release);
                 t := f.task;
                 if t == null or t.group != null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(d, f); }
-                d.live.fetchSub(1, .seqCst);
-                if d.draining.load(.seqCst) != 0 {
-                    d.drained.store(1, .seqCst);
-                    park.wake(*d.drained.value, 1);
-                }
+                liveAddr := *d.live.value;
+                if d.live.fetchSub(1, .acqRel) == 2 { park.wake(liveAddr, 1); }
                 return false;
             }
             case .exit: {
