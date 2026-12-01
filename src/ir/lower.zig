@@ -6275,6 +6275,7 @@ pub const Lowering = struct {
     pub const lowerLambda = lower_closure.lowerLambda;
     pub const createBareFnTrampoline = lower_closure.createBareFnTrampoline;
     pub const fnPointerThunk = lower_closure.fnPointerThunk;
+    pub const fnPromotesTo = lower_closure.fnPromotesTo;
     pub const createClosureToBareFnAdapter = lower_closure.createClosureToBareFnAdapter;
     pub const collectCaptures = lower_closure.collectCaptures;
     pub const uniqueLambdaOf = lower_closure.uniqueLambdaOf;

@@ -1140,6 +1140,13 @@ fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncI
     return t.id;
 }
 
+/// Whether the function `fid` promotes to the `Closure` type `closure_ty`: the
+/// signatures agree as they do for a function pointer.
+pub fn fnPromotesTo(self: *Lowering, fid: FuncId, closure_ty: TypeId) bool {
+    const sig = self.functionSignatureType(fid) orelse return false;
+    return self.coercionResolver().classify(sig, closure_ty) == .function_to_closure;
+}
+
 /// Create a trampoline function that wraps a bare function for closure auto-promotion.
 /// The trampoline has signature `(env: *void, args...) -> ret` and simply calls the
 /// bare function with `(args...)`, ignoring the env parameter.

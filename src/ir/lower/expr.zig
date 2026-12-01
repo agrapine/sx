@@ -4530,7 +4530,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                 if (!self.checkSlotChannel(declared_ret, slot_ret, node.span))
                                     break :blk self.poison(.unresolved);
                             }
-                            if (tt_info == .closure) {
+                            // A signature that differs falls through to the
+                            // function value, whose coercion refuses it.
+                            if (tt_info == .closure and self.fnPromotesTo(fid, tt)) {
                                 const tramp_id = self.createBareFnTrampoline(fid, tt_info.closure);
                                 break :blk self.builder.closureCreate(tramp_id, Ref.none, tt);
                             }
@@ -4543,7 +4545,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             if (tt_info == .optional and !tt_info.optional.child.isBuiltin()) {
                                 const child = tt_info.optional.child;
                                 const child_info = self.module.types.get(child);
-                                if (child_info == .closure) {
+                                if (child_info == .closure and self.fnPromotesTo(fid, child)) {
                                     const tramp_id = self.createBareFnTrampoline(fid, child_info.closure);
                                     break :blk self.builder.closureCreate(tramp_id, Ref.none, child);
                                 }
