@@ -693,13 +693,16 @@ private InlineReq :: struct {
     ra: *ReqArena;
     isHead: bool;
     detached: bool = false;
+    // The body read found the connection closed or faulted. The slot stays
+    // the slot of the request until the handler returns.
+    readFault: bool = false;
 }
 
 // The `BodyReadFn` of a request whose handler reads its streamed body on
 // the reactor path (ctx = the *InlineReq).
 private bodyInlineRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
     ir : *InlineReq = @reinterpret(*InlineReq, ctx);
-    return ir.srv.readBodyInline(ir.slot, ir.gen, dst, cap);
+    return ir.srv.readBodyInline(ir, dst, cap);
 }
 
 private onInlineDetach :: (ctx: *void) {
@@ -711,14 +714,15 @@ private onInlineDetach :: (ctx: *void) {
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
     srv.hotArena = null;
     // A handler that reads its body keeps the read watch: its events wake
-    // the reader. The handler deadline starts at the end of the body.
-    if conn.state == CONN_BODY { return; }
-    conn.state = CONN_HANDLING;
-    conn.handlerDeadline = 0;
-    if srv.cfg.handlerTimeoutMs > 0 {
-        conn.handlerDeadline = srv.deadlineIn(srv.cfg.handlerTimeoutMs);
-        srv.armSlot(ir.slot, conn.handlerDeadline);
+    // the reader. The handler deadline starts at the end of the body. A
+    // body that ended in bad framing or a read fault keeps CONN_BODY, so
+    // that the response of the handler closes the connection.
+    if conn.state == CONN_BODY {
+        if conn.bodyMode == 0 { srv.armHandlerDeadline(ir.slot); }
+        return;
     }
+    conn.state = CONN_HANDLING;
+    srv.armHandlerDeadline(ir.slot);
     srv.readOff(ir.slot);
     srv.tlsWantDrop(ir.slot);
 }
@@ -1633,6 +1637,7 @@ Server :: struct {
         if c.state == CONN_FREE { return 0; }
         if c.state == CONN_HANDLING { return c.handlerDeadline; }
         if c.state == CONN_H2 { return 0; }
+        if c.state == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null { return c.handlerDeadline; }
         return c.deadline;
     }
 
@@ -2598,6 +2603,7 @@ Server :: struct {
             }
             slot := e.slot;
             st := c.state;
+            failedBody := st == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null;
             // Handler-deadline enforcement (pool mode, and an inline handler
             // that parked on the reactor fiber — an inline handler that runs
             // can't be preempted). The worker is
@@ -2605,7 +2611,7 @@ Server :: struct {
             // the slot. connClose bumps c.gen, so the worker's eventual
             // completion fails the gen check in drainCompletions and is
             // discarded + freed — never a double-response or double-free.
-            if st == CONN_HANDLING {
+            if st == CONN_HANDLING or failedBody {
                 self.stTimeouts += 1;
                 self.st5xx += 1;
                 self.emit(EventKind.HANDLER_TIMEOUT, slot, 504);
@@ -3231,23 +3237,27 @@ Server :: struct {
     // parks on `fiberWord`: the first park detaches it from the reactor,
     // and each read event of the slot wakes it. Gives > 0 bytes, 0 at the
     // end of the body, -1 where the connection closed or the framing is bad.
-    readBodyInline :: (self: *Server, slot: i64, gen: i64, dst: [*]u8, cap: i64) -> i64 {
+    // A read fault does not close the slot: `serveOnReactor` closes it once
+    // the handler returns.
+    readBodyInline :: (self: *Server, ir: *InlineReq, dst: [*]u8, cap: i64) -> i64 {
         if cap <= 0 { return 0; }
+        slot := ir.slot;
         c: *Conn = *self.conns[slot];
         while true {
-            if c.gen != gen { return -1; }
+            if c.gen != ir.gen { return -1; }
             if c.state != CONN_BODY { return 0; }
             if c.bodyMode == 0 { return -1; }
             seen := @atomicLoad(u32, *c.fiberWord, .acquire);
             got := self.pumpBody(slot, dst, cap);
             if got > 0 { return got; }
             if c.state != CONN_BODY { return 0; }
-            if c.bodyMode == 0 { return -1; }
+            if c.bodyMode == 0 { return self.bodyFailed(slot); }
             if c.readLen == c.readCap and !self.growReadBuf(slot, 0) {
                 self.bodyAbort(slot);
-                return -1;
+                return self.bodyFailed(slot);
             }
-            nq, re := self.connRead(slot, *c.readBuf[c.readLen], c.readCap - c.readLen);
+            room := c.readCap - c.readLen;
+            nq, re := self.connRead(slot, *c.readBuf[c.readLen], room);
             if re == .WouldBlock {
                 canceled := false;
                 context.io.futexWait(*c.fiberWord, seen, .none) catch { canceled = true; };
@@ -3255,14 +3265,36 @@ Server :: struct {
                 continue;
             }
             if re {
-                self.emit(EventKind.READ_FAULT, slot, 0);
-                self.connClose(slot);
-                return -1;
+                ir.readFault = true;
+                self.readOff(slot);
+                self.tlsWantDrop(slot);
+                c.bodyMode = 0;
+                c.readLen = 0;
+                return self.bodyFailed(slot);
             }
+            if nq < room and c.tls == null and !c.readHup { c.readPending = false; }
             self.stBytesIn += nq;
             c.readLen += nq;
         }
         return -1;
+    }
+
+    // The end of a body read in bad framing or a read fault. A handler that
+    // parked gets its handler deadline here.
+    bodyFailed :: (self: *Server, slot: i64) -> i64 {
+        if self.conns[slot].inlineFiber != null { self.armHandlerDeadline(slot); }
+        return -1;
+    }
+
+    // The handler deadline of the slot from now, or none where
+    // `handlerTimeoutMs` is 0.
+    armHandlerDeadline :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        c.handlerDeadline = 0;
+        if self.cfg.handlerTimeoutMs > 0 {
+            c.handlerDeadline = self.deadlineIn(self.cfg.handlerTimeoutMs);
+            self.armSlot(slot, c.handlerDeadline);
+        }
     }
 
     // Readiness on a CONN_BODY slot: pump what is buffered, then read more.
@@ -4399,7 +4431,7 @@ Server :: struct {
                 w.activeReqArena = null;
             }
             conn: *Conn = *self.conns[slot];
-            live = conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
+            live = !ir.readFault and conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
             kp := keep;
             if live and conn.state == CONN_BODY {
                 early = true;
@@ -4427,26 +4459,31 @@ Server :: struct {
         }
         conn: *Conn = *self.conns[slot];
         detached := ir.detached;
+        if !detached and (resp.upgrade != null or refused != null) { self.hotArena = null; }
         if up := resp.upgrade {
             sw := Switch{ upgrade = up, arena = .reactor(ra) };
-            if live { conn.switched = sw; } else { dropSwitch(sw); }
-            if !detached { self.hotArena = null; }
+            if live { conn.switched = sw; } else { self.dropHeld(sw); }
         } else if up := refused {
-            dropSwitch(Switch{ upgrade = up, arena = .reactor(ra) });
-            if !detached { self.hotArena = null; }
+            self.dropHeld(Switch{ upgrade = up, arena = .reactor(ra) });
+            live = live and conn.gen == gen;
         } else {
             self.giveArena(ra, detached);
         }
         // The slot of a detached handler stays draining until here: a
-        // `dropSwitch` above can park.
+        // `dropHeld` above can park.
         if detached { conn.inlineFiber = null; }
         if !live {
-            if detached { self.settleDrain(slot); }
+            if ir.readFault and conn.gen == gen {
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+            } else if detached {
+                self.settleDrain(slot);
+            }
             return false;
         }
         self.stRequests += 1;
         rest := conn.readLen - total;
-        if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
+        if total > 0 and rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
         conn.readLen = rest;
         conn.resetParse();
         if detached or streamed {
@@ -5020,6 +5057,15 @@ Server :: struct {
         self.handOverN -= 1;
         if pending.len > 0 { self.ownAlloc.deallocBytes(pending.ptr); }
         endSwitchArena(sw.arena);
+        if self.handOverN == 0 { io.wakeWord(*self.loopWord); }
+    }
+
+    // `dropSwitch` for an upgrade that a handler on the reactor gave up: the
+    // drop can park, and `run` returns only after it.
+    dropHeld :: (self: *Server, sw: Switch) {
+        self.handOverN += 1;
+        dropSwitch(sw);
+        self.handOverN -= 1;
         if self.handOverN == 0 { io.wakeWord(*self.loopWord); }
     }
 
