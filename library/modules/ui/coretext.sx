@@ -2,9 +2,9 @@
 // and the cascade list CoreText falls back through, a run shaped in one
 // font, and one glyph drawn into a bitmap.
 //
-// A font is a CTFontRef. `systemFont` and `cascade` give fonts the caller
-// owns, and nothing here frees them: a face holds its font for the life of
-// its cache.
+// A font is a CTFontRef. `systemFont`, `cascade` and `shape` give fonts the
+// caller owns: a face holds its font for the life of its cache, and `release`
+// frees one no face holds.
 @framework "CoreText";
 @framework "CoreGraphics";
 @framework "CoreFoundation";
@@ -54,12 +54,11 @@ coretext :: scope {
     private K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST :u32: 1;
     private K_CG_BITMAP_BYTE_ORDER_32_BIG :u32: 4 << 12;
 
+    private CFRetain :: (cf: *void) -> *void extern;
     private CFRelease :: (cf: *void) extern;
     private CFEqual :: (a: *void, b: *void) -> u8 extern;
     private CFStringCreateWithBytes :: (allocator: ?*void, bytes: [*]u8, count: i64, encoding: u32, isExternalRepresentation: u8) -> ?*void extern;
-    private CFStringGetLength :: (s: *void) -> i64 extern;
-    private CFStringGetCString :: (s: *void, buffer: [*]u8, size: i64, encoding: u32) -> u8 extern;
-    private CFStringGetMaximumSizeForEncoding :: (length: i64, encoding: u32) -> i64 extern;
+    private CFStringCreateWithCharacters :: (allocator: ?*void, chars: [*]u16, count: i64) -> *void extern;
     private CFNumberCreate :: (allocator: ?*void, type: i64, value: *void) -> *void extern;
     private CFArrayCreate :: (allocator: ?*void, values: [*]*void, count: i64, callBacks: *CFArrayCallBacks) -> *void extern;
     private CFArrayGetCount :: (array: *void) -> i64 extern;
@@ -86,7 +85,6 @@ coretext :: scope {
     private CTFontGetBoundingRectsForGlyphs :: (font: *void, orientation: u32, glyphs: [*]u16, boundingRects: ?[*]CGRect, count: i64) -> CGRect extern;
     private CTFontDrawGlyphs :: (font: *void, glyphs: [*]u16, positions: [*]CGPoint, count: usize, context: *void) extern;
     private CTFontCopyPostScriptName :: (font: *void) -> *void extern;
-    private CTFontCopyFamilyName :: (font: *void) -> *void extern;
     private CTLineCreateWithAttributedString :: (s: *void) -> *void extern;
     private CTLineGetGlyphRuns :: (line: *void) -> *void extern;
     private CTRunGetGlyphCount :: (run: *void) -> i64 extern;
@@ -182,7 +180,7 @@ coretext :: scope {
     }
 
     // The UTF-16 code units of `cp` into `units`, and how many they are.
-    private utf16 :: (cp: i64, units: *[2]u16) -> i64 {
+    utf16 :: (cp: i64, units: *[2]u16) -> i64 {
         if cp < 0x10000 {
             units[0] = cp.(u16);
             return 1;
@@ -201,41 +199,41 @@ coretext :: scope {
         CTFontGetGlyphsForCharacters(font, units[..].ptr, glyphs[..].ptr, n)
     }
 
-    // The PostScript name of `font`, from context.allocator.
-    postScriptName :: (font: *void) -> string {
-        name := CTFontCopyPostScriptName(font);
-        out := utf8Of(name);
-        CFRelease(name);
-        out
+    // `a` and `b` are one font: their glyph indices name the same glyphs,
+    // whatever size and attributes each has.
+    sameFont :: (a: *void, b: *void) -> bool {
+        x := CTFontCopyPostScriptName(a);
+        y := CTFontCopyPostScriptName(b);
+        same := CFEqual(x, y) != 0;
+        CFRelease(x);
+        CFRelease(y);
+        same
     }
 
-    private utf8Of :: (s: *void) -> string {
-        cap := CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), K_CF_STRING_ENCODING_UTF8) + 1;
-        buffer := context.allocator.alloc(u8, cap);
-        if CFStringGetCString(s, buffer.ptr, cap, K_CF_STRING_ENCODING_UTF8) == 0 {
-            context.allocator.free(buffer);
-            return "";
-        }
-        n : i64 = 0;
-        while buffer[n] != 0 { n += 1; }
-        buffer[..n]
+    release :: (font: *void) {
+        CFRelease(font);
     }
 
     // One glyph of a shaped run: `unit` is the UTF-16 index of the code
-    // point it comes from, and `x`, `y` and `advance` are points.
+    // point it comes from, and `x`, `y` and `advance` are points. `font` is
+    // the index in the shaping's `others` of the font CoreText set it in,
+    // null for the font shaped in.
     RunGlyph :: struct {
         glyph: u16;
         unit: i64;
         x: f64;
         y: f64;
         advance: f64;
+        font: ?@int(63, .unsigned) = null;
     }
 
-    // Appends the glyphs of `text` shaped in `font` at `size` points with the
-    // OpenType features `features` on to `into`. A glyph CoreText takes from
-    // a font other than `font` is left out.
-    shape :: (font: *void, size: f64, text: string, features: []string, into: *List(RunGlyph)) {
-        s := CFStringCreateWithBytes(null, text.ptr, text.len, K_CF_STRING_ENCODING_UTF8, 0) ?? return;
+    // Appends the glyphs of the UTF-16 code units `text` shaped in `font` at
+    // `size` points with the OpenType features `features` on to `into`.
+    // CoreText sets a code point `font` holds no glyph for in a font it picks:
+    // each such font is appended to `others`, retained for the caller to
+    // release.
+    shape :: (font: *void, size: f64, text: []u16, features: []string, into: *List(RunGlyph), others: *List(*void)) {
+        s := CFStringCreateWithCharacters(null, text.ptr, text.len);
         attributes : ?*void = null;
         if features.len > 0 {
             settings := List(*void){};
@@ -269,7 +267,11 @@ coretext :: scope {
             run := CFArrayGetValueAtIndex(runs, r);
             r += 1;
             runFont := CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName) ?? continue;
-            if CFEqual(runFont, sized) == 0 { continue; }
+            other : ?@int(63, .unsigned) = null;
+            if CFEqual(runFont, sized) == 0 {
+                other = others.len.(@int(63, .unsigned));
+                others.append(CFRetain(runFont));
+            }
             n := CTRunGetGlyphCount(run);
             glyphs := context.allocator.alloc(u16, n);
             positions := context.allocator.alloc(CGPoint, n);
@@ -288,6 +290,7 @@ coretext :: scope {
                     x = positions[i].x,
                     y = positions[i].y,
                     advance = advances[i].width,
+                    font = other,
                 });
                 i += 1;
             }
