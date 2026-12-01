@@ -341,6 +341,47 @@ s.deinit();
   `ClientOpts.maxResponseBytes` bounds the head plus the decoded body. For a
   stream, it bounds the head.
 
+## A request body in parts (client)
+
+The body of a request is an `http.ClientBody`: `.none`, `.bytes{text}`,
+which goes in one write with the head, or `.parts{*p}`. An
+`http.ClientParts` is a body that the client reads from a `Reader` and
+sends in parts. Each part is the bytes that one read puts in the buffer of
+the reader, so the length of that buffer sets the part size:
+
+```sx
+f := try fs.openFile(path, .read);
+defer f.close();
+total := try f.length();
+buf := mem.alloc(context.allocator, u8, 65536);
+defer mem.free(context.allocator, buf);
+r := f.reader(buf);
+onPart := |sent: i64|_{ total } -> bool {
+    print("{}%\n", sent * 100 / total);
+    true                         // false stops the request
+};
+parts : http.ClientParts = .{ source = *r.interface, length = total, progress = *onPart };
+res := try http.Client.fetch("PUT", url, "", .parts{*parts}, .{ ioTimeoutMs = 30000 });
+```
+
+- A body with a `length` goes with that Content-Length, and the client
+  reads no more of the source. A body with no `length` goes in the chunked
+  transfer coding, to the end of the source.
+- After each part, the client calls `progress` with `sent`, the bytes of
+  the body written. False stops the request: the call raises
+  `ClientErr.Stopped`. A source that fails, or that ends before `length`,
+  raises `ClientErr.Source`.
+- `ClientOpts.ioTimeoutMs` bounds each wait for the connection to take a
+  part, so a body on which no byte moves for that time fails with
+  `ClientErr.Send`.
+- After a raise, the connection can carry part of a request: `fetch` and
+  `ClientPool` close it, and a caller of `sendOn` closes its own.
+- A 307 or 308 after a body in parts comes back to the caller, because its
+  source was read. `ClientPool` sends a request again on a new connection
+  only when no byte of its body went out.
+
+See `examples/http/an-http-client-sends-a-request-body-in-parts-and-reports-each-part.sx`.
+
 `std/http/sse.sx` is a client of a `text/event-stream`, with the semantics
 of the EventSource of the WHATWG HTML standard:
 
