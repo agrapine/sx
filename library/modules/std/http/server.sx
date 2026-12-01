@@ -578,6 +578,10 @@ private Conn :: struct {
     fiberWord: u32 = 0;
     fiberDone: bool = false;
     fiberEarly: bool = false;
+    // The slot is on the list of `Server.doneHead`. A close leaves it there
+    // with `fiberDone` false.
+    doneListed: bool = false;
+    doneNext: ?i64 = null;
     // CONN_H2: the connection and its fiber, until it ends. h2Ended marks a
     // connection that ended by itself, whose slot the loop closes after the
     // drive.
@@ -1369,6 +1373,11 @@ private runFiberJob :: (arg: usize) {
             conn.fiberEarly = early;
             conn.fiberDone = true;
             srv.fiberDoneN += 1;
+            if !conn.doneListed {
+                conn.doneListed = true;
+                conn.doneNext = srv.doneHead;
+                srv.doneHead = job.slot;
+            }
             io.wakeWord(*srv.loopWord);
             attached = true;
         }
@@ -1483,8 +1492,10 @@ Server :: struct {
     // channel (Conn.streamWaiting). Gates resumeStreamPumps' scan.
     streamWaitingN: i64 = 0;
     // how many fibers have completed (serialized, awaiting attach).
-    // Gates finalizeFibers' scan after each drive.
+    // Gates finalizeFibers after each drive.
     fiberDoneN: i64 = 0;
+    // The slots whose handler tasks ended, linked through `Conn.doneNext`.
+    doneHead: ?i64 = null;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
     // The handler tasks of fiber mode, and the word that a task that ends
@@ -1836,6 +1847,11 @@ Server :: struct {
         if self.cfg.fibers {
             self.fiberTasks.cancel();
             self.fiberDoneN = 0;
+            while slot := self.doneHead {
+                self.doneHead = self.conns[slot].doneNext;
+                self.conns[slot].doneNext = null;
+                self.conns[slot].doneListed = false;
+            }
         }
         i = 0;
         while i < self.cfg.maxConn {
@@ -2483,39 +2499,38 @@ Server :: struct {
     // Gated on the counter; runs right after each drive.
     finalizeFibers :: (self: *Server) {
         if self.fiberDoneN == 0 { return; }
-        i : i64 = 0;
-        while i < self.cfg.maxConn {
+        while i := self.doneHead {
             c: *Conn = *self.conns[i];
-            if c.fiberDone {
-                c.fiberDone = false;
-                self.fiberDoneN -= 1;
-                c.fiberOn = false;
-                if c.bchan != null {   // the conn's channel ref (streamed dispatch)
-                    c.bchan.release();
-                    c.bchan = null;
-                }
-                early := c.fiberEarly;
-                c.fiberEarly = false;
-                if !early {
-                    // Re-arm the read watch parked at dispatch / body-eof
-                    // (pipelined bytes may be waiting). An early-response
-                    // conn stays read-parked: inbound is discard-only
-                    // until the linger close.
-                    rae := false;
-                    self.readOn(i) catch { rae = true; };
-                    if rae {
-                        self.emit(EventKind.READ_FAULT, i, 0);
-                        self.connClose(i);
-                        i += 1;
-                        continue;
-                    }
-                }
-                self.stRequests += 1;
-                c.state = CONN_READING;
-                self.setDeadline(i, self.cfg.timeoutRequestMs);
-                self.writeMore(i, false);
+            self.doneHead = c.doneNext;
+            c.doneNext = null;
+            c.doneListed = false;
+            if !c.fiberDone { continue; }
+            c.fiberDone = false;
+            self.fiberDoneN -= 1;
+            c.fiberOn = false;
+            if c.bchan != null {   // the conn's channel ref (streamed dispatch)
+                c.bchan.release();
+                c.bchan = null;
             }
-            i += 1;
+            early := c.fiberEarly;
+            c.fiberEarly = false;
+            if !early {
+                // Re-arm the read watch parked at dispatch / body-eof
+                // (pipelined bytes may be waiting). An early-response
+                // conn stays read-parked: inbound is discard-only
+                // until the linger close.
+                rae := false;
+                self.readOn(i) catch { rae = true; };
+                if rae {
+                    self.emit(EventKind.READ_FAULT, i, 0);
+                    self.connClose(i);
+                    continue;
+                }
+            }
+            self.stRequests += 1;
+            c.state = CONN_READING;
+            self.setDeadline(i, self.cfg.timeoutRequestMs);
+            self.writeMore(i, false);
         }
     }
 
