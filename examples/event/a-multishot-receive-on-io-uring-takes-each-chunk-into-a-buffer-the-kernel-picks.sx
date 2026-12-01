@@ -1,0 +1,108 @@
+// On io_uring a fiber of a pinned worker keeps a multishot accept and a
+// multishot receive on the ring of its worker. The receive takes each chunk
+// into a buffer that the kernel picks from a buffer ring. Where the ring has
+// no free buffer, the receive ends with ENOBUFS. The handler of the receive
+// runs on the thread of the worker, outside a fiber: it gives the buffers
+// back and arms the receive again.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+ur :: @import "modules/std/net/uring.sx";
+
+ENOBUFS :: 105;
+
+Acceptor :: struct {
+    op: event.RingOp = .{};
+    fd: i32 = -1;
+    ended: bool = false;
+    last: i32 = 0;
+}
+
+Receiver :: struct {
+    op: event.RingOp = .{};
+    core: *evm.evented.Core = null;
+    fd: i32 = -1;
+    br: evm.evented.BufRing = .{};
+    text: [64]u8 = ---;
+    total: i64 = 0;
+    chunks: i64 = 0;
+    held: [8]u16 = ---;
+    heldCount: i64 = 0;
+    nobufs: i64 = 0;
+    ended: bool = false;
+    last: i32 = 0;
+}
+
+onAccept :: (op: *event.RingOp, res: i32, flags: u32) {
+    a : *Acceptor = @reinterpret(*Acceptor, op);
+    if res >= 0 { a.fd = res; }
+    if (flags & ur.IORING_CQE_F_MORE) == 0 {
+        a.ended = true;
+        a.last = res;
+    }
+}
+
+onReceive :: (op: *event.RingOp, res: i32, flags: u32) {
+    r : *Receiver = @reinterpret(*Receiver, op);
+    if res > 0 and (flags & ur.IORING_CQE_F_BUFFER) != 0 {
+        bid := (flags >> ur.IORING_CQE_BUFFER_SHIFT).(u16);
+        src := r.br.buffer(bid);
+        for i in 0..res.(i64) { r.text[r.total + i] = src[i]; }
+        r.total += res.(i64);
+        r.chunks += 1;
+        r.held[r.heldCount] = bid;
+        r.heldCount += 1;
+    }
+    if (flags & ur.IORING_CQE_F_MORE) != 0 { return; }
+    if res == -ENOBUFS {
+        r.nobufs += 1;
+        for i in 0..r.heldCount { r.br.recycle(r.held[i]); }
+        r.heldCount = 0;
+        r.br.publish();
+        if evm.evented.recvMulti(r.core, r.fd, *r.br, op) { return; }
+    }
+    r.ended = true;
+    r.last = res;
+}
+
+main :: () -> i64 {
+    wild, ok := socket.parseAddr("127.0.0.1", 0);
+    if !ok { return 1; }
+    l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if socket.bindTo(l, *wild) != 0 or socket.listen(l, 4) != 0 { print("no listener\n"); return 1; }
+    port := socket.localPort(l) ?? { print("no port\n"); return 1; };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        acc : Acceptor = .{};
+        acc.op.handler = onAccept;
+        if !evm.evented.acceptMulti(*ev, l, *acc.op) { print("no ring\n"); return 1; }
+        at, _ := socket.parseAddr("127.0.0.1", port);
+        a := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        if socket.connectTo(a, *at) != 0 { print("no connect\n"); return 1; }
+        while acc.fd < 0 { io.sleep(io.ms(1)) catch {}; }
+
+        rc : Receiver = .{ core = *ev, fd = acc.fd };
+        rc.op.handler = onReceive;
+        if !evm.evented.setupBufRing(*ev, *rc.br, 2, 8, 1) { print("no buffer ring\n"); return 1; }
+        _ = evm.evented.recvMulti(*ev, acc.fd, *rc.br, *rc.op);
+        msg := "abcdefghijklmnopqrstuvwx";
+        c.write(a, msg.ptr, msg.len);
+        while rc.total < msg.len and !rc.ended { io.sleep(io.ms(1)) catch {}; }
+        print("received {} in {} chunks, out of buffers {} time\n", string{ ptr = *rc.text[0], len = rc.total }, rc.chunks, rc.nobufs);
+        for i in 0..rc.heldCount { rc.br.recycle(rc.held[i]); }
+        rc.heldCount = 0;
+        rc.br.publish();
+        c.close(a);
+        while !rc.ended { io.sleep(io.ms(1)) catch {}; }
+        print("the end of the stream gives {}\n", rc.last);
+
+        _ = evm.evented.cancelMulti(*ev, *acc.op);
+        while !acc.ended { io.sleep(io.ms(1)) catch {}; }
+        print("the canceled accept ends with {}\n", acc.last);
+        rc.br.deinit();
+        c.close(acc.fd);
+    }
+    ev.deinit();
+    c.close(l);
+    0
+}

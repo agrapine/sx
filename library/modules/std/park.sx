@@ -2,8 +2,8 @@
 //
 // A waiter is a `Waiter` record that the waiter owns: on the stack of a
 // thread, or in the record of a fiber. A thread waits on its record: with
-// the futex of the OS on Linux and Android, and with the mutex and condition
-// variable of the record on Apple targets. A fiber, or a thread in poll(2),
+// the futex of the OS on Linux and Android, and with a mutex and a condition
+// variable on its stack on Apple targets. A fiber, or a thread in poll(2),
 // parks with callbacks: `wake` claims it, releases the
 // record, and then makes it ready. `wake` can run on any thread, and it
 // wakes the waiters of every `Io` on the address.
@@ -61,14 +61,14 @@ park :: scope {
         state: atomic.Atomic(u32) = .{ value = 3 };
         linked: bool = false;
         kind: WaiterKind = .thread;
+        // The fiber of a fiber or poll waiter. The `ThreadSync` of a thread
+        // waiter, on the stack of its thread.
         fiber: *void = null;
         owner: *void = null;
         claim: ?FiberClaim = null;
         ready: ?FiberReady = null;
         // The shard that holds the record, or null for a bucket.
         shard: ?*Shard = null;
-        // The parker of a thread waiter.
-        sync: ThreadSync = ---;
     }
 
     // A lock on one word: an `os_unfair_lock` on Apple targets, else a futex
@@ -595,7 +595,8 @@ park :: scope {
             sleepTo(d);
             return .timedOut;
         }
-        w : Waiter = .{ addr = addr };
+        sync : ThreadSync = ---;
+        w : Waiter = .{ addr = addr, fiber = *sync };
         initSync(*w);
         if !enqueue(*w, expected) {
             finishSync(*w);
@@ -666,24 +667,26 @@ park :: scope {
 
         unlockWord :: (w: *u32) { os_unfair_lock_unlock(w); }
 
+        syncOf :: (w: *Waiter) -> *ThreadSync { return w.fiber.(*ThreadSync); }
+
         initSync :: (w: *Waiter) {
-            c.pthread_mutex_init(*w.sync.mutex, null);
-            c.pthread_cond_init(*w.sync.cond, null);
+            c.pthread_mutex_init(*syncOf(w).mutex, null);
+            c.pthread_cond_init(*syncOf(w).cond, null);
         }
 
         // The thread takes the mutex that the wake held while it released
         // the record, so the wake is out of the record before it dies.
         finishSync :: (w: *Waiter) {
-            c.pthread_mutex_lock(*w.sync.mutex);
-            c.pthread_mutex_unlock(*w.sync.mutex);
-            c.pthread_cond_destroy(*w.sync.cond);
-            c.pthread_mutex_destroy(*w.sync.mutex);
+            c.pthread_mutex_lock(*syncOf(w).mutex);
+            c.pthread_mutex_unlock(*syncOf(w).mutex);
+            c.pthread_cond_destroy(*syncOf(w).cond);
+            c.pthread_mutex_destroy(*syncOf(w).mutex);
         }
 
         // Waits while `w` is in its bucket, until the deadline. A signal does
         // not end a wait on a condition variable.
         waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
-            m := *w.sync.mutex;
+            m := *syncOf(w).mutex;
             c.pthread_mutex_lock(m);
             r : OsEnd = .returned;
             while w.state.load(.acquire) == WAITING {
@@ -692,9 +695,9 @@ park :: scope {
                     ts : c.Timespec = .{};
                     ts.sec = left / 1_000_000_000;
                     ts.nsec = left % 1_000_000_000;
-                    pthread_cond_timedwait_relative_np(*w.sync.cond, m, *ts);
+                    pthread_cond_timedwait_relative_np(*syncOf(w).cond, m, *ts);
                 } else {
-                    c.pthread_cond_wait(*w.sync.cond, m);
+                    c.pthread_cond_wait(*syncOf(w).cond, m);
                 }
             }
             c.pthread_mutex_unlock(m);
@@ -702,17 +705,17 @@ park :: scope {
         }
 
         waitReleased :: (w: *Waiter) {
-            m := *w.sync.mutex;
+            m := *syncOf(w).mutex;
             c.pthread_mutex_lock(m);
-            while w.state.load(.acquire) == TAKEN { c.pthread_cond_wait(*w.sync.cond, m); }
+            while w.state.load(.acquire) == TAKEN { c.pthread_cond_wait(*syncOf(w).cond, m); }
             c.pthread_mutex_unlock(m);
         }
 
         releaseThread :: (w: *Waiter) {
-            m := *w.sync.mutex;
+            m := *syncOf(w).mutex;
             c.pthread_mutex_lock(m);
             w.state.store(RELEASED, .release);
-            c.pthread_cond_signal(*w.sync.cond);
+            c.pthread_cond_signal(*syncOf(w).cond);
             c.pthread_mutex_unlock(m);
         }
     } else {
