@@ -223,18 +223,6 @@ mem :: scope {
             Arena{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parentAlloc, firstSize = alignUp(clampSize(size), 16) }
         }
 
-        // A chunk with room for `size` bytes past its header, its `endIndex`
-        // and `next` unset. Null when the parent has no memory.
-        newChunk :: (a: *Arena, prevCap: i64, size: i64) -> ?*ArenaChunk {
-            len := chunkLen(prevCap, a.firstSize, size);
-            raw := a.parent.allocBytes(len);
-            if raw == null { return null; }
-            chunk := raw.(*ArenaChunk);
-            chunk.cap = len;
-            chunk.pad = 0;
-            chunk
-        }
-
         // The bytes of all chunks, headers included.
         capacity :: (a: *Arena) -> i64 {
             total : i64 = 0;
@@ -283,57 +271,79 @@ mem :: scope {
         }
     }
 
-    impl Allocator for Arena {
-        allocBytes :: (self: *Arena, size: i64) -> *void {
-            if size < 0 or size > ARENA_MAX { return null; }
-            aligned := alignUp(size, 16);
-            first := self.head.load(.acquire);
-            spare : ?*ArenaChunk = null;
-            while true {
-                prevCap : i64 = 0;
-                // A size that does not fit leaves the index of the chunk as
-                // it is: a later smaller size can still take its room.
-                if chunk := first {
-                    room := chunk.room();
-                    if aligned <= room and chunk.endIndex.load(.relaxed) <= room - aligned {
-                        at := chunk.endIndex.fetchAdd(aligned, .relaxed);
-                        if at >= 0 and at <= room - aligned {
-                            if s := spare { self.parent.deallocBytes(s); }
-                            return chunk.bytes(at);
-                        }
+    // A chunk from `parent` with room for `size` bytes past its header, its
+    // `endIndex` and `next` unset. Null when the parent has no memory.
+    newChunk :: (parent: Allocator, firstSize: i64, prevCap: i64, size: i64) -> ?*ArenaChunk {
+        len := chunkLen(prevCap, firstSize, size);
+        raw := parent.allocBytes(len);
+        if raw == null { return null; }
+        chunk := raw.(*ArenaChunk);
+        chunk.cap = len;
+        chunk.pad = 0;
+        chunk
+    }
+
+    // The allocation of an arena that several threads use: one atomic add,
+    // and a compare-and-swap of `head` for a new chunk.
+    bumpShared :: (head: *atomic.Atomic(?*ArenaChunk), parent: Allocator, firstSize: i64, size: i64) -> *void {
+        if size < 0 or size > ARENA_MAX { return null; }
+        aligned := alignUp(size, 16);
+        first := head.load(.acquire);
+        spare : ?*ArenaChunk = null;
+        while true {
+            prevCap : i64 = 0;
+            // A size that does not fit leaves the index of the chunk as
+            // it is: a later smaller size can still take its room.
+            if chunk := first {
+                room := chunk.room();
+                if aligned <= room and chunk.endIndex.load(.relaxed) <= room - aligned {
+                    at := chunk.endIndex.fetchAdd(aligned, .relaxed);
+                    if at >= 0 and at <= room - aligned {
+                        if s := spare { parent.deallocBytes(s); }
+                        return chunk.bytes(at);
                     }
-                    prevCap = chunk.cap;
                 }
-                if s := spare {
-                    if s.room() < aligned {
-                        self.parent.deallocBytes(s);
-                        spare = null;
-                    }
-                }
-                if spare == null { spare = self.newChunk(prevCap, aligned); }
-                fresh := spare ?? { break; };
-                fresh.endIndex.store(aligned, .relaxed);
-                fresh.next = first;
-                if won := self.head.compareExchange(first, fresh, .release, .acquire) {
-                    first = won;
-                } else {
-                    return fresh.bytes(0);
+                prevCap = chunk.cap;
+            }
+            if s := spare {
+                if s.room() < aligned {
+                    parent.deallocBytes(s);
+                    spare = null;
                 }
             }
-            // The parent has no memory.
-            null
+            if spare == null { spare = newChunk(parent, firstSize, prevCap, aligned); }
+            fresh := spare ?? { break; };
+            fresh.endIndex.store(aligned, .relaxed);
+            fresh.next = first;
+            if won := head.compareExchange(first, fresh, .release, .acquire) {
+                first = won;
+            } else {
+                return fresh.bytes(0);
+            }
+        }
+        // The parent has no memory.
+        null
+    }
+
+    impl Allocator for Arena {
+        allocBytes :: (self: *Arena, size: i64) -> *void {
+            bumpShared(*self.head, self.parent, self.firstSize, size)
         }
         deallocBytes :: (self: *Arena, ptr: *void) {}
     }
 
     // An arena for one thread at a time: an allocation is a bump of an index,
     // with no atomic operation. Each allocation is 16-byte aligned. The first
-    // chunk holds `size` bytes and is made at the first allocation.
+    // chunk holds `size` bytes and is made at the first allocation. Once
+    // `shared` is true, an allocation is that of `Arena`, safe from any
+    // thread. An `Io` sets it before it gives the context to a task that can
+    // run on another thread (`shareContextArena`).
     LocalArena :: struct {
-        head: ?*ArenaChunk = null;
+        head: atomic.Atomic(?*ArenaChunk) = .{ value = null };
         parent: Allocator;
         firstSize: i64 = 0;
         guard: OneThread = .{};
+        shared: bool = false;
 
         init :: (parentAlloc: Allocator, size: i64) -> LocalArena {
             LocalArena{ parent = parentAlloc, firstSize = alignUp(clampSize(size), 16) }
@@ -341,7 +351,7 @@ mem :: scope {
 
         // Keeps the newest chunk and frees the others.
         reset :: (a: *LocalArena) {
-            if first := a.head {
+            if first := a.head.value {
                 it := first.next;
                 while chunk := it {
                     it = chunk.next;
@@ -353,22 +363,29 @@ mem :: scope {
         }
 
         deinit :: (a: *LocalArena) {
-            it := a.head;
+            it := a.head.value;
             while chunk := it {
                 it = chunk.next;
                 a.parent.deallocBytes(chunk);
             }
-            a.head = null;
+            a.head.value = null;
         }
+    }
+
+    // Sets `shared` of the LocalArena of `context.allocator`, where the
+    // allocator is one. Runs before the context goes to another thread.
+    shareContextArena :: () {
+        if a := context.allocator.(?*LocalArena) { a.shared = true; }
     }
 
     impl Allocator for LocalArena {
         allocBytes :: (self: *LocalArena, size: i64) -> *void {
+            if self.shared { return bumpShared(*self.head, self.parent, self.firstSize, size); }
             if size < 0 or size > ARENA_MAX { return null; }
             self.guard.enter("two threads are inside one LocalArena");
             aligned := alignUp(size, 16);
             prevCap : i64 = 0;
-            if chunk := self.head {
+            if chunk := self.head.value {
                 at := chunk.endIndex.value;
                 if at + aligned <= chunk.room() {
                     chunk.endIndex.value = at + aligned;
@@ -387,8 +404,8 @@ mem :: scope {
             fresh.cap = len;
             fresh.pad = 0;
             fresh.endIndex = .{ value = aligned };
-            fresh.next = self.head;
-            self.head = fresh;
+            fresh.next = self.head.value;
+            self.head.value = fresh;
             self.guard.leave();
             fresh.bytes(0)
         }
