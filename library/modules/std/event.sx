@@ -84,11 +84,13 @@ event :: scope {
         op: ?*RingOp = null;
         res: i32 = 0;
         flags: u32 = 0;
-        // An event of `watchReady` or `watchWriteOnce` on epoll or kqueue,
-        // with the generation of the watch of `fd` at the `wait` that gave
-        // it. The owner of the loop drops it where `readyGen(fd)` differs:
-        // the watch ended, or a new watch of the descriptor took its place.
+        // An event of `watchReady` (`readyWrite` false) or `watchWriteOnce`
+        // on epoll or kqueue, with the generation of that watch of `fd` at
+        // the `wait` that gave it. The owner of the loop drops it where
+        // `readyGen(fd, readyWrite)` differs: the watch ended, or a new watch
+        // of the descriptor took its place.
         ready: bool = false;
+        readyWrite: bool = false;
         readyGen: u64 = 0;
     }
 
@@ -715,10 +717,11 @@ event :: scope {
         once: bool = false;
         // A registration of `watchEdge`: its read events go to `op`, and
         // the next write event goes to `wop` where `armWrite` set it. `gen`
-        // is the generation of the watch.
+        // is the generation of the read watch, `wgen` of the write watch.
         op: ?*RingOp = null;
         wop: ?*RingOp = null;
         gen: u64 = 0;
+        wgen: u64 = 0;
     }
 
     // The most events of one `epoll_wait`.
@@ -730,7 +733,7 @@ event :: scope {
         wakeUdata: i64 = 0;
         // Indexed by fd: the registration of the fd, or null.
         regs: List(?Reg) = .{};
-        // The generation of the last `watchEdge`.
+        // The last generation that a watch took.
         readySeq: u64 = 0;
 
         init :: () -> (EpollLoop, !Error) {
@@ -858,24 +861,39 @@ event :: scope {
             r := self.regOf(fd) ?? { return false; };
             if r.op == null or r.wop != null { return false; }
             if !ep.epCtl(self.epfd, ep.EPOLL_CTL_MOD, fd, ep.EDGE_READ | ep.EPOLLOUT) { return false; }
-            self.regs.items[fd.(i64)] = Reg{ mask = ep.EDGE_READ | ep.EPOLLOUT, op = r.op, wop = op, gen = r.gen };
+            self.readySeq += 1;
+            self.regs.items[fd.(i64)] = Reg{ mask = ep.EDGE_READ | ep.EPOLLOUT, op = r.op, wop = op, gen = r.gen, wgen = self.readySeq };
             return true;
         }
 
-        // Ends the armed write of `fd` with `op`. A change of the interest
-        // of an edge-triggered registration reports the readiness that
-        // holds: a read edge that came with the write event comes again.
-        disarmWrite :: (self: *EpollLoop, fd: i32, op: *RingOp) {
-            r := self.regOf(fd) ?? { return; };
-            if r.wop != op { return; }
-            self.regs.items[fd.(i64)] = Reg{ mask = ep.EDGE_READ, op = r.op, gen = r.gen };
+        // Removes EPOLLOUT from the registration of `fd` and keeps the
+        // generation of its write watch. A change of the interest of an
+        // edge-triggered registration reports the readiness that holds: a
+        // read edge that came with the write event comes again.
+        dropWrite :: (self: *EpollLoop, fd: i32, r: Reg) {
+            self.regs.items[fd.(i64)] = Reg{ mask = ep.EDGE_READ, op = r.op, gen = r.gen, wgen = r.wgen };
             ep.epCtl(self.epfd, ep.EPOLL_CTL_MOD, fd, ep.EDGE_READ);
         }
 
-        // The generation of the `watchEdge` of `fd`, or 0.
-        readyGen :: (self: *EpollLoop, fd: i32) -> u64 {
+        // Ends the armed write of `fd` with `op`. A write event of `op` that
+        // a `wait` gave before is dropped too: the write watch takes a new
+        // generation while the read watch of `fd` stays.
+        disarmWrite :: (self: *EpollLoop, fd: i32, op: *RingOp) {
+            r := self.regOf(fd) ?? { return; };
+            if r.op == null { return; }
+            if wo := r.wop {
+                if wo != op { return; }
+                ep.epCtl(self.epfd, ep.EPOLL_CTL_MOD, fd, ep.EDGE_READ);
+            }
+            self.readySeq += 1;
+            self.regs.items[fd.(i64)] = Reg{ mask = ep.EDGE_READ, op = r.op, gen = r.gen, wgen = self.readySeq };
+        }
+
+        // The generation of the read (`write` false) or the write watch of
+        // the `watchEdge` of `fd`, or 0.
+        readyGen :: (self: *EpollLoop, fd: i32, write: bool) -> u64 {
             r := self.regOf(fd) ?? { return 0; };
-            return r.gen;
+            return if write then r.wgen else r.gen;
         }
 
         // The loop's wake channel: an eventfd registered for EPOLLIN. wake()
@@ -922,24 +940,29 @@ event :: scope {
                     e.udata = self.wakeUdata;
                 } else {
                     if r := self.regOf(fd) {
-                        bits := (evr.events & (ep.EPOLLIN | ep.EPOLLOUT | ep.EPOLLERR | ep.EPOLLHUP | ep.EPOLLRDHUP)).(i32);
-                        if wo := r.wop {
-                            if (bits & (READY_OUT | READY_ERR | READY_HUP)) != 0 {
-                                e.op = wo;
-                                e.res = bits & (READY_OUT | READY_ERR | READY_HUP);
-                                self.disarmWrite(fd, wo);
+                        if r.op != null or r.wop != null {
+                            bits := (evr.events & (ep.EPOLLIN | ep.EPOLLOUT | ep.EPOLLERR | ep.EPOLLHUP | ep.EPOLLRDHUP)).(i32);
+                            if wo := r.wop {
+                                if (bits & (READY_OUT | READY_ERR | READY_HUP)) != 0 {
+                                    e.op = wo;
+                                    e.res = bits & (READY_OUT | READY_ERR | READY_HUP);
+                                    e.ready = true;
+                                    e.readyWrite = true;
+                                    e.readyGen = r.wgen;
+                                    self.dropWrite(fd, r);
+                                }
                             }
-                        }
-                        if e.op == null {
-                            if o := r.op {
-                                e.op = o;
-                                e.res = bits & ~READY_OUT;
-                                e.flags = READY_MORE;
+                            if e.op == null {
+                                if o := r.op {
+                                    if (bits & ~READY_OUT) != 0 {
+                                        e.op = o;
+                                        e.res = bits & ~READY_OUT;
+                                        e.flags = READY_MORE;
+                                        e.ready = true;
+                                        e.readyGen = r.gen;
+                                    }
+                                }
                             }
-                        }
-                        if e.op != null {
-                            e.ready = true;
-                            e.readyGen = r.gen;
                         }
                         e.udata = r.udata;
                         if r.once { self.regs.items[fd.(i64)] = Reg{ udata = r.udata, once = true }; }
@@ -1100,10 +1123,11 @@ event :: scope {
             return false;
         }
 
-        // The generation of the watch of `fd` on epoll, or 0.
-        readyGen :: (self: *Loop, fd: i32) -> u64 {
+        // The generation of the read (`write` false) or the write watch of
+        // `fd` on epoll, or 0.
+        readyGen :: (self: *Loop, fd: i32, write: bool) -> u64 {
             if self.ring != null { return 0; }
-            return self.poller.readyGen(fd);
+            return self.poller.readyGen(fd, write);
         }
 
         // A loop on epoll only.
@@ -1208,12 +1232,15 @@ event :: scope {
         read: ?u32 = null;
         write: ?u32 = null;
         // The op of the `watchReady` of the descriptor, the op of its
-        // `watchWriteOnce` until its event, and the generation of the watch.
+        // `watchWriteOnce` until its event, and the generations of the two
+        // watches.
         op: ?*RingOp = null;
         wop: ?*RingOp = null;
         gen: u64 = 0;
-        // The read filter can hold a knote of `watchOnce`.
+        wgen: u64 = 0;
+        // The read or the write filter can hold a knote of `watchOnce`.
         onceRead: bool = false;
+        onceWrite: bool = false;
     }
 
     Loop :: struct {
@@ -1226,7 +1253,7 @@ event :: scope {
         // Indexed by descriptor. A place counts only while the entry there
         // is a queued change of that descriptor and filter.
         queued: List(KqQueued) = .{};
-        // The generation of the last `watchReady` or `unwatchReady`.
+        // The last generation that a watch took.
         readySeq: u64 = 0;
 
         init :: () -> (Loop, !Error) {
@@ -1266,9 +1293,10 @@ event :: scope {
 
         // Applies `flags` to `fd` in the read (`write` false) or the write
         // filter, in the `kevent` call of the next `wait`. The change takes
-        // the place of a queued change of the same descriptor and filter. An
-        // add that fails comes from a later `wait` as an event of `fd` with
-        // `err`.
+        // the place of a queued change of the same descriptor and filter,
+        // except an add after a delete: an `EV_ADD` keeps the flags of a
+        // knote that holds, so the delete applies first. An add that fails
+        // comes from a later `wait` as an event of `fd` with `err`.
         queueChange :: (self: *Loop, fd: i32, write: bool, flags: u16, udata: i64) -> !Error {
             if fd < 0 { raise .Register; }
             filter := if write then kqb.EVFILT_WRITE else kqb.EVFILT_READ;
@@ -1282,8 +1310,10 @@ event :: scope {
             if i := place.* {
                 k := i.(i64);
                 if k < pending.len and pending[k].ident == ch.ident and pending[k].filter == filter {
-                    pending[k] = ch;
-                    return;
+                    if (pending[k].flags & kqb.EV_DELETE) == 0 or (flags & kqb.EV_ADD) == 0 {
+                        pending[k] = ch;
+                        return;
+                    }
                 }
             }
             place.* = pending.len.(u32);
@@ -1298,25 +1328,24 @@ event :: scope {
         // a disabled filter.
         watchOnce :: (self: *Loop, fd: i32, write: bool, udata: i64) -> !Error {
             try self.queueChange(fd, write, kqb.EV_ADD | kqb.EV_ENABLE | kqb.EV_DISPATCH, udata);
-            if !write { self.queued.items[fd.(i64)].onceRead = true; }
+            if write { self.queued.items[fd.(i64)].onceWrite = true; } else { self.queued.items[fd.(i64)].onceRead = true; }
         }
         unwatchOnce :: (self: *Loop, fd: i32, write: bool) -> !Error {
             try self.queueChange(fd, write, kqb.EV_DELETE, 0);
-            if !write { self.queued.items[fd.(i64)].onceRead = false; }
+            if write { self.queued.items[fd.(i64)].onceWrite = false; } else { self.queued.items[fd.(i64)].onceRead = false; }
         }
 
         // Watches `fd` for reading and the end of the stream until
         // `unwatchReady`: an `EV_ADD | EV_ENABLE | EV_CLEAR` of the read
-        // filter in the `kevent` call of the next `wait`. An `EV_ADD` keeps
-        // the flags of a knote that holds, so the knote of a `watchOnce`
-        // (`EV_DISPATCH`) goes first. Each event of the filter goes to
-        // `op`, with the READY bits in `res` and READY_MORE in `flags`. The
-        // filter reports again only once more bytes arrive: the owner reads
-        // until EAGAIN. False where `fd` holds a watch.
+        // filter in the `kevent` call of the next `wait`. The knote of a
+        // `watchOnce` (`EV_DISPATCH`) is deleted first. Each event of the
+        // filter goes to `op`, with the READY bits in `res` and READY_MORE in
+        // `flags`. The filter reports again only once more bytes arrive: the
+        // owner reads until EAGAIN. False where `fd` holds a watch.
         watchReady :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
             if fd < 0 or self.readyOp(fd) != null { return false; }
             if fd.(i64) < self.queued.len and self.queued.items[fd.(i64)].onceRead {
-                kqb.kqApply(self.kq, kqb.kevChange(fd, kqb.EVFILT_READ, kqb.EV_DELETE, 0));
+                self.queueChange(fd, false, kqb.EV_DELETE, 0) catch { return false; };
                 self.queued.items[fd.(i64)].onceRead = false;
             }
             self.queueChange(fd, false, kqb.EV_ADD | kqb.EV_ENABLE | kqb.EV_CLEAR, @reinterpret(usize, op).(i64)) catch { return false; };
@@ -1329,11 +1358,19 @@ event :: scope {
 
         // Sends one event to `op` once `fd`, which `watchReady` watches,
         // can take bytes: an `EV_ADD | EV_ENABLE | EV_ONESHOT` of the write
-        // filter. The event has no READY_MORE.
+        // filter, after a delete of the knote of a `watchOnce`. The event has
+        // no READY_MORE.
         watchWriteOnce :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
             if self.readyOp(fd) == null or self.queued.items[fd.(i64)].wop != null { return false; }
+            if self.queued.items[fd.(i64)].onceWrite {
+                self.queueChange(fd, true, kqb.EV_DELETE, 0) catch { return false; };
+                self.queued.items[fd.(i64)].onceWrite = false;
+            }
             self.queueChange(fd, true, kqb.EV_ADD | kqb.EV_ENABLE | kqb.EV_ONESHOT, @reinterpret(usize, op).(i64)) catch { return false; };
-            self.queued.items[fd.(i64)].wop = op;
+            q : *KqQueued = *self.queued.items[fd.(i64)];
+            q.wop = op;
+            self.readySeq += 1;
+            q.wgen = self.readySeq;
             return true;
         }
 
@@ -1347,17 +1384,26 @@ event :: scope {
             q.wop = null;
             self.readySeq += 1;
             q.gen = self.readySeq;
+            q.wgen = self.readySeq;
             self.queueChange(fd, false, kqb.EV_DELETE, 0) catch {};
             if hadWrite { self.queueChange(fd, true, kqb.EV_DELETE, 0) catch {}; }
             return false;
         }
 
-        // Ends the `watchWriteOnce` of `fd` at once. False: no event of
-        // `op` follows.
+        // Ends the `watchWriteOnce` of `fd` with `op` at once. A write event
+        // of `op` that a `wait` gave before is dropped too: the write watch
+        // takes a new generation while the read watch of `fd` stays. False:
+        // no event of `op` follows.
         unwatchWriteOnce :: (self: *Loop, fd: i32, op: *RingOp) -> bool {
-            if fd < 0 or fd.(i64) >= self.queued.len or self.queued.items[fd.(i64)].wop != op { return false; }
-            self.queued.items[fd.(i64)].wop = null;
-            self.queueChange(fd, true, kqb.EV_DELETE, 0) catch {};
+            if self.readyOp(fd) == null { return false; }
+            q : *KqQueued = *self.queued.items[fd.(i64)];
+            if wo := q.wop {
+                if wo != op { return false; }
+                q.wop = null;
+                self.queueChange(fd, true, kqb.EV_DELETE, 0) catch {};
+            }
+            self.readySeq += 1;
+            q.wgen = self.readySeq;
             return false;
         }
 
@@ -1367,10 +1413,12 @@ event :: scope {
             return self.queued.items[fd.(i64)].op;
         }
 
-        // The generation of the watch of `fd`.
-        readyGen :: (self: *Loop, fd: i32) -> u64 {
+        // The generation of the read (`write` false) or the write watch of
+        // `fd`.
+        readyGen :: (self: *Loop, fd: i32, write: bool) -> u64 {
             if fd < 0 or fd.(i64) >= self.queued.len { return 0; }
-            return self.queued.items[fd.(i64)].gen;
+            q := self.queued.items[fd.(i64)];
+            return if write then q.wgen else q.gen;
         }
 
         // `ev` as an event of the watch of its descriptor, where its filter
@@ -1385,6 +1433,7 @@ event :: scope {
                 o := q.op ?? { return e; };
                 if ev.udata != @reinterpret(usize, o) { return e; }
                 e.op = o;
+                e.readyGen = q.gen;
                 if e.err {
                     e.res = READY_ERR;
                     q.op = null;
@@ -1397,6 +1446,8 @@ event :: scope {
                 o := q.wop ?? { return e; };
                 if ev.udata != @reinterpret(usize, o) { return e; }
                 e.op = o;
+                e.readyWrite = true;
+                e.readyGen = q.wgen;
                 q.wop = null;
                 if e.err {
                     e.res = READY_ERR;
@@ -1406,7 +1457,6 @@ event :: scope {
                 }
             }
             e.ready = true;
-            e.readyGen = q.gen;
             return e;
         }
 
