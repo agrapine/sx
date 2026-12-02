@@ -901,6 +901,58 @@ brotli :: scope {
         }
     }
 
+    private matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
+        len := 0;
+        while b + len + 8 <= limit {
+            diff := load64(p, a + len) ^ load64(p, b + len);
+            if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
+            len += 8;
+        }
+        while b + len < limit and p[a + len] == p[b + len] { len += 1; }
+        len
+    }
+
+    // The best match at `i` by the score of RFC 7932 encoders: 135 per
+    // copied byte, less 30 per bit of the distance, with a bonus for the
+    // last distance and a smaller one for the other three of the ring. The
+    // bucket of `i` in `table` then takes `i`. The table and parameters
+    // come as arguments, so that the stores to the table reload none of
+    // them.
+    private findMatch :: (p: [*]u8, i: i64, end: i64, window: i64, ring: *[4]i64, table: [*]u32, base: i64, shift: u64, ways: i64) -> Match {
+        best := Match{ len = 0, dist = 0, score = 100 };
+        word := load32(p, i);
+        k := 0;
+        while k < 4 {
+            d := ring[k];
+            if d <= i and d <= window and load32(p, i - d) == word {
+                len := 4 + matchLength(p, i - d + 4, i + 4, end);
+                score := 135 * len + (if k == 0 then 15 else -40);
+                if score > best.score { best = .{ len = len, dist = d, score = score }; }
+            }
+            k += 1;
+        }
+        // Past a restart in the middle of a call `base` is below 1, and an
+        // empty bucket holds 0.
+        low := if base > 1 then base else 1;
+        bucket := (((word.(u64) * 506832829) & 4294967295) >> shift).(i64) * ways;
+        k = 0;
+        while k < ways {
+            entry := table[bucket + k].(i64);
+            if entry >= low {
+                cand := entry - base;
+                dist := i - cand;
+                if dist > 0 and dist <= window and load32(p, cand) == word and (best.len == 0 or (i + best.len < end and p[cand + best.len] == p[i + best.len])) {
+                    len := 4 + matchLength(p, cand + 4, i + 4, end);
+                    score := 135 * len - 30 * (bits.bitLength(dist) - 1);
+                    if score > best.score { best = .{ len = len, dist = dist, score = score }; }
+                }
+            }
+            k += 1;
+        }
+        table[bucket + (i & (ways - 1))] = (i + base).(u32);
+        best
+    }
+
     private EncodeState :: struct {
         alloc: Allocator;
         options: Options;
@@ -1053,60 +1105,9 @@ brotli :: scope {
             w.pos += len;
         }
 
-        matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
-            len := 0;
-            while b + len + 8 <= limit {
-                diff := load64(p, a + len) ^ load64(p, b + len);
-                if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
-                len += 8;
-            }
-            while b + len < limit and p[a + len] == p[b + len] { len += 1; }
-            len
-        }
-
-        hashOf :: (self: *EncodeState, word: i64) -> i64 {
-            (((word.(u64) * 506832829) & 4294967295) >> (32 - self.tableBits).(u64)).(i64) * self.ways
-        }
-
-        // The best match at `i` by the score of RFC 7932 encoders: 135 per
-        // copied byte, less 30 per bit of the distance, with a bonus for
-        // the last distance and a smaller one for the other three of the
-        // ring.
+        // The best match at `i`; see `findMatch`.
         search :: (self: *EncodeState, p: [*]u8, i: i64, end: i64, window: i64, ring: *[4]i64) -> Match {
-            best := Match{ len = 0, dist = 0, score = 100 };
-            word := load32(p, i);
-            k := 0;
-            while k < 4 {
-                d := ring[k];
-                if d <= i and d <= window and load32(p, i - d) == word {
-                    len := 4 + EncodeState.matchLength(p, i - d + 4, i + 4, end);
-                    score := 135 * len + (if k == 0 then 15 else -40);
-                    if score > best.score { best = .{ len = len, dist = d, score = score }; }
-                }
-                k += 1;
-            }
-            table := self.table.ptr;
-            base := self.base;
-            // Past a restart in the middle of a call `base` is below 1, and
-            // an empty bucket holds 0.
-            low := if base > 1 then base else 1;
-            bucket := self.hashOf(word);
-            k = 0;
-            while k < self.ways {
-                entry := table[bucket + k].(i64);
-                if entry >= low {
-                    cand := entry - base;
-                    dist := i - cand;
-                    if dist > 0 and dist <= window and load32(p, cand) == word and (best.len == 0 or (i + best.len < end and p[cand + best.len] == p[i + best.len])) {
-                        len := 4 + EncodeState.matchLength(p, cand + 4, i + 4, end);
-                        score := 135 * len - 30 * (bits.bitLength(dist) - 1);
-                        if score > best.score { best = .{ len = len, dist = dist, score = score }; }
-                    }
-                }
-                k += 1;
-            }
-            table[bucket + (i & (self.ways - 1))] = (i + base).(u32);
-            best
+            findMatch(p, i, end, window, ring, self.table.ptr, self.base, (32 - self.tableBits).(u64), self.ways)
         }
 
         compressBlock :: (self: *EncodeState, w: *BitWriter, src: string, start: i64, end: i64, window: i64, ring: *[4]i64) {
@@ -1122,19 +1123,20 @@ brotli :: scope {
             stride := if quality >= 4 then 1 else 3;
             skipShift := if quality >= 4 then 9 else 5;
             commands := self.commands.ptr;
+            shift := (32 - self.tableBits).(u64);
             count := 0;
             i := start;
             literalStart := start;
             last := end - 4;
             while i <= last {
-                best := self.search(p, i, end, window, *parseRing);
+                best := findMatch(p, i, end, window, *parseRing, table, base, shift, ways);
                 if best.len == 0 {
                     i += 1 + ((i - literalStart) >> skipShift);
                     continue;
                 }
                 step := 0;
                 while step < lazySteps and i + 1 <= last and best.len < 128 {
-                    next := self.search(p, i + 1, end, window, *parseRing);
+                    next := findMatch(p, i + 1, end, window, *parseRing, table, base, shift, ways);
                     if next.score < best.score + 175 { break; }
                     best = next;
                     i += 1;
@@ -1153,7 +1155,7 @@ brotli :: scope {
                 matchEnd := i + best.len;
                 j := i + 1;
                 while j + 4 <= matchEnd and j <= last {
-                    h := self.hashOf(load32(p, j));
+                    h := (((load32(p, j).(u64) * 506832829) & 4294967295) >> shift).(i64) * ways;
                     table[h + (j & (ways - 1))] = (j + base).(u32);
                     j += stride;
                 }
@@ -1317,6 +1319,10 @@ brotli :: scope {
             command := *self.commandCode;
             distanceCode := *self.distanceCode;
             single := trees == 1;
+            lits : *Code = *(self.literalCodes[0]);
+            // The writer in a local, whose fields the stores to the output
+            // do not reload.
+            bw := w.*;
             pos = start;
             k = 0;
             while k < count {
@@ -1324,33 +1330,39 @@ brotli :: scope {
                 packed := commands[k + 1].(i64);
                 copy := packed & 4194303;
                 symbol := packed >> 22;
-                w.write(command.bits[symbol].(i64), command.depth[symbol].(i64));
+                bw.write(command.bits[symbol].(i64), command.depth[symbol].(i64));
                 ic := insertCode(insert);
                 cc := copyCode(if copy == 0 then 4 else copy);
-                if INSERT_BITS[ic] > 0 { w.write(insert - INSERT_BASE[ic], INSERT_BITS[ic]); }
-                if COPY_BITS[cc] > 0 { w.write((if copy == 0 then 4 else copy) - COPY_BASE[cc], COPY_BITS[cc]); }
+                if INSERT_BITS[ic] > 0 { bw.write(insert - INSERT_BASE[ic], INSERT_BITS[ic]); }
+                if COPY_BITS[cc] > 0 { bw.write((if copy == 0 then 4 else copy) - COPY_BASE[cc], COPY_BITS[cc]); }
                 literalEnd := pos + insert;
-                while pos < literalEnd {
-                    b := p[pos].(i64);
-                    tree := 0;
-                    if !single {
-                        previous := if pos > 0 then p[pos - 1].(i64) else 0;
-                        tree = self.treeOf[CLASS_CLUSTER[tables.BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2]];
+                if single {
+                    while pos < literalEnd {
+                        b := p[pos].(i64);
+                        bw.write(lits.bits[b].(i64), lits.depth[b].(i64));
+                        pos += 1;
                     }
-                    w.write(self.literalCodes[tree].bits[b].(i64), self.literalCodes[tree].depth[b].(i64));
-                    pos += 1;
+                } else {
+                    while pos < literalEnd {
+                        b := p[pos].(i64);
+                        previous := if pos > 0 then p[pos - 1].(i64) else 0;
+                        tree := self.treeOf[CLASS_CLUSTER[tables.BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2]];
+                        bw.write(self.literalCodes[tree].bits[b].(i64), self.literalCodes[tree].depth[b].(i64));
+                        pos += 1;
+                    }
                 }
                 if copy != 0 {
                     if symbol >= 128 {
                         d := commands[k + 2].(i64);
                         dsym := d & 63;
-                        w.write(distanceCode.bits[dsym].(i64), distanceCode.depth[dsym].(i64));
-                        if dsym >= 16 { w.write(d >> 6, 1 + ((dsym - 16) >> 1)); }
+                        bw.write(distanceCode.bits[dsym].(i64), distanceCode.depth[dsym].(i64));
+                        if dsym >= 16 { bw.write(d >> 6, 1 + ((dsym - 16) >> 1)); }
                     }
                     pos += copy;
                 }
                 k += 3;
             }
+            w.* = bw;
         }
 
         // The number of literal trees, and `treeOf` of each class cluster.
