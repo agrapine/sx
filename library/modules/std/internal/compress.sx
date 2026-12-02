@@ -13,6 +13,7 @@
 @import "modules/std/list.sx";
 @import "modules/std/compress.sx";
 @import "modules/std/encoding.sx";
+@import "modules/std/simd.sx";
 @import "modules/std/arch/x86.sx";
 @import "modules/std/arch/aarch64.sx";
 deflateContracts :: @import "modules/std/codecs/deflate_contracts.sx";
@@ -43,41 +44,47 @@ validateOutputLimit :: (maxOutput: i64) -> !compress.Error {
 // -----------------------------------------------------------------------------
 // Checksums
 
+// The Adler-32 (zlib) of `data`, continuing `initial`. Blocks of up to
+// 16 KiB run 32 bytes at a time in eight 32-bit lanes: lane i holds bytes
+// 4i to 4i + 3 of each 32, which shifts take apart (the lanes load little
+// endian). The weight 32 - k of byte k is 32 - 4i on the lane's sum less
+// 0 to 3 by the byte's place in the lane, so the loop multiplies nothing.
 adler32 :: (data: string, initial: i64 = 1) -> i64 {
-    // An empty slice is an ordinary zero-byte update, independently of its
-    // pointer representation. This keeps the native checksum API composable;
-    // a C null-pointer initializer query is not part of std.zlib.
-    // miniz keeps both accumulators in mz_uint32. A 5,552-byte block is
-    // specifically small enough to avoid overflow, so widening these to i64
-    // only makes the hot dependency chain and modulo operations more costly.
-    s1 := (initial & 0xffff).(u32);
-    s2 := ((initial >> 16) & 0xffff).(u32);
-    remaining := data.len;
-    blockLen := remaining % 5552;
+    s1 := initial & 0xffff;
+    s2 := (initial >> 16) & 0xffff;
+    p := data.ptr;
     at := 0;
-    while remaining > 0 {
-        end := at + blockLen;
-        // This is miniz's eight-byte dependency-unrolled checksum loop.
-        // Besides matching the upstream fast path, the straight-line updates
-        // avoid a branch and index recurrence for every source byte.
-        while at + 7 < end {
-            s1 += data[at].(u32); s2 += s1;
-            s1 += data[at + 1].(u32); s2 += s1;
-            s1 += data[at + 2].(u32); s2 += s1;
-            s1 += data[at + 3].(u32); s2 += s1;
-            s1 += data[at + 4].(u32); s2 += s1;
-            s1 += data[at + 5].(u32); s2 += s1;
-            s1 += data[at + 6].(u32); s2 += s1;
-            s1 += data[at + 7].(u32); s2 += s1;
-            at += 8;
+    zero : @Vector(8, u32) = .[0, 0, 0, 0, 0, 0, 0, 0];
+    weights : @Vector(8, u32) = .[32, 28, 24, 20, 16, 12, 8, 4];
+    while data.len - at >= 32 {
+        n := (data.len - at) >> 5;
+        if n > 512 { n = 512; }
+        sums := zero;
+        prefix := zero;
+        lower := zero;
+        j := 0;
+        while j < n {
+            x := simd.load(@Vector(8, u32), *p[at]);
+            b3 := x >> 24;
+            b23 := ((x >> 16) & 255) + b3;
+            b123 := ((x >> 8) & 255) + b23;
+            prefix += sums;
+            sums += (x & 255) + b123;
+            lower += b123 + b23 + b3;
+            at += 32;
+            j += 1;
         }
-        while at < end { s1 += data[at].(u32); s2 += s1; at += 1; }
+        s2 += 32 * n * s1 + 32 * simd.reduceAdd(prefix).(i64) + simd.reduceAdd(sums * weights).(i64) - simd.reduceAdd(lower).(i64);
+        s1 += simd.reduceAdd(sums).(i64);
         s1 = s1 % 65521;
         s2 = s2 % 65521;
-        remaining -= blockLen;
-        blockLen = 5552;
     }
-    (s2 << 16) | s1
+    while at < data.len {
+        s1 += p[at].(i64);
+        s2 += s1;
+        at += 1;
+    }
+    ((s2 % 65521) << 16) | (s1 % 65521)
 }
 
 // Slicing-by-16 tables: entry `t * 256 + b` is the CRC-32 of the byte `b`
