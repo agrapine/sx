@@ -1587,9 +1587,86 @@ pub const Ops = struct {
         }
     }
 
+    /// A call of the LLVM intrinsic `name`, through an internal wrapper
+    /// function whose `"target-features"` enable `requires`: the caller may
+    /// have proven the features by `@cpu.has` alone, which gives its own
+    /// subtarget none of them. The inliner folds the wrapper into a caller
+    /// whose features cover it. A constant operand stays a constant inside
+    /// the wrapper, so an `immarg` operand stays an immediate. Lowering
+    /// checked the declaration against the intrinsic's signature.
+    pub fn emitLlvmIntrinsic(self: Ops, name: []const u8, args: []const Ref, requires: []const u16) void {
+        const e = self.e;
+        const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+        const fn_ty = c.LLVMIntrinsicGetType(e.context, id, null, 0);
+        const values = e.alloc.alloc(c.LLVMValueRef, args.len) catch unreachable;
+        defer e.alloc.free(values);
+        for (args, values) |arg, *v| v.* = e.resolveRef(arg);
+
+        var wrapper_name: std.ArrayList(u8) = .empty;
+        defer wrapper_name.deinit(e.alloc);
+        wrapper_name.print(e.alloc, "__sx_intrinsic.{s}", .{name}) catch unreachable;
+        var passed: std.ArrayList(c.LLVMValueRef) = .empty;
+        defer passed.deinit(e.alloc);
+        var passed_tys: std.ArrayList(c.LLVMTypeRef) = .empty;
+        defer passed_tys.deinit(e.alloc);
+        for (values, 0..) |v, i| {
+            if (c.LLVMIsAConstantInt(v) != null) {
+                wrapper_name.print(e.alloc, ".{d}_{d}", .{ i, c.LLVMConstIntGetZExtValue(v) }) catch unreachable;
+            } else {
+                passed.append(e.alloc, v) catch unreachable;
+                passed_tys.append(e.alloc, c.LLVMTypeOf(v)) catch unreachable;
+            }
+        }
+        wrapper_name.append(e.alloc, 0) catch unreachable;
+        const ret_ty = c.LLVMGetReturnType(fn_ty);
+        const wrapper_ty = c.LLVMFunctionType(ret_ty, passed_tys.items.ptr, @intCast(passed_tys.items.len), 0);
+        const wrapper_z: [*:0]const u8 = @ptrCast(wrapper_name.items.ptr);
+        const wrapper = c.LLVMGetNamedFunction(e.llvm_module, wrapper_z) orelse blk: {
+            const w = c.LLVMAddFunction(e.llvm_module, wrapper_z, wrapper_ty);
+            c.LLVMSetLinkage(w, c.LLVMInternalLinkage);
+            const fn_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
+            const nounwind = c.LLVMGetEnumAttributeKindForName("nounwind", 8);
+            c.LLVMAddAttributeAtIndex(w, fn_attr, c.LLVMCreateEnumAttribute(e.context, nounwind, 0));
+            if (requires.len > 0) {
+                const features = e.enabledTargetFeatures(requires);
+                defer e.alloc.free(features);
+                const key = "target-features";
+                c.LLVMAddAttributeAtIndex(w, fn_attr, c.LLVMCreateStringAttribute(e.context, key.ptr, key.len, features.ptr, @intCast(features.len)));
+            }
+            const saved_block = c.LLVMGetInsertBlock(e.builder);
+            defer c.LLVMPositionBuilderAtEnd(e.builder, saved_block);
+            const entry = c.LLVMAppendBasicBlockInContext(e.context, w, "entry");
+            c.LLVMPositionBuilderAtEnd(e.builder, entry);
+            const inner = e.alloc.alloc(c.LLVMValueRef, values.len) catch unreachable;
+            defer e.alloc.free(inner);
+            var next: c_uint = 0;
+            for (values, inner) |v, *slot| {
+                if (c.LLVMIsAConstantInt(v) != null) {
+                    slot.* = v;
+                } else {
+                    slot.* = c.LLVMGetParam(w, next);
+                    next += 1;
+                }
+            }
+            const decl = c.LLVMGetIntrinsicDeclaration(e.llvm_module, id, null, 0);
+            const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
+            const result = c.LLVMBuildCall2(e.builder, fn_ty, decl, inner.ptr, @intCast(inner.len), "");
+            if (is_void) _ = c.LLVMBuildRetVoid(e.builder) else _ = c.LLVMBuildRet(e.builder, result);
+            break :blk w;
+        };
+        const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
+        const result = c.LLVMBuildCall2(e.builder, wrapper_ty, wrapper, passed.items.ptr, @intCast(passed.items.len), if (is_void) "" else "intrinsic");
+        e.mapRef(result);
+    }
+
+    pub fn emitCallLlvmIntrinsic(self: Ops, call_op: ir_inst.CallLlvmIntrinsic) void {
+        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(call_op.name), call_op.args, call_op.requires);
+    }
+
     pub fn emitCall(self: Ops, instruction: *const Inst, call_op: Call) void {
         // Evaluate comptime functions at compile time
         const callee_func = &self.e.ir_mod.functions.items[call_op.callee.index()];
+        if (callee_func.llvm_intrinsic) |name| return self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(name), call_op.args, callee_func.cpu_features);
 
         // Welded `compiler`-library functions are comptime-only — they have no
         // runtime symbol (the comptime interp dispatches them to a Zig handler).

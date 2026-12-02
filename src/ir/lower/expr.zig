@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
@@ -5282,6 +5283,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         .try_expr => |te| self.lowerTry(te.operand, node.span),
         .catch_expr => |ce| self.lowerCatch(&ce, node.span),
         .caller_site => self.lowerCallerSite(node),
+        .cpu_has => |set| lower_cpu.lowerCpuHas(self, set),
         .asm_expr => |ae| self.lowerAsmExpr(&ae, node.span),
         // `@error("msg");` that survived comptime pruning into live code —
         // fire at lower time (specs: the directive fires when REACHED; a

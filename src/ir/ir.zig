@@ -84,6 +84,7 @@ pub const verify_tests = @import("verify.test.zig");
 pub const lower_tests = @import("lower.test.zig");
 pub const lower_nominal_tests = @import("lower/nominal.test.zig");
 pub const lower_cvariadic_tests = @import("lower/cvariadic.test.zig");
+pub const cpu_probe = @import("../backend/llvm/cpu_probe.zig");
 pub const program_index_tests = @import("program_index.test.zig");
 pub const resolver_tests = @import("resolver.test.zig");
 pub const type_resolver_tests = @import("type_resolver.test.zig");

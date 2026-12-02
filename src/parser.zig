@@ -8,6 +8,7 @@ const TokenList = token_list.TokenList;
 const Index = token_list.Index;
 const ast = @import("ast.zig");
 const contracts = @import("contracts.zig");
+const cpu_features = @import("cpu_features.zig");
 const Node = ast.Node;
 const Type = @import("types.zig").Type;
 const errors = @import("errors.zig");
@@ -2994,8 +2995,12 @@ pub const Parser = struct {
                 return self.fail("a '@set' accessor takes exactly the receiver and one value parameter");
         }
 
+        const cpu = try self.parseCpuAnnotations();
+
         const abi = try self.parseOptionalAbi();
         const extern_export = self.parseOptionalExternExport();
+        if (cpu.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
+            return self.failAt(cpu.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
 
         // `extern` and `export` are mutually exclusive — one declaration is either
         // an import or a definition, never both. Reject the redundant second keyword
@@ -3036,7 +3041,14 @@ pub const Parser = struct {
         // block (no `*_expr` node — naming-constraint rule). `export` keeps its
         // `{ … }` body and flows through the normal chain below.
         var is_arrow = false;
-        const body = if (extern_export == .extern_) blk: {
+        const body = if (cpu.llvm_intrinsic != null) blk: {
+            if (self.tokens.tag(self.tok) != .semicolon)
+                return self.fail("an '@intrinsic' declaration has no body: the LLVM intrinsic is its implementation");
+            const semi_start = self.tokens.start(self.tok);
+            try self.expectStatementEnd();
+            const stmts = try self.allocator.alloc(*Node, 0);
+            break :blk try self.createNode(semi_start, .{ .block = .{ .stmts = stmts, .produces_value = false } });
+        } else if (extern_export == .extern_) blk: {
             const semi_start = self.tokens.start(self.tok);
             try self.expectStatementEnd();
             const stmts = try self.allocator.alloc(*Node, 0);
@@ -3071,7 +3083,107 @@ pub const Parser = struct {
             .is_get = is_get,
             .is_set = is_set,
             .is_c_variadic = param_list.is_c_variadic,
+            .llvm_intrinsic = cpu.llvm_intrinsic,
+            .llvm_intrinsic_span = cpu.llvm_intrinsic_span,
+            .cpu_require = cpu.require,
+            .cpu_enable = cpu.enable,
         } });
+    }
+
+    const CpuAnnotations = struct {
+        llvm_intrinsic: ?[]const u8 = null,
+        llvm_intrinsic_span: ast.Span = .{ .start = 0, .end = 0 },
+        require: ?ast.CpuFeatureSet = null,
+        enable: ?ast.CpuFeatureSet = null,
+    };
+
+    /// The `@intrinsic("llvm.…")`, `@cpu.require(…)` and `@cpu.enable(…)`
+    /// annotations after a function's return type, each at most once.
+    fn parseCpuAnnotations(self: *Parser) anyerror!CpuAnnotations {
+        var out: CpuAnnotations = .{};
+        while (true) {
+            const ann_start = self.tokens.start(self.tok);
+            switch (self.tokens.tag(self.tok)) {
+                .at_intrinsic => {
+                    if (out.llvm_intrinsic != null) return self.fail("a function takes one '@intrinsic'");
+                    self.advance();
+                    try self.expect(.l_paren);
+                    if (self.tokens.tag(self.tok) != .string_literal)
+                        return self.fail("'@intrinsic' takes the LLVM intrinsic name as a string literal: '@intrinsic(\"llvm.x86.pclmulqdq\")'");
+                    const raw = self.tokens.slice(self.tok);
+                    const name = raw[1 .. raw.len - 1];
+                    if (!std.mem.startsWith(u8, name, "llvm.")) return self.fail("an '@intrinsic' name starts with 'llvm.'");
+                    self.advance();
+                    try self.expect(.r_paren);
+                    out.llvm_intrinsic = name;
+                    out.llvm_intrinsic_span = .{ .start = ann_start, .end = self.tokens.start(self.tok) };
+                },
+                .at_cpu_require => {
+                    if (out.require != null) return self.fail("a function takes one '@cpu.require'");
+                    self.advance();
+                    out.require = try self.parseCpuFeatureSet(ann_start, "@cpu.require");
+                },
+                .at_cpu_enable => {
+                    if (out.enable != null) return self.fail("a function takes one '@cpu.enable'");
+                    self.advance();
+                    out.enable = try self.parseCpuFeatureSet(ann_start, "@cpu.enable");
+                },
+                else => break,
+            }
+        }
+        if (out.require != null and out.llvm_intrinsic == null)
+            return self.failAt(out.require.?.span, "'@cpu.require' states what an '@intrinsic' needs; a function with a body takes '@cpu.enable'");
+        if (out.enable != null and out.llvm_intrinsic != null)
+            return self.failAt(out.enable.?.span, "an '@intrinsic' takes '@cpu.require', not '@cpu.enable'");
+        return out;
+    }
+
+    /// `(.arch.feature, …)` after `head`: one or more features of one
+    /// architecture, each once, each a feature of `cpu_features`.
+    fn parseCpuFeatureSet(self: *Parser, start: u32, comptime head: []const u8) anyerror!ast.CpuFeatureSet {
+        try self.expect(.l_paren);
+        var list = std.ArrayList(u16).empty;
+        var arch: ?cpu_features.Arch = null;
+        while (self.tokens.tag(self.tok) != .r_paren) {
+            const feat_start = self.tokens.start(self.tok);
+            if (self.tokens.tag(self.tok) != .dot)
+                return self.fail("'" ++ head ++ "' takes features written '.arch.feature', such as '.x86.pclmul'");
+            self.advance();
+            if (self.tokens.tag(self.tok) != .identifier or self.tokens.flagsOf(self.tok).is_raw)
+                return self.fail("'" ++ head ++ "' names an architecture: 'x86', 'aarch64' or 'wasm'");
+            const arch_name = self.tokens.slice(self.tok);
+            const this_arch = std.meta.stringToEnum(cpu_features.Arch, arch_name) orelse
+                return self.failFmt("'{s}' is not an architecture of '" ++ head ++ "': write 'x86', 'aarch64' or 'wasm'", .{arch_name});
+            self.advance();
+            try self.expect(.dot);
+            if (self.tokens.tag(self.tok) != .identifier or self.tokens.flagsOf(self.tok).is_raw)
+                return self.fail("'" ++ head ++ "' names a feature as a plain identifier");
+            const feat_name = self.tokens.slice(self.tok);
+            const index = cpuFeatureIndex(this_arch, feat_name) orelse
+                return self.failFmt("'{s}' is not a CPU feature of '{s}'", .{ feat_name, arch_name });
+            if (arch) |a| if (a != this_arch)
+                return self.failAt(ast.Span{ .start = feat_start, .end = self.tokens.end(self.tok) }, "one '" ++ head ++ "' names the features of one architecture");
+            arch = this_arch;
+            for (list.items) |seen| if (seen == index)
+                return self.failFmt("'.{s}.{s}' is named twice", .{ arch_name, feat_name });
+            try list.append(self.allocator, index);
+            self.advance();
+            if (self.tokens.tag(self.tok) == .comma) {
+                self.advance();
+                continue;
+            }
+            if (self.tokens.tag(self.tok) != .r_paren) return self.fail("expected ',' or ')'");
+        }
+        if (list.items.len == 0) return self.fail("'" ++ head ++ "' names at least one feature");
+        try self.expect(.r_paren);
+        return .{ .features = list.items, .span = .{ .start = start, .end = self.tokens.start(self.tok) } };
+    }
+
+    fn cpuFeatureIndex(arch: cpu_features.Arch, name: []const u8) ?u16 {
+        for (cpu_features.features, 0..) |f, i| {
+            if (f.arch == arch and std.mem.eql(u8, f.sx_name, name)) return @intCast(i);
+        }
+        return null;
     }
 
     fn parseBlock(self: *Parser) anyerror!*Node {
@@ -4056,6 +4168,17 @@ pub const Parser = struct {
 
     fn parsePrimary(self: *Parser, pipe: PipeRole) anyerror!*Node {
         const start = self.tokens.start(self.tok);
+        switch (self.tokens.tag(self.tok)) {
+            .at_cpu_has => {
+                self.advance();
+                return try self.createNode(start, .{ .cpu_has = try self.parseCpuFeatureSet(start, "@cpu.has") });
+            },
+            .at_cpu_require, .at_cpu_enable => return self.fail("'@cpu.require' and '@cpu.enable' annotate a function; the expression is '@cpu.has(…)'"),
+            .at_intrinsic => return self.fail("'@intrinsic' annotates a bodyless declaration in std/arch"),
+            else => {},
+        }
+        if (self.tokens.tag(self.tok) == .at_identifier and std.mem.eql(u8, self.tokens.slice(self.tok), "@cpu"))
+            return self.fail("'@cpu' takes one of the forms '@cpu.has(…)', '@cpu.require(…)' and '@cpu.enable(…)'");
         // `@Init` names a constraint, never a value a program builds: there is
         // no `@Init(T){ … }` literal and no `@Init` expression. Every other `@`
         // name is an ordinary type reference here — a declared contract takes
@@ -5139,7 +5262,8 @@ pub const Parser = struct {
         // with no return type) marks a fn decl just like `abi(...)`.
         // `@set` is a bodied accessor with NO return type, so it sits directly
         // after `)` (`(self, v) @set { … }`) — a fn-def marker like `{`/`=>`.
-        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .kw_abi or tag == .kw_extern or tag == .kw_export;
+        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .kw_abi or tag == .kw_extern or tag == .kw_export or
+            tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable;
     }
 
     fn hasFnBodyAfterArrow(self: *Parser) bool {
@@ -5188,6 +5312,10 @@ pub const Parser = struct {
             if (self.tokens.tag(self.tok) == .l_brace) return true;
             if (self.tokens.tag(self.tok) == .at_get) return true; // `-> R @get => …` is a fn def
             if (self.tokens.tag(self.tok) == .at_set) return true; // `-> R @set { … }` is a fn def
+            switch (self.tokens.tag(self.tok)) {
+                .at_intrinsic, .at_cpu_require, .at_cpu_enable => return true,
+                else => {},
+            }
             // Postfix linkage modifier after the return type: `-> R extern;` /
             // `-> R export { … }` (and `-> R abi(.c) extern`). Marks a fn def.
             if (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export) return true;
@@ -5414,6 +5542,10 @@ pub const Parser = struct {
             .at_get,
             .at_set,
             .at_context_extend,
+            .at_intrinsic,
+            .at_cpu_require,
+            .at_cpu_enable,
+            .at_cpu_has,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -5626,6 +5758,10 @@ pub const Parser = struct {
             .at_get,
             .at_set,
             .at_context_extend,
+            .at_intrinsic,
+            .at_cpu_require,
+            .at_cpu_enable,
+            .at_cpu_has,
             .triple_minus,
             .minus_minus,
             .eof,

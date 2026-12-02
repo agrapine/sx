@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const instances = @import("../instances.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -1540,6 +1541,7 @@ pub fn monomorphizePackFn(
 
     const name_id = self.module.types.internString(owned_name);
     const fid = self.builder.beginFunction(name_id, params.items, ret_ty);
+    lower_cpu.applyFnDeclAttrs(self, fd, fid);
     self.pack_instances.put(instances.ownKey(self.alloc, key), fid) catch @panic("out of memory");
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
     self.builder.currentFunc().is_naked = (fd.abi == .naked);

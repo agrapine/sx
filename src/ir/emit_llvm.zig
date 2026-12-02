@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const llvm = @import("../llvm_api.zig");
 const c = llvm.c;
+const cpu_probe = @import("../backend/llvm/cpu_probe.zig");
+const cpu_features = @import("../cpu_features.zig");
 const target_mod = @import("../target.zig");
 const TargetConfig = target_mod.TargetConfig;
 const ir_types = @import("types.zig");
@@ -1223,10 +1225,10 @@ pub const LLVMEmitter = struct {
         std.debug.print("help: handle it at the `@run` site — `@run <expr> catch |e| {{ ... }}`\n", .{});
     }
 
-    /// Report a bailed evaluation: located at its arithmetic fault when it
-    /// has one, a bare line otherwise.
+    /// Report a bailed evaluation: located at its fault when it has one, a
+    /// bare line otherwise.
     pub fn reportComptimeFailure(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, comptime fmt: []const u8, args: anytype) void {
-        const fault = evaluation.vm.arithmetic_fault orelse {
+        const fault = evaluation.vm.fault_loc orelse {
             std.debug.print("error: " ++ fmt ++ "\n", args);
             return;
         };
@@ -1916,6 +1918,9 @@ pub const LLVMEmitter = struct {
         // nothing in func_map: a call that reached here would be a lowering bug,
         // and an absent entry surfaces it instead of resolving to a dead symbol.
         if (func.intrinsic != null) return;
+        // An `@intrinsic` declaration has no symbol of its own: a call of it
+        // calls the LLVM intrinsic.
+        if (func.llvm_intrinsic != null) return;
 
         // Skip builtins that are declared via getOrDeclare* with correct C-compatible types.
         // The IR lowering creates extern stubs with IR types (e.g. memset → void return),
@@ -2045,6 +2050,12 @@ pub const LLVMEmitter = struct {
                 const nounwind_id = c.LLVMGetEnumAttributeKindForName("nounwind", 8);
                 const nounwind_attr = c.LLVMCreateEnumAttribute(self.context, nounwind_id, 0);
                 c.LLVMAddAttributeAtIndex(llvm_func, func_idx_attr, nounwind_attr);
+            }
+            if (func.cpu_features.len > 0) {
+                const value = self.enabledTargetFeatures(func.cpu_features);
+                defer self.alloc.free(value);
+                const key = "target-features";
+                c.LLVMAddAttributeAtIndex(llvm_func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, key.ptr, key.len, value.ptr, @intCast(value.len)));
             }
         }
 
@@ -2434,6 +2445,8 @@ pub const LLVMEmitter = struct {
             .inline_asm => |a| self.ops().emitInlineAsm(instruction, a),
             .call => |call_op| self.ops().emitCall(instruction, call_op),
             .call_indirect => |call_op| self.ops().emitCallIndirect(instruction, call_op),
+            .call_llvm_intrinsic => |call_op| self.ops().emitCallLlvmIntrinsic(call_op),
+            .cpu_has => |ch| self.mapRef(cpu_probe.emitCpuHas(self, ch.features)),
 
             // ── Terminators ────────────────────────────────────────
             .ret => |un| self.ops().emitRet(un),
@@ -3550,6 +3563,20 @@ pub const LLVMEmitter = struct {
 
     pub fn ffiCtors(self: *LLVMEmitter) llvm_ffi_ctors.FfiCtors {
         return .{ .e = self };
+    }
+
+    /// The `"target-features"` of a `@cpu.enable` function: the target's
+    /// features, then `+<feature>` for each of `features`. The target machine
+    /// carries the CPU.
+    pub fn enabledTargetFeatures(self: *LLVMEmitter, features: []const u16) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(self.alloc, std.mem.span(self.target_config.getFeatures())) catch unreachable;
+        for (features) |index| {
+            if (out.items.len > 0) out.append(self.alloc, ',') catch unreachable;
+            out.append(self.alloc, '+') catch unreachable;
+            out.appendSlice(self.alloc, cpu_features.features[index].llvm_name) catch unreachable;
+        }
+        return out.toOwnedSlice(self.alloc) catch unreachable;
     }
 
     fn ops(self: *LLVMEmitter) llvm_ops.Ops {

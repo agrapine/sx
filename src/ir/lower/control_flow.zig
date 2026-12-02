@@ -1,4 +1,6 @@
 const std = @import("std");
+const mod_mod = @import("../module.zig");
+const lower_cpu = @import("cpu.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
@@ -411,6 +413,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .continue_expr,
         .inferred_type,
         .intrinsic_expr,
+        .cpu_has,
         => {},
     }
 }
@@ -870,6 +873,10 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     }
 
     // inline if: evaluate condition at compile time, only lower taken branch
+    if (ie.is_comptime and containsCpuHas(ie.condition)) {
+        if (self.diagnostics) |d| d.addFmt(.err, ie.condition.span, "'@cpu.has' tests the running CPU: write 'if', not 'inline if' ('@host.cpu' reads the target CPU at compile time)", .{});
+        return self.poison(.unresolved);
+    }
     if (ie.is_comptime) {
         if (self.evalComptimeCondition(ie.condition)) |is_true| {
             const taken = if (is_true) ie.then_branch else ie.else_branch orelse return self.builder.constInt(0, .void);
@@ -1012,6 +1019,9 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
 
     // Then branch
     self.builder.switchToBlock(then_bb);
+    const cpu_entry = self.builder.cursor.cpu_proven;
+    var cpu_merged: ?mod_mod.CpuSet = null;
+    self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(ie.condition, true));
     var then_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer then_scope.deinit();
     const outer_scope = self.scope;
@@ -1079,7 +1089,10 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     }
     self.scope = outer_scope;
     if (!then_diverged) joinNarrowEdge(self, &merged, self.narrowSnapshot());
+    if (!then_diverged) cpu_merged = self.builder.cursor.cpu_proven;
     self.narrowSet(entry_snap.items);
+    self.builder.cursor.cpu_proven = cpu_entry;
+    self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(ie.condition, false));
 
     // Else branch
     if (has_else) {
@@ -1118,6 +1131,10 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         self.applyNarrowing(present_false.items);
         joinNarrowEdge(self, &merged, self.narrowSnapshot());
     }
+    if (!has_else or !else_diverged) {
+        if (cpu_merged) |*m| m.setIntersection(self.builder.cursor.cpu_proven) else cpu_merged = self.builder.cursor.cpu_proven;
+    }
+    self.builder.cursor.cpu_proven = cpu_merged orelse cpu_entry;
     self.target_type = saved_target;
 
     if (merged) |*m| {
@@ -1132,6 +1149,17 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
     return self.builder.constInt(0, .void);
+}
+
+/// True when `node` holds a `@cpu.has` through `!`, `and`, `or` and
+/// comparisons.
+fn containsCpuHas(node: *const Node) bool {
+    return switch (node.data) {
+        .cpu_has => true,
+        .unary_op => |u| containsCpuHas(u.operand),
+        .binary_op => |b| containsCpuHas(b.lhs) or containsCpuHas(b.rhs),
+        else => false,
+    };
 }
 
 /// Enter the merge of an `if` or a `match`, whose every path ends at its own
@@ -1149,6 +1177,7 @@ fn enterMerge(self: *Lowering, merge_bb: BlockId) bool {
 pub fn tryConstBoolCondition(self: *Lowering, node: *const Node) ?bool {
     switch (node.data) {
         .bool_literal => |bl| return bl.value,
+        .cpu_has => |set| return lower_cpu.staticCpuHas(self, set),
         .unary_op => |u| {
             if (u.op != .not) return null;
             return !(tryConstBoolCondition(self, u.operand) orelse return null);

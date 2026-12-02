@@ -1816,3 +1816,76 @@ test "integer predicates expand late types into reachable exact-width reads" {
     try std.testing.expect(std.mem.indexOf(u8, text, "sext i40") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "zext i40") != null);
 }
+
+fn cpuFeatureIndex(arch: @import("../cpu_features.zig").Arch, name: []const u8) u16 {
+    const cpu_features = @import("../cpu_features.zig");
+    for (cpu_features.features, 0..) |f, i| {
+        if (f.arch == arch and std.mem.eql(u8, f.llvm_name, name)) return @intCast(i);
+    }
+    unreachable;
+}
+
+test "a @cpu.enable function carries the target's features and then each of its own" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "fold"), &.{}, .void);
+    const features = [_]u16{ cpuFeatureIndex(.x86, "pclmul"), cpuFeatureIndex(.x86, "sse4.1") };
+    module.getFunctionMut(fid).cpu_features = &features;
+    const entry = b.appendBlock(str(&module, "entry"), &.{});
+    b.switchToBlock(entry);
+    b.retVoid();
+    b.finalize();
+
+    var emitter = LLVMEmitter.init(alloc, &module, "test_target_features", .{ .triple = "x86_64-linux-gnu", .features = "+avx" });
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const ir_str = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "\"target-features\"=\"+avx,+pclmul,+sse4.1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "\"target-cpu\"") == null);
+
+    var plain = Module.init(alloc);
+    defer plain.deinit();
+    var pb = Builder.init(&plain);
+    const pfid = pb.beginFunction(str(&plain, "fold"), &.{}, .void);
+    plain.getFunctionMut(pfid).cpu_features = &features;
+    pb.switchToBlock(pb.appendBlock(str(&plain, "entry"), &.{}));
+    pb.retVoid();
+    pb.finalize();
+    var plain_emitter = LLVMEmitter.init(alloc, &plain, "test_target_features_plain", .{ .triple = "x86_64-linux-gnu" });
+    defer plain_emitter.deinit();
+    plain_emitter.emit();
+    try std.testing.expect(std.mem.indexOf(u8, plain_emitter.dumpToString(), "\"target-features\"=\"+pclmul,+sse4.1\"") != null);
+}
+
+test "@cpu.has folds a baseline feature to true and a feature of another architecture to false" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "probe"), &.{}, .bool);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const sse2 = [_]u16{cpuFeatureIndex(.x86, "sse2")};
+    const crc = [_]u16{cpuFeatureIndex(.aarch64, "crc")};
+    const pclmul = [_]u16{cpuFeatureIndex(.x86, "pclmul")};
+    const has_sse2 = b.emit(.{ .cpu_has = .{ .features = &sse2 } }, .bool);
+    const has_crc = b.emit(.{ .cpu_has = .{ .features = &crc } }, .bool);
+    const has_pclmul = b.emit(.{ .cpu_has = .{ .features = &pclmul } }, .bool);
+    const both = b.emit(.{ .bool_and = .{ .lhs = has_sse2, .rhs = has_crc } }, .bool);
+    const all = b.emit(.{ .bool_or = .{ .lhs = both, .rhs = has_pclmul } }, .bool);
+    b.ret(all, .bool);
+    b.finalize();
+
+    var emitter = LLVMEmitter.init(alloc, &module, "test_cpu_has", .{ .triple = "x86_64-linux-gnu" });
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const ir_str = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "@__sx_cpu_features = internal global i64 0, align 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "load atomic i64, ptr @__sx_cpu_features monotonic, align 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "define internal i64 @__sx_cpu_probe() #") != null);
+}

@@ -16,6 +16,9 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -278,6 +281,73 @@ extern "C" int sx_llvm_subtarget_has_features(const char *triple, const char *cp
         out[i] = !known ? -1 : sti->checkFeatures("+" + std::string(names[i])) ? 1 : 0;
     }
     return 1;
+}
+
+/// The LLVM type of a descriptor of `sx_llvm_check_intrinsic`, or nullptr.
+static llvm::Type *descriptorType(llvm::LLVMContext &ctx, llvm::StringRef d)
+{
+    if (d == "void") return llvm::Type::getVoidTy(ctx);
+    if (d == "ptr") return llvm::PointerType::get(ctx, 0);
+    if (d == "f32") return llvm::Type::getFloatTy(ctx);
+    if (d == "f64") return llvm::Type::getDoubleTy(ctx);
+    if (d.consume_front("i")) {
+        unsigned bits = 0;
+        if (d.getAsInteger(10, bits) || bits == 0) return nullptr;
+        return llvm::IntegerType::get(ctx, bits);
+    }
+    if (d.consume_front("v")) {
+        size_t digits = 0;
+        while (digits < d.size() && d[digits] >= '0' && d[digits] <= '9') digits++;
+        unsigned lanes = 0;
+        if (digits == 0 || d.take_front(digits).getAsInteger(10, lanes)) return nullptr;
+        llvm::Type *elem = descriptorType(ctx, d.drop_front(digits));
+        if (!elem || elem->isVoidTy() || elem->isVectorTy()) return nullptr;
+        return llvm::FixedVectorType::get(elem, lanes);
+    }
+    return nullptr;
+}
+
+static char *dupMessage(const std::string &msg)
+{
+    return strdup(msg.c_str());
+}
+
+static std::string printType(llvm::Type *ty)
+{
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    ty->print(os);
+    return out;
+}
+
+extern "C" char *sx_llvm_check_intrinsic(const char *name, const char *ret,
+                                         const char *const *params, int count,
+                                         unsigned long long *imm_mask)
+{
+    *imm_mask = 0;
+    llvm::LLVMContext ctx;
+    const llvm::Intrinsic::ID id = llvm::Intrinsic::lookupIntrinsicID(name);
+    if (id == llvm::Intrinsic::not_intrinsic)
+        return dupMessage("LLVM has no intrinsic '" + std::string(name) + "'");
+    if (llvm::Intrinsic::isOverloaded(id))
+        return dupMessage("'" + std::string(name) + "' is an overloaded LLVM intrinsic; '@intrinsic' binds an intrinsic of one signature");
+    if (llvm::Intrinsic::getName(id) != name)
+        return dupMessage("LLVM names this intrinsic '" + llvm::Intrinsic::getName(id).str() + "'");
+    llvm::FunctionType *want = llvm::Intrinsic::getType(ctx, id);
+    llvm::Type *ret_ty = descriptorType(ctx, ret);
+    std::vector<llvm::Type *> param_tys;
+    bool known = ret_ty != nullptr;
+    for (int i = 0; i < count && known; i++) {
+        llvm::Type *t = descriptorType(ctx, params[i]);
+        if (!t) known = false;
+        param_tys.push_back(t);
+    }
+    if (!known || want != llvm::FunctionType::get(ret_ty, param_tys, false))
+        return dupMessage("'" + std::string(name) + "' has the LLVM signature '" + printType(want) + "'");
+    const llvm::AttributeList attrs = llvm::Intrinsic::getAttributes(ctx, id, want);
+    for (int i = 0; i < count && i < 64; i++)
+        if (attrs.hasParamAttr(i, llvm::Attribute::ImmArg)) *imm_mask |= 1ull << i;
+    return nullptr;
 }
 
 /// Runs the clang driver over `filename` with `-c`, the user args and

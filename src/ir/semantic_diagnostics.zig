@@ -490,6 +490,7 @@ pub const UnknownTypeChecker = struct {
             .default_value,
             .inferred_type,
             .intrinsic_expr,
+            .cpu_has,
             .framework_decl,
             .function_type_expr,
             .closure_type_expr,

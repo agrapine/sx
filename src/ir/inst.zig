@@ -253,6 +253,13 @@ pub const Op = union(enum) {
     call_indirect: CallIndirect,
     call_closure: CallIndirect,
     call_builtin: BuiltinCall,
+    /// A call of an `@intrinsic` declaration that takes an immediate (`$imm`):
+    /// the LLVM intrinsic `name`, its immediates constant operands. The
+    /// comptime VM refuses it.
+    call_llvm_intrinsic: CallLlvmIntrinsic,
+    /// `@cpu.has(…)`: true when the running CPU has every feature of the set.
+    /// The comptime VM answers false.
+    cpu_has: CpuHas,
 
     /// `@ObjcCall(ReturnT)(recv, sel, args...)` — dispatched through
     /// `objc_msgSend`. emit_llvm.zig synthesizes a per-call-site LLVM
@@ -503,6 +510,19 @@ pub const Subslice = struct {
 pub const Call = struct {
     callee: FuncId,
     args: []const Ref,
+};
+
+pub const CallLlvmIntrinsic = struct {
+    name: StringId,
+    args: []const Ref,
+    /// The feature-set index of the declaration's `@cpu.require`: indices into
+    /// `cpu_features.features`.
+    requires: []const u16,
+};
+
+pub const CpuHas = struct {
+    /// Indices into `cpu_features.features`, of one architecture.
+    features: []const u16,
 };
 
 pub const CallIndirect = struct {
@@ -854,6 +874,16 @@ pub const Function = struct {
     /// @intern(ptr)` is dead weight in every module that transitively sees the
     /// declaring file, which for std/core.sx means all of them.
     intrinsic: ?intrinsics.Id = null,
+
+    /// `@intrinsic("llvm.…")`: the LLVM intrinsic that this bodyless
+    /// declaration binds. A call of it calls the intrinsic.
+    llvm_intrinsic: ?StringId = null,
+
+    /// The features that a call or a reference of the function needs: its
+    /// `@cpu.require` or `@cpu.enable`, as indices into
+    /// `cpu_features.features`. The body of a `@cpu.enable` function may use
+    /// them.
+    cpu_features: []const u16 = &.{},
 
     /// For a body-local `@run` wrapper (`L :: @run f()` → an `is_comptime`
     /// `__ct_N` function): the user-facing const NAME the `@run` initializes, so

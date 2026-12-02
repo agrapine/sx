@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -421,6 +422,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     self.assertInstanceMapsCoincide();
     self.recordInstanceDefaults();
     self.emitLiteralLocalHelps();
+    lower_cpu.reportUnprovenCpu(self);
 }
 
 /// The entry-point signature gate. `main` takes no parameters and returns
@@ -576,21 +578,12 @@ pub fn injectComptimeConstants(self: *Lowering) void {
     self.comptime_constants.put("@host", .{ .struct_val = fields }) catch {};
 }
 
-/// The architecture of `cpu_features` that the target is, or null for a
-/// target of none of them.
-pub fn targetCpuArch(tc: anytype) ?cpu_features.Arch {
-    if (tc.isX86_64()) return .x86;
-    if (tc.isAarch64()) return .aarch64;
-    if (tc.isWasm()) return .wasm;
-    return null;
-}
-
 /// `@host.cpu`: per architecture, each feature that the baseline subtarget
 /// enables is true. Each feature of another architecture is false.
 fn cpuFeaturesValue(self: *Lowering, tc: anytype) ?Lowering.ComptimeValue {
     const Field = Lowering.ComptimeValue.Field;
     const arch_names = [_][]const u8{ "x86", "aarch64", "wasm" };
-    const target_arch = targetCpuArch(tc);
+    const target_arch = lower_cpu.targetArch(tc);
     const arch_fields = self.alloc.alloc(Field, arch_names.len) catch return null;
     inline for (arch_names, 0..) |arch_name, ai| {
         const arch: cpu_features.Arch = @field(cpu_features.Arch, arch_name);
@@ -609,9 +602,10 @@ fn cpuFeaturesValue(self: *Lowering, tc: anytype) ?Lowering.ComptimeValue {
         }
         if (target_arch == arch) tc.baselineHasFeatures(names, enabled) else @memset(enabled, 0);
         i = 0;
-        for (cpu_features.features) |f| {
+        for (cpu_features.features, 0..) |f, index| {
             if (f.arch != arch) continue;
             feats[i] = .{ .name = f.sx_name, .value = .{ .bool_val = enabled[i] == 1 } };
+            if (enabled[i] == 1) self.builder.cpu_baseline.set(index);
             i += 1;
         }
         arch_fields[ai] = .{ .name = arch_name, .value = .{ .struct_val = feats } };
@@ -2116,6 +2110,10 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     // (`_NSConcreteStackBlock : *void extern;` or `… : *void extern;`). The C
     // symbol name is the optional override (`extern_name`) or the sx name itself.
     const sym_name = vd.extern_name orelse vd.name;
+    if (vd.is_extern and std.mem.startsWith(u8, sym_name, "llvm.")) {
+        if (self.diagnostics) |d| d.addFmt(.err, vd.name_span, "an 'extern' cannot bind the LLVM symbol '{s}'", .{sym_name});
+        return;
+    }
     const name_id = self.module.types.internString(sym_name);
     const gid = shared: {
         if (self.global_decl_infos.get(vd)) |registered| {
@@ -4125,6 +4123,15 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // so an unregistered or wrong-arity declaration is a diagnostic at its own
     // span rather than a call-site failure in some later pass.
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
+    if (fd.llvm_intrinsic != null) return lower_cpu.declareLlvmIntrinsic(self, fd, name);
+    lower_cpu.validateCpuEnable(self, fd, name);
+    if (fd.extern_export == .extern_) {
+        const symbol = fd.extern_name orelse name;
+        if (std.mem.startsWith(u8, symbol, "llvm.")) {
+            if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an 'extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
+            return;
+        }
+    }
 
     // Skip generic templates — they're monomorphized on demand, not declared as
     // extern. An explicitly-spelled cursor is validated first: an
@@ -4266,6 +4273,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // wrapper. Without this, a builder that calls a welded fn would be rejected
     // as "comptime-only fn called at runtime" even though it never runs at runtime.
     if (fnReturnsTypeValue(fd)) func.comptime_role = .type_builder;
+    lower_cpu.applyFnDeclAttrs(self, fd, fid);
     self.bindDeclFuncId(fd, fid);
 }
 
@@ -4457,7 +4465,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
     // a fresh ct_module via `evalComptimeString`) emits `.call` against a
     // FuncId that doesn't exist locally; the interp can't find the
     // extern target and silently no-ops instead of dispatching to libc.
-    if (fd.extern_export == .extern_) {
+    if (fd.extern_export == .extern_ or fd.llvm_intrinsic != null) {
         if (self.resolveFuncByName(name) == null) {
             self.declareFunction(fd, name);
             self.lowered_functions.put(name, {}) catch {};
@@ -4542,7 +4550,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     // function or lower the (empty placeholder) body. Mirrors the declare-only
     // handling in lowerFunction / lazyLowerFunction. An `evaluate` intrinsic is
     // declare-only too — the VM handler is the impl.
-    if (fd.extern_export == .extern_ or isEvaluateIntrinsic(self, fd, name)) return;
+    if (fd.extern_export == .extern_ or fd.llvm_intrinsic != null or isEvaluateIntrinsic(self, fd, name)) return;
 
     const ret_ty = self.resolveReturnType(fd);
 
@@ -4642,7 +4650,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
-    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+    if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
@@ -4696,7 +4704,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     // An intrinsic body needs no lowering — the compiler is the implementation.
     // `extern` imports are declare-only too (empty placeholder body).
     if (fd.body.data == .intrinsic_expr or
-        fd.extern_export == .extern_)
+        fd.extern_export == .extern_ or fd.llvm_intrinsic != null)
     {
         // Already declared by scanDecls/declareFunction (which handles #extern renames)
         return;
@@ -4722,6 +4730,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         ret_ty,
     );
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
+    lower_cpu.applyFnDeclAttrs(self, fd, func_id);
     // Record the declaring source so the function carries its own module
     // for diagnostics/emit and for any later `lazyLowerFunction` re-entry
     // that switches to `func.source_file`. The caller sets
@@ -4820,7 +4829,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
-    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+    if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
