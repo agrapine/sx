@@ -31,8 +31,7 @@
 // by one thread at a time. On a worker of a `.pinned` core, the reader watches
 // the socket on the loop of that worker from its first wait until `close`.
 // A wait on another worker ends that watch and makes one there. The core
-// must not end during `close`. Off a worker loop, the reader waits on the
-// socket and on the pipe of its waker.
+// must not end during `close`.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
@@ -51,7 +50,6 @@
 @import "modules/std/http/tls.sx";
 @import "modules/std/http/client.sx";
 private evm :: @import "modules/std/evented.sx";
-private hw :: @import "modules/std/http/h2_wake.sx";
 
 H2Err :: error {
     // The TCP connection could not be made.
@@ -1204,15 +1202,16 @@ private H2ClientWatch :: struct {
 
     // Waits until an event of the socket comes after `mark`, `word` moves
     // from `seen`, the clock of `time.monoNs` reaches `deadlineNs`, or a
-    // cancel. Arms the write watch where `write`, and the read watch again
-    // where io_uring ended it. Gives null at once where the loop refuses to
-    // arm a watch that the wait needs. The writer waits with `writer`.
-    await :: (self: *H2ClientWatch, write: bool, word: *u32, seen: u32, deadlineNs: ?i64, mark: u32, writer: bool) -> (?hw.H2WaitEnd, !IoErr.Canceled) {
+    // cancel. Arms the write watch where `wants.write`, and the read watch
+    // again where io_uring ended it. Gives null at once where the loop
+    // refuses to arm a watch that the wait needs. The writer waits with
+    // `writer`.
+    await :: (self: *H2ClientWatch, wants: FdWants, word: *u32, seen: u32, deadlineNs: ?i64, mark: u32, writer: bool) -> (?FdWake, !IoErr.Canceled) {
         if !self.rdLive { self.rdLive = evm.evented.watchReady(self.core, self.fd, *self.rop.op); }
-        if write and !self.wrLive {
+        if wants.write and !self.wrLive {
             self.wrLive = evm.evented.watchWriteOnce(self.core, self.fd, *self.wop.op);
         }
-        if !self.rdLive or (write and !self.wrLive) { return null; }
+        if !self.rdLive or (wants.write and !self.wrLive) { return null; }
         if self.seq.load(.relaxed) != mark { return .ready; }
         if writer { self.wtarget = word; } else { self.target = word; }
         canceled := false;
@@ -1269,41 +1268,6 @@ private endH2ClientWatch :: (h: *evm.evented.WatchHold) {
     if w.rdLive { w.rdLive = evm.evented.unwatchReady(w.core, w.fd, *w.rop.op); }
     if w.wrLive { w.wrLive = evm.evented.unwatchWriteOnce(w.core, w.fd, *w.wop.op); }
     if !w.rdLive and !w.wrLive { evm.evented.heldWatchEnded(h); }
-}
-
-private H2WakeWait :: (*H2Conn, bool, bool, *u32, u32, ?i64) -> (hw.H2WaitEnd, !H2Err);
-
-// The waker of the reader of an `H2Conn` off a worker loop.
-private H2ClientWake :: struct {
-    wake: hw.H2Wake = .{};
-    // `rouse` wakes through this pointer, so that the code of `H2Wake.wake`
-    // stays out of `rouse` and `rouse` stays small enough to inline.
-    rouseFn: (*hw.H2Wake) -> void = h2WakeRouse;
-}
-
-private h2WakeRouse :: (w: *hw.H2Wake) { w.wake(); }
-
-// The wait of the reader of `h` off a worker loop, through the waker of `h`.
-// The waker and its pipe open at the first wait. A cancel raises Canceled. A
-// waker that does not open, or a wait that fails, raises Recv.
-private h2WakeWait :: (h: *H2Conn, read: bool, write: bool, word: *u32, seen: u32, deadlineNs: ?i64) -> (hw.H2WaitEnd, !H2Err) {
-    wk := h.waker ?? {
-        n := mem.create(h.a, H2ClientWake);
-        if n == null { raise .Recv; }
-        n.* = .{};
-        if !n.wake.open() {
-            h.a.deallocBytes(n);
-            raise .Recv;
-        }
-        h.waker = n;
-        n
-    };
-    r, e := wk.wake.wait(h.conn.fd, read, write, word, seen, deadlineNs);
-    if e {
-        if e == .Canceled { raise .Canceled; }
-        raise .Recv;
-    }
-    r
 }
 
 // A connection, its HPACK decoder, its streams and its buffers from `a`, the
@@ -1367,14 +1331,6 @@ H2Conn :: struct {
     // first wait of a reader there until `close`, or until a wait on
     // another worker or under another `Io`.
     watch: ?*H2ClientWatch = null;
-    // The waker of the reader off a worker loop, from its first wait there
-    // until `close`.
-    waker: ?*H2ClientWake = null;
-    // `readerAwait` calls the wait off a worker loop through a volatile load
-    // of this pointer, so that LLVM does not inline that wait into
-    // `readWait`: its frame and its code there slow the wait on a worker
-    // loop.
-    wakeWait: H2WakeWait = h2WakeWait;
 
     // Opens the connection and sends the preface and this side's settings.
     // With `opts.tls`, the dialer must offer "h2" through ALPN, and the
@@ -1426,11 +1382,6 @@ H2Conn :: struct {
     close :: (self: *H2Conn) {
         self.endWatch();
         Client.closeConn(*self.conn);
-        if wk := self.waker {
-            wk.wake.close();
-            self.a.deallocBytes(wk);
-            self.waker = null;
-        }
         self.decoder.deinit();
         self.encoder.deinit();
         self.inbuf.deinit();
@@ -1751,26 +1702,13 @@ H2Conn :: struct {
     // A fiber that is woken waits no more: a second rouse before it runs
     // wakes nobody.
     rouse :: (self: *H2Conn, s: *H2Stream) {
-        woke := false;
         if s.recvWaiting {
             s.recvWaiting = false;
             h2Bump(*s.recvWord);
-            woke = true;
         }
         if s.sendWaiting {
             s.sendWaiting = false;
             h2Bump(*s.sendWord);
-            woke = true;
-        }
-        if woke {
-            if wk := self.waker {
-                if r := self.reader {
-                    if r == s {
-                        f := mem.volatileLoad(*wk.rouseFn);
-                        f(*wk.wake);
-                    }
-                }
-            }
         }
     }
 
@@ -2112,13 +2050,12 @@ H2Conn :: struct {
     readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant, sockMark: u32) -> (bool, !H2Err) {
         mark := s.arrived;
         kaEnd := try self.keepaliveDeadline();
-        wantRead := socketWant == .read;
-        wantWrite := socketWant == .write;
+        wants := FdWants{ read = socketWant == .read, write = socketWant == .write };
         left := self.writeNow();
         // A write that failed broke the connection: the caller sees it.
         if self.broken != null { return false; }
         if w := left {
-            if w == .read { wantRead = true; } else { wantWrite = true; }
+            if w == .read { wants.read = true; } else { wants.write = true; }
         }
         end := s.deadline;
         if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
@@ -2127,10 +2064,10 @@ H2Conn :: struct {
         seen := @atomicLoad(u32, word, .acquire);
         if want == .recv { s.recvWaiting = true; } else { s.sendWaiting = true; }
         self.readerWrites = left != null;
-        r, e := self.readerAwait(wantRead, wantWrite, word, seen, waitEnd, sockMark);
+        r, e := self.readerAwait(wants, word, seen, waitEnd, sockMark);
         self.readerWrites = false;
         if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
-        if e { raise e; }
+        if e { raise .Canceled; }
         if s.arrived != mark { return false; }
         if r == .timedOut {
             if eEnd := end {
@@ -2150,16 +2087,14 @@ H2Conn :: struct {
     }
 
     // The wait of `readWait`: through the watch on a worker of a `.pinned`
-    // core, else through the waker. A watch that the loop does not arm ends,
-    // and the wait goes on through the waker. A cancel raises Canceled.
-    readerAwait :: (self: *H2Conn, read: bool, write: bool, word: *u32, seen: u32, deadlineNs: ?i64, sockMark: u32) -> (hw.H2WaitEnd, !H2Err) {
+    // core. A watch that the loop does not arm ends, and the wait goes on
+    // without it.
+    readerAwait :: (self: *H2Conn, wants: FdWants, word: *u32, seen: u32, deadlineNs: ?i64, sockMark: u32) -> (FdWake, !IoErr.Canceled) {
         if w := self.watchOn() {
-            ended := w.await(write, word, seen, deadlineNs, sockMark, false) catch { raise .Canceled; };
-            if r := ended { return r; }
+            if r := try w.await(wants, word, seen, deadlineNs, sockMark, false) { return r; }
             self.endWatch();
         }
-        wait := mem.volatileLoad(*self.wakeWait);
-        return try wait(self, read, write, word, seen, deadlineNs);
+        return try io.awaitReadyOrWake(self.conn.fd, wants, word, seen, deadlineNs);
     }
 
     // Waits until the socket is ready for `want`, until `deadline` or,
@@ -2173,10 +2108,11 @@ H2Conn :: struct {
         end := deadline;
         if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
         waitEnd := h2Earliest(end, kaEnd);
-        ended : ?hw.H2WaitEnd = null;
+        ended : ?FdWake = null;
         if w := self.liveWatch() {
             word : u32 = 0;
-            ended = w.await(want == .write, *word, 0, waitEnd, mark, true) catch { raise .Canceled; };
+            wants := FdWants{ read = want == .read, write = want == .write };
+            ended = w.await(wants, *word, 0, waitEnd, mark, true) catch { raise .Canceled; };
             if ended == null { self.endWatch(); }
         }
         ready := false;
