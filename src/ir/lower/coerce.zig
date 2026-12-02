@@ -2051,7 +2051,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             return refusedCoercion(self, dst_ty);
         },
         .closure_signature_reject, .function_signature_reject => {
-            if (self.externalErrorsExist()) return val;
+            if (self.externalErrorsExist()) return refusedCoercion(self, dst_ty);
             if (self.diagnostics) |d| {
                 const cs = self.builder.current_span;
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
