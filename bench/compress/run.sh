@@ -9,8 +9,11 @@
 # MB/s, the heap allocations of all the warm SX calls of the row, and the
 # effective score mbps * (refBytes / bytes)^2 against the C reference of
 # the same row. The C reference of Brotli is the faster of a one-shot
-# BrotliEncoderCompress and a new instance with the size hint, both at
-# lgwin 16 for a response that fits it. Both sides check the decoded bytes.
+# BrotliEncoderCompress and a new instance with the size hint that
+# allocates from a warm arena, both at lgwin 16 for a response that fits it,
+# in the generic mode for the binary payload. Both sides check the decoded
+# bytes. The checksum rows give CRC-32 MB/s as encode and Adler-32 MB/s as
+# decode.
 
 set -e
 cd "$(dirname "$0")/../.."
@@ -57,7 +60,7 @@ print()
 print("| json-comp codec | SX B/resp | ref B/resp | SX enc MB/s | ref enc MB/s | SX score | ref score |")
 print("|---|---:|---:|---:|---:|---:|---:|")
 shapes = ["json-ha-25", "json-ha-40", "json-ha-50"]
-codecs = sorted({k[0] for k in sx})
+codecs = sorted({k[0] for k in sx if k[0] != "checksum"})
 mean = {}
 for codec in codecs:
     for side, rows in (("sx", sx), ("ref", ref)):
