@@ -108,8 +108,8 @@ HttpErr :: error {
     Bind;    // socket/bind/listen failed for the configured address; or
              // bindAddr / unixPath was unusable
     Memory;  // the server could not allocate its slot table
-    Config;  // invalid Config combination (unixPath with bindAddr
-             // or reusePort — see each field's doc)
+    Config;  // a Config field out of its range, or an invalid combination
+             // (unixPath with bindAddr or reusePort): see each field's doc
 }
 
 // tear down a bound-but-unusable listener on an init
@@ -170,8 +170,8 @@ Config :: struct {
     // the server's `cfg.port`.
     port: i64 = 8080;
     backlog: i32 = 128;
-    // The connections of each shard: `run` on a worker of a `.pinned` core
-    // runs a shard on each worker of the core.
+    // The connections of each shard, 1 to 4294967295: `run` on a worker of
+    // a `.pinned` core runs a shard on each worker of the core.
     maxConn: i64 = 256;
     // MAXIMUM bytes one request (headers + body) may occupy. The
     // per-connection buffer starts at READ_BUF_INITIAL and grows on
@@ -645,6 +645,13 @@ private Conn :: struct {
         false
     }
 
+    // A CONN_H2 slot has no session until openH2 runs: on io_uring
+    // startH2 waits for the last receive completion first.
+    h2Conn :: (self: *Conn) -> ?*H2ServerConn {
+        if x := self.ext { return x.h2; }
+        null
+    }
+
     // forget the incremental parse progress. Call whenever the
     // request at the front of readBuf is consumed (compaction slides the
     // next pipelined request to offset 0) or the buffered bytes are
@@ -1079,7 +1086,6 @@ private listenTcp :: (cfg: *Config) -> (i32, !HttpErr) {
 // A shard of `srv` on the listener `lfd`, with `maxConn` free slots, or null
 // where the allocator gives no memory.
 private newShard :: (srv: *Server, oa: Allocator, maxConn: i64, lfd: i32) -> ?*WorkerServer {
-    if maxConn > SLOT_LIMIT { return null; }
     slots : [*]Conn = mem.alloc(oa, Conn, maxConn).ptr;
     if slots == null { return null; }
     dh : [*]?u32 = mem.alloc(oa, ?u32, WHEEL_DUE + 1).ptr;
@@ -1533,6 +1539,7 @@ Server :: struct {
         if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
             raise .Config;
         }
+        if cfg.maxConn < 1 or cfg.maxConn > SLOT_LIMIT { raise .Config; }
         // the listener address — AF_UNIX on a path, or TCP on the
         // family bindAddr picks ("" is v4 INADDR_ANY).
         lfd : i32 = -1;
@@ -1891,9 +1898,8 @@ WorkerServer :: struct {
     stBytesIn:  i64 = 0;
     stBytesOut: i64 = 0;
 
-    // head of the free-slot list (-1 = all slots in use). Threaded
-    // through Conn.nextFree; freeSlot pops, connClose pushes — O(1)
-    // both ways, no per-accept scan.
+    // The head of the free-slot list, null where each slot is in use.
+    // Threaded through Conn.nextFree: freeSlot pops, connClose pushes.
     freeHead: ?u32 = null;
     // how many CONN_WRITING streams wait for the next turn of the loop
     // (Conn.streamWaiting). Gates resumeStreamPumps' scan.
@@ -2646,16 +2652,16 @@ WorkerServer :: struct {
             self.streamWaitingN -= 1;
         }
         self.unlinkRedrive(slot);
-        held := false;
         if wasActive and conn.fd >= 0 {
             self.readDrop(slot);
             // A watch whose last event follows holds the file on io_uring:
             // the descriptor closes at that event.
-            held = conn.has(.rdLive) or conn.has(.writeInFlight);
-            if !held { c.close(conn.fd); }
-            // A real connection occupied this slot — count the close and
-            // surface it. Slots swept while already CONN_FREE (close()'s
-            // teardown) carry fd < 0 and are not double-counted.
+            if !conn.has(.rdLive) and !conn.has(.writeInFlight) {
+                c.close(conn.fd);
+                conn.fd = -1;
+            }
+            // A slot that is already CONN_FREE (close()'s teardown, or a
+            // draining slot) is not counted again.
             countAdd(*self.stClosed, 1);
             self.emit(EventKind.CLOSE, slot, 0);
         }
@@ -2679,7 +2685,6 @@ WorkerServer :: struct {
         // A read buffer that a receive grew past `readBufCap` goes too: the
         // next connection of the slot takes a new one.
         if conn.readCap > self.srv.cfg.readBufCap { self.dropReadBuf(slot); }
-        if !held { conn.fd = -1; }
         conn.state = CONN_FREE;
         conn.gen += 1;
         self.wheelUnlink(slot);
@@ -2723,7 +2728,7 @@ WorkerServer :: struct {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return; }
         if c.state == CONN_H2 {
-            if h := c.ext?!.h2 { self.h2Turn(slot, h, readable or eof or (writable and h.tlsRdWantWrite)); }
+            if h := c.h2Conn() { self.h2Turn(slot, h, readable or eof or (writable and h.tlsRdWantWrite)); }
             return;
         }
         if c.state == CONN_HANDLING {               // buffer frozen until the handler returns
@@ -2955,7 +2960,7 @@ WorkerServer :: struct {
                 continue;
             }
             if c.state == CONN_H2 {
-                if h := c.ext?!.h2 {
+                if h := c.h2Conn() {
                     if h.timer(time.monoNs()) { self.h2After(slot, h); }
                 }
                 continue;
@@ -3066,7 +3071,7 @@ WorkerServer :: struct {
             if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) {
                 self.connClose(i);
             } else if c.state == CONN_H2 {
-                if h := c.ext?!.h2 { h.drain(); }
+                if h := c.h2Conn() { h.drain(); }
             }
             i += 1;
         }
