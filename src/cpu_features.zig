@@ -90,7 +90,7 @@ pub const features = [_]Feature{
     .{ .arch = .x86, .sx_name = "amxInt8", .llvm_name = "amx-int8", .userspace = true },
     .{ .arch = .x86, .sx_name = "amxBf16", .llvm_name = "amx-bf16", .userspace = true },
     .{ .arch = .x86, .sx_name = "uintr", .llvm_name = "uintr", .userspace = true },
-    .{ .arch = .x86, .sx_name = "hreset", .llvm_name = "hreset", .userspace = true },
+    .{ .arch = .x86, .sx_name = "hreset", .llvm_name = "hreset", .userspace = false },
     .{ .arch = .x86, .sx_name = "kl", .llvm_name = "kl", .userspace = true },
     .{ .arch = .x86, .sx_name = "widekl", .llvm_name = "widekl", .userspace = true },
     .{ .arch = .x86, .sx_name = "avxvnni", .llvm_name = "avxvnni", .userspace = true },
