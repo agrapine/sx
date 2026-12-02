@@ -33,8 +33,17 @@ def body(size):
         if len(text) >= size:
             return text.encode()
 
-for name, size in (("json-4k", 4096), ("json-12k", 12288), ("json-32k", 32768)):
+for name, size in (("json-1k", 1024), ("json-4k", 4096), ("json-12k", 12288), ("json-32k", 32768), ("json-128k", 131072)):
     open(os.path.join(out, name), "wb").write(body(size))
+
+# The HttpArena json-comp responses of 25, 40 and 50 items (about 4.2,
+# 6.7 and 8.4 KiB): the shape of its dataset.json.
+def arena(count):
+    items = [item(i) for i in range(count)]
+    return json.dumps({"items": items, "count": count}, separators=(",", ":")).encode()
+
+for count in (25, 40, 50):
+    open(os.path.join(out, "json-ha-%d" % count), "wb").write(arena(count))
 
 rows = "".join(
     '<tr class="row"><td class="id">%d</td><td><a href="/items/%d">%s</a></td><td class="price">%d.%02d</td></tr>\n'

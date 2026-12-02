@@ -1,9 +1,9 @@
 # Compression, PNG, and ZIP
 
-SX ships dependency-free implementations of raw DEFLATE, zlib, gzip, PNG
-encoding, and ZIP32/ZIP64 archives. Import `modules/std.sx` and use the
-separate `deflate`, `zlib`, `gzip`, `png`, and `zip` scopes. `compress` is
-only their shared contract layer; it is not another codec.
+SX ships dependency-free implementations of raw DEFLATE, zlib, gzip, Brotli,
+PNG encoding, and ZIP32/ZIP64 archives. Import `modules/std.sx` and use the
+separate `deflate`, `zlib`, `gzip`, `brotli`, `png`, and `zip` scopes.
+`compress` is only their shared contract layer; it is not another codec.
 
 ```sx
 @import "modules/std.sx";
@@ -16,8 +16,10 @@ defer context.allocator.deallocBytes(plain.ptr);
 ```
 
 The implementation does not import a C codec or use a system compression
-library. Its deterministic output is pinned to miniz 3.1.2 commit
-`77d0dce8627735138c51770d1799a1ef48f2117d`.
+library. The output of `encode`, `encodeInto`, and `Encoder` of DEFLATE,
+zlib, and gzip is pinned to miniz 3.1.2 commit
+`77d0dce8627735138c51770d1799a1ef48f2117d`. The reusable `Compressor`
+writes other bytes of the same format.
 
 ## Shared contracts
 
@@ -108,6 +110,42 @@ compressed := destination[..outputAt];
 Use `.none` while more independent input windows are expected. Raw DEFLATE
 and zlib also accept `.sync` and `.full`; `.finish` ends the stream. A state
 that has reached `done` is terminal until `reset`.
+
+## Reusable contexts
+
+`deflate`, `zlib`, `gzip`, and `brotli` each expose a `Compressor` and a
+`Decompressor` for a hot path that encodes or decodes whole buffers, such as
+an HTTP response. Each holds one state from `context.allocator`. The tables
+of a `Compressor` grow to the largest input it took, so a warm
+`compressInto` or `decompressInto` call allocates nothing and clears no
+table: a hash table entry from an earlier call reads as empty.
+
+```sx
+compressor := try gzip.Compressor.init(.{ level = 6 });
+defer compressor.deinit();
+decompressor := try gzip.Decompressor.init(1 << 20);
+defer decompressor.deinit();
+
+packed := try compressor.compressInto(body, wbuf);
+plain := try decompressor.decompressInto(packed, rbuf);
+```
+
+`compressInto` raises `OutputLimit` when `dst` is too small; `bound` gives a
+size that is always large enough. `decompressInto` raises `OutputLimit` past
+`dst` or the `maxOutput` of `init`, and `InvalidData` for bytes after the
+stream. The gzip `Decompressor` decodes a stream of one member or of several
+in a row. `reset` changes the level or the limit and keeps the tables.
+
+## Brotli
+
+`brotli` is RFC 7932. `brotli.Options` takes a `quality` from 0 through 11
+(default 4) and a window `lgwin` from 10 through 24 (default 22). It has
+the same `encode`, `encodeInto`, `decode`, `decodeInto`, `bound`,
+`Compressor`, `Decompressor`, `Encoder`, and `Decoder` as the DEFLATE
+formats, and all of them read `context.allocator`. The decoder supports the
+static dictionary and its transforms. The encoder uses the last-distance
+ring of the format, and from quality 5 it models literals by the class of
+the previous byte.
 
 ## PNG
 

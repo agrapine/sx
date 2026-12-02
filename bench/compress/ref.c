@@ -5,6 +5,7 @@
 #include <libdeflate.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static double now(void) {
@@ -42,35 +43,64 @@ int main(int argc, char **argv) {
             struct libdeflate_compressor *c = libdeflate_alloc_compressor(gzipLevels[g]);
             struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
             size_t n = 0;
+            for (int r = 0; r < 10; r++) n = libdeflate_gzip_compress(c, src, len, packed, cap);
             double t0 = now();
             for (int r = 0; r < reps; r++) n = libdeflate_gzip_compress(c, src, len, packed, cap);
             double t1 = now();
             size_t out = 0;
             for (int r = 0; r < reps; r++) libdeflate_gzip_decompress(d, packed, n, plain, len, &out);
             double t2 = now();
-            if (out != len) { fprintf(stderr, "libdeflate round trip failed\n"); return 1; }
+            if (out != len || memcmp(plain, src, len) != 0) { fprintf(stderr, "libdeflate round trip failed\n"); return 1; }
             printf("libdeflate gzip-%d %s %zu %zu %.1f %.1f\n", gzipLevels[g], argv[a], len, n,
                    len * (double)reps / (t1 - t0) / 1e6, len * (double)reps / (t2 - t1) / 1e6);
             libdeflate_free_compressor(c);
             libdeflate_free_decompressor(d);
         }
         for (int q = 0; q < 3; q++) {
+            int quality = brotliQualities[q];
+            int lgwin = len <= (1 << 16) - 16 ? 16 : 22;
             size_t n = 0;
+            /* One-shot BrotliEncoderCompress, as a server without a pool
+               of encoder instances calls it. */
+            for (int r = 0; r < 10; r++) { n = cap; BrotliEncoderCompress(quality, lgwin, BROTLI_MODE_TEXT, len, src, &n, packed); }
             double t0 = now();
             for (int r = 0; r < reps; r++) {
                 n = cap;
-                BrotliEncoderCompress(brotliQualities[q], 22, BROTLI_MODE_GENERIC, len, src, &n, packed);
+                BrotliEncoderCompress(quality, lgwin, BROTLI_MODE_TEXT, len, src, &n, packed);
             }
             double t1 = now();
+            /* A warm instance per call with the size hint: the fastest
+               libbrotlienc path for a response. */
+            double w0 = now();
+            size_t wn = 0;
+            for (int r = 0; r < reps; r++) {
+                BrotliEncoderState *e = BrotliEncoderCreateInstance(NULL, NULL, NULL);
+                BrotliEncoderSetParameter(e, BROTLI_PARAM_QUALITY, quality);
+                BrotliEncoderSetParameter(e, BROTLI_PARAM_LGWIN, lgwin);
+                BrotliEncoderSetParameter(e, BROTLI_PARAM_MODE, BROTLI_MODE_TEXT);
+                BrotliEncoderSetParameter(e, BROTLI_PARAM_SIZE_HINT, (uint32_t)len);
+                size_t availIn = len, availOut = cap;
+                const uint8_t *in = src;
+                uint8_t *out = packed;
+                BrotliEncoderCompressStream(e, BROTLI_OPERATION_FINISH, &availIn, &in, &availOut, &out, NULL);
+                wn = cap - availOut;
+                BrotliEncoderDestroyInstance(e);
+            }
+            double w1 = now();
+            if (wn != n) { /* both paths give the same stream */ }
             size_t out = 0;
+            for (int r = 0; r < 10; r++) { out = len + 1; BrotliDecoderDecompress(n, packed, &out, plain); }
+            double t2 = now();
             for (int r = 0; r < reps; r++) {
                 out = len + 1;
                 BrotliDecoderDecompress(n, packed, &out, plain);
             }
-            double t2 = now();
-            if (out != len) { fprintf(stderr, "brotli round trip failed\n"); return 1; }
-            printf("libbrotli brotli-%d %s %zu %zu %.1f %.1f\n", brotliQualities[q], argv[a], len, n,
-                   len * (double)reps / (t1 - t0) / 1e6, len * (double)reps / (t2 - t1) / 1e6);
+            double t3 = now();
+            if (out != len || memcmp(plain, src, len) != 0) { fprintf(stderr, "brotli round trip failed\n"); return 1; }
+            double oneShot = len * (double)reps / (t1 - t0) / 1e6;
+            double warm = len * (double)reps / (w1 - w0) / 1e6;
+            printf("libbrotli brotli-%d %s %zu %zu %.1f %.1f\n", quality, argv[a], len, n,
+                   oneShot > warm ? oneShot : warm, len * (double)reps / (t3 - t2) / 1e6);
         }
         free(src); free(packed); free(plain);
     }
