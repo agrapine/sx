@@ -18,6 +18,7 @@ const lower_generic = @import("generic.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_closure = @import("closure.zig");
+const lower_cpu = @import("cpu.zig");
 const lower_protocol = @import("protocol.zig");
 const lower_bound = @import("bound.zig");
 const generics_mod = @import("../generics.zig");
@@ -1283,6 +1284,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (self.tryLowerSimdIntrinsic(fd.name, c)) |ref| return ref;
                 if (self.tryLowerMathIntrinsic(fd.name, c)) |ref| return ref;
             }
+            if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, c, written_order);
             if (isPackFn(fd)) {
                 // Protocol packs (`..$xs/P`) and comptime type-packs
                 // (`..$args`) both monomorphize per call shape.
@@ -1365,6 +1367,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     // The identity-bearing name keeps same-spelled pack monos from two modules
     // distinct; comptime lowering consumes the exact declaration directly.
     if (qualified_author) |sf| {
+        if (sf.decl.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, sf.decl, c, written_order);
         if (isPackFn(sf.decl))
             return self.lowerPackFnCallNamed(sf.decl, selectedDispatchName(self, sf), c, null, written_order);
         if (hasComptimeParams(sf.decl))

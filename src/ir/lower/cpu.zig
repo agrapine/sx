@@ -272,10 +272,10 @@ pub fn targetArch(tc: anytype) ?cpu_features.Arch {
     return null;
 }
 
-/// A call of an `@intrinsic` that takes an immediate: the immediates fold to
-/// constants of their parameter types, and the call is
-/// `.call_llvm_intrinsic`.
-pub fn lowerLlvmIntrinsicCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call) Ref {
+/// A call of an `@intrinsic`: the immediates fold to constants of their
+/// parameter types, and the call is `.call_llvm_intrinsic`. `order` is the
+/// written order of a named call's argument positions.
+pub fn lowerLlvmIntrinsicCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     const span = call_node.callee.span;
     if (self.declFuncId(fd) == null) {
         const saved = self.lexicalContext();
@@ -291,7 +291,12 @@ pub fn lowerLlvmIntrinsicCall(self: *Lowering, fd: *const ast.FnDecl, call_node:
         return self.poison(.unresolved);
     }
     const args = self.alloc.alloc(Ref, fd.params.len) catch unreachable;
-    for (fd.params, call_node.args, func.params, args) |p, arg, param, *out| {
+    for (0..fd.params.len) |n| {
+        const i = if (order) |o| o[n] else n;
+        const p = fd.params[i];
+        const arg = call_node.args[i];
+        const param = func.params[i];
+        const out = &args[i];
         if (p.is_comptime) {
             const value = self.evalComptimeInt(arg) orelse {
                 if (self.diagnostics) |d| d.addFmt(.err, arg.span, "'${s}' takes a compile-time integer", .{p.name});
@@ -314,7 +319,7 @@ pub fn lowerLlvmIntrinsicCall(self: *Lowering, fd: *const ast.FnDecl, call_node:
             out.* = self.coerceToType(value, self.builder.getRefType(value), param.ty);
         }
     }
-    return self.builder.emit(.{ .call_llvm_intrinsic = .{ .name = func.llvm_intrinsic.?, .args = args, .imm_mask = func.llvm_imm_mask, .requires = func.cpu_features } }, func.ret);
+    return self.builder.emit(.{ .call_llvm_intrinsic = .{ .callee = fid, .args = args } }, func.ret);
 }
 
 /// `@cpu.has(…)`: a `.cpu_has` of the set. A feature that a process cannot
@@ -386,7 +391,6 @@ pub fn reportUnprovenCpu(self: *Lowering) void {
                     continue;
                 },
                 .func => |fid| self.module.types.getString(self.module.getFunction(fid).name),
-                .intrinsic => |n| self.module.types.getString(n),
             };
             var missing: std.ArrayList(u16) = .empty;
             var it = site.missing.iterator(.{});

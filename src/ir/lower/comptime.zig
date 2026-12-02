@@ -1916,7 +1916,7 @@ fn lowerComptimeCallWithReceiver(
     order: ?[]const usize,
     first_arg_is_receiver: bool,
 ) Ref {
-    if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, call_node);
+    if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, call_node, order);
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))

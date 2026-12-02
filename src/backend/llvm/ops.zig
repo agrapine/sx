@@ -1663,7 +1663,8 @@ pub const Ops = struct {
     }
 
     pub fn emitCallLlvmIntrinsic(self: Ops, call_op: ir_inst.CallLlvmIntrinsic) void {
-        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(call_op.name), call_op.args, call_op.requires, call_op.imm_mask);
+        const callee = &self.e.ir_mod.functions.items[call_op.callee.index()];
+        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(callee.llvm_intrinsic.?), call_op.args, callee.cpu_features, callee.llvm_imm_mask);
     }
 
     pub fn emitCall(self: Ops, instruction: *const Inst, call_op: Call) void {

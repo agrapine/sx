@@ -331,7 +331,7 @@ fn printInst(instruction: *const Inst, ref_idx: u32, tt: *const TypeTable, write
             try writer.writeAll(") : ");
         },
         .call_llvm_intrinsic => |c| {
-            try writer.print("call_llvm_intrinsic #{d}(", .{@intFromEnum(c.name)});
+            try writer.print("call_llvm_intrinsic @{d}(", .{c.callee.index()});
             try writeArgs(c.args, writer);
             try writer.writeAll(") : ");
         },

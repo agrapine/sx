@@ -514,13 +514,11 @@ pub const Call = struct {
 };
 
 pub const CallLlvmIntrinsic = struct {
-    name: StringId,
+    /// The `@intrinsic` declaration: its `llvm_intrinsic`, `llvm_imm_mask` and
+    /// `cpu_features` are the intrinsic, its immediates and the features that
+    /// a call needs.
+    callee: FuncId,
     args: []const Ref,
-    /// Bit `i` set: argument `i` is an immediate (`Function.llvm_imm_mask`).
-    imm_mask: u64,
-    /// The feature-set index of the declaration's `@cpu.require`: indices into
-    /// `cpu_features.features`.
-    requires: []const u16,
 };
 
 pub const CpuHas = struct {

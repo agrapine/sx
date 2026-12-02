@@ -7,13 +7,11 @@
 const std = @import("std");
 const inst = @import("inst.zig");
 const module_mod = @import("module.zig");
-const types = @import("types.zig");
 
 const Module = module_mod.Module;
 const CpuSet = inst.CpuSet;
 const BlockId = inst.BlockId;
 const FuncId = inst.FuncId;
-const StringId = types.StringId;
 
 /// A call, a function reference or a closure whose callee needs CPU features
 /// that are not proven where it stands, or a reference of an `@intrinsic`.
@@ -27,8 +25,6 @@ pub const Site = struct {
 
     pub const Callee = union(enum) {
         func: FuncId,
-        /// A `.call_llvm_intrinsic` of the LLVM intrinsic of this name.
-        intrinsic: StringId,
         /// A function reference of an `@intrinsic`, which has no address.
         intrinsic_ref: FuncId,
     };
@@ -52,7 +48,7 @@ pub fn unprovenSites(alloc: std.mem.Allocator, module: *const Module, fid: FuncI
                     .{ .{ .intrinsic_ref = callee }, &.{} }
                 else
                     .{ .{ .func = callee }, module.getFunction(callee).cpu_features },
-                .call_llvm_intrinsic => |c| .{ .{ .intrinsic = c.name }, c.requires },
+                .call_llvm_intrinsic => |c| .{ .{ .func = c.callee }, module.getFunction(c.callee).cpu_features },
                 else => continue,
             };
             var missing = CpuSet.initEmpty();
