@@ -4,6 +4,7 @@
 @import "modules/std/c.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/socket.sx";
+@import "modules/std/posix.sx";
 @import "modules/std/thread.sx";
 @import "modules/std/event.sx";
 @import "modules/std/time.sx";
@@ -474,6 +475,11 @@ private onConnSent :: (op: *event.RingOp, res: i32, flags: u32) {
 private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
     o := op.(*void).(*ConnOp);
     o.srv.listenReady(res, flags);
+}
+
+private onListenAccept :: (op: *event.RingOp, res: i32, flags: u32) {
+    o := op.(*void).(*ConnOp);
+    o.srv.acceptDone(res, flags);
 }
 
 private Conn :: struct {
@@ -2070,6 +2076,11 @@ WorkerServer :: struct {
     lop: ConnOp = .{};
     lopWatching: bool = false;
     lopLive: bool = false;
+    // On io_uring the listener takes a multishot accept (`lopMulti`).
+    // `acceptHeld`: the process had no free descriptor, and the next turn
+    // of `driveWorker` arms the accept again.
+    lopMulti: bool = false;
+    acceptHeld: bool = false;
     // The listener descriptor that closes at the last event of its watch.
     lfdClose: ?i32 = null;
     // The closed slots that wait for the last event of a watch, and the
@@ -3229,7 +3240,14 @@ WorkerServer :: struct {
             if core := self.core {
                 if self.lopWatching {
                     self.lopWatching = false;
-                    self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
+                    if self.lopMulti {
+                        inline if @host.os == .linux {
+                            self.lopLive = !self.acceptHeld and evm.evented.cancelMulti(core, *self.lop.op);
+                        }
+                        self.acceptHeld = false;
+                    } else {
+                        self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
+                    }
                 }
             } else {
                 self.srv.loop.delRead(self.lfd);
@@ -3280,8 +3298,14 @@ WorkerServer :: struct {
     // `core`. False where the loop refuses the listener.
     attachWorker :: (self: *WorkerServer, core: *evm.evented.Core) -> bool {
         self.lop.srv = self;
-        self.lop.op.handler = onListenReady;
-        if !evm.evented.watchReady(core, self.lfd, *self.lop.op) { return false; }
+        inline if @host.os == .linux {
+            self.lop.op.handler = onListenAccept;
+            self.lopMulti = evm.evented.acceptMulti(core, self.lfd, *self.lop.op);
+        }
+        if !self.lopMulti {
+            self.lop.op.handler = onListenReady;
+            if !evm.evented.watchReady(core, self.lfd, *self.lop.op) { return false; }
+        }
         self.core = core;
         self.lopWatching = true;
         self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
@@ -3423,6 +3447,10 @@ WorkerServer :: struct {
         }
         // A wake during the pumps below ends the next wait at once.
         self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
+        if self.acceptHeld {
+            self.acceptHeld = false;
+            self.acceptArm();
+        }
         self.sweepDeadlines();
         self.resumeBodyPumps();
         self.resumeStreamPumps();
@@ -3440,55 +3468,105 @@ WorkerServer :: struct {
             // accept + fcntls on darwin — see socket.sx).
             fd, ae := socket.acceptConnNb(self.lfd);
             if ae { return; }   // WouldBlock = drained; Fault = nothing to do here
-            slot := self.freeSlot();
-            if slot < 0 {                                // at maxConn: shed
-                c.close(fd);
-                self.emit(EventKind.ACCEPT_FAULT, -1, 0);
-                continue;
-            }
-            c: *Conn = *self.conns[slot];
-            if c.readBuf == null {
-                initCap : i64 = READ_BUF_INITIAL;
-                if initCap > self.srv.cfg.readBufCap { initCap = self.srv.cfg.readBufCap; }
-                c.readBuf = mem.alloc(self.srv.ownAlloc, u8, initCap).ptr;
-                c.readCap = initCap;
-            }
-            c.fd = fd;
-            c.state = CONN_READING;
-            c.readLen = 0;
-            c.served = 0;
-            c.closeAfter = false;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
-            // The connection now owns an fd — count the accept and surface it
-            // BEFORE addRead, so if registration faults the matching connClose
-            // (which counts/emits the close) is balanced by this accept (no
-            // orphan CLOSE; closedTotal stays ≤ acceptedTotal).
-            countAdd(*self.stAccepted, 1);
-            self.emit(EventKind.ACCEPT, slot, 0);
-            are := false;
-            self.readOn(slot) catch { are = true; };
-            if are {
-                self.emit(EventKind.ACCEPT_FAULT, slot, 0);
-                self.connClose(slot);
-                continue;
-            }
-            // TLS: mint a per-connection session and negotiate before the
-            // first request. accept() returns null on a per-session setup
-            // failure → drop the connection (never serve it in the clear). On
-            // success the slot enters CONN_TLS_HANDSHAKE and we kick the
-            // handshake once (it typically wants the ClientHello → WantRead,
-            // for which read interest is already armed).
-            if self.srv.cfg.tls != null {
-                tc := self.srv.cfg.tls.accept(fd);
-                if tc == null {
-                    self.emit(EventKind.TLS_HANDSHAKE_FAULT, slot, 0);
-                    self.connClose(slot);
-                    continue;
+            self.takeConn(fd);
+        }
+    }
+
+    // A completion of the multishot accept of the listener: a new
+    // connection, or a negated errno. Without IORING_CQE_F_MORE the accept
+    // ended, and the server arms it again. A full descriptor table holds
+    // the accept until the next turn of `driveWorker`. Another error stops
+    // the server.
+    acceptDone :: (self: *WorkerServer, res: i32, flags: u32) {
+        inline if @host.os == .linux {
+            more := evm.evented.ringMore(flags);
+            if !self.lopWatching {
+                if res >= 0 { c.close(res); }
+                if !more {
+                    self.lopLive = false;
+                    if fd := self.lfdClose {
+                        self.lfdClose = null;
+                        c.close(fd);
+                    }
+                    io.wakeWord(*self.loopWord);
                 }
-                c.tls = tc;
-                c.state = CONN_TLS_HANDSHAKE;
-                self.driveHandshake(slot);
+                return;
             }
+            if res >= 0 {
+                self.takeConn(res);
+            } else {
+                e := -res;
+                if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
+                    if !more { self.acceptHeld = true; }
+                    return;
+                }
+                if !socket.acceptGoesOn(e) and e != posix.EAGAIN {
+                    if !more { self.lopWatching = false; }
+                    self.emit(EventKind.LISTEN_ERROR, -1, 0);
+                    self.srv.stop();
+                    return;
+                }
+            }
+            if !more { self.acceptArm(); }
+            self.redriveAll();
+        }
+    }
+
+    // Arms the multishot accept of the listener again, or stops the server.
+    acceptArm :: (self: *WorkerServer) {
+        inline if @host.os == .linux {
+            if evm.evented.acceptMulti(self.core?!, self.lfd, *self.lop.op) { return; }
+            self.lopWatching = false;
+            self.emit(EventKind.LISTEN_ERROR, -1, 0);
+            self.srv.stop();
+        }
+    }
+
+    // Gives the accepted connection `fd` a slot and starts its first read.
+    takeConn :: (self: *WorkerServer, fd: i32) {
+        slot := self.freeSlot();
+        if slot < 0 {                                // at maxConn: shed
+            c.close(fd);
+            self.emit(EventKind.ACCEPT_FAULT, -1, 0);
+            return;
+        }
+        c: *Conn = *self.conns[slot];
+        if c.readBuf == null {
+            initCap : i64 = READ_BUF_INITIAL;
+            if initCap > self.srv.cfg.readBufCap { initCap = self.srv.cfg.readBufCap; }
+            c.readBuf = mem.alloc(self.srv.ownAlloc, u8, initCap).ptr;
+            c.readCap = initCap;
+        }
+        c.fd = fd;
+        c.state = CONN_READING;
+        c.readLen = 0;
+        c.served = 0;
+        c.closeAfter = false;
+        self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+        // The accept counts before the read watch: the close of a slot whose
+        // watch fails has its accept.
+        countAdd(*self.stAccepted, 1);
+        self.emit(EventKind.ACCEPT, slot, 0);
+        are := false;
+        self.readOn(slot) catch { are = true; };
+        if are {
+            self.emit(EventKind.ACCEPT_FAULT, slot, 0);
+            self.connClose(slot);
+            return;
+        }
+        // With TLS the connection gets a session of its own, and its
+        // handshake starts at once. A connection whose session fails to set
+        // up closes: it is never served in the clear.
+        if self.srv.cfg.tls != null {
+            tc := self.srv.cfg.tls.accept(fd);
+            if tc == null {
+                self.emit(EventKind.TLS_HANDSHAKE_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
+            c.tls = tc;
+            c.state = CONN_TLS_HANDSHAKE;
+            self.driveHandshake(slot);
         }
     }
 
