@@ -260,6 +260,9 @@ evented :: scope {
         // The local fibers that a thread of another worker asked to cancel,
         // newest first.
         cancels: atomic.Atomic(?*Fiber) = .{ value = null };
+        // The held watches of this worker that their owners on other
+        // threads asked to end, newest first.
+        ends: atomic.Atomic(?*WatchHold) = .{ value = null };
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
@@ -299,6 +302,9 @@ evented :: scope {
         // kernel refused it.
         bufRing: *void = null;
         bufRingRefused: bool = false;
+        // The watches held on the loop of this worker (`holdWatch`). Only
+        // its thread touches the list while the core runs.
+        holds: *WatchHold = null;
         // The registers of the thread of a worker past 0 while its reactor
         // fiber runs.
         exitCtx: fib.fiber.FiberCtx = ---;
@@ -508,6 +514,8 @@ evented :: scope {
                 w.dateNextNs = 0;
                 w.current = null;
                 w.cancels = .{ value = null };
+                w.ends = .{ value = null };
+                w.holds = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -2033,6 +2041,7 @@ evented :: scope {
                     }
                 }
                 w.loop.close();
+                endHolds(w);
                 if sh := w.shard {
                     w.shard = null;
                     park.returnShard(sh);
@@ -2697,6 +2706,102 @@ evented :: scope {
         return w.loop.unwatchWriteOnce(fd, op);
     }
 
+    // A watch that its owner keeps on the loop of one worker of a `.pinned`
+    // core across its calls, and ends from any thread: `holdWatch` on the
+    // worker, `endHeldWatch` by the owner. The end of the core ends each
+    // watch that a worker holds: its ops get no event after `Core.deinit`.
+    WatchHold :: struct {
+        // The worker whose loop holds the ops of the watch. Read it only
+        // while `ended` is 0: the core frees its workers at its end.
+        worker: *Worker = null;
+        // 1 once no event of the ops of the watch follows.
+        ended: atomic.Atomic(u32) = .{ value = 0 };
+        // Ends the ops of the watch on the thread of `worker`, with no park.
+        // It calls `heldWatchEnded` once no event of them follows: at once,
+        // or from the handler of the last event.
+        endFn: ?((*WatchHold) -> void) = null;
+        prev: *WatchHold = null;
+        next: *WatchHold = null;
+        endNext: *WatchHold = null;
+    }
+
+    // Holds `h` on the calling worker of `core`: the owner arms the ops of
+    // the watch on the loop of that worker. False where the calling thread
+    // is no `.pinned` worker of `core`.
+    holdWatch :: (core: *Core, h: *WatchHold, endFn: (*WatchHold) -> void) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        h.worker = w;
+        h.endFn = endFn;
+        h.prev = null;
+        h.next = w.holds;
+        if w.holds != null { w.holds.prev = h; }
+        w.holds = h;
+        return true;
+    }
+
+    // Ends `h` and returns once no event of its ops follows. On the worker
+    // of `h` it calls `endFn`. From another thread it asks the worker, which
+    // calls `endFn` at the next turn of its loop. The wait is through the
+    // core of `h`, whatever `context.io` is, and takes no cancel. After the
+    // end of the core it returns at once. The core must not end during the
+    // call.
+    endHeldWatch :: (h: *WatchHold) {
+        if h.ended.load(.acquire) != 0 { return; }
+        w := h.worker;
+        core := w.core;
+        if currentWorker() == w {
+            h.endFn?!(h);
+        } else {
+            while true {
+                cur := w.ends.load(.acquire);
+                h.endNext = cur ?? null;
+                if w.ends.compareExchange(cur, h, .seqCst, .relaxed) == null { break; }
+            }
+            if idleOf(w).load(.seqCst) == 1 { w.loop.wake(); }
+        }
+        while h.ended.load(.acquire) == 0 { _ = core.wait(*h.ended.value, 0, null); }
+    }
+
+    // The thread of the worker of `h`: no event of the ops of `h` follows.
+    // `h` leaves the list of the worker, and its owner can free it once
+    // `ended` is 1.
+    heldWatchEnded :: (h: *WatchHold) {
+        w := h.worker;
+        if h.prev != null { h.prev.next = h.next; } else { w.holds = h.next; }
+        if h.next != null { h.next.prev = h.prev; }
+        h.prev = null;
+        h.next = null;
+        h.ended.store(1, .release);
+        wakeOn(w, *h.ended.value, 1);
+    }
+
+    // Calls `endFn` of each watch that its owner asked `w` to end. `endNext`
+    // is read first: once `ended` is 1, the owner can free the watch.
+    takeEnds :: (w: *Worker) {
+        if w.ends.load(.relaxed) == null { return; }
+        h := w.ends.swap(null, .acqRel) ?? { return; };
+        while h != null {
+            nxt := h.endNext;
+            h.endNext = null;
+            h.endFn?!(h);
+            h = nxt;
+        }
+    }
+
+    // At the end of the core, after the loop of `w` closed: each watch that
+    // `w` holds ends. Its owner frees it.
+    endHolds :: (w: *Worker) {
+        h := w.holds;
+        w.holds = null;
+        while h != null {
+            nxt := h.next;
+            h.prev = null;
+            h.next = null;
+            h.ended.store(1, .release);
+            h = nxt;
+        }
+    }
+
     // With `disabled`, a ring takes no submission before `Loop.start`: the
     // thread that calls it is the only thread that enters the ring.
     openBackend :: (backend: ?Backend, disabled: bool) -> (event.Loop, !event.Error) {
@@ -3143,6 +3248,7 @@ evented :: scope {
             fireTimers(w);
             beat(w);
             takeWakes(w);
+            takeEnds(w);
             drainInbox(w);
             while w.turns < POLL_EVERY {
                 f := findReady(w);
@@ -3227,6 +3333,7 @@ evented :: scope {
         if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
         if w.core.mode == .pinned {
             if inb := w.inbox { if inb.flags.load(.seqCst) != 0 { return true; } }
+            if w.ends.load(.seqCst) != null { return true; }
             return w.wakes.load(.seqCst) != null;
         }
         if w.ready.load(.acquire) != null { return true; }
