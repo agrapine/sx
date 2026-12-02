@@ -318,6 +318,7 @@ pub const entries = [_]Contract{
             .{ .name = "errorTraces", .type_name = "bool" },
             .{ .name = "isTest", .type_name = "bool" },
             .{ .name = "safety", .type_name = "bool" },
+            .{ .name = "cpu", .type_name = "CpuFeatures" },
         },
     },
     // The test runner contracts: `@TestEntry` is one registered `@test(...)`
@@ -547,6 +548,7 @@ test "the @host shape is the one injection fills" {
         .{ .name = "errorTraces", .type_name = "bool" },
         .{ .name = "isTest", .type_name = "bool" },
         .{ .name = "safety", .type_name = "bool" },
+        .{ .name = "cpu", .type_name = "CpuFeatures" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {
@@ -615,4 +617,54 @@ test "declaredIn proves nothing without a library root" {
     const c = find("@SourceSite").?;
     try std.testing.expect(!declaredIn(std.testing.allocator, c, "library/modules/std/core.sx", &.{}));
     try std.testing.expect(!declaredIn(std.testing.allocator, c, null, &.{}));
+}
+
+test "std/target/cpu.sx declares the fields of src/cpu_features.zig, in its order" {
+    const cpu_features = @import("cpu_features.zig");
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ corpus_paths.library_dir, "modules/std/target/cpu.sx" });
+    const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 20));
+
+    const structs = [_]struct { arch: cpu_features.Arch, field: []const u8, type_name: []const u8 }{
+        .{ .arch = .x86, .field = "x86", .type_name = "X86Features" },
+        .{ .arch = .aarch64, .field = "aarch64", .type_name = "AArch64Features" },
+        .{ .arch = .wasm, .field = "wasm", .type_name = "WasmFeatures" },
+    };
+    var top: std.ArrayList([]const u8) = .empty;
+    try structFields(a, src, "CpuFeatures", &top);
+    try std.testing.expectEqual(structs.len, top.items.len);
+    for (structs, top.items) |want, got| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}: {s}", .{ want.field, want.type_name }), got);
+    }
+    for (structs) |want| {
+        var fields: std.ArrayList([]const u8) = .empty;
+        try structFields(a, src, want.type_name, &fields);
+        var i: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch != want.arch) continue;
+            try std.testing.expect(i < fields.items.len);
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}: bool", .{f.sx_name}), fields.items[i]);
+            i += 1;
+        }
+        try std.testing.expectEqual(i, fields.items.len);
+    }
+}
+
+/// The `name: type` lines of the top-level `name :: struct { … }` in `src`.
+fn structFields(a: std.mem.Allocator, src: []const u8, name: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const head = try std.fmt.allocPrint(a, "\n{s} :: struct {{\n", .{name});
+    const start = (std.mem.indexOf(u8, src, head) orelse return error.StructMissing) + head.len;
+    var lines = std.mem.splitScalar(u8, src[start..], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, "}")) return;
+        const trimmed = std.mem.trim(u8, line, " ");
+        try out.append(a, std.mem.trimEnd(u8, trimmed, ";"));
+    }
+    return error.StructUnterminated;
 }

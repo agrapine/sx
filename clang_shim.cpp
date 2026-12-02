@@ -264,16 +264,20 @@ extern "C" int sx_llvm_cpu_is_valid(const char *triple, const char *cpu)
     return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
 }
 
-extern "C" int sx_llvm_subtarget_has_feature(const char *triple, const char *cpu,
-                                             const char *features, const char *feature)
+extern "C" int sx_llvm_subtarget_has_features(const char *triple, const char *cpu,
+                                              const char *features, const char *const *names,
+                                              int count, signed char *out)
 {
     auto sti = subtargetInfo(triple, cpu, features);
-    if (!sti) return -1;
-    bool known = false;
-    for (const llvm::SubtargetFeatureKV &kv : sti->getAllProcessorFeatures())
-        if (std::strcmp(kv.Key, feature) == 0) known = true;
-    if (!known) return -1;
-    return sti->checkFeatures("+" + std::string(feature)) ? 1 : 0;
+    if (!sti) return 0;
+    const auto all = sti->getAllProcessorFeatures();
+    for (int i = 0; i < count; i++) {
+        bool known = false;
+        for (const llvm::SubtargetFeatureKV &kv : all)
+            if (std::strcmp(kv.Key, names[i]) == 0) known = true;
+        out[i] = !known ? -1 : sti->checkFeatures("+" + std::string(names[i])) ? 1 : 0;
+    }
+    return 1;
 }
 
 /// Runs the clang driver over `filename` with `-c`, the user args and

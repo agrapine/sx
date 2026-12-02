@@ -5489,6 +5489,9 @@ pub const Lowering = struct {
     // --- lower/comptime.zig (lower_comptime) ---
     pub const SelectedConst = lower_comptime.SelectedConst;
     pub const evalComptimeValue = lower_comptime.evalComptimeValue;
+    pub const comptimeValueType = lower_comptime.comptimeValueType;
+    pub const reportMissingComptimeField = lower_comptime.reportMissingComptimeField;
+    pub const comptimeStructType = lower_comptime.comptimeStructType;
     pub const foldComptimeStructField = lower_comptime.foldComptimeStructField;
     pub const evalComptimeCondition = lower_comptime.evalComptimeCondition;
     pub const evalComptimeMatch = lower_comptime.evalComptimeMatch;

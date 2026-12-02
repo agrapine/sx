@@ -285,15 +285,27 @@ pub const TargetConfig = struct {
         return "generic";
     }
 
-    /// 1 when the baseline subtarget (`getCpu`, `getFeatures`) enables the
-    /// LLVM feature `feature`, 0 when it does not, and null when the LLVM
+    /// True when the baseline subtarget (`getCpu`, `getFeatures`) enables the
+    /// LLVM feature `feature`, false when it does not, and null when the LLVM
     /// target of the triple does not know the feature.
     pub fn baselineHasFeature(self: TargetConfig, feature: [*:0]const u8) ?bool {
-        return switch (c.sx_llvm_subtarget_has_feature(self.triple, self.getCpu(), self.getFeatures(), feature)) {
+        var out: [1]i8 = undefined;
+        const names = [1][*:0]const u8{feature};
+        self.baselineHasFeatures(&names, &out);
+        return switch (out[0]) {
             1 => true,
             0 => false,
             else => null,
         };
+    }
+
+    /// `out[i]` is 1 when the baseline subtarget enables `names[i]`, 0 when
+    /// it does not, and -1 when the target does not know the feature or the
+    /// triple has no LLVM target.
+    pub fn baselineHasFeatures(self: TargetConfig, names: []const [*:0]const u8, out: []i8) void {
+        std.debug.assert(names.len == out.len);
+        if (c.sx_llvm_subtarget_has_features(self.triple, self.getCpu(), self.getFeatures(), @ptrCast(names.ptr), @intCast(names.len), out.ptr) == 0)
+            @memset(out, -1);
     }
 
     pub fn getFeatures(self: TargetConfig) [*:0]const u8 {

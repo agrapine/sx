@@ -22,6 +22,7 @@ const ErrorFlow = @import("../error_flow.zig").ErrorFlow;
 const semantic_diagnostics = @import("../semantic_diagnostics.zig");
 const source_site = @import("../../source_site.zig");
 const contracts = @import("../../contracts.zig");
+const cpu_features = @import("../../cpu_features.zig");
 
 const TypeId = types.TypeId;
 const StringId = types.StringId;
@@ -563,7 +564,7 @@ pub fn injectComptimeConstants(self: *Lowering) void {
 
     const ptr_size: i64 = if (tc.isWasm32()) 4 else 8;
 
-    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 7) catch return;
+    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 8) catch return;
     fields[0] = .{ .name = "os", .value = targetEnumValue(self, "OperatingSystem", os_variant) };
     fields[1] = .{ .name = "arch", .value = targetEnumValue(self, "Architecture", arch_variant) };
     fields[2] = .{ .name = "pointerSize", .value = .{ .int_val = ptr_size } };
@@ -571,7 +572,51 @@ pub fn injectComptimeConstants(self: *Lowering) void {
     fields[4] = .{ .name = "errorTraces", .value = .{ .bool_val = self.tracesEnabled() } };
     fields[5] = .{ .name = "isTest", .value = .{ .bool_val = tc.is_test } };
     fields[6] = .{ .name = "safety", .value = .{ .bool_val = tc.opt_level == .none or tc.opt_level == .less } };
+    fields[7] = .{ .name = "cpu", .value = cpuFeaturesValue(self, tc) orelse return };
     self.comptime_constants.put("@host", .{ .struct_val = fields }) catch {};
+}
+
+/// The architecture of `cpu_features` that the target is, or null for a
+/// target of none of them.
+pub fn targetCpuArch(tc: anytype) ?cpu_features.Arch {
+    if (tc.isX86_64()) return .x86;
+    if (tc.isAarch64()) return .aarch64;
+    if (tc.isWasm()) return .wasm;
+    return null;
+}
+
+/// `@host.cpu`: per architecture, each feature that the baseline subtarget
+/// enables is true. Each feature of another architecture is false.
+fn cpuFeaturesValue(self: *Lowering, tc: anytype) ?Lowering.ComptimeValue {
+    const Field = Lowering.ComptimeValue.Field;
+    const arch_names = [_][]const u8{ "x86", "aarch64", "wasm" };
+    const target_arch = targetCpuArch(tc);
+    const arch_fields = self.alloc.alloc(Field, arch_names.len) catch return null;
+    inline for (arch_names, 0..) |arch_name, ai| {
+        const arch: cpu_features.Arch = @field(cpu_features.Arch, arch_name);
+        var count: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch == arch) count += 1;
+        }
+        const names = self.alloc.alloc([*:0]const u8, count) catch return null;
+        const enabled = self.alloc.alloc(i8, count) catch return null;
+        const feats = self.alloc.alloc(Field, count) catch return null;
+        var i: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch != arch) continue;
+            names[i] = f.llvm_name.ptr;
+            i += 1;
+        }
+        if (target_arch == arch) tc.baselineHasFeatures(names, enabled) else @memset(enabled, 0);
+        i = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch != arch) continue;
+            feats[i] = .{ .name = f.sx_name, .value = .{ .bool_val = enabled[i] == 1 } };
+            i += 1;
+        }
+        arch_fields[ai] = .{ .name = arch_name, .value = .{ .struct_val = feats } };
+    }
+    return .{ .struct_val = arch_fields };
 }
 
 fn targetEnumValue(self: *Lowering, enum_name: []const u8, variant: []const u8) Lowering.ComptimeValue {
@@ -879,6 +924,9 @@ pub fn registerLiteralModuleConsts(self: *Lowering, decls: []const *const Node) 
             .field_access => if (type_bridge.typeInfoIntProjection(cd.value)) {
                 const info = program_index_mod.ModuleConstInfo{ .value = cd.value, .ty = numeric_annotation orelse .i64, .declared_type = numeric_annotation };
                 self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, info);
+            } else if (cd.type_annotation == null) {
+                if (comptimeScalarType(self, cd.value)) |ty|
+                    self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
             },
             // Bool/string literal consts carry their real type — registering
             // them here (not just in declaration-ordered pass 1) lets a
@@ -897,6 +945,17 @@ pub fn registerLiteralModuleConsts(self: *Lowering, decls: []const *const Node) 
             else => {},
         }
     }
+}
+
+/// The exact type of a scalar comptime constant that `node` reads
+/// (`@host.safety`, `@host.cpu.x86.pclmul`), or null when `node` reads none.
+fn comptimeScalarType(self: *Lowering, node: *const Node) ?TypeId {
+    return switch (self.evalComptimeValue(node).get() orelse return null) {
+        .bool_val => .bool,
+        .int_val => .i64,
+        .enum_tag => |et| et.ty,
+        .target_variant, .struct_val => null,
+    };
 }
 
 /// Registration is INCREMENTAL once a driver's comptime evaluation has already
@@ -1597,6 +1656,10 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             .index_expr => |ie| ie.object,
             else => continue,
         };
+        if (comptimeScalarType(self, cd.value)) |ty| {
+            self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
+            continue;
+        }
         if (obj.data != .identifier) continue;
         const recv = obj.data.identifier.name;
         const recv_is_agg = switch (self.selectModuleConst(recv)) {

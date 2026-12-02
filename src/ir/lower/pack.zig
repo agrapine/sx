@@ -187,7 +187,7 @@ pub fn comptimeIndexOf(self: *Lowering, index: *const Node) ?i64 {
         .int_literal => |lit| return lit.value,
         .char_literal => |lit| return lit.value,
         else => {
-            const cv = self.evalComptimeValue(index) orelse return null;
+            const cv = self.evalComptimeValue(index).get() orelse return null;
             return if (cv == .int_val) cv.int_val else null;
         },
     }

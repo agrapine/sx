@@ -247,6 +247,7 @@ pub const ExprTyper = struct {
                 return .void;
             },
             .field_access => |fa| {
+                if (self.l.comptimeValueType(node)) |t| return t;
                 // Pack-arity intercept: `<pack_name>.len` is i64. Mirrors
                 // the lowerFieldAccess intercept so AST-level type
                 // inference picks the same shape.

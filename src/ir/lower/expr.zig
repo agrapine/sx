@@ -1445,14 +1445,31 @@ fn comptimeConstRef(self: *Lowering, cv: lower.Lowering.ComptimeValue) ?Ref {
     };
 }
 
-/// A whole comptime struct (`x := @host`) as a runtime value: `struct_init`
-/// over the field constants in declaration order, typed by the contract the
-/// program declares under the same name.
-fn comptimeStructRef(self: *Lowering, name: []const u8, fields: []const lower.Lowering.ComptimeValue.Field) ?Ref {
-    const tid = self.module.types.findByName(self.module.types.internString(name)) orelse return null;
+/// A whole comptime struct (`x := @host`, `x := @host.cpu.x86`) as a runtime
+/// value: `struct_init` over the field constants in declaration order, typed
+/// by `tid`, the struct that the contract module declares. A nested struct
+/// value takes the type of its field in `tid`.
+fn comptimeStructRef(self: *Lowering, tid: TypeId, fields: []const lower.Lowering.ComptimeValue.Field) ?Ref {
+    const info = self.module.types.get(tid);
+    if (info != .@"struct" or info.@"struct".fields.len != fields.len) return null;
     const refs = self.alloc.alloc(Ref, fields.len) catch return null;
-    for (fields, refs) |f, *r| r.* = comptimeConstRef(self, f.value) orelse return null;
+    for (fields, info.@"struct".fields, refs) |f, declared, *r| {
+        r.* = if (f.value == .struct_val)
+            comptimeStructRef(self, declared.ty, f.value.struct_val) orelse return null
+        else
+            comptimeConstRef(self, f.value) orelse return null;
+    }
     return self.builder.emit(.{ .struct_init = .{ .fields = refs } }, tid);
+}
+
+/// A comptime struct value read whole when the program does not declare its
+/// type: the read needs the contract module.
+fn refuseUndeclaredComptimeStruct(self: *Lowering, node: *const Node) Ref {
+    if (self.diagnostics) |d| {
+        const id = d.addFmtId(.err, node.span, "reading this '@host' value whole needs its type, which 'modules/std/target.sx' declares", .{});
+        d.addHelpFmt(id, node.span, null, "add '@import \"modules/std/target.sx\";', or read a scalar field ('@host.os', '@host.cpu.x86.pclmul')", .{});
+    }
+    return self.poison(.unresolved);
 }
 
 /// The type a bare name denotes in the current source's view, where its own
@@ -1513,8 +1530,17 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
 
     // A comptime constant's field (`@host.pointerSize`) is a value read, not a
     // namespace member, so it answers ahead of the walk below.
-    if (self.evalComptimeValue(&full_node)) |cv| {
+    const comptime_lookup = self.evalComptimeValue(&full_node);
+    if (comptime_lookup == .missing_field) {
+        self.reportMissingComptimeField(comptime_lookup.missing_field, span);
+        return self.poison(.unresolved);
+    }
+    if (comptime_lookup.get()) |cv| {
         if (comptimeConstRef(self, cv)) |ref| return ref;
+        if (cv == .struct_val) {
+            const tid = self.comptimeStructType(&full_node) orelse return refuseUndeclaredComptimeStruct(self, &full_node);
+            if (comptimeStructRef(self, tid, cv.struct_val)) |ref| return ref;
+        }
     }
 
     if (self.qualifiedTypeName(&full_node)) |full_path| {
@@ -4366,7 +4392,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             if (self.comptime_constants.get(id.name)) |cv| {
                 if (comptimeConstRef(self, cv)) |ref| break :blk ref;
                 if (cv == .struct_val) {
-                    if (comptimeStructRef(self, id.name, cv.struct_val)) |ref| break :blk ref;
+                    const tid = self.comptimeStructType(node) orelse break :blk refuseUndeclaredComptimeStruct(self, node);
+                    if (comptimeStructRef(self, tid, cv.struct_val)) |ref| break :blk ref;
                 }
             }
             // `context` resolves to a load through the lowering's
