@@ -12,6 +12,7 @@ brotli :: scope {
     @import "modules/std/list.sx";
     @import "modules/std/compress.sx";
     @import "modules/std/codecs/internal/brotli_tables.sx";
+    private scalar :: @import "modules/std/math/scalar.sx";
 
     Options :: struct {
         quality: i64 = 4;
@@ -48,6 +49,12 @@ brotli :: scope {
     private SHORT_DELTA : [16]i64 = .[0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
 
     private TABLE_POINTER : i64 : 2147483648;
+
+    // The literal tree of each class of the previous byte in the UTF8
+    // context mode (the UTF8 lookup of that byte, over 4): letters, digits
+    // and '.', space, quotes and control bytes, other punctuation.
+    private CLASS_CLUSTER : [16]i64 = .[2, 2, 2, 3, 2, 3, 3, 3, 3, 1, 3, 1, 0, 0, 0, 0];
+    private UTF8_LOOKUP :: 1024;
 
     private load32 :: (p: [*]u8, at: i64) -> i64 {
         v : u32 = ---;
@@ -856,6 +863,28 @@ brotli :: scope {
         }
     }
 
+    // The estimated bits of the literals of `counts[..256]` under their own
+    // tree, the tree included. Zero for an empty histogram.
+    private histogramBits :: (counts: [*]u32) -> f64 {
+        total := 0;
+        used := 0;
+        i := 0;
+        while i < 256 {
+            if counts[i] != 0 { total += counts[i].(i64); used += 1; }
+            i += 1;
+        }
+        if total == 0 { return 0.0; }
+        log := scalar.log2(total.(f64));
+        bits := 0.0;
+        i = 0;
+        while i < 256 {
+            n := counts[i].(i64);
+            if n != 0 { bits += n.(f64) * (log - scalar.log2(n.(f64))); }
+            i += 1;
+        }
+        bits + 30.0 + 5.0 * used.(f64)
+    }
+
     private assignCodes :: (code: *Code, n: i64) {
         counts : [16]i64 = ---;
         next : [16]i64 = ---;
@@ -896,10 +925,13 @@ brotli :: scope {
         base: i64;
         commands: []u32;
         scratch: []i64;
-        literalCounts: [256]u32;
+        literalCounts: [1024]u32;
+        clusterCounts: [1024]u32;
+        treeOf: [4]i64;
         commandCounts: [704]u32;
         distanceCounts: [64]u32;
-        literalCode: Code;
+        literalCodes: [4]Code;
+        mapCode: Code;
         commandCode: Code;
         distanceCode: Code;
         lengthCode: Code;
@@ -1182,8 +1214,8 @@ brotli :: scope {
             while i < 704 { self.commandCounts[i] = 0; i += 1; }
             i = 0;
             while i < 64 { self.distanceCounts[i] = 0; i += 1; }
-            i = start;
-            while i < end { self.literalCounts[p[i]] += 1; i += 1; }
+            i = 0;
+            while i < 1024 { self.clusterCounts[i] = 0; i += 1; }
             // First pass: turn each (insert, copy, distance) into its
             // command symbol and distance symbol, kept in place of the
             // copy length and the distance.
@@ -1215,24 +1247,68 @@ brotli :: scope {
                 commands[k + 2] = (dsym | (dbits << 6) | (dextra << 11)).(u32);
                 k += 3;
             }
+            pos := start;
+            k = 0;
+            while k < count {
+                literalEnd := pos + commands[k].(i64);
+                while pos < literalEnd {
+                    previous := if pos > 0 then p[pos - 1].(i64) else 0;
+                    cluster := CLASS_CLUSTER[BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2];
+                    self.clusterCounts[cluster * 256 + p[pos].(i64)] += 1;
+                    pos += 1;
+                }
+                pos += commands[k + 1].(i64) & 4194303;
+                k += 3;
+            }
+            trees := self.chooseLiteralTrees();
             Compressor.metaHeader(w, end - start, false);
-            // One block type per category, NPOSTFIX 0, NDIRECT 0, literal
-            // context mode LSB6, one literal tree and one distance tree.
+            // One block type per category, NPOSTFIX 0, NDIRECT 0.
             w.write(0, 3);
             w.write(0, 6);
-            w.write(0, 2);
-            w.write(0, 2);
             scratch := self.scratch.ptr;
-            buildDepths(self.literalCounts[..].ptr, 256, 15, self.literalCode.depth[..].ptr, scratch);
+            if trees == 1 {
+                w.write(0, 2);
+                w.write(0, 1);
+            } else {
+                // UTF8 context mode, then NTREESL and the context map: no
+                // run lengths, no move-to-front.
+                w.write(2, 2);
+                w.write(1, 1);
+                n := bits.bitLength(trees - 1) - 1;
+                w.write(n, 3);
+                w.write(trees - 1 - (1 << n), n);
+                w.write(0, 1);
+                mapCounts : [4]u32 = ---;
+                i = 0;
+                while i < 4 { mapCounts[i] = 0; i += 1; }
+                i = 0;
+                while i < 64 { mapCounts[self.treeOf[CLASS_CLUSTER[i >> 2]]] += 1; i += 1; }
+                buildDepths(mapCounts[..].ptr, trees, 15, self.mapCode.depth[..].ptr, scratch);
+                self.storeCode(w, *self.mapCode, mapCounts[..].ptr, trees);
+                i = 0;
+                while i < 64 {
+                    t := self.treeOf[CLASS_CLUSTER[i >> 2]];
+                    w.write(self.mapCode.bits[t].(i64), self.mapCode.depth[t].(i64));
+                    i += 1;
+                }
+                w.write(0, 1);
+            }
+            w.write(0, 1);
+            t := 0;
+            while t < trees {
+                counts := (*(self.literalCounts[t * 256])).([*]u32);
+                buildDepths(counts, 256, 15, self.literalCodes[t].depth[..].ptr, scratch);
+                self.storeCode(w, *(self.literalCodes[t]), counts, 256);
+                t += 1;
+            }
             buildDepths(self.commandCounts[..].ptr, 704, 15, self.commandCode.depth[..].ptr, scratch);
             buildDepths(self.distanceCounts[..].ptr, 64, 15, self.distanceCode.depth[..].ptr, scratch);
-            self.storeCode(w, *self.literalCode, self.literalCounts[..].ptr, 256);
             self.storeCode(w, *self.commandCode, self.commandCounts[..].ptr, 704);
             self.storeCode(w, *self.distanceCode, self.distanceCounts[..].ptr, 64);
-            literal := *self.literalCode;
             command := *self.commandCode;
             distanceCode := *self.distanceCode;
-            pos := start;
+            single := trees == 1;
+            pos = start;
             k = 0;
             while k < count {
                 insert := commands[k].(i64);
@@ -1247,7 +1323,12 @@ brotli :: scope {
                 literalEnd := pos + insert;
                 while pos < literalEnd {
                     b := p[pos].(i64);
-                    w.write(literal.bits[b].(i64), literal.depth[b].(i64));
+                    tree := 0;
+                    if !single {
+                        previous := if pos > 0 then p[pos - 1].(i64) else 0;
+                        tree = self.treeOf[CLASS_CLUSTER[BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2]];
+                    }
+                    w.write(self.literalCodes[tree].bits[b].(i64), self.literalCodes[tree].depth[b].(i64));
                     pos += 1;
                 }
                 if copy != 0 {
@@ -1262,6 +1343,50 @@ brotli :: scope {
                 }
                 k += 3;
             }
+        }
+
+        // The number of literal trees, and `treeOf` of each class cluster.
+        // `literalCounts` gets the histogram of each tree. One tree when
+        // the class histograms do not save the cost of their trees.
+        chooseLiteralTrees :: (self: *Compressor) -> i64 {
+            i := 0;
+            while i < 256 {
+                self.literalCounts[i] = self.clusterCounts[i] + self.clusterCounts[256 + i] + self.clusterCounts[512 + i] + self.clusterCounts[768 + i];
+                i += 1;
+            }
+            i = 0;
+            while i < 4 { self.treeOf[i] = 0; i += 1; }
+            if self.options.quality < 5 { return 1; }
+            single := histogramBits(self.literalCounts[..].ptr);
+            split := 120.0;
+            trees := 0;
+            c := 0;
+            while c < 4 {
+                counts := (*(self.clusterCounts[c * 256])).([*]u32);
+                cost := histogramBits(counts);
+                if cost > 0.0 {
+                    split += cost;
+                    self.treeOf[c] = trees;
+                    trees += 1;
+                }
+                c += 1;
+            }
+            if trees < 2 or split >= single {
+                i = 0;
+                while i < 4 { self.treeOf[i] = 0; i += 1; }
+                return 1;
+            }
+            c = 0;
+            while c < 4 {
+                counts := (*(self.clusterCounts[c * 256])).([*]u32);
+                if histogramBits(counts) > 0.0 {
+                    t := self.treeOf[c];
+                    i = 0;
+                    while i < 256 { self.literalCounts[t * 256 + i] = counts[i]; i += 1; }
+                }
+                c += 1;
+            }
+            trees
         }
 
         // Writes the prefix code of `code.depth[..n]` in the form of RFC
