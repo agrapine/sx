@@ -655,3 +655,94 @@ producerOffLoop :: scope {
         try test.expect(obs.prodTid != 0 and obs.prodTid != obs.mainTid, "the producer ran on the task of its connection");
     }
 }
+
+behindParked :: scope {
+    Seen :: struct {
+        got: i64 = 0;
+        rc: i64 = -99;
+    }
+
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/park" {
+            io.sleep(io.ms(50)) catch {};
+            resp.body = "parked";
+            return;
+        }
+        seen : *Seen = @reinterpret(*Seen, ctx);
+        scratch : [4096]u8 = ---;
+        got : i64 = 0;
+        rc : i64 = 0;
+        while true {
+            rc = req.readBody(*scratch[0], 4096);
+            if rc <= 0 { break; }
+            got += rc;
+        }
+        seen.got = got;
+        seen.rc = rc;
+        resp.body = concat("got=", intToString(got));
+    }
+
+    // Sends a request that parks its handler and a streamed upload behind
+    // it in one write, waits, and then ends the upload with `rest`, or ends
+    // the stream of the client where `rest` is empty. Gives what the server
+    // sent until it closed the connection or sent nothing for 1 s.
+    exchange :: (port: i64, rest: string, rbuf: [*]u8, cap: i64) -> string {
+        fd := dialPort(port);
+        if fd < 0 { return ""; }
+        first := "GET /park HTTP/1.1\r\nHost: t\r\n\r\nPOST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nhello";
+        c.write(fd, first.ptr, first.len);
+        pump(150);
+        if rest.len > 0 { c.write(fd, rest.ptr, rest.len); }
+        else { context.io.netShutdown(fd.(i64), .send) catch {}; }
+        total : i64 = 0;
+        idle : i64 = 0;
+        while idle < 1000 and total < cap {
+            n, re := socket.readNb(fd, *rbuf[total], cap - total);
+            if !re and n > 0 { total += n; idle = 0; continue; }
+            if re == .Closed or (!re and n == 0) { break; }
+            pump(1);
+            idle += 1;
+        }
+        c.close(fd);
+        return string{ ptr = rbuf, len = total };
+    }
+
+    @test("a streamed upload behind a handler that parks on a worker loop reaches its handler in parts") {
+        seen : Seen = .{};
+        rbuf : [4096]u8 = ---;
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, streamRequestBody = true };
+            srv := try http.Server.init(cfg, route, @reinterpret(usize, *seen));
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            got := exchange(srv.cfg.port, "world", *rbuf[0], 4096);
+            try test.expect(contains(got, "\r\n\r\nparked") and contains(got, "\r\n\r\ngot=10"), "both responses");
+            try test.expectEqual(seen.rc, 0);
+        }
+    }
+
+    @test("a streamed upload behind a handler that parks on a worker loop gets no response when its client ends it early") {
+        seen : Seen = .{};
+        rbuf : [4096]u8 = ---;
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, streamRequestBody = true };
+            srv := try http.Server.init(cfg, route, @reinterpret(usize, *seen));
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            got := exchange(srv.cfg.port, "", *rbuf[0], 4096);
+            try test.expect(contains(got, "\r\n\r\nparked") and !contains(got, "got="), "the response of the first request alone");
+            try test.expectEqual(seen.rc, -1);
+            try test.expectEqual(seen.got, 5);
+        }
+    }
+}
