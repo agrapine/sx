@@ -2358,8 +2358,10 @@ Server :: struct {
         sh := self.shard;
         acc : io.Group = .{};
         refused := false;
-        acc.concurrent(||_{ self } { self.acceptTasks(); }) catch { refused = true; };
-        if refused { sh.emit(EventKind.LISTEN_ERROR, -1, 0); }
+        if !self.stopping.load(.seqCst) {
+            acc.concurrent(||_{ self } { self.acceptTasks(); }) catch { refused = true; };
+            if refused { sh.emit(EventKind.LISTEN_ERROR, -1, 0); }
+        }
         while !refused {
             seen := @atomicLoad(u32, *sh.loopWord, .acquire);
             if self.stopping.load(.seqCst) { break; }
@@ -2372,7 +2374,7 @@ Server :: struct {
         self.taskMu.lockUncancelable();
         tc := self.taskHead;
         while tc != null {
-            if @atomicLoad(u32, *tc.idle, .seqCst) == 1 { context.io.netShutdown(tc.fd, .recv) catch {}; }
+            if @atomicLoad(u32, *tc.idle, .seqCst) == 1 { context.io.netShutdown(tc.fd, .both) catch {}; }
             if tc.h2 != null { tc.h2.drain(); }
             tc = tc.next;
         }
@@ -2433,7 +2435,7 @@ Server :: struct {
         tc.serve();
         tc.release();
         taskCount(*sh.stClosed, 1);
-        sh.emit(EventKind.CLOSE, -1, 0);
+        if !tc.upgraded { sh.emit(EventKind.CLOSE, -1, 0); }
         self.taskEnded();
     }
 
@@ -6190,6 +6192,14 @@ private TaskErr :: error {
     Timeout;
 }
 
+// The fault of a streamed request body on Tier 2: bad chunked framing, or an
+// end, a fault or a timeout of the connection.
+private BodyFault :: enum {
+    Framing;
+    Read;
+    Timeout;
+}
+
 private taskCount :: (p: *i64, d: i64) {
     _ = @atomicFetchAdd(i64, p, d, .relaxed);
 }
@@ -6221,6 +6231,7 @@ private TaskConn :: struct {
     // handshake.
     idle: u32 = 0;
     linked: bool = false;
+    upgraded: bool = false;
     h2: *H2ServerConn = null;
     prev: *TaskConn = null;
     next: *TaskConn = null;
@@ -6230,8 +6241,9 @@ private TaskConn :: struct {
     bodyLeft: i64 = 0;
     bodyAt: i64 = 0;
     bodyDone: bool = false;
-    bodyFault: bool = false;
+    bodyFault: ?BodyFault = null;
     chunkState: i64 = 0;
+    trailerLines: i64 = 0;
     date: [time.IMF_DATE_LEN]u8 = ---;
     dateSecs: i64 = 0;
 
@@ -6275,6 +6287,7 @@ private TaskConn :: struct {
         while h.len + b.len > 0 {
             parts : [1][]u8 = .[ b ];
             n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.ms(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
+            if n <= 0 { raise .Closed; }
             taskCount(*srv.shard.stBytesOut, n);
             if n < h.len {
                 h = h[n .. h.len];
@@ -6369,7 +6382,7 @@ private TaskConn :: struct {
     // client still sends until the end of its stream or `lingerTimeoutMs`, so
     // that the response reaches the client before the close.
     linger :: (self: *TaskConn) {
-        if self.tls != null { return; }
+        if self.tls != null or self.srv.cfg.lingerTimeoutMs <= 0 { return; }
         context.io.netShutdown(self.fd, .send) catch {};
         deadline := time.monoNs() + self.srv.cfg.lingerTimeoutMs * 1000000;
         scratch : [4096]u8 = ---;
@@ -6482,7 +6495,7 @@ private TaskConn :: struct {
     // `buf` holds first, then the socket. 0 at the end of the body, -1 at a
     // fault of the body or the connection.
     readBodyTask :: (self: *TaskConn, dst: [*]u8, cap: i64) -> i64 {
-        if self.bodyFault { return -1; }
+        if self.bodyFault != null { return -1; }
         if self.bodyDone or cap <= 0 { return 0; }
         if !self.bodyChunked {
             want := if cap < self.bodyLeft then cap else self.bodyLeft;
@@ -6500,40 +6513,51 @@ private TaskConn :: struct {
                 if self.bodyLeft == 0 { self.chunkState = 2; }
                 return n;
             }
-            line := self.bodyLine() ?? { return -1; };
             if self.chunkState == 2 {
-                if line.len != 0 { self.bodyFault = true; return -1; }
+                if !self.bodyHeld(2) { return -1; }
+                if self.buf[self.bodyAt] != '\r' or self.buf[self.bodyAt + 1] != '\n' { return self.framingFault(); }
+                self.bodyAt += 2;
                 self.chunkState = 0;
                 continue;
             }
+            line := self.bodyLine() ?? { return -1; };
             if self.chunkState == 3 {
                 if line.len == 0 {
                     self.bodyDone = true;
                     return 0;
                 }
+                self.trailerLines += 1;
+                if self.trailerLines > self.srv.cfg.maxHeaders { return self.framingFault(); }
                 continue;
             }
             size : i64 = 0;
             digits := 0;
             k := 0;
             while k < line.len and line[k] != ';' {
-                d := encoding.hexValue(line[k]) ?? {
-                    self.bodyFault = true;
-                    return -1;
-                };
-                if size > (1 << 58) { self.bodyFault = true; return -1; }
+                d := encoding.hexValue(line[k]) ?? { return self.framingFault(); };
+                if size > (1 << 58) { return self.framingFault(); }
                 size = size * 16 + d;
                 digits += 1;
                 k += 1;
             }
-            if digits == 0 { self.bodyFault = true; return -1; }
+            if digits == 0 { return self.framingFault(); }
             if size == 0 {
                 self.chunkState = 3;
+                self.trailerLines = 0;
                 continue;
             }
             self.bodyLeft = size;
             self.chunkState = 1;
         }
+        return -1;
+    }
+
+    // Bad framing of a chunked body: a PARSE_ERROR event with the status 400.
+    framingFault :: (self: *TaskConn) -> i64 {
+        sh := self.srv.shard;
+        self.bodyFault = .Framing;
+        taskCount(*sh.st4xx, 1);
+        sh.emit(EventKind.PARSE_ERROR, -1, 400);
         return -1;
     }
 
@@ -6547,49 +6571,66 @@ private TaskConn :: struct {
             self.bodyAt += n;
             return n;
         }
-        n := self.readSome(dst, want, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch {
-            self.bodyFault = true;
+        n := self.readSome(dst, want, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch |e| {
+            self.bodyFault = if e == .Timeout then .Timeout else .Read;
             return null;
         };
         taskCount(*self.srv.shard.stBytesIn, n);
         return n;
     }
 
-    // The next CRLF-ended line of a chunked body, without its CRLF. The line
-    // stays in `buf`.
+    // The next line of a chunked body, without its CRLF. The line ends at its
+    // first CR, and an LF follows that CR. The line stays in `buf`.
     bodyLine :: (self: *TaskConn) -> ?string {
-        from := self.bodyAt;
+        seen : i64 = 0;
         while true {
-            i := from;
-            while i + 1 < self.len {
-                if self.buf[i] == '\r' and self.buf[i + 1] == '\n' {
-                    line := string{ ptr = *self.buf[self.bodyAt], len = i - self.bodyAt };
-                    self.bodyAt = i + 2;
-                    return line;
-                }
-                i += 1;
-            }
-            from = if self.len - 1 > self.bodyAt then self.len - 1 else self.bodyAt;
-            if self.len == self.cap {
-                if self.bodyAt > 0 {
-                    rest := self.len - self.bodyAt;
-                    c.memmove(self.buf, *self.buf[self.bodyAt], rest);
-                    from -= self.bodyAt;
-                    self.bodyAt = 0;
-                    self.len = rest;
-                } else if !self.growTo(self.len + 1) {
-                    self.bodyFault = true;
+            i := self.bodyAt + seen;
+            while i < self.len and self.buf[i] != '\r' { i += 1; }
+            if i + 1 < self.len {
+                if self.buf[i + 1] != '\n' {
+                    _ = self.framingFault();
                     return null;
                 }
+                line := string{ ptr = *self.buf[self.bodyAt], len = i - self.bodyAt };
+                self.bodyAt = i + 2;
+                return line;
             }
-            n := self.readSome(*self.buf[self.len], self.cap - self.len, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch {
-                self.bodyFault = true;
-                return null;
-            };
-            taskCount(*self.srv.shard.stBytesIn, n);
-            self.len += n;
+            seen = i - self.bodyAt;
+            if !self.bodyFill() { return null; }
         }
         return null;
+    }
+
+    // True once `buf` holds `n` bytes of the body past `bodyAt`.
+    bodyHeld :: (self: *TaskConn, n: i64) -> bool {
+        while self.len - self.bodyAt < n {
+            if !self.bodyFill() { return false; }
+        }
+        return true;
+    }
+
+    // Reads more bytes of the body into `buf`. Where `buf` is full, the
+    // unread bytes move to its front, or `buf` grows up to `readBufCap`: a
+    // line of the framing past it is bad framing. False at a fault.
+    bodyFill :: (self: *TaskConn) -> bool {
+        if self.len == self.cap {
+            if self.bodyAt > 0 {
+                rest := self.len - self.bodyAt;
+                if rest > 0 { c.memmove(self.buf, *self.buf[self.bodyAt], rest); }
+                self.bodyAt = 0;
+                self.len = rest;
+            } else if !self.growTo(self.len + 1) {
+                _ = self.framingFault();
+                return false;
+            }
+        }
+        n := self.readSome(*self.buf[self.len], self.cap - self.len, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch |e| {
+            self.bodyFault = if e == .Timeout then .Timeout else .Read;
+            return false;
+        };
+        taskCount(*self.srv.shard.stBytesIn, n);
+        self.len += n;
+        return true;
     }
 
     // Serves the requests of the connection until it ends.
@@ -6772,7 +6813,7 @@ private TaskConn :: struct {
             self.bodyLeft = if self.bodyChunked then 0 else hd.clen;
             self.bodyAt = 0;
             self.bodyDone = false;
-            self.bodyFault = false;
+            self.bodyFault = null;
             self.chunkState = 0;
             req.bodyReadFn = taskBodyRead;
             req.bodyReadCtx = @reinterpret(usize, self);
@@ -6781,22 +6822,42 @@ private TaskConn :: struct {
         resp : Response = .{};
         h := srv.handler;
         sent := true;
+        readFault : ?BodyFault = null;
         push .{ allocator = arena } {
             h(*req, *resp, srv.ctx);
-            if streamed and !self.bodyDone {
-                // The handler answered before the end of its body.
-                keep = false;
-                if resp.upgrade != null {
-                    dropUpgrade(resp.upgrade?!, srv.ownAlloc);
-                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            if streamed {
+                if f := self.bodyFault {
+                    if f != .Framing { readFault = f; }
                 }
             }
-            // A stop that began during the handler ends the connection.
-            if srv.stopping.load(.acquire) { keep = false; }
-            if resp.upgrade == null {
-                encoding := prepareContentEncoding(*req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
-                sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
+            if readFault == null {
+                if streamed and !self.bodyDone {
+                    // The handler answered before the end of its body.
+                    keep = false;
+                    if resp.upgrade != null {
+                        dropUpgrade(resp.upgrade?!, srv.ownAlloc);
+                        resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                    }
+                }
+                // A stop that began during the handler ends the connection.
+                if srv.stopping.load(.acquire) { keep = false; }
+                if resp.upgrade == null {
+                    encoding := prepareContentEncoding(*req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                    sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
+                }
             }
+        }
+        // The connection ended, faulted or timed out under the streamed body:
+        // the request gets no response.
+        if f := readFault {
+            if up := resp.upgrade { dropUpgrade(up, srv.ownAlloc); }
+            if f == .Timeout {
+                taskCount(*sh.stTimeouts, 1);
+                sh.emit(EventKind.TIMEOUT, -1, 0);
+            } else {
+                sh.emit(EventKind.READ_FAULT, -1, 0);
+            }
+            return false;
         }
         taskCount(*sh.stRequests, 1);
         if up := resp.upgrade {
@@ -6849,6 +6910,7 @@ private TaskConn :: struct {
         link : Link = .{ fd = self.fd, tls = self.tls, pending = pending };
         self.fd = -1;
         self.tls = null;
+        self.upgraded = true;
         sh.emit(EventKind.UPGRADE, -1, 0);
         take := up.take;
         push .{ allocator = srv.ownAlloc } {
