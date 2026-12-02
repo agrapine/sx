@@ -2540,7 +2540,7 @@ pub const Ops = struct {
         }
         const fn_ty = c.LLVMFunctionType(ret_ty, param_tys.ptr, @intCast(total_args), 0);
 
-        const is_void = instruction.ty == .void;
+        const is_void = instruction.ty == .void or instruction.ty == .noreturn;
         const result = c.LLVMBuildCall2(self.e.builder, fn_ty, fn_ptr, args.ptr, @intCast(total_args), if (is_void or uses_sret) "" else "ccall");
         if (uses_sret) {
             self.e.markSretArg(result, self.e.toLLVMType(instruction.ty));

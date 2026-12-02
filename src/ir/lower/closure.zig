@@ -1070,8 +1070,18 @@ fn trampolineEnv(self: *Lowering) Ref {
 }
 
 fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
-    if (ret != .void) self.builder.ret(result, ret) else self.builder.retVoid();
+    returnForwarded(self, result, ret);
     self.builder.finalize();
+}
+
+/// Returns the result of the call a synthesized function forwards to. A
+/// `noreturn` call left the function, so its block ends unreachable.
+fn returnForwarded(self: *Lowering, result: Ref, ret: TypeId) void {
+    switch (ret) {
+        .noreturn => self.builder.emitUnreachable(),
+        .void => self.builder.retVoid(),
+        else => self.builder.ret(result, ret),
+    }
 }
 
 /// Ends a trampoline by calling the function pointer `callee` of type `ty`
@@ -1201,14 +1211,7 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     }
     const owned_args = self.alloc.dupe(Ref, call_args.items) catch unreachable;
     const result = self.builder.emit(.{ .call = .{ .callee = bare_func_id, .args = owned_args } }, closure_info.ret);
-
-    // Return result (or void)
-    if (closure_info.ret != .void) {
-        self.builder.ret(result, closure_info.ret);
-    } else {
-        self.builder.retVoid();
-    }
-    self.builder.finalize();
+    endTrampoline(self, result, closure_info.ret);
 
     // Restore builder state
     self.builder.restoreCursor(saved_cursor);
@@ -1270,11 +1273,7 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     const owned_args = self.alloc.dupe(Ref, call_args.items) catch unreachable;
     const result = self.builder.emit(.{ .call = .{ .callee = closure_func_id, .args = owned_args } }, closure_ret);
     if (closure_ret == fn_info.ret) {
-        if (fn_info.ret != .void) {
-            self.builder.ret(result, fn_info.ret);
-        } else {
-            self.builder.retVoid();
-        }
+        returnForwarded(self, result, fn_info.ret);
     } else {
         // ∅-widening: closure returns the success value; wrap `{value, 0}`
         // into the slot's failable tuple.
