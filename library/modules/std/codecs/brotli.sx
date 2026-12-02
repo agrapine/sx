@@ -156,6 +156,61 @@ brotli :: scope {
         countTree: i64;
     }
 
+    // The base-2 logarithm of the window of a stream, from its WBITS field.
+    private readWindowBits :: (br: *BitReader) -> (i64, !compress.Error) {
+        if (try br.read(1)) == 0 { return 16; }
+        n := try br.read(3);
+        if n != 0 { return 17 + n; }
+        n = try br.read(3);
+        if n == 1 { raise .Unsupported; }
+        if n == 0 then 17 else 8 + n
+    }
+
+    // A meta-block: the empty last one that ends the stream, metadata that
+    // a decoder skips, stored bytes, or compressed bytes.
+    private MetaKind :: enum { end; metadata; stored; compressed; }
+
+    // `len` is the count of the metadata bytes, or of the bytes the
+    // meta-block decodes to. The reader is at a byte boundary after the
+    // header of metadata and of stored bytes.
+    private MetaHeader :: struct { kind: MetaKind; last: bool; len: i64; }
+
+    private readMetaHeader :: (br: *BitReader) -> (MetaHeader, !compress.Error) {
+        isLast := (try br.read(1)) == 1;
+        if isLast and (try br.read(1)) == 1 { return .{ kind = .end, last = true, len = 0 }; }
+        nibbles := try br.read(2);
+        if nibbles == 3 {
+            if (try br.read(1)) != 0 { raise .InvalidData; }
+            skipBytes := try br.read(2);
+            skip := 0;
+            i := 0;
+            while i < skipBytes {
+                b := try br.read(8);
+                if i + 1 == skipBytes and skipBytes > 1 and b == 0 { raise .InvalidData; }
+                skip = skip | (b << (8 * i));
+                i += 1;
+            }
+            if skipBytes > 0 { skip += 1; }
+            try br.align();
+            return .{ kind = .metadata, last = isLast, len = skip };
+        }
+        nibbles += 4;
+        mlen := 0;
+        i := 0;
+        while i < nibbles {
+            nibble := try br.read(4);
+            if i + 1 == nibbles and nibbles > 4 and nibble == 0 { raise .InvalidData; }
+            mlen = mlen | (nibble << (4 * i));
+            i += 1;
+        }
+        mlen += 1;
+        if !isLast and (try br.read(1)) == 1 {
+            try br.align();
+            return .{ kind = .stored, last = false, len = mlen };
+        }
+        .{ kind = .compressed, last = isLast, len = mlen }
+    }
+
     private DecodeState :: struct {
         alloc: Allocator;
         maxOutput: i64;
@@ -529,59 +584,25 @@ brotli :: scope {
         // Decodes the whole stream `src` into `dst`; the count of bytes written.
         run :: (self: *DecodeState, src: string, dst: string) -> (i64, !compress.Error) {
             br := BitReader{ data = src, at = 0, acc = 0, count = 0 };
-            wbits := 16;
-            if (try br.read(1)) == 1 {
-                n := try br.read(3);
-                if n != 0 {
-                    wbits = 17 + n;
-                } else {
-                    n = try br.read(3);
-                    if n == 1 { raise .Unsupported; }
-                    wbits = if n == 0 then 17 else 8 + n;
-                }
-            }
-            window := (1 << wbits) - 16;
+            window := (1 << (try readWindowBits(*br))) - 16;
             limit := dst.len;
             if limit > self.maxOutput { limit = self.maxOutput; }
             out := dst.ptr;
             pos := 0;
             ring : [4]i64 = .[4, 11, 15, 16];
             while true {
-                isLast := (try br.read(1)) == 1;
-                if isLast and (try br.read(1)) == 1 { break; }
-                nibbles := try br.read(2);
-                if nibbles == 3 {
-                    if (try br.read(1)) != 0 { raise .InvalidData; }
-                    skipBytes := try br.read(2);
-                    skip := 0;
-                    i := 0;
-                    while i < skipBytes {
-                        b := try br.read(8);
-                        if i + 1 == skipBytes and skipBytes > 1 and b == 0 { raise .InvalidData; }
-                        skip = skip | (b << (8 * i));
-                        i += 1;
-                    }
-                    if skipBytes > 0 { skip += 1; }
-                    try br.align();
+                header := try readMetaHeader(*br);
+                if header.kind == .end { break; }
+                if header.kind == .metadata {
                     at := br.bytePos();
-                    if at + skip > src.len { raise .UnexpectedEnd; }
-                    br.seek(at + skip);
-                    if isLast { break; }
+                    if at + header.len > src.len { raise .UnexpectedEnd; }
+                    br.seek(at + header.len);
+                    if header.last { break; }
                     continue;
                 }
-                nibbles += 4;
-                mlen := 0;
-                i := 0;
-                while i < nibbles {
-                    nibble := try br.read(4);
-                    if i + 1 == nibbles and nibbles > 4 and nibble == 0 { raise .InvalidData; }
-                    mlen = mlen | (nibble << (4 * i));
-                    i += 1;
-                }
-                mlen += 1;
+                mlen := header.len;
                 if pos + mlen > limit { raise .OutputLimit; }
-                if !isLast and (try br.read(1)) == 1 {
-                    try br.align();
+                if header.kind == .stored {
                     at := br.bytePos();
                     if at + mlen > src.len { raise .UnexpectedEnd; }
                     c.memcpy(*(out[pos]), *(src.ptr[at]), mlen);
@@ -590,7 +611,7 @@ brotli :: scope {
                     continue;
                 }
                 pos = try self.metaBlock(*br, out, pos, mlen, window, *ring);
-                if isLast { break; }
+                if header.last { break; }
             }
             try br.align();
             if br.bytePos() != src.len { raise .InvalidData; }
@@ -1206,6 +1227,19 @@ brotli :: scope {
         }
     }
 
+    // The WBITS field of a stream whose window is `2^lgwin - 16` bytes.
+    private writeWindowBits :: (w: *BitWriter, lgwin: i64) {
+        if lgwin == 16 {
+            w.write(0, 1);
+        } else if lgwin == 17 {
+            w.write(1, 7);
+        } else if lgwin > 17 {
+            w.write(((lgwin - 17) << 1) | 1, 4);
+        } else {
+            w.write(((lgwin - 8) << 4) | 1, 7);
+        }
+    }
+
     private Match :: struct { len: i64; dist: i64; score: i64; }
 
     private DistanceSymbol :: struct { symbol: i64; extra: i64; count: i64; }
@@ -1509,15 +1543,7 @@ brotli :: scope {
             w := BitWriter{ out = dst.ptr, cap = dst.len, pos = 0, acc = 0, count = 0, overflow = false };
             lgwin := self.options.lgwin;
             while lgwin > 16 and (1 << (lgwin - 1)) - 16 >= src.len { lgwin -= 1; }
-            if lgwin == 16 {
-                w.write(0, 1);
-            } else if lgwin == 17 {
-                w.write(1, 7);
-            } else if lgwin > 17 {
-                w.write(((lgwin - 17) << 1) | 1, 4);
-            } else {
-                w.write(((lgwin - 8) << 4) | 1, 7);
-            }
+            writeWindowBits(*w, lgwin);
             window := (1 << lgwin) - 16;
             ring : [4]i64 = .[4, 11, 15, 16];
             at := 0;
@@ -2196,6 +2222,14 @@ brotli :: scope {
             self.data.len += bytes.len;
         }
 
+        // Removes the first `n` bytes.
+        drop :: (self: *Bytes, n: i64) {
+            if n == 0 { return; }
+            rest := self.data.len - n;
+            if rest > 0 { c.memmove(self.data.ptr, *(self.data.ptr[n]), rest); }
+            self.data.len = rest;
+        }
+
         free :: (self: *Bytes) {
             if self.cap > 0 { self.alloc.deallocBytes(self.data.ptr); }
             self.data = .{ ptr = null, len = 0 };
@@ -2203,59 +2237,177 @@ brotli :: scope {
         }
     }
 
-    // The part of `from` past `drained` that fits `output`, copied into it.
-    private drainInto :: (from: string, drained: *i64, output: string) -> compress.Progress {
-        n := from.len - drained.*;
+    // The bytes of `from[..len]` past `drained.*` that fit `output`, copied
+    // into it; their count.
+    private drainInto :: (from: [*]u8, len: i64, drained: *i64, output: string) -> i64 {
+        n := len - drained.*;
         if n > output.len { n = output.len; }
-        if n > 0 { c.memcpy(output.ptr, *(from.ptr[drained.*]), n); }
+        if n > 0 { c.memcpy(output.ptr, *(from[drained.*]), n); }
         drained.* += n;
-        status : compress.Status = if drained.* == from.len then .done else .needOutput;
-        compress.Progress{ consumed = 0, produced = n, status = status }
+        n
     }
 
-    // The streaming encoder takes the whole input, then writes the stream
-    // in `finish`.
+    // The most bytes of a meta-block of the streaming encoder, and the most
+    // bytes its matches reach back.
+    private STREAM_CHUNK :: 65536;
+
+    // The streaming encoder stages its input and writes a meta-block each
+    // time a chunk of `STREAM_CHUNK` bytes (at most the window) is staged,
+    // and the rest in `finish`. Its memory is fixed by `init`: the chunk,
+    // the history its matches reach back, and the output of one meta-block.
     Encoder :: struct {
-        compressor: Compressor;
-        input: Bytes;
-        output: string;
+        state: *EncodeState;
+        lgwin: i64;
+        window: i64;
+        // The bytes of the last chunk before `start` and the staged bytes
+        // from `start` to `len`.
+        buffer: [*]u8;
+        chunk: i64;
+        start: i64;
+        len: i64;
+        // The whole bytes of the last meta-block written, given out up to
+        // `drained`, and the bits after them.
+        out: [*]u8;
+        outCap: i64;
+        outLen: i64;
         drained: i64;
+        acc: u64;
+        count: i64;
+        ring: [4]i64;
+        headerWritten: bool;
         finished: bool;
 
         init :: (options: Options = .{}) -> (Encoder, !compress.Error) {
-            compressor := try Compressor.init(options);
-            alloc := compressor.state.alloc;
-            Encoder{ compressor = compressor, input = .{ alloc = alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, output = .{ ptr = null, len = 0 }, drained = 0, finished = false }
+            state := try EncodeState.make(options);
+            encoder := Encoder{ state = state, lgwin = 0, window = 0, buffer = null, chunk = 0, start = 0, len = 0, out = null, outCap = 0, outLen = 0, drained = 0, acc = 0, count = 0, ring = .[4, 11, 15, 16], headerWritten = false, finished = false };
+            encoder.setup(options) catch |e| {
+                encoder.deinit();
+                raise e;
+            };
+            encoder
+        }
+
+        // Starts a new stream with `options`. The buffers stay when the
+        // window keeps their size.
+        reset :: (self: *Encoder, options: Options = .{}) -> !compress.Error {
+            try options.validate();
+            self.state.configure(options);
+            self.state.base += self.len + 1;
+            try self.setup(options);
+        }
+
+        setup :: (self: *Encoder, options: Options) -> !compress.Error {
+            alloc := self.state.alloc;
+            window := (1 << options.lgwin) - 16;
+            chunk := if window < STREAM_CHUNK then window else STREAM_CHUNK;
+            if self.buffer == null or chunk != self.chunk {
+                if self.buffer != null { alloc.deallocBytes(self.buffer); }
+                self.buffer = null;
+                self.chunk = chunk;
+                // A meta-block that does not compress is stored: its header
+                // and bytes, and the bits before it.
+                self.outCap = chunk + 16;
+                raw := alloc.allocBytes(2 * chunk + self.outCap);
+                if raw == null { raise .AllocationFailed; }
+                self.buffer = raw.([*]u8);
+                self.out = *(self.buffer[2 * chunk]);
+            }
+            try self.state.prepare(chunk);
+            self.lgwin = options.lgwin;
+            self.window = window;
+            self.start = 0;
+            self.len = 0;
+            self.outLen = 0;
+            self.drained = 0;
+            self.acc = 0;
+            self.count = 0;
+            self.ring = .[4, 11, 15, 16];
+            self.headerWritten = false;
+            self.finished = false;
         }
 
         write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
             if self.finished { raise .Finished; }
-            try self.input.append(input);
-            compress.Progress{ consumed = input.len, produced = 0, status = .needInput }
+            consumed := 0;
+            produced := 0;
+            while true {
+                produced += drainInto(self.out, self.outLen, *self.drained, output[produced..]);
+                if self.drained < self.outLen { return compress.Progress{ consumed = consumed, produced = produced, status = .needOutput }; }
+                if self.len == self.start + self.chunk { self.emit(false); continue; }
+                if consumed == input.len { return compress.Progress{ consumed = consumed, produced = produced, status = .needInput }; }
+                n := self.start + self.chunk - self.len;
+                if n > input.len - consumed { n = input.len - consumed; }
+                c.memcpy(*(self.buffer[self.len]), *(input.ptr[consumed]), n);
+                self.len += n;
+                consumed += n;
+            }
+            raise .InvalidData;
         }
 
         finish :: (self: *Encoder, output: string) -> (compress.Progress, !compress.Error) {
-            if !self.finished {
-                alloc := self.compressor.state.alloc;
-                size := try bound(self.input.data.len);
-                raw := alloc.allocBytes(size);
-                if raw == null { raise .AllocationFailed; }
-                storage : string = .{ ptr = raw.([*]u8), len = size };
-                self.output = self.compressor.compressInto(self.input.data, storage) catch |e| {
-                    alloc.deallocBytes(raw);
-                    raise e;
-                };
-                self.input.free();
-                self.finished = true;
+            produced := 0;
+            while true {
+                produced += drainInto(self.out, self.outLen, *self.drained, output[produced..]);
+                if self.drained < self.outLen { return compress.Progress{ consumed = 0, produced = produced, status = .needOutput }; }
+                if self.finished { return compress.Progress{ consumed = 0, produced = produced, status = .done }; }
+                if self.len == self.start + self.chunk {
+                    self.emit(false);
+                } else {
+                    self.emit(true);
+                    self.finished = true;
+                }
             }
-            drainInto(self.output, *self.drained, output)
+            raise .InvalidData;
+        }
+
+        // Writes the staged bytes as a meta-block, and with `last` the end
+        // of the stream, into `out`, which is drained.
+        emit :: (self: *Encoder, last: bool) {
+            state := self.state;
+            w := BitWriter{ out = self.out, cap = self.outCap, pos = 0, acc = self.acc, count = self.count, overflow = false };
+            if !self.headerWritten {
+                writeWindowBits(*w, self.lgwin);
+                self.headerWritten = true;
+            }
+            if self.len > self.start {
+                // Entries are 32 bits. Past that range the table starts
+                // again empty, with `start` as entry 1.
+                if state.base + self.len + 1 >= 4294967295 {
+                    c.memset(state.table.ptr, 0, state.table.len * 4);
+                    state.base = 1 - self.start;
+                }
+                src : string = .{ ptr = self.buffer, len = self.len };
+                if state.options.quality == 0 {
+                    state.storeRaw(*w, src, self.start, self.len);
+                } else {
+                    state.compressBlock(*w, src, self.start, self.len, self.window, *self.ring);
+                }
+                self.start = self.len;
+            }
+            if last {
+                w.write(3, 2);
+                w.flushBytes();
+            }
+            self.outLen = w.pos;
+            self.drained = 0;
+            self.acc = w.acc;
+            self.count = w.count;
+            // The last chunk moves to the front, and the table entries with
+            // it: an entry below the new base is gone.
+            if self.start > self.chunk {
+                drop := self.start - self.chunk;
+                c.memmove(self.buffer, *(self.buffer[drop]), self.chunk);
+                state.base += drop;
+                self.start = self.chunk;
+                self.len = self.chunk;
+            }
         }
 
         deinit :: (self: *Encoder) {
-            if self.output.ptr != null { self.compressor.state.alloc.deallocBytes(self.output.ptr); }
-            self.output = .{ ptr = null, len = 0 };
-            self.input.free();
-            self.compressor.deinit();
+            if self.buffer != null { self.state.alloc.deallocBytes(self.buffer); }
+            self.buffer = null;
+            if self.state != null { self.state.free(); }
+            self.state = null;
         }
     }
 
@@ -2271,63 +2423,170 @@ brotli :: scope {
         deinit :: (self: *Encoder) { self.deinit(); }
     }
 
-    // The streaming decoder keeps the input it takes. It tries to decode
-    // each time the kept input doubles, and in `finish`, so the work stays
-    // linear in the stream length.
+    // The streaming decoder stages its input until it holds the next
+    // meta-block, and decodes the meta-block after the window of the
+    // stream. Its memory is the window, one meta-block, and the input of
+    // one meta-block. A failed attempt to decode a meta-block waits for
+    // twice the staged input, so the attempts stay linear in its length.
     Decoder :: struct {
-        decompressor: Decompressor;
+        state: *DecodeState;
+        maxOutput: i64;
+        // The staged input. Its first `bit` bits belong to the meta-block
+        // before.
         input: Bytes;
-        output: string;
-        drained: i64;
-        decoded: bool;
+        bit: i64;
         nextAttempt: i64;
+        // The decoded bytes: the window back from `len`, given out up to
+        // `drained`.
+        buffer: [*]u8;
+        cap: i64;
+        len: i64;
+        drained: i64;
+        total: i64;
+        window: i64;
+        ring: [4]i64;
+        started: bool;
+        ended: bool;
 
         init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decoder, !compress.Error) {
-            decompressor := try Decompressor.init(maxOutput);
-            alloc := decompressor.state.alloc;
-            Decoder{ decompressor = decompressor, input = .{ alloc = alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, output = .{ ptr = null, len = 0 }, drained = 0, decoded = false, nextAttempt = 64 }
+            state := try DecodeState.make(maxOutput);
+            Decoder{ state = state, maxOutput = maxOutput, input = .{ alloc = state.alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, bit = 0, nextAttempt = 0, buffer = null, cap = 0, len = 0, drained = 0, total = 0, window = 0, ring = .[4, 11, 15, 16], started = false, ended = false }
+        }
+
+        // Starts a new stream. The buffers stay.
+        reset :: (self: *Decoder, maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> !compress.Error {
+            if maxOutput < 0 { raise .InvalidArgument; }
+            self.state.maxOutput = maxOutput;
+            self.maxOutput = maxOutput;
+            self.input.data.len = 0;
+            self.bit = 0;
+            self.nextAttempt = 0;
+            self.len = 0;
+            self.drained = 0;
+            self.total = 0;
+            self.ring = .[4, 11, 15, 16];
+            self.started = false;
+            self.ended = false;
         }
 
         read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
-            if self.decoded {
-                if input.len > 0 { raise .InvalidData; }
-                return drainInto(self.output, *self.drained, output);
+            consumed := 0;
+            produced := 0;
+            while true {
+                produced += drainInto(self.buffer, self.len, *self.drained, output[produced..]);
+                if self.drained < self.len { return compress.Progress{ consumed = consumed, produced = produced, status = .needOutput }; }
+                if self.ended {
+                    if consumed < input.len or self.input.data.len > 0 { raise .InvalidData; }
+                    return compress.Progress{ consumed = consumed, produced = produced, status = .done };
+                }
+                if self.input.data.len < self.nextAttempt and consumed < input.len {
+                    n := self.nextAttempt - self.input.data.len;
+                    if n > input.len - consumed { n = input.len - consumed; }
+                    try self.input.append(input[consumed .. consumed + n]);
+                    consumed += n;
+                }
+                if self.input.data.len < self.nextAttempt { return compress.Progress{ consumed = consumed, produced = produced, status = .needInput }; }
+                if !(try self.next(false)) {
+                    staged := self.input.data.len;
+                    self.nextAttempt = if staged < 64 then staged + 64 else 2 * staged;
+                }
             }
-            try self.input.append(input);
-            if self.input.data.len >= self.nextAttempt { try attemptDecode(self, false); }
-            if !self.decoded { return compress.Progress{ consumed = input.len, produced = 0, status = .needInput }; }
-            progress := drainInto(self.output, *self.drained, output);
-            progress.consumed = input.len;
-            progress
+            raise .InvalidData;
         }
 
         finish :: (self: *Decoder, output: string) -> (compress.Progress, !compress.Error) {
-            if !self.decoded { try attemptDecode(self, true); }
-            drainInto(self.output, *self.drained, output)
+            produced := 0;
+            while true {
+                produced += drainInto(self.buffer, self.len, *self.drained, output[produced..]);
+                if self.drained < self.len { return compress.Progress{ consumed = 0, produced = produced, status = .needOutput }; }
+                if self.ended {
+                    if self.input.data.len > 0 { raise .InvalidData; }
+                    return compress.Progress{ consumed = 0, produced = produced, status = .done };
+                }
+                unused := try self.next(true);
+            }
+            raise .InvalidData;
+        }
+
+        // Decodes the next meta-block of the staged input. False when the
+        // input ends inside it and more may come.
+        next :: (self: *Decoder, final: bool) -> (bool, !compress.Error) {
+            br := BitReader{ data = self.input.data, at = 0, acc = 0, count = 0 };
+            ring := self.ring;
+            failure : ?compress.Error = null;
+            self.decodeNext(*br, *ring) catch |e| { failure = e; };
+            if failure != null {
+                if failure == .UnexpectedEnd and !final { return false; }
+                raise failure;
+            }
+            self.ring = ring;
+            self.started = true;
+            consumedBits := 8 * br.at - br.count;
+            self.input.drop(consumedBits >> 3);
+            self.bit = consumedBits & 7;
+            self.nextAttempt = self.input.data.len;
+            true
+        }
+
+        decodeNext :: (self: *Decoder, br: *BitReader, ring: *[4]i64) -> !compress.Error {
+            unused := try br.read(self.bit);
+            if !self.started { self.window = (1 << (try readWindowBits(br))) - 16; }
+            header := try readMetaHeader(br);
+            if header.kind == .end {
+                self.ended = true;
+            } else if header.kind == .metadata {
+                at := br.bytePos();
+                if at + header.len > br.data.len { raise .UnexpectedEnd; }
+                br.seek(at + header.len);
+                self.ended = header.last;
+            } else {
+                mlen := header.len;
+                if mlen > self.maxOutput - self.total { raise .OutputLimit; }
+                if header.kind == .stored {
+                    at := br.bytePos();
+                    if at + mlen > br.data.len { raise .UnexpectedEnd; }
+                    try self.room(mlen);
+                    c.memcpy(*(self.buffer[self.len]), *(br.data.ptr[at]), mlen);
+                    br.seek(at + mlen);
+                } else {
+                    try self.room(mlen);
+                    unused := try self.state.metaBlock(br, self.buffer, self.len, mlen, self.window, ring);
+                }
+                self.len += mlen;
+                self.total += mlen;
+                self.ended = header.last;
+            }
+            if self.ended { try br.align(); }
+        }
+
+        // Makes room for `mlen` bytes after the window. Every decoded byte
+        // was given out.
+        room :: (self: *Decoder, mlen: i64) -> !compress.Error {
+            if self.len + mlen <= self.cap { return; }
+            keep := if self.len < self.window then self.len else self.window;
+            if keep + mlen <= self.cap {
+                c.memmove(self.buffer, *(self.buffer[self.len - keep]), keep);
+            } else {
+                capacity := if self.cap < 65536 then 65536 else self.cap;
+                while capacity < keep + mlen { capacity *= 2; }
+                raw := self.state.alloc.allocBytes(capacity);
+                if raw == null { raise .AllocationFailed; }
+                if keep > 0 { c.memcpy(raw, *(self.buffer[self.len - keep]), keep); }
+                if self.buffer != null { self.state.alloc.deallocBytes(self.buffer); }
+                self.buffer = raw.([*]u8);
+                self.cap = capacity;
+            }
+            self.len = keep;
+            self.drained = keep;
         }
 
         deinit :: (self: *Decoder) {
-            if self.output.ptr != null { self.decompressor.state.alloc.deallocBytes(self.output.ptr); }
-            self.output = .{ ptr = null, len = 0 };
+            if self.buffer != null { self.state.alloc.deallocBytes(self.buffer); }
+            self.buffer = null;
             self.input.free();
-            self.decompressor.deinit();
+            if self.state != null { self.state.free(); }
+            self.state = null;
         }
-    }
-
-    private attemptDecode :: (self: *Decoder, final: bool) -> !compress.Error {
-        failure : ?compress.Error = null;
-        output := decodeOwned(*self.decompressor, self.input.data, self.decompressor.state.maxOutput) catch |e| {
-            failure = e;
-            ""
-        };
-        if failure == null {
-            self.output = output;
-            self.decoded = true;
-            self.input.free();
-            return;
-        }
-        if failure != .UnexpectedEnd or final { raise failure; }
-        self.nextAttempt = self.input.data.len * 2;
     }
 
     impl compress.StreamingDecoder for Decoder {

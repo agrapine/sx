@@ -348,3 +348,118 @@ transformStream :: (stream: *Bits, transform: i64) -> string {
     context.allocator.deallocBytes(run.ptr);
     compressor.deinit();
 }
+
+// Encodes `plain` in pieces of 17 bytes into a window of 19, and decodes
+// the stream in the same pieces. The stream, owned, when the decoded
+// bytes are `plain`.
+pieces :: (encoder: *brotli.Encoder, decoder: *brotli.Decoder, plain: string) -> ?string {
+    packed : List(u8) = .{};
+    window : [19]u8 = ---;
+    at := 0;
+    while at < plain.len {
+        end := if at + 17 < plain.len then at + 17 else plain.len;
+        progress := encoder.write(plain[at..end], window[..]) catch { return null; };
+        append(*packed, window[..progress.produced]);
+        at += progress.consumed;
+    }
+    while true {
+        progress := encoder.finish(window[..]) catch { return null; };
+        append(*packed, window[..progress.produced]);
+        if progress.status == .done { break; }
+    }
+    back : List(u8) = .{};
+    at = 0;
+    done := false;
+    while at < packed.items.len and !done {
+        end := if at + 17 < packed.items.len then at + 17 else packed.items.len;
+        progress := decoder.read(packed.items[at..end], window[..]) catch { return null; };
+        append(*back, window[..progress.produced]);
+        at += progress.consumed;
+        done = progress.status == .done;
+    }
+    while !done {
+        progress := decoder.finish(window[..]) catch { return null; };
+        append(*back, window[..progress.produced]);
+        done = progress.status == .done;
+    }
+    ok := same(back.items, plain);
+    back.deinit();
+    if !ok { packed.deinit(); return null; }
+    packed.items
+}
+
+@test("the streaming encoder and decoder keep a window of memory, not the stream, and reset reuses it") {
+    plain := records(130000);
+    encoderMemory := mem.TrackingAllocator.init(mem.cAllocator);
+    decoderMemory := mem.TrackingAllocator.init(mem.cAllocator);
+    encoder : brotli.Encoder = ---;
+    decoder : brotli.Decoder = ---;
+    push .{ allocator = encoderMemory } { encoder = try brotli.Encoder.init(.{ quality = 4, lgwin = 16 }); }
+    push .{ allocator = decoderMemory } { decoder = try brotli.Decoder.init(); }
+    encoderAllocs := 0;
+    decoderAllocs := 0;
+    round := 0;
+    while round < 2 {
+        packed := pieces(*encoder, *decoder, plain) ?? "";
+        try test.expect(packed.len > 0, "streamed round trip");
+        try test.expect(packed.len < plain.len / 8, "the stream did not compress");
+        whole := try brotli.decode(packed);
+        try test.expect(same(whole, plain), "the stream decoded in one call to other bytes");
+        context.allocator.deallocBytes(whole.ptr);
+        context.allocator.deallocBytes(packed.ptr);
+        if round == 1 {
+            try test.expectEqual(encoderMemory.allocCount.load(.relaxed), encoderAllocs);
+            try test.expectEqual(decoderMemory.allocCount.load(.relaxed), decoderAllocs);
+        }
+        try encoder.reset(.{ quality = 4, lgwin = 16 });
+        try decoder.reset();
+        encoderAllocs = encoderMemory.allocCount.load(.relaxed);
+        decoderAllocs = decoderMemory.allocCount.load(.relaxed);
+        round += 1;
+    }
+    try test.expect(plain.len > 8000000, "the stream is shorter than 8 MB");
+    try test.expect(encoderMemory.totalAllocBytes.load(.relaxed) < plain.len / 4, "the encoder memory grew with the stream");
+    try test.expect(decoderMemory.totalAllocBytes.load(.relaxed) < plain.len / 16, "the decoder memory grew with the stream");
+    encoder.deinit();
+    decoder.deinit();
+    try test.expectEqual(encoderMemory.leakCount(), 0);
+    try test.expectEqual(decoderMemory.leakCount(), 0);
+    context.allocator.deallocBytes(plain.ptr);
+}
+
+@test("the streaming decoder raises on a stream cut short, on bits after it, and past its output limit") {
+    plain := records(3000);
+    packed := try brotli.encode(plain, .{ quality = 4, lgwin = 16 });
+    window : [64]u8 = ---;
+    decoder := try brotli.Decoder.init();
+    cut := false;
+    unused1 := decoder.read(packed[..packed.len - 1], window[..]) catch { compress.Progress{ consumed = 0, produced = 0, status = .done } };
+    while !cut {
+        progress := decoder.finish(window[..]) catch |e| { cut = e == .UnexpectedEnd; break; };
+        if progress.status == .done { break; }
+    }
+    try test.expect(cut, "a stream cut short is not UnexpectedEnd");
+    try decoder.reset();
+    trailing := false;
+    at := 0;
+    while at < packed.len {
+        progress := decoder.read(packed[at..], window[..]) catch { break; };
+        at += progress.consumed;
+    }
+    while true {
+        progress := decoder.finish(window[..]) catch { break; };
+        if progress.status == .done { break; }
+    }
+    unused2 := decoder.read("x", window[..]) catch |e| { trailing = e == .InvalidData; compress.Progress{ consumed = 0, produced = 0, status = .done } };
+    try test.expect(trailing, "a byte after the stream is not InvalidData");
+    try decoder.reset(plain.len - 1);
+    limited := false;
+    while true {
+        progress := decoder.read(packed, window[..]) catch |e| { limited = e == .OutputLimit; break; };
+        if progress.status == .done { break; }
+    }
+    try test.expect(limited, "the decoder passed its output limit");
+    decoder.deinit();
+    context.allocator.deallocBytes(packed.ptr);
+    context.allocator.deallocBytes(plain.ptr);
+}
