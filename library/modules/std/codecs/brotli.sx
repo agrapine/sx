@@ -9,6 +9,7 @@ brotli :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/c.sx";
     @import "modules/std/bits.sx";
+    @import "modules/std/simd.sx";
     @import "modules/std/compress.sx";
     private tables :: @import "modules/std/codecs/internal/brotli_tables.sx";
     private huffman :: @import "modules/std/codecs/internal/huffman.sx";
@@ -230,10 +231,18 @@ brotli :: scope {
             i := 0;
             while i < 16 { counts[i] = 0; odd[i] = 0; i += 1; }
             // Two tables of counts halve the chains of increments of one
-            // length.
+            // length, and unused symbols pass 8 at a time.
             s := 0;
-            while s + 1 < count { counts[lengths[s]] += 1; odd[lengths[s + 1]] += 1; s += 2; }
-            if s < count { counts[lengths[s]] += 1; }
+            while s + 8 <= count {
+                if load64(lengths, s) != 0 {
+                    counts[lengths[s]] += 1; odd[lengths[s + 1]] += 1;
+                    counts[lengths[s + 2]] += 1; odd[lengths[s + 3]] += 1;
+                    counts[lengths[s + 4]] += 1; odd[lengths[s + 5]] += 1;
+                    counts[lengths[s + 6]] += 1; odd[lengths[s + 7]] += 1;
+                }
+                s += 8;
+            }
+            while s < count { counts[lengths[s]] += 1; s += 1; }
             i = 0;
             while i < 16 { counts[i] += odd[i]; i += 1; }
             counts[0] = 0;
@@ -242,6 +251,7 @@ brotli :: scope {
             while len < 15 { offsets[len + 1] = offsets[len] + counts[len]; len += 1; }
             s = 0;
             while s < count {
+                if s + 8 <= count and load64(lengths, s) == 0 { s += 8; continue; }
                 l := lengths[s].(i64);
                 if l != 0 {
                     sorted[offsets[l]] = s.(u16);
@@ -591,6 +601,8 @@ brotli :: scope {
             while i < distanceTreeCount { self.distanceTrees[i] = try self.readPrefixCode(br, distanceAlphabet); i += 1; }
 
             table := self.pool.ptr;
+            input := br.data.ptr;
+            inputLen := br.data.len;
             literalMap := self.literalMap.ptr;
             distanceMap := self.distanceMap.ptr;
             postfixMask := (1 << postfix) - 1;
@@ -625,22 +637,75 @@ brotli :: scope {
                 copyLen := COPY_BASE[copyCode] + (try br.read(COPY_BITS[copyCode]));
                 if pos + insertLen > end { raise .InvalidData; }
                 literalEnd := pos + insertLen;
-                if oneTree {
+                // The literal loops decode with the reader in locals; a call
+                // per symbol costs more than the decode.
+                if oneTree and pos < literalEnd {
+                    acc := br.acc;
+                    bitCount := br.count;
+                    at := br.at;
                     while pos < literalEnd {
-                        out[pos] = (try br.symbol(table, firstTree)).(u8);
+                        if bitCount < 15 {
+                            if at + 8 <= inputLen {
+                                acc = acc | (load64(input, at) << bitCount.(u64));
+                                at += (63 - bitCount) >> 3;
+                                bitCount = bitCount | 56;
+                            } else {
+                                br.acc = acc; br.count = bitCount; br.at = at;
+                                br.fill();
+                                acc = br.acc; bitCount = br.count; at = br.at;
+                            }
+                        }
+                        e := table[firstTree + (acc & 255).(i64)].(i64);
+                        if (e & TABLE_POINTER) != 0 {
+                            e = table[firstTree + (e & 1048575) + ((acc >> 8).(i64) & ((1 << ((e >> 20) & 15)) - 1))].(i64);
+                        }
+                        len := (e >> 16) & 31;
+                        if len > bitCount { raise .UnexpectedEnd; }
+                        acc = acc >> len.(u64);
+                        bitCount -= len;
+                        out[pos] = e.(u8);
                         pos += 1;
                     }
+                    br.acc = acc;
+                    br.count = bitCount;
+                    br.at = at;
                 } else if !literalSwitch and pos < literalEnd {
                     p1 := if pos >= 1 then out[pos - 1].(i64) else 0;
                     p2 := if pos >= 2 then out[pos - 2].(i64) else 0;
+                    acc := br.acc;
+                    bitCount := br.count;
+                    at := br.at;
                     while pos < literalEnd {
                         context := tables.BROTLI_CONTEXT_LOOKUP[lut + p1].(i64) | tables.BROTLI_CONTEXT_LOOKUP[lut + 256 + p2].(i64);
-                        literal := try br.symbol(table, contextTree[context]);
+                        tree := contextTree[context];
+                        if bitCount < 15 {
+                            if at + 8 <= inputLen {
+                                acc = acc | (load64(input, at) << bitCount.(u64));
+                                at += (63 - bitCount) >> 3;
+                                bitCount = bitCount | 56;
+                            } else {
+                                br.acc = acc; br.count = bitCount; br.at = at;
+                                br.fill();
+                                acc = br.acc; bitCount = br.count; at = br.at;
+                            }
+                        }
+                        e := table[tree + (acc & 255).(i64)].(i64);
+                        if (e & TABLE_POINTER) != 0 {
+                            e = table[tree + (e & 1048575) + ((acc >> 8).(i64) & ((1 << ((e >> 20) & 15)) - 1))].(i64);
+                        }
+                        len := (e >> 16) & 31;
+                        if len > bitCount { raise .UnexpectedEnd; }
+                        acc = acc >> len.(u64);
+                        bitCount -= len;
+                        literal := e & 255;
                         out[pos] = literal.(u8);
                         p2 = p1;
                         p1 = literal;
                         pos += 1;
                     }
+                    br.acc = acc;
+                    br.count = bitCount;
+                    br.at = at;
                 }
                 while pos < literalEnd {
                     if literalSwitch {
@@ -706,7 +771,17 @@ brotli :: scope {
                     }
                     if pos + copyLen > end { raise .InvalidData; }
                     from := pos - distance;
-                    if distance >= 8 and pos + copyLen + 8 <= end {
+                    // A copy writes whole vectors past `copyLen`, inside the
+                    // meta-block.
+                    if distance >= 16 and pos + copyLen + 32 <= end {
+                        simd.store(*out[pos], simd.load(@Vector(16, u8), *out[from]));
+                        simd.store(*out[pos + 16], simd.load(@Vector(16, u8), *out[from + 16]));
+                        at := 32;
+                        while at < copyLen {
+                            simd.store(*out[pos + at], simd.load(@Vector(16, u8), *out[from + at]));
+                            at += 16;
+                        }
+                    } else if distance >= 8 and pos + copyLen + 8 <= end {
                         at := 0;
                         while at < copyLen {
                             c.memcpy(*(out[pos + at]), *(out[from + at]), 8);
