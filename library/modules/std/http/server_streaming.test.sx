@@ -16,6 +16,28 @@ private contains :: (hay: string, needle: string) -> bool {
     false
 }
 
+// Runs the server of a test as a task of `context.io`.
+private Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    // Stops the server and waits for its `run`.
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// Gives the server task `ms` milliseconds.
+private pump :: (ms: i64) {
+    context.io.sleep(io.ms(ms)) catch {};
+}
+
 private dialPort :: (port: i64) -> i32 {
     addr := socket.sockaddrIn(port, 0x0100007F);
     fd := socket.connect(*addr) catch { return -1; };
@@ -51,7 +73,7 @@ private sendAll :: (srv: *http.Server, fd: i32, s: string) {
     while sent < s.len {
         n, we := socket.writeNb(fd, *s.ptr[sent], s.len - sent);
         if !we { sent += n; }
-        srv.tick(1) catch {};
+        pump(1);
     }
 }
 
@@ -59,7 +81,7 @@ private readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i
     total : i64 = 0;
     t : i64 = 0;
     while t < 20000 {
-        srv.tick(1) catch {};
+        pump(1);
         n, re := socket.readNb(fd, *rbuf[total], cap - total);
         if !re { total += n; }
         else if re == .Closed { return total; }
@@ -165,6 +187,9 @@ chunkedOutput :: scope {
         };
         srv := try http.Server.init(cfg, handler, 0);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         cap : i64 = BODY_LEN + 65536;
         rbuf : [*]u8 = context.allocator.allocBytes(cap);
@@ -180,7 +205,7 @@ chunkedOutput :: scope {
         tries := 0;
         done := false;
         while tries < 200000 and !done {
-            srv.tick(2) catch {};
+            pump(2);
             n, re := socket.readNb(c1, *rbuf[total], cap - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -205,7 +230,7 @@ chunkedOutput :: scope {
         tries = 0;
         got := false;
         while tries < 4000 and !got {
-            srv.tick(2) catch {};
+            pump(2);
             n, re := socket.readNb(c2, *rbuf[total], cap - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -224,7 +249,7 @@ chunkedOutput :: scope {
         tries = 0;
         done = false;
         while tries < 200000 and !done {
-            srv.tick(2) catch {};
+            pump(2);
             n, re := socket.readNb(c3, *rbuf[total], cap - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -239,7 +264,7 @@ chunkedOutput :: scope {
         tries = 0;
         got = false;
         while tries < 4000 and !got {
-            srv.tick(2) catch {};
+            pump(2);
             n, re := socket.readNb(c3, *rbuf[total], cap - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -334,12 +359,13 @@ streamRequestBody :: scope {
             requestCount = 50,
             maxConn = 4,
             maxBody = 4096,
-            threadPoolCount = 2,
-            threadPoolBacklog = 16,
             handlerTimeoutMs = 5000,
+            fibers = true,
             streamRequestBody = true,
         };
         srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
 
         body : [*]u8 = context.allocator.allocBytes(CL_BODY_LEN);
         defer context.allocator.deallocBytes(body);
@@ -428,11 +454,10 @@ streamRequestBody :: scope {
         try test.expect(c5 >= 0, "dial c5");
         sendAll(*srv, c5, "POST /count HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
         sendAll(*srv, c5, string{ ptr = body, len = COUNT_SENT });
-        t : i64 = 0;
-        while t < 20000 and srv.inFlight() == 0 { srv.tick(1) catch {}; t += 1; }
+        pump(100);
         c.close(c5);
-        t = 0;
-        while t < 20000 and srv.inFlight() > 0 { srv.tick(1) catch {}; t += 1; }
+        t : i64 = 0;
+        while t < 20000 and obs.countRc == -99 { pump(1); t += 1; }
 
         c6 := dialPort(srv.cfg.port);
         try test.expect(c6 >= 0, "dial c6");
@@ -442,7 +467,7 @@ streamRequestBody :: scope {
         c.close(c6);
         try test.expect(contains(resp6, "HTTP/1.1 200 OK") and contains(resp6, "pong"), "health");
 
-        srv.close();
+        srvTask.stop(); srv.close();
         try test.expectEqual(obs.rejectRan, 1);
         try test.expectEqual(obs.extRc, -1);
         try test.expectEqual(obs.extGot, 3);
@@ -509,7 +534,7 @@ producerOffLoop :: scope {
         total : i64 = 0;
         t : i64 = 0;
         while t < 200000 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *rbuf[total], cap - total);
             if !re { total += n; }
             else if re == .Closed { return total; }
@@ -558,7 +583,7 @@ producerOffLoop :: scope {
         total == expectTotal
     }
 
-    @test("stream producers run off the loop thread on workers and abort cleanly on disconnect or close") {
+    @test("stream producers run on the task of their connection and end cleanly on a disconnect or a close") {
         obs : Obs = .{};
         obs.mainTid = pthread_self();
         cap : i64 = 1310720;
@@ -571,11 +596,12 @@ producerOffLoop :: scope {
             timeoutKeepaliveMs = 5000,
             requestCount = 50,
             maxConn = 4,
-            threadPoolCount = 1,
-            threadPoolBacklog = 16,
             handlerTimeoutMs = 5000,
+            shutdownTimeoutMs = 500,
         };
         srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
 
         seed := checksum("seed-abc");
         c1 := dialPort(srv.cfg.port);
@@ -603,15 +629,14 @@ producerOffLoop :: scope {
         got : i64 = 0;
         t : i64 = 0;
         while t < 20000 and got < 65536 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(c2, *rbuf[0], 16384);
             if !re { got += n; }
             else if re == .Closed { break; }
             t += 1;
         }
         c.close(c2);
-        t = 0;
-        while t < 20000 and srv.inFlight() > 0 { srv.tick(1) catch {}; t += 1; }
+        pump(100);
 
         c3 := dialPort(srv.cfg.port);
         try test.expect(c3 >= 0, "dial c3");
@@ -624,10 +649,10 @@ producerOffLoop :: scope {
         try test.expect(c5 >= 0, "dial c5");
         sendAll(*srv, c5, "GET /slowbig HTTP/1.1\r\nHost: t\r\n\r\n");
         t = 0;
-        while t < 50 { srv.tick(1) catch {}; t += 1; }
+        while t < 50 { pump(1); t += 1; }
 
-        srv.close();
+        srvTask.stop(); srv.close();
         c.close(c5);
-        try test.expect(obs.prodTid != 0 and obs.prodTid != obs.mainTid, "producer ran off loop thread");
+        try test.expect(obs.prodTid != 0 and obs.prodTid != obs.mainTid, "the producer ran on the task of its connection");
     }
 }
