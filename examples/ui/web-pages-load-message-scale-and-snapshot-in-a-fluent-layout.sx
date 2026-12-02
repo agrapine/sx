@@ -1,0 +1,181 @@
+// Three pages of WebKit in one fluent layout. A board of 200 by 100 points
+// is HTML from a string, red on the left and blue on the right. A sheet of
+// the same size is the file examples/ui/web/sheet.html, green on the left
+// and yellow on the right. A third page is a file that is not there. The
+// app injects a script before the scripts of each page, and the script
+// answers each message of the app.
+//
+// The layout shows the board at half its size, the sheet at one and a half
+// times its width in a box that cuts both of its ends, and the page that
+// failed at the size of its frame, where it takes no pointer. The example
+// prints the region of each page, what the pages and the app send each
+// other, and the colours of the snapshots of the board and the sheet. An
+// offscreen Metal render of the frame shows no page, and the render with
+// the snapshots composed into it shows them where the layout puts them.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/platform/apple_web.sx";
+@import "modules/gpu/offscreen_metal.sx";
+@import "modules/ui/pixeltest.sx";
+@import "modules/ui/fluent.sx";
+
+CFRunLoopRunInMode :: (mode: *void, seconds: f64, returnAfterSourceHandled: u8) -> i32 extern;
+kCFRunLoopDefaultMode : *void extern;
+
+BOARD :: fluent.Size{ width = 200.0, height = 100.0 };
+VIEWPORT :: fluent.Size{ width = 400.0, height = 160.0 };
+BACKDROP :: fluent.Color{ r = 40, g = 40, b = 40, a = 255 };
+GOLDEN :: "examples/ui/expected/web-pages-load-message-scale-and-snapshot-in-a-fluent-layout.png";
+
+BOARD_HTML :: "<!doctype html><html><head><title>board</title></head><body style='margin:0;display:flex;height:100vh'><div style='flex:1;background:#e03020'></div><div style='flex:1;background:#2050e0'></div><script>sx.postMessage('board ran after ' + window.injected + ', at ' + location.protocol); try { localStorage.setItem('k', 'v'); sx.postMessage('board stored'); } catch (e) { sx.postMessage('board has no storage: ' + e.name); } fetch('file:///etc/hosts').then(() => sx.postMessage('board read a file of the app'), () => sx.postMessage('board read no file of the app')); sx.postMessage({ board: 'an object' });</script></body></html>";
+
+INJECTED :: "window.injected = 'the injected script'; window.addEventListener('message', (e) => sx.postMessage(document.title + ' heard ' + e.data));";
+
+gBoard : *AppleWebPage = null;
+gSheet : *AppleWebPage = null;
+gMissing : *AppleWebPage = null;
+gRoot : *fluent.UiRoot = null;
+gLoop : *fluent.FrameLoop = null;
+
+build :: () -> fluent.View {
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = BACKDROP };
+        fluent.place(fluent.hstack(10.0) {
+            fluent.place(fluent.webView(gBoard.(fluent.WebPage), BOARD), fluent.Mod{ width = 100.0, height = 50.0 });
+            fluent.place(fluent.place(fluent.webView(gSheet.(fluent.WebPage), BOARD), fluent.Mod{ width = 300.0, height = 100.0 }), fluent.Mod{ width = 200.0, height = 100.0, clip = true });
+            fluent.place(fluent.webView(gMissing.(fluent.WebPage), interactive = false), fluent.Mod{ width = 60.0, height = 30.0 });
+        }, fluent.Mod{ padding = fluent.EdgeInsets.all(10.0) });
+    };
+    v
+}
+
+// Lets the main run loop run, which WebKit reports through, until `done`
+// holds or ten seconds pass.
+waitFor :: (done: $F/() -> bool) -> bool {
+    for 0..1000 {
+        if done() { return true; }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0);
+    }
+    done()
+}
+
+settled :: (p: *AppleWebPage) -> bool => p.(fluent.WebPage).webState().phase != .loading;
+
+// Takes what `page` sent until it holds `count` messages, and prints them
+// in the order of their text: the page sends some as loads end.
+heard :: (name: string, page: *AppleWebPage, count: i64) {
+    all : List(string) = .{};
+    defer all.deinit();
+    waitFor(||_{ page, all = *all, count } -> bool {
+        for m in page.(fluent.WebPage).received() { all.append(context.allocator.clone(m)); }
+        all.len >= count
+    });
+    slice.sortBy(all.items, |a: string, b: string| -> bool { slice.compare(a, b) < 0 });
+    print("{} sent:\n", name);
+    for m in all {
+        print("  {}\n", m);
+        context.allocator.free(m);
+    }
+}
+
+f :: (v: f32) -> i64 => (if v < 0.0 then v - 0.5 else v + 0.5).(i64);
+
+hundredths :: (v: f32) -> i64 => f(v * 100.0);
+
+// The colour of the pixel at `x`, `y` of the RGBA rows `pixels`, `width`
+// wide, by the channels that stand out.
+colour :: (pixels: string, width: i64, x: i64, y: i64) -> string {
+    at := (y * width + x) * 4;
+    r := pixels[at].(i64);
+    g := pixels[at + 1].(i64);
+    b := pixels[at + 2].(i64);
+    if r > 200 and g > 150 and b < 100 { return "yellow"; }
+    if r > 150 and g < 100 and b < 100 { return "red"; }
+    if r < 100 and g > 120 and b < 100 { return "green"; }
+    if r < 100 and g < 120 and b > 150 { return "blue"; }
+    if r > 200 and g > 200 and b > 200 { return "white"; }
+    if r < 60 and g < 60 and b < 60 { return "the backdrop"; }
+    format("{} {} {}", r, g, b)
+}
+
+snapshotColours :: (name: string, page: *AppleWebPage) {
+    b := page.(fluent.WebPage).snapshot() ?? {
+        print("{}: no snapshot\n", name);
+        return;
+    };
+    print("the snapshot of the {}: {} on the left, {} on the right, {} pixels wide for each high\n", name,
+        colour(b.pixels, b.width, b.width / 4, b.height / 2), colour(b.pixels, b.width, b.width * 3 / 4, b.height / 2), b.width / b.height);
+}
+
+// The colours of the render `pixels` at the middle of each half of the
+// part of each page that its region shows, and at a point of the sheet that
+// the box cuts.
+renderColours :: (step: string, pixels: string, width: i64) {
+    print("{}:", step);
+    for r in gRoot.snapshot.webList {
+        y := f(r.frame.midY());
+        left := f(r.clip.origin.x + r.clip.size.width * 0.25);
+        right := f(r.clip.origin.x + r.clip.size.width * 0.75);
+        print(" {} and {};", colour(pixels, width, left, y), colour(pixels, width, right, y));
+    }
+    print(" {} where the box cuts the sheet\n", colour(pixels, width, 115, 60));
+}
+
+main :: () -> i32 {
+    gBoard = AppleWebPage.open(BOARD, INJECTED);
+    gSheet = AppleWebPage.open(BOARD, INJECTED);
+    gMissing = AppleWebPage.open(BOARD, INJECTED);
+    board := gBoard.(fluent.WebPage);
+    sheet := gSheet.(fluent.WebPage);
+    missing := gMissing.(fluent.WebPage);
+
+    board.post("a message sent while the page loads");
+    board.loadHtml(BOARD_HTML);
+    if !sheet.loadUrl("examples/ui/web/sheet.html") { print("the sheet is no URL\n"); return 1; }
+    if !missing.loadUrl("examples/ui/web/missing.html") { print("the missing page is no URL\n"); return 1; }
+    print("phases while the pages load: {} {} {}\n", board.webState().phase, sheet.webState().phase, missing.webState().phase);
+    if !waitFor(|| -> bool { settled(gBoard) and settled(gSheet) and settled(gMissing) }) { print("the pages did not load\n"); return 1; }
+    print("phases once they loaded: {} {} {}\n", board.webState().phase, sheet.webState().phase, missing.webState().phase);
+
+    board.post("a message sent once the page is ready");
+    sheet.post("a message sent once the page is ready");
+    heard("the board", gBoard, 6);
+    heard("the sheet", gSheet, 3);
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(VIEWPORT, context.allocator));
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+    gLoop.frame(0);
+    print("the regions of the frame:\n");
+    for r in gRoot.snapshot.webList {
+        print("  frame {},{} size {},{}, scale {} by {} hundredths, clip {},{} size {},{}, {}\n",
+            f(r.frame.origin.x), f(r.frame.origin.y), f(r.frame.size.width), f(r.frame.size.height),
+            hundredths(r.scaleX()), hundredths(r.scaleY()),
+            f(r.clip.origin.x), f(r.clip.origin.y), f(r.clip.size.width), f(r.clip.size.height),
+            if r.interactive then "interactive" else "not interactive");
+    }
+
+    board.takeSnapshot();
+    sheet.takeSnapshot();
+    if !waitFor(|| -> bool { !gBoard.(fluent.WebPage).webState().snapshotting and !gSheet.(fluent.WebPage).webState().snapshotting }) { print("the snapshots did not end\n"); return 1; }
+    snapshotColours("board", gBoard);
+    snapshotColours("sheet", gSheet);
+
+    surface := mem.make(context.allocator, MetalOffscreen{});
+    if !surface.open(VIEWPORT.width.(i32), VIEWPORT.height.(i32)) { print("no Metal device\n"); return 1; }
+    surface.render(*gRoot.snapshot.scene);
+    bare := surface.readRgba(context.allocator);
+    renderColours("the render of the frame", bare, surface.width());
+    fluent.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
+    surface.render(*gRoot.snapshot.scene);
+    composed := surface.readRgba(context.allocator);
+    renderColours("the render with the snapshots", composed, surface.width());
+    pixelGolden(composed, surface.width(), surface.height(), GOLDEN);
+
+    gLoop.deinit();
+    gRoot.deinit();
+    gBoard.close();
+    gSheet.close();
+    gMissing.close();
+    0
+}

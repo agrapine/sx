@@ -458,8 +458,23 @@ pub fn resolveCpu(allocator: std.mem.Allocator, target_config: *sx.target.Target
             });
             return error.CompileError;
         },
+        error.EmptyCpu => {
+            std.debug.print("error: --cpu requires a CPU name\n", .{});
+            return error.CompileError;
+        },
+        error.UnknownCpu => {
+            std.debug.print("error: --cpu '{s}' is not a CPU of the target '{s}'\n", .{
+                std.mem.span(target_config.cpu.?), targetTripleLabel(target_config.*),
+            });
+            return error.CompileError;
+        },
         else => return err,
     };
+}
+
+fn targetTripleLabel(target_config: sx.target.TargetConfig) []const u8 {
+    if (target_config.triple) |t| return std.mem.span(t);
+    return "host";
 }
 
 pub fn parseOptLevel(s: []const u8) ?sx.target.TargetConfig.OptLevel {
@@ -484,7 +499,8 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim (default: host)
-        \\  --cpu <name>        LLVM CPU name, or native for the host CPU (default: generic)
+        \\  --cpu <name>        LLVM CPU name, or native for the host CPU (default: apple-m1 on
+        \\                      macOS aarch64, generic on other targets)
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3
         \\  -o <path>           Output path
         \\  -L <path>           Library search path (repeatable)
@@ -1049,10 +1065,21 @@ pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHa
     key = Wyhash.hash(key, std.mem.asBytes(&import_hash));
 
     // Hash target config fields that affect codegen
+    key = Wyhash.hash(key, "\x01triple");
     if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));
-    if (target_config.cpu) |cp| key = Wyhash.hash(key, std.mem.span(cp));
-    if (target_config.features) |f| key = Wyhash.hash(key, std.mem.span(f));
+    key = Wyhash.hash(key, "\x01cpu");
+    key = Wyhash.hash(key, std.mem.span(target_config.getCpu()));
+    key = Wyhash.hash(key, "\x01features");
+    key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
+    key = Wyhash.hash(key, "\x01opt");
     key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
+    key = Wyhash.hash(key, "\x01llvm");
+    var llvm_major: c_uint = 0;
+    var llvm_minor: c_uint = 0;
+    var llvm_patch: c_uint = 0;
+    sx.llvm_api.c.LLVMGetVersion(&llvm_major, &llvm_minor, &llvm_patch);
+    const llvm_version = [3]c_uint{ llvm_major, llvm_minor, llvm_patch };
+    key = Wyhash.hash(key, std.mem.asBytes(&llvm_version));
 
     return key;
 }
@@ -1315,3 +1342,29 @@ pub const Timing = struct {
         std.debug.print("  {s:<10} {d:>7.1} ms\n", .{ "total", total_ms });
     }
 };
+
+test "computeCacheKey: the resolved CPU and the features vary the key" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const mac_default = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin" }, 1);
+    const mac_m1 = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "apple-m1" }, 1);
+    const mac_generic = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "generic" }, 1);
+    try std.testing.expectEqual(mac_default, mac_m1);
+    try std.testing.expect(mac_default != mac_generic);
+
+    const linux_default = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu" }, 1);
+    const linux_generic = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, 1);
+    const linux_avx2 = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
+    try std.testing.expectEqual(linux_default, linux_generic);
+    try std.testing.expect(linux_default != linux_avx2);
+}
+
+test "computeCacheKey: a field value does not stand for the next field" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const cpu_x = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3", .features = "" }, 1);
+    const features_x = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
+    try std.testing.expect(cpu_x != features_x);
+}

@@ -139,6 +139,10 @@ pub const Tag = enum(u8) {
     at_get, // `name :: (self) -> R @get => expr;` — a no-paren property accessor method (read via field syntax)
     at_set, // `name :: (self, value) @set { ... }` — the write counterpart of @get (`obj.name = rhs` dispatches here)
     at_context_extend, // `@context.extend name: Type = default;` — top-level Context field declaration
+    at_intrinsic, // `f :: (…) -> R @intrinsic("llvm.…");` — std/arch binds an LLVM intrinsic
+    at_cpu_require, // `@cpu.require(.x86.pclmul)` — the CPU features an `@intrinsic` needs
+    at_cpu_enable, // `@cpu.enable(.x86.pclmul)` — the CPU features a function body may use
+    at_cpu_has, // `@cpu.has(.x86.pclmul)` — true when the running CPU has the features
     triple_minus, // ---
     minus_minus,
 
@@ -292,6 +296,10 @@ pub const Tag = enum(u8) {
             .at_get,
             .at_set,
             .at_context_extend,
+            .at_intrinsic,
+            .at_cpu_require,
+            .at_cpu_enable,
+            .at_cpu_has,
             => .directive,
             .plus,
             .minus,
@@ -485,6 +493,10 @@ pub const Tag = enum(u8) {
             .at_get,
             .at_set,
             .at_context_extend,
+            .at_intrinsic,
+            .at_cpu_require,
+            .at_cpu_enable,
+            .at_cpu_has,
             .triple_minus,
             .minus_minus,
             .eof,

@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const intrinsics = @import("intrinsics.zig");
+const cpu_features = @import("../cpu_features.zig");
 const TypeId = types.TypeId;
 const StringId = types.StringId;
 
@@ -253,6 +254,13 @@ pub const Op = union(enum) {
     call_indirect: CallIndirect,
     call_closure: CallIndirect,
     call_builtin: BuiltinCall,
+    /// A call of an `@intrinsic` declaration that takes an immediate (`$imm`):
+    /// the LLVM intrinsic `name`, its immediates constant operands. The
+    /// comptime VM refuses it.
+    call_llvm_intrinsic: CallLlvmIntrinsic,
+    /// `@cpu.has(…)`: true when the running CPU has every feature of the set.
+    /// The comptime VM answers false.
+    cpu_has: CpuHas,
 
     /// `@ObjcCall(ReturnT)(recv, sel, args...)` — dispatched through
     /// `objc_msgSend`. emit_llvm.zig synthesizes a per-call-site LLVM
@@ -505,6 +513,19 @@ pub const Call = struct {
     args: []const Ref,
 };
 
+pub const CallLlvmIntrinsic = struct {
+    /// The `@intrinsic` declaration: its `llvm_intrinsic`, `llvm_imm_mask` and
+    /// `cpu_features` are the intrinsic, its immediates and the features that
+    /// a call needs.
+    callee: FuncId,
+    args: []const Ref,
+};
+
+pub const CpuHas = struct {
+    /// Indices into `cpu_features.features`, of one architecture.
+    features: []const u16,
+};
+
 pub const CallIndirect = struct {
     callee: Ref,
     args: []const Ref,
@@ -738,6 +759,23 @@ pub const CondBranch = struct {
     then_args: []const Ref,
     else_target: BlockId,
     else_args: []const Ref,
+    /// The CPU features that each edge proves: the `@cpu.has` tests that
+    /// hold when `cond` is true, and when it is false.
+    cpu: ?*const CpuEdges = null,
+};
+
+/// A set of CPU features: bit `i` is `cpu_features.features[i]`.
+pub const CpuSet = std.StaticBitSet(cpu_features.features.len);
+
+pub fn cpuSetOf(indices: []const u16) CpuSet {
+    var set = CpuSet.initEmpty();
+    for (indices) |i| set.set(i);
+    return set;
+}
+
+pub const CpuEdges = struct {
+    then: CpuSet,
+    @"else": CpuSet,
 };
 
 pub const SwitchBranch = struct {
@@ -854,6 +892,19 @@ pub const Function = struct {
     /// @intern(ptr)` is dead weight in every module that transitively sees the
     /// declaring file, which for std/core.sx means all of them.
     intrinsic: ?intrinsics.Id = null,
+
+    /// `@intrinsic("llvm.…")`: the LLVM intrinsic that this bodyless
+    /// declaration binds. A call of it calls the intrinsic.
+    llvm_intrinsic: ?StringId = null,
+    /// Bit `i` set: parameter `i` of the `llvm_intrinsic` is an immediate
+    /// (`ImmArg`), whose argument is a constant.
+    llvm_imm_mask: u64 = 0,
+
+    /// The features that a call or a reference of the function needs: its
+    /// `@cpu.require` or `@cpu.enable`, as indices into
+    /// `cpu_features.features`. The body of a `@cpu.enable` function may use
+    /// them.
+    cpu_features: []const u16 = &.{},
 
     /// For a body-local `@run` wrapper (`L :: @run f()` → an `is_comptime`
     /// `__ct_N` function): the user-facing const NAME the `@run` initializes, so

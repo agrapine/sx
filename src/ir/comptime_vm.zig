@@ -519,7 +519,7 @@ pub fn runTestFunc(
 // aggregate init and projection, and calls execute over comptime memory; an op
 // with no arm bails loudly (`error.Unsupported` + `detail`), never silently.
 
-pub const Error = error{ DivisionByZero, IntegerOverflow, TypeError, Unsupported, OutOfBounds };
+pub const Error = error{ DivisionByZero, IntegerOverflow, TypeError, Unsupported, OutOfBounds, LlvmIntrinsic };
 
 fn isFloat(ty: TypeId) bool {
     return ty == .f32 or ty == .f64;
@@ -614,8 +614,9 @@ pub const Vm = struct {
     /// reports its errors whichever pass lowers it first, so the value's site
     /// reported its error or awaits.
     reached_recovery: bool = false,
-    /// The instruction a `DivisionByZero` / `IntegerOverflow` bail failed at.
-    arithmetic_fault: ?struct { source_file: ?[]const u8, span: inst_mod.Span } = null,
+    /// The instruction a `DivisionByZero`, `IntegerOverflow` or
+    /// `LlvmIntrinsic` bail failed at.
+    fault_loc: ?struct { source_file: ?[]const u8, span: inst_mod.Span } = null,
     /// Per-global memo of comptime-evaluated globals: `global_get` caches a
     /// global's Reg so a chain of globals
     /// reading each other doesn't re-run inits (and so each runs at most once).
@@ -1073,8 +1074,8 @@ pub const Vm = struct {
                     continue;
                 }
                 const step = self.exec(ins, ref, &frame, ref_types) catch |err| {
-                    if ((err == error.DivisionByZero or err == error.IntegerOverflow) and self.arithmetic_fault == null)
-                        self.arithmetic_fault = .{ .source_file = func.source_file, .span = ins.span };
+                    if ((err == error.DivisionByZero or err == error.IntegerOverflow or err == error.LlvmIntrinsic) and self.fault_loc == null)
+                        self.fault_loc = .{ .source_file = func.source_file, .span = ins.span };
                     return err;
                 };
                 // A malformed IR (an out-of-range / `Ref.none` operand from an
@@ -1109,6 +1110,11 @@ pub const Vm = struct {
         ret: Reg,
         ret_void,
     };
+
+    fn llvmIntrinsicFault(self: *Vm) Error {
+        self.detail = "an LLVM intrinsic of the target CPU does not run at compile time";
+        return error.LlvmIntrinsic;
+    }
 
     fn exec(self: *Vm, ins: *const Inst, ref: usize, frame: *Frame, ref_types: []const TypeId) Error!Step {
         switch (ins.op) {
@@ -1921,7 +1927,13 @@ pub const Vm = struct {
 
             // ── Calls ───────────────────────────────────────────
             // Direct call: resolve the static callee `FuncId` and dispatch.
-            .call => |c| return .{ .value = try self.invoke(c.callee, c.args, frame, ref, ref_types, ins.ty) },
+            .call => |c| {
+                if (self.module) |module| if (module.getFunction(c.callee).llvm_intrinsic != null) return self.llvmIntrinsicFault();
+                return .{ .value = try self.invoke(c.callee, c.args, frame, ref, ref_types, ins.ty) };
+            },
+            .call_llvm_intrinsic => return self.llvmIntrinsicFault(),
+            // The VM runs on no particular CPU: no feature is known to be there.
+            .cpu_has => return .{ .value = 0 },
             // Indirect call: the callee is a `func_ref` value (its `FuncId.index()`
             // as a word) in a register — e.g. an allocator protocol's `alloc_fn`.
             // A null (0) function pointer can't be dispatched → bail.

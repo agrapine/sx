@@ -77,6 +77,40 @@ SxCSymbolList *sx_clang_object_exported_symbols(
 
 void sx_clang_free_symbol_list(SxCSymbolList *list);
 
+/* --- Target CPU facts from the LLVM target registry --- */
+
+/* 1 when `cpu` names a processor of the LLVM target of `triple` (null: the
+   default triple), 0 otherwise. */
+int sx_llvm_cpu_is_valid(const char *triple, const char *cpu);
+
+/* The answer of `sx_llvm_subtarget_has_features` for one feature. */
+typedef enum {
+    SX_FEATURE_DISABLED = 0,
+    SX_FEATURE_ENABLED = 1,
+    SX_FEATURE_UNKNOWN = 2, /* the target does not know the feature */
+} SxFeatureState;
+
+/* For each of the `count` LLVM features `names` (no `+`), sets `out[i]` to
+   the state of the feature in the subtarget of `triple` (null: the default
+   triple), `cpu` and `features` (comma-separated, `+avx2,-sse4a`). Returns 0
+   when the triple has no LLVM target, 1 otherwise. */
+int sx_llvm_subtarget_has_features(const char *triple, const char *cpu,
+                                   const char *features, const char *const *names,
+                                   int count, SxFeatureState *out);
+
+/* --- LLVM intrinsics --- */
+
+/* Checks that LLVM has the intrinsic `name` under exactly that name, that it
+   is not overloaded, and that its signature is `ret` (`params`, `count` of
+   them). Each type is a descriptor: `void`, `ptr`, `f32`, `f64`, `i<N>`, or
+   `v<N>` followed by an element descriptor (`v2i64`). Sets bit `i` of
+   `*imm_mask` for each parameter that LLVM marks `immarg`. Returns null when
+   the declaration matches, else a message that the caller frees with
+   `free`. */
+char *sx_llvm_check_intrinsic(const char *name, const char *ret,
+                              const char *const *params, int count,
+                              unsigned long long *imm_mask);
+
 /* --- Lifecycle of JIT-linked C objects --- */
 
 typedef struct SxJitCLifecycle SxJitCLifecycle;

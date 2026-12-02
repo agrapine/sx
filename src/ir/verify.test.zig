@@ -319,3 +319,38 @@ test "an evaluation reaches a body under construction, and a recovery value it d
         under_construction,
     }, refused.items.items);
 }
+
+test "verifyModule reports a call whose CPU features a path to it does not prove" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const features = [_]u16{0};
+    const wide = b.beginFunction(mod.types.internString("wide"), &.{}, .void);
+    mod.getFunctionMut(wide).cpu_features = &features;
+    b.switchToBlock(b.appendBlock(mod.types.internString("entry"), &.{}));
+    b.retVoid();
+    b.finalize();
+
+    // entry: cond_br c, proven, join (the true edge proves the feature)
+    // proven: call wide; br join
+    // join: call wide; ret
+    const caller = b.beginFunction(mod.types.internString("caller"), &.{.{ .name = mod.types.internString("c"), .ty = .bool }}, .void);
+    const entry = b.appendBlock(mod.types.internString("entry"), &.{});
+    const proven = b.appendBlock(mod.types.internString("proven"), &.{});
+    const join = b.appendBlock(mod.types.internString("join"), &.{});
+    b.switchToBlock(entry);
+    var edges: inst_mod.CpuEdges = .{ .then = inst_mod.CpuSet.initEmpty(), .@"else" = inst_mod.CpuSet.initEmpty() };
+    edges.then.set(0);
+    b.condBrCpu(inst_mod.Ref.fromIndex(0), proven, &.{}, join, &.{}, edges);
+    b.switchToBlock(proven);
+    _ = b.emit(.{ .call = .{ .callee = wide, .args = &.{} } }, .void);
+    b.br(join, &.{});
+    b.switchToBlock(join);
+    _ = b.emit(.{ .call = .{ .callee = wide, .args = &.{} } }, .void);
+    b.retVoid();
+    b.finalize();
+
+    var found = verify.verifyModule(&mod, .{});
+    defer found.deinit();
+    try expectViolations(found, caller, &.{.{ .block = 2, .inst = 0, .check = .cpu_unproven }});
+}

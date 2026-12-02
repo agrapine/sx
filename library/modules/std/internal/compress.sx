@@ -13,6 +13,8 @@
 @import "modules/std/list.sx";
 @import "modules/std/compress.sx";
 @import "modules/std/encoding.sx";
+@import "modules/std/arch/x86.sx";
+@import "modules/std/arch/aarch64.sx";
 deflateContracts :: @import "modules/std/codecs/deflate_contracts.sx";
 
 private DeflatePath :: enum { fastest; portable; }
@@ -595,8 +597,27 @@ private CRC32_SLICES : [4096]u32 = .[
     0xf088c1a2, 0x5ee05033, 0x7728e4c1, 0xd9407550, 0x24b98d25, 0x8ad11cb4, 0xa319a846, 0x0d7139d7,
 ];
 
+// The CRC-32 (gzip, zlib, PNG and ZIP) of `data`, continuing `initial`. A
+// CPU with PCLMULQDQ (x86-64) or the CRC-32 instructions (AArch64) computes
+// it in hardware. `@run` and every other CPU use the table.
 crc32 :: (data: string, initial: i64 = 0) -> i64 {
-    crc := ((initial ^ 0xffffffff) & 0xffffffff).(u64);
+    state := (initial ^ 0xffffffff) & 0xffffffff;
+    rest := data;
+    if @cpu.has(.x86.pclmul) {
+        if rest.len >= 64 {
+            body := rest.len & ~15;
+            state = crc32Pclmul(state, rest[..body]);
+            rest = rest[body..];
+        }
+    } else if @cpu.has(.aarch64.crc) {
+        return (crc32Instructions(state, rest) ^ 0xffffffff) & 0xffffffff;
+    }
+    (crc32Table(state, rest) ^ 0xffffffff) & 0xffffffff
+}
+
+// `state` (the inverted CRC) extended by `data`, 16 bytes at a time.
+private crc32Table :: (state: i64, data: string) -> i64 {
+    crc := state.(u64);
     t := CRC32_SLICES[..].ptr;
     p := data.ptr;
     at := 0;
@@ -617,7 +638,79 @@ crc32 :: (data: string, initial: i64 = 0) -> i64 {
         crc = (crc >> 8) ^ t[(crc ^ p[at].(u64)) & 255].(u64);
         at += 1;
     }
-    ((crc ^ 0xffffffff) & 0xffffffff).(i64)
+    crc.(i64)
+}
+
+// The 16 bytes of `data` at `at`, as two little-endian 64-bit lanes.
+private crc32Lane :: (data: string, at: i64) -> @Vector(2, i64) {
+    return .[endian.read(i64, data[at..], .little), endian.read(i64, data[at + 8..], .little)];
+}
+
+// `x` folded forward over 128 bits by the constants `k` (x^(T+64) and
+// x^T mod P, bit-reflected), plus the next 16 bytes `y`.
+private crc32Fold :: (x: @Vector(2, i64), k: @Vector(2, i64), y: @Vector(2, i64)) -> @Vector(2, i64) @cpu.enable(.x86.pclmul) {
+    return x86.pclmulqdq(x, k, 0x00) ^ x86.pclmulqdq(x, k, 0x11) ^ y;
+}
+
+// `state` extended by `data`, whose length is a multiple of 16 and at least
+// 64: four lanes fold 64 bytes at a time, they fold into one lane, the lane
+// folds to 64 and then 32 bits, and a Barrett reduction modulo the gzip
+// polynomial gives the CRC. The constants are the bit-reflected ones of
+// Intel's "Fast CRC Computation Using PCLMULQDQ Instruction".
+private crc32Pclmul :: (state: i64, data: string) -> i64 @cpu.enable(.x86.pclmul) {
+    k1k2 : @Vector(2, i64) = .[0x0154442bd4, 0x01c6e41596];
+    k3k4 : @Vector(2, i64) = .[0x01751997d0, 0x00ccaa009e];
+    k5k0 : @Vector(2, i64) = .[0x0163cd6124, 0];
+    poly : @Vector(2, i64) = .[0x01db710641, 0x01f7011641];
+    low32 : @Vector(2, i64) = .[0xffffffff, 0xffffffff];
+    seed : @Vector(2, i64) = .[state, 0];
+    x1 := crc32Lane(data, 0) ^ seed;
+    x2 := crc32Lane(data, 16);
+    x3 := crc32Lane(data, 32);
+    x4 := crc32Lane(data, 48);
+    at := 64;
+    while at + 64 <= data.len {
+        x1 = crc32Fold(x1, k1k2, crc32Lane(data, at));
+        x2 = crc32Fold(x2, k1k2, crc32Lane(data, at + 16));
+        x3 = crc32Fold(x3, k1k2, crc32Lane(data, at + 32));
+        x4 = crc32Fold(x4, k1k2, crc32Lane(data, at + 48));
+        at += 64;
+    }
+    x1 = crc32Fold(x1, k3k4, x2);
+    x1 = crc32Fold(x1, k3k4, x3);
+    x1 = crc32Fold(x1, k3k4, x4);
+    while at + 16 <= data.len {
+        x1 = crc32Fold(x1, k3k4, crc32Lane(data, at));
+        at += 16;
+    }
+    high : @Vector(2, i64) = .[x1[1], 0];
+    x1 = x86.pclmulqdq(x1, k3k4, 0x10) ^ high;
+    shifted : @Vector(2, i64) = .[((x1[0].(u64) >> 32) | (x1[1].(u64) << 32)).(i64), (x1[1].(u64) >> 32).(i64)];
+    x1 = x86.pclmulqdq(x1 & low32, k5k0, 0x00) ^ shifted;
+    t := x86.pclmulqdq(x1 & low32, poly, 0x10) & low32;
+    x1 = x1 ^ x86.pclmulqdq(t, poly, 0x00);
+    return ((x1[0].(u64) >> 32) & 0xffffffff).(i64);
+}
+
+// `state` extended by `data` with the AArch64 CRC-32 instructions, 8 bytes
+// at a time.
+private crc32Instructions :: (state: i64, data: string) -> i64 @cpu.enable(.aarch64.crc) {
+    crc := state.(u32);
+    at := 0;
+    while at + 8 <= data.len {
+        crc = aarch64.crc32x(crc, endian.read(u64, data[at..], .little));
+        at += 8;
+    }
+    if at + 4 <= data.len {
+        crc = aarch64.crc32w(crc, endian.read(u32, data[at..], .little));
+        at += 4;
+    }
+    if at + 2 <= data.len {
+        crc = aarch64.crc32h(crc, endian.read(u16, data[at..], .little).(u32));
+        at += 2;
+    }
+    if at < data.len { crc = aarch64.crc32b(crc, data[at].(u32)); }
+    return crc.(i64);
 }
 
 // -----------------------------------------------------------------------------

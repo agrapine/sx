@@ -1,0 +1,276 @@
+// iOS-only: a fluent app on a UIKitPlatform in Metal mode that shows three
+// web pages over its layout, each a WKWebView. Two boards of 200 by 400
+// points show scaled: one by half on each axis, and one to a frame as wide
+// as the board and half as high. The board on the left is HTML from a
+// string, the one on the right a file of the bundle. Under them, a page
+// lays out at the size of its frame. The app injects a script into each
+// page before the scripts of the page, which answers each message of the
+// app. A tap on the button sends a message to each page, and the label
+// under it shows the latest answer.
+//
+// With SX_WEB_CHECK set, the app checks itself and exits: each page loads,
+// answers a message, and gives a snapshot of its colours, and each web
+// view lies over the frame and at the scale of its region. It prints
+// `web pages: ok` when all holds (tests/ios_web_pages.sh).
+//
+// Build + run:
+//   sx build --target ios-sim examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx \
+//     -o /tmp/SxWeb --bundle /tmp/SxWeb.app --bundle-id co.swipelab.sxweb
+//   codesign --force --sign - --timestamp=none /tmp/SxWeb.app
+//   xcrun simctl install booted /tmp/SxWeb.app
+//   xcrun simctl launch --terminate-running-process booted co.swipelab.sxweb
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/std/slice.sx";
+@import "modules/build.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+@import "modules/platform/apple_web.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+@framework "OpenGLES";
+
+HOST_FACE :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+STAGE_DIR :: ".sx-tmp/uikit-web";
+BUNDLE_FACE :: "assets/Arial.ttf";
+
+BOARD_HTML :: "<!doctype html><html><head><meta name='viewport' content='width=device-width'></head><body style='margin:0'><div style='height:200px;background:#e03020'></div><div style='height:200px;background:#2050e0'></div><script>sx.postMessage('left ' + window.injected);</script></body></html>";
+
+FILE_HTML :: "<!doctype html><html><head><meta name='viewport' content='width=device-width'></head><body style='margin:0'><div style='height:200px;background:#20a040'></div><div style='height:200px;background:#f0c020'></div><script>sx.postMessage('right ' + window.injected);</script></body></html>";
+
+PREVIEW_HTML :: "<!doctype html><html><head><meta name='viewport' content='width=device-width'></head><body style='margin:0;font:16px -apple-system;padding:12px'><p>A page at the size of its frame.</p><script>sx.postMessage('preview ' + window.injected);</script></body></html>";
+
+// Answers each message of the app with the message and the page's name.
+INJECTED :: "window.injected = 'injected'; window.addEventListener('message', (e) => sx.postMessage('answer to ' + e.data + ' from ' + document.title + location.protocol));";
+
+// A host without the face builds an app without one; the runtime answers
+// that with a non-zero exit.
+configure :: () {
+    opts := @buildOptions();
+    opts.addAssetDir(STAGE_DIR, "assets");
+    fs.createDirAll(STAGE_DIR) catch { return; };
+    fs.writeFile(".sx-tmp/uikit-web/board.html", FILE_HTML) catch {};
+    if (fs.exists(HOST_FACE) catch false) { fs.copyFile(HOST_FACE, ".sx-tmp/uikit-web/Arial.ttf") catch {}; }
+}
+@run configure();
+
+FONT_SIZE :: 15.0;
+BOARD :: fluent.Size{ width = 200.0, height = 400.0 };
+
+gPlat     : *UIKitPlatform = null;
+gGpu      : *MetalGPU      = null;
+gRenderer : *UIRenderer    = null;
+gGlyphs   : *GlyphCache    = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gPages    : [3]*AppleWebPage = ---;
+gLatest   : string = "";
+gSent     : i64 = 0;
+gCheck    : ?*WebCheck = null;
+
+build :: () -> fluent.View {
+    insets := context.fluentSafeInsets;
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = fluent.palette().background };
+        fluent.place(fluent.vstack(12.0) {
+            fluent.Label{ text = "Boards", fontSize = 28.0 };
+            fluent.hstack(12.0) {
+                fluent.place(fluent.webView(gPages[0].(fluent.WebPage), BOARD), fluent.Mod{ width = 100.0, height = 200.0 });
+                fluent.place(fluent.webView(gPages[1].(fluent.WebPage), BOARD), fluent.Mod{ width = 200.0, height = 200.0 });
+            };
+            fluent.place(fluent.webView(gPages[2].(fluent.WebPage)), fluent.Mod{ height = 80.0 });
+            fluent.tappable(fluent.Button{ label = "Send a message" }, onTap = || { send(); }, says = .button("Send a message"));
+            fluent.Label{ text = gLatest };
+        }, fluent.Mod{ padding = fluent.EdgeInsets{ top = insets.top + 16.0, left = 16.0, bottom = 16.0, right = 16.0 } });
+    };
+    v
+}
+
+send :: () {
+    gSent += 1;
+    for p in gPages { p.(fluent.WebPage).post(format("message {}", gSent)); }
+}
+
+// What the self-check waits for, step by step.
+WebCheckStep :: enum {
+    load;
+    answer;
+    snapshot;
+}
+
+WebCheck :: struct {
+    step: WebCheckStep = .load;
+    frames: i64 = 0;
+    answers: i64 = 0;
+    failed: bool = false;
+}
+
+// The colours of the two halves of each board, as its HTML sets them.
+SNAPSHOT_COLOURS : [4]string : .["224 48 32", "32 80 224", "32 160 64", "240 192 32"];
+
+// The colour of the pixel of `b` at `fx`, `fy` of its width and height.
+colour :: (b: *fluent.Bitmap, fx: f32, fy: f32) -> string {
+    x := (b.width.(f32) * fx).(i64);
+    y := (b.height.(f32) * fy).(i64);
+    at := (y * b.width + x) * 4;
+    format("{} {} {}", b.pixels[at], b.pixels[at + 1], b.pixels[at + 2])
+}
+
+near :: (a: f64, b: f64) -> bool => math.abs(a - b) < 0.5;
+
+// Each web view lies over the frame of its region, in the view's points.
+checkPlaces :: (c: *WebCheck) {
+    view := gPlat.glView ?? return;
+    for r in gRoot.snapshot.webList {
+        web := r.page.hostView().(*UIView);
+        at := view.convertRect_fromView(web.bounds(), web);
+        held := near(at.origin.x, r.frame.origin.x.(f64)) and near(at.origin.y, r.frame.origin.y.(f64)) and near(at.size.width, r.frame.size.width.(f64)) and near(at.size.height, r.frame.size.height.(f64));
+        print("a page at {} {} size {} {}, scaled {} {}: {}\n", r.frame.origin.x, r.frame.origin.y, r.frame.size.width, r.frame.size.height, r.scaleX(), r.scaleY(), if held then "placed" else "misplaced");
+        if !held { c.failed = true; }
+    }
+}
+
+// One step of the self-check at each frame; exits once it is done.
+runCheck :: (c: *WebCheck) {
+    c.frames += 1;
+    if c.frames > 1200 {
+        print("web pages: timed out at {}\n", c.step);
+        process.exit(1);
+    }
+    for p in gPages {
+        for m in p.(fluent.WebPage).received() {
+            print("received: {}\n", m);
+            if slice.startsWith(m, "answer") { c.answers += 1; }
+        }
+    }
+    match c.step {
+        case .load: {
+            for p in gPages {
+                if p.(fluent.WebPage).webState().phase != .ready { return; }
+            }
+            checkPlaces(c);
+            send();
+            c.step = .answer;
+        }
+        case .answer: {
+            if c.answers < 3 { return; }
+            for p in gPages { p.(fluent.WebPage).takeSnapshot(); }
+            c.step = .snapshot;
+        }
+        case .snapshot: {
+            for p in gPages {
+                if p.(fluent.WebPage).webState().snapshotting { return; }
+            }
+            for k in 0..2 {
+                b := gPages[k].(fluent.WebPage).snapshot() ?? {
+                    print("no snapshot\n");
+                    process.exit(1);
+                };
+                top := colour(b, 0.5, 0.25);
+                bottom := colour(b, 0.5, 0.75);
+                print("snapshot of board {}: {} over {}, {} pixels for each point\n", k, top, bottom, b.width / 200);
+                if top != SNAPSHOT_COLOURS[k * 2] or bottom != SNAPSHOT_COLOURS[k * 2 + 1] or b.width * 2 != b.height { c.failed = true; }
+            }
+            print("web pages: {}\n", if c.failed then "failed" else "ok");
+            process.exit(if c.failed then 1 else 0);
+        }
+    }
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+
+    // The layer is created during the scene connect, which fires after
+    // main() has returned into UIApplicationMain.
+    if gGpu.layer == null {
+        glLayer := gPlat.glLayer;
+        if glLayer == null { return; }
+        if !gGpu.init(glLayer, gPlat.pixelW, gPlat.pixelH) { return; }
+        gGlyphs.setDpiScale(fc.dpiScale);
+        gRenderer.dpiScale = fc.dpiScale;
+    }
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    for e in gPlat.pollEvents() {
+        match e {
+            case .input: |ie| { gRoot.queue.push(ie); }
+            case .appearance: |appearance| { gRoot.appearance = appearance; }
+            else: {}
+        }
+    }
+    if gPlat.inBackground { return; }
+
+    if gCheck == null {
+        for p in gPages {
+            for m in p.(fluent.WebPage).received() { gLatest = context.allocator.clone(m); }
+        }
+    }
+
+    backdrop := fluent.Theme{}.of(gRoot.appearance).background;
+    bg : ClearColor = .{ r = backdrop.rf(), g = backdrop.gf(), b = backdrop.bf(), a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame(time.monoNs());
+    }
+    gPlat.placeWebPages(gRoot.snapshot.webList.items);
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId());
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+
+    if c := gCheck { runCheck(c); }
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    plat := mem.make(context.allocator, UIKitPlatform{ gpuMode = .metal });
+    if !plat.init("Sx Web", 0, 0) { return 1; }
+    gPlat = plat;
+    if process.env("SX_WEB_CHECK") != null { gCheck = mem.make(context.allocator, WebCheck{}); }
+
+    // `init` turned the working directory to the bundle, which holds the
+    // files under `assets`.
+    for k in 0..3 { gPages[k] = AppleWebPage.open(BOARD, INJECTED); }
+    gPages[0].(fluent.WebPage).loadHtml(BOARD_HTML);
+    if !gPages[1].(fluent.WebPage).loadUrl("assets/board.html") { return 1; }
+    gPages[2].(fluent.WebPage).loadHtml(PREVIEW_HTML);
+
+    gGpu = mem.make(context.allocator, MetalGPU{});
+    if !gGpu.init(null, 0, 0) { return 1; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu.(GPU);
+    gRenderer.init();
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu.(GPU);
+    gGlyphs.init();
+    if !gGlyphs.addFace(BUNDLE_FACE, "Arial") { return 1; }
+    fluent.setGlobalFont(gGlyphs);
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    uikitAppRun(plat, frame);
+    for p in gPages { p.close(); }
+    plat.shutdown();
+    0
+}

@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
 const contracts = @import("../../contracts.zig");
@@ -166,6 +167,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // Create the monomorphized function
     const name_id = self.module.types.internString(owned_name);
     const func_id = self.builder.beginFunction(name_id, params.items, ret_ty);
+    lower_cpu.applyFnDeclAttrs(self, fd, func_id);
     self.function_instances.put(instances.ownKey(self.alloc, key), func_id) catch @panic("out of memory");
     self.builder.currentFunc().source_file = self.current_source_file;
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
@@ -273,7 +275,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
-        self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+        if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
         if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
         self.builder.finalize();
     }

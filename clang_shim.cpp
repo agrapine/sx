@@ -16,6 +16,9 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -235,7 +238,118 @@ static std::string cpuFlag(const clang::driver::Driver &drv,
         contains_error);
     llvm::Triple triple(llvm::Triple::normalize(
         parsed.getLastArgValue(clang::options::OPT_target, drv.getTargetTriple())));
-    return (triple.isX86() ? "-march=" : "-mcpu=") + std::string(cpu);
+    if (!triple.isX86()) return "-mcpu=" + std::string(cpu);
+    // `-march=generic` is no x86 architecture: the baseline is `x86-64`.
+    if (std::strcmp(cpu, "generic") == 0) return "-march=x86-64";
+    return "-march=" + std::string(cpu);
+}
+
+/// The MC subtarget of `triple` (null: the default triple), `cpu` and
+/// `features`, or nullptr when LLVM has no target for the triple.
+static std::unique_ptr<llvm::MCSubtargetInfo>
+subtargetInfo(const char *triple, const char *cpu, const char *features)
+{
+    llvm::InitializeAllTargetInfos();
+    llvm::InitializeAllTargetMCs();
+    const std::string normalized = llvm::Triple::normalize(
+        triple ? std::string(triple) : llvm::sys::getDefaultTargetTriple());
+    const llvm::Triple tt(normalized);
+    std::string err;
+    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(tt, err);
+    if (!target) return nullptr;
+    return std::unique_ptr<llvm::MCSubtargetInfo>(
+        target->createMCSubtargetInfo(tt, cpu ? cpu : "", features ? features : ""));
+}
+
+extern "C" int sx_llvm_cpu_is_valid(const char *triple, const char *cpu)
+{
+    auto sti = subtargetInfo(triple, "", "");
+    return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
+}
+
+extern "C" int sx_llvm_subtarget_has_features(const char *triple, const char *cpu,
+                                              const char *features, const char *const *names,
+                                              int count, SxFeatureState *out)
+{
+    auto sti = subtargetInfo(triple, cpu, features);
+    if (!sti) return 0;
+    const auto all = sti->getAllProcessorFeatures();
+    for (int i = 0; i < count; i++) {
+        bool known = false;
+        for (const llvm::SubtargetFeatureKV &kv : all)
+            if (std::strcmp(kv.Key, names[i]) == 0) known = true;
+        out[i] = !known                                             ? SX_FEATURE_UNKNOWN
+                 : sti->checkFeatures("+" + std::string(names[i])) ? SX_FEATURE_ENABLED
+                                                                   : SX_FEATURE_DISABLED;
+    }
+    return 1;
+}
+
+/// The LLVM type of a descriptor of `sx_llvm_check_intrinsic`, or nullptr.
+static llvm::Type *descriptorType(llvm::LLVMContext &ctx, llvm::StringRef d)
+{
+    if (d == "void") return llvm::Type::getVoidTy(ctx);
+    if (d == "ptr") return llvm::PointerType::get(ctx, 0);
+    if (d == "f32") return llvm::Type::getFloatTy(ctx);
+    if (d == "f64") return llvm::Type::getDoubleTy(ctx);
+    if (d.consume_front("i")) {
+        unsigned bits = 0;
+        if (d.getAsInteger(10, bits) || bits == 0) return nullptr;
+        return llvm::IntegerType::get(ctx, bits);
+    }
+    if (d.consume_front("v")) {
+        size_t digits = 0;
+        while (digits < d.size() && d[digits] >= '0' && d[digits] <= '9') digits++;
+        unsigned lanes = 0;
+        if (digits == 0 || d.take_front(digits).getAsInteger(10, lanes) || lanes == 0) return nullptr;
+        llvm::Type *elem = descriptorType(ctx, d.drop_front(digits));
+        if (!elem || elem->isVoidTy() || elem->isVectorTy()) return nullptr;
+        return llvm::FixedVectorType::get(elem, lanes);
+    }
+    return nullptr;
+}
+
+static char *dupMessage(const std::string &msg)
+{
+    return strdup(msg.c_str());
+}
+
+static std::string printType(llvm::Type *ty)
+{
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    ty->print(os);
+    return out;
+}
+
+extern "C" char *sx_llvm_check_intrinsic(const char *name, const char *ret,
+                                         const char *const *params, int count,
+                                         unsigned long long *imm_mask)
+{
+    *imm_mask = 0;
+    llvm::LLVMContext ctx;
+    const llvm::Intrinsic::ID id = llvm::Intrinsic::lookupIntrinsicID(name);
+    if (id == llvm::Intrinsic::not_intrinsic)
+        return dupMessage("LLVM has no intrinsic '" + std::string(name) + "'");
+    if (llvm::Intrinsic::isOverloaded(id))
+        return dupMessage("'" + std::string(name) + "' is an overloaded LLVM intrinsic; '@intrinsic' binds an intrinsic of one signature");
+    if (llvm::Intrinsic::getName(id) != name)
+        return dupMessage("LLVM names this intrinsic '" + llvm::Intrinsic::getName(id).str() + "'");
+    llvm::FunctionType *want = llvm::Intrinsic::getType(ctx, id);
+    llvm::Type *ret_ty = descriptorType(ctx, ret);
+    std::vector<llvm::Type *> param_tys;
+    bool known = ret_ty != nullptr;
+    for (int i = 0; i < count && known; i++) {
+        llvm::Type *t = descriptorType(ctx, params[i]);
+        if (!t) known = false;
+        param_tys.push_back(t);
+    }
+    if (!known || want != llvm::FunctionType::get(ret_ty, param_tys, false))
+        return dupMessage("'" + std::string(name) + "' has the LLVM signature '" + printType(want) + "'");
+    const llvm::AttributeList attrs = llvm::Intrinsic::getAttributes(ctx, id, want);
+    for (int i = 0; i < count && i < 64; i++)
+        if (attrs.hasParamAttr(i, llvm::Attribute::ImmArg)) *imm_mask |= 1ull << i;
+    return nullptr;
 }
 
 /// Runs the clang driver over `filename` with `-c`, the user args and

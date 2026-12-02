@@ -1816,3 +1816,151 @@ test "integer predicates expand late types into reachable exact-width reads" {
     try std.testing.expect(std.mem.indexOf(u8, text, "sext i40") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "zext i40") != null);
 }
+
+fn cpuFeatureIndex(arch: @import("../cpu_features.zig").Arch, name: []const u8) u16 {
+    const cpu_features = @import("../cpu_features.zig");
+    for (cpu_features.features, 0..) |f, i| {
+        if (f.arch == arch and std.mem.eql(u8, f.llvm_name, name)) return @intCast(i);
+    }
+    unreachable;
+}
+
+test "a @cpu.enable function carries the target's features and then each of its own" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "fold"), &.{}, .void);
+    const features = [_]u16{ cpuFeatureIndex(.x86, "pclmul"), cpuFeatureIndex(.x86, "sse4.1") };
+    module.getFunctionMut(fid).cpu_features = &features;
+    const entry = b.appendBlock(str(&module, "entry"), &.{});
+    b.switchToBlock(entry);
+    b.retVoid();
+    b.finalize();
+
+    var emitter = LLVMEmitter.init(alloc, &module, "test_target_features", .{ .triple = "x86_64-linux-gnu", .features = "+avx" });
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const ir_str = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "\"target-features\"=\"+avx,+pclmul,+sse4.1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "\"target-cpu\"") == null);
+
+    var plain = Module.init(alloc);
+    defer plain.deinit();
+    var pb = Builder.init(&plain);
+    const pfid = pb.beginFunction(str(&plain, "fold"), &.{}, .void);
+    plain.getFunctionMut(pfid).cpu_features = &features;
+    pb.switchToBlock(pb.appendBlock(str(&plain, "entry"), &.{}));
+    pb.retVoid();
+    pb.finalize();
+    var plain_emitter = LLVMEmitter.init(alloc, &plain, "test_target_features_plain", .{ .triple = "x86_64-linux-gnu" });
+    defer plain_emitter.deinit();
+    plain_emitter.emit();
+    try std.testing.expect(std.mem.indexOf(u8, plain_emitter.dumpToString(), "\"target-features\"=\"+pclmul,+sse4.1\"") != null);
+}
+
+test "@cpu.has folds a baseline feature to true and a feature of another architecture to false" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "probe"), &.{}, .bool);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const sse2 = [_]u16{cpuFeatureIndex(.x86, "sse2")};
+    const crc = [_]u16{cpuFeatureIndex(.aarch64, "crc")};
+    const pclmul = [_]u16{cpuFeatureIndex(.x86, "pclmul")};
+    const has_sse2 = b.emit(.{ .cpu_has = .{ .features = &sse2 } }, .bool);
+    const has_crc = b.emit(.{ .cpu_has = .{ .features = &crc } }, .bool);
+    const has_pclmul = b.emit(.{ .cpu_has = .{ .features = &pclmul } }, .bool);
+    const both = b.emit(.{ .bool_and = .{ .lhs = has_sse2, .rhs = has_crc } }, .bool);
+    const all = b.emit(.{ .bool_or = .{ .lhs = both, .rhs = has_pclmul } }, .bool);
+    b.ret(all, .bool);
+    b.finalize();
+
+    var emitter = LLVMEmitter.init(alloc, &module, "test_cpu_has", .{ .triple = "x86_64-linux-gnu" });
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const ir_str = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "@__sx_cpu_features = internal global i64 0, align 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "load atomic i64, ptr @__sx_cpu_features monotonic, align 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir_str, "define internal i64 @__sx_cpu_probe() #") != null);
+}
+
+fn wideVectorIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const vec = module.types.vectorOf(.i32, 8);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "wide"), &.{.{ .name = str(&module, "a"), .ty = vec }}, vec);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    b.ret(Ref.fromIndex(0), vec);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_wide_vector", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "the default ABI passes a vector wider than the baseline's vector registers by address on x86-64" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { config: @import("../target.zig").TargetConfig, signature: []const u8 }{
+        .{ .config = .{ .triple = "x86_64-linux-gnu" }, .signature = "@sx.wide(ptr sret(<8 x i32>) %0, ptr %1)" },
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3" }, .signature = "<8 x i32> @sx.wide(<8 x i32> %0)" },
+        .{ .config = .{ .triple = "aarch64-linux-gnu" }, .signature = "<8 x i32> @sx.wide(<8 x i32> %0)" },
+    };
+    for (cases) |case| {
+        const text = try wideVectorIr(alloc, case.config);
+        defer alloc.free(text);
+        if (std.mem.indexOf(u8, text, case.signature) == null) std.debug.print("expected '{s}' in:\n{s}\n", .{ case.signature, text });
+        try std.testing.expect(std.mem.indexOf(u8, text, case.signature) != null);
+    }
+}
+
+fn wideIntrinsicIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const words = module.types.vectorOf(.i16, 16);
+    const sums = module.types.vectorOf(.i32, 8);
+    const params = [_]Function.Param{
+        .{ .name = str(&module, "a"), .ty = words },
+        .{ .name = str(&module, "b"), .ty = words },
+    };
+    const avx2 = [_]u16{cpuFeatureIndex(.x86, "avx2")};
+    var declaration = Function.init(str(&module, "pmaddwd256"), &params, sums);
+    declaration.llvm_intrinsic = str(&module, "llvm.x86.avx2.pmadd.wd");
+    declaration.cpu_features = &avx2;
+    const intrinsic = module.addFunction(declaration);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "madd"), &params, sums);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const result = b.emit(.{ .call_llvm_intrinsic = .{
+        .callee = intrinsic,
+        .args = &.{ Ref.fromIndex(0), Ref.fromIndex(1) },
+    } }, sums);
+    b.ret(result, sums);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_wide_intrinsic", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "an intrinsic wrapper takes and gives a vector wider than the baseline's vector registers by address on x86-64" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { config: @import("../target.zig").TargetConfig, wrapper: []const u8 }{
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, .wrapper = "define internal void @__sx_intrinsic.llvm.x86.avx2.pmadd.wd(ptr %0, ptr %1, ptr %2)" },
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3" }, .wrapper = "define internal <8 x i32> @__sx_intrinsic.llvm.x86.avx2.pmadd.wd(<16 x i16> %0, <16 x i16> %1)" },
+    };
+    for (cases) |case| {
+        const text = try wideIntrinsicIr(alloc, case.config);
+        defer alloc.free(text);
+        if (std.mem.indexOf(u8, text, case.wrapper) == null) std.debug.print("expected '{s}' in:\n{s}\n", .{ case.wrapper, text });
+        try std.testing.expect(std.mem.indexOf(u8, text, case.wrapper) != null);
+    }
+}

@@ -1587,9 +1587,106 @@ pub const Ops = struct {
         }
     }
 
+    /// A call of the LLVM intrinsic `name` through an internal wrapper whose
+    /// `"target-features"` enable `requires`: a caller proven by `@cpu.has`
+    /// alone has none of them. Argument `i` with bit `i` of `imm_mask` is an
+    /// immediate, a constant inside the wrapper. An operand or a result that
+    /// holds a vector wider than `baseline_vector_bytes` crosses the call in
+    /// memory, because the wrapper's vector registers are not the caller's.
+    pub fn emitLlvmIntrinsic(self: Ops, name: []const u8, args: []const Ref, requires: []const u16, imm_mask: u64) void {
+        const e = self.e;
+        const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+        const fn_ty = c.LLVMIntrinsicGetType(e.context, id, null, 0);
+        const ret_ty = c.LLVMGetReturnType(fn_ty);
+        const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
+        const wide_ret = !is_void and e.llvmHoldsWideVector(ret_ty);
+        const values = e.alloc.alloc(c.LLVMValueRef, args.len) catch unreachable;
+        defer e.alloc.free(values);
+        for (args, values) |arg, *v| v.* = e.resolveRef(arg);
+
+        var wrapper_name: std.ArrayList(u8) = .empty;
+        defer wrapper_name.deinit(e.alloc);
+        wrapper_name.print(e.alloc, "__sx_intrinsic.{s}", .{name}) catch unreachable;
+        var passed: std.ArrayList(c.LLVMValueRef) = .empty;
+        defer passed.deinit(e.alloc);
+        var passed_tys: std.ArrayList(c.LLVMTypeRef) = .empty;
+        defer passed_tys.deinit(e.alloc);
+        const out_slot: ?c.LLVMValueRef = if (wide_ret) e.buildEntryAlloca(ret_ty, "mem") else null;
+        if (out_slot) |slot| {
+            passed.append(e.alloc, slot) catch unreachable;
+            passed_tys.append(e.alloc, e.cached_ptr) catch unreachable;
+        }
+        for (values, 0..) |v, i| {
+            if (imm_mask >> @intCast(i) & 1 == 1) {
+                wrapper_name.print(e.alloc, ".{d}_{d}", .{ i, c.LLVMConstIntGetZExtValue(v) }) catch unreachable;
+            } else if (e.llvmHoldsWideVector(c.LLVMTypeOf(v))) {
+                const slot = e.buildEntryAlloca(c.LLVMTypeOf(v), "mem");
+                _ = c.LLVMBuildStore(e.builder, v, slot);
+                passed.append(e.alloc, slot) catch unreachable;
+                passed_tys.append(e.alloc, e.cached_ptr) catch unreachable;
+            } else {
+                passed.append(e.alloc, v) catch unreachable;
+                passed_tys.append(e.alloc, c.LLVMTypeOf(v)) catch unreachable;
+            }
+        }
+        wrapper_name.append(e.alloc, 0) catch unreachable;
+        const wrapper_ret = if (wide_ret) c.LLVMVoidTypeInContext(e.context) else ret_ty;
+        const wrapper_ty = c.LLVMFunctionType(wrapper_ret, passed_tys.items.ptr, @intCast(passed_tys.items.len), 0);
+        const wrapper_z: [*:0]const u8 = @ptrCast(wrapper_name.items.ptr);
+        const wrapper = c.LLVMGetNamedFunction(e.llvm_module, wrapper_z) orelse blk: {
+            const w = c.LLVMAddFunction(e.llvm_module, wrapper_z, wrapper_ty);
+            c.LLVMSetLinkage(w, c.LLVMInternalLinkage);
+            const fn_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
+            const nounwind = c.LLVMGetEnumAttributeKindForName("nounwind", 8);
+            c.LLVMAddAttributeAtIndex(w, fn_attr, c.LLVMCreateEnumAttribute(e.context, nounwind, 0));
+            if (requires.len > 0) {
+                const features = e.enabledTargetFeatures(requires);
+                defer e.alloc.free(features);
+                const key = "target-features";
+                c.LLVMAddAttributeAtIndex(w, fn_attr, c.LLVMCreateStringAttribute(e.context, key.ptr, key.len, features.ptr, @intCast(features.len)));
+            }
+            const saved_block = c.LLVMGetInsertBlock(e.builder);
+            defer c.LLVMPositionBuilderAtEnd(e.builder, saved_block);
+            const entry = c.LLVMAppendBasicBlockInContext(e.context, w, "entry");
+            c.LLVMPositionBuilderAtEnd(e.builder, entry);
+            const inner = e.alloc.alloc(c.LLVMValueRef, values.len) catch unreachable;
+            defer e.alloc.free(inner);
+            var next: c_uint = if (wide_ret) 1 else 0;
+            for (values, inner, 0..) |v, *slot, i| {
+                if (imm_mask >> @intCast(i) & 1 == 1) {
+                    slot.* = v;
+                    continue;
+                }
+                const param = c.LLVMGetParam(w, next);
+                next += 1;
+                const ty = c.LLVMTypeOf(v);
+                slot.* = if (e.llvmHoldsWideVector(ty)) c.LLVMBuildLoad2(e.builder, ty, param, "") else param;
+            }
+            const decl = c.LLVMGetIntrinsicDeclaration(e.llvm_module, id, null, 0);
+            const result = c.LLVMBuildCall2(e.builder, fn_ty, decl, inner.ptr, @intCast(inner.len), "");
+            if (wide_ret) {
+                _ = c.LLVMBuildStore(e.builder, result, c.LLVMGetParam(w, 0));
+                _ = c.LLVMBuildRetVoid(e.builder);
+            } else if (is_void) {
+                _ = c.LLVMBuildRetVoid(e.builder);
+            } else {
+                _ = c.LLVMBuildRet(e.builder, result);
+            }
+            break :blk w;
+        };
+        const call = c.LLVMBuildCall2(e.builder, wrapper_ty, wrapper, passed.items.ptr, @intCast(passed.items.len), if (is_void or wide_ret) "" else "intrinsic");
+        e.mapRef(if (out_slot) |slot| c.LLVMBuildLoad2(e.builder, ret_ty, slot, "intrinsic") else call);
+    }
+
+    pub fn emitCallLlvmIntrinsic(self: Ops, call_op: ir_inst.CallLlvmIntrinsic) void {
+        const callee = &self.e.ir_mod.functions.items[call_op.callee.index()];
+        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(callee.llvm_intrinsic.?), call_op.args, callee.cpu_features, callee.llvm_imm_mask);
+    }
+
     pub fn emitCall(self: Ops, instruction: *const Inst, call_op: Call) void {
         // Evaluate comptime functions at compile time
         const callee_func = &self.e.ir_mod.functions.items[call_op.callee.index()];
+        if (callee_func.llvm_intrinsic) |name| return self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(name), call_op.args, callee_func.cpu_features, callee_func.llvm_imm_mask);
 
         // Welded `compiler`-library functions are comptime-only — they have no
         // runtime symbol (the comptime interp dispatches them to a Zig handler).
@@ -1727,6 +1824,10 @@ pub const Ops = struct {
                         continue;
                     }
                 };
+                if (!callee_needs_c_abi) if (param_tys[j - sret_off]) |ir_ty| {
+                    args[j] = self.e.defaultArg(args[j], ir_ty, param_types[j]);
+                    continue;
+                };
                 args[j] = self.e.coerceArg(args[j], param_types[j]);
             }
         }
@@ -1823,7 +1924,7 @@ pub const Ops = struct {
         // Mirror the callee declaration's hidden out-pointer at arg 0.
         const ret_ir = ir_ret orelse instruction.ty;
         const uses_sret = (fp_is_c_abi and ir_ret != null and self.e.needsByval(ir_ret.?, raw_ret_ty, false)) or
-            (!fp_is_c_abi and self.e.isMemoryResident(ret_ir));
+            (!fp_is_c_abi and self.e.returnsThroughSret(ret_ir, false, false));
         const sret_off: usize = if (uses_sret) 1 else 0;
 
         // An argument of a `void` param passes nothing. `passed_at[j]` is the
@@ -1895,7 +1996,7 @@ pub const Ops = struct {
                         // i64); the indirect call type must match it.
                         const llvm_pty = self.e.abiCoerceDefaultParamType(fp[fp_idx], raw_struct);
                         param_tys[j] = llvm_pty;
-                        args[j] = self.e.coerceArg(args[j], llvm_pty);
+                        args[j] = self.e.defaultArg(args[j], fp[fp_idx], llvm_pty);
                     }
                 } else {
                     param_tys[j] = c.LLVMTypeOf(args[j]);
@@ -2495,7 +2596,7 @@ pub const Ops = struct {
             passed_at[user_args_count] = i;
             user_args_count += 1;
         }
-        const uses_sret = self.e.isMemoryResident(instruction.ty);
+        const uses_sret = self.e.returnsThroughSret(instruction.ty, false, false);
         const ctx_slots: usize = (if (has_ctx) @as(usize, 1) else 0) + (if (uses_sret) @as(usize, 1) else 0);
         const total_args = ctx_slots + 1 + user_args_count; // [sret?] + [ctx?] + env + user_args
 
@@ -2528,7 +2629,7 @@ pub const Ops = struct {
                     // the indirect call type must match it.
                     const llvm_pty = self.e.abiCoerceDefaultParamType(pty, self.e.toLLVMType(pty));
                     param_tys[ctx_slots + 1 + j] = llvm_pty;
-                    args[ctx_slots + 1 + j] = self.e.coerceArg(args[ctx_slots + 1 + j], llvm_pty);
+                    args[ctx_slots + 1 + j] = self.e.defaultArg(args[ctx_slots + 1 + j], pty, llvm_pty);
                 } else {
                     param_tys[ctx_slots + 1 + j] = c.LLVMTypeOf(args[ctx_slots + 1 + j]);
                 }
@@ -2544,7 +2645,7 @@ pub const Ops = struct {
         const result = c.LLVMBuildCall2(self.e.builder, fn_ty, fn_ptr, args.ptr, @intCast(total_args), if (is_void or uses_sret) "" else "ccall");
         if (uses_sret) {
             self.e.markSretArg(result, self.e.toLLVMType(instruction.ty));
-            self.e.mapRef(sret_slot);
+            self.e.mapRef(self.e.residentPart(sret_slot, instruction.ty));
         } else if (!is_void) {
             self.e.mapRef(result);
         } else {

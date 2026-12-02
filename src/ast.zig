@@ -109,6 +109,9 @@ pub const Node = struct {
         default_value: void,
         inferred_type: void,
         intrinsic_expr: void,
+        /// `@cpu.has(.x86.pclmul, …)`: true when the running CPU has every
+        /// feature of the set.
+        cpu_has: CpuFeatureSet,
         library_decl: LibraryDecl,
         framework_decl: FrameworkDecl,
         function_type_expr: FunctionTypeExpr,
@@ -225,6 +228,22 @@ pub const FnDecl = struct {
     /// True for a compiler-synthesized `@test("...") { ... }` body function.
     /// Suppresses empty-inferred-error warnings on tests that raise nothing.
     is_test_body: bool = false,
+    /// `@intrinsic("llvm.…")`: the bodyless declaration binds this LLVM
+    /// intrinsic. Its calls lower to `.call_llvm_intrinsic`.
+    llvm_intrinsic: ?[]const u8 = null,
+    llvm_intrinsic_span: Span = .{ .start = 0, .end = 0 },
+    /// `@cpu.require(…)`: the CPU features a call of the `@intrinsic` needs.
+    cpu_require: ?CpuFeatureSet = null,
+    /// `@cpu.enable(…)`: the CPU features the body may use. A call or a
+    /// reference of the function needs them.
+    cpu_enable: ?CpuFeatureSet = null,
+};
+
+/// The features of one `@cpu.require`, `@cpu.enable` or `@cpu.has`, all of
+/// one architecture: indices into `cpu_features.features`.
+pub const CpuFeatureSet = struct {
+    features: []const u16,
+    span: Span,
 };
 
 pub const TestStage = enum(u8) {
