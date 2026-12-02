@@ -666,14 +666,18 @@ private CRC32_SLICES : [4096]u32 = .[
 ];
 
 // The CRC-32 (gzip, zlib, PNG and ZIP) of `data`, continuing `initial`. A
-// CPU with PCLMULQDQ (x86-64) or the CRC-32 instructions (AArch64) computes
-// it in hardware. `@run` and every other CPU use the table.
+// CPU with PCLMULQDQ, or VPCLMULQDQ and AVX2 (x86-64), or the CRC-32
+// instructions (AArch64) computes it in hardware. `@run` and every other
+// CPU use the table.
 crc32 :: (data: string, initial: i64 = 0) -> i64 {
     state := (initial ^ 0xffffffff) & 0xffffffff;
     rest := data;
     if @cpu.has(.x86.pclmul) {
-        if rest.len >= 64 {
-            body := rest.len & ~15;
+        body := rest.len & ~15;
+        if @cpu.has(.x86.vpclmulqdq) and @cpu.has(.x86.avx2) and rest.len >= 256 {
+            state = crc32Vpclmul(state, rest[..body]);
+            rest = rest[body..];
+        } else if rest.len >= 64 {
             state = crc32Pclmul(state, rest[..body]);
             rest = rest[body..];
         }
@@ -709,9 +713,10 @@ private crc32Table :: (state: i64, data: string) -> i64 {
     crc.(i64)
 }
 
-// The 16 bytes of `data` at `at`, as two little-endian 64-bit lanes.
+// The 16 bytes of `data` at `at`, as two 64-bit lanes. The path runs on
+// x86-64, which is little endian.
 private crc32Lane :: (data: string, at: i64) -> @Vector(2, i64) {
-    return .[endian.read(i64, data[at..], .little), endian.read(i64, data[at + 8..], .little)];
+    return simd.load(@Vector(2, i64), *data.ptr[at]);
 }
 
 // `x` folded forward over 128 bits by the constants `k` (x^(T+64) and
@@ -728,9 +733,6 @@ private crc32Fold :: (x: @Vector(2, i64), k: @Vector(2, i64), y: @Vector(2, i64)
 private crc32Pclmul :: (state: i64, data: string) -> i64 @cpu.enable(.x86.pclmul) {
     k1k2 : @Vector(2, i64) = .[0x0154442bd4, 0x01c6e41596];
     k3k4 : @Vector(2, i64) = .[0x01751997d0, 0x00ccaa009e];
-    k5k0 : @Vector(2, i64) = .[0x0163cd6124, 0];
-    poly : @Vector(2, i64) = .[0x01db710641, 0x01f7011641];
-    low32 : @Vector(2, i64) = .[0xffffffff, 0xffffffff];
     seed : @Vector(2, i64) = .[state, 0];
     x1 := crc32Lane(data, 0) ^ seed;
     x2 := crc32Lane(data, 16);
@@ -747,6 +749,18 @@ private crc32Pclmul :: (state: i64, data: string) -> i64 @cpu.enable(.x86.pclmul
     x1 = crc32Fold(x1, k3k4, x2);
     x1 = crc32Fold(x1, k3k4, x3);
     x1 = crc32Fold(x1, k3k4, x4);
+    return crc32Reduce(x1, data, at);
+}
+
+// The CRC of the lane `x1` of the bytes before `at`, extended by the
+// 16-byte lanes of `data` from `at` on.
+private crc32Reduce :: (lane: @Vector(2, i64), data: string, start: i64) -> i64 @cpu.enable(.x86.pclmul) {
+    k3k4 : @Vector(2, i64) = .[0x01751997d0, 0x00ccaa009e];
+    k5k0 : @Vector(2, i64) = .[0x0163cd6124, 0];
+    poly : @Vector(2, i64) = .[0x01db710641, 0x01f7011641];
+    low32 : @Vector(2, i64) = .[0xffffffff, 0xffffffff];
+    x1 := lane;
+    at := start;
     while at + 16 <= data.len {
         x1 = crc32Fold(x1, k3k4, crc32Lane(data, at));
         at += 16;
@@ -758,6 +772,38 @@ private crc32Pclmul :: (state: i64, data: string) -> i64 @cpu.enable(.x86.pclmul
     t := x86.pclmulqdq(x1 & low32, poly, 0x10) & low32;
     x1 = x1 ^ x86.pclmulqdq(t, poly, 0x00);
     return ((x1[0].(u64) >> 32) & 0xffffffff).(i64);
+}
+
+// `state` extended by `data`, whose length is a multiple of 16 and at least
+// 256: four 256-bit lanes fold 128 bytes at a time with VPCLMULQDQ, they
+// fold into one by 256 bits, its two halves fold into one 128-bit lane,
+// and `crc32Reduce` ends it. The constants are x^(D+32) and x^(D-32)
+// modulo the gzip polynomial, bit-reflected and shifted by one, for a fold
+// of D = 1024 and D = 256 bits.
+private crc32Vpclmul :: (state: i64, data: string) -> i64 @cpu.enable(.x86.vpclmulqdq, .x86.avx2, .x86.pclmul) {
+    k1024 : @Vector(4, i64) = .[0x01e88ef372, 0x014a7fe880, 0x01e88ef372, 0x014a7fe880];
+    k256 : @Vector(4, i64) = .[0x00f1da05aa, 0x015a546366, 0x00f1da05aa, 0x015a546366];
+    k3k4 : @Vector(2, i64) = .[0x01751997d0, 0x00ccaa009e];
+    seed : @Vector(4, i64) = .[state, 0, 0, 0];
+    p := data.ptr;
+    y0 := simd.load(@Vector(4, i64), *p[0]) ^ seed;
+    y1 := simd.load(@Vector(4, i64), *p[32]);
+    y2 := simd.load(@Vector(4, i64), *p[64]);
+    y3 := simd.load(@Vector(4, i64), *p[96]);
+    at := 128;
+    while at + 128 <= data.len {
+        y0 = x86.vpclmulqdq256(y0, k1024, 0x00) ^ x86.vpclmulqdq256(y0, k1024, 0x11) ^ simd.load(@Vector(4, i64), *p[at]);
+        y1 = x86.vpclmulqdq256(y1, k1024, 0x00) ^ x86.vpclmulqdq256(y1, k1024, 0x11) ^ simd.load(@Vector(4, i64), *p[at + 32]);
+        y2 = x86.vpclmulqdq256(y2, k1024, 0x00) ^ x86.vpclmulqdq256(y2, k1024, 0x11) ^ simd.load(@Vector(4, i64), *p[at + 64]);
+        y3 = x86.vpclmulqdq256(y3, k1024, 0x00) ^ x86.vpclmulqdq256(y3, k1024, 0x11) ^ simd.load(@Vector(4, i64), *p[at + 96]);
+        at += 128;
+    }
+    y1 = x86.vpclmulqdq256(y0, k256, 0x00) ^ x86.vpclmulqdq256(y0, k256, 0x11) ^ y1;
+    y2 = x86.vpclmulqdq256(y1, k256, 0x00) ^ x86.vpclmulqdq256(y1, k256, 0x11) ^ y2;
+    y3 = x86.vpclmulqdq256(y2, k256, 0x00) ^ x86.vpclmulqdq256(y2, k256, 0x11) ^ y3;
+    low : @Vector(2, i64) = .[y3[0], y3[1]];
+    high : @Vector(2, i64) = .[y3[2], y3[3]];
+    return crc32Reduce(crc32Fold(low, k3k4, high), data, at);
 }
 
 // `state` extended by `data` with the AArch64 CRC-32 instructions, 8 bytes
