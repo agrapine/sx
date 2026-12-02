@@ -144,7 +144,9 @@ the same `encode`, `encodeInto`, `decode`, `decodeInto`, `bound`,
 formats. The decoder supports the
 static dictionary and its transforms. The encoder uses the last-distance
 ring of the format, and from quality 5 it models literals by the class of
-the previous byte.
+the previous byte. A Brotli `Compressor` searches the part of its hash table
+that the input of the call fills, so a small input after a large one keeps
+a table that fits the cache.
 
 ## PNG
 
