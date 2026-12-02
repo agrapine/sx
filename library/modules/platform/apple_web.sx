@@ -1,0 +1,368 @@
+// WebKit's web view as a `WebPage`, on iOS and macOS.
+//
+// `AppleWebPage.open(size, script)` makes a WKWebView of `size` points. The
+// web view keeps its cookies, its storage and its cache in a data store that
+// is not persistent and is its own: no other web view and no data of the app
+// reach it, and nothing of it goes to disk. Before the scripts of each page,
+// WebKit runs the bridge that defines `window.sx.postMessage`, and then
+// `script`.
+//
+// A page is the main thread's: WebKit reports loads, messages and snapshots
+// on the run loop of the main thread. In an app the run loop runs between
+// frames. A program with no app loop runs it with `CFRunLoopRunInMode`.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/web.sx";
+
+@framework "WebKit";
+@framework "CoreGraphics";
+@framework "Accelerate";
+
+// The name of the message handler that the bridge posts through.
+private BRIDGE_NAME :: "sx";
+
+// Defines `window.sx.postMessage`, which sends a string as it is and another
+// value as its JSON text.
+private BRIDGE_SCRIPT :: "(() => { const handler = window.webkit.messageHandlers.sx; const postMessage = (message) => handler.postMessage(typeof message === 'string' ? message : JSON.stringify(message)); Object.defineProperty(window, 'sx', { value: Object.freeze({ postMessage }) }); })();";
+
+// Dispatches the argument `data` to the page as a `message` event.
+private DELIVER_SCRIPT :: "window.dispatchEvent(new MessageEvent('message', { data }));";
+
+// WKUserScriptInjectionTimeAtDocumentStart.
+private WK_AT_DOCUMENT_START :: 0;
+
+WKUserScript :: @ObjcClass("WKUserScript", extends = NSObject) extern {
+    alloc :: () -> *WKUserScript;
+    initWithSource_injectionTime_forMainFrameOnly :: (self: *Self, source: *NSString, time: i64, mainFrameOnly: BOOL) -> *WKUserScript;
+}
+
+WKUserContentController :: @ObjcClass("WKUserContentController", extends = NSObject) extern {
+    addUserScript :: (self: *Self, script: *WKUserScript);
+    // The controller holds the handler until the handler is removed.
+    addScriptMessageHandler_name :: (self: *Self, handler: *void, name: *NSString);
+    removeScriptMessageHandlerForName :: (self: *Self, name: *NSString);
+}
+
+WKWebsiteDataStore :: @ObjcClass("WKWebsiteDataStore", extends = NSObject) extern {
+    // A new store on each call, which keeps its data in memory.
+    nonPersistentDataStore :: () -> *WKWebsiteDataStore;
+}
+
+WKWebViewConfiguration :: @ObjcClass("WKWebViewConfiguration", extends = NSObject) extern {
+    alloc :: () -> *WKWebViewConfiguration;
+    init  :: (self: *Self) -> *WKWebViewConfiguration;
+    userContentController :: (self: *Self) -> *WKUserContentController;
+    setWebsiteDataStore   :: (self: *Self, store: *WKWebsiteDataStore);
+}
+
+WKScriptMessage :: @ObjcClass("WKScriptMessage", extends = NSObject) extern {
+    body :: (self: *Self) -> *NSObject;
+}
+
+WKContentWorld :: @ObjcClass("WKContentWorld", extends = NSObject) extern {
+    // The world of the scripts of the page.
+    pageWorld :: () -> *WKContentWorld;
+}
+
+NSURLRequest :: @ObjcClass("NSURLRequest", extends = NSObject) extern {
+    requestWithURL :: (url: *NSURL) -> *NSURLRequest;
+}
+
+// A UIView on iOS and an NSView on macOS. A load answers its WKNavigation.
+WKWebView :: @ObjcClass("WKWebView", extends = NSObject) extern {
+    alloc :: () -> *WKWebView;
+    initWithFrame_configuration :: (self: *Self, frame: CGRect, configuration: *WKWebViewConfiguration) -> *WKWebView;
+    setNavigationDelegate :: (self: *Self, delegate: ?*void);
+    loadHTMLString_baseURL :: (self: *Self, html: *NSString, base: ?*NSURL) -> ?*void;
+    loadRequest :: (self: *Self, request: *NSURLRequest) -> ?*void;
+    // The page reads the files under `readAccess` alone.
+    loadFileURL_allowingReadAccessToURL :: (self: *Self, url: *NSURL, readAccess: *NSURL) -> ?*void;
+    stopLoading :: (self: *Self);
+    // Runs `body` as the body of an async function whose parameters are the
+    // keys of `arguments`.
+    callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler :: (self: *Self, body: *NSString, arguments: ?*NSDictionary, frame: ?*void, world: *WKContentWorld, done: ?*Block);
+    // `done` takes the image, a UIImage on iOS and an NSImage on macOS, and
+    // the error: one of them is nil.
+    takeSnapshotWithConfiguration_completionHandler :: (self: *Self, configuration: ?*void, done: *Block);
+    removeFromSuperview :: (self: *Self);
+}
+
+inline if @host.os == .ios {
+    private SnapshotImage :: @ObjcClass("UIImage", extends = NSObject) extern {
+        CGImage :: (self: *Self) -> ?*void;
+    }
+
+    private cgImageOf :: (image: *SnapshotImage) -> ?*void => image.CGImage();
+} else {
+    private SnapshotImage :: @ObjcClass("NSImage", extends = NSObject) extern {
+        CGImageForProposedRect_context_hints :: (self: *Self, rect: ?*CGRect, context: ?*void, hints: ?*void) -> ?*void;
+    }
+
+    private cgImageOf :: (image: *SnapshotImage) -> ?*void => image.CGImageForProposedRect_context_hints(null, null, null);
+}
+
+private CGImageGetWidth  :: (image: *void) -> usize extern;
+private CGImageGetHeight :: (image: *void) -> usize extern;
+private CGColorSpaceCreateWithName :: (name: *void) -> *void extern;
+private CGColorSpaceRelease :: (space: *void) extern;
+private CGBitmapContextCreate :: (data: *void, width: usize, height: usize, bitsPerComponent: usize, bytesPerRow: usize, space: ?*void, bitmapInfo: u32) -> ?*void extern;
+private CGContextDrawImage :: (context: *void, rect: CGRect, image: *void) extern;
+private CGContextRelease :: (context: *void) extern;
+private kCGColorSpaceSRGB : *void extern;
+
+// RGBA bytes in memory order, the alpha premultiplied.
+private CG_RGBA_PREMULTIPLIED :u32: 1 | (4 << 12);
+
+private vImage_Buffer :: struct {
+    data: *void;
+    height: u64;
+    width: u64;
+    rowBytes: u64;
+}
+
+private vImageUnpremultiplyData_RGBA8888 :: (src: *vImage_Buffer, dest: *vImage_Buffer, flags: u32) -> i64 extern;
+
+// What WebKit tells a page: its loads, the messages of the bridge, and the
+// end of its process. `page` is null once the page is closed, as a snapshot
+// may end after.
+SxWebPageDelegate :: @ObjcClass("SxWebPageDelegate", extends = NSObject, implements = .[WKNavigationDelegate, WKScriptMessageHandler]) export {
+    page: ?*AppleWebPage;
+
+    alloc :: () -> *SxWebPageDelegate;
+    init  :: (self: *SxWebPageDelegate) -> *SxWebPageDelegate;
+
+    userContentController_didReceiveScriptMessage :: (self: *Self, controller: *void, message: *void) {
+        if p := self.page { p.receive(message.(*WKScriptMessage)); }
+    }
+
+    webView_didFinishNavigation :: (self: *Self, view: *void, navigation: *void) {
+        if p := self.page { p.finished(navigation, .ready); }
+    }
+
+    webView_didFailNavigation_withError :: (self: *Self, view: *void, navigation: *void, failure: *void) {
+        if p := self.page { p.finished(navigation, .failed); }
+    }
+
+    webView_didFailProvisionalNavigation_withError :: (self: *Self, view: *void, navigation: *void, failure: *void) {
+        if p := self.page { p.finished(navigation, .failed); }
+    }
+
+    webViewWebContentProcessDidTerminate :: (self: *Self, view: *void) {
+        if p := self.page { p.phase = .failed; }
+    }
+}
+
+AppleWebPage :: struct {
+    view: *WKWebView;
+    delegate: *SxWebPageDelegate;
+    controller: *WKUserContentController;
+    phase: WebPhase = .blank;
+    // The WKNavigation of the latest load: what WebKit reports of another
+    // navigation does not change the phase.
+    navigation: ?*void = null;
+    // What the app posted while no page was ready, oldest first.
+    outbox: List(string);
+    // What the page sent that the app did not take, oldest first, and what
+    // the last `received` gave.
+    inbox: List(string);
+    taken: List(string);
+    picture: ?*Bitmap = null;
+    snapshots: i64 = 0;
+    alloc: Allocator;
+
+    open :: (size: Size, script: ?string = null) -> *AppleWebPage {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        configuration := WKWebViewConfiguration.alloc().init();
+        defer configuration.release();
+        configuration.setWebsiteDataStore(WKWebsiteDataStore.nonPersistentDataStore());
+        controller := configuration.userContentController();
+        addScript(controller, BRIDGE_SCRIPT);
+        if s := script { addScript(controller, s); }
+        delegate := SxWebPageDelegate.alloc().init();
+        controller.addScriptMessageHandler_name(delegate, nsstring(BRIDGE_NAME));
+        frame := CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = size.width.(f64), height = size.height.(f64) } };
+        view := WKWebView.alloc().initWithFrame_configuration(frame, configuration);
+        view.setNavigationDelegate(delegate);
+        page := mem.make(context.allocator, AppleWebPage{
+            view = view,
+            delegate = delegate,
+            controller = controller.retain(),
+            outbox = .{},
+            inbox = .{},
+            taken = .{},
+            alloc = context.allocator,
+        });
+        delegate.page = page;
+        page
+    }
+
+    // Stops the page, takes its view out of the view that holds it, and
+    // frees it with what it holds.
+    close :: (self: *AppleWebPage) {
+        self.delegate.page = null;
+        self.view.setNavigationDelegate(null);
+        self.view.stopLoading();
+        self.controller.removeScriptMessageHandlerForName(nsstring(BRIDGE_NAME));
+        self.view.removeFromSuperview();
+        self.view.release();
+        self.controller.release();
+        self.delegate.release();
+        freeAll(*self.outbox);
+        freeAll(*self.inbox);
+        freeAll(*self.taken);
+        if f := self.picture {
+            mem.free(self.alloc, f.pixels);
+            mem.free(self.alloc, f);
+        }
+        mem.free(self.alloc, self);
+    }
+
+    start :: (self: *AppleWebPage, navigation: ?*void) {
+        self.navigation = navigation;
+        self.phase = .loading;
+    }
+
+    finished :: (self: *AppleWebPage, navigation: *void, phase: WebPhase) {
+        n := self.navigation ?? return;
+        if n != navigation { return; }
+        self.phase = phase;
+        if phase != .ready { return; }
+        for m in self.outbox {
+            self.deliver(m);
+            mem.free(self.alloc, m);
+        }
+        self.outbox.len = 0;
+    }
+
+    deliver :: (self: *AppleWebPage, message: string) {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        data := NSDictionary.dictionaryWithObject_forKey(nsstring(message), nsstring("data"));
+        self.view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(nsstring(DELIVER_SCRIPT), data, null, WKContentWorld.pageWorld(), null);
+    }
+
+    // The bridge posts a string. A page that posts through the handler
+    // itself may post another value, which arrives as its description.
+    receive :: (self: *AppleWebPage, message: *WKScriptMessage) {
+        body := message.body();
+        text : *NSString = ---;
+        if body.isKindOfClass(NSString.class()) != 0 {
+            text = body.(*void).(*NSString);
+        } else {
+            text = body.description().(*NSString);
+        }
+        self.inbox.append(self.alloc.clone(text.UTF8String()[0..]));
+    }
+
+    // Copies the pixels of `image`, a CGImage, into the picture, which takes
+    // a new id.
+    take :: (self: *AppleWebPage, image: *void) {
+        w := CGImageGetWidth(image).(i64);
+        h := CGImageGetHeight(image).(i64);
+        f := self.picture ?? {
+            made := mem.make(self.alloc, Bitmap{ id = 0, width = w, height = h, pixels = mem.alloc(self.alloc, u8, w * h * 4) });
+            self.picture = made;
+            made
+        };
+        if f.width != w or f.height != h {
+            mem.free(self.alloc, f.pixels);
+            f.pixels = mem.alloc(self.alloc, u8, w * h * 4);
+            f.width = w;
+            f.height = h;
+        }
+        space := CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        defer CGColorSpaceRelease(space);
+        bitmap := CGBitmapContextCreate(f.pixels.ptr, w.(usize), h.(usize), 8, (w * 4).(usize), space, CG_RGBA_PREMULTIPLIED)?!;
+        CGContextDrawImage(bitmap, CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = w.(f64), height = h.(f64) } }, image);
+        CGContextRelease(bitmap);
+        b := vImage_Buffer{ data = f.pixels.ptr, height = h.(u64), width = w.(u64), rowBytes = (w * 4).(u64) };
+        vImageUnpremultiplyData_RGBA8888(*b, *b, 0);
+        f.id = nextBitmapId();
+    }
+
+    snapshotDone :: (self: *AppleWebPage, image: ?*void) {
+        self.snapshots -= 1;
+        shot := image ?? return;
+        if cg := cgImageOf(shot.(*SnapshotImage)) { self.take(cg); }
+    }
+}
+
+private addScript :: (controller: *WKUserContentController, source: string) {
+    script := WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly(nsstring(source), WK_AT_DOCUMENT_START, 1);
+    controller.addUserScript(script);
+    script.release();
+}
+
+private freeAll :: (list: *List(string)) {
+    for m in list.* { list.allocator.free(m); }
+    list.deinit();
+}
+
+// The URL of `source`: the URL it is, or the file URL of the path it is.
+private webUrl :: (source: string) -> ?*NSURL {
+    if slice.startsWith(source, "http://") or slice.startsWith(source, "https://") or slice.startsWith(source, "file://") {
+        return NSURL.URLWithString(nsstring(source));
+    }
+    NSURL.fileURLWithPath(nsstring(source))
+}
+
+impl WebPage for AppleWebPage {
+    webState :: (self: *AppleWebPage) -> WebState => .{ phase = self.phase, snapshotting = self.snapshots > 0 };
+
+    loadHtml :: (self: *AppleWebPage, html: string) {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        self.start(self.view.loadHTMLString_baseURL(nsstring(html), null));
+    }
+
+    loadUrl :: (self: *AppleWebPage, source: string) -> bool {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        url := webUrl(source) ?? return false;
+        if slice.startsWith(source, "http://") or slice.startsWith(source, "https://") {
+            self.start(self.view.loadRequest(NSURLRequest.requestWithURL(url)));
+        } else {
+            self.start(self.view.loadFileURL_allowingReadAccessToURL(url, url.URLByDeletingLastPathComponent()));
+        }
+        true
+    }
+
+    post :: (self: *AppleWebPage, message: string) {
+        if self.phase == .ready {
+            self.deliver(message);
+            return;
+        }
+        self.outbox.append(self.alloc.clone(message));
+    }
+
+    received :: (self: *AppleWebPage) -> []string {
+        for m in self.taken { mem.free(self.alloc, m); }
+        self.taken.len = 0;
+        held := self.taken;
+        self.taken = self.inbox;
+        self.inbox = held;
+        self.taken.items
+    }
+
+    takeSnapshot :: (self: *AppleWebPage) {
+        self.snapshots += 1;
+        d := self.delegate.retain();
+        done := blockCreate(|image: ?*void, failure: ?*void|_{ d } {
+            if p := d.page { p.snapshotDone(image); }
+            d.release();
+        });
+        self.view.takeSnapshotWithConfiguration_completionHandler(null, done);
+        blockRelease(done);
+    }
+
+    snapshot :: (self: *AppleWebPage) -> ?*Bitmap => self.picture;
+
+    hostView :: (self: *AppleWebPage) -> *void => self.view.(*void);
+}

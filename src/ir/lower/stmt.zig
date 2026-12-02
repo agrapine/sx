@@ -2843,6 +2843,12 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             } else {
                 const fa = asgn.target.data.field_access;
                 const obj_ty_raw = self.inferExprType(fa.object);
+                // A field of an sx-defined Obj-C class lives in the state
+                // struct behind the class's ivar, which the lvalue resolver
+                // below does not see.
+                if (self.lookupObjcDefinedStateFieldOnPointer(obj_ty_raw, fa.field)) |info| {
+                    self.target_type = info.field_ty;
+                }
                 const obj_ty = if (!obj_ty_raw.isBuiltin()) blk: {
                     const pinfo = self.module.types.get(obj_ty_raw);
                     break :blk if (pinfo == .pointer) pinfo.pointer.pointee else obj_ty_raw;

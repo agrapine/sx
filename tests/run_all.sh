@@ -70,6 +70,7 @@ if [[ $QUICK -eq 0 ]]; then
     # when the host has no iOS simulator runtime.
     run_check "iOS rotation (simulator)"   ./tests/ios_rotation.sh
     run_check "iOS VoiceOver (simulator)"  ./tests/ios_voiceover.sh
+    run_check "iOS web pages (simulator)"  ./tests/ios_web_pages.sh
     # Makes, boots and deletes an Android emulator; skips itself cleanly
     # when the host has no Android SDK, NDK or JDK.
     run_check "Android TalkBack (emulator)" ./tests/android_talkback.sh
