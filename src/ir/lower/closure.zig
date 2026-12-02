@@ -1111,8 +1111,10 @@ fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInf
 pub fn fnPointerThunk(self: *Lowering, ty: TypeId) FuncId {
     if (self.fn_pointer_thunks.get(ty)) |fid| return fid;
     const info = self.module.types.get(ty).function;
+    const name = std.fmt.allocPrint(self.alloc, "__fnptr_thunk_{s}", .{self.mangleTypeName(ty)}) catch @panic("out of memory");
+    defer self.alloc.free(name);
     const saved = self.builder.cursor;
-    const t = beginTrampoline(self, "__fnptr_thunk", info.params, info.ret);
+    const t = beginTrampoline(self, name, info.params, info.ret);
     const callee = self.builder.emit(.{ .bitcast = .{ .operand = trampolineEnv(self), .from = self.module.types.ptrTo(.void), .to = ty } }, ty);
     endCallThrough(self, t.first_arg, callee, ty, info);
     self.builder.restoreCursor(saved);

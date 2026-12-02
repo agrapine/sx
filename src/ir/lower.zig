@@ -3862,10 +3862,10 @@ pub const Lowering = struct {
     }
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its
-    /// value is a constant: a constant op, a function, a lambda with no env, an
-    /// aggregate of constants, a module constant or a read through its address,
-    /// an operation that reads only the values of constants, or the call of the
-    /// `@run` wrapper that computes one.
+    /// value is a constant: a constant op, a function, a lambda with no env, a
+    /// `Closure` whose env is a constant, an aggregate of constants, a module
+    /// constant or a read through its address, an operation that reads only the
+    /// values of constants, or the call of the `@run` wrapper that computes one.
     pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
         const op = self.builder.refOpIn(owner, ref) orelse return null;
         return switch (op) {
@@ -3891,7 +3891,11 @@ pub const Lowering = struct {
             },
             .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
             .global_get, .global_addr => |g| if (self.module.globals.items[g.index()].is_const) self.builder.emit(op, ty) else null,
-            .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
+            .closure_create => |cc| {
+                if (cc.env.isNone()) return self.builder.emit(op, ty);
+                const env_ty = self.builder.refTypeIn(owner, cc.env) orelse return null;
+                return self.builder.closureCreate(cc.func, self.constantAgain(owner, cc.env, env_ty) orelse return null, ty);
+            },
             .load => |l| {
                 // A `|…|_{ }` literal is its env struct, which has no fields.
                 if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
