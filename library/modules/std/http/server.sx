@@ -1567,6 +1567,324 @@ private newShard :: (srv: *Server, oa: Allocator, maxConn: i64, lfd: i32) -> ?*W
     return sh;
 }
 
+// The head of a request that `parseHead` parsed: offsets into its buffer.
+private ReqHead :: struct {
+    vs: i64;
+    hdrStart: i64;
+    pathOff: i64;
+    authOff: i64;
+    authLen: i64;
+    teCount: i64;
+    clen: i64;
+    pathStaticRoot: bool;
+    expectContinue: bool;
+}
+
+// A head that `parseHead` refuses. `headStatus` gives the status of each.
+private HeadErr :: error {
+    Bad;
+    Version;
+    Unimplemented;
+    HeaderFields;
+    Expectation;
+}
+
+private headStatus :: (e: HeadErr) -> i64 {
+    return match e {
+        case .Version: 505;
+        case .Unimplemented: 501;
+        case .HeaderFields: 431;
+        case .Expectation: 417;
+        else: 400;
+    };
+}
+
+// Parses the request line and the header block of the request in `src`,
+// whose terminator starts at `he`, and sets the views of `req` over `src`.
+// With `streaming`, a Content-Length may exceed `readBufCap`.
+private parseHead :: (src: [*]u8, he: i64, cfg: *Config, streaming: bool, req: *Request) -> (ReqHead, !HeadErr) {
+    // request line: METHOD SP PATH SP VERSION CRLF
+    p := 0;
+    while p < he and src[p] != ' ' { p += 1; }
+    req.method = string{ ptr = src, len = p };
+    p += 1;
+    ps := p;
+    while p < he and src[p] != ' ' { p += 1; }
+    req.path = string{ ptr = *src[ps], len = p - ps };
+    p += 1;
+    vs := p;
+    while p < he and src[p] != '\r' { p += 1; }
+    req.version = string{ ptr = *src[vs], len = p - vs };
+    hdrStart := p + 2;
+    // hdrStart == he + 2 is the LEGAL zero-header shape (the request
+    // line's own CRLF is the first half of the terminator); anything
+    // beyond is malformed. A header-less request is a legal HTTP/1.0 form.
+    if req.method.len == 0 or req.path.len == 0 or hdrStart > he + 2 {
+        raise .Bad;
+    }
+    // Version must be exactly HTTP/1.0 or HTTP/1.1. A WELL-FORMED
+    // but unsupported version token ("HTTP/2.0", "HTTP/1.7") is a
+    // version-negotiation failure → 505; only a token that isn't even
+    // an HTTP-version shape ("FOO/1.1", junk) is a malformed request
+    // line → 400. Method/path must be free of control chars (a CR/LF
+    // or NUL smuggled into either is a request-splitting vector).
+    if !asciiIeq(req.version, "http/1.0") and !asciiIeq(req.version, "http/1.1") {
+        httpShape := req.version.len >= 6
+            and asciiIeq(string{ ptr = req.version.ptr, len = 5 }, "http/");
+        if httpShape { raise .Version; }
+        raise .Bad;
+    }
+    if hasCtrl(req.method) or hasCtrl(req.path) {
+        raise .Bad;
+    }
+
+    // (RFC 9112 §3.2): classify the request-target form. The
+    // routable path (req.path) and, for absolute-form, the embedded
+    // authority (req.authority) are derived HERE, so downstream code —
+    // the router, the pool-job view rebuild — never sees a raw
+    // absolute-form target.
+    //   origin-form    "/path?query"      — the common case, as-is.
+    //   absolute-form  "http://auth/path" — an origin server MUST
+    //     accept it (§3.2.2): authority → req.authority, req.path →
+    //     the embedded path (query rides along; no path at all → "/").
+    //     Only the http/https schemes are meaningful here → 400 else.
+    //   asterisk-form  "*"                — OPTIONS only → 400 else.
+    //   authority-form "host:port"        — CONNECT only, and CONNECT
+    //     is unimplemented → 501; any other method whose target is
+    //     none of the forms above is malformed → 400.
+    // CONNECT is not implemented AT ALL — reject it for EVERY target
+    // form, before classification (its target must be authority-form
+    // per §3.2.3 anyway; an origin/absolute-form CONNECT falling
+    // through to the handler would "serve" a tunnel request as if it
+    // were a GET). Method tokens here and below are matched
+    // case-insensitively — a DELIBERATE leniency, consistent with the
+    // router's method matching (ciEq); RFC methods are case-sensitive,
+    // but the lenient match only changes what happens to bogus tokens
+    // ("connect", "options"), never the handling of a legal request.
+    if asciiIeq(req.method, "connect") {
+        raise .Unimplemented;
+    }
+    pathOff := ps;              // offset of the routable path in src
+    authOff := 0;               // offset of the authority in src
+    authLen : i64 = 0;          //   (absolute-form only; 0 = none)
+    pathStaticRoot := false;   // req.path is the static "/" literal
+    if req.path[0] != '/' {       // not origin-form
+        if req.path.len == 1 and req.path[0] == '*' {
+            if !asciiIeq(req.method, "options") {
+                raise .Bad;
+            }
+        } else {
+            t := req.path;
+            // absolute-form iff the target has a "://" after its scheme
+            schemeEnd := -1;
+            k := 0;
+            while k + 2 < t.len {
+                if t[k] == ':' and t[k + 1] == '/' and t[k + 2] == '/' { schemeEnd = k; break; }   // "://"
+                k += 1;
+            }
+            if schemeEnd < 0 {
+                // authority-form ("host:port") or junk. Authority-form
+                // is legal ONLY for CONNECT — rejected 501 above — so
+                // whatever reaches here is malformed → 400.
+                raise .Bad;
+            }
+            sch := string{ ptr = t.ptr, len = schemeEnd };
+            if !asciiIeq(sch, "http") and !asciiIeq(sch, "https") {
+                raise .Bad;
+            }
+            astart := schemeEnd + 3;
+            aend := astart;
+            while aend < t.len and t[aend] != '/' and t[aend] != '?' { aend += 1; }   // '/' or '?'
+            if aend == astart {   // "http:///path" — empty authority
+                raise .Bad;
+            }
+            authOff = ps + astart;
+            authLen = aend - astart;
+            req.authority = string{ ptr = *src[authOff], len = authLen };
+            if aend < t.len and t[aend] == '/' {
+                // embedded path; its query, if any, rides along — the
+                // router splits on '?' itself
+                pathOff = ps + aend;
+                req.path = string{ ptr = *src[pathOff], len = t.len - aend };
+            } else if aend < t.len {
+                // '?' straight after the authority ("http://host?q"):
+                // an empty path with a query. Splicing the implied "/"
+                // in front of the query would need an allocation the
+                // request views can't own; real clients normalize this
+                // shape away — reject loudly instead of routing wrong.
+                raise .Bad;
+            } else {
+                // no path at all ("http://host") — the path is "/"
+                req.path = "/";
+                pathStaticRoot = true;
+            }
+        }
+    }
+
+    req.headersRaw = string{ ptr = *src[hdrStart], len = he - hdrStart + 2 };
+
+    // Header-block bounds: cap the line count and each line's length
+    // (resource exhaustion / smuggling) → 431. One pass over the raw
+    // block, counting CRLF-delimited lines.
+    {
+        hb := req.headersRaw;
+        lines := 0;
+        ls := 0;
+        k := 0;
+        while k < hb.len {
+            if hb[k] == '\n' {           // ends a line
+                // line length excludes the trailing CR (and the LF)
+                ll := k - ls;
+                if ll > 0 and hb[k - 1] == '\r' { ll -= 1; }
+                if ll > 0 {
+                    lines += 1;
+                    if ll > cfg.maxHeaderLine { raise .HeaderFields; }
+                }
+                ls = k + 1;
+            }
+            k += 1;
+        }
+        if lines > cfg.maxHeaders { raise .HeaderFields; }
+    }
+
+    // Whitespace before the field-name's colon is malformed (RFC 7230
+    // §3.2.4) and a known smuggling vector: a peer that strips the space
+    // and a peer that doesn't disagree on whether the header exists
+    // (e.g. "Transfer-Encoding : chunked" is seen as TE by one and as a
+    // junk name by the other). Reject the whole message → 400. One pass
+    // over the raw block: for each non-empty line, scan to the first ':'
+    // and fail if any space/tab precedes it; a line with no ':' before
+    // its terminator is also malformed.
+    {
+        hb := req.headersRaw;
+        ls := 0;
+        k := 0;
+        while k < hb.len {
+            if hb[k] == '\n' {           // ends a line
+                le := k;
+                if le > ls and hb[le - 1] == '\r' { le -= 1; }   // drop CR
+                if le > ls {           // non-empty line (skip the terminator)
+                    colon := -1;
+                    badWs := false;
+                    m := ls;
+                    while m < le {
+                        ch := hb[m];
+                        if ch == ':' { colon = m; break; }
+                        if ch == ' ' or ch == '\t' { badWs = true; break; }
+                        m += 1;
+                    }
+                    if badWs or colon < 0 {
+                        raise .Bad;
+                    }
+                }
+                ls = k + 1;
+            }
+            k += 1;
+        }
+    }
+
+    // (RFC 9112 §3.2): an HTTP/1.1 request MUST carry exactly one
+    // Host header — missing or duplicated is malformed (two peers
+    // disagreeing on which Host applies is a routing/cache-poisoning
+    // vector) → 400. HTTP/1.0 predates Host and stays exempt.
+    if asciiIeq(req.version, "http/1.1") {
+        if countHeader(req, "host") != 1 {
+            raise .Bad;
+        }
+    }
+
+    // (RFC 9110 §10.1.1): Expect. The only expectation defined is
+    // 100-continue: when this 1.1 request declares a body that has NOT
+    // fully arrived, the client is told to go ahead with a one-off
+    // interim "100 Continue" — sent at the two need-more-body sites
+    // below (sendContinue), so an up-front reject (413/400/501) sends
+    // the FINAL status instead and a body that already arrived in full
+    // needs no interim at all. Any other expectation is unsupported →
+    // 417. On HTTP/1.0 the expectation is ignored per the RFC.
+    expectContinue := false;
+    if asciiIeq(req.version, "http/1.1") {
+        exv := findHeader(req, "expect");
+        if asciiIeq(exv, "100-continue") { expectContinue = true; }
+        else if exv.len > 0 { raise .Expectation; }
+    }
+
+    // Treating a TE request as bodyless is a smuggling vector, so an
+    // unsupported coding is refused outright → 501 (the accepted set is
+    // narrowed below). Detection is by header PRESENCE, not value length:
+    // an empty or whitespace-only TE value ("TE:\r\n", "TE:   \r\n") still
+    // smuggles, so a single present TE line is enough.
+    teCount := countHeader(req, "transfer-encoding");
+
+    // Duplicate / conflicting Transfer-Encoding is a smuggling vector. Two
+    // TE lines (e.g. `chunked` then `gzip`) are equivalent to the coding
+    // list `chunked, gzip` per RFC 7230 §3.3.1, where chunked is not the
+    // final coding. findHeader sees only the first value, so a downstream
+    // that honors the second would frame the body differently → 400.
+    if teCount > 1 {
+        raise .Bad;
+    }
+
+    // Duplicate / conflicting Content-Length is a smuggling vector
+    // (findHeader sees only the first) → 400.
+    clCount := countHeader(req, "content-length");
+    if clCount > 1 {
+        raise .Bad;
+    }
+
+    // Content-Length AND Transfer-Encoding together is the classic
+    // CL.TE / TE.CL request-smuggling pair (the two ends disagree on
+    // the body framing) → reject outright, never parse ambiguously.
+    // (Hoisted above the dispatch-model split — it guards BOTH.)
+    if teCount > 0 and clCount > 0 { raise .Bad; }
+
+    // Only `chunked` is implemented. A TE that is not exactly the
+    // single token `chunked` (e.g. `gzip`, `identity`, or a multi-
+    // coding list `gzip, chunked`) is unimplemented → 501. Treating it
+    // as bodyless would smuggle, so we never fall through silently.
+    if teCount > 0 {
+        tev := findHeader(req, "transfer-encoding");
+        if !asciiIeq(tev, "chunked") { raise .Unimplemented; }
+    }
+
+    // Parse a PRESENT Content-Length once, up front — shared by the
+    // accumulate and streamed paths. A PRESENT Content-Length must be
+    // 1*DIGIT (RFC 9112 §6.3) — a present-but-empty value
+    // ("Content-Length:\t") must not parse as 0 and leave the real
+    // payload unconsumed in the buffer (a framing disagreement with any
+    // peer that rejects it). "" from an ABSENT header stays a legal
+    // bodyless request, so gate on the count.
+    clen : i64 = 0;
+    if teCount == 0 and clCount == 1 {
+        clv := findHeader(req, "content-length");
+        if clv.len == 0 { raise .Bad; }
+        j := 0;
+        while j < clv.len {
+            d := clv[j];
+            if d < '0' or d > '9' { raise .Bad; }
+            if streaming {
+                // A streamed body may be ANY size — guard only the i64
+                // wrap of the `clen*10 + digit` shift below.
+                if clen > (1 << 59) { raise .Bad; }
+            } else {
+                // Overflow guard: a magnitude this large can't be a real
+                // body and would wrap i64 — an unparseable/malformed
+                // length, not a merely-too-big one → 400. (readBufCap
+                // is ~1 MB / 7 digits, so any value past readBufCap*10
+                // is wildly out of range.)
+                if clen > cfg.readBufCap { raise .Bad; }
+            }
+            clen = clen * 10 + (d - '0');
+            if clen < 0 { raise .Bad; }
+            j += 1;
+        }
+    }
+
+    return ReqHead{
+        vs = vs, hdrStart = hdrStart, pathOff = pathOff, authOff = authOff, authLen = authLen,
+        teCount = teCount, clen = clen, pathStaticRoot = pathStaticRoot, expectContinue = expectContinue,
+    };
+}
+
 Server :: struct {
     cfg: Config;
     loop: event.Loop;
@@ -4452,299 +4770,13 @@ WorkerServer :: struct {
             conn.hdrEnd = he;
         }
 
-        // request line: METHOD SP PATH SP VERSION CRLF
         req : Request = .{};
-        p := 0;
-        while p < he and buf[p] != ' ' { p += 1; }
-        req.method = string{ ptr = conn.readBuf, len = p };
-        p += 1;
-        ps := p;
-        while p < he and buf[p] != ' ' { p += 1; }
-        req.path = string{ ptr = *conn.readBuf[ps], len = p - ps };
-        p += 1;
-        vs := p;
-        while p < he and buf[p] != '\r' { p += 1; }
-        req.version = string{ ptr = *conn.readBuf[vs], len = p - vs };
-        hdrStart := p + 2;
-        // hdrStart == he + 2 is the LEGAL zero-header shape (the request
-        // line's own CRLF is the first half of the terminator); anything
-        // beyond is malformed. A header-less request is a legal HTTP/1.0 form.
-        if req.method.len == 0 or req.path.len == 0 or hdrStart > he + 2 {
-            self.respondErrorClose(slot, 400);
-            return false;
-        }
-        // Version must be exactly HTTP/1.0 or HTTP/1.1. A WELL-FORMED
-        // but unsupported version token ("HTTP/2.0", "HTTP/1.7") is a
-        // version-negotiation failure → 505; only a token that isn't even
-        // an HTTP-version shape ("FOO/1.1", junk) is a malformed request
-        // line → 400. Method/path must be free of control chars (a CR/LF
-        // or NUL smuggled into either is a request-splitting vector).
-        if !asciiIeq(req.version, "http/1.0") and !asciiIeq(req.version, "http/1.1") {
-            httpShape := req.version.len >= 6
-                and asciiIeq(string{ ptr = req.version.ptr, len = 5 }, "http/");
-            self.respondErrorClose(slot, if httpShape then 505 else 400);
-            return false;
-        }
-        if hasCtrl(req.method) or hasCtrl(req.path) {
-            self.respondErrorClose(slot, 400);
-            return false;
-        }
-
-        // (RFC 9112 §3.2): classify the request-target form. The
-        // routable path (req.path) and, for absolute-form, the embedded
-        // authority (req.authority) are derived HERE, so downstream code —
-        // the router, the pool-job view rebuild — never sees a raw
-        // absolute-form target.
-        //   origin-form    "/path?query"      — the common case, as-is.
-        //   absolute-form  "http://auth/path" — an origin server MUST
-        //     accept it (§3.2.2): authority → req.authority, req.path →
-        //     the embedded path (query rides along; no path at all → "/").
-        //     Only the http/https schemes are meaningful here → 400 else.
-        //   asterisk-form  "*"                — OPTIONS only → 400 else.
-        //   authority-form "host:port"        — CONNECT only, and CONNECT
-        //     is unimplemented → 501; any other method whose target is
-        //     none of the forms above is malformed → 400.
-        // CONNECT is not implemented AT ALL — reject it for EVERY target
-        // form, before classification (its target must be authority-form
-        // per §3.2.3 anyway; an origin/absolute-form CONNECT falling
-        // through to the handler would "serve" a tunnel request as if it
-        // were a GET). Method tokens here and below are matched
-        // case-insensitively — a DELIBERATE leniency, consistent with the
-        // router's method matching (ciEq); RFC methods are case-sensitive,
-        // but the lenient match only changes what happens to bogus tokens
-        // ("connect", "options"), never the handling of a legal request.
-        if asciiIeq(req.method, "connect") {
-            self.respondErrorClose(slot, 501);
-            return false;
-        }
-        pathOff := ps;              // readBuf offset of the routable path
-        authOff := 0;               // readBuf offset of the authority
-        authLen : i64 = 0;          //   (absolute-form only; 0 = none)
-        pathStaticRoot := false;   // req.path is the static "/" literal
-        if req.path[0] != '/' {       // not origin-form
-            if req.path.len == 1 and req.path[0] == '*' {
-                if !asciiIeq(req.method, "options") {
-                    self.respondErrorClose(slot, 400);
-                    return false;
-                }
-            } else {
-                t := req.path;
-                // absolute-form iff the target has a "://" after its scheme
-                schemeEnd := -1;
-                k := 0;
-                while k + 2 < t.len {
-                    if t[k] == ':' and t[k + 1] == '/' and t[k + 2] == '/' { schemeEnd = k; break; }   // "://"
-                    k += 1;
-                }
-                if schemeEnd < 0 {
-                    // authority-form ("host:port") or junk. Authority-form
-                    // is legal ONLY for CONNECT — rejected 501 above — so
-                    // whatever reaches here is malformed → 400.
-                    self.respondErrorClose(slot, 400);
-                    return false;
-                }
-                sch := string{ ptr = t.ptr, len = schemeEnd };
-                if !asciiIeq(sch, "http") and !asciiIeq(sch, "https") {
-                    self.respondErrorClose(slot, 400);
-                    return false;
-                }
-                astart := schemeEnd + 3;
-                aend := astart;
-                while aend < t.len and t[aend] != '/' and t[aend] != '?' { aend += 1; }   // '/' or '?'
-                if aend == astart {   // "http:///path" — empty authority
-                    self.respondErrorClose(slot, 400);
-                    return false;
-                }
-                authOff = ps + astart;
-                authLen = aend - astart;
-                req.authority = string{ ptr = *conn.readBuf[authOff], len = authLen };
-                if aend < t.len and t[aend] == '/' {
-                    // embedded path; its query, if any, rides along — the
-                    // router splits on '?' itself
-                    pathOff = ps + aend;
-                    req.path = string{ ptr = *conn.readBuf[pathOff], len = t.len - aend };
-                } else if aend < t.len {
-                    // '?' straight after the authority ("http://host?q"):
-                    // an empty path with a query. Splicing the implied "/"
-                    // in front of the query would need an allocation the
-                    // request views can't own; real clients normalize this
-                    // shape away — reject loudly instead of routing wrong.
-                    self.respondErrorClose(slot, 400);
-                    return false;
-                } else {
-                    // no path at all ("http://host") — the path is "/"
-                    req.path = "/";
-                    pathStaticRoot = true;
-                }
-            }
-        }
-
-        req.headersRaw = string{ ptr = *conn.readBuf[hdrStart], len = he - hdrStart + 2 };
-
-        // Header-block bounds: cap the line count and each line's length
-        // (resource exhaustion / smuggling) → 431. One pass over the raw
-        // block, counting CRLF-delimited lines.
-        {
-            hb := req.headersRaw;
-            lines := 0;
-            ls := 0;
-            k := 0;
-            while k < hb.len {
-                if hb[k] == '\n' {           // ends a line
-                    // line length excludes the trailing CR (and the LF)
-                    ll := k - ls;
-                    if ll > 0 and hb[k - 1] == '\r' { ll -= 1; }
-                    if ll > 0 {
-                        lines += 1;
-                        if ll > self.srv.cfg.maxHeaderLine { self.respondErrorClose(slot, 431); return false; }
-                    }
-                    ls = k + 1;
-                }
-                k += 1;
-            }
-            if lines > self.srv.cfg.maxHeaders { self.respondErrorClose(slot, 431); return false; }
-        }
-
-        // Whitespace before the field-name's colon is malformed (RFC 7230
-        // §3.2.4) and a known smuggling vector: a peer that strips the space
-        // and a peer that doesn't disagree on whether the header exists
-        // (e.g. "Transfer-Encoding : chunked" is seen as TE by one and as a
-        // junk name by the other). Reject the whole message → 400. One pass
-        // over the raw block: for each non-empty line, scan to the first ':'
-        // and fail if any space/tab precedes it; a line with no ':' before
-        // its terminator is also malformed.
-        {
-            hb := req.headersRaw;
-            ls := 0;
-            k := 0;
-            while k < hb.len {
-                if hb[k] == '\n' {           // ends a line
-                    le := k;
-                    if le > ls and hb[le - 1] == '\r' { le -= 1; }   // drop CR
-                    if le > ls {           // non-empty line (skip the terminator)
-                        colon := -1;
-                        badWs := false;
-                        m := ls;
-                        while m < le {
-                            ch := hb[m];
-                            if ch == ':' { colon = m; break; }
-                            if ch == ' ' or ch == '\t' { badWs = true; break; }
-                            m += 1;
-                        }
-                        if badWs or colon < 0 {
-                            self.respondErrorClose(slot, 400);
-                            return false;
-                        }
-                    }
-                    ls = k + 1;
-                }
-                k += 1;
-            }
-        }
-
-        // (RFC 9112 §3.2): an HTTP/1.1 request MUST carry exactly one
-        // Host header — missing or duplicated is malformed (two peers
-        // disagreeing on which Host applies is a routing/cache-poisoning
-        // vector) → 400. HTTP/1.0 predates Host and stays exempt.
-        if asciiIeq(req.version, "http/1.1") {
-            if countHeader(*req, "host") != 1 {
-                self.respondErrorClose(slot, 400);
-                return false;
-            }
-        }
-
-        // (RFC 9110 §10.1.1): Expect. The only expectation defined is
-        // 100-continue: when this 1.1 request declares a body that has NOT
-        // fully arrived, the client is told to go ahead with a one-off
-        // interim "100 Continue" — sent at the two need-more-body sites
-        // below (sendContinue), so an up-front reject (413/400/501) sends
-        // the FINAL status instead and a body that already arrived in full
-        // needs no interim at all. Any other expectation is unsupported →
-        // 417. On HTTP/1.0 the expectation is ignored per the RFC.
-        expectContinue := false;
-        if asciiIeq(req.version, "http/1.1") {
-            exv := findHeader(*req, "expect");
-            if asciiIeq(exv, "100-continue") { expectContinue = true; }
-            else if exv.len > 0 { self.respondErrorClose(slot, 417); return false; }
-        }
-
-        // Treating a TE request as bodyless is a smuggling vector, so an
-        // unsupported coding is refused outright → 501 (the accepted set is
-        // narrowed below). Detection is by header PRESENCE, not value length:
-        // an empty or whitespace-only TE value ("TE:\r\n", "TE:   \r\n") still
-        // smuggles, so a single present TE line is enough.
-        teCount := countHeader(*req, "transfer-encoding");
-
-        // Duplicate / conflicting Transfer-Encoding is a smuggling vector. Two
-        // TE lines (e.g. `chunked` then `gzip`) are equivalent to the coding
-        // list `chunked, gzip` per RFC 7230 §3.3.1, where chunked is not the
-        // final coding. findHeader sees only the first value, so a downstream
-        // that honors the second would frame the body differently → 400.
-        if teCount > 1 {
-            self.respondErrorClose(slot, 400);
-            return false;
-        }
-
-        // Duplicate / conflicting Content-Length is a smuggling vector
-        // (findHeader sees only the first) → 400.
-        clCount := countHeader(*req, "content-length");
-        if clCount > 1 {
-            self.respondErrorClose(slot, 400);
-            return false;
-        }
-
-        // Content-Length AND Transfer-Encoding together is the classic
-        // CL.TE / TE.CL request-smuggling pair (the two ends disagree on
-        // the body framing) → reject outright, never parse ambiguously.
-        // (Hoisted above the dispatch-model split — it guards BOTH.)
-        if teCount > 0 and clCount > 0 { self.respondErrorClose(slot, 400); return false; }
-
-        // Only `chunked` is implemented. A TE that is not exactly the
-        // single token `chunked` (e.g. `gzip`, `identity`, or a multi-
-        // coding list `gzip, chunked`) is unimplemented → 501. Treating it
-        // as bodyless would smuggle, so we never fall through silently.
-        if teCount > 0 {
-            tev := findHeader(*req, "transfer-encoding");
-            if !asciiIeq(tev, "chunked") { self.respondErrorClose(slot, 501); return false; }
-        }
-
-        // does this request stream its body to the handler? (init
-        // guarantees the pool exists when the knob is set; the ps check is
-        // a belt against an inconsistent Server.)
+        // does this request stream its body to the handler?
         streaming := self.srv.cfg.streamRequestBody and (self.srv.ps != null or self.srv.cfg.fibers);
-
-        // Parse a PRESENT Content-Length once, up front — shared by the
-        // accumulate and streamed paths. A PRESENT Content-Length must be
-        // 1*DIGIT (RFC 9112 §6.3) — a present-but-empty value
-        // ("Content-Length:\t") must not parse as 0 and leave the real
-        // payload unconsumed in the buffer (a framing disagreement with any
-        // peer that rejects it). "" from an ABSENT header stays a legal
-        // bodyless request, so gate on the count.
-        clen : i64 = 0;
-        if teCount == 0 and clCount == 1 {
-            clv := findHeader(*req, "content-length");
-            if clv.len == 0 { self.respondErrorClose(slot, 400); return false; }
-            j := 0;
-            while j < clv.len {
-                d := clv[j];
-                if d < '0' or d > '9' { self.respondErrorClose(slot, 400); return false; }
-                if streaming {
-                    // A streamed body may be ANY size — guard only the i64
-                    // wrap of the `clen*10 + digit` shift below.
-                    if clen > (1 << 59) { self.respondErrorClose(slot, 400); return false; }
-                } else {
-                    // Overflow guard: a magnitude this large can't be a real
-                    // body and would wrap i64 — an unparseable/malformed
-                    // length, not a merely-too-big one → 400. (readBufCap
-                    // is ~1 MB / 7 digits, so any value past readBufCap*10
-                    // is wildly out of range.)
-                    if clen > self.srv.cfg.readBufCap { self.respondErrorClose(slot, 400); return false; }
-                }
-                clen = clen * 10 + (d - '0');
-                if clen < 0 { self.respondErrorClose(slot, 400); return false; }
-                j += 1;
-            }
-        }
+        hd := parseHead(conn.readBuf, he, *self.srv.cfg, streaming, *req) catch |e| {
+            self.respondErrorClose(slot, headStatus(e));
+            return false;
+        };
 
         // ── STREAMED dispatch (pool mode, streamRequestBody) ──────
         // A body-carrying request is handed to a worker at HEADERS-COMPLETE:
@@ -4752,7 +4784,7 @@ WorkerServer :: struct {
         // body flows through a bounded BodyChan as the loop decodes the
         // framing (CONN_BODY). maxBody is NOT enforced — the reading
         // handler is the bound (see Config.streamRequestBody).
-        if streaming and (teCount > 0 or clen > 0) {
+        if streaming and (hd.teCount > 0 or hd.clen > 0) {
             // The responses that wait in `wbuf` go out before the body of
             // this request is read: the end of `serveBuffered` sends them,
             // and `writeMore` parses this request again after them.
@@ -4760,10 +4792,10 @@ WorkerServer :: struct {
             // The request is CONSUMED this cycle (dispatch is unconditional
             // from here; every failure path below closes the conn), so the
             // once-only path canonicalization is safe now.
-            if !self.canonPath(slot, *req, pathOff, pathStaticRoot) { return false; }
+            if !self.canonPath(slot, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
             // An Expect: 100-continue client is told to proceed — the body
             // WILL be read. (Harmless if some body bytes already arrived.)
-            if expectContinue and !self.sendContinue(slot) { return false; }
+            if hd.expectContinue and !self.sendContinue(slot) { return false; }
 
             // keep-alive: same rules as the accumulate path, decided at
             // dispatch. (conn.served counts DISPATCHED requests; the accumulate
@@ -4794,17 +4826,17 @@ WorkerServer :: struct {
                 c.memcpy(raw, conn.readBuf, hdrTotal);
                 req.body = "";
                 req.method = string{ ptr = raw, len = req.method.len };
-                if !pathStaticRoot { req.path = string{ ptr = *raw[pathOff], len = req.path.len }; }
-                if authLen > 0 { req.authority = string{ ptr = *raw[authOff], len = authLen }; }
-                req.version = string{ ptr = *raw[vs], len = req.version.len };
-                req.headersRaw = string{ ptr = *raw[hdrStart], len = req.headersRaw.len };
-                if teCount > 0 {
+                if !hd.pathStaticRoot { req.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
+                if hd.authLen > 0 { req.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
+                req.version = string{ ptr = *raw[hd.vs], len = req.version.len };
+                req.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
+                if hd.teCount > 0 {
                     conn.bodyMode = 2;
                     conn.bchState = 0;
                     conn.bodyRemaining = 0;
                 } else {
                     conn.bodyMode = 1;
-                    conn.bodyRemaining = clen;
+                    conn.bodyRemaining = hd.clen;
                 }
                 conn.state = CONN_BODY;
                 conn.handlerDeadline = 0;
@@ -4844,10 +4876,10 @@ WorkerServer :: struct {
             jreq := req;
             jreq.body = "";
             jreq.method = string{ ptr = raw, len = req.method.len };
-            if !pathStaticRoot { jreq.path = string{ ptr = *raw[pathOff], len = req.path.len }; }
-            if authLen > 0 { jreq.authority = string{ ptr = *raw[authOff], len = authLen }; }
-            jreq.version = string{ ptr = *raw[vs], len = req.version.len };
-            jreq.headersRaw = string{ ptr = *raw[hdrStart], len = req.headersRaw.len };
+            if !hd.pathStaticRoot { jreq.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
+            if hd.authLen > 0 { jreq.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
+            jreq.version = string{ ptr = *raw[hd.vs], len = req.version.len };
+            jreq.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
             job.* = HandlerJob{
                 handler = self.srv.handler, appCtx = self.srv.ctx, ps = self.srv.ps,
                 alloc = self.srv.ownAlloc, req = jreq,
@@ -4861,13 +4893,13 @@ WorkerServer :: struct {
 
             conn.headReq = isHead;
             conn.bchan = ch;
-            if teCount > 0 {
+            if hd.teCount > 0 {
                 conn.bodyMode = 2;
                 conn.bchState = 0;
                 conn.bodyRemaining = 0;
             } else {
                 conn.bodyMode = 1;
-                conn.bodyRemaining = clen;
+                conn.bodyRemaining = hd.clen;
             }
             conn.state = CONN_BODY;
             // The DELIVERY deadline bounds body progress (stall-based —
@@ -4921,7 +4953,7 @@ WorkerServer :: struct {
         // framing) to consume from the read buffer once dispatched.
         total : i64 = 0;
 
-        if teCount > 0 {
+        if hd.teCount > 0 {
             // Decode the chunked body in place. Validation RESUMES at
             // the checkpoint from the previous NEED_MORE (a chunk boundary),
             // so each raw byte is scanned once regardless of how many partial
@@ -4947,7 +4979,7 @@ WorkerServer :: struct {
                 // headers complete, chunked body still incoming —
                 // tell an Expect: 100-continue client to proceed (once),
                 // after the responses that wait in `wbuf`.
-                if expectContinue and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
+                if hd.expectContinue and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
             if cr.status == ChunkStatus.TOO_BIG { self.respondErrorClose(slot, 413); return false; }
@@ -4959,12 +4991,12 @@ WorkerServer :: struct {
             total = bodyStart + cr.rawLen;
             req.body = string{ ptr = *conn.readBuf[bodyStart], len = cr.decodedLen };
         } else {
-            // body per Content-Length (`clen` parsed up front, above).
+            // body per Content-Length (`hd.clen` parsed up front, above).
             // Early 413: a cleanly-parsed Content-Length over maxBody is
             // rejected NOW — before the body is buffered (the body bytes are
             // never admitted into the slot's read buffer).
-            if clen > maxBody { self.respondErrorClose(slot, 413); return false; }
-            total = he + 4 + clen;
+            if hd.clen > maxBody { self.respondErrorClose(slot, 413); return false; }
+            total = he + 4 + hd.clen;
             if total > self.srv.cfg.readBufCap { self.respondErrorClose(slot, 413); return false; }
             if conn.readLen < total {
                 // size the buffer for the declared body in one step
@@ -4972,10 +5004,10 @@ WorkerServer :: struct {
                 // headers complete, a non-empty declared body still
                 // incoming — tell an Expect: 100-continue client to
                 // proceed (once), after the responses that wait in `wbuf`.
-                if expectContinue and clen > 0 and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
+                if hd.expectContinue and hd.clen > 0 and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
-            req.body = string{ ptr = *conn.readBuf[he + 4], len = clen };
+            req.body = string{ ptr = *conn.readBuf[he + 4], len = hd.clen };
         }
 
         // A request that runs off the reactor fiber goes after the responses
@@ -4987,7 +5019,7 @@ WorkerServer :: struct {
         // removal, in place — see canonPath). Runs HERE — only once the
         // request is COMPLETE — because a partial-body retry re-parses the
         // raw bytes; an earlier rewrite would corrupt the re-parse.
-        if !self.canonPath(slot, *req, pathOff, pathStaticRoot) { return false; }
+        if !self.canonPath(slot, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
 
         // keep-alive: 1.1 default on, 1.0 default off, header overrides.
         // (RFC 9110 §7.6.1): Connection is a comma-separated token
@@ -5031,9 +5063,9 @@ WorkerServer :: struct {
             // worker's views. One allocation carries the job header + the
             // bytes tail; runHandlerJob frees them together. The request
             // views are rebuilt over the copy from the parse offsets above
-            // (method at 0, path at pathOff — inside the target, which for
-            // absolute-form is PAST ps — authority at authOff, version at
-            // vs, headers at hdrStart, body — Content-Length or compacted
+            // (method at 0, path at hd.pathOff — inside the target, which for
+            // absolute-form is PAST ps — authority at hd.authOff, version at
+            // hd.vs, headers at hd.hdrStart, body — Content-Length or compacted
             // chunked — at he + 4). A synthetic "/" path (empty-path
             // absolute-form) is a static literal, valid on any thread — no
             // rebuild.
@@ -5043,10 +5075,10 @@ WorkerServer :: struct {
             c.memcpy(raw, conn.readBuf, total);
             jreq := req;
             jreq.method      = string{ ptr = raw, len = req.method.len };
-            if !pathStaticRoot { jreq.path = string{ ptr = *raw[pathOff], len = req.path.len }; }
-            if authLen > 0 { jreq.authority = string{ ptr = *raw[authOff], len = authLen }; }
-            jreq.version     = string{ ptr = *raw[vs], len = req.version.len };
-            jreq.headersRaw = string{ ptr = *raw[hdrStart], len = req.headersRaw.len };
+            if !hd.pathStaticRoot { jreq.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
+            if hd.authLen > 0 { jreq.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
+            jreq.version     = string{ ptr = *raw[hd.vs], len = req.version.len };
+            jreq.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
             jreq.body        = string{ ptr = *raw[he + 4], len = req.body.len };
             job.* = HandlerJob{
                 handler = self.srv.handler, appCtx = self.srv.ctx, ps = self.srv.ps,
