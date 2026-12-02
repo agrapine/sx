@@ -1885,6 +1885,55 @@ private parseHead :: (src: [*]u8, he: i64, cfg: *Config, streaming: bool, req: *
     };
 }
 
+// (RFC 3986 §2.1, §5.2.4): canonicalize the routable path —
+// percent-decode + dot-segment removal, IN PLACE in buf, with the
+// query (if any) slid left against the new path end so the combined
+// req.path view stays contiguous. Shared by the accumulate and streaming
+// streamed dispatch paths; MUST run exactly once per request, only when
+// the request is guaranteed to be CONSUMED this cycle (the canonical
+// path may contain a literal '%' from %25 — a re-parse would double-
+// decode). The query itself is NEVER decoded (the router's permissive
+// query/form decode is a separate, later layer). Skipped for the
+// synthetic "/" and asterisk-form targets, and for any path with
+// neither a '%' nor a dot segment (the common case — one scan).
+// False = the path is refused.
+private canonTarget :: (buf: [*]u8, req: *Request, pathOff: i64, pathStaticRoot: bool) -> bool {
+    if pathStaticRoot or (req.path.len == 1 and req.path[0] == '*') { return true; }
+    qoff := 0;   // offset of '?' (or path end) within the target view
+    while qoff < req.path.len and req.path[qoff] != '?' { qoff += 1; }
+    // Dirty = any '%', or a DOT SEGMENT — "/." only counts when
+    // the dot ends the path or is followed by '/' or another dot,
+    // so dotfile paths ("/.well-known/…") stay on the fast path.
+    dirty := false;
+    sc := 0;
+    while sc < qoff {
+        ch := req.path[sc];
+        if ch == '%' { dirty = true; break; }
+        if ch == '.' and sc > 0 and req.path[sc - 1] == '/' {         // "/."
+            nx : u8 = 0;
+            if sc + 1 < qoff { nx = req.path[sc + 1]; }
+            if sc + 1 >= qoff or nx == '/' or nx == '.' { dirty = true; break; }
+        }
+        sc += 1;
+    }
+    if !dirty { return true; }
+    canon := normalizePath(*buf[pathOff], qoff);
+    if canon == null { return false; }
+    np : i64 = canon;
+    if qoff < req.path.len {
+        // slide "?query" left against the canonical path end
+        qlen := req.path.len - qoff;
+        mv : i64 = 0;
+        while mv < qlen {
+            buf[pathOff + np + mv] = buf[pathOff + qoff + mv];
+            mv += 1;
+        }
+        np += qlen;
+    }
+    req.path = string{ ptr = *buf[pathOff], len = np };
+    return true;
+}
+
 Server :: struct {
     cfg: Config;
     loop: event.Loop;
@@ -1909,6 +1958,12 @@ Server :: struct {
     // The tasks of the shards 1..shardN-1, and how many did not return.
     shardTasks: io.Group = .{};
     shardsLive: atomic.Atomic(i64) = .{ value = 0 };
+    // Tier 2: the connections, under `taskMu`, the count of their tasks and
+    // their group.
+    taskMu: io.Mutex = .{};
+    taskHead: *TaskConn = null;
+    taskLive: atomic.Atomic(i64) = .{ value = 0 };
+    taskConns: io.Group = .{};
 
     // Sums the counters of the shards. activeConns and poolQueueDepth are
     // derived gauges (accepted - closed; pending pool completions). The
@@ -2165,6 +2220,7 @@ Server :: struct {
     // On a worker of a `.pinned` core, the shard of `init` runs on the loop
     // of the calling worker. With `reusePort` on TCP, each other worker of
     // the core runs a shard of its own on its own listener of the port.
+    // Elsewhere, a task for each connection serves it through `context.io`.
     run :: (self: *Server) {
         sh := self.shard;
         sh.srv = self;
@@ -2179,6 +2235,8 @@ Server :: struct {
                     return;
                 }
             }
+            self.runTasks();
+            return;
         }
         // a persistent tick()/wait() failure must not become a silent
         // hot spin. Count CONSECUTIVE failures, surface each through the
@@ -2290,6 +2348,115 @@ Server :: struct {
             context.io.futexWaitUncancelable(*sh.loopWord, seen);
         }
         self.shardTasks.cancel();
+    }
+
+    // Serves with a task for each connection until `stop`, then ends the idle
+    // connections and waits for the others up to `shutdownTimeoutMs`.
+    runTasks :: (self: *Server) {
+        sh := self.shard;
+        acc : io.Group = .{};
+        refused := false;
+        acc.concurrent(||_{ self } { self.acceptTasks(); }) catch { refused = true; };
+        if refused { sh.emit(EventKind.LISTEN_ERROR, -1, 0); }
+        while !refused {
+            seen := @atomicLoad(u32, *sh.loopWord, .acquire);
+            if self.stopping.load(.seqCst) { break; }
+            // A cancel of the task of `run` stops the server.
+            context.io.futexWait(*sh.loopWord, seen, .none) catch { self.stopping.store(true, .seqCst); };
+        }
+        acc.cancel();
+        sh.dropListener();
+        if self.cfg.unixPath.len > 0 { fs.deleteFile(self.cfg.unixPath) catch {}; }
+        self.taskMu.lockUncancelable();
+        tc := self.taskHead;
+        while tc != null {
+            if @atomicLoad(u32, *tc.idle, .seqCst) == 1 { context.io.netShutdown(tc.fd, .recv) catch {}; }
+            if tc.h2 != null { tc.h2.drain(); }
+            tc = tc.next;
+        }
+        self.taskMu.unlock();
+        deadline := time.monoNs() + self.cfg.shutdownTimeoutMs * 1000000;
+        while time.monoNs() < deadline {
+            seen := @atomicLoad(u32, *sh.loopWord, .acquire);
+            if self.taskLive.load(.seqCst) == 0 { break; }
+            context.io.futexWait(*sh.loopWord, seen, io.untilNs(deadline)) catch { break; };
+        }
+        self.taskConns.cancel();
+    }
+
+    // The accept task of Tier 2. A shed at `maxConn` closes the connection.
+    acceptTasks :: (self: *Server) {
+        sh := self.shard;
+        while true {
+            s, ae := context.io.netAccept(sh.lfd.(i64));
+            if ae {
+                if ae == .Canceled { return; }
+                if ae == .ConnectionAborted or ae == .ConnectionReset or ae == .NotConnected or ae == .WouldBlock { continue; }
+                if ae == .SystemResources {
+                    sh.emit(EventKind.ACCEPT_FAULT, -1, 0);
+                    context.io.sleep(io.ms(ACCEPT_RETRY_MS)) catch { return; };
+                    continue;
+                }
+                sh.emit(EventKind.LISTEN_ERROR, -1, 0);
+                self.stop();
+                return;
+            }
+            fd := s.handle.(i32);
+            if self.taskLive.load(.seqCst) >= self.cfg.maxConn {
+                fds : [1]i64 = .[ s.handle ];
+                context.io.netClose(fds[0 .. 1]);
+                sh.emit(EventKind.ACCEPT_FAULT, -1, 0);
+                continue;
+            }
+            taskCount(*sh.stAccepted, 1);
+            _ = self.taskLive.fetchAdd(1, .seqCst);
+            refused := false;
+            self.taskConns.concurrent(||_{ self, fd } { self.serveTask(fd); }) catch { refused = true; };
+            if refused {
+                fds : [1]i64 = .[ s.handle ];
+                context.io.netClose(fds[0 .. 1]);
+                taskCount(*sh.stClosed, 1);
+                sh.emit(EventKind.ACCEPT_FAULT, -1, 0);
+                self.taskEnded();
+            }
+        }
+    }
+
+    // The task of a connection of Tier 2.
+    serveTask :: (self: *Server, fd: i32) {
+        sh := self.shard;
+        tc : TaskConn = .{ srv = self, fd = fd };
+        self.taskLink(*tc);
+        sh.emit(EventKind.ACCEPT, -1, 0);
+        tc.serve();
+        tc.release();
+        taskCount(*sh.stClosed, 1);
+        sh.emit(EventKind.CLOSE, -1, 0);
+        self.taskEnded();
+    }
+
+    taskEnded :: (self: *Server) {
+        if self.taskLive.fetchSub(1, .seqCst) == 1 { io.wakeWord(*self.shard.loopWord); }
+    }
+
+    taskLink :: (self: *Server, tc: *TaskConn) {
+        self.taskMu.lockUncancelable();
+        tc.next = self.taskHead;
+        if self.taskHead != null { self.taskHead.prev = tc; }
+        self.taskHead = tc;
+        tc.linked = true;
+        self.taskMu.unlock();
+    }
+
+    taskUnlink :: (self: *Server, tc: *TaskConn) {
+        self.taskMu.lockUncancelable();
+        if tc.prev != null { tc.prev.next = tc.next; } else { self.taskHead = tc.next; }
+        if tc.next != null { tc.next.prev = tc.prev; }
+        tc.prev = null;
+        tc.next = null;
+        tc.linked = false;
+        tc.h2 = null;
+        self.taskMu.unlock();
     }
 
     // ── the tick: one bounded loop iteration ─────────────────────────
@@ -4682,57 +4849,12 @@ WorkerServer :: struct {
         if c.gen == gen and c.state == CONN_READING and c.outSent < c.outLen { self.writeMore(slot, false); }
     }
 
-    // (RFC 3986 §2.1, §5.2.4): canonicalize the routable path —
-    // percent-decode + dot-segment removal, IN PLACE in readBuf, with the
-    // query (if any) slid left against the new path end so the combined
-    // req.path view stays contiguous. Shared by the accumulate and streaming
-    // streamed dispatch paths; MUST run exactly once per request, only when
-    // the request is guaranteed to be CONSUMED this cycle (the canonical
-    // path may contain a literal '%' from %25 — a re-parse would double-
-    // decode). The query itself is NEVER decoded (the router's permissive
-    // query/form decode is a separate, later layer). Skipped for the
-    // synthetic "/" and asterisk-form targets, and for any path with
-    // neither a '%' nor a dot segment (the common case — one scan).
-    // False = the path was rejected (400 sent, connection closing).
+    // `canonTarget` on the read buffer of `slot`. A refused path gets 400,
+    // and the connection closes.
     canonPath :: (self: *WorkerServer, slot: i64, req: *Request, pathOff: i64, pathStaticRoot: bool) -> bool {
-        c: *Conn = *self.conns[slot];
-        if pathStaticRoot or (req.path.len == 1 and req.path[0] == '*') { return true; }
-        qoff := 0;   // offset of '?' (or path end) within the target view
-        while qoff < req.path.len and req.path[qoff] != '?' { qoff += 1; }
-        // Dirty = any '%', or a DOT SEGMENT — "/." only counts when
-        // the dot ends the path or is followed by '/' or another dot,
-        // so dotfile paths ("/.well-known/…") stay on the fast path.
-        dirty := false;
-        sc := 0;
-        while sc < qoff {
-            ch := req.path[sc];
-            if ch == '%' { dirty = true; break; }
-            if ch == '.' and sc > 0 and req.path[sc - 1] == '/' {         // "/."
-                nx : u8 = 0;
-                if sc + 1 < qoff { nx = req.path[sc + 1]; }
-                if sc + 1 >= qoff or nx == '/' or nx == '.' { dirty = true; break; }
-            }
-            sc += 1;
-        }
-        if !dirty { return true; }
-        canon := normalizePath(*c.readBuf[pathOff], qoff);
-        if canon == null {
-            self.respondErrorClose(slot, 400);
-            return false;
-        }
-        np : i64 = canon;
-        if qoff < req.path.len {
-            // slide "?query" left against the canonical path end
-            qlen := req.path.len - qoff;
-            mv : i64 = 0;
-            while mv < qlen {
-                c.readBuf[pathOff + np + mv] = c.readBuf[pathOff + qoff + mv];
-                mv += 1;
-            }
-            np += qlen;
-        }
-        req.path = string{ ptr = *c.readBuf[pathOff], len = np };
-        return true;
+        if canonTarget(self.conns[slot].readBuf, req, pathOff, pathStaticRoot) { return true; }
+        self.respondErrorClose(slot, 400);
+        return false;
     }
 
     // Parse one request off the front of the buffer; false = incomplete
@@ -6051,5 +6173,756 @@ WorkerServer :: struct {
         }
         errArena.deinit();
         self.writeMore(slot, false);
+    }
+}
+
+// ── Tier 2: a task for each connection ─────────────────────────────────
+//
+// Where no worker loop runs `run` (`io.Threaded`, `io.Dispatch`, an
+// `io.Evented` in `.stealing`, another `Io`), the accept task takes each
+// connection with `netAccept` and starts a task for it in `Server.taskConns`.
+// The task reads, parses and writes through `context.io`.
+
+private TaskErr :: error {
+    Closed;
+    Timeout;
+}
+
+private taskCount :: (p: *i64, d: i64) {
+    _ = @atomicFetchAdd(i64, p, d, .relaxed);
+}
+
+// The offset of the head terminator of the bytes in `buf`, at or past `from`.
+private headEnd :: (buf: [*]u8, len: i64, from: i64) -> ?i64 {
+    i := from;
+    while i + 3 < len {
+        if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { return i; }
+        i += 1;
+    }
+    return null;
+}
+
+// A connection of Tier 2, on the stack of its task. `Server.taskMu` guards
+// the links: the task unlinks the connection before it closes the descriptor
+// or gives it away, so `stop` shuts down only descriptors that are open.
+private TaskConn :: struct {
+    srv: *Server;
+    fd: i32;
+    tls: ?TlsConn = null;
+    buf: [*]u8 = null;
+    len: i64 = 0;
+    cap: i64 = 0;
+    wbuf: [*]u8 = null;
+    wcap: i64 = 0;
+    served: i64 = 0;
+    // 1 while the task waits for the first byte of a request, and in the TLS
+    // handshake.
+    idle: u32 = 0;
+    linked: bool = false;
+    h2: *H2ServerConn = null;
+    prev: *TaskConn = null;
+    next: *TaskConn = null;
+    // The streamed body of the request: its framing, the offset in `buf` of
+    // its next byte, and its end.
+    bodyChunked: bool = false;
+    bodyLeft: i64 = 0;
+    bodyAt: i64 = 0;
+    bodyDone: bool = false;
+    bodyFault: bool = false;
+    chunkState: i64 = 0;
+    date: [time.IMF_DATE_LEN]u8 = ---;
+    dateSecs: i64 = 0;
+
+    // Reads bytes of the connection into `dst` before `deadlineNs`.
+    readSome :: (self: *TaskConn, dst: [*]u8, cap: i64, deadlineNs: i64) -> (i64, !TaskErr) {
+        if tls := self.tls {
+            while true {
+                n, step := tls.read(dst, cap);
+                if step == TlsStep.Done {
+                    if n > 0 { return n; }
+                    raise .Closed;
+                }
+                if step == TlsStep.WantRead or step == TlsStep.WantWrite {
+                    ready := socket.awaitReady(self.fd, if step == TlsStep.WantRead then .read else .write, deadlineNs) catch { raise .Closed; };
+                    if !ready { raise .Timeout; }
+                    continue;
+                }
+                raise .Closed;
+            }
+        }
+        parts : [1][]u8 = .[ dst[0 .. cap] ];
+        n := io.operateTimeout(.netRead(.{ handle = self.fd, data = parts[0 .. 1] }), io.untilNs(deadlineNs)) catch |e| {
+            if e == .Timeout { raise .Timeout; }
+            raise .Closed;
+        };
+        if n == 0 { raise .Closed; }
+        return n;
+    }
+
+    // Writes `head`, then `body`. Each write that moves no byte within
+    // `timeoutRequestMs` ends the connection.
+    writeAll :: (self: *TaskConn, head: []u8, body: []u8) -> !TaskErr {
+        srv := self.srv;
+        if tls := self.tls {
+            try self.tlsWrite(tls, head);
+            try self.tlsWrite(tls, body);
+            return;
+        }
+        h := head;
+        b := body;
+        while h.len + b.len > 0 {
+            parts : [1][]u8 = .[ b ];
+            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.ms(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
+            taskCount(*srv.shard.stBytesOut, n);
+            if n < h.len {
+                h = h[n .. h.len];
+            } else {
+                b = b[n - h.len .. b.len];
+                h = h[h.len .. h.len];
+            }
+        }
+    }
+
+    tlsWrite :: (self: *TaskConn, tls: TlsConn, bytes: []u8) -> !TaskErr {
+        srv := self.srv;
+        off : i64 = 0;
+        while off < bytes.len {
+            n, step := tls.write(*bytes.ptr[off], bytes.len - off);
+            if step == TlsStep.Done and n > 0 {
+                taskCount(*srv.shard.stBytesOut, n);
+                off += n;
+                continue;
+            }
+            if step == TlsStep.Done or step == TlsStep.WantRead or step == TlsStep.WantWrite {
+                want : FdWant = if step == TlsStep.WantRead then .read else .write;
+                ready := socket.awaitReady(self.fd, want, time.monoNs() + srv.cfg.timeoutRequestMs * 1000000) catch { raise .Closed; };
+                if !ready { raise .Closed; }
+                continue;
+            }
+            raise .Closed;
+        }
+    }
+
+    // Drives the TLS handshake within `timeoutRequestMs`. A connection in its
+    // handshake is idle for `stop`.
+    handshake :: (self: *TaskConn, tls: TlsConn) -> bool {
+        @atomicStore(u32, *self.idle, 1, .seqCst);
+        done := !self.srv.stopping.load(.seqCst) and self.handshakeSteps(tls);
+        @atomicStore(u32, *self.idle, 0, .seqCst);
+        return done;
+    }
+
+    handshakeSteps :: (self: *TaskConn, tls: TlsConn) -> bool {
+        deadline := time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000;
+        while true {
+            step := tls.handshake();
+            if step == TlsStep.Done { return true; }
+            if step != TlsStep.WantRead and step != TlsStep.WantWrite { return false; }
+            ready := socket.awaitReady(self.fd, if step == TlsStep.WantRead then .read else .write, deadline) catch { return false; };
+            if !ready { return false; }
+        }
+        return false;
+    }
+
+    // Makes room for `need` bytes in `buf`, up to `readBufCap`.
+    growTo :: (self: *TaskConn, need: i64) -> bool {
+        if need <= self.cap { return true; }
+        limit := self.srv.cfg.readBufCap;
+        if need > limit { return false; }
+        target := self.cap * 2;
+        if target < need { target = need; }
+        if target > limit { target = limit; }
+        a := self.srv.ownAlloc;
+        nb : [*]u8 = mem.alloc(a, u8, target).ptr;
+        if nb == null { return false; }
+        if self.len > 0 { c.memcpy(nb, self.buf, self.len); }
+        a.deallocBytes(self.buf);
+        self.buf = nb;
+        self.cap = target;
+        return true;
+    }
+
+    // Sends the status with its reason and ends the connection: its side of
+    // the stream ends, and the bytes that the client still sends go until the
+    // end of its stream or `lingerTimeoutMs`.
+    errorClose :: (self: *TaskConn, status: i64, timedOut: bool) {
+        sh := self.srv.shard;
+        if timedOut {
+            taskCount(*sh.stTimeouts, 1);
+            sh.emit(EventKind.TIMEOUT, -1, status);
+        } else if status == 503 {
+            taskCount(*sh.stRejected, 1);
+            sh.emit(EventKind.REJECTED_503, -1, status);
+        } else {
+            sh.emit(EventKind.PARSE_ERROR, -1, status);
+        }
+        if !timedOut and status >= 400 and status < 500 { taskCount(*sh.st4xx, 1); }
+        else if !timedOut and status >= 500 { taskCount(*sh.st5xx, 1); }
+        resp : Response = .{ status = status, body = reasonFor(status) };
+        _ = self.writeResponse(*resp, false, false, .identity) catch { return; };
+        self.linger();
+    }
+
+    // Ends the side of the stream of the server, and reads the bytes that the
+    // client still sends until the end of its stream or `lingerTimeoutMs`, so
+    // that the response reaches the client before the close.
+    linger :: (self: *TaskConn) {
+        if self.tls != null { return; }
+        context.io.netShutdown(self.fd, .send) catch {};
+        deadline := time.monoNs() + self.srv.cfg.lingerTimeoutMs * 1000000;
+        scratch : [4096]u8 = ---;
+        while true {
+            _ = self.readSome(*scratch[0], 4096, deadline) catch { return; };
+        }
+    }
+
+    dateNow :: (self: *TaskConn) -> string {
+        now := time.nowSecs();
+        if now != self.dateSecs {
+            self.dateSecs = now;
+            time.formatImfDate(now, *self.date);
+        }
+        return string{ ptr = *self.date[0], len = time.IMF_DATE_LEN };
+    }
+
+    // Writes `resp`: the head and the body, the chunks of its producer, or a
+    // head alone for HEAD, 204 and 304.
+    writeResponse :: (self: *TaskConn, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding) -> (bool, !TaskErr) {
+        srv := self.srv;
+        noBody := resp.status == 204 or resp.status == 304;
+        date := self.dateNow();
+        streamed := resp.streamed and resp.producer != null and !noBody;
+        if streamed and !headOnly {
+            return try self.writeStream(resp, keep, encoding);
+        }
+        hl := respHeadLen(resp, keep, date, srv.cfg.serverName, noBody, streamed);
+        if !self.wbufFor(hl) { raise .Closed; }
+        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, noBody, streamed, self.wbuf);
+        body : []u8 = if headOnly or noBody or streamed then "" else resp.body;
+        try self.writeAll(string{ ptr = self.wbuf, len = w }, body);
+        return true;
+    }
+
+    wbufFor :: (self: *TaskConn, need: i64) -> bool {
+        if need <= self.wcap { return true; }
+        a := self.srv.ownAlloc;
+        if self.wbuf != null { a.deallocBytes(self.wbuf); }
+        self.wbuf = mem.alloc(a, u8, need).ptr;
+        self.wcap = if self.wbuf == null then 0 else need;
+        return self.wbuf != null;
+    }
+
+    // Writes the chunked head of `resp`, then each chunk of its producer and
+    // the last chunk.
+    writeStream :: (self: *TaskConn, resp: *Response, keep: bool, encoding: Encoding) -> (bool, !TaskErr) {
+        srv := self.srv;
+        a := srv.ownAlloc;
+        encoded : *EncodedProducer = null;
+        if encoding != .identity {
+            encoded = createEncodedProducer(encoding, srv.cfg.compressLevel, resp.producer, resp.producerCtx, a);
+            if encoded == null {
+                failed : Response = .{ status = 500, body = reasonFor(500), allowCompression = false };
+                return try self.writeResponse(*failed, keep, false, .identity);
+            }
+        }
+        date := self.dateNow();
+        hl := respHeadLen(resp, keep, date, srv.cfg.serverName, false, true);
+        need := if hl > STREAM_BUF_CAP then hl else STREAM_BUF_CAP;
+        if !self.wbufFor(need) {
+            destroyEncodedProducer(encoded, a);
+            raise .Closed;
+        }
+        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, false, true, self.wbuf);
+        sent := false;
+        self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch { sent = true; };
+        if sent {
+            destroyEncodedProducer(encoded, a);
+            raise .Closed;
+        }
+        DATA_OFF :: 18;
+        off : i64 = 0;
+        ok := true;
+        while ok {
+            produced : i64 = 0;
+            if encoded != null {
+                failed := false;
+                step := encoded.next(string{ ptr = *self.wbuf[DATA_OFF], len = STREAM_PIECE }) catch {
+                    failed = true;
+                    EncodedProduceStep{}
+                };
+                if failed { ok = false; break; }
+                if step.status == .pending and step.produced == 0 { continue; }
+                if step.status != .done { produced = step.produced; }
+            } else {
+                p := resp.producer;
+                produced = p(resp.producerCtx, off, *self.wbuf[DATA_OFF], STREAM_PIECE);
+                if produced < 0 or produced > STREAM_PIECE { ok = false; break; }
+            }
+            if produced == 0 { break; }
+            off += produced;
+            hbuf : [16]u8 = ---;
+            hdig := hexLenInto(produced, *hbuf[0]);
+            hstart := DATA_OFF - 2 - hdig;
+            for m in 0..hdig { self.wbuf[hstart + m] = hbuf[m]; }
+            self.wbuf[hstart + hdig] = '\r';
+            self.wbuf[hstart + hdig + 1] = '\n';
+            self.wbuf[DATA_OFF + produced] = '\r';
+            self.wbuf[DATA_OFF + produced + 1] = '\n';
+            self.writeAll(string{ ptr = *self.wbuf[hstart], len = DATA_OFF + produced + 2 - hstart }, "") catch { ok = false; };
+        }
+        destroyEncodedProducer(encoded, a);
+        if !ok { raise .Closed; }
+        try self.writeAll("0\r\n\r\n", "");
+        return true;
+    }
+
+    // Reads the streamed body of the request into `dst`: the bytes that
+    // `buf` holds first, then the socket. 0 at the end of the body, -1 at a
+    // fault of the body or the connection.
+    readBodyTask :: (self: *TaskConn, dst: [*]u8, cap: i64) -> i64 {
+        if self.bodyFault { return -1; }
+        if self.bodyDone or cap <= 0 { return 0; }
+        if !self.bodyChunked {
+            want := if cap < self.bodyLeft then cap else self.bodyLeft;
+            n := self.bodyBytes(dst, want) ?? { return -1; };
+            self.bodyLeft -= n;
+            if self.bodyLeft == 0 { self.bodyDone = true; }
+            return n;
+        }
+        // chunked: 0 size line, 1 data, 2 CRLF after data, 3 trailers
+        while true {
+            if self.chunkState == 1 {
+                want := if cap < self.bodyLeft then cap else self.bodyLeft;
+                n := self.bodyBytes(dst, want) ?? { return -1; };
+                self.bodyLeft -= n;
+                if self.bodyLeft == 0 { self.chunkState = 2; }
+                return n;
+            }
+            line := self.bodyLine() ?? { return -1; };
+            if self.chunkState == 2 {
+                if line.len != 0 { self.bodyFault = true; return -1; }
+                self.chunkState = 0;
+                continue;
+            }
+            if self.chunkState == 3 {
+                if line.len == 0 {
+                    self.bodyDone = true;
+                    return 0;
+                }
+                continue;
+            }
+            size : i64 = 0;
+            digits := 0;
+            k := 0;
+            while k < line.len and line[k] != ';' {
+                d := encoding.hexValue(line[k]) ?? {
+                    self.bodyFault = true;
+                    return -1;
+                };
+                if size > (1 << 58) { self.bodyFault = true; return -1; }
+                size = size * 16 + d;
+                digits += 1;
+                k += 1;
+            }
+            if digits == 0 { self.bodyFault = true; return -1; }
+            if size == 0 {
+                self.chunkState = 3;
+                continue;
+            }
+            self.bodyLeft = size;
+            self.chunkState = 1;
+        }
+        return -1;
+    }
+
+    // Up to `want` bytes of the body: from `buf` while it holds them, else
+    // from the socket. Null at a fault.
+    bodyBytes :: (self: *TaskConn, dst: [*]u8, want: i64) -> ?i64 {
+        held := self.len - self.bodyAt;
+        if held > 0 {
+            n := if want < held then want else held;
+            c.memcpy(dst, *self.buf[self.bodyAt], n);
+            self.bodyAt += n;
+            return n;
+        }
+        n := self.readSome(dst, want, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch {
+            self.bodyFault = true;
+            return null;
+        };
+        taskCount(*self.srv.shard.stBytesIn, n);
+        return n;
+    }
+
+    // The next CRLF-ended line of a chunked body, without its CRLF. The line
+    // stays in `buf`.
+    bodyLine :: (self: *TaskConn) -> ?string {
+        from := self.bodyAt;
+        while true {
+            i := from;
+            while i + 1 < self.len {
+                if self.buf[i] == '\r' and self.buf[i + 1] == '\n' {
+                    line := string{ ptr = *self.buf[self.bodyAt], len = i - self.bodyAt };
+                    self.bodyAt = i + 2;
+                    return line;
+                }
+                i += 1;
+            }
+            from = if self.len - 1 > self.bodyAt then self.len - 1 else self.bodyAt;
+            if self.len == self.cap {
+                if self.bodyAt > 0 {
+                    rest := self.len - self.bodyAt;
+                    c.memmove(self.buf, *self.buf[self.bodyAt], rest);
+                    from -= self.bodyAt;
+                    self.bodyAt = 0;
+                    self.len = rest;
+                } else if !self.growTo(self.len + 1) {
+                    self.bodyFault = true;
+                    return null;
+                }
+            }
+            n := self.readSome(*self.buf[self.len], self.cap - self.len, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch {
+                self.bodyFault = true;
+                return null;
+            };
+            taskCount(*self.srv.shard.stBytesIn, n);
+            self.len += n;
+        }
+        return null;
+    }
+
+    // Serves the requests of the connection until it ends.
+    serve :: (self: *TaskConn) {
+        srv := self.srv;
+        sh := srv.shard;
+        if !socket.setNonblocking(self.fd) {
+            sh.emit(EventKind.ACCEPT_FAULT, -1, 0);
+            return;
+        }
+        if acc := srv.cfg.tls {
+            tls := acc.accept(self.fd) ?? {
+                sh.emit(EventKind.TLS_HANDSHAKE_FAULT, -1, 0);
+                return;
+            };
+            self.tls = tls;
+            if !self.handshake(tls) {
+                sh.emit(EventKind.TLS_HANDSHAKE_FAULT, -1, 0);
+                return;
+            }
+            if srv.cfg.fibers {
+                if proto := tls.alpn() {
+                    if proto == "h2" {
+                        self.serveH2();
+                        return;
+                    }
+                }
+            }
+        }
+        initCap : i64 = READ_BUF_INITIAL;
+        if initCap > srv.cfg.readBufCap { initCap = srv.cfg.readBufCap; }
+        self.buf = mem.alloc(srv.ownAlloc, u8, initCap).ptr;
+        if self.buf == null { return; }
+        self.cap = initCap;
+        arena := mem.Arena.init(srv.ownAlloc, 65536);
+        while self.serveOne(*arena) {
+            arena.reset();
+            if arena.capacity() > WBUF_RETAIN_CAP + 4096 { arena.deinit(); }
+        }
+        arena.deinit();
+    }
+
+    // Serves one request. False where the connection ends.
+    serveOne :: (self: *TaskConn, arena: *mem.Arena) -> bool {
+        srv := self.srv;
+        sh := srv.shard;
+        cfg := *srv.cfg;
+        deadline := time.monoNs() + cfg.timeoutRequestMs * 1000000;
+        scan : i64 = 0;
+        contSent := false;
+        resume : ChunkScan = .{};
+        req : Request = .{};
+        hd : ReqHead = ---;
+        he : i64 = 0;
+        total : i64 = 0;
+        streamed := false;
+        while true {
+            if self.len == 0 {
+                // No byte of the request yet: an idle connection, which
+                // `stop` ends.
+                @atomicStore(u32, *self.idle, 1, .seqCst);
+                if srv.stopping.load(.seqCst) {
+                    @atomicStore(u32, *self.idle, 0, .seqCst);
+                    return false;
+                }
+                wait := if self.served == 0 then cfg.timeoutRequestMs else cfg.timeoutKeepaliveMs;
+                n, re := self.readSome(self.buf, self.cap, time.monoNs() + wait * 1000000);
+                @atomicStore(u32, *self.idle, 0, .seqCst);
+                if re {
+                    if re == .Timeout {
+                        taskCount(*sh.stTimeouts, 1);
+                        sh.emit(EventKind.TIMEOUT, -1, 0);
+                    }
+                    return false;
+                }
+                taskCount(*sh.stBytesIn, n);
+                self.len = n;
+                deadline = time.monoNs() + cfg.timeoutRequestMs * 1000000;
+            }
+            // the cleartext preface of HTTP/2, on the first request.
+            if cfg.fibers and self.tls == null and self.served == 0 {
+                n := if self.len < H2_PREFACE.len then self.len else H2_PREFACE.len;
+                held := string{ ptr = self.buf, len = n };
+                if held == H2_PREFACE[0 .. n] {
+                    if n == H2_PREFACE.len {
+                        self.serveH2();
+                        return false;
+                    }
+                    if !self.readMore(deadline) { return false; }
+                    continue;
+                }
+            }
+            end := headEnd(self.buf, self.len, scan) ?? {
+                scan = if self.len > 3 then self.len - 3 else 0;
+                if self.len == self.cap and !self.growTo(self.len + 1) {
+                    self.errorClose(431, false);
+                    return false;
+                }
+                if !self.readMore(deadline) { return false; }
+                continue;
+            };
+            he = end;
+            req = .{};
+            hd = parseHead(self.buf, he, cfg, cfg.streamRequestBody, *req) catch |e| {
+                self.errorClose(headStatus(e), false);
+                return false;
+            };
+            if cfg.streamRequestBody and (hd.teCount > 0 or hd.clen > 0) {
+                streamed = true;
+                break;
+            }
+            maxBody := cfg.maxBody;
+            if maxBody <= 0 or maxBody > cfg.readBufCap { maxBody = cfg.readBufCap; }
+            bodyStart := he + 4;
+            if hd.teCount > 0 {
+                cr := decodeChunked(*self.buf[bodyStart], self.len - bodyStart, maxBody, resume);
+                if cr.status == ChunkStatus.OK {
+                    total = bodyStart + cr.rawLen;
+                    req.body = string{ ptr = *self.buf[bodyStart], len = cr.decodedLen };
+                    break;
+                }
+                if cr.status == ChunkStatus.TOO_BIG { self.errorClose(413, false); return false; }
+                if cr.status != ChunkStatus.NEED_MORE { self.errorClose(400, false); return false; }
+                resume = ChunkScan{ rp = cr.resumeRp, decoded = cr.resumeDecoded };
+                if self.len == self.cap and !self.growTo(self.len + 1) {
+                    self.errorClose(413, false);
+                    return false;
+                }
+            } else {
+                if hd.clen > maxBody { self.errorClose(413, false); return false; }
+                total = bodyStart + hd.clen;
+                if total > cfg.readBufCap { self.errorClose(413, false); return false; }
+                if self.len >= total {
+                    req.body = string{ ptr = *self.buf[bodyStart], len = hd.clen };
+                    break;
+                }
+                if !self.growTo(total) { self.errorClose(413, false); return false; }
+            }
+            if hd.expectContinue and !contSent {
+                contSent = true;
+                self.writeAll("HTTP/1.1 100 Continue\r\n\r\n", "") catch { return false; };
+            }
+            if !self.readMore(deadline) { return false; }
+        }
+
+        if !canonTarget(self.buf, *req, hd.pathOff, hd.pathStaticRoot) {
+            self.errorClose(400, false);
+            return false;
+        }
+        req.keepAlive = !asciiIeq(req.version, "http/1.0");
+        cnv := findHeader(*req, "connection");
+        if tokenListHas(cnv, "close") { req.keepAlive = false; }
+        else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
+        self.served += 1;
+        keep := req.keepAlive and self.served < cfg.requestCount;
+        isHead := asciiIeq(req.method, "head");
+        req.deadlineMs = cfg.handlerTimeoutMs;
+        if streamed {
+            if hd.expectContinue {
+                self.writeAll("HTTP/1.1 100 Continue\r\n\r\n", "") catch { return false; };
+            }
+            // The head goes to the request arena: the body bytes take the
+            // front of `buf`, which can grow while the handler reads.
+            hdrTotal := he + 4;
+            raw : [*]u8 = mem.alloc(arena, u8, hdrTotal).ptr;
+            if raw == null {
+                self.errorClose(503, false);
+                return false;
+            }
+            c.memcpy(raw, self.buf, hdrTotal);
+            req.method = string{ ptr = raw, len = req.method.len };
+            if !hd.pathStaticRoot { req.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
+            if hd.authLen > 0 { req.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
+            req.version = string{ ptr = *raw[hd.vs], len = req.version.len };
+            req.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
+            rest := self.len - hdrTotal;
+            if rest > 0 { c.memmove(self.buf, *self.buf[hdrTotal], rest); }
+            self.len = rest;
+            self.bodyChunked = hd.teCount > 0;
+            self.bodyLeft = if self.bodyChunked then 0 else hd.clen;
+            self.bodyAt = 0;
+            self.bodyDone = false;
+            self.bodyFault = false;
+            self.chunkState = 0;
+            req.bodyReadFn = taskBodyRead;
+            req.bodyReadCtx = @reinterpret(usize, self);
+        }
+
+        resp : Response = .{};
+        h := srv.handler;
+        sent := true;
+        push .{ allocator = arena } {
+            h(*req, *resp, srv.ctx);
+            if streamed and !self.bodyDone {
+                // The handler answered before the end of its body.
+                keep = false;
+                if resp.upgrade != null {
+                    dropUpgrade(resp.upgrade?!, srv.ownAlloc);
+                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                }
+            }
+            // A stop that began during the handler ends the connection.
+            if srv.stopping.load(.acquire) { keep = false; }
+            if resp.upgrade == null {
+                encoding := prepareContentEncoding(*req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
+            }
+        }
+        taskCount(*sh.stRequests, 1);
+        if up := resp.upgrade {
+            date := self.dateNow();
+            hl := switchHeadLen(*resp, date, cfg.serverName);
+            if !self.wbufFor(hl) {
+                dropUpgrade(up, srv.ownAlloc);
+                return false;
+            }
+            w := switchHeadWrite(*resp, date, cfg.serverName, self.wbuf);
+            self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch {
+                dropUpgrade(up, srv.ownAlloc);
+                return false;
+            };
+            self.handOver(up, if streamed then self.bodyAt else total);
+            return false;
+        }
+        if !sent { return false; }
+        if streamed and !self.bodyDone {
+            self.linger();
+            return false;
+        }
+        if !keep { return false; }
+        consumed := if streamed then self.bodyAt else total;
+        rest := self.len - consumed;
+        if rest > 0 { c.memmove(self.buf, *self.buf[consumed], rest); }
+        self.len = rest;
+        return true;
+    }
+
+    // Reads more bytes of the request before `deadlineNs`. False where the
+    // connection ended: a timeout answers 408.
+    readMore :: (self: *TaskConn, deadlineNs: i64) -> bool {
+        n := self.readSome(*self.buf[self.len], self.cap - self.len, deadlineNs) catch |e| {
+            if e == .Timeout { self.errorClose(408, true); }
+            return false;
+        };
+        taskCount(*self.srv.shard.stBytesIn, n);
+        self.len += n;
+        return true;
+    }
+
+    // Gives the connection to the take of `up`, with the bytes past the
+    // request.
+    handOver :: (self: *TaskConn, up: Upgrade, consumed: i64) {
+        srv := self.srv;
+        sh := srv.shard;
+        srv.taskUnlink(self);
+        pending := string{ ptr = *self.buf[consumed], len = self.len - consumed };
+        link : Link = .{ fd = self.fd, tls = self.tls, pending = pending };
+        self.fd = -1;
+        self.tls = null;
+        sh.emit(EventKind.UPGRADE, -1, 0);
+        take := up.take;
+        push .{ allocator = srv.ownAlloc } {
+            take(up.state, link);
+        }
+    }
+
+    // Serves the connection as HTTP/2 with the bytes of `buf`, on this task.
+    serveH2 :: (self: *TaskConn) {
+        srv := self.srv;
+        cfg := *srv.cfg;
+        maxBody := if cfg.maxBody > 0 then cfg.maxBody else cfg.readBufCap;
+        opts := H2ServeOpts{
+            handler = srv.handler, appCtx = srv.ctx,
+            maxStreams = cfg.h2MaxStreams,
+            idleTimeoutMs = cfg.h2IdleTimeoutMs,
+            writeTimeoutMs = cfg.h2WriteTimeoutMs,
+            keepaliveIntervalMs = cfg.h2KeepaliveIntervalMs,
+            keepaliveTimeoutMs = cfg.h2KeepaliveTimeoutMs,
+            streamBody = cfg.streamRequestBody, maxBody = maxBody,
+            maxHeaderBlock = cfg.readBufCap,
+            serverName = cfg.serverName,
+            ended = taskH2Ended, endedCtx = @reinterpret(usize, self),
+            slot = -1, gen = 0,
+        };
+        initial := string{ ptr = self.buf, len = self.len };
+        push .{ allocator = srv.ownAlloc } {
+            h2 := H2ServerConn.open(srv.ownAlloc, self.fd, self.tls, opts, initial);
+            self.tls = null;
+            self.len = 0;
+            srv.taskMu.lockUncancelable();
+            self.h2 = h2;
+            if srv.stopping.load(.seqCst) { h2.drain(); }
+            srv.taskMu.unlock();
+            h2ServeConn(h2);
+            // The hold of the server: the connection unlinked at its end.
+            h2.release();
+        }
+    }
+
+    // Frees what the connection holds, after it unlinked.
+    release :: (self: *TaskConn) {
+        srv := self.srv;
+        if self.linked { srv.taskUnlink(self); }
+        if tls := self.tls { tls.close(); }
+        self.tls = null;
+        if self.fd >= 0 {
+            fds : [1]i64 = .[ self.fd.(i64) ];
+            context.io.netClose(fds[0 .. 1]);
+            self.fd = -1;
+        }
+        if self.buf != null { srv.ownAlloc.deallocBytes(self.buf); }
+        if self.wbuf != null { srv.ownAlloc.deallocBytes(self.wbuf); }
+        self.buf = null;
+        self.wbuf = null;
+    }
+}
+
+private taskBodyRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
+    tc : *TaskConn = @reinterpret(*TaskConn, ctx);
+    return tc.readBodyTask(dst, cap);
+}
+
+// The HTTP/2 connection of a task ended: the task unlinks it and closes its
+// descriptor.
+private taskH2Ended :: (ctx: usize, slot: i64, gen: i64) {
+    tc : *TaskConn = @reinterpret(*TaskConn, ctx);
+    tc.srv.taskUnlink(tc);
+    fds : [1]i64 = .[ tc.fd.(i64) ];
+    context.io.netClose(fds[0 .. 1]);
+    tc.fd = -1;
+}
+
+private dropUpgrade :: (up: Upgrade, a: Allocator) {
+    drop := up.drop;
+    push .{ allocator = a } {
+        drop(up.state);
     }
 }
