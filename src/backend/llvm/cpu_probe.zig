@@ -11,6 +11,7 @@ const emit = @import("../../ir/emit_llvm.zig");
 const cpu_features = @import("../../cpu_features.zig");
 
 const LLVMEmitter = emit.LLVMEmitter;
+const TargetConfig = @import("../../target.zig").TargetConfig;
 
 /// How the probe reads one feature.
 pub const Probe = union(enum) {
@@ -20,7 +21,16 @@ pub const Probe = union(enum) {
     /// Every one of `bits` of `getauxval(at)`.
     auxval: struct { at: u8, bits: []const u6 },
     /// Every one of the `sysctlbyname` keys is present and non-zero.
-    sysctl: []const [:0]const u8,
+    sysctl: []const SysctlKey,
+    /// `IsProcessorFeaturePresent(feature)` of kernel32 is non-zero.
+    windows: u32,
+};
+
+/// A `sysctlbyname` key. macOS 11 has no `hw.optional.arm.FEAT_*` keys: there
+/// the key reads `fallback`, the name that macOS 11 gives the feature.
+pub const SysctlKey = struct {
+    name: [:0]const u8,
+    fallback: ?[:0]const u8 = null,
 };
 
 pub const Entry = struct {
@@ -35,6 +45,12 @@ const AT_HWCAP2: u8 = 26;
 const XCR0_AVX: u32 = 0x06;
 /// XCR0 bits 1, 2, 5, 6 and 7: SSE, AVX, opmask and ZMM state.
 const XCR0_AVX512: u32 = 0xE6;
+/// XCR0 bit 19: the extended general-purpose registers of APX.
+const XCR0_APX: u32 = 1 << 19;
+/// CPUID.(7,1):EDX bit 21, APX_F, gives every APX feature that LLVM names.
+fn apx(name: []const u8) Entry {
+    return .{ .llvm_name = name, .probe = .{ .cpuid = .{ .leaf = 7, .subleaf = 1, .reg = 3, .bit = 21, .os = XCR0_APX } } };
+}
 
 /// x86-64. Extended leaves (0x8000_0001) and leaf 7 are guarded by the
 /// maximum leaf that leaf 0 and 0x8000_0000 report.
@@ -61,10 +77,13 @@ pub const x86_table = [_]Entry{
     .{ .llvm_name = "rdseed", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 18 } } },
     .{ .llvm_name = "adx", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 19 } } },
     .{ .llvm_name = "avx512ifma", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 21, .os = XCR0_AVX512 } } },
+    .{ .llvm_name = "avx512cd", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 28, .os = XCR0_AVX512 } } },
     .{ .llvm_name = "sha", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 29 } } },
     .{ .llvm_name = "avx512bw", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 30, .os = XCR0_AVX512 } } },
     .{ .llvm_name = "avx512vl", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 1, .bit = 31, .os = XCR0_AVX512 } } },
     .{ .llvm_name = "avx512vbmi", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 2, .bit = 1, .os = XCR0_AVX512 } } },
+    // OSPKE: the CPU has PKU and the OS enabled it.
+    .{ .llvm_name = "pku", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 2, .bit = 4 } } },
     .{ .llvm_name = "gfni", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 2, .bit = 8 } } },
     .{ .llvm_name = "vaes", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 2, .bit = 9, .os = XCR0_AVX } } },
     .{ .llvm_name = "vpclmulqdq", .probe = .{ .cpuid = .{ .leaf = 7, .reg = 2, .bit = 10, .os = XCR0_AVX } } },
@@ -74,6 +93,14 @@ pub const x86_table = [_]Entry{
     .{ .llvm_name = "lzcnt", .probe = .{ .cpuid = .{ .leaf = 0x8000_0001, .reg = 2, .bit = 5 } } },
     .{ .llvm_name = "sse4a", .probe = .{ .cpuid = .{ .leaf = 0x8000_0001, .reg = 2, .bit = 6 } } },
     .{ .llvm_name = "prfchw", .probe = .{ .cpuid = .{ .leaf = 0x8000_0001, .reg = 2, .bit = 8 } } },
+    apx("egpr"),
+    apx("push2pop2"),
+    apx("ppx"),
+    apx("ndd"),
+    apx("ccmp"),
+    apx("nf"),
+    apx("cf"),
+    apx("zu"),
 };
 
 /// AArch64 Linux and Android: `getauxval(AT_HWCAP)` and `AT_HWCAP2`. A
@@ -105,22 +132,46 @@ pub const aarch64_linux_table = [_]Entry{
     .{ .llvm_name = "mte", .probe = .{ .auxval = .{ .at = AT_HWCAP2, .bits = &.{18} } } },
 };
 
-/// AArch64 Darwin: the `hw.optional.arm.FEAT_*` keys of `sysctlbyname`.
+/// AArch64 Darwin: the `hw.optional.arm.FEAT_*` keys of `sysctlbyname`. On
+/// macOS 11, every Apple arm64 CPU has AES, PMULL, SHA1 and SHA256, and
+/// `hw.optional.arm64` stands for them.
 pub const aarch64_darwin_table = [_]Entry{
-    .{ .llvm_name = "aes", .probe = .{ .sysctl = &.{ "hw.optional.arm.FEAT_AES", "hw.optional.arm.FEAT_PMULL" } } },
-    .{ .llvm_name = "sha2", .probe = .{ .sysctl = &.{ "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_SHA256" } } },
-    .{ .llvm_name = "sha3", .probe = .{ .sysctl = &.{ "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_SHA256", "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_SHA512" } } },
-    .{ .llvm_name = "crc", .probe = .{ .sysctl = &.{"hw.optional.armv8_crc32"} } },
-    .{ .llvm_name = "lse", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_LSE"} } },
-    .{ .llvm_name = "fullfp16", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_FP16"} } },
-    .{ .llvm_name = "rdm", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_RDM"} } },
-    .{ .llvm_name = "dotprod", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_DotProd"} } },
-    .{ .llvm_name = "fp16fml", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_FHM"} } },
-    .{ .llvm_name = "i8mm", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_I8MM"} } },
-    .{ .llvm_name = "bf16", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_BF16"} } },
-    .{ .llvm_name = "bti", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_BTI"} } },
-    .{ .llvm_name = "sme", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_SME"} } },
-    .{ .llvm_name = "sme2", .probe = .{ .sysctl = &.{"hw.optional.arm.FEAT_SME2"} } },
+    .{ .llvm_name = "aes", .probe = .{ .sysctl = &.{ armKey("FEAT_AES", "hw.optional.arm64"), armKey("FEAT_PMULL", "hw.optional.arm64") } } },
+    .{ .llvm_name = "sha2", .probe = .{ .sysctl = &.{ armKey("FEAT_SHA1", "hw.optional.arm64"), armKey("FEAT_SHA256", "hw.optional.arm64") } } },
+    .{ .llvm_name = "sha3", .probe = .{ .sysctl = &.{
+        armKey("FEAT_SHA1", "hw.optional.arm64"),
+        armKey("FEAT_SHA256", "hw.optional.arm64"),
+        armKey("FEAT_SHA3", "hw.optional.armv8_2_sha3"),
+        armKey("FEAT_SHA512", "hw.optional.armv8_2_sha512"),
+    } } },
+    .{ .llvm_name = "crc", .probe = .{ .sysctl = &.{.{ .name = "hw.optional.armv8_crc32" }} } },
+    .{ .llvm_name = "lse", .probe = .{ .sysctl = &.{armKey("FEAT_LSE", "hw.optional.armv8_1_atomics")} } },
+    .{ .llvm_name = "fullfp16", .probe = .{ .sysctl = &.{armKey("FEAT_FP16", "hw.optional.neon_fp16")} } },
+    .{ .llvm_name = "rdm", .probe = .{ .sysctl = &.{armKey("FEAT_RDM", null)} } },
+    .{ .llvm_name = "dotprod", .probe = .{ .sysctl = &.{armKey("FEAT_DotProd", null)} } },
+    .{ .llvm_name = "fp16fml", .probe = .{ .sysctl = &.{armKey("FEAT_FHM", "hw.optional.armv8_2_fhm")} } },
+    .{ .llvm_name = "complxnum", .probe = .{ .sysctl = &.{armKey("FEAT_FCMA", "hw.optional.armv8_3_compnum")} } },
+    .{ .llvm_name = "i8mm", .probe = .{ .sysctl = &.{armKey("FEAT_I8MM", null)} } },
+    .{ .llvm_name = "bf16", .probe = .{ .sysctl = &.{armKey("FEAT_BF16", null)} } },
+    .{ .llvm_name = "bti", .probe = .{ .sysctl = &.{armKey("FEAT_BTI", null)} } },
+    .{ .llvm_name = "mte", .probe = .{ .sysctl = &.{armKey("FEAT_MTE2", null)} } },
+    .{ .llvm_name = "sme", .probe = .{ .sysctl = &.{armKey("FEAT_SME", null)} } },
+    .{ .llvm_name = "sme2", .probe = .{ .sysctl = &.{armKey("FEAT_SME2", null)} } },
+};
+
+fn armKey(comptime feat: []const u8, fallback: ?[:0]const u8) SysctlKey {
+    return .{ .name = "hw.optional.arm." ++ feat, .fallback = fallback };
+}
+
+/// AArch64 Windows: the `PF_ARM_*` features of `IsProcessorFeaturePresent`.
+pub const aarch64_windows_table = [_]Entry{
+    .{ .llvm_name = "aes", .probe = .{ .windows = 30 } },
+    .{ .llvm_name = "sha2", .probe = .{ .windows = 30 } },
+    .{ .llvm_name = "crc", .probe = .{ .windows = 31 } },
+    .{ .llvm_name = "lse", .probe = .{ .windows = 34 } },
+    .{ .llvm_name = "dotprod", .probe = .{ .windows = 43 } },
+    .{ .llvm_name = "jsconv", .probe = .{ .windows = 44 } },
+    .{ .llvm_name = "rcpc", .probe = .{ .windows = 45 } },
 };
 
 /// The probe table of the target, or null for a target with no probes.
@@ -130,8 +181,48 @@ pub fn tableFor(e: *const LLVMEmitter) ?[]const Entry {
     if (tc.isAarch64()) {
         if (tc.isLinux() or tc.isAndroid()) return &aarch64_linux_table;
         if (tc.isMacOS() or tc.isIOS()) return &aarch64_darwin_table;
+        if (tc.isWindows()) return &aarch64_windows_table;
     }
     return null;
+}
+
+/// For each entry of `table`, the entries that LLVM enables with it: bit `k`
+/// of `out[i]` is set when `+table[i]` turns on `table[k]` in the `generic`
+/// subtarget of `tc`'s triple, and the `generic` subtarget does not have it.
+/// A `@cpu.enable` body may use what its features imply, so a probe gives a
+/// feature only with every entry that it implies.
+pub fn implications(tc: TargetConfig, table: []const Entry, out: []u64) void {
+    std.debug.assert(out.len == table.len);
+    var names_buf: [63][*:0]const u8 = undefined;
+    const names = names_buf[0..table.len];
+    for (table, names) |entry, *name| name.* = cpuFeatureName(entry.llvm_name);
+    var generic = tc;
+    generic.cpu = "generic";
+    generic.features = "";
+    var base_buf: [63]?bool = undefined;
+    const base = base_buf[0..table.len];
+    generic.baselineHasFeatures(names, base);
+    var with_buf: [63]?bool = undefined;
+    const with = with_buf[0..table.len];
+    var flag_buf: [64]u8 = undefined;
+    for (table, out, 0..) |entry, *mask, i| {
+        mask.* = 0;
+        var with_one = generic;
+        with_one.features = (std.fmt.bufPrintZ(&flag_buf, "+{s}", .{entry.llvm_name}) catch unreachable).ptr;
+        with_one.baselineHasFeatures(names, with);
+        for (with, base, 0..) |on, before, k| {
+            if (k == i) continue;
+            if ((on orelse false) and !(before orelse false)) mask.* |= @as(u64, 1) << @intCast(k);
+        }
+    }
+}
+
+/// The catalog's zero-terminated spelling of `llvm_name`.
+fn cpuFeatureName(llvm_name: []const u8) [*:0]const u8 {
+    for (cpu_features.features) |f| {
+        if (std.mem.eql(u8, f.llvm_name, llvm_name)) return f.llvm_name.ptr;
+    }
+    unreachable;
 }
 
 fn targetArch(e: *const LLVMEmitter) ?cpu_features.Arch {
@@ -228,22 +319,33 @@ fn emitProbeHelper(e: *LLVMEmitter, global: c.LLVMValueRef) c.LLVMValueRef {
     const entry = c.LLVMAppendBasicBlockInContext(e.context, func, "entry");
     c.LLVMPositionBuilderAtEnd(e.builder, entry);
 
-    const errno_ptr = errnoLocation(e);
+    const table = tableFor(e) orelse &.{};
+    const errno_ptr = if (callsLibc(e, table)) errnoLocation(e) else null;
     const i32_ty = c.LLVMInt32TypeInContext(e.context);
     const saved_errno = if (errno_ptr) |p| c.LLVMBuildLoad2(e.builder, i32_ty, p, "errno.saved") else null;
 
+    var has_buf: [63]c.LLVMValueRef = undefined;
+    const has = has_buf[0..table.len];
+    if (e.target_config.isX86_64()) {
+        x86Probes(e, table, has);
+    } else for (table, has) |entry_, *out| {
+        out.* = switch (entry_.probe) {
+            .auxval => |a| auxvalHas(e, a.at, a.bits),
+            .sysctl => |keys| sysctlHas(e, keys),
+            .windows => |pf| windowsHas(e, pf),
+            .cpuid => unreachable,
+        };
+    }
+    var implied_buf: [63]u64 = undefined;
+    const implied = implied_buf[0..table.len];
+    implications(e.target_config, table, implied);
     var word = c.LLVMConstInt(i64_ty, @as(u64, 1) << 63, 0);
-    if (tableFor(e)) |table| {
-        if (e.target_config.isX86_64()) {
-            word = x86Word(e, table, word);
-        } else for (table, 0..) |entry_, i| {
-            const has = switch (entry_.probe) {
-                .auxval => |a| auxvalHas(e, a.at, a.bits),
-                .sysctl => |keys| sysctlHas(e, keys),
-                .cpuid => unreachable,
-            };
-            word = setBit(e, word, has, i);
+    for (has, implied, 0..) |own, mask, i| {
+        var all = own;
+        for (0..table.len) |k| {
+            if (mask >> @intCast(k) & 1 == 1) all = c.LLVMBuildAnd(e.builder, all, has[k], "");
         }
+        word = setBit(e, word, all, i);
     }
 
     if (errno_ptr) |p| _ = c.LLVMBuildStore(e.builder, saved_errno, p);
@@ -252,6 +354,47 @@ fn emitProbeHelper(e: *LLVMEmitter, global: c.LLVMValueRef) c.LLVMValueRef {
     c.LLVMSetAlignment(store, 8);
     _ = c.LLVMBuildRet(e.builder, word);
     return func;
+}
+
+/// True when a probe of `table` calls the C library, which may set `errno`.
+fn callsLibc(e: *const LLVMEmitter, table: []const Entry) bool {
+    for (table) |entry| switch (entry.probe) {
+        .auxval, .sysctl => return true,
+        .cpuid => |p| if (p.os == XCR0_AVX512 and darwinX86(e)) return true,
+        .windows => {},
+    };
+    return false;
+}
+
+/// XNU gives a thread the ZMM state at its first AVX-512 instruction, so
+/// XCR0 does not show it before: on Darwin x86-64, `hw.optional.avx512f`
+/// tells that the OS supports AVX-512.
+fn darwinX86(e: *const LLVMEmitter) bool {
+    const tc = e.target_config;
+    return tc.isX86_64() and (tc.isMacOS() or tc.isIOS());
+}
+
+fn windowsHas(e: *LLVMEmitter, feature: u32) c.LLVMValueRef {
+    const i32_ty = c.LLVMInt32TypeInContext(e.context);
+    var param = [1]c.LLVMTypeRef{i32_ty};
+    const fn_ty = c.LLVMFunctionType(i32_ty, &param, 1, 0);
+    const name = "IsProcessorFeaturePresent";
+    const func = c.LLVMGetNamedFunction(e.llvm_module, name) orelse blk: {
+        linkKernel32(e);
+        break :blk c.LLVMAddFunction(e.llvm_module, name, fn_ty);
+    };
+    var args = [1]c.LLVMValueRef{c.LLVMConstInt(i32_ty, feature, 0)};
+    const value = c.LLVMBuildCall2(e.builder, fn_ty, func, &args, 1, "pf");
+    return c.LLVMBuildICmp(e.builder, c.LLVMIntNE, value, c.LLVMConstInt(i32_ty, 0, 0), "");
+}
+
+/// The object asks the linker for kernel32.lib, which has
+/// `IsProcessorFeaturePresent`.
+fn linkKernel32(e: *LLVMEmitter) void {
+    const option = "/DEFAULTLIB:kernel32.lib";
+    var strings = [1]c.LLVMMetadataRef{c.LLVMMDStringInContext2(e.context, option, option.len)};
+    const node = c.LLVMMDNodeInContext2(e.context, &strings, 1);
+    c.LLVMAddNamedMetadataOperand(e.llvm_module, "llvm.linker.options", c.LLVMMetadataAsValue(e.context, node));
 }
 
 fn setBit(e: *LLVMEmitter, word: c.LLVMValueRef, has: c.LLVMValueRef, bit: usize) c.LLVMValueRef {
@@ -291,7 +434,22 @@ fn auxvalHas(e: *LLVMEmitter, at: u8, bits: []const u6) c.LLVMValueRef {
     return c.LLVMBuildICmp(e.builder, c.LLVMIntEQ, masked, c.LLVMConstInt(i64_ty, mask, 0), "");
 }
 
-fn sysctlHas(e: *LLVMEmitter, keys: []const [:0]const u8) c.LLVMValueRef {
+fn sysctlHas(e: *LLVMEmitter, keys: []const SysctlKey) c.LLVMValueRef {
+    var all = c.LLVMConstInt(c.LLVMInt1TypeInContext(e.context), 1, 0);
+    for (keys) |key| {
+        const found, const on = sysctlRead(e, key.name);
+        const value = if (key.fallback) |fallback| blk: {
+            _, const old_on = sysctlRead(e, fallback);
+            break :blk c.LLVMBuildSelect(e.builder, found, on, old_on, "");
+        } else on;
+        all = c.LLVMBuildAnd(e.builder, all, value, "");
+    }
+    return all;
+}
+
+/// `sysctlbyname(name)` as two `i1`: the key exists, and the key exists and
+/// is non-zero.
+fn sysctlRead(e: *LLVMEmitter, key: [:0]const u8) struct { c.LLVMValueRef, c.LLVMValueRef } {
     const i32_ty = c.LLVMInt32TypeInContext(e.context);
     const i64_ty = c.LLVMInt64TypeInContext(e.context);
     const ptr = e.cached_ptr;
@@ -300,23 +458,15 @@ fn sysctlHas(e: *LLVMEmitter, keys: []const [:0]const u8) c.LLVMValueRef {
     const func = c.LLVMGetNamedFunction(e.llvm_module, "sysctlbyname") orelse c.LLVMAddFunction(e.llvm_module, "sysctlbyname", fn_ty);
     const value_slot = c.LLVMBuildAlloca(e.builder, i32_ty, "sysctl.value");
     const size_slot = c.LLVMBuildAlloca(e.builder, i64_ty, "sysctl.size");
-    var all = c.LLVMConstInt(c.LLVMInt1TypeInContext(e.context), 1, 0);
-    for (keys) |key| {
-        _ = c.LLVMBuildStore(e.builder, c.LLVMConstInt(i32_ty, 0, 0), value_slot);
-        _ = c.LLVMBuildStore(e.builder, c.LLVMConstInt(i64_ty, 4, 0), size_slot);
-        const name = c.LLVMBuildGlobalStringPtr(e.builder, key.ptr, "sysctl.key");
-        var args = [5]c.LLVMValueRef{ name, value_slot, size_slot, c.LLVMConstNull(ptr), c.LLVMConstInt(i64_ty, 0, 0) };
-        const ret = c.LLVMBuildCall2(e.builder, fn_ty, func, &args, 5, "sysctl.ret");
-        const value = c.LLVMBuildLoad2(e.builder, i32_ty, value_slot, "sysctl.v");
-        const ok = c.LLVMBuildAnd(
-            e.builder,
-            c.LLVMBuildICmp(e.builder, c.LLVMIntEQ, ret, c.LLVMConstInt(i32_ty, 0, 0), ""),
-            c.LLVMBuildICmp(e.builder, c.LLVMIntNE, value, c.LLVMConstInt(i32_ty, 0, 0), ""),
-            "",
-        );
-        all = c.LLVMBuildAnd(e.builder, all, ok, "");
-    }
-    return all;
+    _ = c.LLVMBuildStore(e.builder, c.LLVMConstInt(i32_ty, 0, 0), value_slot);
+    _ = c.LLVMBuildStore(e.builder, c.LLVMConstInt(i64_ty, 4, 0), size_slot);
+    const name = c.LLVMBuildGlobalStringPtr(e.builder, key.ptr, "sysctl.key");
+    var args = [5]c.LLVMValueRef{ name, value_slot, size_slot, c.LLVMConstNull(ptr), c.LLVMConstInt(i64_ty, 0, 0) };
+    const ret = c.LLVMBuildCall2(e.builder, fn_ty, func, &args, 5, "sysctl.ret");
+    const value = c.LLVMBuildLoad2(e.builder, i32_ty, value_slot, "sysctl.v");
+    const found = c.LLVMBuildICmp(e.builder, c.LLVMIntEQ, ret, c.LLVMConstInt(i32_ty, 0, 0), "");
+    const on = c.LLVMBuildAnd(e.builder, found, c.LLVMBuildICmp(e.builder, c.LLVMIntNE, value, c.LLVMConstInt(i32_ty, 0, 0), ""), "");
+    return .{ found, on };
 }
 
 /// `cpuid(leaf, subleaf)` as `{eax, ebx, ecx, edx}`. `rbx` is saved in a
@@ -349,54 +499,61 @@ fn xgetbv0(e: *LLVMEmitter) c.LLVMValueRef {
     return c.LLVMBuildExtractValue(e.builder, pair, 0, "xcr0");
 }
 
-/// The x86 word. Leaf 1 runs always. Leaf 7 runs when leaf 0 reports it,
-/// and 0x8000_0001 when 0x8000_0000 reports it; a skipped leaf reads as 0.
-/// `xgetbv` runs only when leaf 1 reports OSXSAVE (ECX bit 27).
-fn x86Word(e: *LLVMEmitter, table: []const Entry, start: c.LLVMValueRef) c.LLVMValueRef {
+/// The x86 probes. Leaf 1 runs always. Leaf 7 runs when leaf 0 reports it,
+/// subleaf (7,1) when leaf 7 reports it, and 0x8000_0001 when 0x8000_0000
+/// reports it. A skipped leaf reads as 0. `xgetbv` runs only when leaf 1
+/// reports OSXSAVE (ECX bit 27).
+fn x86Probes(e: *LLVMEmitter, table: []const Entry, out: []c.LLVMValueRef) void {
     const i32_ty = c.LLVMInt32TypeInContext(e.context);
     const zero = c.LLVMConstInt(i32_ty, 0, 0);
     const max_leaf = c.LLVMBuildExtractValue(e.builder, cpuid(e, zero, zero), 0, "max.leaf");
     const max_ext = c.LLVMBuildExtractValue(e.builder, cpuid(e, c.LLVMConstInt(i32_ty, 0x8000_0000, 0), zero), 0, "max.ext");
     const leaf1 = cpuid(e, c.LLVMConstInt(i32_ty, 1, 0), zero);
-    const leaf7 = guardedCpuid(e, max_leaf, 7, c.LLVMIntUGE);
-    const ext1 = guardedCpuid(e, max_ext, 0x8000_0001, c.LLVMIntUGE);
+    const leaf7 = guardedCpuid(e, max_leaf, 7, 0);
+    const max_sub7 = c.LLVMBuildExtractValue(e.builder, leaf7, 0, "max.sub7");
+    const leaf7_1 = guardedCpuid(e, max_sub7, 7, 1);
+    const ext1 = guardedCpuid(e, max_ext, 0x8000_0001, 0);
 
     const ecx1 = c.LLVMBuildExtractValue(e.builder, leaf1, 2, "");
     const osxsave = c.LLVMBuildICmp(e.builder, c.LLVMIntNE, c.LLVMBuildAnd(e.builder, ecx1, c.LLVMConstInt(i32_ty, 1 << 27, 0), ""), zero, "osxsave");
     const xcr0 = guardedXgetbv(e, osxsave);
+    const darwin_avx512: ?c.LLVMValueRef = if (darwinX86(e)) sysctlRead(e, "hw.optional.avx512f")[1] else null;
 
-    var word = start;
-    for (table, 0..) |entry, i| {
+    for (table, out) |entry, *has| {
         const p = entry.probe.cpuid;
         const regs = switch (p.leaf) {
             1 => leaf1,
-            7 => leaf7,
+            7 => if (p.subleaf == 1) leaf7_1 else leaf7,
             0x8000_0001 => ext1,
             else => unreachable,
         };
         const reg = c.LLVMBuildExtractValue(e.builder, regs, p.reg, "");
         const bit = c.LLVMBuildAnd(e.builder, reg, c.LLVMConstInt(i32_ty, @as(u64, 1) << p.bit, 0), "");
-        var has = c.LLVMBuildICmp(e.builder, c.LLVMIntNE, bit, zero, "");
+        has.* = c.LLVMBuildICmp(e.builder, c.LLVMIntNE, bit, zero, "");
         if (p.os != 0) {
-            const state = c.LLVMBuildAnd(e.builder, xcr0, c.LLVMConstInt(i32_ty, p.os, 0), "");
-            has = c.LLVMBuildAnd(e.builder, has, c.LLVMBuildICmp(e.builder, c.LLVMIntEQ, state, c.LLVMConstInt(i32_ty, p.os, 0), ""), "");
+            const os_mask = if (p.os == XCR0_AVX512 and darwin_avx512 != null) XCR0_AVX else p.os;
+            const state = c.LLVMBuildAnd(e.builder, xcr0, c.LLVMConstInt(i32_ty, os_mask, 0), "");
+            has.* = c.LLVMBuildAnd(e.builder, has.*, c.LLVMBuildICmp(e.builder, c.LLVMIntEQ, state, c.LLVMConstInt(i32_ty, os_mask, 0), ""), "");
+            if (p.os == XCR0_AVX512) if (darwin_avx512) |os_on| {
+                has.* = c.LLVMBuildAnd(e.builder, has.*, os_on, "");
+            };
         }
-        word = setBit(e, word, has, i);
     }
-    return word;
 }
 
-/// `cpuid(leaf)` when `max >= leaf`, else all zero, through a branch.
-fn guardedCpuid(e: *LLVMEmitter, max: c.LLVMValueRef, leaf: u32, pred: c.LLVMIntPredicate) c.LLVMValueRef {
+/// `cpuid(leaf, subleaf)` when `max >= max_needed`, else all zero, through a
+/// branch. `max_needed` is `leaf` for a leaf and `subleaf` for a subleaf.
+fn guardedCpuid(e: *LLVMEmitter, max: c.LLVMValueRef, leaf: u32, subleaf: u32) c.LLVMValueRef {
     const i32_ty = c.LLVMInt32TypeInContext(e.context);
-    const cond = c.LLVMBuildICmp(e.builder, pred, max, c.LLVMConstInt(i32_ty, leaf, 0), "");
+    const needed = if (subleaf != 0) subleaf else leaf;
+    const cond = c.LLVMBuildICmp(e.builder, c.LLVMIntUGE, max, c.LLVMConstInt(i32_ty, needed, 0), "");
     const func = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(e.builder));
     const here = c.LLVMGetInsertBlock(e.builder);
     const run = c.LLVMAppendBasicBlockInContext(e.context, func, "cpuid.run");
     const join = c.LLVMAppendBasicBlockInContext(e.context, func, "cpuid.join");
     _ = c.LLVMBuildCondBr(e.builder, cond, run, join);
     c.LLVMPositionBuilderAtEnd(e.builder, run);
-    const regs = cpuid(e, c.LLVMConstInt(i32_ty, leaf, 0), c.LLVMConstInt(i32_ty, 0, 0));
+    const regs = cpuid(e, c.LLVMConstInt(i32_ty, leaf, 0), c.LLVMConstInt(i32_ty, subleaf, 0));
     _ = c.LLVMBuildBr(e.builder, join);
     c.LLVMPositionBuilderAtEnd(e.builder, join);
     const phi = c.LLVMBuildPhi(e.builder, c.LLVMTypeOf(regs), "cpuid.regs");
@@ -429,6 +586,7 @@ test "every probe table names a feature of the catalog, of its architecture" {
         .{ .arch = .x86, .entries = &x86_table },
         .{ .arch = .aarch64, .entries = &aarch64_linux_table },
         .{ .arch = .aarch64, .entries = &aarch64_darwin_table },
+        .{ .arch = .aarch64, .entries = &aarch64_windows_table },
     };
     for (tables) |t| {
         try std.testing.expect(t.entries.len <= 63);
@@ -439,6 +597,33 @@ test "every probe table names a feature of the catalog, of its architecture" {
             }
             if (!found) std.debug.print("probe entry '{s}' is not a feature of the catalog\n", .{entry.llvm_name});
             try std.testing.expect(found);
+        }
+    }
+}
+
+fn tableBit(table: []const Entry, name: []const u8) u64 {
+    return @as(u64, 1) << @intCast(entryIndex(table, name).?);
+}
+
+test "a probe gives a feature only with each entry that LLVM enables with it" {
+    const Case = struct { triple: [*:0]const u8, table: []const Entry, feature: []const u8, implies: []const []const u8 };
+    const cases = [_]Case{
+        .{ .triple = "x86_64-linux-gnu", .table = &x86_table, .feature = "vpclmulqdq", .implies = &.{ "avx", "pclmul" } },
+        .{ .triple = "x86_64-linux-gnu", .table = &x86_table, .feature = "vaes", .implies = &.{ "aes", "avx2" } },
+        .{ .triple = "x86_64-linux-gnu", .table = &x86_table, .feature = "avx512bw", .implies = &.{"avx512f"} },
+        .{ .triple = "aarch64-apple-darwin", .table = &aarch64_darwin_table, .feature = "sha3", .implies = &.{"sha2"} },
+    };
+    for (cases) |case| {
+        var buf: [63]u64 = undefined;
+        const masks = buf[0..case.table.len];
+        implications(.{ .triple = case.triple }, case.table, masks);
+        const mask = masks[entryIndex(case.table, case.feature).?];
+        for (case.implies) |name| try std.testing.expect(mask & tableBit(case.table, name) != 0);
+        // An implication of an implication is an implication.
+        for (masks) |m| {
+            for (0..case.table.len) |k| {
+                if (m >> @intCast(k) & 1 == 1) try std.testing.expectEqual(@as(u64, 0), masks[k] & ~m);
+            }
         }
     }
 }
