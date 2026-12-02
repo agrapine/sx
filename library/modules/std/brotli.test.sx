@@ -1,0 +1,263 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+
+FOX_PLAIN :: "The quick brown fox jumps over the lazy dog. The world is a wonderful place.";
+
+// The reference encoder at quality 11: static dictionary words and
+// transforms.
+FOX_PACKED : [65]u8 = .[
+    161, 88, 2, 0, 111, 164, 54, 186, 155, 67, 169, 124, 11, 163, 130, 216, 28,
+    165, 122, 33, 25, 187, 240, 131, 205, 226, 6, 27, 112, 224, 144, 13, 178, 191,
+    14, 62, 108, 192, 25, 214, 184, 108, 183, 114, 36, 244, 160, 132, 35, 184, 23,
+    236, 207, 255, 97, 82, 166, 204, 235, 69, 249, 107, 52, 24, 9,
+];
+
+EMPTY_PACKED : [1]u8 = .[63];
+
+// WBITS 0x11 is the large-window marker that RFC 7932 does not define.
+LARGE_WINDOW : [2]u8 = .[17, 0];
+
+same :: (left: string, right: string) -> bool {
+    if left.len != right.len { return false; }
+    i := 0;
+    while i < left.len {
+        if left[i] != right[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Pseudo-random bytes: incompressible input.
+noise :: (len: i64, seed: i64) -> string {
+    out := mem.allocSlice(u8, len);
+    state := seed;
+    i := 0;
+    while i < len {
+        state = (state * 6364136223846793005 + 1442695040888963407) & 9223372036854775807;
+        out[i] = ((state >> 40) & 255).(u8);
+        i += 1;
+    }
+    out
+}
+
+// JSON records of the shape that an HTTP API answers with.
+records :: (count: i64) -> string {
+    text : List(u8) = .{};
+    words : [6]string = .["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+    append(*text, "{\"items\":[");
+    i := 0;
+    while i < count {
+        if i > 0 { append(*text, ","); }
+        append(*text, "{\"id\":");
+        number(*text, i);
+        append(*text, ",\"name\":\"");
+        append(*text, words[i % 6]);
+        append(*text, " ");
+        number(*text, i * 7);
+        append(*text, "\",\"price\":");
+        number(*text, (i * 37) % 500);
+        append(*text, ".");
+        number(*text, i % 100);
+        append(*text, if i % 3 == 0 then ",\"active\":true}" else ",\"active\":false}");
+        i += 1;
+    }
+    append(*text, "]}");
+    text.items
+}
+
+number :: (list: *List(u8), value: i64) {
+    digits : [20]u8 = ---;
+    n := 0;
+    v := value;
+    while true {
+        digits[n] = (48 + v % 10).(u8);
+        n += 1;
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    while n > 0 { n -= 1; list.append(digits[n]); }
+}
+
+append :: (list: *List(u8), bytes: string) {
+    for b in bytes { list.append(b); }
+}
+
+roundTrip :: (plain: string, quality: i64) -> bool {
+    packed := brotli.encode(plain, .{ quality = quality }) catch { return false; };
+    back := brotli.decode(packed) catch {
+        context.allocator.deallocBytes(packed.ptr);
+        return false;
+    };
+    ok := same(back, plain);
+    context.allocator.deallocBytes(back.ptr);
+    context.allocator.deallocBytes(packed.ptr);
+    ok
+}
+
+roundTripAll :: (plain: string) -> bool {
+    roundTrip(plain, 0) and roundTrip(plain, 1) and roundTrip(plain, 5) and roundTrip(plain, 11)
+}
+
+@test("decodes reference streams that use the static dictionary") {
+    plain := try brotli.decode(FOX_PACKED[..]);
+    try test.expect(same(plain, FOX_PLAIN), "dictionary stream decoded to other bytes");
+    context.allocator.deallocBytes(plain.ptr);
+    empty := try brotli.decode(EMPTY_PACKED[..]);
+    try test.expectEqual(empty.len, 0);
+    context.allocator.deallocBytes(empty.ptr);
+}
+
+@test("round trips empty, small, incompressible, repetitive and structured input") {
+    gpa := mem.TrackingAllocator.init(mem.cAllocator);
+    push .{ allocator = gpa } {
+        try test.expect(roundTripAll(""), "empty");
+        try test.expect(roundTripAll("x"), "one byte");
+        try test.expect(roundTripAll(FOX_PLAIN), "text");
+        random := noise(70000, 7);
+        try test.expect(roundTripAll(random), "incompressible");
+        context.allocator.deallocBytes(random.ptr);
+        json := records(400);
+        try test.expect(roundTripAll(json), "json");
+        context.allocator.deallocBytes(json.ptr);
+        html := "<!DOCTYPE html><html><head><title>Index</title><link rel=\"stylesheet\" href=\"/site.css\"></head><body><div class=\"card\"><p>Hello</p></div><div class=\"card\"><p>World</p></div><script src=\"/app.js\"></script></body></html>";
+        try test.expect(roundTripAll(html), "html");
+    }
+    try test.expectEqual(gpa.leakCount(), 0);
+}
+
+@test("round trips long matches, long inserts and several meta-blocks") {
+    // 30000 random bytes need an insert longer than 22594; the run of one
+    // byte after them needs copies longer than 2118.
+    random := noise(30000, 11);
+    long := mem.allocSlice(u8, 100000);
+    c.memcpy(long.ptr, random.ptr, random.len);
+    i := random.len;
+    while i < long.len { long[i] = 97; i += 1; }
+    try test.expect(roundTripAll(long), "long insert and copy");
+    // More than one meta-block, with matches that reach into the earlier
+    // block.
+    big := mem.allocSlice(u8, 1300000);
+    i = 0;
+    while i < big.len { big[i] = random[i % 20000]; i += 1; }
+    try test.expect(roundTrip(big, 1), "several meta-blocks");
+    context.allocator.deallocBytes(big.ptr);
+    context.allocator.deallocBytes(long.ptr);
+    context.allocator.deallocBytes(random.ptr);
+}
+
+@test("rejects truncated, corrupt and over-long input") {
+    json := records(50);
+    packed := try brotli.encode(json, .{ quality = 5 });
+    truncated := false;
+    unused1 := brotli.decode(packed[..packed.len - 2]) catch |e| { truncated = e == .UnexpectedEnd or e == .InvalidData; "" };
+    try test.expect(truncated, "truncated stream decoded");
+
+    trailing := mem.allocSlice(u8, packed.len + 1);
+    c.memcpy(trailing.ptr, packed.ptr, packed.len);
+    trailing[packed.len] = 0;
+    extra := false;
+    unused2 := brotli.decode(trailing) catch |e| { extra = e == .InvalidData; "" };
+    try test.expect(extra, "trailing bytes accepted");
+
+    large := false;
+    unused3 := brotli.decode(LARGE_WINDOW[..]) catch |e| { large = e == .Unsupported; "" };
+    try test.expect(large, "large-window stream accepted");
+
+    small : [64]u8 = ---;
+    limited := false;
+    unused4 := brotli.decodeInto(packed, small[..]) catch |e| { limited = e == .OutputLimit; "" };
+    try test.expect(limited, "decode wrote past the output");
+    capped := false;
+    unused5 := brotli.decode(packed, 100) catch |e| { capped = e == .OutputLimit; "" };
+    try test.expect(capped, "decode passed maxOutput");
+    tight := false;
+    unused6 := brotli.encodeInto(json, small[..]) catch |e| { tight = e == .OutputLimit; "" };
+    try test.expect(tight, "encode wrote past the output");
+    bad := false;
+    unused7 := brotli.encode(json, .{ quality = 12 }) catch |e| { bad = e == .InvalidOptions; "" };
+    try test.expect(bad, "quality 12 accepted");
+
+    context.allocator.deallocBytes(trailing.ptr);
+    context.allocator.deallocBytes(packed.ptr);
+    context.allocator.deallocBytes(json.ptr);
+}
+
+@test("compressInto and decompressInto allocate nothing once warm") {
+    gpa := mem.TrackingAllocator.init(mem.cAllocator);
+    push .{ allocator = gpa } {
+        json := records(300);
+        compressor := try brotli.Compressor.init(.{ quality = 5 });
+        decompressor := try brotli.Decompressor.init();
+        packedStorage := mem.allocSlice(u8, try brotli.bound(json.len));
+        plainStorage := mem.allocSlice(u8, json.len);
+        packed := try compressor.compressInto(json, packedStorage);
+        plain := try decompressor.decompressInto(packed, plainStorage);
+        try test.expect(same(plain, json), "first call");
+        before := gpa.allocCount.load(.relaxed);
+        round := 0;
+        while round < 50 {
+            packed = try compressor.compressInto(json, packedStorage);
+            plain = try decompressor.decompressInto(packed, plainStorage);
+            round += 1;
+        }
+        try test.expectEqual(gpa.allocCount.load(.relaxed), before);
+        try test.expect(same(plain, json), "reused contexts");
+        context.allocator.deallocBytes(plainStorage.ptr);
+        context.allocator.deallocBytes(packedStorage.ptr);
+        decompressor.deinit();
+        compressor.deinit();
+        context.allocator.deallocBytes(json.ptr);
+    }
+    try test.expectEqual(gpa.leakCount(), 0);
+}
+
+drive :: (encoder: compress.StreamingEncoder, decoder: compress.StreamingDecoder, plain: string) -> bool {
+    packed : List(u8) = .{};
+    chunk : [97]u8 = ---;
+    at := 0;
+    while at < plain.len {
+        end := if at + 1000 < plain.len then at + 1000 else plain.len;
+        progress := encoder.write(plain[at..end], chunk[..]) catch { return false; };
+        append(*packed, chunk[..progress.produced]);
+        at += progress.consumed;
+    }
+    while true {
+        progress := encoder.finish(chunk[..]) catch { return false; };
+        append(*packed, chunk[..progress.produced]);
+        if progress.status == .done { break; }
+    }
+    back : List(u8) = .{};
+    at = 0;
+    done := false;
+    while at < packed.items.len and !done {
+        end := if at + 50 < packed.items.len then at + 50 else packed.items.len;
+        progress := decoder.read(packed.items[at..end], chunk[..]) catch { return false; };
+        append(*back, chunk[..progress.produced]);
+        at += progress.consumed;
+        done = progress.status == .done;
+    }
+    while !done {
+        progress := decoder.finish(chunk[..]) catch { return false; };
+        append(*back, chunk[..progress.produced]);
+        done = progress.status == .done;
+    }
+    ok := same(back.items, plain);
+    back.deinit();
+    packed.deinit();
+    ok
+}
+
+@test("streaming encoder and decoder meet the compress contracts") {
+    gpa := mem.TrackingAllocator.init(mem.cAllocator);
+    push .{ allocator = gpa } {
+        json := records(200);
+        encoder := try brotli.Encoder.init(.{ quality = 5 });
+        decoder := try brotli.Decoder.init();
+        ok := drive(*encoder, *decoder, json);
+        decoder.deinit();
+        encoder.deinit();
+        context.allocator.deallocBytes(json.ptr);
+        try test.expect(ok, "streaming round trip");
+    }
+    try test.expectEqual(gpa.leakCount(), 0);
+}

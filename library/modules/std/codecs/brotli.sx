@@ -1,0 +1,1606 @@
+// RFC 7932 Brotli.
+//
+// `encode` and `decode` return bytes owned by context.allocator. `Compressor`
+// and `Decompressor` keep their scratch memory between calls: once the scratch
+// fits the input, `compressInto` and `decompressInto` write into the caller's
+// buffer and allocate nothing. `Encoder` and `Decoder` are the streaming forms.
+
+brotli :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/bits.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/compress.sx";
+    @import "modules/std/codecs/internal/brotli_tables.sx";
+
+    Options :: struct {
+        quality: i64 = 4;
+        lgwin: i64 = 22;
+
+        validate :: (self: *Options) -> !compress.Error {
+            if self.quality < 0 or self.quality > 11 { raise .InvalidOptions; }
+            if self.lgwin < 10 or self.lgwin > 24 { raise .InvalidOptions; }
+        }
+    }
+
+    private DEFAULT_MAX_OUTPUT :: 1073741824;
+    private BLOCK_LIMIT :: 1048576;
+
+    private INSERT_BASE : [24]i64 = .[0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+    private INSERT_BITS : [24]i64 = .[0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
+    private COPY_BASE : [24]i64 = .[2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+    private COPY_BITS : [24]i64 = .[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+    private BLOCK_BASE : [26]i64 = .[1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
+    private BLOCK_BITS : [26]i64 = .[2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
+    // Insert-and-copy cells 2..10 of RFC 7932 section 5: the insert code
+    // high bits and the copy code high bits of each 64-symbol range.
+    private CELL_INSERT : [11]i64 = .[0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+    private CELL_COPY : [11]i64 = .[0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+    private CELL_OF : [9]i64 = .[128, 192, 384, 256, 320, 512, 448, 576, 640];
+    private CODE_LENGTH_ORDER : [18]i64 = .[1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    private CODE_LENGTH_PREFIX_LEN : [16]i64 = .[2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4];
+    private CODE_LENGTH_PREFIX_VAL : [16]i64 = .[0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5];
+    private CODE_LENGTH_CODE_BITS : [6]i64 = .[0, 7, 3, 2, 1, 15];
+    private CODE_LENGTH_CODE_LEN : [6]i64 = .[2, 4, 3, 2, 2, 4];
+    private DICT_NDBITS : [25]i64 = .[0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
+    private DICT_OFFSET : [25]i64 = .[0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864, 104704, 106752, 108928, 113536, 115968, 118528, 119872, 121280, 122016];
+    private SHORT_RING : [16]i64 = .[0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
+    private SHORT_DELTA : [16]i64 = .[0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3];
+
+    private TABLE_POINTER : i64 : 2147483648;
+
+    private load32 :: (p: [*]u8, at: i64) -> i64 {
+        v : u32 = ---;
+        c.memcpy(*v, *(p[at]), 4);
+        v.(i64)
+    }
+
+    private load64 :: (p: [*]u8, at: i64) -> u64 {
+        v : u64 = ---;
+        c.memcpy(*v, *(p[at]), 8);
+        v
+    }
+
+    private reverseBits :: (code: i64, len: i64) -> i64 {
+        if len == 0 { return 0; }
+        (bits.reverse(code.(u16)).(i64) >> (16 - len)) & ((1 << len) - 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Decoder
+
+    private BitReader :: struct {
+        data: string;
+        at: i64;
+        acc: u64;
+        count: i64;
+
+        fill :: (self: *BitReader) {
+            if self.count <= 0 and self.at + 8 <= self.data.len {
+                self.acc = load64(self.data.ptr, self.at);
+                self.at += 8;
+                self.count = 64;
+                return;
+            }
+            while self.count <= 56 and self.at < self.data.len {
+                self.acc = self.acc | (self.data.ptr[self.at].(u64) << self.count.(u64));
+                self.at += 1;
+                self.count += 8;
+            }
+        }
+
+        read :: (self: *BitReader, n: i64) -> (i64, !compress.Error) {
+            if n == 0 { return 0; }
+            if self.count < n {
+                self.fill();
+                if self.count < n { raise .UnexpectedEnd; }
+            }
+            value := (self.acc & ((1.(u64) << n.(u64)) - 1)).(i64);
+            self.acc = self.acc >> n.(u64);
+            self.count -= n;
+            value
+        }
+
+        // Drops the bits up to the next byte boundary. They must be zero.
+        align :: (self: *BitReader) -> !compress.Error {
+            pad := self.count & 7;
+            if pad != 0 {
+                value := try self.read(pad);
+                if value != 0 { raise .InvalidData; }
+            }
+        }
+
+        // The index of the first byte the reader did not consume. The reader
+        // is at a byte boundary.
+        bytePos :: (self: *BitReader) -> i64 { self.at - (self.count >> 3) }
+
+        seek :: (self: *BitReader, at: i64) {
+            self.at = at;
+            self.acc = 0;
+            self.count = 0;
+        }
+
+        symbol :: (self: *BitReader, table: [*]u32, base: i64) -> (i64, !compress.Error) {
+            if self.count < 15 { self.fill(); }
+            v := self.acc.(i64);
+            e := table[base + (v & 255)].(i64);
+            if (e & TABLE_POINTER) != 0 {
+                subBits := (e >> 20) & 15;
+                e = table[base + (e & 1048575) + ((v >> 8) & ((1 << subBits) - 1))].(i64);
+            }
+            len := (e >> 16) & 31;
+            if len > self.count { raise .UnexpectedEnd; }
+            self.acc = self.acc >> len.(u64);
+            self.count -= len;
+            e & 65535
+        }
+    }
+
+    // Per-category block state of a meta-block: literal (0), insert-and-copy
+    // (1), distance (2).
+    private BlockState :: struct {
+        types: i64;
+        current: i64;
+        previous: i64;
+        left: i64;
+        typeTree: i64;
+        countTree: i64;
+    }
+
+    Decompressor :: struct {
+        alloc: Allocator;
+        maxOutput: i64;
+        pool: []u32;
+        poolLen: i64;
+        literalMap: []u8;
+        distanceMap: []u8;
+        modes: [256]u8;
+        literalTrees: [256]i64;
+        commandTrees: [256]i64;
+        distanceTrees: [256]i64;
+        lengths: [704]u8;
+        codeLengths: [18]u8;
+        blocks: [3]BlockState;
+
+        init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decompressor, !compress.Error) {
+            if maxOutput < 0 { raise .InvalidArgument; }
+            alloc := context.allocator;
+            result : Decompressor = ---;
+            result.alloc = alloc;
+            result.maxOutput = maxOutput;
+            result.poolLen = 0;
+            result.pool = .{ ptr = null, len = 0 };
+            result.literalMap = .{ ptr = null, len = 0 };
+            result.distanceMap = .{ ptr = null, len = 0 };
+            rawMaps := alloc.allocBytes(64 * 256 + 4 * 256);
+            if rawMaps == null { raise .AllocationFailed; }
+            maps := rawMaps.([*]u8);
+            result.literalMap = .{ ptr = maps, len = 64 * 256 };
+            result.distanceMap = .{ ptr = (*(maps[64 * 256])).([*]u8), len = 4 * 256 };
+            rawPool := alloc.allocBytes(8192 * 4);
+            if rawPool == null { alloc.deallocBytes(rawMaps); raise .AllocationFailed; }
+            result.pool = .{ ptr = rawPool.([*]u32), len = 8192 };
+            result
+        }
+
+        deinit :: (self: *Decompressor) {
+            if self.pool.ptr != null { self.alloc.deallocBytes(self.pool.ptr); }
+            if self.literalMap.ptr != null { self.alloc.deallocBytes(self.literalMap.ptr); }
+            self.pool = .{ ptr = null, len = 0 };
+            self.literalMap = .{ ptr = null, len = 0 };
+            self.distanceMap = .{ ptr = null, len = 0 };
+        }
+
+        reserve :: (self: *Decompressor, count: i64) -> !compress.Error {
+            if self.poolLen + count <= self.pool.len { return; }
+            capacity := self.pool.len * 2;
+            while capacity < self.poolLen + count { capacity *= 2; }
+            raw := self.alloc.allocBytes(capacity * 4);
+            if raw == null { raise .AllocationFailed; }
+            next := raw.([*]u32);
+            c.memcpy(next, self.pool.ptr, self.poolLen * 4);
+            self.alloc.deallocBytes(self.pool.ptr);
+            self.pool = .{ ptr = next, len = capacity };
+        }
+
+        // A table whose every root entry decodes `symbol` with zero bits.
+        singleTable :: (self: *Decompressor, symbol: i64) -> (i64, !compress.Error) {
+            try self.reserve(256);
+            base := self.poolLen;
+            i := 0;
+            while i < 256 { self.pool.ptr[base + i] = symbol.(u32); i += 1; }
+            self.poolLen += 256;
+            base
+        }
+
+        // The two-level decoding table of the complete prefix code that
+        // `lengths[..count]` gives: an 8-bit root table, then a sub-table for
+        // each root entry that longer codes share.
+        buildTable :: (self: *Decompressor, lengths: [*]u8, count: i64) -> (i64, !compress.Error) {
+            counts : [16]i64 = ---;
+            next : [16]i64 = ---;
+            subBits : [256]i64 = ---;
+            subAt : [256]i64 = ---;
+            i := 0;
+            while i < 16 { counts[i] = 0; i += 1; }
+            i = 0;
+            while i < 256 { subBits[i] = 0; i += 1; }
+            s := 0;
+            while s < count { counts[lengths[s]] += 1; s += 1; }
+            counts[0] = 0;
+            code := 0;
+            len := 1;
+            while len < 16 {
+                code = (code + counts[len - 1]) << 1;
+                next[len] = code;
+                len += 1;
+            }
+            s = 0;
+            while s < count {
+                len = lengths[s].(i64);
+                if len > 8 {
+                    rev := reverseBits(next[len], len);
+                    next[len] += 1;
+                    root := rev & 255;
+                    if len - 8 > subBits[root] { subBits[root] = len - 8; }
+                }
+                s += 1;
+            }
+            total := 256;
+            i = 0;
+            while i < 256 {
+                if subBits[i] > 0 { subAt[i] = total; total += 1 << subBits[i]; }
+                i += 1;
+            }
+            try self.reserve(total);
+            base := self.poolLen;
+            table := self.pool.ptr;
+            i = 0;
+            while i < 256 {
+                if subBits[i] > 0 { table[base + i] = (TABLE_POINTER | (subBits[i] << 20) | subAt[i]).(u32); }
+                i += 1;
+            }
+            code = 0;
+            len = 1;
+            while len < 16 {
+                code = (code + counts[len - 1]) << 1;
+                next[len] = code;
+                len += 1;
+            }
+            s = 0;
+            while s < count {
+                len = lengths[s].(i64);
+                if len > 0 {
+                    rev := reverseBits(next[len], len);
+                    next[len] += 1;
+                    entry := (s | (len << 16)).(u32);
+                    if len <= 8 {
+                        at := rev;
+                        while at < 256 { table[base + at] = entry; at += 1 << len; }
+                    } else {
+                        root := rev & 255;
+                        size := 1 << subBits[root];
+                        at := rev >> 8;
+                        while at < size { table[base + subAt[root] + at] = entry; at += 1 << (len - 8); }
+                    }
+                }
+                s += 1;
+            }
+            self.poolLen += total;
+            base
+        }
+
+        readPrefixCode :: (self: *Decompressor, br: *BitReader, alphabet: i64) -> (i64, !compress.Error) {
+            lengths := self.lengths[..].ptr;
+            i := 0;
+            while i < alphabet { lengths[i] = 0; i += 1; }
+            hskip := try br.read(2);
+            if hskip == 1 {
+                count := (try br.read(2)) + 1;
+                width := bits.bitLength(alphabet - 1);
+                symbols : [4]i64 = ---;
+                i = 0;
+                while i < count {
+                    symbol := try br.read(width);
+                    if symbol >= alphabet { raise .InvalidData; }
+                    j := 0;
+                    while j < i { if symbols[j] == symbol { raise .InvalidData; } j += 1; }
+                    symbols[i] = symbol;
+                    i += 1;
+                }
+                if count == 1 { return self.singleTable(symbols[0]); }
+                if count == 2 {
+                    lengths[symbols[0]] = 1; lengths[symbols[1]] = 1;
+                } else if count == 3 {
+                    lengths[symbols[0]] = 1; lengths[symbols[1]] = 2; lengths[symbols[2]] = 2;
+                } else if (try br.read(1)) == 0 {
+                    lengths[symbols[0]] = 2; lengths[symbols[1]] = 2; lengths[symbols[2]] = 2; lengths[symbols[3]] = 2;
+                } else {
+                    lengths[symbols[0]] = 1; lengths[symbols[1]] = 2; lengths[symbols[2]] = 3; lengths[symbols[3]] = 3;
+                }
+                return self.buildTable(lengths, alphabet);
+            }
+            codeLengths := self.codeLengths[..].ptr;
+            i = 0;
+            while i < 18 { codeLengths[i] = 0; i += 1; }
+            space := 32;
+            used := 0;
+            last := 0;
+            i = hskip;
+            while i < 18 {
+                if br.count < 4 { br.fill(); }
+                peek := (br.acc & 15).(i64);
+                width := CODE_LENGTH_PREFIX_LEN[peek];
+                if width > br.count { raise .UnexpectedEnd; }
+                br.acc = br.acc >> width.(u64);
+                br.count -= width;
+                value := CODE_LENGTH_PREFIX_VAL[peek];
+                codeLengths[CODE_LENGTH_ORDER[i]] = value.(u8);
+                if value != 0 {
+                    space -= 32 >> value;
+                    used += 1;
+                    last = CODE_LENGTH_ORDER[i];
+                    if space <= 0 { break; }
+                }
+                i += 1;
+            }
+            if used != 1 and space != 0 { raise .InvalidData; }
+            mark := self.poolLen;
+            table := 0;
+            if used == 1 { table = try self.singleTable(last); } else { table = try self.buildTable(codeLengths, 18); }
+            symbol := 0;
+            previous := 8;
+            repeat := 0;
+            repeatLen := 0;
+            space = 32768;
+            while symbol < alphabet and space > 0 {
+                code := try br.symbol(self.pool.ptr, table);
+                if code < 16 {
+                    repeat = 0;
+                    lengths[symbol] = code.(u8);
+                    symbol += 1;
+                    if code != 0 { previous = code; space -= 32768 >> code; }
+                } else {
+                    extra := if code == 16 then 2 else 3;
+                    value := if code == 16 then previous else 0;
+                    if repeatLen != value { repeat = 0; repeatLen = value; }
+                    old := repeat;
+                    if repeat > 0 { repeat = (repeat - 2) << extra; }
+                    repeat += (try br.read(extra)) + 3;
+                    delta := repeat - old;
+                    if symbol + delta > alphabet { raise .InvalidData; }
+                    j := 0;
+                    while j < delta { lengths[symbol + j] = value.(u8); j += 1; }
+                    symbol += delta;
+                    if value != 0 { space -= delta * (32768 >> value); }
+                }
+            }
+            if space != 0 { raise .InvalidData; }
+            self.poolLen = mark;
+            self.buildTable(lengths, alphabet)
+        }
+
+        readCount :: (br: *BitReader) -> (i64, !compress.Error) {
+            if (try br.read(1)) == 0 { return 1; }
+            n := try br.read(3);
+            (1 << n) + (try br.read(n)) + 1
+        }
+
+        readContextMap :: (self: *Decompressor, br: *BitReader, size: i64, trees: i64, out: [*]u8) -> !compress.Error {
+            rleMax := 0;
+            if (try br.read(1)) == 1 { rleMax = (try br.read(4)) + 1; }
+            table := try self.readPrefixCode(br, trees + rleMax);
+            i := 0;
+            while i < size {
+                symbol := try br.symbol(self.pool.ptr, table);
+                if symbol == 0 {
+                    out[i] = 0;
+                    i += 1;
+                } else if symbol <= rleMax {
+                    run := (1 << symbol) + (try br.read(symbol));
+                    if i + run > size { raise .InvalidData; }
+                    j := 0;
+                    while j < run { out[i + j] = 0; j += 1; }
+                    i += run;
+                } else {
+                    out[i] = (symbol - rleMax).(u8);
+                    i += 1;
+                }
+            }
+            if (try br.read(1)) == 1 {
+                mtf : [256]u8 = ---;
+                j := 0;
+                while j < 256 { mtf[j] = j.(u8); j += 1; }
+                i = 0;
+                while i < size {
+                    index := out[i].(i64);
+                    value := mtf[index];
+                    out[i] = value;
+                    while index > 0 { mtf[index] = mtf[index - 1]; index -= 1; }
+                    mtf[0] = value;
+                    i += 1;
+                }
+            }
+        }
+
+        readBlockCount :: (self: *Decompressor, br: *BitReader, tree: i64) -> (i64, !compress.Error) {
+            symbol := try br.symbol(self.pool.ptr, tree);
+            BLOCK_BASE[symbol] + (try br.read(BLOCK_BITS[symbol]))
+        }
+
+        switchBlock :: (self: *Decompressor, br: *BitReader, category: i64) -> !compress.Error {
+            symbol := try br.symbol(self.pool.ptr, self.blocks[category].typeTree);
+            kind := 0;
+            if symbol == 0 { kind = self.blocks[category].previous; }
+            else if symbol == 1 { kind = self.blocks[category].current + 1; }
+            else { kind = symbol - 2; }
+            if kind >= self.blocks[category].types { kind -= self.blocks[category].types; }
+            self.blocks[category].previous = self.blocks[category].current;
+            self.blocks[category].current = kind;
+            self.blocks[category].left = try self.readBlockCount(br, self.blocks[category].countTree);
+        }
+
+        // Decodes the whole stream `src` into `dst`; the count of bytes written.
+        run :: (self: *Decompressor, src: string, dst: string) -> (i64, !compress.Error) {
+            br := BitReader{ data = src, at = 0, acc = 0, count = 0 };
+            wbits := 16;
+            if (try br.read(1)) == 1 {
+                n := try br.read(3);
+                if n != 0 {
+                    wbits = 17 + n;
+                } else {
+                    n = try br.read(3);
+                    if n == 1 { raise .Unsupported; }
+                    wbits = if n == 0 then 17 else 8 + n;
+                }
+            }
+            window := (1 << wbits) - 16;
+            limit := dst.len;
+            if limit > self.maxOutput { limit = self.maxOutput; }
+            out := dst.ptr;
+            pos := 0;
+            ring : [4]i64 = .[4, 11, 15, 16];
+            while true {
+                isLast := (try br.read(1)) == 1;
+                if isLast and (try br.read(1)) == 1 { break; }
+                nibbles := try br.read(2);
+                if nibbles == 3 {
+                    if (try br.read(1)) != 0 { raise .InvalidData; }
+                    skipBytes := try br.read(2);
+                    skip := 0;
+                    i := 0;
+                    while i < skipBytes {
+                        b := try br.read(8);
+                        if i + 1 == skipBytes and skipBytes > 1 and b == 0 { raise .InvalidData; }
+                        skip = skip | (b << (8 * i));
+                        i += 1;
+                    }
+                    if skipBytes > 0 { skip += 1; }
+                    try br.align();
+                    at := br.bytePos();
+                    if at + skip > src.len { raise .UnexpectedEnd; }
+                    br.seek(at + skip);
+                    if isLast { break; }
+                    continue;
+                }
+                nibbles += 4;
+                mlen := 0;
+                i := 0;
+                while i < nibbles {
+                    nibble := try br.read(4);
+                    if i + 1 == nibbles and nibbles > 4 and nibble == 0 { raise .InvalidData; }
+                    mlen = mlen | (nibble << (4 * i));
+                    i += 1;
+                }
+                mlen += 1;
+                if pos + mlen > limit {
+                    if pos + mlen > self.maxOutput { raise .OutputLimit; }
+                    raise .OutputLimit;
+                }
+                if !isLast and (try br.read(1)) == 1 {
+                    try br.align();
+                    at := br.bytePos();
+                    if at + mlen > src.len { raise .UnexpectedEnd; }
+                    c.memcpy(*(out[pos]), *(src.ptr[at]), mlen);
+                    pos += mlen;
+                    br.seek(at + mlen);
+                    continue;
+                }
+                pos = try self.metaBlock(*br, out, pos, mlen, window, *ring);
+                if isLast { break; }
+            }
+            try br.align();
+            if br.bytePos() != src.len { raise .InvalidData; }
+            pos
+        }
+
+        metaBlock :: (self: *Decompressor, br: *BitReader, out: [*]u8, start: i64, mlen: i64, window: i64, ring: *[4]i64) -> (i64, !compress.Error) {
+            self.poolLen = 0;
+            category := 0;
+            while category < 3 {
+                    self.blocks[category].types = try Decompressor.readCount(br);
+                self.blocks[category].current = 0;
+                self.blocks[category].previous = 1;
+                self.blocks[category].left = 268435456;
+                if self.blocks[category].types >= 2 {
+                    self.blocks[category].typeTree = try self.readPrefixCode(br, self.blocks[category].types + 2);
+                    self.blocks[category].countTree = try self.readPrefixCode(br, 26);
+                    self.blocks[category].left = try self.readBlockCount(br, self.blocks[category].countTree);
+                }
+                category += 1;
+            }
+            postfix := try br.read(2);
+            direct := (try br.read(4)) << postfix;
+            literalTypes := self.blocks[0].types;
+            i := 0;
+            while i < literalTypes { self.modes[i] = (try br.read(2)).(u8); i += 1; }
+            literalTreeCount := try Decompressor.readCount(br);
+            if literalTreeCount >= 2 {
+                try self.readContextMap(br, 64 * literalTypes, literalTreeCount, self.literalMap.ptr);
+            } else {
+                c.memset(self.literalMap.ptr, 0, 64 * literalTypes);
+            }
+            distanceTypes := self.blocks[2].types;
+            distanceTreeCount := try Decompressor.readCount(br);
+            if distanceTreeCount >= 2 {
+                try self.readContextMap(br, 4 * distanceTypes, distanceTreeCount, self.distanceMap.ptr);
+            } else {
+                c.memset(self.distanceMap.ptr, 0, 4 * distanceTypes);
+            }
+            i = 0;
+            while i < literalTreeCount { self.literalTrees[i] = try self.readPrefixCode(br, 256); i += 1; }
+            i = 0;
+            while i < self.blocks[1].types { self.commandTrees[i] = try self.readPrefixCode(br, 704); i += 1; }
+            distanceAlphabet := 16 + direct + (48 << postfix);
+            i = 0;
+            while i < distanceTreeCount { self.distanceTrees[i] = try self.readPrefixCode(br, distanceAlphabet); i += 1; }
+
+            table := self.pool.ptr;
+            literalMap := self.literalMap.ptr;
+            distanceMap := self.distanceMap.ptr;
+            postfixMask := (1 << postfix) - 1;
+            pos := start;
+            end := start + mlen;
+            literalBase := 0;
+            lut := self.modes[0].(i64) * 512;
+            distanceBase := 0;
+            while pos < end {
+                if self.blocks[1].left == 0 { try self.switchBlock(br, 1); }
+                self.blocks[1].left -= 1;
+                command := try br.symbol(table, self.commandTrees[self.blocks[1].current]);
+                cell := command >> 6;
+                insertCode := ((command >> 3) & 7) + CELL_INSERT[cell];
+                copyCode := (command & 7) + CELL_COPY[cell];
+                insertLen := INSERT_BASE[insertCode] + (try br.read(INSERT_BITS[insertCode]));
+                copyLen := COPY_BASE[copyCode] + (try br.read(COPY_BITS[copyCode]));
+                if pos + insertLen > end { raise .InvalidData; }
+                literalEnd := pos + insertLen;
+                while pos < literalEnd {
+                    if self.blocks[0].left == 0 {
+                        try self.switchBlock(br, 0);
+                        literalBase = self.blocks[0].current * 64;
+                        lut = self.modes[self.blocks[0].current].(i64) * 512;
+                    }
+                    self.blocks[0].left -= 1;
+                    p1 := 0;
+                    p2 := 0;
+                    if pos >= 1 { p1 = out[pos - 1].(i64); }
+                    if pos >= 2 { p2 = out[pos - 2].(i64); }
+                    context := BROTLI_CONTEXT_LOOKUP[lut + p1].(i64) | BROTLI_CONTEXT_LOOKUP[lut + 256 + p2].(i64);
+                    tree := self.literalTrees[literalMap[literalBase + context]];
+                    out[pos] = (try br.symbol(table, tree)).(u8);
+                    pos += 1;
+                }
+                if pos == end { break; }
+                distanceCode := 0;
+                distance := 0;
+                if command < 128 {
+                    distance = ring[0];
+                } else {
+                    if self.blocks[2].left == 0 {
+                        try self.switchBlock(br, 2);
+                        distanceBase = self.blocks[2].current * 4;
+                    }
+                    self.blocks[2].left -= 1;
+                    context := if copyLen > 4 then 3 else copyLen - 2;
+                    distanceCode = try br.symbol(table, self.distanceTrees[distanceMap[distanceBase + context]]);
+                    if distanceCode < 16 {
+                        distance = ring[SHORT_RING[distanceCode]] + SHORT_DELTA[distanceCode];
+                        if distance <= 0 { raise .InvalidData; }
+                    } else if distanceCode < 16 + direct {
+                        distance = distanceCode - 15;
+                    } else {
+                        x := distanceCode - direct - 16;
+                        extraBits := 1 + (x >> (postfix + 1));
+                        high := x >> postfix;
+                        offset := ((2 + (high & 1)) << extraBits) - 4;
+                        distance = ((offset + (try br.read(extraBits))) << postfix) + (x & postfixMask) + direct + 1;
+                    }
+                }
+                maxDistance := if pos < window then pos else window;
+                if distance > maxDistance {
+                    if copyLen < 4 or copyLen > 24 { raise .InvalidData; }
+                    word := distance - maxDistance - 1;
+                    wordBits := DICT_NDBITS[copyLen];
+                    transform := word >> wordBits;
+                    if transform >= 121 { raise .InvalidData; }
+                    wordAt := DICT_OFFSET[copyLen] + (word & ((1 << wordBits) - 1)) * copyLen;
+                    pos = try transformWord(out, pos, end, wordAt, copyLen, transform);
+                } else {
+                    if distanceCode != 0 {
+                        ring[3] = ring[2];
+                        ring[2] = ring[1];
+                        ring[1] = ring[0];
+                        ring[0] = distance;
+                    }
+                    if pos + copyLen > end { raise .InvalidData; }
+                    from := pos - distance;
+                    if distance >= 8 and pos + copyLen + 8 <= end {
+                        at := 0;
+                        while at < copyLen {
+                            c.memcpy(*(out[pos + at]), *(out[from + at]), 8);
+                            at += 8;
+                        }
+                    } else {
+                        at := 0;
+                        while at < copyLen { out[pos + at] = out[from + at]; at += 1; }
+                    }
+                    pos += copyLen;
+                }
+            }
+            pos
+        }
+
+        // The bytes `src` decodes to: the written prefix of `dst`, borrowed
+        // from it.
+        decompressInto :: (self: *Decompressor, src: string, dst: string) -> (string, !compress.Error) {
+            written := try self.run(src, dst);
+            dst[..written]
+        }
+    }
+
+    private upperAt :: (out: [*]u8, at: i64, left: i64) -> i64 {
+        b := out[at];
+        if b < 0xc0 {
+            if b >= 97 and b <= 122 { out[at] = b ^ 32; }
+            return 1;
+        }
+        if b < 0xe0 {
+            if left >= 2 { out[at + 1] = out[at + 1] ^ 32; }
+            return 2;
+        }
+        if left >= 3 { out[at + 2] = out[at + 2] ^ 5; }
+        3
+    }
+
+    private affix :: (out: [*]u8, pos: i64, end: i64, id: i64) -> (i64, !compress.Error) {
+        at := BROTLI_PREFIX_SUFFIX_MAP[id].(i64);
+        len := BROTLI_PREFIX_SUFFIX[at].(i64);
+        if pos + len > end { raise .InvalidData; }
+        i := 0;
+        while i < len { out[pos + i] = BROTLI_PREFIX_SUFFIX[at + 1 + i]; i += 1; }
+        pos + len
+    }
+
+    private transformWord :: (out: [*]u8, start: i64, end: i64, wordAt: i64, wordLen: i64, transform: i64) -> (i64, !compress.Error) {
+        kind := BROTLI_TRANSFORMS[3 * transform + 1].(i64);
+        pos := try affix(out, start, end, BROTLI_TRANSFORMS[3 * transform].(i64));
+        from := wordAt;
+        len := wordLen;
+        if kind <= 9 {
+            len -= kind;
+        } else if kind >= 12 {
+            skip := kind - 11;
+            if skip > len { skip = len; }
+            from += skip;
+            len -= skip;
+        }
+        if pos + len > end { raise .InvalidData; }
+        i := 0;
+        while i < len { out[pos + i] = BROTLI_DICTIONARY[from + i]; i += 1; }
+        if kind == 10 and len > 0 {
+            upperAt(out, pos, len);
+        } else if kind == 11 {
+            at := 0;
+            while at < len { at += upperAt(out, pos + at, len - at); }
+        }
+        affix(out, pos + len, end, BROTLI_TRANSFORMS[3 * transform + 2].(i64))
+    }
+
+    // -------------------------------------------------------------------------
+    // Encoder
+
+    private BitWriter :: struct {
+        out: [*]u8;
+        cap: i64;
+        pos: i64;
+        acc: u64;
+        count: i64;
+        overflow: bool;
+
+        write :: (self: *BitWriter, value: i64, n: i64) {
+            self.acc = self.acc | (value.(u64) << self.count.(u64));
+            self.count += n;
+            if self.count >= 32 {
+                if self.pos + 4 <= self.cap {
+                    word := self.acc.(u32);
+                    c.memcpy(*(self.out[self.pos]), *word, 4);
+                } else {
+                    self.overflow = true;
+                }
+                self.pos += 4;
+                self.acc = self.acc >> 32;
+                self.count -= 32;
+            }
+        }
+
+        // Pads with zero bits to a byte boundary and writes out every whole byte.
+        flushBytes :: (self: *BitWriter) {
+            while self.count > 0 {
+                if self.pos < self.cap { self.out[self.pos] = self.acc.(u8); } else { self.overflow = true; }
+                self.pos += 1;
+                self.acc = self.acc >> 8;
+                self.count -= 8;
+            }
+            self.acc = 0;
+            self.count = 0;
+        }
+    }
+
+    private DistanceSymbol :: struct { symbol: i64; extra: i64; count: i64; }
+
+    private Mark :: struct { pos: i64; acc: u64; count: i64; }
+
+    private insertCode :: (len: i64) -> i64 {
+        if len < 6 { return len; }
+        if len < 130 {
+            n := bits.bitLength(len - 2) - 2;
+            return (n << 1) + ((len - 2) >> n) + 2;
+        }
+        if len < 2114 { return bits.bitLength(len - 66) - 1 + 10; }
+        if len < 6210 { return 21; }
+        if len < 22594 { return 22; }
+        23
+    }
+
+    private copyCode :: (len: i64) -> i64 {
+        if len < 10 { return len - 2; }
+        if len < 134 {
+            n := bits.bitLength(len - 6) - 2;
+            return (n << 1) + ((len - 6) >> n) + 4;
+        }
+        if len < 2118 { return bits.bitLength(len - 70) - 1 + 12; }
+        23
+    }
+
+    // A prefix code over an alphabet: the code length and the bit-reversed
+    // code of each symbol.
+    private Code :: struct {
+        depth: [704]u8;
+        bits: [704]u16;
+    }
+
+    // Code lengths of a Huffman code over `counts[..n]` no longer than
+    // `limit`. A lone used symbol gets length 0.
+    private buildDepths :: (counts: [*]u32, n: i64, limit: i64, depth: [*]u8, scratch: [*]i64) {
+        i := 0;
+        while i < n { depth[i] = 0; i += 1; }
+        // scratch: [0..n) symbols, [n..2n) weights, [2n..4n) parents, [4n..6n) node weights
+        symbols := scratch;
+        weights := (*(scratch[n])).([*]i64);
+        parent := (*(scratch[2 * n])).([*]i64);
+        nodeWeight := (*(scratch[4 * n])).([*]i64);
+        used := 0;
+        i = 0;
+        while i < n {
+            if counts[i] != 0 { symbols[used] = i; used += 1; }
+            i += 1;
+        }
+        if used <= 1 { return; }
+        floor := 1;
+        while true {
+            i = 0;
+            while i < used {
+                w := counts[symbols[i]].(i64);
+                if w < floor { w = floor; }
+                weights[i] = w;
+                j := i;
+                while j > 0 and (weights[j - 1] > w or (weights[j - 1] == w and symbols[j - 1] > symbols[j])) {
+                    weights[j] = weights[j - 1];
+                    t := symbols[j]; symbols[j] = symbols[j - 1]; symbols[j - 1] = t;
+                    j -= 1;
+                }
+                weights[j] = w;
+                i += 1;
+            }
+            i = 0;
+            while i < used { nodeWeight[i] = weights[i]; i += 1; }
+            leaf := 0;
+            inner := used;
+            next := used;
+            while next < 2 * used - 1 {
+                pick := 0;
+                k := 0;
+                while k < 2 {
+                    node := 0;
+                    if leaf < used and (inner >= next or nodeWeight[leaf] <= nodeWeight[inner]) {
+                        node = leaf; leaf += 1;
+                    } else {
+                        node = inner; inner += 1;
+                    }
+                    parent[node] = next;
+                    pick += nodeWeight[node];
+                    k += 1;
+                }
+                nodeWeight[next] = pick;
+                next += 1;
+            }
+            root := 2 * used - 2;
+            nodeWeight[root] = 0;
+            maxDepth := 0;
+            node := root - 1;
+            while node >= 0 {
+                d := nodeWeight[parent[node]] + 1;
+                nodeWeight[node] = d;
+                if node < used and d > maxDepth { maxDepth = d; }
+                node -= 1;
+            }
+            if maxDepth <= limit {
+                i = 0;
+                while i < used { depth[symbols[i]] = nodeWeight[i].(u8); i += 1; }
+                return;
+            }
+            floor *= 2;
+        }
+    }
+
+    private assignCodes :: (code: *Code, n: i64) {
+        counts : [16]i64 = ---;
+        next : [16]i64 = ---;
+        i := 0;
+        while i < 16 { counts[i] = 0; i += 1; }
+        i = 0;
+        while i < n { counts[code.depth[i]] += 1; i += 1; }
+        counts[0] = 0;
+        value := 0;
+        len := 1;
+        while len < 16 {
+            value = (value + counts[len - 1]) << 1;
+            next[len] = value;
+            len += 1;
+        }
+        i = 0;
+        while i < n {
+            len = code.depth[i].(i64);
+            if len > 0 {
+                code.bits[i] = reverseBits(next[len], len).(u16);
+                next[len] += 1;
+            } else {
+                code.bits[i] = 0;
+            }
+            i += 1;
+        }
+    }
+
+    Compressor :: struct {
+        alloc: Allocator;
+        options: Options;
+        table: []u32;
+        tableBits: i64;
+        ways: i64;
+        // A table entry is a position plus `base`. Entries below `base`
+        // belong to an earlier call and read as empty, so a call starts
+        // without clearing the table.
+        base: i64;
+        commands: []u32;
+        scratch: []i64;
+        literalCounts: [256]u32;
+        commandCounts: [704]u32;
+        distanceCounts: [64]u32;
+        literalCode: Code;
+        commandCode: Code;
+        distanceCode: Code;
+        lengthCode: Code;
+        tokens: [704]u8;
+        tokenExtra: [704]u8;
+
+        init :: (options: Options = .{}) -> (Compressor, !compress.Error) {
+            try options.validate();
+            result : Compressor = ---;
+            result.alloc = context.allocator;
+            result.options = options;
+            result.table = .{ ptr = null, len = 0 };
+            result.tableBits = 0;
+            result.ways = 1;
+            if options.quality >= 3 { result.ways = 2; }
+            if options.quality >= 5 { result.ways = 4; }
+            if options.quality >= 9 { result.ways = 8; }
+            result.base = 1;
+            result.commands = .{ ptr = null, len = 0 };
+            raw := result.alloc.allocBytes(6 * 704 * 8);
+            if raw == null { raise .AllocationFailed; }
+            result.scratch = .{ ptr = raw.([*]i64), len = 6 * 704 };
+            result
+        }
+
+        deinit :: (self: *Compressor) {
+            if self.table.ptr != null { self.alloc.deallocBytes(self.table.ptr); }
+            if self.commands.ptr != null { self.alloc.deallocBytes(self.commands.ptr); }
+            if self.scratch.ptr != null { self.alloc.deallocBytes(self.scratch.ptr); }
+            self.table = .{ ptr = null, len = 0 };
+            self.commands = .{ ptr = null, len = 0 };
+            self.scratch = .{ ptr = null, len = 0 };
+        }
+
+        prepare :: (self: *Compressor, len: i64) -> !compress.Error {
+            wanted := bits.bitLength(len) + 1;
+            if wanted < 10 { wanted = 10; }
+            if wanted > 17 { wanted = 17; }
+            if wanted > self.tableBits {
+                size := (1 << wanted) * self.ways;
+                raw := self.alloc.allocBytes(size * 4);
+                if raw == null { raise .AllocationFailed; }
+                if self.table.ptr != null { self.alloc.deallocBytes(self.table.ptr); }
+                self.table = .{ ptr = raw.([*]u32), len = size };
+                c.memset(raw, 0, size * 4);
+                self.tableBits = wanted;
+                self.base = 1;
+            }
+            if self.base + len + 1 >= 4294967295 {
+                c.memset(self.table.ptr, 0, self.table.len * 4);
+                self.base = 1;
+            }
+            block := if len < BLOCK_LIMIT then len else BLOCK_LIMIT;
+            needed := 3 * (block / 2 + 2);
+            if needed > self.commands.len {
+                raw := self.alloc.allocBytes(needed * 4);
+                if raw == null { raise .AllocationFailed; }
+                if self.commands.ptr != null { self.alloc.deallocBytes(self.commands.ptr); }
+                self.commands = .{ ptr = raw.([*]u32), len = needed };
+            }
+        }
+
+        // The Brotli stream of `src`: the written prefix of `dst`, borrowed
+        // from it.
+        compressInto :: (self: *Compressor, src: string, dst: string) -> (string, !compress.Error) {
+            try self.prepare(src.len);
+            w := BitWriter{ out = dst.ptr, cap = dst.len, pos = 0, acc = 0, count = 0, overflow = false };
+            lgwin := self.options.lgwin;
+            while lgwin > 16 and (1 << (lgwin - 1)) - 16 >= src.len { lgwin -= 1; }
+            if lgwin == 16 {
+                w.write(0, 1);
+            } else if lgwin == 17 {
+                w.write(1, 7);
+            } else if lgwin > 17 {
+                w.write(((lgwin - 17) << 1) | 1, 4);
+            } else {
+                w.write(((lgwin - 8) << 4) | 1, 7);
+            }
+            window := (1 << lgwin) - 16;
+            ring : [4]i64 = .[4, 11, 15, 16];
+            at := 0;
+            while at < src.len {
+                end := at + BLOCK_LIMIT;
+                if end > src.len { end = src.len; }
+                if self.options.quality == 0 {
+                    self.storeRaw(*w, src, at, end);
+                } else {
+                    self.compressBlock(*w, src, at, end, window, *ring);
+                }
+                at = end;
+            }
+            w.write(3, 2);
+            w.flushBytes();
+            self.base += src.len + 1;
+            if w.overflow { raise .OutputLimit; }
+            dst[..w.pos]
+        }
+
+        metaHeader :: (w: *BitWriter, len: i64, raw: bool) {
+            nibbles := (bits.bitLength(len - 1) + 3) / 4;
+            if nibbles < 4 { nibbles = 4; }
+            w.write(0, 1);
+            w.write(nibbles - 4, 2);
+            w.write(len - 1, nibbles * 4);
+            w.write(if raw then 1 else 0, 1);
+        }
+
+        storeRaw :: (self: *Compressor, w: *BitWriter, src: string, at: i64, end: i64) {
+            Compressor.metaHeader(w, end - at, true);
+            w.flushBytes();
+            len := end - at;
+            if w.pos + len <= w.cap {
+                c.memcpy(*(w.out[w.pos]), *(src.ptr[at]), len);
+            } else {
+                w.overflow = true;
+            }
+            w.pos += len;
+        }
+
+        matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
+            len := 0;
+            while b + len + 8 <= limit {
+                diff := load64(p, a + len) ^ load64(p, b + len);
+                if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
+                len += 8;
+            }
+            while b + len < limit and p[a + len] == p[b + len] { len += 1; }
+            len
+        }
+
+        compressBlock :: (self: *Compressor, w: *BitWriter, src: string, start: i64, end: i64, window: i64, ring: *[4]i64) {
+            mark := Mark{ pos = w.pos, acc = w.acc, count = w.count };
+            savedRing := ring.*;
+            p := src.ptr;
+            table := self.table.ptr;
+            shift := 32 - self.tableBits;
+            ways := self.ways;
+            base := self.base;
+            lazy := self.options.quality >= 5;
+            commands := self.commands.ptr;
+            count := 0;
+            i := start;
+            literalStart := start;
+            last := end - 4;
+            skip := if self.options.quality >= 5 then 64 else 32;
+            while i <= last {
+                bestLen := 0;
+                bestDist := 0;
+                word := load32(p, i);
+                if i - ring[0] >= 0 and load32(p, i - ring[0]) == word {
+                    bestLen = 4 + Compressor.matchLength(p, i - ring[0] + 4, i + 4, end);
+                    bestDist = ring[0];
+                }
+                bucket := ((((word.(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
+                k := 0;
+                while k < ways {
+                    entry := table[bucket + k].(i64);
+                    if entry >= base {
+                        cand := entry - base;
+                        dist := i - cand;
+                        if dist > 0 and dist <= window and load32(p, cand) == word {
+                            len := 4 + Compressor.matchLength(p, cand + 4, i + 4, end);
+                            if len > bestLen { bestLen = len; bestDist = dist; }
+                        }
+                    }
+                    k += 1;
+                }
+                table[bucket + (i & (ways - 1))] = (i + base).(u32);
+                if bestLen < 4 {
+                    i += 1 + ((i - literalStart) / skip);
+                    continue;
+                }
+                if lazy and i + 1 <= last and bestLen < 64 {
+                    next := load32(p, i + 1);
+                    nb := ((((next.(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
+                    k = 0;
+                    better := false;
+                    while k < ways {
+                        entry := table[nb + k].(i64);
+                        if entry >= base {
+                            cand := entry - base;
+                            dist := i + 1 - cand;
+                            if dist > 0 and dist <= window and load32(p, cand) == next {
+                                len := 4 + Compressor.matchLength(p, cand + 4, i + 5, end);
+                                if len > bestLen + 1 { bestLen = len; bestDist = dist; better = true; }
+                            }
+                        }
+                        k += 1;
+                    }
+                    if better {
+                        table[nb + ((i + 1) & (ways - 1))] = (i + 1 + base).(u32);
+                        i += 1;
+                    }
+                }
+                commands[count] = (i - literalStart).(u32);
+                commands[count + 1] = bestLen.(u32);
+                commands[count + 2] = bestDist.(u32);
+                count += 3;
+                matchEnd := i + bestLen;
+                j := i + 1;
+                stride := if self.options.quality >= 5 then 1 else 3;
+                while j + 4 <= matchEnd and j <= last {
+                    h := ((((load32(p, j).(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
+                    table[h + (j & (ways - 1))] = (j + base).(u32);
+                    j += stride;
+                }
+                i = matchEnd;
+                literalStart = i;
+            }
+            if literalStart < end {
+                commands[count] = (end - literalStart).(u32);
+                commands[count + 1] = 0;
+                commands[count + 2] = 0;
+                count += 3;
+            }
+            self.emitBlock(w, src, start, end, count, ring);
+            if w.pos - mark.pos > end - start + 4 {
+                w.pos = mark.pos;
+                w.acc = mark.acc;
+                w.count = mark.count;
+                w.overflow = w.pos > w.cap;
+                ring.* = savedRing;
+                self.storeRaw(w, src, start, end);
+            }
+        }
+
+        // The distance symbol, the extra bits and their count of `distance`,
+        // updating the ring of last distances.
+        distanceSymbol :: (distance: i64, ring: *[4]i64) -> DistanceSymbol {
+            if distance == ring[0] { return .{ symbol = 0, extra = 0, count = 0 }; }
+            symbol := -1;
+            if distance == ring[1] { symbol = 1; }
+            else if distance == ring[2] { symbol = 2; }
+            else if distance == ring[3] { symbol = 3; }
+            else {
+                delta := distance - ring[0];
+                if delta >= -3 and delta <= 3 and delta != 0 {
+                    symbol = if delta < 0 then 2 - 2 * delta else 3 + 2 * delta;
+                } else {
+                    delta = distance - ring[1];
+                    if delta >= -3 and delta <= 3 and delta != 0 {
+                        symbol = if delta < 0 then 8 - 2 * delta else 9 + 2 * delta;
+                    }
+                }
+            }
+            ring[3] = ring[2];
+            ring[2] = ring[1];
+            ring[1] = ring[0];
+            ring[0] = distance;
+            if symbol >= 0 { return .{ symbol = symbol, extra = 0, count = 0 }; }
+            v := distance + 3;
+            n := bits.bitLength(v) - 2;
+            high := (v >> n) & 1;
+            DistanceSymbol{ symbol = 16 + 2 * (n - 1) + high, extra = v & ((1 << n) - 1), count = n }
+        }
+
+        emitBlock :: (self: *Compressor, w: *BitWriter, src: string, start: i64, end: i64, count: i64, ring: *[4]i64) {
+            commands := self.commands.ptr;
+            p := src.ptr;
+            i := 0;
+            while i < 256 { self.literalCounts[i] = 0; i += 1; }
+            i = 0;
+            while i < 704 { self.commandCounts[i] = 0; i += 1; }
+            i = 0;
+            while i < 64 { self.distanceCounts[i] = 0; i += 1; }
+            i = start;
+            while i < end { self.literalCounts[p[i]] += 1; i += 1; }
+            // First pass: turn each (insert, copy, distance) into its
+            // command symbol and distance symbol, kept in place of the
+            // copy length and the distance.
+            k := 0;
+            while k < count {
+                insert := commands[k].(i64);
+                copy := commands[k + 1].(i64);
+                distance := commands[k + 2].(i64);
+                ic := insertCode(insert);
+                cc := copyCode(if copy == 0 then 4 else copy);
+                dsym := 0;
+                dextra := 0;
+                dbits := 0;
+                if copy != 0 {
+                    d := Compressor.distanceSymbol(distance, ring);
+                    dsym = d.symbol;
+                    dextra = d.extra;
+                    dbits = d.count;
+                }
+                symbol := 0;
+                if copy != 0 and dsym == 0 and ic < 8 and cc < 16 {
+                    symbol = (if cc < 8 then 0 else 64) | ((ic & 7) << 3) | (cc & 7);
+                } else {
+                    symbol = CELL_OF[3 * (ic >> 3) + (cc >> 3)] | ((ic & 7) << 3) | (cc & 7);
+                    if copy != 0 { self.distanceCounts[dsym] += 1; }
+                }
+                self.commandCounts[symbol] += 1;
+                commands[k + 1] = (copy | (symbol << 22)).(u32);
+                commands[k + 2] = (dsym | (dbits << 6) | (dextra << 11)).(u32);
+                k += 3;
+            }
+            Compressor.metaHeader(w, end - start, false);
+            // One block type per category, NPOSTFIX 0, NDIRECT 0, literal
+            // context mode LSB6, one literal tree and one distance tree.
+            w.write(0, 3);
+            w.write(0, 6);
+            w.write(0, 2);
+            w.write(0, 2);
+            scratch := self.scratch.ptr;
+            buildDepths(self.literalCounts[..].ptr, 256, 15, self.literalCode.depth[..].ptr, scratch);
+            buildDepths(self.commandCounts[..].ptr, 704, 15, self.commandCode.depth[..].ptr, scratch);
+            buildDepths(self.distanceCounts[..].ptr, 64, 15, self.distanceCode.depth[..].ptr, scratch);
+            self.storeCode(w, *self.literalCode, self.literalCounts[..].ptr, 256);
+            self.storeCode(w, *self.commandCode, self.commandCounts[..].ptr, 704);
+            self.storeCode(w, *self.distanceCode, self.distanceCounts[..].ptr, 64);
+            literal := *self.literalCode;
+            command := *self.commandCode;
+            distanceCode := *self.distanceCode;
+            pos := start;
+            k = 0;
+            while k < count {
+                insert := commands[k].(i64);
+                packed := commands[k + 1].(i64);
+                copy := packed & 4194303;
+                symbol := packed >> 22;
+                w.write(command.bits[symbol].(i64), command.depth[symbol].(i64));
+                ic := insertCode(insert);
+                cc := copyCode(if copy == 0 then 4 else copy);
+                if INSERT_BITS[ic] > 0 { w.write(insert - INSERT_BASE[ic], INSERT_BITS[ic]); }
+                if COPY_BITS[cc] > 0 { w.write((if copy == 0 then 4 else copy) - COPY_BASE[cc], COPY_BITS[cc]); }
+                literalEnd := pos + insert;
+                while pos < literalEnd {
+                    b := p[pos].(i64);
+                    w.write(literal.bits[b].(i64), literal.depth[b].(i64));
+                    pos += 1;
+                }
+                if copy != 0 {
+                    if symbol >= 128 {
+                        d := commands[k + 2].(i64);
+                        dsym := d & 63;
+                        w.write(distanceCode.bits[dsym].(i64), distanceCode.depth[dsym].(i64));
+                        dbits := (d >> 6) & 31;
+                        if dbits > 0 { w.write(d >> 11, dbits); }
+                    }
+                    pos += copy;
+                }
+                k += 3;
+            }
+        }
+
+        // Writes the prefix code of `code.depth[..n]` in the form of RFC
+        // 7932 section 3.4 or 3.5 and fills `code.bits`.
+        storeCode :: (self: *Compressor, w: *BitWriter, code: *Code, counts: [*]u32, n: i64) {
+            used := 0;
+            symbols : [4]i64 = ---;
+            i := 0;
+            while i < n {
+                if counts[i] != 0 {
+                    if used < 4 { symbols[used] = i; }
+                    used += 1;
+                }
+                i += 1;
+            }
+            if used == 0 {
+                symbols[0] = 0;
+                used = 1;
+            }
+            if used <= 4 {
+                // Sort by code length, then symbol.
+                a := 0;
+                while a < used {
+                    b := a + 1;
+                    while b < used {
+                        da := code.depth[symbols[a]];
+                        db := code.depth[symbols[b]];
+                        if db < da or (db == da and symbols[b] < symbols[a]) {
+                            t := symbols[a]; symbols[a] = symbols[b]; symbols[b] = t;
+                        }
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                width := bits.bitLength(n - 1);
+                w.write(1, 2);
+                w.write(used - 1, 2);
+                a = 0;
+                while a < used { w.write(symbols[a], width); a += 1; }
+                if used == 4 { w.write(if code.depth[symbols[0]] == 1 then 1 else 0, 1); }
+                assignCodes(code, n);
+                return;
+            }
+            assignCodes(code, n);
+            // Run-length tokens of the code lengths, RFC 7932 section 3.5.
+            last := n;
+            while last > 0 and code.depth[last - 1] == 0 { last -= 1; }
+            tokenCount := 0;
+            previous := 8;
+            i = 0;
+            while i < last {
+                value := code.depth[i].(i64);
+                reps := 1;
+                while i + reps < last and code.depth[i + reps].(i64) == value { reps += 1; }
+                i += reps;
+                if value == 0 {
+                    if reps == 11 { self.tokens[tokenCount] = 0; self.tokenExtra[tokenCount] = 0; tokenCount += 1; reps -= 1; }
+                    if reps < 3 {
+                        while reps > 0 { self.tokens[tokenCount] = 0; self.tokenExtra[tokenCount] = 0; tokenCount += 1; reps -= 1; }
+                    } else {
+                        first := tokenCount;
+                        reps -= 3;
+                        while true {
+                            self.tokens[tokenCount] = 17;
+                            self.tokenExtra[tokenCount] = (reps & 7).(u8);
+                            tokenCount += 1;
+                            reps = reps >> 3;
+                            if reps == 0 { break; }
+                            reps -= 1;
+                        }
+                        self.reverseTokens(first, tokenCount);
+                    }
+                } else {
+                    if previous != value {
+                        self.tokens[tokenCount] = value.(u8); self.tokenExtra[tokenCount] = 0; tokenCount += 1; reps -= 1;
+                    }
+                    if reps == 7 { self.tokens[tokenCount] = value.(u8); self.tokenExtra[tokenCount] = 0; tokenCount += 1; reps -= 1; }
+                    if reps < 3 {
+                        while reps > 0 { self.tokens[tokenCount] = value.(u8); self.tokenExtra[tokenCount] = 0; tokenCount += 1; reps -= 1; }
+                    } else {
+                        first := tokenCount;
+                        reps -= 3;
+                        while true {
+                            self.tokens[tokenCount] = 16;
+                            self.tokenExtra[tokenCount] = (reps & 3).(u8);
+                            tokenCount += 1;
+                            reps = reps >> 2;
+                            if reps == 0 { break; }
+                            reps -= 1;
+                        }
+                        self.reverseTokens(first, tokenCount);
+                    }
+                    previous = value;
+                }
+            }
+            lengthCounts : [18]u32 = ---;
+            i = 0;
+            while i < 18 { lengthCounts[i] = 0; i += 1; }
+            i = 0;
+            while i < tokenCount { lengthCounts[self.tokens[i]] += 1; i += 1; }
+            lengths := *self.lengthCode;
+            buildDepths(lengthCounts[..].ptr, 18, 5, lengths.depth[..].ptr, self.scratch.ptr);
+            distinct := 0;
+            only := 0;
+            i = 0;
+            while i < 18 {
+                if lengthCounts[i] != 0 { distinct += 1; only = i; }
+                i += 1;
+            }
+            if distinct == 1 { lengths.depth[only] = 1; }
+            stored := 18;
+            if distinct > 1 {
+                while stored > 0 and lengths.depth[CODE_LENGTH_ORDER[stored - 1]] == 0 { stored -= 1; }
+            }
+            skip := 0;
+            if lengths.depth[CODE_LENGTH_ORDER[0]] == 0 and lengths.depth[CODE_LENGTH_ORDER[1]] == 0 {
+                skip = 2;
+                if lengths.depth[CODE_LENGTH_ORDER[2]] == 0 { skip = 3; }
+            }
+            w.write(skip, 2);
+            i = skip;
+            while i < stored {
+                d := lengths.depth[CODE_LENGTH_ORDER[i]].(i64);
+                w.write(CODE_LENGTH_CODE_BITS[d], CODE_LENGTH_CODE_LEN[d]);
+                i += 1;
+            }
+            if distinct == 1 { lengths.depth[only] = 0; }
+            assignCodes(lengths, 18);
+            i = 0;
+            while i < tokenCount {
+                t := self.tokens[i].(i64);
+                w.write(lengths.bits[t].(i64), lengths.depth[t].(i64));
+                if t == 16 { w.write(self.tokenExtra[i].(i64), 2); }
+                if t == 17 { w.write(self.tokenExtra[i].(i64), 3); }
+                i += 1;
+            }
+        }
+
+        reverseTokens :: (self: *Compressor, from: i64, to: i64) {
+            a := from;
+            b := to - 1;
+            while a < b {
+                t := self.tokens[a]; self.tokens[a] = self.tokens[b]; self.tokens[b] = t;
+                e := self.tokenExtra[a]; self.tokenExtra[a] = self.tokenExtra[b]; self.tokenExtra[b] = e;
+                a += 1;
+                b -= 1;
+            }
+        }
+    }
+
+    // The largest Brotli stream that `compressInto` writes for `sourceLen`
+    // bytes.
+    bound :: (sourceLen: i64) -> (i64, !compress.Error) {
+        if sourceLen < 0 { raise .InvalidArgument; }
+        blocks := sourceLen / BLOCK_LIMIT + 1;
+        if sourceLen > 9223372036854775807 - 8 * blocks - 16 { raise .TooLarge; }
+        sourceLen + 8 * blocks + 16
+    }
+
+    // The Brotli stream of `data`, owned, from context.allocator.
+    encode :: (data: string, options: Options = .{}) -> (string, !compress.Error) {
+        compressor := try Compressor.init(options);
+        defer compressor.deinit();
+        size := try bound(data.len);
+        raw := context.allocator.allocBytes(size);
+        if raw == null { raise .AllocationFailed; }
+        storage : string = .{ ptr = raw.([*]u8), len = size };
+        written := compressor.compressInto(data, storage) catch |e| {
+            context.allocator.deallocBytes(raw);
+            raise e;
+        };
+        written
+    }
+
+    // The Brotli stream of `data`: the written prefix of `output`, borrowed
+    // from it.
+    encodeInto :: (data: string, output: string, options: Options = .{}) -> (string, !compress.Error) {
+        compressor := try Compressor.init(options);
+        defer compressor.deinit();
+        compressor.compressInto(data, output)
+    }
+
+    // The bytes the Brotli stream `data` decodes to, owned, from
+    // context.allocator.
+    decode :: (data: string, maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (string, !compress.Error) {
+        decompressor := try Decompressor.init(maxOutput);
+        defer decompressor.deinit();
+        decodeOwned(*decompressor, data, maxOutput)
+    }
+
+    private decodeOwned :: (decompressor: *Decompressor, data: string, maxOutput: i64) -> (string, !compress.Error) {
+        size := data.len * 4 + 1024;
+        if size > maxOutput { size = maxOutput; }
+        while true {
+            raw := context.allocator.allocBytes(if size == 0 then 1 else size);
+            if raw == null { raise .AllocationFailed; }
+            storage : string = .{ ptr = raw.([*]u8), len = size };
+            failure : ?compress.Error = null;
+            written := decompressor.decompressInto(data, storage) catch |e| {
+                failure = e;
+                ""
+            };
+            if failure == null { return written; }
+            context.allocator.deallocBytes(raw);
+            if failure != .OutputLimit or size >= maxOutput { raise failure; }
+            size = if size > maxOutput / 2 then maxOutput else size * 2;
+        }
+        raise .InvalidData;
+    }
+
+    // The bytes the Brotli stream `data` decodes to: the written prefix of
+    // `output`, borrowed from it.
+    decodeInto :: (data: string, output: string) -> (string, !compress.Error) {
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressInto(data, output)
+    }
+
+    private appendBytes :: (list: *List(u8), bytes: string) {
+        if bytes.len == 0 { return; }
+        at := list.items.len;
+        list.ensureCapacity(at + bytes.len);
+        c.memcpy(*(list.items.ptr[at]), bytes.ptr, bytes.len);
+        list.items.len = at + bytes.len;
+    }
+
+    // The streaming encoder takes the whole input, then writes the stream
+    // in `finish`.
+    Encoder :: struct {
+        compressor: Compressor;
+        input: List(u8);
+        output: string;
+        drained: i64;
+        finished: bool;
+
+        init :: (options: Options = .{}) -> (Encoder, !compress.Error) {
+            compressor := try Compressor.init(options);
+            Encoder{ compressor = compressor, input = .{}, output = .{ ptr = null, len = 0 }, drained = 0, finished = false }
+        }
+
+        write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
+            if self.finished { raise .Finished; }
+            appendBytes(*self.input, input);
+            compress.Progress{ consumed = input.len, produced = 0, status = .needInput }
+        }
+
+        finish :: (self: *Encoder, output: string) -> (compress.Progress, !compress.Error) {
+            if !self.finished {
+                size := try bound(self.input.items.len);
+                raw := self.compressor.alloc.allocBytes(size);
+                if raw == null { raise .AllocationFailed; }
+                storage : string = .{ ptr = raw.([*]u8), len = size };
+                self.output = try self.compressor.compressInto(self.input.items, storage);
+                self.finished = true;
+            }
+            n := self.output.len - self.drained;
+            if n > output.len { n = output.len; }
+            c.memcpy(output.ptr, *(self.output.ptr[self.drained]), n);
+            self.drained += n;
+            status : compress.Status = if self.drained == self.output.len then .done else .needOutput;
+            compress.Progress{ consumed = 0, produced = n, status = status }
+        }
+
+        deinit :: (self: *Encoder) {
+            if self.output.ptr != null { self.compressor.alloc.deallocBytes(self.output.ptr); }
+            self.output = .{ ptr = null, len = 0 };
+            self.input.deinit();
+            self.compressor.deinit();
+        }
+    }
+
+    impl compress.StreamingEncoder for Encoder {
+        write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
+            self.write(input, output)
+        }
+
+        finish :: (self: *Encoder, output: string) -> (compress.Progress, !compress.Error) {
+            self.finish(output)
+        }
+
+        deinit :: (self: *Encoder) { self.deinit(); }
+    }
+
+    // The streaming decoder keeps the input it takes. It tries to decode
+    // each time the kept input doubles, and in `finish`, so the work stays
+    // linear in the stream length.
+    Decoder :: struct {
+        decompressor: Decompressor;
+        input: List(u8);
+        output: string;
+        drained: i64;
+        decoded: bool;
+        nextAttempt: i64;
+
+        init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decoder, !compress.Error) {
+            decompressor := try Decompressor.init(maxOutput);
+            Decoder{ decompressor = decompressor, input = .{}, output = .{ ptr = null, len = 0 }, drained = 0, decoded = false, nextAttempt = 64 }
+        }
+
+        attempt :: (self: *Decoder, final: bool) -> !compress.Error {
+            failure : ?compress.Error = null;
+            output := decodeOwned(*self.decompressor, self.input.items, self.decompressor.maxOutput) catch |e| {
+                failure = e;
+                ""
+            };
+            if failure == null {
+                self.output = output;
+                self.decoded = true;
+                return;
+            }
+            if failure != .UnexpectedEnd or final { raise failure; }
+            self.nextAttempt = self.input.items.len * 2;
+        }
+
+        drain :: (self: *Decoder, output: string) -> compress.Progress {
+            n := self.output.len - self.drained;
+            if n > output.len { n = output.len; }
+            if n > 0 { c.memcpy(output.ptr, *(self.output.ptr[self.drained]), n); }
+            self.drained += n;
+            status : compress.Status = if self.drained == self.output.len then .done else .needOutput;
+            compress.Progress{ consumed = 0, produced = n, status = status }
+        }
+
+        read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
+            if self.decoded {
+                progress := self.drain(output);
+                return progress;
+            }
+            appendBytes(*self.input, input);
+            if self.input.items.len >= self.nextAttempt { try self.attempt(false); }
+            if !self.decoded { return compress.Progress{ consumed = input.len, produced = 0, status = .needInput }; }
+            progress := self.drain(output);
+            progress.consumed = input.len;
+            progress
+        }
+
+        finish :: (self: *Decoder, output: string) -> (compress.Progress, !compress.Error) {
+            if !self.decoded { try self.attempt(true); }
+            self.drain(output)
+        }
+
+        deinit :: (self: *Decoder) {
+            if self.output.ptr != null { context.allocator.deallocBytes(self.output.ptr); }
+            self.output = .{ ptr = null, len = 0 };
+            self.input.deinit();
+            self.decompressor.deinit();
+        }
+    }
+
+    impl compress.StreamingDecoder for Decoder {
+        read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
+            self.read(input, output)
+        }
+
+        finish :: (self: *Decoder, output: string) -> (compress.Progress, !compress.Error) {
+            self.finish(output)
+        }
+
+        deinit :: (self: *Decoder) { self.deinit(); }
+    }
+}
