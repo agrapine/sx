@@ -9,9 +9,8 @@ brotli :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/c.sx";
     @import "modules/std/bits.sx";
-    @import "modules/std/list.sx";
     @import "modules/std/compress.sx";
-    @import "modules/std/codecs/internal/brotli_tables.sx";
+    private tables :: @import "modules/std/codecs/internal/brotli_tables.sx";
 
     Options :: struct {
         quality: i64 = 4;
@@ -150,11 +149,14 @@ brotli :: scope {
         countTree: i64;
     }
 
-    Decompressor :: struct {
+    private DecodeState :: struct {
         alloc: Allocator;
         maxOutput: i64;
         pool: []u32;
         poolLen: i64;
+        // The pool grew out of the block of the state into an allocation
+        // of its own.
+        ownPool: bool;
         literalMap: []u8;
         distanceMap: []u8;
         modes: [256]u8;
@@ -165,36 +167,29 @@ brotli :: scope {
         codeLengths: [18]u8;
         blocks: [3]BlockState;
 
-        init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decompressor, !compress.Error) {
+        // The state of a decompressor, from context.allocator.
+        make :: (maxOutput: i64) -> (*DecodeState, !compress.Error) {
             if maxOutput < 0 { raise .InvalidArgument; }
             alloc := context.allocator;
-            result : Decompressor = ---;
-            result.alloc = alloc;
-            result.maxOutput = maxOutput;
-            result.poolLen = 0;
-            result.pool = .{ ptr = null, len = 0 };
-            result.literalMap = .{ ptr = null, len = 0 };
-            result.distanceMap = .{ ptr = null, len = 0 };
-            rawMaps := alloc.allocBytes(64 * 256 + 4 * 256);
-            if rawMaps == null { raise .AllocationFailed; }
-            maps := rawMaps.([*]u8);
-            result.literalMap = .{ ptr = maps, len = 64 * 256 };
-            result.distanceMap = .{ ptr = (*(maps[64 * 256])).([*]u8), len = 4 * 256 };
-            rawPool := alloc.allocBytes(8192 * 4);
-            if rawPool == null { alloc.deallocBytes(rawMaps); raise .AllocationFailed; }
-            result.pool = .{ ptr = rawPool.([*]u32), len = 8192 };
-            result
+            raw := alloc.allocBytes(@sizeOf(DecodeState) + 64 * 256 + 4 * 256 + 8192 * 4);
+            if raw == null { raise .AllocationFailed; }
+            c.memset(raw, 0, @sizeOf(DecodeState));
+            state := raw.(*DecodeState);
+            state.alloc = alloc;
+            state.maxOutput = maxOutput;
+            maps := (*(raw.([*]u8)[@sizeOf(DecodeState)])).([*]u8);
+            state.literalMap = .{ ptr = maps, len = 64 * 256 };
+            state.distanceMap = .{ ptr = (*(maps[64 * 256])).([*]u8), len = 4 * 256 };
+            state.pool = .{ ptr = (*(maps[64 * 256 + 4 * 256])).(*void).([*]u32), len = 8192 };
+            state
         }
 
-        deinit :: (self: *Decompressor) {
-            if self.pool.ptr != null { self.alloc.deallocBytes(self.pool.ptr); }
-            if self.literalMap.ptr != null { self.alloc.deallocBytes(self.literalMap.ptr); }
-            self.pool = .{ ptr = null, len = 0 };
-            self.literalMap = .{ ptr = null, len = 0 };
-            self.distanceMap = .{ ptr = null, len = 0 };
+        free :: (self: *DecodeState) {
+            if self.ownPool { self.alloc.deallocBytes(self.pool.ptr); }
+            self.alloc.deallocBytes(self);
         }
 
-        reserve :: (self: *Decompressor, count: i64) -> !compress.Error {
+        reserve :: (self: *DecodeState, count: i64) -> !compress.Error {
             if self.poolLen + count <= self.pool.len { return; }
             capacity := self.pool.len * 2;
             while capacity < self.poolLen + count { capacity *= 2; }
@@ -202,12 +197,13 @@ brotli :: scope {
             if raw == null { raise .AllocationFailed; }
             next := raw.([*]u32);
             c.memcpy(next, self.pool.ptr, self.poolLen * 4);
-            self.alloc.deallocBytes(self.pool.ptr);
+            if self.ownPool { self.alloc.deallocBytes(self.pool.ptr); }
             self.pool = .{ ptr = next, len = capacity };
+            self.ownPool = true;
         }
 
         // A table whose every root entry decodes `symbol` with zero bits.
-        singleTable :: (self: *Decompressor, symbol: i64) -> (i64, !compress.Error) {
+        singleTable :: (self: *DecodeState, symbol: i64) -> (i64, !compress.Error) {
             try self.reserve(256);
             base := self.poolLen;
             i := 0;
@@ -219,7 +215,7 @@ brotli :: scope {
         // The two-level decoding table of the complete prefix code that
         // `lengths[..count]` gives: an 8-bit root table, then a sub-table for
         // each root entry that longer codes share.
-        buildTable :: (self: *Decompressor, lengths: [*]u8, count: i64) -> (i64, !compress.Error) {
+        buildTable :: (self: *DecodeState, lengths: [*]u8, count: i64) -> (i64, !compress.Error) {
             counts : [16]i64 = ---;
             next : [16]i64 = ---;
             subBits : [256]i64 = ---;
@@ -293,7 +289,7 @@ brotli :: scope {
             base
         }
 
-        readPrefixCode :: (self: *Decompressor, br: *BitReader, alphabet: i64) -> (i64, !compress.Error) {
+        readPrefixCode :: (self: *DecodeState, br: *BitReader, alphabet: i64) -> (i64, !compress.Error) {
             lengths := self.lengths[..].ptr;
             i := 0;
             while i < alphabet { lengths[i] = 0; i += 1; }
@@ -389,7 +385,7 @@ brotli :: scope {
             (1 << n) + (try br.read(n)) + 1
         }
 
-        readContextMap :: (self: *Decompressor, br: *BitReader, size: i64, trees: i64, out: [*]u8) -> !compress.Error {
+        readContextMap :: (self: *DecodeState, br: *BitReader, size: i64, trees: i64, out: [*]u8) -> !compress.Error {
             rleMax := 0;
             if (try br.read(1)) == 1 { rleMax = (try br.read(4)) + 1; }
             table := try self.readPrefixCode(br, trees + rleMax);
@@ -426,12 +422,12 @@ brotli :: scope {
             }
         }
 
-        readBlockCount :: (self: *Decompressor, br: *BitReader, tree: i64) -> (i64, !compress.Error) {
+        readBlockCount :: (self: *DecodeState, br: *BitReader, tree: i64) -> (i64, !compress.Error) {
             symbol := try br.symbol(self.pool.ptr, tree);
             BLOCK_BASE[symbol] + (try br.read(BLOCK_BITS[symbol]))
         }
 
-        switchBlock :: (self: *Decompressor, br: *BitReader, category: i64) -> !compress.Error {
+        switchBlock :: (self: *DecodeState, br: *BitReader, category: i64) -> !compress.Error {
             symbol := try br.symbol(self.pool.ptr, self.blocks[category].typeTree);
             kind := 0;
             if symbol == 0 { kind = self.blocks[category].previous; }
@@ -444,7 +440,7 @@ brotli :: scope {
         }
 
         // Decodes the whole stream `src` into `dst`; the count of bytes written.
-        run :: (self: *Decompressor, src: string, dst: string) -> (i64, !compress.Error) {
+        run :: (self: *DecodeState, src: string, dst: string) -> (i64, !compress.Error) {
             br := BitReader{ data = src, at = 0, acc = 0, count = 0 };
             wbits := 16;
             if (try br.read(1)) == 1 {
@@ -514,14 +510,14 @@ brotli :: scope {
             pos
         }
 
-        metaBlock :: (self: *Decompressor, br: *BitReader, out: [*]u8, start: i64, mlen: i64, window: i64, ring: *[4]i64) -> (i64, !compress.Error) {
+        metaBlock :: (self: *DecodeState, br: *BitReader, out: [*]u8, start: i64, mlen: i64, window: i64, ring: *[4]i64) -> (i64, !compress.Error) {
             self.poolLen = 0;
             category := 0;
             while category < 3 {
-                    self.blocks[category].types = try Decompressor.readCount(br);
+                    self.blocks[category].types = try DecodeState.readCount(br);
                 self.blocks[category].current = 0;
                 self.blocks[category].previous = 1;
-                self.blocks[category].left = 268435456;
+                self.blocks[category].left = 0;
                 if self.blocks[category].types >= 2 {
                     self.blocks[category].typeTree = try self.readPrefixCode(br, self.blocks[category].types + 2);
                     self.blocks[category].countTree = try self.readPrefixCode(br, 26);
@@ -534,16 +530,19 @@ brotli :: scope {
             literalTypes := self.blocks[0].types;
             i := 0;
             while i < literalTypes { self.modes[i] = (try br.read(2)).(u8); i += 1; }
-            literalTreeCount := try Decompressor.readCount(br);
+            literalTreeCount := try DecodeState.readCount(br);
+            mark := self.poolLen;
             if literalTreeCount >= 2 {
                 try self.readContextMap(br, 64 * literalTypes, literalTreeCount, self.literalMap.ptr);
+                self.poolLen = mark;
             } else {
                 c.memset(self.literalMap.ptr, 0, 64 * literalTypes);
             }
             distanceTypes := self.blocks[2].types;
-            distanceTreeCount := try Decompressor.readCount(br);
+            distanceTreeCount := try DecodeState.readCount(br);
             if distanceTreeCount >= 2 {
                 try self.readContextMap(br, 4 * distanceTypes, distanceTreeCount, self.distanceMap.ptr);
+                self.poolLen = mark;
             } else {
                 c.memset(self.distanceMap.ptr, 0, 4 * distanceTypes);
             }
@@ -564,9 +563,14 @@ brotli :: scope {
             literalBase := 0;
             lut := self.modes[0].(i64) * 512;
             distanceBase := 0;
+            literalSwitch := self.blocks[0].types >= 2;
+            commandSwitch := self.blocks[1].types >= 2;
+            distanceSwitch := self.blocks[2].types >= 2;
             while pos < end {
-                if self.blocks[1].left == 0 { try self.switchBlock(br, 1); }
-                self.blocks[1].left -= 1;
+                if commandSwitch {
+                    if self.blocks[1].left == 0 { try self.switchBlock(br, 1); }
+                    self.blocks[1].left -= 1;
+                }
                 command := try br.symbol(table, self.commandTrees[self.blocks[1].current]);
                 cell := command >> 6;
                 insertCode := ((command >> 3) & 7) + CELL_INSERT[cell];
@@ -576,17 +580,19 @@ brotli :: scope {
                 if pos + insertLen > end { raise .InvalidData; }
                 literalEnd := pos + insertLen;
                 while pos < literalEnd {
-                    if self.blocks[0].left == 0 {
-                        try self.switchBlock(br, 0);
-                        literalBase = self.blocks[0].current * 64;
-                        lut = self.modes[self.blocks[0].current].(i64) * 512;
+                    if literalSwitch {
+                        if self.blocks[0].left == 0 {
+                            try self.switchBlock(br, 0);
+                            literalBase = self.blocks[0].current * 64;
+                            lut = self.modes[self.blocks[0].current].(i64) * 512;
+                        }
+                        self.blocks[0].left -= 1;
                     }
-                    self.blocks[0].left -= 1;
                     p1 := 0;
                     p2 := 0;
                     if pos >= 1 { p1 = out[pos - 1].(i64); }
                     if pos >= 2 { p2 = out[pos - 2].(i64); }
-                    context := BROTLI_CONTEXT_LOOKUP[lut + p1].(i64) | BROTLI_CONTEXT_LOOKUP[lut + 256 + p2].(i64);
+                    context := tables.BROTLI_CONTEXT_LOOKUP[lut + p1].(i64) | tables.BROTLI_CONTEXT_LOOKUP[lut + 256 + p2].(i64);
                     tree := self.literalTrees[literalMap[literalBase + context]];
                     out[pos] = (try br.symbol(table, tree)).(u8);
                     pos += 1;
@@ -597,11 +603,13 @@ brotli :: scope {
                 if command < 128 {
                     distance = ring[0];
                 } else {
-                    if self.blocks[2].left == 0 {
-                        try self.switchBlock(br, 2);
-                        distanceBase = self.blocks[2].current * 4;
+                    if distanceSwitch {
+                        if self.blocks[2].left == 0 {
+                            try self.switchBlock(br, 2);
+                            distanceBase = self.blocks[2].current * 4;
+                        }
+                        self.blocks[2].left -= 1;
                     }
-                    self.blocks[2].left -= 1;
                     context := if copyLen > 4 then 3 else copyLen - 2;
                     distanceCode = try br.symbol(table, self.distanceTrees[distanceMap[distanceBase + context]]);
                     if distanceCode < 16 {
@@ -651,11 +659,33 @@ brotli :: scope {
             pos
         }
 
+    }
+
+    // A reusable decoding context. Its tables live in one block from
+    // context.allocator.
+    Decompressor :: struct {
+        state: *DecodeState;
+
+        init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decompressor, !compress.Error) {
+            state := try DecodeState.make(maxOutput);
+            Decompressor{ state = state }
+        }
+
+        reset :: (self: *Decompressor, maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> !compress.Error {
+            if maxOutput < 0 { raise .InvalidArgument; }
+            self.state.maxOutput = maxOutput;
+        }
+
         // The bytes `src` decodes to: the written prefix of `dst`, borrowed
         // from it.
         decompressInto :: (self: *Decompressor, src: string, dst: string) -> (string, !compress.Error) {
-            written := try self.run(src, dst);
+            written := try self.state.run(src, dst);
             dst[..written]
+        }
+
+        deinit :: (self: *Decompressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
         }
     }
 
@@ -674,21 +704,21 @@ brotli :: scope {
     }
 
     private affix :: (out: [*]u8, pos: i64, end: i64, id: i64) -> (i64, !compress.Error) {
-        at := BROTLI_PREFIX_SUFFIX_MAP[id].(i64);
-        len := BROTLI_PREFIX_SUFFIX[at].(i64);
+        at := tables.BROTLI_PREFIX_SUFFIX_MAP[id].(i64);
+        len := tables.BROTLI_PREFIX_SUFFIX[at].(i64);
         if pos + len > end { raise .InvalidData; }
         i := 0;
-        while i < len { out[pos + i] = BROTLI_PREFIX_SUFFIX[at + 1 + i]; i += 1; }
+        while i < len { out[pos + i] = tables.BROTLI_PREFIX_SUFFIX[at + 1 + i]; i += 1; }
         pos + len
     }
 
     private transformWord :: (out: [*]u8, start: i64, end: i64, wordAt: i64, wordLen: i64, transform: i64) -> (i64, !compress.Error) {
-        kind := BROTLI_TRANSFORMS[3 * transform + 1].(i64);
-        pos := try affix(out, start, end, BROTLI_TRANSFORMS[3 * transform].(i64));
+        kind := tables.BROTLI_TRANSFORMS[3 * transform + 1].(i64);
+        pos := try affix(out, start, end, tables.BROTLI_TRANSFORMS[3 * transform].(i64));
         from := wordAt;
         len := wordLen;
         if kind <= 9 {
-            len -= kind;
+            len = if kind > len then 0 else len - kind;
         } else if kind >= 12 {
             skip := kind - 11;
             if skip > len { skip = len; }
@@ -697,14 +727,14 @@ brotli :: scope {
         }
         if pos + len > end { raise .InvalidData; }
         i := 0;
-        while i < len { out[pos + i] = BROTLI_DICTIONARY[from + i]; i += 1; }
+        while i < len { out[pos + i] = tables.BROTLI_DICTIONARY[from + i]; i += 1; }
         if kind == 10 and len > 0 {
             upperAt(out, pos, len);
         } else if kind == 11 {
             at := 0;
             while at < len { at += upperAt(out, pos + at, len - at); }
         }
-        affix(out, pos + len, end, BROTLI_TRANSFORMS[3 * transform + 2].(i64))
+        affix(out, pos + len, end, tables.BROTLI_TRANSFORMS[3 * transform + 2].(i64))
     }
 
     private BitWriter :: struct {
@@ -748,7 +778,7 @@ brotli :: scope {
 
     private DistanceSymbol :: struct { symbol: i64; extra: i64; count: i64; }
 
-    private Mark :: struct { pos: i64; acc: u64; count: i64; }
+    private Mark :: struct { pos: i64; acc: u64; count: i64; overflow: bool; }
 
     private insertCode :: (len: i64) -> i64 {
         if len < 6 { return len; }
@@ -911,7 +941,7 @@ brotli :: scope {
         }
     }
 
-    Compressor :: struct {
+    private EncodeState :: struct {
         alloc: Allocator;
         options: Options;
         table: []u32;
@@ -936,37 +966,46 @@ brotli :: scope {
         tokens: [704]u8;
         tokenExtra: [704]u8;
 
-        init :: (options: Options = .{}) -> (Compressor, !compress.Error) {
+        // The state of a compressor, from context.allocator.
+        make :: (options: Options) -> (*EncodeState, !compress.Error) {
             try options.validate();
-            result : Compressor = ---;
-            result.alloc = context.allocator;
-            result.options = options;
-            result.table = .{ ptr = null, len = 0 };
-            result.tableBits = 0;
-            result.ways = 1;
-            if options.quality >= 3 { result.ways = 2; }
-            if options.quality >= 4 { result.ways = 4; }
-            if options.quality >= 5 { result.ways = 8; }
-            if options.quality >= 7 { result.ways = 16; }
-            if options.quality >= 10 { result.ways = 32; }
-            result.base = 1;
-            result.commands = .{ ptr = null, len = 0 };
-            raw := result.alloc.allocBytes(6 * 704 * 8);
+            alloc := context.allocator;
+            raw := alloc.allocBytes(@sizeOf(EncodeState) + 6 * 704 * 8);
             if raw == null { raise .AllocationFailed; }
-            result.scratch = .{ ptr = raw.([*]i64), len = 6 * 704 };
-            result
+            state := raw.(*EncodeState);
+            state.alloc = alloc;
+            state.table = .{ ptr = null, len = 0 };
+            state.tableBits = 0;
+            state.base = 1;
+            state.commands = .{ ptr = null, len = 0 };
+            state.scratch = .{ ptr = (*(raw.([*]u8)[@sizeOf(EncodeState)])).(*void).([*]i64), len = 6 * 704 };
+            state.configure(options);
+            state
         }
 
-        deinit :: (self: *Compressor) {
+        configure :: (self: *EncodeState, options: Options) {
+            self.options = options;
+            self.ways = 1;
+            if options.quality >= 3 { self.ways = 2; }
+            if options.quality >= 4 { self.ways = 4; }
+            if options.quality >= 5 { self.ways = 8; }
+            if options.quality >= 7 { self.ways = 16; }
+            if options.quality >= 10 { self.ways = 32; }
+            // A table of another associativity is laid out otherwise.
+            if self.table.ptr != null and self.table.len != (1 << self.tableBits) * self.ways {
+                self.alloc.deallocBytes(self.table.ptr);
+                self.table = .{ ptr = null, len = 0 };
+                self.tableBits = 0;
+            }
+        }
+
+        free :: (self: *EncodeState) {
             if self.table.ptr != null { self.alloc.deallocBytes(self.table.ptr); }
             if self.commands.ptr != null { self.alloc.deallocBytes(self.commands.ptr); }
-            if self.scratch.ptr != null { self.alloc.deallocBytes(self.scratch.ptr); }
-            self.table = .{ ptr = null, len = 0 };
-            self.commands = .{ ptr = null, len = 0 };
-            self.scratch = .{ ptr = null, len = 0 };
+            self.alloc.deallocBytes(self);
         }
 
-        prepare :: (self: *Compressor, len: i64) -> !compress.Error {
+        prepare :: (self: *EncodeState, len: i64) -> !compress.Error {
             wanted := bits.bitLength(len) + 1;
             if wanted < 10 { wanted = 10; }
             if wanted > 17 { wanted = 17; }
@@ -981,10 +1020,6 @@ brotli :: scope {
                 self.tableBits = wanted;
                 self.base = 1;
             }
-            if self.base + len + 1 >= 4294967295 {
-                c.memset(self.table.ptr, 0, self.table.len * 4);
-                self.base = 1;
-            }
             block := if len < BLOCK_LIMIT then len else BLOCK_LIMIT;
             needed := 3 * (block / 2 + 2);
             if needed > self.commands.len {
@@ -995,9 +1030,9 @@ brotli :: scope {
             }
         }
 
-        // The Brotli stream of `src`: the written prefix of `dst`, borrowed
-        // from it.
-        compressInto :: (self: *Compressor, src: string, dst: string) -> (string, !compress.Error) {
+        // Writes the Brotli stream of `src` to `dst`; the count of bytes
+        // written.
+        run :: (self: *EncodeState, src: string, dst: string) -> (i64, !compress.Error) {
             try self.prepare(src.len);
             w := BitWriter{ out = dst.ptr, cap = dst.len, pos = 0, acc = 0, count = 0, overflow = false };
             lgwin := self.options.lgwin;
@@ -1017,6 +1052,12 @@ brotli :: scope {
             while at < src.len {
                 end := at + BLOCK_LIMIT;
                 if end > src.len { end = src.len; }
+                // Entries are 32 bits. Past that range the table starts
+                // again empty, with `at` as entry 1.
+                if self.base + end + 1 >= 4294967295 {
+                    c.memset(self.table.ptr, 0, self.table.len * 4);
+                    self.base = 1 - at;
+                }
                 if self.options.quality == 0 {
                     self.storeRaw(*w, src, at, end);
                 } else {
@@ -1028,7 +1069,7 @@ brotli :: scope {
             w.flushBytes();
             self.base += src.len + 1;
             if w.overflow { raise .OutputLimit; }
-            dst[..w.pos]
+            w.pos
         }
 
         metaHeader :: (w: *BitWriter, len: i64, raw: bool) {
@@ -1040,8 +1081,8 @@ brotli :: scope {
             w.write(if raw then 1 else 0, 1);
         }
 
-        storeRaw :: (self: *Compressor, w: *BitWriter, src: string, at: i64, end: i64) {
-            Compressor.metaHeader(w, end - at, true);
+        storeRaw :: (self: *EncodeState, w: *BitWriter, src: string, at: i64, end: i64) {
+            EncodeState.metaHeader(w, end - at, true);
             w.flushBytes();
             len := end - at;
             if w.pos + len <= w.cap {
@@ -1063,7 +1104,7 @@ brotli :: scope {
             len
         }
 
-        hashOf :: (self: *Compressor, word: i64) -> i64 {
+        hashOf :: (self: *EncodeState, word: i64) -> i64 {
             (((word.(u64) * 506832829) & 4294967295) >> (32 - self.tableBits).(u64)).(i64) * self.ways
         }
 
@@ -1071,14 +1112,14 @@ brotli :: scope {
         // copied byte, less 30 per bit of the distance, with a bonus for
         // the last distance and a smaller one for the other three of the
         // ring.
-        search :: (self: *Compressor, p: [*]u8, i: i64, end: i64, window: i64, ring: *[4]i64) -> Match {
+        search :: (self: *EncodeState, p: [*]u8, i: i64, end: i64, window: i64, ring: *[4]i64) -> Match {
             best := Match{ len = 0, dist = 0, score = 100 };
             word := load32(p, i);
             k := 0;
             while k < 4 {
                 d := ring[k];
                 if d <= i and d <= window and load32(p, i - d) == word {
-                    len := 4 + Compressor.matchLength(p, i - d + 4, i + 4, end);
+                    len := 4 + EncodeState.matchLength(p, i - d + 4, i + 4, end);
                     score := 135 * len + (if k == 0 then 15 else -40);
                     if score > best.score { best = .{ len = len, dist = d, score = score }; }
                 }
@@ -1094,7 +1135,7 @@ brotli :: scope {
                     cand := entry - base;
                     dist := i - cand;
                     if dist > 0 and dist <= window and load32(p, cand) == word and (best.len == 0 or (i + best.len < end and p[cand + best.len] == p[i + best.len])) {
-                        len := 4 + Compressor.matchLength(p, cand + 4, i + 4, end);
+                        len := 4 + EncodeState.matchLength(p, cand + 4, i + 4, end);
                         score := 135 * len - 30 * (bits.bitLength(dist) - 1);
                         if score > best.score { best = .{ len = len, dist = dist, score = score }; }
                     }
@@ -1105,8 +1146,8 @@ brotli :: scope {
             best
         }
 
-        compressBlock :: (self: *Compressor, w: *BitWriter, src: string, start: i64, end: i64, window: i64, ring: *[4]i64) {
-            mark := Mark{ pos = w.pos, acc = w.acc, count = w.count };
+        compressBlock :: (self: *EncodeState, w: *BitWriter, src: string, start: i64, end: i64, window: i64, ring: *[4]i64) {
+            mark := Mark{ pos = w.pos, acc = w.acc, count = w.count, overflow = w.overflow };
             savedRing := ring.*;
             parseRing := ring.*;
             p := src.ptr;
@@ -1167,7 +1208,7 @@ brotli :: scope {
                 w.pos = mark.pos;
                 w.acc = mark.acc;
                 w.count = mark.count;
-                w.overflow = w.pos > w.cap;
+                w.overflow = mark.overflow;
                 ring.* = savedRing;
                 self.storeRaw(w, src, start, end);
             }
@@ -1203,7 +1244,7 @@ brotli :: scope {
             DistanceSymbol{ symbol = 16 + 2 * (n - 1) + high, extra = v & ((1 << n) - 1), count = n }
         }
 
-        emitBlock :: (self: *Compressor, w: *BitWriter, src: string, start: i64, end: i64, count: i64, ring: *[4]i64) {
+        emitBlock :: (self: *EncodeState, w: *BitWriter, src: string, start: i64, end: i64, count: i64, ring: *[4]i64) {
             commands := self.commands.ptr;
             p := src.ptr;
             i := 0;
@@ -1225,12 +1266,10 @@ brotli :: scope {
                 cc := copyCode(if copy == 0 then 4 else copy);
                 dsym := 0;
                 dextra := 0;
-                dbits := 0;
                 if copy != 0 {
-                    d := Compressor.distanceSymbol(distance, ring);
+                    d := EncodeState.distanceSymbol(distance, ring);
                     dsym = d.symbol;
                     dextra = d.extra;
-                    dbits = d.count;
                 }
                 symbol := 0;
                 if copy != 0 and dsym == 0 and ic < 8 and cc < 16 {
@@ -1241,7 +1280,7 @@ brotli :: scope {
                 }
                 self.commandCounts[symbol] += 1;
                 commands[k + 1] = (copy | (symbol << 22)).(u32);
-                commands[k + 2] = (dsym | (dbits << 6) | (dextra << 11)).(u32);
+                commands[k + 2] = (dsym | (dextra << 6)).(u32);
                 k += 3;
             }
             pos := start;
@@ -1250,7 +1289,7 @@ brotli :: scope {
                 literalEnd := pos + commands[k].(i64);
                 while pos < literalEnd {
                     previous := if pos > 0 then p[pos - 1].(i64) else 0;
-                    cluster := CLASS_CLUSTER[BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2];
+                    cluster := CLASS_CLUSTER[tables.BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2];
                     self.clusterCounts[cluster * 256 + p[pos].(i64)] += 1;
                     pos += 1;
                 }
@@ -1258,7 +1297,7 @@ brotli :: scope {
                 k += 3;
             }
             trees := self.chooseLiteralTrees();
-            Compressor.metaHeader(w, end - start, false);
+            EncodeState.metaHeader(w, end - start, false);
             // One block type per category, NPOSTFIX 0, NDIRECT 0.
             w.write(0, 3);
             w.write(0, 6);
@@ -1323,7 +1362,7 @@ brotli :: scope {
                     tree := 0;
                     if !single {
                         previous := if pos > 0 then p[pos - 1].(i64) else 0;
-                        tree = self.treeOf[CLASS_CLUSTER[BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2]];
+                        tree = self.treeOf[CLASS_CLUSTER[tables.BROTLI_CONTEXT_LOOKUP[UTF8_LOOKUP + previous] >> 2]];
                     }
                     w.write(self.literalCodes[tree].bits[b].(i64), self.literalCodes[tree].depth[b].(i64));
                     pos += 1;
@@ -1333,8 +1372,7 @@ brotli :: scope {
                         d := commands[k + 2].(i64);
                         dsym := d & 63;
                         w.write(distanceCode.bits[dsym].(i64), distanceCode.depth[dsym].(i64));
-                        dbits := (d >> 6) & 31;
-                        if dbits > 0 { w.write(d >> 11, dbits); }
+                        if dsym >= 16 { w.write(d >> 6, 1 + ((dsym - 16) >> 1)); }
                     }
                     pos += copy;
                 }
@@ -1345,7 +1383,7 @@ brotli :: scope {
         // The number of literal trees, and `treeOf` of each class cluster.
         // `literalCounts` gets the histogram of each tree. One tree when
         // the class histograms do not save the cost of their trees.
-        chooseLiteralTrees :: (self: *Compressor) -> i64 {
+        chooseLiteralTrees :: (self: *EncodeState) -> i64 {
             i := 0;
             while i < 256 {
                 self.literalCounts[i] = self.clusterCounts[i] + self.clusterCounts[256 + i] + self.clusterCounts[512 + i] + self.clusterCounts[768 + i];
@@ -1388,7 +1426,7 @@ brotli :: scope {
 
         // Writes the prefix code of `code.depth[..n]` in the form of RFC
         // 7932 section 3.4 or 3.5 and fills `code.bits`.
-        storeCode :: (self: *Compressor, w: *BitWriter, code: *Code, counts: [*]u32, n: i64) {
+        storeCode :: (self: *EncodeState, w: *BitWriter, code: *Code, counts: [*]u32, n: i64) {
             used := 0;
             symbols : [4]i64 = ---;
             i := 0;
@@ -1521,7 +1559,7 @@ brotli :: scope {
             }
         }
 
-        reverseTokens :: (self: *Compressor, from: i64, to: i64) {
+        reverseTokens :: (self: *EncodeState, from: i64, to: i64) {
             a := from;
             b := to - 1;
             while a < b {
@@ -1530,6 +1568,34 @@ brotli :: scope {
                 a += 1;
                 b -= 1;
             }
+        }
+    }
+
+    // A reusable encoding context. Its tables live in blocks from
+    // context.allocator that grow to the largest input.
+    Compressor :: struct {
+        state: *EncodeState;
+
+        init :: (options: Options = .{}) -> (Compressor, !compress.Error) {
+            state := try EncodeState.make(options);
+            Compressor{ state = state }
+        }
+
+        reset :: (self: *Compressor, options: Options = .{}) -> !compress.Error {
+            try options.validate();
+            self.state.configure(options);
+        }
+
+        // The Brotli stream of `src`: the written prefix of `dst`, borrowed
+        // from it.
+        compressInto :: (self: *Compressor, src: string, dst: string) -> (string, !compress.Error) {
+            written := try self.state.run(src, dst);
+            dst[..written]
+        }
+
+        deinit :: (self: *Compressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
         }
     }
 
@@ -1575,9 +1641,8 @@ brotli :: scope {
 
     // The decoded bytes, owned, from the allocator of `decompressor`.
     private decodeOwned :: (decompressor: *Decompressor, data: string, maxOutput: i64) -> (string, !compress.Error) {
-        alloc := decompressor.alloc;
-        size := data.len * 4 + 1024;
-        if size > maxOutput { size = maxOutput; }
+        alloc := decompressor.state.alloc;
+        size := if data.len > (maxOutput - 1024) / 4 then maxOutput else data.len * 4 + 1024;
         while true {
             raw := alloc.allocBytes(if size == 0 then 1 else size);
             if raw == null { raise .AllocationFailed; }
@@ -1603,55 +1668,89 @@ brotli :: scope {
         decompressor.decompressInto(data, output)
     }
 
-    private appendBytes :: (list: *List(u8), bytes: string) {
-        if bytes.len == 0 { return; }
-        at := list.items.len;
-        list.ensureCapacity(at + bytes.len);
-        c.memcpy(*(list.items.ptr[at]), bytes.ptr, bytes.len);
-        list.items.len = at + bytes.len;
+    // Bytes that grow by doubling. A failed growth raises and keeps the
+    // bytes.
+    private Bytes :: struct {
+        alloc: Allocator;
+        data: string;
+        cap: i64;
+
+        append :: (self: *Bytes, bytes: string) -> !compress.Error {
+            if bytes.len == 0 { return; }
+            if bytes.len > self.cap - self.data.len {
+                if bytes.len > i64.max / 2 - self.data.len { raise .TooLarge; }
+                capacity := if self.cap < 256 then 256 else self.cap;
+                while capacity < self.data.len + bytes.len { capacity *= 2; }
+                raw := self.alloc.allocBytes(capacity);
+                if raw == null { raise .AllocationFailed; }
+                if self.data.len > 0 { c.memcpy(raw, self.data.ptr, self.data.len); }
+                if self.cap > 0 { self.alloc.deallocBytes(self.data.ptr); }
+                self.data.ptr = raw.([*]u8);
+                self.cap = capacity;
+            }
+            c.memcpy(*(self.data.ptr[self.data.len]), bytes.ptr, bytes.len);
+            self.data.len += bytes.len;
+        }
+
+        free :: (self: *Bytes) {
+            if self.cap > 0 { self.alloc.deallocBytes(self.data.ptr); }
+            self.data = .{ ptr = null, len = 0 };
+            self.cap = 0;
+        }
+    }
+
+    // The part of `from` past `drained` that fits `output`, copied into it.
+    private drainInto :: (from: string, drained: *i64, output: string) -> compress.Progress {
+        n := from.len - drained.*;
+        if n > output.len { n = output.len; }
+        if n > 0 { c.memcpy(output.ptr, *(from.ptr[drained.*]), n); }
+        drained.* += n;
+        status : compress.Status = if drained.* == from.len then .done else .needOutput;
+        compress.Progress{ consumed = 0, produced = n, status = status }
     }
 
     // The streaming encoder takes the whole input, then writes the stream
     // in `finish`.
     Encoder :: struct {
         compressor: Compressor;
-        input: List(u8);
+        input: Bytes;
         output: string;
         drained: i64;
         finished: bool;
 
         init :: (options: Options = .{}) -> (Encoder, !compress.Error) {
             compressor := try Compressor.init(options);
-            Encoder{ compressor = compressor, input = .{}, output = .{ ptr = null, len = 0 }, drained = 0, finished = false }
+            alloc := compressor.state.alloc;
+            Encoder{ compressor = compressor, input = .{ alloc = alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, output = .{ ptr = null, len = 0 }, drained = 0, finished = false }
         }
 
         write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
             if self.finished { raise .Finished; }
-            appendBytes(*self.input, input);
+            try self.input.append(input);
             compress.Progress{ consumed = input.len, produced = 0, status = .needInput }
         }
 
         finish :: (self: *Encoder, output: string) -> (compress.Progress, !compress.Error) {
             if !self.finished {
-                size := try bound(self.input.items.len);
-                raw := self.compressor.alloc.allocBytes(size);
+                alloc := self.compressor.state.alloc;
+                size := try bound(self.input.data.len);
+                raw := alloc.allocBytes(size);
                 if raw == null { raise .AllocationFailed; }
                 storage : string = .{ ptr = raw.([*]u8), len = size };
-                self.output = try self.compressor.compressInto(self.input.items, storage);
+                self.output = self.compressor.compressInto(self.input.data, storage) catch |e| {
+                    alloc.deallocBytes(raw);
+                    raise e;
+                };
+                self.input.free();
                 self.finished = true;
             }
-            n := self.output.len - self.drained;
-            if n > output.len { n = output.len; }
-            c.memcpy(output.ptr, *(self.output.ptr[self.drained]), n);
-            self.drained += n;
-            status : compress.Status = if self.drained == self.output.len then .done else .needOutput;
-            compress.Progress{ consumed = 0, produced = n, status = status }
+            drainInto(self.output, *self.drained, output)
         }
 
         deinit :: (self: *Encoder) {
-            if self.output.ptr != null { self.compressor.alloc.deallocBytes(self.output.ptr); }
+            if self.output.ptr != null { self.compressor.state.alloc.deallocBytes(self.output.ptr); }
             self.output = .{ ptr = null, len = 0 };
-            self.input.deinit();
+            self.input.free();
             self.compressor.deinit();
         }
     }
@@ -1673,7 +1772,7 @@ brotli :: scope {
     // linear in the stream length.
     Decoder :: struct {
         decompressor: Decompressor;
-        input: List(u8);
+        input: Bytes;
         output: string;
         drained: i64;
         decoded: bool;
@@ -1681,55 +1780,48 @@ brotli :: scope {
 
         init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decoder, !compress.Error) {
             decompressor := try Decompressor.init(maxOutput);
-            Decoder{ decompressor = decompressor, input = .{}, output = .{ ptr = null, len = 0 }, drained = 0, decoded = false, nextAttempt = 64 }
+            alloc := decompressor.state.alloc;
+            Decoder{ decompressor = decompressor, input = .{ alloc = alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, output = .{ ptr = null, len = 0 }, drained = 0, decoded = false, nextAttempt = 64 }
         }
 
         attempt :: (self: *Decoder, final: bool) -> !compress.Error {
             failure : ?compress.Error = null;
-            output := decodeOwned(*self.decompressor, self.input.items, self.decompressor.maxOutput) catch |e| {
+            output := decodeOwned(*self.decompressor, self.input.data, self.decompressor.state.maxOutput) catch |e| {
                 failure = e;
                 ""
             };
             if failure == null {
                 self.output = output;
                 self.decoded = true;
+                self.input.free();
                 return;
             }
             if failure != .UnexpectedEnd or final { raise failure; }
-            self.nextAttempt = self.input.items.len * 2;
-        }
-
-        drain :: (self: *Decoder, output: string) -> compress.Progress {
-            n := self.output.len - self.drained;
-            if n > output.len { n = output.len; }
-            if n > 0 { c.memcpy(output.ptr, *(self.output.ptr[self.drained]), n); }
-            self.drained += n;
-            status : compress.Status = if self.drained == self.output.len then .done else .needOutput;
-            compress.Progress{ consumed = 0, produced = n, status = status }
+            self.nextAttempt = self.input.data.len * 2;
         }
 
         read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
             if self.decoded {
-                progress := self.drain(output);
-                return progress;
+                if input.len > 0 { raise .InvalidData; }
+                return drainInto(self.output, *self.drained, output);
             }
-            appendBytes(*self.input, input);
-            if self.input.items.len >= self.nextAttempt { try self.attempt(false); }
+            try self.input.append(input);
+            if self.input.data.len >= self.nextAttempt { try self.attempt(false); }
             if !self.decoded { return compress.Progress{ consumed = input.len, produced = 0, status = .needInput }; }
-            progress := self.drain(output);
+            progress := drainInto(self.output, *self.drained, output);
             progress.consumed = input.len;
             progress
         }
 
         finish :: (self: *Decoder, output: string) -> (compress.Progress, !compress.Error) {
             if !self.decoded { try self.attempt(true); }
-            self.drain(output)
+            drainInto(self.output, *self.drained, output)
         }
 
         deinit :: (self: *Decoder) {
-            if self.output.ptr != null { self.decompressor.alloc.deallocBytes(self.output.ptr); }
+            if self.output.ptr != null { self.decompressor.state.alloc.deallocBytes(self.output.ptr); }
             self.output = .{ ptr = null, len = 0 };
-            self.input.deinit();
+            self.input.free();
             self.decompressor.deinit();
         }
     }
