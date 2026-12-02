@@ -16,14 +16,14 @@ defer context.allocator.deallocBytes(plain.ptr);
 ```
 
 The implementation does not import a C codec or use a system compression
-library. The output of `encode`, `encodeInto`, and `Encoder` of DEFLATE,
-zlib, and gzip is pinned to miniz 3.1.2 commit
-`77d0dce8627735138c51770d1799a1ef48f2117d`. The reusable `Compressor`
-writes other bytes of the same format.
+library. The one-shot calls and the `Compressor` and `Decompressor` of
+DEFLATE, zlib, and gzip run on one whole-buffer engine. The streaming
+`Encoder` and `Decoder` of these formats, ZIP, and `encode` with a strategy
+other than `.default` run on a bounded-window engine.
 
 ## Shared contracts
 
-DEFLATE, zlib, gzip, and ZIP reuse `compress.Error` directly:
+DEFLATE, zlib, gzip, Brotli, and ZIP reuse `compress.Error` directly:
 
 - `InvalidArgument` and `InvalidOptions` reject caller mistakes (a negative
   limit or size, a null sink function, an out-of-range or contradictory
@@ -44,9 +44,13 @@ state.
 
 ## Ownership and limits
 
+`deflate`, `zlib`, `gzip`, and `brotli` take no allocator parameter: every
+operation and state allocates from `context.allocator`, and a state keeps the allocator of its
+`init`. Select another allocator with `push .{ allocator = a } { ... }`.
 Allocating codec operations return storage owned by `context.allocator`.
-Release `result.ptr` through that same allocator. An allocating operation never uses a null string as its public
-failure result; allocation failure uses the error channel.
+Release `result.ptr` through that same allocator. An allocating operation
+never uses a null string as its public failure result; allocation failure
+uses the error channel.
 
 Functions whose names end in `Into` initialize a prefix of caller-owned
 storage and return a borrowed slice into that storage. Do not deallocate
@@ -146,7 +150,18 @@ static dictionary and its transforms. The encoder uses the last-distance
 ring of the format, and from quality 5 it models literals by the class of
 the previous byte. A Brotli `Compressor` searches the part of its hash table
 that the input of the call fills, so a small input after a large one keeps
-a table that fits the cache.
+a table that fits the cache. A warm `compressInto` or `decompressInto` call
+allocates nothing.
+
+The Brotli `Encoder` writes a meta-block for each 64 KiB of input (at most
+the window), whose matches reach back into the 64 KiB before it, and ends
+the stream in `finish`. Its memory is fixed by `init`. The `Decoder` decodes
+a meta-block once its input is staged, and keeps the window that the stream
+declares, the bytes of one meta-block, and the input of one
+meta-block; it does not keep the stream. It raises `OutputLimit` past its
+`maxOutput`, `InvalidData` for bytes after the stream, and `UnexpectedEnd`
+in `finish` for a stream cut short. `reset` on either starts a new stream
+and keeps the buffers.
 
 ## PNG
 

@@ -2,9 +2,10 @@
 
 Where each entry point of the Miniz 3.1.2 C API lands in the SX standard
 library. The pinned upstream is commit
-`77d0dce8627735138c51770d1799a1ef48f2117d`; the SX codecs reimplement it in SX
-and produce byte-identical output, so this is a porting map, not a
-compatibility layer. The library-level guide is
+`77d0dce8627735138c51770d1799a1ef48f2117d`. The streaming `Encoder` of each
+SX codec reimplements it in SX and writes byte-identical output; the one-shot
+calls and the `Compressor` write other bytes of the same format. This is a
+porting map, not a compatibility layer. The library-level guide is
 [Compression, PNG, and ZIP](compression.md).
 
 A row states one of three things: the idiomatic SX operation that does the same
