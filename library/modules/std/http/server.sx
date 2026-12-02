@@ -370,7 +370,7 @@ private CONN_HANDLING  :u8: 4;   // a handler runs on a fiber: the loop does
                          // not read or serve the slot until its response
                          // lands (response ordering)
 private CONN_TLS_HANDSHAKE :u8: 5;// negotiating TLS before the first request:
-                         // readiness drives c.tls.handshake() incrementally
+                         // readiness drives the handshake of the session incrementally
                          // (deadline: request) until Done → CONN_READING
 private CONN_LINGER    :u8: 6;   // error response fully sent + SHUT_WR done:
                          // reading + discarding inbound until EOF or the
@@ -389,6 +389,10 @@ private CONN_BODY      :u8: 7;   // headers dispatched to the handler, body
 WHEEL_LEVELS :: 4;
 WHEEL_DUE :: 256;
 WHEEL_RANGE :: 16777216;
+
+// The most slots of a shard: a link between slots holds a slot index in a
+// u32.
+private SLOT_LIMIT :: 4294967295;
 
 // The handlers of the watches of a shard. A watch of a connection holds the
 // `*WorkerServer` in `op.waiter` and the slot in `op.done`, and a watch of the
@@ -435,6 +439,14 @@ private ConnExt :: struct {
     switched: ?Switch = null;
     // CONN_H2: the connection, until it ends.
     h2: ?*H2ServerConn = null;
+    // The session of a TLS connection from cfg.tls.accept, where the slot
+    // has the `tls` bit. It drives the transport seam (connRead,
+    // connWrite), and connClose closes and frees it.
+    tls: ?TlsConn = null;
+    // The checkpoint of the chunked validation (ChunkScan shape) of the
+    // body after `hdrEnd`, valid where the slot has `chunkActive`.
+    chunkRp: i64 = 0;
+    chunkDecoded: i64 = 0;
 }
 
 // The state bits of a slot (`Conn.bits`).
@@ -496,8 +508,8 @@ private ConnBits :: enum flags u64 {
     // dropped, and the drain goes on at the next turn of the loop
     // (resumeStreamPumps).
     streamWaiting;
-    // `chunkRp` and `chunkDecoded` hold the checkpoint of the chunked
-    // validation of the body after `hdrEnd`.
+    // `ext` holds the checkpoint of the chunked validation of the body
+    // after `hdrEnd`.
     chunkActive;
     // The interim "100 Continue" of the request at the front of `readBuf`
     // is sent: at most one for each request, however many reads its body
@@ -536,6 +548,8 @@ private ConnBits :: enum flags u64 {
     // the read watch gives the retry to writeMore.
     tlsRdWantWrite;
     tlsWrWantRead;
+    // The connection runs TLS: `ext` holds its session.
+    tls;
 }
 
 private Conn :: struct {
@@ -548,10 +562,10 @@ private Conn :: struct {
     readCap: i64 = 0;
     // The parse progress of the request at the front of `readBuf`, reset
     // when that request is consumed or the bytes are discarded (see
-    // resetParse). `hdrEnd`: the index of the \r\n\r\n terminator (-1: not
-    // seen). `scanPos`: the bytes known to hold no terminator (the scan
+    // resetParse). `hdrEnd`: the index of the \r\n\r\n terminator, once
+    // seen. `scanPos`: the bytes known to hold no terminator (the scan
     // resumes at scanPos - 3, so a terminator across reads is found).
-    hdrEnd: i64 = -1;
+    hdrEnd: ?@int(63, .signed) = null;
     scanPos: i64 = 0;
     // The persistent write buffer of inline serialization: it grows on
     // demand, serves each request and each connection of the slot, and is
@@ -562,14 +576,16 @@ private Conn :: struct {
     outLen: i64 = 0;
     outSent: i64 = 0;
     served: i64 = 0;
-    deadline: i64 = 0;
+    // The delivery, keep-alive or linger deadline of the slot, in ms of the
+    // tick of the worker.
+    deadline: ?@int(63, .signed) = null;
     // The bucket of the deadline wheel that holds the slot, and the tick it
     // is filed at. A deadline that moves later keeps the bucket: the sweep
     // files the slot again from the deadline of its state.
-    wheelBucket: ?i64 = null;
+    wheelBucket: ?u16 = null;
     wheelAt: i64 = 0;
-    wheelPrev: ?i64 = null;
-    wheelNext: ?i64 = null;
+    wheelPrev: ?u32 = null;
+    wheelNext: ?u32 = null;
     // Under a worker loop: the read watch and the write watch of the
     // connection.
     rop: event.RingOp = .{};
@@ -578,29 +594,25 @@ private Conn :: struct {
     // fiber, until it returns. The slot stays off the free list: the
     // request views the read buffer.
     inlineFiber: ?*evm.evented.Fiber = null;
-    // The cold state of the slot, made at its first streamed response, 101
-    // or HTTP/2 connection. It stays with the slot until the shard frees its
-    // slots.
+    // The cold state of the slot, made at its first streamed response, 101,
+    // HTTP/2 or TLS connection, or chunked body that takes more than one
+    // read. It stays with the slot until the shard frees its slots.
     ext: ?*ConnExt = null;
     // O(1) slot recycling: a free list threaded through the slots
     // (`WorkerServer.freeHead`). A slot is on the list where its state is
     // CONN_FREE and it is not `draining`.
-    nextFree: i64 = -1;
-    redrivePrev: ?i64 = null;
-    redriveNext: ?i64 = null;
+    nextFree: ?u32 = null;
+    redrivePrev: ?u32 = null;
+    redriveNext: ?u32 = null;
     // The read buffer that the request views of a detached handler hold,
     // after a receive moved `readBuf`. It is freed when the handler
     // returns.
     heldReadBuf: [*]u8 = null;
     // The deadline of a handler that parked on the reactor fiber of a
-    // worker. The sweep checks it, and otherwise skips CONN_HANDLING. 0: no
-    // handler timeout (handlerTimeoutMs disabled, or a handler that did not
-    // park).
-    handlerDeadline: i64 = 0;
-    // The checkpoint of the chunked validation (ChunkScan shape) of the
-    // body after `hdrEnd`, valid where `chunkActive` is set.
-    chunkRp: i64 = 0;
-    chunkDecoded: i64 = 0;
+    // worker. The sweep checks it, and otherwise skips CONN_HANDLING. Null:
+    // no handler timeout (handlerTimeoutMs disabled, or a handler that did
+    // not park).
+    handlerDeadline: ?@int(63, .signed) = null;
     // A streamed request body (CONN_BODY): the state of the framing
     // decoder. bodyMode: 0 = none, 1 = Content-Length countdown
     // (bodyRemaining = bytes still owed), 2 = chunked (bchState: 0 = size
@@ -614,11 +626,7 @@ private Conn :: struct {
     // it at the handler deadline.
     jobFiber: ?*evm.evented.Fiber = null;
     fiberWord: u32 = 0;
-    doneNext: ?i64 = null;
-    // TLS: the session of the connection from cfg.tls.accept (null:
-    // plaintext). It drives the transport seam (connRead, connWrite), and
-    // connClose closes and frees it.
-    tls: ?TlsConn = null;
+    doneNext: ?u32 = null;
 
     has :: (self: *Conn, b: ConnBits) -> bool { (self.bits & b) != @default }
     on :: (self: *Conn, b: ConnBits) { self.bits = self.bits | b; }
@@ -639,11 +647,9 @@ private Conn :: struct {
     // discarded — stale offsets against new front bytes would corrupt the
     // parse.
     resetParse :: (self: *Conn) {
-        self.hdrEnd = -1;
+        self.hdrEnd = null;
         self.scanPos = 0;
         self.off(.chunkActive | .contSent);
-        self.chunkRp = 0;
-        self.chunkDecoded = 0;
     }
 }
 
@@ -991,13 +997,13 @@ private runFiberJob :: (job: *FiberJob) {
             conn.readLen = rest;
             conn.resetParse();
             conn.put(.fiberEarly, early);
-            conn.handlerDeadline = 0;
+            conn.handlerDeadline = null;
             conn.on(.fiberDone);
             srv.fiberDoneN += 1;
             if !conn.has(.doneListed) {
                 conn.on(.doneListed);
                 conn.doneNext = srv.doneHead;
-                srv.doneHead = job.slot;
+                srv.doneHead = job.slot.(u32);
             }
             io.wakeWord(*srv.loopWord);
             attached = true;
@@ -1069,9 +1075,10 @@ private listenTcp :: (cfg: *Config) -> (i32, !HttpErr) {
 // A shard of `srv` on the listener `lfd`, with `maxConn` free slots, or null
 // where the allocator gives no memory.
 private newShard :: (srv: *Server, oa: Allocator, maxConn: i64, lfd: i32) -> ?*WorkerServer {
+    if maxConn > SLOT_LIMIT { return null; }
     slots : [*]Conn = mem.alloc(oa, Conn, maxConn).ptr;
     if slots == null { return null; }
-    dh : [*]?i64 = mem.alloc(oa, ?i64, WHEEL_DUE + 1).ptr;
+    dh : [*]?u32 = mem.alloc(oa, ?u32, WHEEL_DUE + 1).ptr;
     if dh == null {
         oa.deallocBytes(slots);
         return null;
@@ -1087,7 +1094,7 @@ private newShard :: (srv: *Server, oa: Allocator, maxConn: i64, lfd: i32) -> ?*W
         slots[i] = Conn{};
         // thread the initial free list in index order (head = 0,
         // so the first accept lands in slot 0 — tests rely on it).
-        slots[i].nextFree = if i + 1 < maxConn then i + 1 else -1;
+        if i + 1 < maxConn { slots[i].nextFree = (i + 1).(u32); }
         i += 1;
     }
     wi : i64 = 0;
@@ -1847,7 +1854,7 @@ WorkerServer :: struct {
     // The closed slots that wait for the last event of a watch, and the
     // slots whose read step runs again (`Conn.redrive`).
     drainingN: i64 = 0;
-    redriveHead: ?i64 = null;
+    redriveHead: ?u32 = null;
     // The `Upgrade.take` calls that did not return.
     handOverN: i64 = 0;
     // The request arena of the next handler on the reactor fiber, made at
@@ -1883,7 +1890,7 @@ WorkerServer :: struct {
     // head of the free-slot list (-1 = all slots in use). Threaded
     // through Conn.nextFree; freeSlot pops, connClose pushes — O(1)
     // both ways, no per-accept scan.
-    freeHead: i64 = -1;
+    freeHead: ?u32 = null;
     // how many CONN_WRITING streams wait for the next turn of the loop
     // (Conn.streamWaiting). Gates resumeStreamPumps' scan.
     streamWaitingN: i64 = 0;
@@ -1891,7 +1898,7 @@ WorkerServer :: struct {
     // Gates finalizeFibers after each drive.
     fiberDoneN: i64 = 0;
     // The slots whose handler tasks ended, linked through `Conn.doneNext`.
-    doneHead: ?i64 = null;
+    doneHead: ?u32 = null;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
     // The HTTP/2 connections that wait for a turn of the loop.
@@ -1913,7 +1920,7 @@ WorkerServer :: struct {
     loopWord: u32 = 0;
     // The bucket heads of the deadline wheel (WHEEL_DUE + 1 of them), from
     // ownAlloc.
-    wheelHeads: [*]?i64 = null;
+    wheelHeads: [*]?u32 = null;
     // A bit for each bucket of a level that holds a slot.
     wheelOcc: [4]u64 = .[0, 0, 0, 0];
     // The last tick that the wheel processed.
@@ -1924,11 +1931,11 @@ WorkerServer :: struct {
 
     wheelLink :: (self: *WorkerServer, slot: i64, b: i64) {
         c: *Conn = *self.conns[slot];
-        c.wheelBucket = b;
+        c.wheelBucket = b.(u16);
         c.wheelPrev = null;
         c.wheelNext = self.wheelHeads[b];
-        if h := self.wheelHeads[b] { self.conns[h].wheelPrev = slot; }
-        self.wheelHeads[b] = slot;
+        if h := self.wheelHeads[b] { self.conns[h].wheelPrev = slot.(u32); }
+        self.wheelHeads[b] = slot.(u32);
         if b < WHEEL_DUE { self.wheelOcc[b >> 6] |= (1).(u64) << (b & 63).(u64); }
         self.wheelCount += 1;
     }
@@ -2057,8 +2064,9 @@ WorkerServer :: struct {
     // unbounded-late.
     setDeadline :: (self: *WorkerServer, slot: i64, ms: i64) {
         c: *Conn = *self.conns[slot];
-        c.deadline = self.deadlineIn(ms);
-        self.armSlot(slot, c.deadline);
+        dl := self.deadlineIn(ms);
+        c.deadline = dl.(@int(63, .signed));
+        self.armSlot(slot, dl);
     }
 
     // `event.deadlineIn(ms)`, from the tick of the worker of the shard.
@@ -2066,13 +2074,13 @@ WorkerServer :: struct {
         return evm.evented.tickOf(self.worker) / 1000000 + ms;
     }
 
-    // The deadline the sweep must enforce for the conn's CURRENT state
-    // (0 = none): a conn whose handler parked is bounded by its handler
-    // deadline only (the delivery deadline is suspended while the handler
-    // runs); every other active state is bounded by c.deadline.
-    relevantDeadline :: (self: *WorkerServer, slot: i64) -> i64 {
+    // The deadline the sweep must enforce for the conn's CURRENT state, or
+    // none: a conn whose handler parked is bounded by its handler deadline
+    // only (the delivery deadline is suspended while the handler runs);
+    // every other active state is bounded by c.deadline.
+    relevantDeadline :: (self: *WorkerServer, slot: i64) -> ?@int(63, .signed) {
         c: *Conn = *self.conns[slot];
-        if c.state == CONN_FREE { return 0; }
+        if c.state == CONN_FREE { return null; }
         if c.state == CONN_HANDLING { return c.handlerDeadline; }
         if c.state == CONN_BODY and c.bodyMode == 0 and (c.inlineFiber != null or c.has(.fiberOn)) { return c.handlerDeadline; }
         return c.deadline;
@@ -2468,7 +2476,7 @@ WorkerServer :: struct {
         conn.off(.draining);
         self.drainingN -= 1;
         conn.nextFree = self.freeHead;
-        self.freeHead = slot;
+        self.freeHead = slot.(u32);
         if self.drainingN == 0 { io.wakeWord(*self.loopWord); }
     }
 
@@ -2479,8 +2487,8 @@ WorkerServer :: struct {
         c.on(.redrive);
         c.redrivePrev = null;
         c.redriveNext = self.redriveHead;
-        if h := self.redriveHead { self.conns[h].redrivePrev = slot; }
-        self.redriveHead = slot;
+        if h := self.redriveHead { self.conns[h].redrivePrev = slot.(u32); }
+        self.redriveHead = slot.(u32);
     }
 
     unlinkRedrive :: (self: *WorkerServer, slot: i64) {
@@ -2554,12 +2562,11 @@ WorkerServer :: struct {
         return x;
     }
 
-    freeSlot :: (self: *WorkerServer) -> i64 {
-        s := self.freeHead;
-        if s >= 0 {
-            self.freeHead = self.conns[s].nextFree;
-            self.conns[s].nextFree = -1;
-        }
+    // A free slot off the free list, or null at maxConn.
+    freeSlot :: (self: *WorkerServer) -> ?i64 {
+        s := self.freeHead ?? { return null; };
+        self.freeHead = self.conns[s].nextFree;
+        self.conns[s].nextFree = null;
         return s;
     }
 
@@ -2585,9 +2592,11 @@ WorkerServer :: struct {
         // while the fd is still open so close() can attempt a best-effort
         // close_notify. close() frees the session's own state; idempotent
         // (null = plaintext).
-        if conn.tls != null {
-            conn.tls.close();
-            conn.tls = null;
+        if conn.has(.tls) {
+            x := conn.ext?!;
+            x.tls.close();
+            x.tls = null;
+            conn.off(.tls);
         }
         // A detached handler or a streamed job that reads its body gets -1
         // from the read once the gen below changes, and a cancel ends its
@@ -2676,7 +2685,7 @@ WorkerServer :: struct {
                 self.drainingN += 1;
             } else {
                 conn.nextFree = self.freeHead;
-                self.freeHead = slot;
+                self.freeHead = slot.(u32);
             }
         }
         conn.off(.readPaused);
@@ -2688,7 +2697,7 @@ WorkerServer :: struct {
         conn.off(.recvEof);
         conn.off(.h2Wait);
         conn.off(.takeWait);
-        conn.handlerDeadline = 0;
+        conn.handlerDeadline = null;
         conn.off(.headReq);
         conn.readLen = 0;
         conn.resetParse();
@@ -2773,7 +2782,7 @@ WorkerServer :: struct {
         c: *Conn = *self.conns[slot];
         c.off(.writeArmed);
         c.state = CONN_H2;
-        c.deadline = 0;
+        c.deadline = null;
         self.wheelUnlink(slot);
         if c.has(.recvRing) {
             self.readDrop(slot);
@@ -2829,10 +2838,11 @@ WorkerServer :: struct {
             live = *self.h2Live, liveWord = *self.loopWord,
         };
         initial := string{ ptr = c.readBuf, len = c.readLen };
-        h2 := H2ServerConn.open(self.srv.ownAlloc, c.fd, c.tls, opts, initial);
+        h2 := H2ServerConn.open(self.srv.ownAlloc, c.fd, x.tls, opts, initial);
         // A stop that began during `h2Wait` drains the connection too.
         if self.stopBegun { h2.drain(); }
-        c.tls = null;
+        x.tls = null;
+        c.off(.tls);
         c.readLen = 0;
         c.resetParse();
         x.h2 = h2;
@@ -2864,10 +2874,11 @@ WorkerServer :: struct {
         }
         if h.readMore { h.kick(); }
         if at := h.nextDeadline() {
-            c.deadline = (at + 999999) / 1000000;
-            self.armSlot(slot, c.deadline);
+            dl := (at + 999999) / 1000000;
+            c.deadline = dl.(@int(63, .signed));
+            self.armSlot(slot, dl);
         } else {
-            c.deadline = 0;
+            c.deadline = null;
         }
     }
 
@@ -2930,8 +2941,9 @@ WorkerServer :: struct {
             self.wheelUnlink(slot);
             c: *Conn = *self.conns[slot];
             if c.state == CONN_FREE { continue; }
-            rel := self.relevantDeadline(slot);
-            if rel == 0 { continue; }   // e.g. CONN_HANDLING with no handler deadline
+            // A state with no deadline (CONN_HANDLING with no handler
+            // deadline) is skipped.
+            rel := self.relevantDeadline(slot) ?? { continue; };
             if !event.expired(rel) {
                 // The deadline moved on (keep-alive refresh, 504 window,
                 // state change): file the slot at the current value.
@@ -2954,7 +2966,7 @@ WorkerServer :: struct {
                 countAdd(*self.stTimeouts, 1);
                 countAdd(*self.st5xx, 1);
                 self.emit(EventKind.HANDLER_TIMEOUT, slot, 504);
-                c.handlerDeadline = 0;
+                c.handlerDeadline = null;
                 // A handler that parked on the reactor fiber still views the
                 // read buffer: the new generation keeps its response off the
                 // slot, and the read watch stays paused until the close. A
@@ -3405,12 +3417,11 @@ WorkerServer :: struct {
 
     // Gives the accepted connection `fd` a slot and starts its first read.
     takeConn :: (self: *WorkerServer, fd: i32) {
-        slot := self.freeSlot();
-        if slot < 0 {                                // at maxConn: shed
+        slot := self.freeSlot() ?? {                 // at maxConn: shed
             c.close(fd);
             self.emit(EventKind.ACCEPT_FAULT, -1, 0);
             return;
-        }
+        };
         c: *Conn = *self.conns[slot];
         if c.readBuf == null {
             initCap : i64 = READ_BUF_INITIAL;
@@ -3439,13 +3450,19 @@ WorkerServer :: struct {
         // handshake starts at once. A connection whose session fails to set
         // up closes: it is never served in the clear.
         if self.srv.cfg.tls != null {
+            x := self.ensureExt(c) ?? {
+                self.emit(EventKind.TLS_HANDSHAKE_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            };
             tc := self.srv.cfg.tls.accept(fd);
             if tc == null {
                 self.emit(EventKind.TLS_HANDSHAKE_FAULT, slot, 0);
                 self.connClose(slot);
                 return;
             }
-            c.tls = tc;
+            x.tls = tc;
+            c.on(.tls);
             c.state = CONN_TLS_HANDSHAKE;
             self.driveHandshake(slot);
         }
@@ -3458,7 +3475,7 @@ WorkerServer :: struct {
     // accept) bounds a stalled handshake — the deadline sweep closes it.
     driveHandshake :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        step := c.tls.handshake();
+        step := c.ext?!.tls.handshake();
         if step == TlsStep.WantWrite {
             if !c.has(.writeArmed) {
                 awe := false;
@@ -3482,7 +3499,7 @@ WorkerServer :: struct {
             return;
         }
         if step == TlsStep.Done {
-            if proto := c.tls.alpn() {
+            if proto := c.ext?!.tls.alpn() {
                 if proto == "h2" {
                     c.readLen = 0;
                     self.startH2(slot);
@@ -3517,10 +3534,11 @@ WorkerServer :: struct {
         // A handler that parked on the reactor path, or a `FiberJob`, gets a
         // handler deadline.
         if self.srv.cfg.handlerTimeoutMs > 0 and (c.inlineFiber != null or c.has(.fiberOn)) {
-            c.handlerDeadline = self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
-            self.armSlot(slot, c.handlerDeadline);
+            dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
+            c.handlerDeadline = dl.(@int(63, .signed));
+            self.armSlot(slot, dl);
         } else {
-            c.handlerDeadline = 0;
+            c.handlerDeadline = null;
             self.wheelUnlink(slot);
         }
     }
@@ -3749,7 +3767,7 @@ WorkerServer :: struct {
                 c.readLen = 0;
                 return self.bodyFailed(slot);
             }
-            if nq < room and c.tls == null and !c.has(.readHup) { c.off(.readPending); }
+            if nq < room and !c.has(.tls) and !c.has(.readHup) { c.off(.readPending); }
             countAdd(*self.stBytesIn, nq);
             c.readLen += nq;
         }
@@ -3768,10 +3786,11 @@ WorkerServer :: struct {
     // `handlerTimeoutMs` is 0.
     armHandlerDeadline :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        c.handlerDeadline = 0;
+        c.handlerDeadline = null;
         if self.srv.cfg.handlerTimeoutMs > 0 {
-            c.handlerDeadline = self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
-            self.armSlot(slot, c.handlerDeadline);
+            dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
+            c.handlerDeadline = dl.(@int(63, .signed));
+            self.armSlot(slot, dl);
         } else {
             self.wheelUnlink(slot);
         }
@@ -3884,8 +3903,8 @@ WorkerServer :: struct {
 
     connRead :: (self: *WorkerServer, slot: i64, buf: [*]u8, cap: i64) -> (i64, !) {
         c: *Conn = *self.conns[slot];
-        if c.tls != null {
-            n, step := c.tls.read(buf, cap);
+        if c.has(.tls) {
+            n, step := c.ext?!.tls.read(buf, cap);
             if step == TlsStep.Done {
                 self.tlsRdWantClear(slot);
                 if n > 0 { return n; }
@@ -3929,8 +3948,8 @@ WorkerServer :: struct {
 
     connWrite :: (self: *WorkerServer, slot: i64, buf: [*]u8, len: i64) -> (i64, !) {
         c: *Conn = *self.conns[slot];
-        if c.tls != null {
-            n, step := c.tls.write(buf, len);
+        if c.has(.tls) {
+            n, step := c.ext?!.tls.write(buf, len);
             if step == TlsStep.Done {
                 c.off(.tlsWrWantRead);
                 if n > 0 { return n; }
@@ -4033,7 +4052,7 @@ WorkerServer :: struct {
             // bytes of the socket: a byte that comes after it gives a new
             // read event. After an event that gave the end of the stream,
             // the reads go on to the read of 0.
-            if nq < room and c.tls == null and !c.has(.readHup) {
+            if nq < room and !c.has(.tls) and !c.has(.readHup) {
                 c.off(.readPending);
                 break;
             }
@@ -4123,7 +4142,7 @@ WorkerServer :: struct {
         buf := string{ ptr = conn.readBuf, len = conn.readLen };
 
         // the cleartext preface of HTTP/2, on the first request.
-        if conn.tls == null and conn.served == 0 {
+        if !conn.has(.tls) and conn.served == 0 {
             n := if buf.len < H2_PREFACE.len then buf.len else H2_PREFACE.len;
             if n > 0 and buf[0 .. n] == H2_PREFACE[0 .. n] {
                 if n == H2_PREFACE.len { self.startH2(slot); }
@@ -4136,19 +4155,22 @@ WorkerServer :: struct {
         // terminator straddling the previous boundary is caught) and cache
         // the hit, so a slow-dripped request does not rescan from byte 0
         // every read cycle.
-        he := conn.hdrEnd;
-        if he < 0 {
+        he : i64 = 0;
+        if h := conn.hdrEnd {
+            he = h;
+        } else {
             i := conn.scanPos - 3;
             if i < 0 { i = 0; }
-            while i + 3 < buf.len {
-                if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { he = i; break; }
+            while true {
+                if i + 3 >= buf.len {
+                    conn.scanPos = buf.len;
+                    return false;
+                }
+                if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { break; }
                 i += 1;
             }
-            if he < 0 {
-                conn.scanPos = buf.len;
-                return false;
-            }
-            conn.hdrEnd = he;
+            he = i;
+            conn.hdrEnd = i.(@int(63, .signed));
         }
 
         req : Request = .{};
@@ -4219,7 +4241,7 @@ WorkerServer :: struct {
                     conn.bodyRemaining = hd.clen;
                 }
                 conn.state = CONN_BODY;
-                conn.handlerDeadline = 0;
+                conn.handlerDeadline = null;
                 rest := conn.readLen - hdrTotal;
                 if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
                 conn.readLen = rest;
@@ -4248,7 +4270,7 @@ WorkerServer :: struct {
             conn.state = CONN_BODY;
             // The DELIVERY deadline bounds body progress (stall-based —
             // pumpBody refreshes it on every piece).
-            conn.handlerDeadline = 0;
+            conn.handlerDeadline = null;
             // From here the front of readBuf is body framing. The slot is
             // whole before the task starts: a task with no memory for a
             // fiber runs at once.
@@ -4284,12 +4306,19 @@ WorkerServer :: struct {
             // when-complete) unchanged.
             bodyStart := he + 4;
             resume : ChunkScan = .{};
-            if conn.has(.chunkActive) { resume = ChunkScan{ rp = conn.chunkRp, decoded = conn.chunkDecoded }; }
+            if conn.has(.chunkActive) {
+                x := conn.ext?!;
+                resume = ChunkScan{ rp = x.chunkRp, decoded = x.chunkDecoded };
+            }
             cr := decodeChunked(*conn.readBuf[bodyStart], conn.readLen - bodyStart, maxBody, resume);
             if cr.status == ChunkStatus.NEED_MORE {
-                conn.on(.chunkActive);
-                conn.chunkRp = cr.resumeRp;
-                conn.chunkDecoded = cr.resumeDecoded;
+                // With no memory for the checkpoint the next read scans
+                // the framing from the start of the body.
+                if x := self.ensureExt(conn) {
+                    conn.on(.chunkActive);
+                    x.chunkRp = cr.resumeRp;
+                    x.chunkDecoded = cr.resumeDecoded;
+                }
                 // Not all framing has arrived. Make sure the buffer can grow
                 // to admit more bytes; if it's already at the cap with no
                 // complete body, that's an over-cap body → 413.
@@ -4997,9 +5026,10 @@ WorkerServer :: struct {
         x.switched = null;
         self.tlsWantDrop(slot);
         self.readDrop(slot);
-        link : Link = .{ fd = conn.fd, tls = conn.tls, pending = string{ ptr = pending.ptr, len = pending.len } };
+        link : Link = .{ fd = conn.fd, tls = x.tls, pending = string{ ptr = pending.ptr, len = pending.len } };
         conn.fd = -1;
-        conn.tls = null;
+        x.tls = null;
+        conn.off(.tls);
         countAdd(*self.stClosed, 1);
         self.emit(EventKind.UPGRADE, slot, 0);
         self.connClose(slot);
