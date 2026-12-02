@@ -389,6 +389,9 @@ private recvBufCount :: (maxConn: i64) -> i64 {
 // connections keep whatever they grew (a retention policy, not a size
 // limit).
 private WBUF_RETAIN_CAP :: 65536;
+// The wait before a multishot accept that found no free descriptor is
+// armed again.
+private ACCEPT_RETRY_MS :: 50;
 
 // The first chunk of a request arena, and the most request arenas that a
 // server keeps free.
@@ -557,6 +560,9 @@ private Conn :: struct {
     // on close; false = outBuf aliases this conn's persistent wbuf
     // (inline serialization) and must NOT be freed per response.
     outOwned: bool = true;
+    // The responses that wait in `wbuf` go out on write events while the
+    // handler of the request after them runs on a fiber (CONN_HANDLING).
+    outDrain: bool = false;
     // persistent per-conn write buffer for inline serialization —
     // grown on demand via ownAlloc, reused across requests AND across
     // connections on this slot (like readBuf), freed only by
@@ -766,7 +772,6 @@ private onInlineDetach :: (ctx: *void) {
     ir : *InlineReq = ctx;
     srv := ir.srv;
     conn: *Conn = *srv.conns[ir.slot];
-    srv.flushWaiting(ir.slot);
     ir.detached = true;
     conn.headReq = ir.isHead;
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
@@ -784,6 +789,7 @@ private onInlineDetach :: (ctx: *void) {
     srv.readOff(ir.slot);
     srv.tlsWantDrop(ir.slot);
     if conn.recvRing { srv.recvStop(ir.slot); }
+    srv.drainWaiting(ir.slot);
 }
 
 // True where the calling fiber is the reactor fiber of its worker: the
@@ -2077,10 +2083,10 @@ WorkerServer :: struct {
     lopWatching: bool = false;
     lopLive: bool = false;
     // On io_uring the listener takes a multishot accept (`lopMulti`).
-    // `acceptHeld`: the process had no free descriptor, and the next turn
-    // of `driveWorker` arms the accept again.
+    // `acceptRetryAt`: the process had no free descriptor, and `driveWorker`
+    // arms the accept again at this deadline.
     lopMulti: bool = false;
-    acceptHeld: bool = false;
+    acceptRetryAt: ?i64 = null;
     // The listener descriptor that closes at the last event of its watch.
     lfdClose: ?i32 = null;
     // The closed slots that wait for the last event of a watch, and the
@@ -2628,7 +2634,7 @@ WorkerServer :: struct {
     // goes on.
     recvRestart :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        if !c.recvStopped or !c.watching { return; }
+        if !c.recvStopped or !c.watching or c.recvEof { return; }
         c.recvWanted = true;
         if !c.recvLive { _ = self.recvArm(slot); }
     }
@@ -2923,6 +2929,7 @@ WorkerServer :: struct {
             conn.outBuf = null;
         }
         conn.outOwned = true;
+        conn.outDrain = false;
         // readBuf (and wbuf) stay allocated — reused by the next
         // connection here. Exception: an over-cap wbuf (grown by one huge
         // response) is released now instead of pinning the high-water mark
@@ -2982,7 +2989,10 @@ WorkerServer :: struct {
     dispatchReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool, eof: bool) {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return; }
-        if c.state == CONN_HANDLING { return; }   // buffer frozen until the worker finishes
+        if c.state == CONN_HANDLING {               // buffer frozen until the worker finishes
+            if writable and c.outDrain { self.drainWaiting(slot); }
+            return;
+        }
         if c.state == CONN_BODY {                   // streaming body inbound
             // a writable can also mean "retry the blocked TLS
             // read" — the pump's read cross-armed the write watch.
@@ -3242,9 +3252,9 @@ WorkerServer :: struct {
                     self.lopWatching = false;
                     if self.lopMulti {
                         inline if @host.os == .linux {
-                            self.lopLive = !self.acceptHeld and evm.evented.cancelMulti(core, *self.lop.op);
+                            self.lopLive = self.acceptRetryAt == null and evm.evented.cancelMulti(core, *self.lop.op);
                         }
-                        self.acceptHeld = false;
+                        self.acceptRetryAt = null;
                     } else {
                         self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
                     }
@@ -3396,6 +3406,10 @@ WorkerServer :: struct {
                 c.readBuf = null;
                 c.readCap = 0;
             }
+            if c.heldReadBuf != null {
+                oa.deallocBytes(c.heldReadBuf);
+                c.heldReadBuf = null;
+            }
             if c.wbuf != null {   // the persistent write buffer
                 oa.deallocBytes(c.wbuf);
                 c.wbuf = null;
@@ -3434,6 +3448,10 @@ WorkerServer :: struct {
                 left := event.remainingMs(at);
                 if left < waitMs { waitMs = left; }
             }
+            if at := self.acceptRetryAt {
+                left := event.remainingMs(at);
+                if left < waitMs { waitMs = left; }
+            }
             if @atomicLoad(u32, *self.loopWord, .acquire) != self.loopSeen {
                 // A wake came during the last pumps: the worker polls its
                 // loop before the pumps run again.
@@ -3447,9 +3465,11 @@ WorkerServer :: struct {
         }
         // A wake during the pumps below ends the next wait at once.
         self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
-        if self.acceptHeld {
-            self.acceptHeld = false;
-            self.acceptArm();
+        if at := self.acceptRetryAt {
+            if event.expired(at) {
+                self.acceptRetryAt = null;
+                self.acceptArm();
+            }
         }
         self.sweepDeadlines();
         self.resumeBodyPumps();
@@ -3475,8 +3495,7 @@ WorkerServer :: struct {
     // A completion of the multishot accept of the listener: a new
     // connection, or a negated errno. Without IORING_CQE_F_MORE the accept
     // ended, and the server arms it again. A full descriptor table holds
-    // the accept until the next turn of `driveWorker`. Another error stops
-    // the server.
+    // the accept for `ACCEPT_RETRY_MS`. Another error stops the server.
     acceptDone :: (self: *WorkerServer, res: i32, flags: u32) {
         inline if @host.os == .linux {
             more := evm.evented.ringMore(flags);
@@ -3497,7 +3516,8 @@ WorkerServer :: struct {
             } else {
                 e := -res;
                 if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
-                    if !more { self.acceptHeld = true; }
+                    self.emit(EventKind.ACCEPT_FAULT, -1, 0);
+                    if !more { self.holdAccept(); }
                     return;
                 }
                 if !socket.acceptGoesOn(e) and e != posix.EAGAIN {
@@ -3509,6 +3529,19 @@ WorkerServer :: struct {
             }
             if !more { self.acceptArm(); }
             self.redriveAll();
+        }
+    }
+
+    // Holds the accept for `ACCEPT_RETRY_MS`: an accept armed at once takes
+    // the same pending connection and gives the same error.
+    holdAccept :: (self: *WorkerServer) {
+        at := event.deadlineIn(ACCEPT_RETRY_MS);
+        self.acceptRetryAt = at;
+        if until := self.waitUntil {
+            if at < until {
+                self.waitUntil = null;
+                io.wakeWord(*self.loopWord);
+            }
         }
     }
 
@@ -4200,16 +4233,6 @@ WorkerServer :: struct {
         if c.contSent { return true; }
         c.contSent = true;
         msg := "HTTP/1.1 100 Continue\r\n\r\n";
-        // Behind responses that wait in `wbuf`, the interim response waits
-        // too: the end of `serveBuffered` sends them in order.
-        base := self.waitingOut(slot);
-        if base > 0 {
-            self.ensureWbuf(slot, base + msg.len, base);
-            for i in 0..msg.len { c.wbuf[base + i] = msg[i]; }
-            c.outBuf = c.wbuf;
-            c.outLen = base + msg.len;
-            return true;
-        }
         mp : [*]u8 = msg.ptr;
         off : i64 = 0;
         while off < msg.len {
@@ -4730,6 +4753,10 @@ WorkerServer :: struct {
         // framing (CONN_BODY). maxBody is NOT enforced — the reading
         // handler is the bound (see Config.streamRequestBody).
         if streaming and (teCount > 0 or clen > 0) {
+            // The responses that wait in `wbuf` go out before the body of
+            // this request is read: the end of `serveBuffered` sends them,
+            // and `writeMore` parses this request again after them.
+            if self.waitingOut(slot) > 0 { return false; }
             // The request is CONSUMED this cycle (dispatch is unconditional
             // from here; every failure path below closes the conn), so the
             // once-only path canonicalization is safe now.
@@ -4918,8 +4945,9 @@ WorkerServer :: struct {
                     return false;
                 }
                 // headers complete, chunked body still incoming —
-                // tell an Expect: 100-continue client to proceed (once).
-                if expectContinue and !self.sendContinue(slot) { return false; }
+                // tell an Expect: 100-continue client to proceed (once),
+                // after the responses that wait in `wbuf`.
+                if expectContinue and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
             if cr.status == ChunkStatus.TOO_BIG { self.respondErrorClose(slot, 413); return false; }
@@ -4943,12 +4971,17 @@ WorkerServer :: struct {
                 self.growReadBuf(slot, total);
                 // headers complete, a non-empty declared body still
                 // incoming — tell an Expect: 100-continue client to
-                // proceed (once).
-                if expectContinue and clen > 0 and !self.sendContinue(slot) { return false; }
+                // proceed (once), after the responses that wait in `wbuf`.
+                if expectContinue and clen > 0 and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
             req.body = string{ ptr = *conn.readBuf[he + 4], len = clen };
         }
+
+        // A request that runs off the reactor fiber goes after the responses
+        // that wait in `wbuf`: the end of `serveBuffered` sends them first.
+        reactor := self.core != null and self.srv.ps == null and onReactor();
+        if !reactor and self.waitingOut(slot) > 0 { return false; }
 
         // canonicalize the routable path (percent-decode + dot-segment
         // removal, in place — see canonPath). Runs HERE — only once the
@@ -4990,7 +5023,6 @@ WorkerServer :: struct {
         // suspension points make the conn's readBuf just as unsafe to
         // view as a worker's (the buffer stays frozen, but the copy keeps
         // one ownership rule for all non-inline dispatch).
-        reactor := self.core != null and self.srv.ps == null and onReactor();
         if !reactor and (self.srv.ps != null or self.srv.cfg.fibers or self.core != null) {
             // 0.1: the job OWNS a copy of the raw request bytes. The worker
             // must never read the conn's readBuf after dispatch — a handler
@@ -5032,7 +5064,6 @@ WorkerServer :: struct {
             self.tlsWantDrop(slot);
             conn.headReq = isHead;
             if self.srv.ps == null {
-                self.flushWaiting(slot);
                 // (cooperative): no hard handler deadline — the loop
                 // cannot preempt a fiber it is hosting (inline semantics;
                 // Request.deadlineMs stays the advisory budget).
@@ -5182,10 +5213,6 @@ WorkerServer :: struct {
             }
         }
         conn: *Conn = *self.conns[slot];
-        if conn.heldReadBuf != null {
-            self.srv.ownAlloc.deallocBytes(conn.heldReadBuf);
-            conn.heldReadBuf = null;
-        }
         detached := ir.detached;
         if !detached and (resp.upgrade != null or refused != null) { self.hotArena = null; }
         if up := resp.upgrade {
@@ -5198,8 +5225,13 @@ WorkerServer :: struct {
             self.giveArena(ra, detached);
         }
         // The slot of a detached handler stays draining until here: a
-        // `dropHeld` above can park.
+        // `dropHeld` above can park. Until `inlineFiber` is null, a growth of
+        // the read buffer keeps the first buffer in `heldReadBuf`.
         if detached { conn.inlineFiber = null; }
+        if conn.heldReadBuf != null {
+            self.srv.ownAlloc.deallocBytes(conn.heldReadBuf);
+            conn.heldReadBuf = null;
+        }
         if !live {
             if ir.readFault and conn.gen == gen {
                 self.emit(EventKind.READ_FAULT, slot, 0);
@@ -5308,17 +5340,43 @@ WorkerServer :: struct {
         return if c.outOwned then 0 else c.outLen;
     }
 
-    // Writes the responses that wait in `wbuf` before a step that leaves the
-    // serve of the burst. Bytes that the socket does not take stay, and the
-    // next response goes after them.
-    flushWaiting :: (self: *WorkerServer, slot: i64) {
+    // Writes the responses that wait in `wbuf` while the handler of the
+    // request after them runs on a fiber (CONN_HANDLING). Bytes that the
+    // socket does not take go out on write events (`outDrain`), and the
+    // response of the handler goes after them. A TLS write that wants a
+    // read goes on after the handler. A write fault closes the slot: the
+    // handler finds a new generation when it returns.
+    drainWaiting :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
         if c.outOwned { return; }
         while c.outSent < c.outLen {
             nq, we := self.connWrite(slot, *c.outBuf[c.outSent], c.outLen - c.outSent);
-            if we { return; }
+            if we == .WouldBlock {
+                c.outDrain = true;
+                if !c.writeArmed and !c.tlsWrWantRead {
+                    awe := false;
+                    self.writeOn(slot) catch { awe = true; };
+                    if awe {
+                        self.emit(EventKind.WRITE_FAULT, slot, 0);
+                        self.connClose(slot);
+                        return;
+                    }
+                    c.writeArmed = true;
+                }
+                return;
+            }
+            if we {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
             countAdd(*self.stBytesOut, nq);
             c.outSent += nq;
+        }
+        c.outDrain = false;
+        if c.writeArmed {
+            self.writeOff(slot);
+            c.writeArmed = false;
         }
         c.outBuf = null;
         c.outOwned = true;
@@ -5684,7 +5742,8 @@ WorkerServer :: struct {
             return;
         }
         while true {
-            if c.recvRing and c.outSent < c.outLen and !c.outOwned and !(inServe and c.readLen > 0) {
+            // A write watch in flight holds `wop`: the write goes through it.
+            if c.recvRing and c.outSent < c.outLen and !c.outOwned and !c.writeInFlight and !(inServe and c.readLen > 0) {
                 self.sendRing(slot);
                 return;
             }
@@ -5744,6 +5803,7 @@ WorkerServer :: struct {
             break;
         }
         // fully sent (and, if streamed, the zero chunk is out)
+        c.outDrain = false;
         c.streaming = false;
         c.producer = null;
         c.streamOff = 0;
@@ -5786,10 +5846,11 @@ WorkerServer :: struct {
             return;
         }
         if c.recvEof {
-            // In a serve, the `serveToEnd` that runs it closes the
-            // connection.
+            // In a serve, the `serveToEnd` that runs it serves the requests
+            // in the buffer and closes the connection.
             c.state = CONN_READING;
             if !inServe { self.serveToEnd(slot); }
+            else if c.readLen > 0 { self.setDeadline(slot, self.srv.cfg.timeoutRequestMs); }
         } else if c.readLen > 0 {
             // pipelined bytes already buffered: keep serving
             c.state = CONN_READING;
