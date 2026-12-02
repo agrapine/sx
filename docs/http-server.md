@@ -49,7 +49,8 @@ races or use-after-free; get it right and the server is simple to reason about.
   client call, `req.readBody` with no bytes, any wait through
   `context.io`) goes on as a fiber of its own, and the worker serves the
   other connections meanwhile. Past `handlerTimeoutMs` such a handler's
-  connection gets a 504, and its parked wait returns `Canceled`. A handler
+  connection gets a 504 (an HTTP/2 stream gets a 504, or RST_STREAM CANCEL
+  after its head), and its parked wait returns `Canceled`. A handler
   that computes without parking stalls its worker: there is no preemption.
   With `reusePort` on TCP, each other worker of the core serves a shard of its
   own on its own listener of the port.

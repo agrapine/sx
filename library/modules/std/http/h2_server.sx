@@ -46,6 +46,10 @@ H2ServeOpts :: struct {
     // Close the connection when a keepalive PING gets no ACK within this
     // many milliseconds.
     keepaliveTimeoutMs: i64 = 20000;
+    // Tier 1: a handler that runs off the reactor for longer gets a cancel,
+    // and its stream a 504 or, after its head, RST_STREAM CANCEL. Null
+    // gives it no limit.
+    handlerTimeoutMs: ?i64 = null;
     // The handler reads the body in parts. Otherwise the server reads the
     // whole body, to `maxBody` bytes, before the handler runs.
     streamBody: bool;
@@ -466,6 +470,9 @@ H2ServerStream :: struct {
     // Tier 1: the fiber of a handler that runs off the reactor fiber, until
     // it returns.
     fiber: ?*evm.evented.Fiber = null;
+    // Tier 1: the time of `handlerTimeoutMs` on the clock of `time.monoNs`,
+    // from the start of a handler off the reactor until it returned.
+    handlerDeadline: ?i64 = null;
     // Tier 1: a reset took the stream out of the open streams while its
     // handler runs. `takeWork` gives it back to `spare` once the handler
     // posted it.
@@ -519,6 +526,9 @@ H2ServerConn :: struct {
     // Tier 1: the handlers of the connection that run off the reactor.
     // Only they put streams on `attention` and `done`.
     offReactor: i64 = 0;
+    // Tier 1: at or before the earliest `handlerDeadline` of the open
+    // streams.
+    handlerDue: ?i64 = null;
     // Tier 1: the socket can hold bytes that no read took.
     readMore: bool = false;
     // Tier 1: the kick list of the loop, and 1 while the connection is on
@@ -748,6 +758,7 @@ H2ServerConn :: struct {
             _ = self.refs.fetchAdd(1, .relaxed);
             self.opts.live.* += 1;
             self.offReactor += 1;
+            self.timeHandler(s);
             refused := false;
             push .{ allocator = self.a } {
                 self.opts.tasks.concurrentOnWorker(self.opts.core, self.opts.worker, ||_{ s } { h2RunTask(s); }) catch { refused = true; };
@@ -771,6 +782,7 @@ H2ServerConn :: struct {
     // worker of the connection.
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.fiber = null;
+        s.handlerDeadline = null;
         self.offReactor -= 1;
         if self.dead.load(.acquire) {
             freeStream(s);
@@ -796,12 +808,61 @@ H2ServerConn :: struct {
         if kaInterval := self.opts.keepaliveIntervalMs {
             if kaInterval > 0 { at = h2Earliest(at, self.pingDeadlineNs ?? self.lastActiveNs + kaInterval * 1000000); }
         }
-        at
+        h2Earliest(at, self.handlerDue)
+    }
+
+    // Tier 1: the handler of `s` starts off the reactor, or parked inline.
+    timeHandler :: (self: *H2ServerConn, s: *H2ServerStream) {
+        ms := self.opts.handlerTimeoutMs ?? { return; };
+        at := time.monoNs() + ms * 1000000;
+        s.handlerDeadline = at;
+        self.handlerDue = h2Earliest(self.handlerDue, at);
+    }
+
+    // Tier 1: each handler past its `handlerDeadline` gets a cancel, and its
+    // stream leaves the open streams. The stream gets a 504 where no head
+    // went out, else RST_STREAM CANCEL. The handler owns `resp` and the
+    // arena of the stream until it returns: neither is read here.
+    expireHandlers :: (self: *H2ServerConn, now: i64) {
+        self.handlerDue = null;
+        i := 0;
+        while i < self.streams.len {
+            s := self.streams.items[i];
+            i += 1;
+            at := s.handlerDeadline ?? { continue; };
+            if now < at {
+                self.handlerDue = h2Earliest(self.handlerDue, at);
+                continue;
+            }
+            s.handlerDeadline = null;
+            if !s.headSent and !s.headGiven.load(.acquire) {
+                self.sendHead(s, 504, "", .[], "", 0, true);
+                if !s.recvEnded.load(.relaxed) {
+                    self.resetStream(s.id, H2_NO_ERROR);
+                    s.reset = true;
+                }
+            } else {
+                self.resetStream(s.id, H2_CANCEL);
+                s.reset = true;
+            }
+            self.cancel(s);
+            // `cancel` moved the last open stream to the place of `s`.
+            i -= 1;
+        }
     }
 
     // Tier 1: the deadlines of the connection at `now`. False where one of
     // them ended the connection.
     timer :: (self: *H2ServerConn, now: i64) -> bool {
+        if due := self.handlerDue {
+            if now >= due {
+                self.expireHandlers(now);
+                if !self.write() {
+                    self.end();
+                    return false;
+                }
+            }
+        }
         if self.pending() > 0 and self.opts.writeTimeoutMs > 0 {
             if now >= self.lastWriteNs + self.opts.writeTimeoutMs * 1000000 {
                 self.end();
@@ -1355,6 +1416,7 @@ H2ServerConn :: struct {
         s.complete = false;
         s.group = .{};
         s.fiber = null;
+        s.handlerDeadline = null;
         s.gone = false;
         s.doneNext = null;
         s.method = "";
@@ -2319,6 +2381,7 @@ private h2OnInlineDetach :: (ctx: *void) {
     il.s.fiber = evm.evented.currentFiber(conn.opts.core);
     conn.opts.live.* += 1;
     conn.offReactor += 1;
+    conn.timeHandler(il.s);
     _ = conn.refs.fetchAdd(1, .relaxed);
     conn.kick();
 }
