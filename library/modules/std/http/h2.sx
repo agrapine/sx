@@ -1200,9 +1200,6 @@ H2Conn :: struct {
     reader: ?*H2Stream = null;
     // The wait of that fiber on the socket watches for the queued frames too.
     readerWrites: bool = false;
-    // Ends the wait of that fiber on the socket. Its pipe opens at the
-    // first wait.
-    waker: H2Wake = .{};
     // The header block of the request that `start` sends.
     block: List(u8) = .{};
     // A header block that runs on into CONTINUATION frames, gathered, for the
@@ -1280,7 +1277,6 @@ H2Conn :: struct {
     // Closes the connection. Its streams must be closed first.
     close :: (self: *H2Conn) {
         Client.closeConn(*self.conn);
-        self.waker.close();
         self.decoder.deinit();
         self.encoder.deinit();
         self.inbuf.deinit();
@@ -1551,19 +1547,13 @@ H2Conn :: struct {
     // A fiber that is woken waits no more: a second rouse before it runs
     // wakes nobody.
     rouse :: (self: *H2Conn, s: *H2Stream) {
-        woke := false;
         if s.recvWaiting {
             s.recvWaiting = false;
             h2Bump(*s.recvWord);
-            woke = true;
         }
         if s.sendWaiting {
             s.sendWaiting = false;
             h2Bump(*s.sendWord);
-            woke = true;
-        }
-        if woke {
-            if r := self.reader { if r == s { self.waker.wake(); } }
         }
     }
 
@@ -1902,13 +1892,12 @@ H2Conn :: struct {
     readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant) -> (bool, !H2Err) {
         mark := s.arrived;
         kaEnd := try self.keepaliveDeadline();
-        wantRead := socketWant == .read;
-        wantWrite := socketWant == .write;
+        wants := FdWants{ read = socketWant == .read, write = socketWant == .write };
         left := self.writeNow();
         // A write that failed broke the connection: the caller sees it.
         if self.broken != null { return false; }
         if w := left {
-            if w == .read { wantRead = true; } else { wantWrite = true; }
+            if w == .read { wants.read = true; } else { wants.write = true; }
         }
         end := s.deadline;
         if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
@@ -1917,14 +1906,10 @@ H2Conn :: struct {
         seen := @atomicLoad(u32, word, .acquire);
         if want == .recv { s.recvWaiting = true; } else { s.sendWaiting = true; }
         self.readerWrites = left != null;
-        if self.waker.rd < 0 and !self.waker.open() { raise .Recv; }
-        r, e := self.waker.wait(self.conn.fd, wantRead, wantWrite, word, seen, waitEnd);
+        r, e := io.awaitReadyOrWake(self.conn.fd, wants, word, seen, waitEnd);
         self.readerWrites = false;
         if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
-        if e {
-            if e == .Canceled { raise .Canceled; }
-            raise .Recv;
-        }
+        if e { raise .Canceled; }
         if s.arrived != mark { return false; }
         if r == .timedOut {
             if eEnd := end {
@@ -2140,12 +2125,12 @@ h2Frame :: (head: []u8, length: i64) -> H2Frame {
 // What ended an `H2Wake.wait`.
 H2WaitEnd :: enum { ready; timedOut; woken; }
 
-// The wait of the task that reads a connection: on its socket, and on a pipe
-// that another task writes to end the wait. The reader stores `armed` before
-// it checks its word, and a waker stores the word, then a `.seqCst` fence,
-// before it loads `armed`: no wake is lost between the check and the wait. A wake
-// writes the pipe only where it takes `armed`, so a reader that runs gets no
-// write.
+// The wait of the task that serves an HTTP/2 connection: on its socket, and
+// on a pipe that another task writes to end the wait. The task stores `armed`
+// before it checks its word, and a waker stores the word, then a `.seqCst`
+// fence, before it loads `armed`: no wake is lost between the check and the
+// wait. A wake writes the pipe only where it takes `armed`, so a task that
+// runs gets no write.
 H2Wake :: struct {
     rd: i32 = -1;
     wr: i32 = -1;
