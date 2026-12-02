@@ -295,6 +295,10 @@ evented :: scope {
         inlineDetachFn: ?((*void) -> void) = null;
         inlineDetachCtx: *void = null;
         activeReqArena: ?*mem.LocalArena = null;
+        // On io_uring: the `BufRing` of `workerBufRing`, and whether the
+        // kernel refused it.
+        bufRing: *void = null;
+        bufRingRefused: bool = false;
         // The registers of the thread of a worker past 0 while its reactor
         // fiber runs.
         exitCtx: fib.fiber.FiberCtx = ---;
@@ -496,6 +500,8 @@ evented :: scope {
                 w.inlineDetachFn = null;
                 w.inlineDetachCtx = null;
                 w.activeReqArena = null;
+                w.bufRing = null;
+                w.bufRingRefused = false;
                 w.evAt = 0;
                 w.evCount = 0;
                 w.tickStale = true;
@@ -2021,6 +2027,13 @@ evented :: scope {
                     park.returnInbox(inb);
                 }
                 inline if @host.os == .linux {
+                    if w.bufRing != null {
+                        br : *BufRing = w.bufRing.(*BufRing);
+                        a := br.allocator;
+                        br.deinit();
+                        a.deallocBytes(br);
+                        w.bufRing = null;
+                    }
                     if i == 0 { w.loop.stop(); }
                 }
                 w.loop.close();
@@ -2470,6 +2483,42 @@ evented :: scope {
             br.publish();
             return true;
         }
+
+        // The receive buffers of the worker of the calling fiber, which each
+        // server on that worker shares: buffer group 0 of its ring, with
+        // `count` buffers of `size` bytes, made at the first call. Null where
+        // the worker is not on io_uring, or where the kernel or the allocator
+        // refuses the ring.
+        workerBufRing :: (core: *Core, count: i64, size: i64) -> ?*BufRing {
+            w := tierWorker(core) ?? { return null; };
+            if w.bufRing != null { return w.bufRing.(*BufRing); }
+            if w.bufRingRefused { return null; }
+            br := mem.create(context.allocator, BufRing);
+            if br == null {
+                w.bufRingRefused = true;
+                return null;
+            }
+            if !setupBufRing(core, br, count, size, 0) {
+                context.allocator.deallocBytes(br);
+                w.bufRingRefused = true;
+                return null;
+            }
+            w.bufRing = br;
+            return br;
+        }
+
+        // The buffer id of a completion of `recvMulti`, where it has a buffer.
+        recvBufferId :: (flags: u32) -> ?u16 {
+            if (flags & ur.IORING_CQE_F_BUFFER) == 0 { return null; }
+            return (flags >> ur.IORING_CQE_BUFFER_SHIFT).(u16);
+        }
+
+        // True where the multishot operation of the completion stays armed.
+        ringMore :: (flags: u32) -> bool { return (flags & ur.IORING_CQE_F_MORE) != 0; }
+
+        // The `res` of the last completion of a `recvMulti` whose buffer ring
+        // had no free buffer.
+        RECV_NO_BUFFER :i32: -105;
 
         // A multishot receive of `fd` into the buffers of `br`. Each
         // completion gives the count of bytes (0 at the end of the stream, a
