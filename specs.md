@@ -5563,6 +5563,7 @@ mem :: scope {
   `p := mem.make(alloc, @envOf(f))` is null for a 0-sized env, so an erased empty
   lambda carries a null env word and funds nothing.
 - `mem.free(alloc, cl)` releases the env through the allocator that funded it.
+  It is only for a `Closure` whose env `mem.closure` allocated (see Memory).
 
 #### Factory Functions
 A factory either returns the unique lambda or erases it, and the return type says
@@ -5616,6 +5617,13 @@ arena := mem.Arena.init(context.allocator, 4096);
 f  := |x: i64|_{ base } -> i64 x + base;   // env in f's storage
 cb := mem.closure(f, arena);                   // env copied into the arena
 ```
+
+A `Closure` owns its env only when `mem.closure` allocated it, from a callable
+that was not a `Closure`. `mem.free` is for that `Closure` alone. Any other
+`Closure` owns no env: the env word of a promoted function or empty lambda is
+null, the env word of a promoted function-pointer value is the code address, and
+the env word of `*f` is the address of `f`. `mem.free` on such a `Closure`, also
+after `mem.closure` passed it through, is undefined behavior.
 
 ### Function Call
 ```sx
