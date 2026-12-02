@@ -44,9 +44,8 @@ state.
 
 ## Ownership and limits
 
-Allocating codec operations return storage owned by the allocator passed to
-the call, defaulting to `context.allocator`. Release `result.ptr` through that
-same allocator. An allocating operation never uses a null string as its public
+Allocating codec operations return storage owned by `context.allocator`.
+Release `result.ptr` through that same allocator. An allocating operation never uses a null string as its public
 failure result; allocation failure uses the error channel.
 
 Functions whose names end in `Into` initialize a prefix of caller-owned
@@ -70,8 +69,8 @@ bytes; the corresponding `decodePrefix` and `decodeIntoPrefix` operations
 return both the decoded bytes and the compressed byte count when a stream is
 embedded in a larger input.
 
-`deflate.contracts.Options` selects a compression `level` from 0 through 10
-and a `deflate.contracts.Strategy`; zlib and gzip take the same options. The
+`deflate.Options` selects a compression `level` from 0 through 10 and a
+`deflate.Strategy`. `zlib.Options` and `gzip.Options` are the same type. The
 default is level 6 with the default strategy. Invalid levels raise
 `compress.Error.InvalidOptions`; there is no C-style `-1` default or numeric
 flag word.
@@ -142,7 +141,7 @@ in a row. `reset` changes the level or the limit and keeps the tables.
 (default 4) and a window `lgwin` from 10 through 24 (default 22). It has
 the same `encode`, `encodeInto`, `decode`, `decodeInto`, `bound`,
 `Compressor`, `Decompressor`, `Encoder`, and `Decoder` as the DEFLATE
-formats, and all of them read `context.allocator`. The decoder supports the
+formats. The decoder supports the
 static dictionary and its transforms. The encoder uses the last-distance
 ring of the format, and from quality 5 it models literals by the class of
 the previous byte.
