@@ -1,0 +1,76 @@
+// A client of an `http.Server` on the loop of an `io.Evented` worker that
+// pipelines past the read buffer of its connection while a handler parks gets
+// a response for each request: the server stops reading while it holds bytes
+// that no step takes, and reads again once the handler returned.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    if req.path == "/slow" { io.sleep(io.ms(100)) catch {}; }
+    resp.body = "ok";
+}
+
+COUNT :: 2000;
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, requestCount = 100000 }, route, 0);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        client := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        slow := "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n";
+        one := "GET /x HTTP/1.1\r\nHost: t\r\n\r\n";
+        all := StringBuilder.init();
+        all.write(slow);
+        for i in 0..COUNT { all.write(one); }
+        text := all.finish();
+        // The client reads while it writes: the server writes responses
+        // while the requests arrive.
+        h := client.handle;
+        sg : io.Group = .{};
+        sg.async(||_{ h, text } {
+            sent : i64 = 0;
+            while sent < text.len {
+                n := context.io.operate(.netSend(.{ handle = h, data = text[sent .. text.len] })) catch { return; };
+                sent += n;
+            }
+        });
+        want := COUNT + 1;
+        seen := 0;
+        buf : [65536]u8 = ---;
+        // The responses are alike: count their status lines across reads.
+        status := "HTTP/1.1 200";
+        hit := 0;
+        while seen < want {
+            parts : [1][]u8 = .[buf[0 .. 65536]];
+            n := io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { break; };
+            if n <= 0 { break; }
+            for k in 0..n {
+                if buf[k] == status[hit] {
+                    hit += 1;
+                    if hit == status.len {
+                        seen += 1;
+                        hit = 0;
+                    }
+                } else {
+                    hit = if buf[k] == status[0] then 1 else 0;
+                }
+            }
+        }
+        sg.await() catch {};
+        print("responses: {} of {}\n", seen, want);
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+        mem.free(context.allocator, text);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}
