@@ -2,7 +2,8 @@
 // that agreed on HTTP/2. Its own task is the one writer of the connection:
 // it reads and writes the socket, encodes HPACK and keeps the flow control.
 // It runs the handler of each stream as the task of a group of the stream,
-// through `context.io`. A handler that returns puts its stream on a
+// through `context.io`, on the worker of the connection where that is a
+// worker of a `.pinned` core. A handler that returns puts its stream on a
 // lock-free list of the connection and wakes its task, which writes the
 // responses of the list in one batch. A handler that reads its body or
 // writes its body while it runs hands the bytes over through a wait-free
@@ -22,6 +23,7 @@
 @import "modules/std/http/types.sx";
 @import "modules/std/http/tls.sx";
 @import "modules/std/http/h2.sx";
+private evm :: @import "modules/std/evented.sx";
 
 // What http.Server gives an HTTP/2 connection.
 H2ServeOpts :: struct {
@@ -611,6 +613,9 @@ H2ServerConn :: struct {
         // The bytes after those the server read can wait in the TLS session.
         moreToRead := true;
         wokenRun := 0;
+        // On a worker of a `.pinned` core the handlers run on that worker.
+        core := evm.evented.activeCore();
+        worker := evm.evented.currentWorkerIndex();
         while !self.stopping.load(.acquire) {
             self.process() catch {
                 if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
@@ -625,12 +630,18 @@ H2ServerConn :: struct {
             // for bytes or for room. A stream that gets no task is refused.
             for s in self.toStart.items {
                 if self.opts.streamBody and s.recvEnded.load(.relaxed) { s.complete = true; }
-                s.group.concurrent(||_{ s } { h2RunStream(s); }) catch {
+                refused := false;
+                if pc := core {
+                    s.group.concurrentOnWorker(pc, worker?!, ||_{ s } { h2RunStream(s); }) catch { refused = true; };
+                } else {
+                    s.group.concurrent(||_{ s } { h2RunStream(s); }) catch { refused = true; };
+                }
+                if refused {
                     self.resetStream(s.id, H2_REFUSED_STREAM);
                     s.reset = true;
                     self.finish(s);
                     continue;
-                };
+                }
                 s.started = true;
             }
             self.toStart.clear();
