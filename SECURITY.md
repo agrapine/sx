@@ -65,9 +65,9 @@ Request parsing is hardened against the common malformed/malicious inputs
   the request headers.
 - **Memory safety** — start/stop/serve cycles are leak-free under the
   test runner's leak detector (`library/modules/std/http/server.test.sx`),
-  including pooled mode and connections closed mid-stream or mid-handler.
-- **Backpressure** — a full handler pool sheds with 503 rather than growing
-  unboundedly; streamed responses are bounded-memory.
+  including connections closed mid-stream or mid-handler.
+- **Backpressure** — connections past `maxConn` are shed at accept rather
+  than growing unboundedly; streamed responses are bounded-memory.
 
 ### Known limitations (by design)
 
@@ -76,17 +76,13 @@ Request parsing is hardened against the common malformed/malicious inputs
   default floors at TLS 1.2 preferring 1.3 — but REQUIRING 1.3 needs a small C
   shim (the mbedTLS setter is `static inline`); front with a proxy if you need
   that pin.
-- **Inline handler mode has no hard timeout.** With `threadPoolCount == 0` the
-  handler runs on the event-loop thread and cannot be preempted — a hung inline
-  handler hangs the whole server. The request deadline is exposed as
-  `Request.deadlineMs` for *cooperative* self-limiting only. **Run untrusted or
-  potentially-slow handlers in pool mode** (`threadPoolCount > 0`), where the
-  loop enforces a hard per-request deadline (504) and stays responsive.
-- **A hung pooled handler costs one worker.** Pool mode 504s the client and frees
-  the connection, but there is no thread cancellation (cancelling a thread
-  mid-allocation is unsafe), so a never-returning handler permanently consumes
-  the one worker that ran it. Size the pool accordingly; a watchdog/replacement
-  strategy is out of scope.
+- **A handler that computes without parking has no hard timeout.** On a worker
+  loop the handler runs on the reactor fiber and cannot be preempted — a
+  handler that computes without end stalls every connection of its worker.
+  A handler that parks (a wait through `context.io`) gets a hard per-request
+  deadline: 504 to the client, and a cancel of its wait. On a task of each
+  connection the deadline is exposed as `Request.deadlineMs` for
+  *cooperative* self-limiting only.
 - **Not audited for direct internet exposure.** The hardening above is tested,
   not formally audited. Treat the server as suitable for a trusted network or
   behind a proxy.
@@ -98,7 +94,8 @@ Request parsing is hardened against the common malformed/malicious inputs
 
 - Enable native TLS (`Config.tls`) or put it behind a reverse proxy that
   terminates TLS.
-- Use pool mode for any handler that can be slow, and set `handlerTimeoutMs`.
+- Make a handler that can be slow wait through `context.io`, and set
+  `handlerTimeoutMs`.
 - Set `maxBody`, `maxConn`, `maxHeaders`, `maxHeaderLine`,
   `requestCount`, and the delivery/keep-alive timeouts to match your workload.
 - Install the `onEvent` hook to log faults and watch the `Server.stats()`

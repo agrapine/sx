@@ -107,10 +107,9 @@ private asciiIeq :: (a: string, bLower: string) -> bool {
 HttpErr :: error {
     Bind;    // socket/bind/listen failed for the configured address; or
              // bindAddr / unixPath was unusable
-    Loop;    // the readiness loop could not be created or waited on
-    Config;  // invalid Config combination (streamRequestBody
-             // requires pool mode; unixPath with bindAddr or
-             // reusePort — see each field's doc)
+    Memory;  // the server could not allocate its slot table
+    Config;  // invalid Config combination (unixPath with bindAddr
+             // or reusePort — see each field's doc)
 }
 
 // tear down a bound-but-unusable listener on an init
@@ -138,24 +137,19 @@ EventKind :: enum {
     WRITE_FAULT;    // a write faulted, or arming the write watch failed → silent close
     PARSE_ERROR;    // a request was rejected; detail = the HTTP status (400/413/431/501)
     TIMEOUT;        // a connection was evicted at its delivery/keepalive deadline
-    REJECTED_503;   // backpressure: the pool backlog was full → 503 shed
-    LISTEN_ERROR;   // the readiness loop itself failed (tick/wait error);
-                    // detail = the CONSECUTIVE failure count. At
-                    // LOOP_FAULT_LIMIT consecutive failures run() gives up
-                    // and returns (see run).
-    HANDLER_TIMEOUT;// (pool mode, or a parked handler on a worker loop) a CONN_HANDLING request overran
+    REJECTED_503;   // a request got 503: the server had no memory for it
+    LISTEN_ERROR;   // the listener failed: its watch or its accept stopped
+                    // the server
+    HANDLER_TIMEOUT;// a handler that parked on a worker loop overran
                     // handlerTimeoutMs: the loop sent 504 + closed the
-                    // slot; the worker's late completion will be discarded.
+                    // slot, and the fiber of the handler got a cancel.
     TLS_HANDSHAKE_FAULT;// a TLS handshake failed or the peer dropped
                     // mid-handshake → the slot is closed; never served plaintext.
     UPGRADE;        // a 101 response handed its connection to Upgrade.take
                     // (the slot is free; counted in closedTotal)
 }
 
-// Metrics snapshot. All fields are plain i64 counters that ONLY the
-// loop thread mutates (see the note on Server's stat fields) — Server.stats
-// copies them out, no lock needed. Cumulative totals except activeConns
-// and poolQueueDepth, which are live gauges.
+// Metrics snapshot: cumulative totals, except activeConns, a live gauge.
 Stats :: struct {
     activeConns: i64 = 0;     // connections currently occupying a slot (gauge)
     acceptedTotal: i64 = 0;   // connections accepted since init
@@ -165,7 +159,6 @@ Stats :: struct {
     errors5xx: i64 = 0;       // server errors (500/501/503)
     timeouts: i64 = 0;         // deadline evictions
     rejected503: i64 = 0;     // 503 backpressure sheds (subset of errors5xx)
-    poolQueueDepth: i64 = 0; // pending pool completions awaiting drain (gauge)
     bytesIn: i64 = 0;         // request bytes consumed off the wire
     bytesOut: i64 = 0;        // response bytes written to the wire
 }
@@ -198,37 +191,18 @@ Config :: struct {
     timeoutRequestMs: i64 = 5000;  // deliver a full request, or evicted
     timeoutKeepaliveMs: i64 = 5000;// idle between requests, or evicted
     requestCount: i64 = 100;        // requests per connection, then close
-    // Handler dispatch. 0 (default) runs handlers INLINE on the loop
-    // thread — measured ~1.7x faster than pool(4) for a trivial handler
-    // (bench/BENCH-HTTPZ.md: one hand-off + completion drain saved per
-    // request).
-    // N > 0 dispatches each parsed request to a thread pool of N
-    // workers (slow handlers stop stalling the loop, httpz's shape);
-    // requires the Server's constructing allocator to be THREAD-SAFE
-    // (GPA/malloc — never an Arena).
-    threadPoolCount: i64 = 0;
-    threadPoolBacklog: i64 = 500;  // queued jobs beyond running ones; full = 503 shed
     // Per-request handler deadline (ms; 0 = disabled). Bounds the time a
     // request may spend in CONN_HANDLING so one slow/hung handler can't
-    // permanently consume capacity. ENFORCEMENT DIFFERS BY MODE:
-    //   • POOL MODE (threadPoolCount > 0): the handler runs on a WORKER, so
-    //     the LOOP thread enforces a HARD timeout — a connection past its
-    //     handler-deadline gets a 504, is closed/freed, and its slot gen is
-    //     bumped so the worker's eventual (late) completion is discarded. The
-    //     server stays responsive; the one stuck worker is lost capacity
-    //     (there is NO pthread_cancel — cancelling a thread mid-sx-allocation
-    //     is unsafe — so the worker runs to completion, then its result is
-    //     dropped). This is the real, testable guarantee.
-    //   • ON A WORKER LOOP (no pool, under a pinned core): a handler that
-    //     parks goes on as a fiber. Past its deadline, the connection gets a
-    //     504 and closes, and the fiber of the handler gets a cancel: its
-    //     parked `context.io` call returns `Canceled`.
-    //   • INLINE MODE (threadPoolCount == 0): the handler runs ON the loop
-    //     thread and CANNOT be preempted without signals. A hung inline
-    //     handler hangs the WHOLE server — there is NO hard timeout. The
-    //     deadline is exposed to the handler (Request.deadlineMs) so a
-    //     COOPERATIVE handler can self-limit; that is the only enforcement.
-    //     Untrusted or slow handlers MUST use pool mode.
+    // permanently consume capacity. ENFORCEMENT DIFFERS BY TIER:
+    //   • ON A WORKER LOOP (under a `.pinned` core): a handler runs on the
+    //     reactor fiber of its worker, and a handler that parks goes on as
+    //     a fiber. Past its deadline, the connection gets a 504 and closes,
+    //     and the fiber of the handler gets a cancel: its parked
+    //     `context.io` call returns `Canceled`. A handler that computes
+    //     without parking CANNOT be preempted: it stalls its worker.
+    //   • ON A TASK OF EACH CONNECTION (no worker loop): the deadline is
+    //     exposed to the handler (Request.deadlineMs) so a COOPERATIVE
+    //     handler can self-limit; that is the only enforcement.
     handlerTimeoutMs: i64 = 30000;
     // Header-block bounds (request-smuggling / resource-exhaustion guard):
     // too many header lines, or any single line too long, → 431.
@@ -299,7 +273,7 @@ Config :: struct {
     ipv6Only: bool = false;
     // value of the `Server:` response header; "" (default) sends
     // none. The string's bytes must outlive the Server (a literal, or
-    // caller-owned storage) — pool workers read it while serializing.
+    // caller-owned storage).
     // Emitted VERBATIM, like contentType/extraHeaders: developer-owned
     // config, so it must not contain CR/LF (that would inject headers).
     serverName: string = "";
@@ -315,40 +289,16 @@ Config :: struct {
     // Content-Length > 0) at HEADERS-COMPLETE and hand the handler an
     // incremental reader (req.readBody: > 0 bytes / 0 end / -1 fault;
     // req.body is "" then) instead of accumulating the decoded body first.
-    // POOL MODE ONLY — the reader BLOCKS the worker until the loop thread
-    // feeds more bytes; an inline handler runs ON the loop thread, which
-    // must stay free to do that feeding, so init raises `HttpErr.Config` when
-    // this is set with threadPoolCount == 0 (the fiber mode will lift
-    // the restriction by yielding instead of blocking).
+    // A read with no bytes parks the handler until bytes arrive.
     // STREAMED REQUESTS ARE EXEMPT FROM maxBody — bodies larger than any
     // buffer are the point; the reading handler is the bound (respond and
     // return without draining to refuse one — the server then closes the
     // connection). The delivery deadline (timeoutRequestMs) becomes a
     // STALL bound, refreshed on every piece of body progress; the handler
     // deadline is armed once the body completes.
-    // fibers lift the pool-only restriction — a fiber's readBody
-    // SUSPENDS the fiber instead of blocking a worker.
     streamRequestBody: bool = false;
-    // Runs every handler as a task of `context.io` (an `async` task of
-    // the group of the server), and the loop parks on its own descriptor
-    // while it waits. A handler may block-style req.readBody: its task parks
-    // and the body pump wakes it. The handler tasks touch the state of the
-    // server, so `context.io` runs `async` tasks on the thread that starts
-    // them (`io.Evented` in `.pinned`, its default).
-    // COOPERATIVE: a compute-bound handler stalls the server exactly like
-    // inline mode. There is no preemption and no hard handler timeout. The
-    // win is I/O-shaped waiting.
-    // Mutually exclusive with threadPoolCount > 0 (`HttpErr.Config`).
-    // `close` cancels the handler tasks and returns once each returned.
-    // STACK: a handler task runs on the bounded stack of its `Io`; keep
-    // large buffers on the heap or the per-request arena. BACKPRESSURE:
-    // fiber mode has no 503 shed: at most one task per occupied slot,
-    // bounded by maxConn. resp.stream producers keep the INLINE contract in
-    // fiber mode: the loop pulls them after the task returned, so their ctx
-    // is caller-owned.
-    fibers: bool = false;
-    // HTTP/2. With `fibers` set, a connection that agrees on "h2" through
-    // ALPN, or that opens with the preface of HTTP/2 in cleartext, is served
+    // HTTP/2. A connection that agrees on "h2" through ALPN, or that opens
+    // with the preface of HTTP/2 in cleartext, is served
     // as HTTP/2: the connection runs as a task of its own, and the handler
     // of each stream runs as a task of its own, with a cancel flag that a
     // RST_STREAM of the peer sets. timeoutKeepaliveMs and requestCount do not
@@ -398,15 +348,6 @@ private ACCEPT_RETRY_MS :: 50;
 private REQ_ARENA_FIRST :: 4096;
 private FREE_ARENAS_MAX :: 32;
 
-// consecutive tick()/wait() failures run() tolerates (with backoff +
-// LISTEN_ERROR emissions) before concluding the loop is dead and returning.
-private LOOP_FAULT_LIMIT :: 5;
-
-// capacity of one streamed request's loop→worker body channel. The
-// loop parks the conn's read watch when it fills (backpressure); a bigger
-// buffer only smooths hand-offs, it never changes semantics.
-private BODY_CHAN_CAP :: 65536;
-
 // The bounded scratch a streamed/chunked response drains through.
 // Each refill pulls at most STREAM_PIECE bytes from the producer, frames
 // them as one chunk, and stages the framing in this buffer — so the
@@ -421,10 +362,9 @@ private CONN_FREE      :u8: 0;
 private CONN_READING   :u8: 1;   // awaiting a complete request (deadline: request)
 private CONN_WRITING   :u8: 2;   // response partially sent (deadline: request)
 private CONN_KEEPALIVE :u8: 3;   // between requests (deadline: keepalive)
-private CONN_HANDLING  :u8: 4;   // request dispatched to the pool: the loop must
-                         // not read or serve the slot until the completion
-                         // lands (response ordering; the worker itself owns
-                         // a COPY of the request bytes — see HandlerJob)
+private CONN_HANDLING  :u8: 4;   // a handler runs on a fiber: the loop does
+                         // not read or serve the slot until its response
+                         // lands (response ordering)
 private CONN_TLS_HANDSHAKE :u8: 5;// negotiating TLS before the first request:
                          // readiness drives c.tls.handshake() incrementally
                          // (deadline: request) until Done → CONN_READING
@@ -433,10 +373,9 @@ private CONN_LINGER    :u8: 6;   // error response fully sent + SHUT_WR done:
                          // linger deadline, then close. Owes nothing.
 private CONN_H2        :u8: 8;   // an HTTP/2 connection: its own fiber
                          // reads and writes the socket (see H2ServerConn)
-private CONN_BODY      :u8: 7;   // headers dispatched to a pool worker, body
-                         // still STREAMING: the loop keeps reading, decodes
-                         // the framing incrementally and pushes the decoded
-                         // bytes into the conn's BodyChan. At end-of-body
+private CONN_BODY      :u8: 7;   // headers dispatched to the handler, body
+                         // still STREAMING: the handler decodes it from the
+                         // read buffer through req.readBody. At end-of-body
                          // the slot becomes CONN_HANDLING.
 
 // The deadline wheel of the connections: 4 levels of 64 buckets, one tick
@@ -556,7 +495,7 @@ private Conn :: struct {
     outLen: i64 = 0;
     outSent: i64 = 0;
     // outBuf ownership: true = outBuf is a per-response allocation
-    // (pool completion attach, stream scratch) freed when fully sent /
+    // (stream scratch) freed when fully sent /
     // on close; false = outBuf aliases this conn's persistent wbuf
     // (inline serialization) and must NOT be freed per response.
     outOwned: bool = true;
@@ -577,18 +516,15 @@ private Conn :: struct {
     streaming: bool = false;
     producer: StreamProducer = null;
     producerCtx: usize = 0;
-    // Inline/fiber streamed response content encoder. Pool workers encode
-    // before feeding OutChan, so this is null for their streams. The state
-    // owns one bounded source piece + codec state and is released at stream
-    // end or connection teardown.
+    // The content encoder of a streamed response. The state owns one
+    // bounded source piece + codec state and is released at stream end or
+    // connection teardown.
     encodedProducer: *EncodedProducer = null;
     streamOff: i64 = 0;      // running bytes pulled from the producer
     streamDone: bool = false;// the producer returned 0 (zero chunk queued)
-    // worker-fed stream (pool mode): non-null = streamRefill takes
-    // from this channel instead of calling `producer` (which stays the
-    // INLINE path). streamWaiting: the channel was empty mid-drain — the
-    // write watch is dropped and the worker's next feed wakes the loop.
-    ochan: *OutChan = null;
+    // The encoder of the stream was pending mid-drain: the write watch is
+    // dropped, and the drain goes on at the next turn of the loop
+    // (resumeStreamPumps).
     streamWaiting: bool = false;
     deadline: i64 = 0;
     // incremental parse progress for the request currently at the
@@ -608,35 +544,30 @@ private Conn :: struct {
     // readBuf has been sent — at most one per request, however many
     // need-more read cycles its body takes. Reset with the parse state.
     contSent: bool = false;
-    // the request dispatched to the pool was a HEAD. The handler
+    // the request of a handler that parked was a HEAD. The handler
     // timeout sweep needs it — its 504 must suppress the body like any
-    // other HEAD response (the worker's own serialization is discarded).
+    // other HEAD response.
     headReq: bool = false;
     // this close is an ERROR close — once the response drains, linger
     // (shutdown write side + drain-and-discard) instead of an abrupt close,
     // so the error bytes survive the kernel's close-with-unread-data RST.
     lingerClose: bool = false;
-    // Monotonic deadline for a handler running in the pool. Set when the
-    // slot enters CONN_HANDLING (job submitted); checked by the tick sweep
-    // (which otherwise skips CONN_HANDLING for the delivery deadline), or
-    // when a handler parks on the reactor fiber of a worker. 0 = no handler
-    // timeout (handlerTimeoutMs disabled, or a handler that runs inline).
+    // Monotonic deadline of a handler that parked on the reactor fiber of a
+    // worker; the sweep checks it (and otherwise skips CONN_HANDLING for the
+    // delivery deadline). 0 = no handler timeout (handlerTimeoutMs
+    // disabled, or a handler that did not park).
     handlerDeadline: i64 = 0;
-    // streaming request body (CONN_BODY): the loop→worker channel plus
-    // the incremental framing decoder's state. bodyMode: 0 = none, 1 =
-    // Content-Length countdown (bodyRemaining = bytes still owed), 2 =
-    // chunked (bchState: 0 = size line, 1 = chunk data with bodyRemaining
-    // counting the chunk's bytes left, 2 = the CRLF after a chunk's data,
-    // 3 = trailer block with bodyRemaining counting trailer LINES).
-    // bodyParked: the read watch is parked on a full channel, awaiting the
-    // draining worker's wake (resumeBodyPumps).
-    bchan: *BodyChan = null;
+    // streaming request body (CONN_BODY): the incremental framing
+    // decoder's state. bodyMode: 0 = none, 1 = Content-Length countdown
+    // (bodyRemaining = bytes still owed), 2 = chunked (bchState: 0 = size
+    // line, 1 = chunk data with bodyRemaining counting the chunk's bytes
+    // left, 2 = the CRLF after a chunk's data, 3 = trailer block with
+    // bodyRemaining counting trailer LINES).
     bodyMode: u8 = 0;
     bodyRemaining: i64 = 0;
     bchState: u8 = 0;
-    bodyParked: bool = false;
-    // fiber mode: a handler task runs for the conn. The body pump / eof /
-    // abort / connClose wake it through `fiberWord`; the task's tail marks
+    // A `FiberJob` runs for the conn. Read events, the end of the body,
+    // an abort and connClose wake it through `fiberWord`; the task's tail marks
     // fiberDone (+ fiberEarly when it responded over an unfinished body)
     // and finalizeFibers attaches the response.
     fiberOn: bool = false;
@@ -655,7 +586,7 @@ private Conn :: struct {
     served: i64 = 0;
     closeAfter: bool = false;
     writeArmed: bool = false;
-    gen: i64 = 0;   // bumped on close; a stale pool completion is dropped
+    gen: i64 = 0;   // bumped on close; a stale job completion is dropped
     // TLS: per-connection TLS session from cfg.tls.accept
     // (null = plaintext). Drives the transport seam (connRead/connWrite);
     // closed + freed via its own TlsConn.close in connClose.
@@ -665,7 +596,7 @@ private Conn :: struct {
     // shaped flows; always false for plaintext):
     //   tlsRdWantWrite — the pending READ needs WRITABILITY: connRead
     //     armed the write watch; the ready loop routes the writable back
-    //     into the read path (readMore / bodyReady).
+    //     into the read path (readMore, or the body reader of a handler).
     //   tlsWrWantRead  — the pending WRITE needs READABILITY: the write
     //     watch is NOT armed (a level-triggered writable would spin futile
     //     retries); the always-armed read watch delivers the retry, routed
@@ -765,7 +696,7 @@ private InlineReq :: struct {
 // the reactor path (ctx = the *InlineReq).
 private bodyInlineRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
     ir : *InlineReq = @reinterpret(*InlineReq, ctx);
-    return ir.srv.readBodyInline(ir, dst, cap);
+    return ir.srv.readBodyInline(ir.slot, ir.gen, *ir.readFault, dst, cap);
 }
 
 private onInlineDetach :: (ctx: *void) {
@@ -799,276 +730,40 @@ private onReactor :: () -> bool {
     return w != null and w.reactorFiber != null and w.current == w.reactorFiber;
 }
 
-// ── the loop→worker body channel ───────────────────────────────
-// One per STREAMED request (Config.streamRequestBody): the loop thread
-// decodes body framing as it arrives and pushes the decoded bytes here;
-// the worker's req.readBody pulls, BLOCKING on the cond until bytes are
-// buffered, the body ends (eof) or the connection faults. Bounded: when
-// the buffer fills, feed() reports the shortfall AND marks `stalled` in
-// the same critical section — the loop then PARKS the conn's read watch
-// (Conn.bodyParked) and the next worker read that finds `stalled` set
-// wakes the loop to resume. Heap-resident (ownAlloc): the conn and the
-// job each hold a reference; the LAST release destroys the primitives and
-// frees the buffer + the struct.
-private BodyChan :: struct {
-    mu: thread.Mutex = .{};
-    cv: thread.Cond = .{};
-    buf: [*]u8 = null;
-    cap: i64 = 0;
-    len: i64 = 0;
-    eof: bool = false;      // all body bytes pushed (loop side)
-    fault: bool = false;    // conn faulted / evicted / bad framing (loop side)
-    stalled: bool = false;  // a push fell short — the loop parked the watch
-    drained: bool = false;  // the READER saw end-of-body (read returned 0)
-    refs: i64 = 2;          // conn + job
-    alloc: Allocator;       // ownAlloc: frees buf + self on the last release
-    // Loop copy for the worker→loop wake. Captured at dispatch, which runs
-    // strictly after init's unconditional addWake — so wakeFd is live in
-    // the copy (the PoolState.loopCopy timing rule).
-    lp: event.Loop = .{};
-
-    // Worker side (the BodyReadFn): block until ≥ 1 byte, end, or fault.
-    // Bytes buffered BEFORE a fault are still delivered — the fault only
-    // surfaces once the buffer is dry. Wakes the loop when it drains a
-    // stalled channel.
-    read :: (self: *BodyChan, dst: [*]u8, want: i64) -> i64 {
-        if want <= 0 { return 0; }
-        self.mu.lock();
-        while self.len == 0 and !self.eof and !self.fault {
-            self.cv.wait(*self.mu);
-        }
-        if self.len == 0 {
-            fa := self.fault;
-            if !fa { self.drained = true; }
-            self.mu.unlock();
-            if fa { return -1; }
-            return 0;
-        }
-        n := if want < self.len then want else self.len;
-        c.memcpy(dst, self.buf, n);
-        rest := self.len - n;
-        if rest > 0 { c.memmove(self.buf, *self.buf[n], rest); }
-        self.len = rest;
-        wake := self.stalled;
-        if wake { self.stalled = false; }
-        self.mu.unlock();
-        if wake { self.lp.wake(); }
-        return n;
-    }
-
-    // Loop side: push up to `n` decoded bytes; returns how many fit. A
-    // shortfall marks `stalled` in the SAME critical section (marking it
-    // after unlock would race a worker that drains and checks between the
-    // two — the wake would be lost and the parked conn would stall until
-    // its deadline).
-    feed :: (self: *BodyChan, src: [*]u8, n: i64) -> i64 {
-        self.mu.lock();
-        space := self.cap - self.len;
-        take := if n < space then n else space;
-        if take > 0 {
-            c.memcpy(*self.buf[self.len], src, take);
-            self.len += take;
-            self.cv.signal();
-        }
-        if take < n { self.stalled = true; }
-        self.mu.unlock();
-        return take;
-    }
-
-    // Loop side: mark end-of-body (fault = false) or a connection fault
-    // (fault = true) and wake a blocked reader. Idempotent.
-    finish :: (self: *BodyChan, fault: bool) {
-        self.mu.lock();
-        if fault { self.fault = true; }
-        else { self.eof = true; }
-        self.cv.broadcast();
-        self.mu.unlock();
-    }
-
-    // Worker side, post-handler: did the reader consume to end-of-body?
-    // A response over an UNDRAINED body can never keep the connection
-    // (the wire still carries request bytes) — the worker serializes
-    // Connection: close then.
-    wasDrained :: (self: *BodyChan) -> bool {
-        self.mu.lock();
-        d := self.drained;
-        self.mu.unlock();
-        return d;
-    }
-
-    // Drop one reference (conn or job side); the last one destroys the
-    // primitives and frees the buffer + the struct itself.
-    release :: (self: *BodyChan) {
-        self.mu.lock();
-        self.refs -= 1;
-        last := self.refs == 0;
-        self.mu.unlock();
-        if last {
-            self.mu.deinit();
-            self.cv.deinit();
-            a := self.alloc;
-            if self.buf != null { a.deallocBytes(self.buf); }
-            a.deallocBytes(self);
-        }
-    }
-}
-
-// Takes up to `n` decoded body bytes from the front of the read buffer of
-// `conn`: into its channel, or with no channel into `dst[at .. cap]`.
+// Copies up to `n` decoded body bytes from the front of the read buffer of
+// `conn` into `dst[at .. cap]`.
 private bodyTake :: (conn: *Conn, n: i64, dst: [*]u8, cap: i64, at: i64) -> i64 {
-    if conn.bchan != null { return conn.bchan.feed(conn.readBuf, n); }
     k := if n < cap - at then n else cap - at;
     if k > 0 { c.memcpy(*dst[at], conn.readBuf, k); }
     return k;
 }
-
-// The BodyReadFn the server wires into a streamed request's Request
-// (bodyReadCtx = the *BodyChan).
-private bodyChanRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
-    ch : *BodyChan = @reinterpret(*BodyChan, ctx);
-    return ch.read(dst, cap);
-}
-
-// The listener's udata; connection udata is the slot index.
-private LISTENER_UDATA :i64: 0xFFFFFFFF;
-// The pool wake channel's udata.
-private WAKE_UDATA :i64: 0xFFFFFFFE;
 
 // One cached IMF-fixdate, in a struct so that the field can have a `.{}` default.
 private DateBuf :: struct {
     bytes: [time.IMF_DATE_LEN]u8;
 }
 
-// One finished pool job, queued for the loop thread to attach.
-private Completion :: struct {
-    slot: i64 = 0;
-    gen: i64 = 0;
-    out: OutBytes = .{};
-    closeAfter: bool = false;
-    consumed: i64 = 0;   // request bytes to drop from the read buffer
-    // a streamed/chunked response. The worker serializes only the
-    // head into `out` and then PUMPS the producer itself (inside the job's
-    // push scope), feeding the body through `ochan` — the loop thread only
-    // takes framed pieces from the channel; it never runs producer code.
-    // streamed=false → out carries the whole fixed-body response (the fast
-    // path) and ochan is null.
-    streamed: bool = false;
-    ochan: *OutChan = null;
-    // a 101 response: `out` is its head.
-    switched: ?Switch = null;
-}
-
-// Heap-resident pool machinery: embeds the Pool and a Mutex and is shared
-// with worker threads, so it must never move (the Server struct itself is
-// returned by value from init and may be copied).
-private PoolState :: struct {
-    pool: thread.Pool = .{};
-    mu: thread.Mutex = .{};
-    done: [*]Completion = null;
-    doneCap: i64 = 0;
-    doneLen: i64 = 0;
-    loopCopy: event.Loop = .{};   // Loop is an fd wrapper; copy-safe
-    // every OutChan a worker is CURRENTLY pumping (registered before
-    // the pump, removed before the worker's release; mu-guarded). Bounded
-    // by the worker count — one pump per worker at a time. Server.close
-    // aborts each so no feeder blocks the pool join. The registry sweep
-    // alone is NOT window-free — a worker still before its register (e.g.
-    // mid-handler) would escape a one-shot abort and block the join
-    //  — so close() also sets `closing` in the same
-    // critical section, and ochanRegister aborts any chan registered
-    // after that: the worker's first feed then fails immediately.
-    ochans: [*]*OutChan = null;
-    ochansLen: i64 = 0;
-    closing: bool = false;
-}
-
-// Append one finished job to the completion queue and wake the loop.
-// (also called MID-job for a streamed response — the completion must
-// be attached and draining while the same worker feeds the channel, or a
-// stream larger than the channel would deadlock the worker.)
-// A full queue can only mean the sizing invariant broke (doneCap covers
-// maxConn + backlog + workers — see init); the drop is still handled
-// LOUDLY: the response bytes are freed and a streamed chan is aborted +
-// released (never a silently pinned worker or leaked chan) —
-// the conn is evicted at its deadline .
-private queueCompletion :: (ps: *PoolState, alloc: Allocator, done: Completion) {
-    dropped := false;
-    ps.mu.lock();
-    if ps.doneLen < ps.doneCap {
-        ps.done[ps.doneLen] = done;
-        ps.doneLen += 1;
-    } else {
-        dropped = true;
-    }
-    ps.mu.unlock();
-    if dropped {
-        if done.out.buf != null { alloc.deallocBytes(done.out.buf); }
-        if done.ochan != null {
-            done.ochan.abort();
-            done.ochan.release();
-        }
-        dropSwitch(done.switched);
-    }
-    ps.loopCopy.wake();
-}
-
-// registry of channels being pumped (see PoolState.ochans). A chan
-// registered after close() flipped `closing` is aborted on the spot — the
-// pump's first feed fails and the worker proceeds straight to the join.
-private ochanRegister :: (ps: *PoolState, ch: *OutChan) {
-    ps.mu.lock();
-    ps.ochans[ps.ochansLen] = ch;
-    ps.ochansLen += 1;
-    late := ps.closing;
-    ps.mu.unlock();
-    if late { ch.abort(); }
-}
-
-private ochanUnregister :: (ps: *PoolState, ch: *OutChan) {
-    ps.mu.lock();
-    i : i64 = 0;
-    while i < ps.ochansLen {
-        if ps.ochans[i] == ch {
-            ps.ochans[i] = ps.ochans[ps.ochansLen - 1];
-            ps.ochansLen -= 1;
-            break;
-        }
-        i += 1;
-    }
-    ps.mu.unlock();
-}
-
-// What a worker needs to run one handler. Allocated per dispatch from the
-// server's thread-safe allocator as ONE block: the job header followed by a
-// COPY of the raw request bytes (`req`'s views point into that tail, never
-// into the connection's read buffer — a handler-timeout can free/reuse the
-// slot and its buffer while the worker still runs). Freed as one block in
-// runHandlerJob.
-private HandlerJob :: struct {
-    handler: (*Request, *Response, usize) -> void;
-    appCtx:  usize = 0;
-    ps: *PoolState = null;
-    alloc: Allocator;
+// A request that a fiber of the server serves off the reactor fiber: a
+// pipelined request after a detached handler, or one that the task of `run`
+// reaches. One allocation holds the job and a copy of the bytes of the
+// request, which `req` views.
+private FiberJob :: struct {
+    srv: *WorkerServer;
     req: Request = .{};
     slot: i64 = 0;
     gen: i64 = 0;
     keep: bool = false;
     consumed: i64 = 0;
-    // Config.serverName, forwarded so the worker's serialization
-    // can stamp the Server: header (the bytes outlive the Server per the
-    // Config field's contract).
-    serverName: string = "";
-    compressResponses: bool = false;
-    compressMinSize: i64 = 1024;
-    compressLevel: i64 = 6;
-    // the body channel of a STREAMED request (null = accumulated).
-    // The job holds one of the two references; runHandlerJob wires it
-    // into req.bodyReadFn/_ctx and releases it after the handler returns.
-    chan: *BodyChan = null;
-    // fiber mode: the owning Server — the fiber tail completes the
-    // request same-thread (serialize into the conn's wbuf, gen-checked)
-    // and bodyFiberRead reaches the runner through it. Null in pool mode.
-    srv: *WorkerServer = null;
+    // The handler reads the streamed body from the read buffer of the slot.
+    streamed: bool = false;
+    // The body read found the connection closed or faulted.
+    readFault: bool = false;
+}
+
+// The `BodyReadFn` of the streamed request of a `FiberJob`.
+private bodyJobRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
+    job : *FiberJob = @reinterpret(*FiberJob, ctx);
+    return job.srv.readBodyInline(job.slot, job.gen, *job.readFault, dst, cap);
 }
 
 private addAcceptEncodingVary :: (resp: *Response) {
@@ -1110,7 +805,7 @@ private setNotAcceptable :: (resp: *Response) {
 // Apply the server's response-compression policy after the handler returns
 // but before any response bytes are serialized. Fixed bodies are encoded in
 // the current per-request arena. Streamed bodies return the selected coding;
-// startStream / the pool worker drives a bounded incremental encoder.
+// startStream drives a bounded incremental encoder.
 private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool, minSize: i64, level: i64, alloc: Allocator) -> Encoding {
     // Message framing is exclusively server-owned. Reject a handler response
     // that tries to inject a second delimiter before any bytes are serialized.
@@ -1171,218 +866,6 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
     selected
 }
 
-// the fiber-mode BodyReadFn — the same-thread twin of BodyChan.read.
-// Instead of blocking on the cond (nobody else would feed it — the loop IS
-// this thread), an empty channel SUSPENDS the fiber; the body pump wakes it
-// when bytes / eof / a fault arrive. ctx = the *HandlerJob (carries both
-// the channel and the server, whose cfg.fibers parks the fiber). The
-// mutex is uncontended here (single thread) — kept for field-protocol
-// uniformity with the pool path, not for exclusion.
-private bodyFiberRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
-    job : *HandlerJob = @reinterpret(*HandlerJob, ctx);
-    ch := job.chan;
-    if cap <= 0 { return 0; }
-    word := *job.srv.conns[job.slot].fiberWord;
-    while true {
-        seen := @atomicLoad(u32, word, .acquire);
-        ch.mu.lock();
-        if ch.len > 0 {
-            n := if cap < ch.len then cap else ch.len;
-            c.memcpy(dst, ch.buf, n);
-            rest := ch.len - n;
-            if rest > 0 { c.memmove(ch.buf, *ch.buf[n], rest); }
-            ch.len = rest;
-            wake := ch.stalled;
-            if wake { ch.stalled = false; }
-            ch.mu.unlock();
-            // A stalled pump parked the read watch; the sticky self-wake
-            // fires resumeBodyPumps on the next tick, exactly like the
-            // pool path's worker wake.
-            if wake { job.srv.wakeLoop(); }
-            return n;
-        }
-        fa := ch.fault;
-        eo := ch.eof;
-        if eo and !fa { ch.drained = true; }
-        ch.mu.unlock();
-        if fa { return -1; }
-        if eo { return 0; }
-        context.io.futexWaitUncancelable(word, seen);   // the pump / eof / abort wakes us
-    }
-    return -1;
-}
-
-// The pool task: fabricated per-job arena over the (thread-safe) server
-// allocator; serialize into job-owned bytes; queue the completion; wake
-// the loop.
-private runHandlerJob :: (arg: usize) {
-    job : *HandlerJob = @reinterpret(*HandlerJob, arg);
-    resp : Response = .{};
-    arena := mem.Arena.init(job.alloc, 65536);
-    ob : OutBytes = .{};
-    streamed := false;
-    completed := false;   // a streamed response queues its completion mid-job
-    // the worker stamps its OWN Date — the Server's per-second cache
-    // is loop-thread-only. One clock read + 29-byte format per response;
-    // the serialize concats copy the bytes, so a stack buffer suffices.
-    // Stamped AFTER the handler runs (below) so a slow handler's Date is
-    // the response's generation time, not its start time (RFC 9110: "as
-    // close as practical to generating the message").
-    db : [time.IMF_DATE_LEN]u8 = ---;
-    date := "";
-    // keep may be DOWNGRADED post-handler — a response over a body
-    // the reader never drained cannot keep the connection (the wire still
-    // carries request bytes), so the serialized header must say close.
-    keep := job.keep;
-    refused : ?Upgrade = null;
-    push .{ allocator = arena } {
-        h := job.handler;
-        // wire the streaming reader into the request the handler sees.
-        if job.chan != null {
-            job.req.bodyReadFn = bodyChanRead;
-            job.req.bodyReadCtx = @reinterpret(usize, job.chan);
-        }
-        // a HEAD response never carries body bytes; a 204/304 never
-        // carries a body regardless of method — and a no-body status wins
-        // over a handler that (contradictorily) also called stream().
-        // isHead is read from the PARSED method BEFORE the handler runs —
-        // a handler mutating req.method must not flip body suppression.
-        isHead := asciiIeq(job.req.method, "head");
-        h(*job.req, *resp, job.appCtx);
-        if job.chan != null and !job.chan.wasDrained() {
-            keep = false;
-            // Unread body bytes would reach the switched protocol.
-            if resp.upgrade != null {
-                refused = resp.upgrade;
-                resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-            }
-        }
-        encoding := Encoding.identity;
-        if resp.upgrade == null {
-            encoding = prepareContentEncoding(*job.req, *resp,
-                job.compressResponses, job.compressMinSize,
-                job.compressLevel, context.allocator);
-        }
-        encoded : *EncodedProducer = null;
-        if resp.streamed and resp.producer != null and !isHead and encoding != .identity {
-            encoded = createEncodedProducer(encoding,
-                job.compressLevel, resp.producer, resp.producerCtx,
-                job.alloc);
-            if encoded == null {
-                resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-                keep = false;
-                encoding = .identity;
-            }
-        }
-        time.formatImfDate(time.nowSecs(), *db);
-        date = string{ ptr = *db[0], len = time.IMF_DATE_LEN };
-        noBody := resp.status == 204 or resp.status == 304;
-        if resp.upgrade != null {
-            ob = serializeSwitch(*resp, job.alloc, date, job.serverName);
-        } else if resp.streamed and resp.producer != null and !isHead and !noBody {
-            // chunked — serialize ONLY the head (job.alloc-owned),
-            // then pump the producer ON THIS WORKER, inside the push scope:
-            // the request views and the per-request arena stay alive for
-            // every pull, so producerCtx may reference them (there is no
-            // caller-owned-ctx UAF window in pool mode). The bytes
-            // flow to the loop through a bounded OutChan; the completion is
-            // queued BEFORE the pump so the loop drains while we feed (a
-            // stream larger than the channel would deadlock otherwise).
-            // COST: this worker is pinned for the stream's lifetime — size
-            // the pool for the number of concurrent streamed responses.
-            och := createOutChan(job.alloc, job.ps.loopCopy);
-            if och == null {
-                // Allocation/primitive setup failed before the head escaped.
-                if encoded != null {
-                    destroyEncodedProducer(encoded, job.alloc);
-                    encoded = null;
-                }
-                resp = Response{ status = 500, body = reasonFor(500) };
-                keep = false;
-                ob = serializeBytes(*resp, keep, job.alloc, isHead, date, job.serverName);   // isHead: a HEAD 500 ships no body
-            } else {
-                ob = serializeChunkedHead(*resp, keep, job.alloc, date, job.serverName);
-                if ob.buf == null {
-                    och.release();
-                    if encoded != null { destroyEncodedProducer(encoded, job.alloc); encoded = null; }
-                    resp = Response{ status = 500, body = reasonFor(500) };
-                    keep = false;
-                    ob = serializeBytes(*resp, keep, job.alloc, isHead, date, job.serverName);
-                } else {
-                    streamed = true;
-                    och.retain(); // completion/connection reference
-                    queueCompletion(job.ps, job.alloc, Completion{
-                        slot = job.slot, gen = job.gen, out = ob,
-                        closeAfter = !keep, consumed = job.consumed,
-                        streamed = true, ochan = och,
-                    });
-                    completed = true;
-                    // Pull bounded steps. A producer/codec fault is distinct
-                    // from EOF: the loop drains queued bytes, then closes the
-                    // connection without a terminating zero chunk.
-                    ochanRegister(job.ps, och);
-                    piece : [STREAM_PIECE]u8 = ---;
-                    off : i64 = 0;
-                    prod := resp.producer;
-                    pctx := resp.producerCtx;
-                    producerFailed := false;
-                    aborted := false;
-                    while true {
-                        n : i64 = 0;
-                        if encoded != null {
-                            stepFailed := false;
-                            step := encoded.next(piece[..]) catch { stepFailed = true; EncodedProduceStep{} };
-                            if stepFailed { producerFailed = true; break; }
-                            if step.status == .pending { continue; }
-                            if step.status == .done { break; }
-                            n = step.produced;
-                        } else {
-                            n = prod(pctx, off, *piece[0], STREAM_PIECE);
-                            if n < 0 or n > STREAM_PIECE { producerFailed = true; break; }
-                            if n == 0 { break; }
-                        }
-                        off += n;
-                        if !och.feedAll(*piece[0], n) { aborted = true; break; }
-                    }
-                    if encoded != null { destroyEncodedProducer(encoded, job.alloc); encoded = null; }
-                    if !aborted {
-                        if producerFailed { och.finishFault(); }
-                        else { och.finishEof(); }
-                    }
-                    ochanUnregister(job.ps, och);
-                    och.release();   // worker reference; completion/conn owns the other
-                }
-            }
-        } else if resp.streamed and resp.producer != null and isHead and !noBody {
-            // HEAD of a streamed response: the chunked head ALONE is the
-            // whole response — the producer is never pulled (streamed stays
-            // false, so the loop thread just drains these bytes).
-            ob = serializeChunkedHead(*resp, keep, job.alloc, date, job.serverName);
-        } else {
-            ob = serializeBytes(*resp, keep, job.alloc, isHead, date, job.serverName);
-        }
-    }
-    switched : ?Switch = null;
-    if up := resp.upgrade { switched = Switch{ upgrade = up, arena = .task(arena) }; }
-    else if up := refused { dropSwitch(Switch{ upgrade = up, arena = .task(arena) }); }
-    else { arena.deinit(); }
-    // the handler is done reading — drop the job's channel reference
-    // (the conn side still holds one until completion/close).
-    if job.chan != null { job.chan.release(); }
-
-    // a streamed response queued its completion before the pump;
-    // everything else queues here. (`streamed` is true iff `completed`.)
-    if !completed {
-        queueCompletion(job.ps, job.alloc, Completion{
-            slot = job.slot, gen = job.gen, out = ob,
-            closeAfter = !keep, consumed = job.consumed,
-            streamed = streamed, switched = switched,
-        });
-    }
-    a := job.alloc;
-    a.deallocBytes(job);
-}
-
 // An HTTP/2 connection of a slot. The loop wakes the task that serves it
 // after each change it makes to the connection.
 private H2Fiber :: struct {
@@ -1402,63 +885,56 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     io.wakeWord(*srv.loopWord);
 }
 
-// writeMore runs on the loop stack in finalizeFibers, outside this bounded fiber stack.
-private runFiberJob :: (arg: usize) {
-    job : *HandlerJob = @reinterpret(*HandlerJob, arg);
+// The task of a `FiberJob`. It serializes the response into the write
+// buffer of the slot, and `finalizeFibers` sends it on the stack of the loop,
+// outside this bounded fiber stack.
+private runFiberJob :: (job: *FiberJob) {
     srv := job.srv;
+    cfg := *srv.srv.cfg;
     resp : Response = .{};
-    arena := mem.Arena.init(job.alloc, 65536);
+    arena := mem.Arena.init(srv.srv.ownAlloc, 65536);
     keep := job.keep;
     attached := false;
+    faulted := false;
     refused : ?Upgrade = null;
     push .{ allocator = arena } {
-        h := job.handler;
-        if job.chan != null {
-            job.req.bodyReadFn = bodyFiberRead;
+        h := srv.srv.handler;
+        if job.streamed {
+            job.req.bodyReadFn = bodyJobRead;
             job.req.bodyReadCtx = @reinterpret(usize, job);
         }
         isHead := asciiIeq(job.req.method, "head");
-        h(*job.req, *resp, job.appCtx);
-        if job.chan != null and !job.chan.wasDrained() {
-            keep = false;
-            if resp.upgrade != null {
-                refused = resp.upgrade;
-                resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-            }
-        }
-        encoding := Encoding.identity;
-        if resp.upgrade == null {
-            encoding = prepareContentEncoding(*job.req, *resp,
-                job.compressResponses, job.compressMinSize,
-                job.compressLevel, context.allocator);
-        }
+        h(*job.req, *resp, srv.srv.ctx);
         conn: *Conn = *srv.conns[job.slot];
-        // Same-thread completion, gen-checked exactly like a pool
-        // completion: a closed/recycled slot (eviction, disconnect,
-        // Server.close) makes this response moot — skip it entirely.
-        if conn.gen == job.gen and (conn.state == CONN_HANDLING or conn.state == CONN_BODY) {
+        // The connection of the request ended or faulted under its body:
+        // no response.
+        faulted = job.readFault and conn.gen == job.gen;
+        // A closed or reused slot makes the response moot.
+        if !faulted and conn.gen == job.gen and (conn.state == CONN_HANDLING or conn.state == CONN_BODY) {
             early := conn.state == CONN_BODY;
             if early {
-                // The handler answered over an UNFINISHED inbound body —
-                // the early semantics, applied same-thread: stop
-                // reading, discard the buffered framing, fault the channel
-                // (idempotent — readBody already saw whatever it saw),
-                // close + linger after the response drains.
-                if conn.bodyParked {
-                    conn.bodyParked = false;
-                    srv.bodyParkedN -= 1;
-                } else {
-                    srv.readOff(job.slot);
+                // The handler answered over an unfinished body: reads stop,
+                // the buffered framing goes, and the connection closes with
+                // a linger after the response.
+                keep = false;
+                if up := resp.upgrade {
+                    refused = up;
+                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
                 }
+                srv.readOff(job.slot);
+                srv.tlsWantDrop(job.slot);
                 conn.readLen = 0;
                 conn.bodyMode = 0;
-                if conn.bchan != null { conn.bchan.finish(true); }
                 conn.lingerClose = true;
             }
-            if resp.upgrade != null { srv.stageSwitch(job.slot, *resp); }
-            else { srv.serializeResponse(job.slot, *resp, keep, isHead, encoding); }
-            // Drop the consumed request bytes (accumulate dispatch; the
-            // streamed dispatch consumed its headers up front → 0).
+            if resp.upgrade != null {
+                srv.stageSwitch(job.slot, *resp);
+            } else {
+                encoding := prepareContentEncoding(*job.req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                srv.serializeResponse(job.slot, *resp, keep, isHead, encoding);
+            }
+            // The consumed request bytes go: a streamed dispatch consumed its
+            // head at the dispatch.
             rest := conn.readLen - job.consumed;
             if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[job.consumed], rest); }
             conn.readLen = rest;
@@ -1484,9 +960,11 @@ private runFiberJob :: (arg: usize) {
     } else {
         arena.deinit();
     }
-    if job.chan != null { job.chan.release(); }   // the job's ref; the conn's is released at finalize/close
-    a := job.alloc;
-    a.deallocBytes(job);
+    if faulted {
+        srv.emit(EventKind.READ_FAULT, job.slot, 0);
+        srv.connClose(job.slot);
+    }
+    srv.srv.ownAlloc.deallocBytes(job);
 }
 
 // Lowercase-hex of a non-negative chunk length, no "0x", no leading
@@ -1643,7 +1121,7 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // (RFC 9112 §3.2): classify the request-target form. The
     // routable path (req.path) and, for absolute-form, the embedded
     // authority (req.authority) are derived HERE, so downstream code —
-    // the router, the pool-job view rebuild — never sees a raw
+    // the router, the job view rebuild — never sees a raw
     // absolute-form target.
     //   origin-form    "/path?query"      — the common case, as-is.
     //   absolute-form  "http://auth/path" — an origin server MUST
@@ -1938,19 +1416,17 @@ private canonTarget :: (buf: [*]u8, req: *Request, pathOff: i64, pathStaticRoot:
 
 Server :: struct {
     cfg: Config;
-    loop: event.Loop;
     ownAlloc: Allocator;
     // The handler's third argument is `ctx`, an opaque word the app
     // gave init — typically a pointer to its own state (store handle,
     // config), since the server owns the call site.
     handler: (*Request, *Response, usize) -> void;
     ctx: usize = 0;
-    ps: *PoolState = null;   // non-null iff cfg.threadPoolCount > 0
     // Set by stop() (possibly from another thread) and observed by each
     // shard between its turns.
     stopping: atomic.Atomic(bool) = .{ value = false };
-    // The shard on the listener of `init`: `tick` drives it, and `run`
-    // runs it on the calling worker.
+    // The shard on the listener of `init`: `run` runs it on the calling
+    // worker.
     shard: *WorkerServer = null;
     // The shards of `run` on the workers of a core with `reusePort`, one
     // listener each. Entry 0 is `shard`. `shardN` is stored after the
@@ -1967,18 +1443,10 @@ Server :: struct {
     taskLive: atomic.Atomic(i64) = .{ value = 0 };
     taskConns: io.Group = .{};
 
-    // Sums the counters of the shards. activeConns and poolQueueDepth are
-    // derived gauges (accepted - closed; pending pool completions). The
-    // pool-depth read takes ps.mu since a worker may be appending to ps.done
-    // concurrently.
+    // Sums the counters of the shards. activeConns is a derived gauge
+    // (accepted - closed).
     stats :: (self: *Server) -> Stats {
-        depth : i64 = 0;
-        if self.ps != null {
-            self.ps.mu.lock();
-            depth = self.ps.doneLen;
-            self.ps.mu.unlock();
-        }
-        st : Stats = .{ poolQueueDepth = depth };
+        st : Stats = .{};
         n := @atomicLoad(i64, *self.shardN, .seqCst);
         if n == 0 { self.shard.addCounters(*st); }
         k : i64 = 0;
@@ -1995,18 +1463,6 @@ Server :: struct {
 
     init :: (cfg: Config, handler: (*Request, *Response, usize) -> void, ctx: usize) -> (Server, !HttpErr) {
         if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
-            raise .Config;
-        }
-        // fibers and a worker pool are mutually exclusive dispatch
-        // models — configuring both is ambiguous, never silently resolved.
-        if cfg.fibers and cfg.threadPoolCount > 0 {
-            raise .Config;
-        }
-        // the streaming body reader WAITS for the loop to feed it —
-        // a pool worker blocks on a cond, a fiber suspends. Plain
-        // inline mode has neither (the handler runs ON the feeding
-        // thread); fail loudly, never silently accumulate.
-        if cfg.streamRequestBody and cfg.threadPoolCount <= 0 and !cfg.fibers {
             raise .Config;
         }
         // the listener address — AF_UNIX on a path, or TCP on the
@@ -2029,114 +1485,20 @@ Server :: struct {
             lfd = try listenTcp(*cfg);
         }
 
-        lp, le := event.Loop.init();
-        if le { closeListener(lfd, cfg.unixPath); raise .Loop; }
-        are := false;
-        lp.addRead(lfd, LISTENER_UDATA) catch { are = true; };
-        if are { closeListener(lfd, cfg.unixPath); lp.close(); raise .Loop; }
-        // Register the wake channel unconditionally: stop() wakes the loop
-        // through it (eventfd/EVFILT_USER write is atomic, so stop() is
-        // safe from another thread or a signal-ish context), and run()'s
-        // wait() returns promptly instead of sleeping out the full tick.
-        // The pooled path reuses the same channel for completions.
-        swe := false;
-        lp.addWake(WAKE_UDATA) catch { swe = true; };
-        if swe { closeListener(lfd, cfg.unixPath); lp.close(); raise .Loop; }
-
         oa := context.allocator;
         sh := newShard(null, oa, cfg.maxConn, lfd) ?? {
             closeListener(lfd, cfg.unixPath);
-            lp.close();
-            raise .Loop;
+            raise .Memory;
         };
 
-        ps : *PoolState = null;
-        if cfg.threadPoolCount > 0 {
-            ps = mem.make(oa, PoolState{});
-            // Failure below this point must release what init already
-            // allocated (the shard, ps, ps.done).
-            ps.mu.setup() catch {
-                oa.deallocBytes(ps);
-                sh.free(oa);
-                closeListener(lfd, cfg.unixPath);
-                lp.close();
-                raise .Loop;
-            };
-            // Max completions pending between two drains: every conn has at
-            // most ONE job in flight, and within one tick's serve storm the
-            // loop can submit up to maxConn replacements while backlog +
-            // workers earlier jobs finish into the queue — backlog + workers
-            // alone under-counts that same-tick refill; queueCompletion
-            // still handles a drop loudly as belt.
-            ps.doneCap = cfg.maxConn + cfg.threadPoolBacklog + cfg.threadPoolCount;
-            ps.done = mem.alloc(oa, Completion, ps.doneCap).ptr;
-            ps.doneLen = 0;
-            // one pumping stream channel per worker, at most.
-            ps.ochans = mem.alloc(oa, *OutChan, cfg.threadPoolCount).ptr;
-            ps.ochansLen = 0;
-            // Capture the loop AFTER addWake (registered above): on epoll,
-            // addWake lazily creates wakeFd, so a copy taken earlier would
-            // freeze wakeFd == -1 and ps.loopCopy.wake() would silently
-            // no-op. The unconditional addWake in init runs before here.
-            ps.loopCopy = lp;
-            ps.pool.setup(cfg.threadPoolCount, cfg.threadPoolBacklog) catch {
-                ps.mu.deinit();
-                oa.deallocBytes(ps.done);
-                oa.deallocBytes(ps.ochans);
-                oa.deallocBytes(ps);
-                sh.free(oa);
-                closeListener(lfd, cfg.unixPath);
-                lp.close();
-                raise .Loop;
-            };
-        }
-
-        return Server{
-            cfg = cfg, loop = lp, ownAlloc = oa, handler = handler, ctx = ctx,
-            ps = ps, shard = sh,
-        };
+        return Server{ cfg = cfg, ownAlloc = oa, handler = handler, ctx = ctx, shard = sh };
     }
 
-    // Tear down everything init (and runtime) allocated, in an order
-    // that never touches freed memory:
-    //   1. deinit the pool FIRST — joins every worker, so no worker can
-    //      still write into ps.done / ps.loopCopy after we free ps.
-    //   2. close each shard: its connections, buffers, slot table, wheel,
-    //      arenas and listener.
-    //   3. free ps.done, then ps (the PoolState struct).
-    //   4. close the loop (ps.loopCopy is a value copy of self.loop —
-    //      sharing the same fds — and must NOT be closed), then free the
-    //      shards.
+    // Frees what init and the shards hold: the connections, buffers, slot
+    // tables, wheels, arenas and listeners of each shard, then the shards.
     close :: (self: *Server) {
         sh0 := self.shard;
         sh0.srv = self;
-        if self.ps != null {
-            // a worker can be BLOCKED in a body-channel read; fault
-            // every live channel BEFORE joining, or the join would deadlock
-            // on that worker. (connClose below releases the conn refs.)
-            i0 : i64 = 0;
-            while i0 < self.cfg.maxConn {
-                if sh0.conns[i0].bchan != null { sh0.conns[i0].bchan.finish(true); }
-                i0 += 1;
-            }
-            // same for feeders BLOCKED in a stream-channel feed. The
-            // registry covers every chan a worker is pumping — including
-            // ones whose completion was never attached to a conn (queued
-            // after the conn died), which the conns sweep cannot see.
-            // `closing` is flipped in the SAME critical section so a worker
-            // that has not registered YET (still mid-handler) aborts at its
-            // own register instead of escaping this one-shot sweep and
-            // deadlocking the join.
-            self.ps.mu.lock();
-            self.ps.closing = true;
-            oi : i64 = 0;
-            while oi < self.ps.ochansLen {
-                self.ps.ochans[oi].abort();
-                oi += 1;
-            }
-            self.ps.mu.unlock();
-            self.ps.pool.deinit();
-        }
         k : i64 = 1;
         while k < self.shardN {
             self.shards[k].srv = self;
@@ -2144,40 +1506,9 @@ Server :: struct {
             k += 1;
         }
         sh0.closeShard();
-
-        if self.ps != null {
-            // Pool.deinit() has joined every worker, so
-            // ps.doneLen / ps.done are stable — no lock needed. Workers
-            // that finished an in-flight handler queued their serialized
-            // response bytes (out.buf, from serializeBytes) here and they
-            // were never drained: free each before the ps.done array.
-            // Only 0..doneLen are pending: drainCompletions resets
-            // doneLen to 0 as it takes a batch, so anything already
-            // drained is outside this range — no double-free.
-            d : i64 = 0;
-            while d < self.ps.doneLen {
-                if self.ps.done[d].out.buf != null {
-                    self.ownAlloc.deallocBytes(self.ps.done[d].out.buf);
-                }
-                // an undrained streamed completion still holds the
-                // conn-side channel reference (it was never attached).
-                if self.ps.done[d].ochan != null {
-                    self.ps.done[d].ochan.release();
-                }
-                dropSwitch(self.ps.done[d].switched);
-                d += 1;
-            }
-            if self.ps.done != null { self.ownAlloc.deallocBytes(self.ps.done); }
-            if self.ps.ochans != null { self.ownAlloc.deallocBytes(self.ps.ochans); }
-            self.ps.mu.deinit();
-            self.ownAlloc.deallocBytes(self.ps);
-            self.ps = null;
-        }
-
         // an AF_UNIX listener's socket file is removed at teardown
         // (idempotent — stop() may have unlinked it already).
         if self.cfg.unixPath.len > 0 { fs.deleteFile(self.cfg.unixPath) catch {}; }
-        self.loop.close();
         k = 1;
         while k < self.shardN {
             self.shards[k].free(self.ownAlloc);
@@ -2195,8 +1526,8 @@ Server :: struct {
     // stop() requests a clean quiesce: stop accepting, close idle
     // keep-alives, drain in-flight requests within shutdownTimeoutMs,
     // then make run() return. It only flips a flag and wakes each shard,
-    // so it is safe to call from ANOTHER thread (the wake write is atomic)
-    // or between ticks (e.g. from a handler or a signal-relay). It does NOT
+    // so it is safe to call from ANOTHER thread, from a handler or from a
+    // signal relay. It does NOT
     // tear down — close() does that, and the caller of run() owns it.
     stop :: (self: *Server) {
         self.stopping.store(true, .seqCst);
@@ -2209,10 +1540,9 @@ Server :: struct {
             io.wakeWord(*self.shards[k].loopWord);
             k += 1;
         }
-        self.loop.wake();
     }
 
-    // The forever loop. Serves until stop() is requested,
+    // Serves until stop() is requested,
     // then quiesces (stop accepting, close idles) and drains in-flight
     // requests until none remain OR shutdownTimeoutMs elapses — any
     // stragglers past the deadline are force-closed. run() returns
@@ -2226,69 +1556,15 @@ Server :: struct {
     run :: (self: *Server) {
         sh := self.shard;
         sh.srv = self;
-        if self.ps == null {
-            if core := evm.evented.activeCore() {
-                if sh.attachWorker(core) {
-                    self.loop.delRead(sh.lfd);
-                    self.loop.flush() catch {};
-                    self.startShards(core);
-                    sh.serveWorker(core);
-                    self.awaitShards();
-                    return;
-                }
-            }
-            self.runTasks();
-            return;
-        }
-        // a persistent tick()/wait() failure must not become a silent
-        // hot spin. Count CONSECUTIVE failures, surface each through the
-        // observability hook (LISTEN_ERROR, detail = the count), back off
-        // between retries, and give up cleanly at the limit. One successful
-        // tick resets the count (a transient EINTR-ish blip is forgiven).
-        consec : i64 = 0;
-        while !self.stopping.load(.acquire) and consec < LOOP_FAULT_LIMIT {
-            te := false;
-            // `stop` wakes the task of the loop in fiber mode.
-            self.tick(if self.cfg.fibers then null else 1000) catch { te = true; };
-            if !te { consec = 0; continue; }
-            consec += 1;
-            sh.emit(EventKind.LISTEN_ERROR, -1, consec);
-            if consec < LOOP_FAULT_LIMIT {
-                context.io.sleep(io.ms(consec * 10)) catch {};
+        if core := evm.evented.activeCore() {
+            if sh.attachWorker(core) {
+                self.startShards(core);
+                sh.serveWorker(core);
+                self.awaitShards();
+                return;
             }
         }
-        loopDead := consec >= LOOP_FAULT_LIMIT;
-        // Quiesce + bounded drain. With a dead loop the drain's ticks would
-        // fail identically — skip straight to the force-close.
-        sh.beginStop();
-        if !loopDead {
-            drainDeadline := event.deadlineIn(self.cfg.shutdownTimeoutMs);
-            while sh.inFlight() > 0 and !event.expired(drainDeadline) {
-                self.tick(50) catch {};
-            }
-        }
-        // Force-close anything still in flight at the deadline.
-        i : i64 = 0;
-        while i < self.cfg.maxConn {
-            if sh.conns[i].state != CONN_FREE { sh.connClose(i); }
-            i += 1;
-        }
-        // No handler task outlives `run`: the cancel ends the waits of the
-        // tasks that remain, and returns once each returned.
-        if self.ps == null { sh.fiberTasks.cancel(); }
-        return;
-    }
-
-    // The quiesce of `stop`, and the connections that a drain waits on, for
-    // a server that `tick` drives.
-    beginStop :: (self: *Server) {
-        self.shard.srv = self;
-        self.shard.beginStop();
-    }
-
-    inFlight :: (self: *Server) -> i64 {
-        self.shard.srv = self;
-        return self.shard.inFlight();
+        self.runTasks();
     }
 
     // Binds a listener of the port for each other worker of `core` and runs a
@@ -2462,111 +1738,14 @@ Server :: struct {
         tc.h2 = null;
         self.taskMu.unlock();
     }
-
-    // ── the tick: one bounded loop iteration ─────────────────────────
-    //
-    // Waits at most `maxWaitMs` (sooner when a connection deadline is
-    // nearer, with no bound where it is null, and not at all where it is
-    // negative), services every ready fd, then evicts expired connections.
-    tick :: (self: *Server, maxWaitMs: ?i64) -> !HttpErr {
-        sh := self.shard;
-        sh.srv = self;
-        // The first tick of the deadline wheel bounds the wait. A slot
-        // whose deadline moved later only wakes the loop early.
-        waitMs := maxWaitMs;
-        if w := waitMs {
-            if w < 0 { waitMs = 0; }
-        }
-        if at := sh.wheelFirst() {
-            left := event.remainingMs(at);
-            if w := waitMs {
-                if left < w { waitMs = left; }
-            } else {
-                waitMs = left;
-            }
-        }
-        noWait := false;
-        if w := waitMs { noWait = w == 0; }
-        // In fiber mode the loop's task parks on the descriptor of the loop,
-        // so that the handler tasks run while it waits. A handler task that
-        // ends wakes it, and so does `stop`. A `stopping` that the quiesce
-        // did not see yet ends the wait at once, so that `run` sees it.
-        if self.cfg.fibers and !noWait {
-            seen := @atomicLoad(u32, *sh.loopWord, .acquire);
-            if sh.fiberDoneN == 0 and sh.h2EndedN == 0 and (!self.stopping.load(.acquire) or sh.stopBegun) {
-                deadline : ?i64 = null;
-                if w := waitMs {
-                    if w > 0 { deadline = time.monoNs() + w * 1000000; }
-                }
-                self.loop.flush() catch { raise .Loop; };
-                // A cancel of the task of the loop stops the server.
-                _, we := io.awaitReadyOrWake(self.loop.fd(), .{ read = true }, *sh.loopWord, seen, deadline);
-                if we { self.stopping.store(true, .release); }
-            }
-            waitMs = 0;
-        }
-
-        evs : [64]event.Event = ---;
-        n, werr := self.loop.wait(.{ ptr = *evs[0], len = 64 }, waitMs ?? -1);
-        if werr { raise .Loop; }
-
-        k : i64 = 0;
-        while k < n {
-            ev := evs[k];
-            k += 1;
-            if ev.udata == LISTENER_UDATA {
-                sh.acceptReady();
-                continue;
-            }
-            if ev.user or ev.udata == WAKE_UDATA {
-                sh.drainCompletions();
-                sh.resumeBodyPumps();     // a worker drained a stalled channel
-                sh.resumeStreamPumps();   // a worker fed a hungry channel
-                continue;
-            }
-            slot := ev.udata;
-            if sh.conns[slot].fd != ev.fd { continue; }   // stale event for a recycled slot
-            sh.dispatchReady(slot, ev.readable, ev.writable, ev.eof);
-        }
-
-        // Deadline eviction — after I/O, so a request that just arrived
-        // under the wire is served, not evicted. The due slots of the
-        // deadline wheel are checked, not every slot; the conn's CURRENT
-        // relevant deadline decides, never the tick it was filed at.
-        sh.sweepDeadlines();
-        // run every fiber made ready this tick (dispatch spawns,
-        // body-pump wakes, eviction faults), then attach the responses
-        // the fibers completed — on THIS stack, never a fiber's. LOOP
-        // until quiescent: finalize's write→serve path dispatches the
-        // NEXT pipelined request's fiber, which must run THIS tick, not
-        // after the next wait() . Bounded: each pass
-        // consumes already-buffered requests; no new bytes arrive here.
-        if self.cfg.fibers {
-            while true {
-                sh.fiberSpawned = false;
-                io.yield();
-                sh.finalizeFibers();
-                sh.finalizeH2();
-                if !sh.fiberSpawned { break; }
-            }
-        }
-        return;
-    }
 }
 
-// The part of a server that one worker loop runs: a listener, a slot table,
-// a deadline wheel, the request arenas and the counters. Only the task and
-// the handlers of its worker touch a shard, except `loopWord`, which
-// `Server.stop` and the handler tasks wake, and the counters, which
-// `Server.stats` reads. The gaps keep the fields of a
-// shard off the cache lines of the memory beside it.
 WorkerServer :: struct {
     gap0: [park.LINE]u8 = ---;
     srv: *Server = null;
     lfd: i32 = -1;
     // The core of the worker loop that watches the descriptors while the
-    // shard runs on one of its workers, or null where `Server.tick` drives
-    // the shard.
+    // shard runs on one of its workers. `attachWorker` sets it.
     core: ?*evm.evented.Core = null;
     lop: ConnOp = .{};
     lopWatching: bool = false;
@@ -2618,13 +1797,9 @@ WorkerServer :: struct {
     // through Conn.nextFree; freeSlot pops, connClose pushes — O(1)
     // both ways, no per-accept scan.
     freeHead: i64 = -1;
-    // how many CONN_WRITING streams are paused on an empty worker-fed
-    // channel (Conn.streamWaiting). Gates resumeStreamPumps' scan.
+    // how many CONN_WRITING streams wait for the next turn of the loop
+    // (Conn.streamWaiting). Gates resumeStreamPumps' scan.
     streamWaitingN: i64 = 0;
-    // how many CONN_BODY slots have their read watch parked on a full
-    // body channel. Gates resumeBodyPumps' slot scan so the wake path
-    // stays O(1) when nothing is parked (the common case).
-    bodyParkedN: i64 = 0;
     // how many fibers have completed (serialized, awaiting attach).
     // Gates finalizeFibers after each drive.
     fiberDoneN: i64 = 0;
@@ -2632,18 +1807,10 @@ WorkerServer :: struct {
     doneHead: ?i64 = null;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
-    // The handler tasks of fiber mode, and the word that a task that ends
-    // wakes the loop on.
+    // The `FiberJob` tasks and the HTTP/2 connections, and the word that a
+    // task that ends wakes the loop on.
     fiberTasks: io.Group = .{};
     loopWord: u32 = 0;
-    // set by both fiber spawn sites. finalizeFibers can
-    // DISPATCH a new fiber (writeMore → serveBuffered → tryServeOne on
-    // pipelined bytes) after this tick's drive already ran — without the
-    // re-drive loop in tick, that fiber would sleep out the next tick's
-    // whole wait (no fd event exists for already-buffered bytes and no
-    // completion wake exists in fiber mode), stalling the pipelined
-    // response for the length of that wait.
-    fiberSpawned: bool = false;
     // The bucket heads of the deadline wheel (WHEEL_DUE + 1 of them), from
     // ownAlloc.
     wheelHeads: [*]?i64 = null;
@@ -2794,19 +1961,16 @@ WorkerServer :: struct {
         self.armSlot(slot, c.deadline);
     }
 
-    // `event.deadlineIn(ms)`, from the tick of the worker under a worker
-    // loop.
+    // `event.deadlineIn(ms)`, from the tick of the worker.
     deadlineIn :: (self: *WorkerServer, ms: i64) -> i64 {
-        if self.core != null {
-            if t := evm.evented.tickNs() { return t / 1000000 + ms; }
-        }
+        if t := evm.evented.tickNs() { return t / 1000000 + ms; }
         return event.deadlineIn(ms);
     }
 
     // The deadline the sweep must enforce for the conn's CURRENT state
-    // (0 = none): a pool-handled conn is bounded by its handler deadline
-    // only (the delivery deadline is suspended while the worker owns the
-    // request); every other active state is bounded by c.deadline.
+    // (0 = none): a conn whose handler parked is bounded by its handler
+    // deadline only (the delivery deadline is suspended while the handler
+    // runs); every other active state is bounded by c.deadline.
     relevantDeadline :: (self: *WorkerServer, slot: i64) -> i64 {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return 0; }
@@ -2816,9 +1980,8 @@ WorkerServer :: struct {
         return c.deadline;
     }
 
-    // the cached response-Date value (IMF-fixdate), rebuilt at most
-    // once per wall-clock second. LOOP-THREAD ONLY, like the counters —
-    // pool workers never read it (runHandlerJob stamps its own date).
+    // the cached response-Date value (IMF-fixdate) off the clock of a
+    // worker, rebuilt at most once per wall-clock second.
     // Sentinel is far outside any clock value: -1 would collide with a
     // wall clock set to 1969-12-31 23:59:59 and serve the zeroed buffer.
     dateSecs: i64 = -(1 << 62);
@@ -2830,9 +1993,7 @@ WorkerServer :: struct {
     // second-change gives the RFC's "generated as close to the response as
     // practical" with one clock read per response.
     dateNow :: (self: *WorkerServer) -> string {
-        if self.core != null {
-            if d := evm.evented.imfDate() { return d; }
-        }
+        if d := evm.evented.imfDate() { return d; }
         now := time.nowSecs();
         if now != self.dateSecs {
             self.dateSecs = now;
@@ -2848,110 +2009,88 @@ WorkerServer :: struct {
         if h != null { h(self.srv.cfg.onEventCtx, ev, slot, detail); }
     }
 
-    // ── slot management ──────────────────────────────────────────────
-
-    // pop the free-list head — O(1), no scan. -1 = at maxConn.
     // ── readiness interest of a connection ──────────────────────────
 
-    // Under a worker loop the read watch stays on from the first `readOn`
-    // until `readDrop`. `readOff` pauses the read events, and `readOn` runs
+    // The read watch stays on from the first `readOn` until `readDrop`. `readOff` pauses the read events, and `readOn` runs
     // the read step again where bytes arrived during the pause: an
     // edge-triggered watch reports no bytes that arrived before.
     readOn :: (self: *WorkerServer, slot: i64) -> !event.Error {
         c: *Conn = *self.conns[slot];
-        if core := self.core {
-            if !c.watching {
-                c.rop.srv = self;
-                c.rop.slot = slot;
-                c.readPaused = false;
-                c.readPending = false;
-                inline if @host.os == .linux {
-                    if self.srv.cfg.tls == null {
-                        if br := evm.evented.workerBufRing(core, recvBufCount(self.srv.cfg.maxConn), RECV_BUF_SIZE) {
-                            c.rop.op.handler = onConnRecv;
-                            if !evm.evented.recvMulti(core, c.fd, br, *c.rop.op) { raise .Register; }
-                            c.recvRing = true;
-                            c.recvLive = true;
-                            c.watching = true;
-                            return;
-                        }
+        core := self.core?!;
+        if !c.watching {
+            c.rop.srv = self;
+            c.rop.slot = slot;
+            c.readPaused = false;
+            c.readPending = false;
+            inline if @host.os == .linux {
+                if self.srv.cfg.tls == null {
+                    if br := evm.evented.workerBufRing(core, recvBufCount(self.srv.cfg.maxConn), RECV_BUF_SIZE) {
+                        c.rop.op.handler = onConnRecv;
+                        if !evm.evented.recvMulti(core, c.fd, br, *c.rop.op) { raise .Register; }
+                        c.recvRing = true;
+                        c.recvLive = true;
+                        c.watching = true;
+                        return;
                     }
                 }
-                c.rop.op.handler = onConnRead;
-                if !evm.evented.watchReady(core, c.fd, *c.rop.op) { raise .Register; }
-                c.watching = true;
-                return;
             }
-            c.readPaused = false;
-            if c.recvRing { self.recvRestart(slot); }
-            if c.readPending { self.scheduleRedrive(slot); }
+            c.rop.op.handler = onConnRead;
+            if !evm.evented.watchReady(core, c.fd, *c.rop.op) { raise .Register; }
+            c.watching = true;
             return;
         }
-        try self.srv.loop.addRead(c.fd, slot);
+        c.readPaused = false;
+        if c.recvRing { self.recvRestart(slot); }
+        if c.readPending { self.scheduleRedrive(slot); }
     }
 
     readOff :: (self: *WorkerServer, slot: i64) {
-        if self.core != null {
-            self.conns[slot].readPaused = true;
-            return;
-        }
-        self.srv.loop.delRead(self.conns[slot].fd);
+        self.conns[slot].readPaused = true;
     }
 
     // Ends the read interest of the connection in `slot` for good: its
-    // descriptor closes or goes to another owner. Under a worker loop this
-    // ends the write watch too.
+    // descriptor closes or goes to another owner. This ends the write watch
+    // too.
     readDrop :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        if core := self.core {
-            self.writeCancel(slot);
-            if c.watching {
-                c.watching = false;
-                if c.recvRing {
-                    inline if @host.os == .linux {
-                        if c.recvLive and !c.recvStopped { _ = evm.evented.cancelMulti(core, *c.rop.op); }
-                    }
-                    c.recvStopped = true;
-                    c.rdLive = c.recvLive;
-                } else {
-                    c.rdLive = evm.evented.unwatchReady(core, c.fd, *c.rop.op);
+        core := self.core?!;
+        self.writeCancel(slot);
+        if c.watching {
+            c.watching = false;
+            if c.recvRing {
+                inline if @host.os == .linux {
+                    if c.recvLive and !c.recvStopped { _ = evm.evented.cancelMulti(core, *c.rop.op); }
                 }
+                c.recvStopped = true;
+                c.rdLive = c.recvLive;
+            } else {
+                c.rdLive = evm.evented.unwatchReady(core, c.fd, *c.rop.op);
             }
-            c.readPaused = true;
-            c.readPending = false;
-            return;
         }
-        self.srv.loop.delRead(c.fd);
+        c.readPaused = true;
+        c.readPending = false;
     }
 
-    // Under a worker loop the write watch gives one event. While the
-    // server keeps `writeArmed`, the handler of that event arms it again.
-    // An armed watch, or the cancel of one whose event follows, takes no
-    // second arm: the handler of its event arms it.
+    // The write watch gives one event. While the server keeps
+    // `writeArmed`, the handler of that event arms it again. An armed
+    // watch, or the cancel of one whose event follows, takes no second arm:
+    // the handler of its event arms it.
     writeOn :: (self: *WorkerServer, slot: i64) -> !event.Error {
         c: *Conn = *self.conns[slot];
-        if core := self.core {
-            if c.writeInFlight { return; }
-            c.wop.srv = self;
-            c.wop.slot = slot;
-            c.wop.op.handler = onConnWrite;
-            if !evm.evented.watchWriteOnce(core, c.fd, *c.wop.op) { raise .Register; }
-            c.writeInFlight = true;
-            return;
-        }
-        try self.srv.loop.addWrite(c.fd, slot);
+        if c.writeInFlight { return; }
+        c.wop.srv = self;
+        c.wop.slot = slot;
+        c.wop.op.handler = onConnWrite;
+        if !evm.evented.watchWriteOnce(self.core?!, c.fd, *c.wop.op) { raise .Register; }
+        c.writeInFlight = true;
     }
 
     writeOff :: (self: *WorkerServer, slot: i64) {
-        if self.core != null {
-            self.writeCancel(slot);
-            return;
-        }
-        self.srv.loop.delWrite(self.conns[slot].fd);
+        self.writeCancel(slot);
     }
 
-    // Ends the write watch of the connection in `slot` under a worker loop.
-    // A watch whose cancel is sent takes no second cancel.
+    // Ends the write watch of the connection in `slot`. A watch whose cancel
+    // is sent takes no second cancel.
     writeCancel :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
         if !c.writeInFlight or c.writeCanceling { return; }
@@ -2960,11 +2099,7 @@ WorkerServer :: struct {
     }
 
     wakeLoop :: (self: *WorkerServer) {
-        if self.core != null {
-            io.wakeWord(*self.loopWord);
-            return;
-        }
-        self.srv.loop.wake();
+        io.wakeWord(*self.loopWord);
     }
 
     connReadReady :: (self: *WorkerServer, slot: i64, res: i32, flags: u32) {
@@ -3342,14 +2477,6 @@ WorkerServer :: struct {
             conn.tls.close();
             conn.tls = null;
         }
-        // a live body channel must never strand a blocked reader —
-        // fault it (the worker's readBody returns -1; its completion will
-        // fail the gen check and be discarded) and drop the conn's ref.
-        if conn.bchan != null {
-            conn.bchan.finish(true);
-            conn.bchan.release();
-            conn.bchan = null;
-        }
         // A detached handler that reads its body gets -1 from the read once
         // the gen below changes, and a cancel ends its other waits.
         if f := conn.inlineFiber {
@@ -3358,10 +2485,9 @@ WorkerServer :: struct {
                 if f != evm.evented.currentFiber(self.core?!) { self.core?!.requestCancel(f); }
             }
         }
-        // wake the conn's fiber so it observes the fault and unwinds
-        // (its completion then fails the gen check and is skipped; the
-        // runner reaps it at the next drive). A pending fiber completion
-        // for THIS conn is moot — drop the mark.
+        // wake the job of the conn so that it observes the close and
+        // unwinds (its completion then fails the gen check and is skipped).
+        // A pending completion for THIS conn is moot — drop the mark.
         if conn.fiberOn {
             io.wakeWord(*conn.fiberWord);
             conn.fiberOn = false;
@@ -3371,20 +2497,9 @@ WorkerServer :: struct {
             self.fiberDoneN -= 1;
         }
         conn.fiberEarly = false;
-        if conn.bodyParked {
-            conn.bodyParked = false;
-            self.bodyParkedN -= 1;
-        }
         conn.bodyMode = 0;
         conn.bodyRemaining = 0;
         conn.bchState = 0;
-        // same for a worker-fed response stream — abort unblocks a
-        // feeder mid-feedAll; drop the conn's ref.
-        if conn.ochan != null {
-            conn.ochan.abort();
-            conn.ochan.release();
-            conn.ochan = null;
-        }
         if conn.encodedProducer != null {
             destroyEncodedProducer(conn.encodedProducer, self.srv.ownAlloc);
             conn.encodedProducer = null;
@@ -3399,7 +2514,6 @@ WorkerServer :: struct {
         if conn.fd >= 0 {
             if conn.state != CONN_H2 {
                 self.readDrop(slot);
-                if conn.writeArmed and self.core == null { self.writeOff(slot); }
             }
             // A watch whose last event follows holds the file on io_uring:
             // the descriptor closes at that event.
@@ -3478,17 +2592,15 @@ WorkerServer :: struct {
     dispatchReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool, eof: bool) {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return; }
-        if c.state == CONN_HANDLING {               // buffer frozen until the worker finishes
+        if c.state == CONN_HANDLING {               // buffer frozen until the handler returns
             if writable and c.outDrain { self.drainWaiting(slot); }
             return;
         }
         if c.state == CONN_BODY {                   // streaming body inbound
             // a writable can also mean "retry the blocked TLS
-            // read" — the pump's read cross-armed the write watch.
-            if readable or eof or (writable and c.tlsRdWantWrite) {
-                if c.bchan == null { io.wakeWord(*c.fiberWord); }
-                else { self.bodyReady(slot); }
-            }
+            // read" — the pump's read cross-armed the write watch. The
+            // handler reads the body: the event wakes it.
+            if readable or eof or (writable and c.tlsRdWantWrite) { io.wakeWord(*c.fiberWord); }
             return;
         }
         if c.state == CONN_TLS_HANDSHAKE {          // drive the handshake on either readiness
@@ -3506,9 +2618,8 @@ WorkerServer :: struct {
             // recycle, dispatch → CONN_BODY/CONN_HANDLING, linger) —
             // re-routing the remaining bits against the ORIGINAL state
             // ladder would misdeliver them. Stop here: a writable that
-            // the slot still needs comes again (the loop of `tick` is
-            // level-triggered, and a worker loop arms the write watch again
-            // while `writeArmed`).
+            // the slot still needs comes again (the loop arms the write
+            // watch again while `writeArmed`).
             self.readMore(slot);
             return;
         }
@@ -3539,10 +2650,7 @@ WorkerServer :: struct {
     startH2 :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
         self.readDrop(slot);
-        if c.writeArmed {
-            if self.core == null { self.writeOff(slot); }
-            c.writeArmed = false;
-        }
+        c.writeArmed = false;
         c.state = CONN_H2;
         c.deadline = 0;
         self.wheelUnlink(slot);
@@ -3586,13 +2694,10 @@ WorkerServer :: struct {
         push .{ allocator = self.srv.ownAlloc } {
             self.fiberTasks.async(||_{ h2 } { h2ServeConn(h2); });
         }
-        self.fiberSpawned = true;
     }
 
-    // attach every fiber-completed response — the bookkeeping
-    // drainCompletions does for pool completions, minus the queue (the
-    // fiber tail already serialized into the conn's wbuf same-thread).
-    // Gated on the counter; runs right after each drive.
+    // attach every response of a `FiberJob` (the job already serialized
+    // it into the conn's wbuf on this worker). Runs right after each drive.
     finalizeFibers :: (self: *WorkerServer) {
         if self.doneHead == null { return; }
         while i := self.doneHead {
@@ -3604,10 +2709,6 @@ WorkerServer :: struct {
             c.fiberDone = false;
             self.fiberDoneN -= 1;
             c.fiberOn = false;
-            if c.bchan != null {   // the conn's channel ref (streamed dispatch)
-                c.bchan.release();
-                c.bchan = null;
-            }
             early := c.fiberEarly;
             c.fiberEarly = false;
             if !early {
@@ -3651,13 +2752,10 @@ WorkerServer :: struct {
             }
             st := c.state;
             failedBody := st == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null;
-            // Handler-deadline enforcement (pool mode, and an inline handler
-            // that parked on the reactor fiber — an inline handler that runs
-            // can't be preempted). The worker is
-            // still running (no safe pthread_cancel), so reply 504 and free
-            // the slot. connClose bumps c.gen, so the worker's eventual
-            // completion fails the gen check in drainCompletions and is
-            // discarded + freed — never a double-response or double-free.
+            // Handler-deadline enforcement for an inline handler that parked
+            // on the reactor fiber (an inline handler that runs can't be
+            // preempted): reply 504, cancel the fiber of the handler, and
+            // close after the 504.
             if st == CONN_HANDLING or failedBody {
                 countAdd(*self.stTimeouts, 1);
                 countAdd(*self.st5xx, 1);
@@ -3670,11 +2768,7 @@ WorkerServer :: struct {
                     c.gen += 1;
                     self.core?!.requestCancel(f);
                 }
-                // The worker owns its own COPY of the request bytes (see
-                // HandlerJob), so freeing/reusing this slot and its read
-                // buffer is safe even while the worker still runs: it writes
-                // only into its job-arena + serialized completion, never the
-                // conn slot. Discard any pipelined bytes; serialize the 504.
+                // Discard any pipelined bytes; serialize the 504.
                 resp : Response = .{ status = 504, body = reasonFor(504) };
                 c.readLen = 0;
                 c.resetParse();
@@ -3687,13 +2781,8 @@ WorkerServer :: struct {
                     self.serializeResponse(slot, *resp, false, c.headReq, .identity);
                 }
                 toArena.deinit();
-                // Leave CONN_HANDLING: any completion the worker queues after
-                // this point sees state != CONN_HANDLING (CONN_WRITING here)
-                // OR, once writeMore closes the slot, a bumped gen — either
-                // way drainCompletions discards + frees it. The read watch
-                // stays PARKED (0.2): this 504 always closes after the write
-                // (keep=false), and re-arming would resume the level-
-                // triggered spin on whatever the client is still flooding.
+                // Leave CONN_HANDLING. The read watch stays paused: this 504
+                // always closes after the write (keep=false).
                 // Refresh the delivery deadline for the 504 itself — the
                 // request deadline is typically long expired by now and the
                 // next sweep would kill the 504 before it drains.
@@ -3731,25 +2820,22 @@ WorkerServer :: struct {
     // connection arrives, then close every IDLE connection immediately
     // (CONN_KEEPALIVE between requests, or CONN_READING that hasn't
     // buffered a single byte). In-flight work (a partial request, a
-    // pending write, a pooled handler) is left to drain.
+    // pending write, a handler on a fiber) is left to drain.
     beginStop :: (self: *WorkerServer) {
         if self.stopBegun { return; }
         self.stopBegun = true;
         if !self.lfdRemoved and self.lfd >= 0 {
-            if core := self.core {
-                if self.lopWatching {
-                    self.lopWatching = false;
-                    if self.lopMulti {
-                        inline if @host.os == .linux {
-                            self.lopLive = self.acceptRetryAt == null and evm.evented.cancelMulti(core, *self.lop.op);
-                        }
-                        self.acceptRetryAt = null;
-                    } else {
-                        self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
+            core := self.core?!;
+            if self.lopWatching {
+                self.lopWatching = false;
+                if self.lopMulti {
+                    inline if @host.os == .linux {
+                        self.lopLive = self.acceptRetryAt == null and evm.evented.cancelMulti(core, *self.lop.op);
                     }
+                    self.acceptRetryAt = null;
+                } else {
+                    self.lopLive = evm.evented.unwatchReady(core, self.lfd, *self.lop.op);
                 }
-            } else {
-                self.srv.loop.delRead(self.lfd);
             }
             if self.lopLive { self.lfdClose = self.lfd; }
             else { c.close(self.lfd); }
@@ -3772,8 +2858,7 @@ WorkerServer :: struct {
     }
 
     // Count connections still doing work the drain must wait on: a
-    // partially-read request, an in-progress write, or a pooled handler.
-    // Pending pool completions also count (they still owe a response).
+    // partially-read request, an in-progress write, or a handler on a fiber.
     inFlight :: (self: *WorkerServer) -> i64 {
         n : i64 = 0;
         i : i64 = 0;
@@ -3783,11 +2868,6 @@ WorkerServer :: struct {
             if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
             i += 1;
-        }
-        if self.srv.ps != null {
-            self.srv.ps.mu.lock();
-            n += self.srv.ps.doneLen;
-            self.srv.ps.mu.unlock();
         }
         return n;
     }
@@ -3872,19 +2952,16 @@ WorkerServer :: struct {
             if self.conns[i].state != CONN_FREE { self.connClose(i); }
             i += 1;
         }
-        // The closes above faulted each body channel and woke each task
-        // parked on one: a woken read returns -1, the handler unwinds, and
-        // the gen check skips the moot response. The cancel ends the waits
-        // of the tasks through `context.io`, and returns once each task
-        // returned.
-        if self.srv.ps == null {
-            self.fiberTasks.cancel();
-            self.fiberDoneN = 0;
-            while slot := self.doneHead {
-                self.doneHead = self.conns[slot].doneNext;
-                self.conns[slot].doneNext = null;
-                self.conns[slot].doneListed = false;
-            }
+        // The closes above woke each task parked on a body read: a woken
+        // read returns -1, the handler unwinds, and the gen check skips the
+        // moot response. The cancel ends the waits of the tasks through
+        // `context.io`, and returns once each task returned.
+        self.fiberTasks.cancel();
+        self.fiberDoneN = 0;
+        while slot := self.doneHead {
+            self.doneHead = self.conns[slot].doneNext;
+            self.conns[slot].doneNext = null;
+            self.conns[slot].doneListed = false;
         }
         oa := self.srv.ownAlloc;
         i = 0;
@@ -3961,7 +3038,6 @@ WorkerServer :: struct {
             }
         }
         self.sweepDeadlines();
-        self.resumeBodyPumps();
         self.resumeStreamPumps();
         self.finalizeFibers();
         self.finalizeH2();
@@ -4096,7 +3172,7 @@ WorkerServer :: struct {
     // on the (always-armed) read watch; WantWrite arms the write watch; Done
     // transitions to CONN_READING and drains any app-data mbedTLS already
     // buffered; Closed/Fatal drops the connection. The request deadline (set at
-    // accept) bounds a stalled handshake — the tick eviction loop closes it.
+    // accept) bounds a stalled handshake — the deadline sweep closes it.
     driveHandshake :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
         step := c.tls.handshake();
@@ -4123,13 +3199,11 @@ WorkerServer :: struct {
             return;
         }
         if step == TlsStep.Done {
-            if self.srv.cfg.fibers {
-                if proto := c.tls.alpn() {
-                    if proto == "h2" {
-                        c.readLen = 0;
-                        self.startH2(slot);
-                        return;
-                    }
+            if proto := c.tls.alpn() {
+                if proto == "h2" {
+                    c.readLen = 0;
+                    self.startH2(slot);
+                    return;
                 }
             }
             c.state = CONN_READING;
@@ -4145,44 +3219,25 @@ WorkerServer :: struct {
 
     // ── streaming request-body pump (CONN_BODY) ────────────────
 
-    // Park the conn's read watch: the body channel is full and the worker
-    // hasn't drained it yet. feed() already marked the channel `stalled`
-    // in the same critical section as the shortfall, so the worker's next
-    // draining read wakes the loop → resumeBodyPumps.
-    bodyPark :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
-        if c.bodyParked { return; }
-        self.readOff(slot);
-        c.bodyParked = true;
-        self.bodyParkedN += 1;
-    }
-
-    // End-of-body: signal the channel, park the read watch for the
-    // CONN_HANDLING stretch (0.2 — pipelined bytes would level-trigger-spin
-    // the loop while the worker runs), and arm the handler deadline — the
-    // handler's budget starts at BODY-COMPLETE (the upload itself was
-    // bounded by the stall-refreshed delivery deadline, never in total).
+    // End-of-body: pause the read watch for the CONN_HANDLING stretch, and
+    // arm the handler deadline — the handler's budget starts at
+    // BODY-COMPLETE (the upload itself was bounded by the stall-refreshed
+    // delivery deadline, never in total).
     bodyEof :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        if c.bchan != null { c.bchan.finish(false); }
         // a fiber parked in readBody is woken by state changes too
         // (this eof may arrive with no byte progress this pump — e.g. the
         // trailer's final CRLF alone).
         if c.fiberOn { io.wakeWord(*c.fiberWord); }
         c.bodyMode = 0;
-        if c.bodyParked {
-            c.bodyParked = false;
-            self.bodyParkedN -= 1;
-        } else {
-            self.readOff(slot);
-        }
+        self.readOff(slot);
         c.state = CONN_HANDLING;
         // Reading just parked for the handler stretch —
         // drop any unresolved cross-direction want + cross-armed watch.
         self.tlsWantDrop(slot);
-        // A pool job, and a handler that parked on the reactor path, get a
-        // handler deadline. A handler task of the fiber mode has none.
-        if self.srv.cfg.handlerTimeoutMs > 0 and (self.srv.ps != null or c.inlineFiber != null) {
+        // A handler that parked on the reactor path gets a handler deadline.
+        // A `FiberJob` has none.
+        if self.srv.cfg.handlerTimeoutMs > 0 and c.inlineFiber != null {
             c.handlerDeadline = self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
             self.armSlot(slot, c.handlerDeadline);
         } else {
@@ -4192,21 +3247,15 @@ WorkerServer :: struct {
     }
 
     // Abort a streaming body mid-flight (bad framing / oversized framing
-    // element / trailer flood). The worker still owes its completion, so
+    // element / trailer flood). The handler still owes its response, so
     // the slot STAYS CONN_BODY: reading stops, the buffered framing is
-    // discarded, the channel faults (a blocked reader wakes with -1) and
-    // the eventual response closes the connection (drainCompletions'
-    // early-response path). Surfaced as a 400-class parse error — note the
-    // wire status is whatever the handler responds (a second response
-    // cannot be spliced into an owed completion).
+    // discarded, a blocked reader wakes with -1, and the eventual response
+    // closes the connection (the early-response path). Surfaced as a
+    // 400-class parse error — note the wire status is whatever the handler
+    // responds (a second response cannot be spliced in).
     bodyAbort :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        if c.bodyParked {
-            c.bodyParked = false;
-            self.bodyParkedN -= 1;
-        } else {
-            self.readOff(slot);
-        }
+        self.readOff(slot);
         // Reading stops for good on this slot (it idles
         // for the owed completion) — a live cross-armed write watch would
         // spin the loop until it lands. Drop the wants.
@@ -4215,23 +3264,20 @@ WorkerServer :: struct {
         c.bodyMode = 0;
         c.closeAfter = true;
         c.lingerClose = true;   // the client is mid-upload: linger so the response lands
-        if c.bchan != null { c.bchan.finish(true); }
         if c.fiberOn { io.wakeWord(*c.fiberWord); }   // -1 to a parked reader
         countAdd(*self.st4xx, 1);
         self.emit(EventKind.PARSE_ERROR, slot, 400);
-        // Give the worker's response time to materialize — the delivery
+        // Give the handler's response time to materialize — the delivery
         // deadline may be mid-refresh-cycle from the aborted upload.
         self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
     }
 
-    // Decode the body framing buffered at the front of readBuf and push
-    // the decoded bytes into the slot's channel, or with no channel copy
-    // them to `dst` (at most `cap` bytes), consuming what it decodes
-    // (memmove compaction — the front of readBuf is ALWAYS body framing
-    // while CONN_BODY). Refreshes the delivery deadline on any progress
-    // (stall-based timeout). Parks the read watch when the channel is full
-    // with bytes still pending. On end-of-body: bodyEof (leftover bytes —
-    // the next pipelined request — stay buffered for the completion drain).
+    // Decode the body framing buffered at the front of readBuf and copy
+    // the decoded bytes to `dst` (at most `cap` bytes), consuming what it
+    // decodes (memmove compaction — the front of readBuf is ALWAYS body
+    // framing while CONN_BODY). Refreshes the delivery deadline on any
+    // progress (stall-based timeout). On end-of-body: bodyEof (leftover
+    // bytes — the next pipelined request — stay buffered).
     // Gives the count of bytes copied to `dst`.
     pumpBody :: (self: *WorkerServer, slot: i64, dst: [*]u8, cap: i64) -> i64 {
         conn: *Conn = *self.conns[slot];
@@ -4245,7 +3291,7 @@ WorkerServer :: struct {
                 took := bodyTake(conn, n, dst, cap, got);
                 if took > 0 {
                     progressed = true;
-                    got += if conn.bchan == null then took else 0;
+                    got += took;
                     rest := conn.readLen - took;
                     if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[took], rest); }
                     conn.readLen = rest;
@@ -4255,7 +3301,6 @@ WorkerServer :: struct {
                     self.bodyEof(slot);
                     break;
                 }
-                if took < n and conn.bchan != null { self.bodyPark(slot); }
                 break;   // pushed all buffered bytes; need more from the wire
             }
             // Chunked framing, one element per iteration.
@@ -4271,7 +3316,7 @@ WorkerServer :: struct {
                     if conn.readBuf[k] == '\r' { e = k; break; }
                     k += 1;
                 }
-                if e < 0 { break; }                 // no CR yet — need more (bodyReady grows/aborts at the cap)
+                if e < 0 { break; }                 // no CR yet — need more (the reader grows/aborts at the cap)
                 if e + 1 >= conn.readLen { break; }   // CR at the buffer edge — need the LF
                 if conn.readBuf[e + 1] != '\n' {
                     self.bodyAbort(slot);          // bare CR in the size line
@@ -4316,7 +3361,7 @@ WorkerServer :: struct {
                 took := bodyTake(conn, n, dst, cap, got);
                 if took > 0 {
                     progressed = true;
-                    got += if conn.bchan == null then took else 0;
+                    got += took;
                     rest := conn.readLen - took;
                     if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[took], rest); }
                     conn.readLen = rest;
@@ -4326,7 +3371,6 @@ WorkerServer :: struct {
                     conn.bchState = 2;   // the CRLF after the data
                     continue;
                 }
-                if took < n and conn.bchan != null { self.bodyPark(slot); }
                 break;
             }
             if conn.bchState == 2 {
@@ -4381,8 +3425,8 @@ WorkerServer :: struct {
         }
         if progressed and self.conns[slot].state == CONN_BODY {
             self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
-            // byte progress wakes the conn's fiber (a parked reader);
-            // the tick-end drive runs it. (The eof transition wakes inside
+            // byte progress wakes the conn's fiber (a parked reader).
+            // (The eof transition wakes inside
             // bodyEof — it can arrive with no byte progress.)
             if self.conns[slot].fiberOn {
                 io.wakeWord(*self.conns[slot].fiberWord);
@@ -4399,12 +3443,11 @@ WorkerServer :: struct {
     // end of the body, -1 where the connection closed or the framing is bad.
     // A read fault does not close the slot: `serveOnReactor` closes it once
     // the handler returns.
-    readBodyInline :: (self: *WorkerServer, ir: *InlineReq, dst: [*]u8, cap: i64) -> i64 {
+    readBodyInline :: (self: *WorkerServer, slot: i64, gen: i64, fault: *bool, dst: [*]u8, cap: i64) -> i64 {
         if cap <= 0 { return 0; }
-        slot := ir.slot;
         c: *Conn = *self.conns[slot];
         while true {
-            if c.gen != ir.gen { return -1; }
+            if c.gen != gen { return -1; }
             if c.state != CONN_BODY { return 0; }
             if c.bodyMode == 0 { return -1; }
             seen := @atomicLoad(u32, *c.fiberWord, .acquire);
@@ -4425,7 +3468,7 @@ WorkerServer :: struct {
                 continue;
             }
             if re {
-                ir.readFault = true;
+                fault.* = true;
                 self.readOff(slot);
                 self.tlsWantDrop(slot);
                 c.bodyMode = 0;
@@ -4459,73 +3502,10 @@ WorkerServer :: struct {
         }
     }
 
-    // Readiness on a CONN_BODY slot: pump what is buffered, then read more.
-    // Mirrors readMore's error contract (WouldBlock pauses; Closed/Fault
-    // drops the conn — connClose faults the channel so the blocked reader
-    // wakes) but never parses requests: the front of readBuf is body
-    // framing until end-of-body.
-    bodyReady :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
-        while true {
-            _ = self.pumpBody(slot, null, 0);
-            if c.state != CONN_BODY { return; }   // end-of-body → CONN_HANDLING
-            if c.bodyParked { return; }          // channel full — parked
-            if c.bodyMode == 0 { return; }       // aborted (bad framing)
-            if c.readLen == c.readCap {
-                // A framing ELEMENT (size line / trailer line) larger than
-                // the buffer: grow toward the cap, else the framing is
-                // abusive — abort. (Chunk DATA never requires growth — it
-                // streams out through the channel.)
-                if !self.growReadBuf(slot, 0) {
-                    self.bodyAbort(slot);
-                    return;
-                }
-            }
-            nq, re := self.connRead(slot, *c.readBuf[c.readLen], c.readCap - c.readLen);
-            if re == .WouldBlock { return; }
-            if re {
-                self.emit(EventKind.READ_FAULT, slot, 0);
-                self.connClose(slot);   // faults + releases the channel
-                return;
-            }
-            countAdd(*self.stBytesIn, nq);
-            c.readLen += nq;
-        }
-    }
-
-    // A worker drained a STALLED channel and woke the loop: resume every
-    // parked CONN_BODY slot — pump the framing still buffered, and re-arm
-    // the read watch if the pump wants more wire bytes. Gated on the
-    // parked counter so the slot scan costs nothing when nothing is parked.
-    resumeBodyPumps :: (self: *WorkerServer) {
-        if self.bodyParkedN == 0 { return; }
-        i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            c: *Conn = *self.conns[i];
-            if c.state == CONN_BODY and c.bodyParked {
-                c.bodyParked = false;
-                self.bodyParkedN -= 1;
-                _ = self.pumpBody(i, null, 0);
-                // Still streaming and not re-parked → hungry for wire bytes.
-                if c.state == CONN_BODY and !c.bodyParked and c.bodyMode != 0 {
-                    are := false;
-                    self.readOn(i) catch { are = true; };
-                    if are {
-                        self.emit(EventKind.READ_FAULT, i, 0);
-                        self.connClose(i);
-                    } else {
-                        self.bodyReady(i);   // level-triggered: catch bytes queued while parked
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-
-    // a worker fed a HUNGRY stream channel and woke the loop — resume
-    // every paused stream drain. writeMore re-arms the write watch on the
-    // first WouldBlock and re-flags streamWaiting if the channel runs dry
-    // again. Gated on the counter so the scan costs nothing normally.
+    // Resume every stream that waits for the next turn of the loop.
+    // writeMore arms the write watch again on the first WouldBlock, and sets
+    // streamWaiting again where the encoder is still pending. Gated on the
+    // counter so the scan costs nothing normally.
     resumeStreamPumps :: (self: *WorkerServer) {
         if self.streamWaitingN == 0 { return; }
         i : i64 = 0;
@@ -4594,7 +3574,7 @@ WorkerServer :: struct {
     //     sites guarded on the flag).
     //   write-want-read  → connWrite records the flag and DROPS the write
     //     watch if armed: a level-triggered writable with a read-direction
-    //     want would spin one futile retry per tick. The always-armed read
+    //     want would spin one futile retry per turn. The always-armed read
     //     watch delivers the retry; the ready loop routes it to writeMore.
     tlsRdWantClear :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
@@ -4791,8 +3771,8 @@ WorkerServer :: struct {
     // connection closes.
     serveToEnd :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        // The loop of `tick` gives the end of the stream again at each turn
-        // while the read watch stays.
+        // Reads pause while the response goes out: writeMore calls
+        // serveToEnd after the full send.
         if c.state == CONN_WRITING {
             self.readOff(slot);
             return;
@@ -4868,7 +3848,7 @@ WorkerServer :: struct {
         buf := string{ ptr = conn.readBuf, len = conn.readLen };
 
         // the cleartext preface of HTTP/2, on the first request.
-        if self.srv.cfg.fibers and conn.tls == null and conn.served == 0 {
+        if conn.tls == null and conn.served == 0 {
             n := if buf.len < H2_PREFACE.len then buf.len else H2_PREFACE.len;
             if n > 0 and buf[0 .. n] == H2_PREFACE[0 .. n] {
                 if n == H2_PREFACE.len { self.startH2(slot); }
@@ -4898,17 +3878,16 @@ WorkerServer :: struct {
 
         req : Request = .{};
         // does this request stream its body to the handler?
-        streaming := self.srv.cfg.streamRequestBody and (self.srv.ps != null or self.srv.cfg.fibers);
+        streaming := self.srv.cfg.streamRequestBody;
         hd := parseHead(WorkerServer, conn.readBuf, he, *self.srv.cfg, streaming, *req) catch |e| {
             self.respondErrorClose(slot, headStatus(e));
             return false;
         };
 
-        // ── STREAMED dispatch (pool mode, streamRequestBody) ──────
-        // A body-carrying request is handed to a worker at HEADERS-COMPLETE:
-        // the job copies ONLY the header region; req.body stays "" and the
-        // body flows through a bounded BodyChan as the loop decodes the
-        // framing (CONN_BODY). maxBody is NOT enforced — the reading
+        // ── STREAMED dispatch (streamRequestBody) ──────
+        // A body-carrying request goes to its handler at HEADERS-COMPLETE:
+        // req.body stays "" and the handler decodes the body through
+        // req.readBody (CONN_BODY). maxBody is NOT enforced — the reading
         // handler is the bound (see Config.streamRequestBody).
         if streaming and (hd.teCount > 0 or hd.clen > 0) {
             // The responses that wait in `wbuf` go out before the body of
@@ -4938,7 +3917,7 @@ WorkerServer :: struct {
             // On the reactor fiber the handler reads the body from the read
             // buffer of the slot. The header bytes go to the request arena
             // first: the body bytes take the front of the read buffer.
-            if self.core != null and self.srv.ps == null and onReactor() {
+            if onReactor() {
                 ra := self.takeArena() ?? {
                     self.respondErrorClose(slot, 503);
                     return false;
@@ -4974,51 +3953,15 @@ WorkerServer :: struct {
                 return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
             }
 
-            ch := mem.make(self.srv.ownAlloc, BodyChan{ alloc = self.srv.ownAlloc });
-            ch.mu.setup() catch {
-                self.srv.ownAlloc.deallocBytes(ch);
-                self.respondErrorClose(slot, 500);
-                return false;
-            };
-            ch.cv.setup() catch {
-                ch.mu.deinit();
-                self.srv.ownAlloc.deallocBytes(ch);
-                self.respondErrorClose(slot, 500);
-                return false;
-            };
-            ch.buf = mem.alloc(self.srv.ownAlloc, u8, BODY_CHAN_CAP).ptr;
-            ch.cap = BODY_CHAN_CAP;
-            // Copy AFTER init's unconditional addWake — wakeFd is live.
-            ch.lp = self.srv.loop;
-
-            // The job owns a copy of the HEADER region only (0.1 rules; the
-            // views are rebuilt over the copy exactly like the accumulate
-            // pool path, minus the body — the channel IS the body).
+            // Off the reactor fiber a `FiberJob` serves the request. It owns
+            // a copy of the header region, and its handler reads the body
+            // from the read buffer of the slot.
             hdrTotal := he + 4;
-            job : *HandlerJob = self.srv.ownAlloc.allocBytes(@sizeOf(HandlerJob) + hdrTotal).(*HandlerJob);
-            jb : [*]u8 = @reinterpret([*]u8, job);
-            raw : [*]u8 = *jb[@sizeOf(HandlerJob)];
-            c.memcpy(raw, conn.readBuf, hdrTotal);
-            jreq := req;
-            jreq.body = "";
-            jreq.method = string{ ptr = raw, len = req.method.len };
-            if !hd.pathStaticRoot { jreq.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
-            if hd.authLen > 0 { jreq.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
-            jreq.version = string{ ptr = *raw[hd.vs], len = req.version.len };
-            jreq.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
-            job.* = HandlerJob{
-                handler = self.srv.handler, appCtx = self.srv.ctx, ps = self.srv.ps,
-                alloc = self.srv.ownAlloc, req = jreq,
-                slot = slot, gen = conn.gen, keep = keep, consumed = 0,
-                serverName = self.srv.cfg.serverName,
-                compressResponses = self.srv.cfg.compressResponses,
-                compressMinSize = self.srv.cfg.compressMinSize,
-                compressLevel = self.srv.cfg.compressLevel,
-                chan = ch, srv = self,
+            job := self.newJob(slot, *req, *hd, he, hdrTotal, keep, true) ?? {
+                self.respondErrorClose(slot, 503);
+                return false;
             };
-
             conn.headReq = isHead;
-            conn.bchan = ch;
             if hd.teCount > 0 {
                 conn.bodyMode = 2;
                 conn.bchState = 0;
@@ -5029,41 +3972,16 @@ WorkerServer :: struct {
             }
             conn.state = CONN_BODY;
             // The DELIVERY deadline bounds body progress (stall-based —
-            // pumpBody refreshes it on every piece); the handler deadline
-            // is armed once the body completes (bodyEof).
+            // pumpBody refreshes it on every piece).
             conn.handlerDeadline = 0;
-
-            if self.srv.cfg.fibers {
-                // spawn the handler FIBER (enqueued ready — it first
-                // runs at this tick's drive). Its readBody suspends on an
-                // empty channel; the pump wakes it. Completion is the
-                // fiber tail + finalizeFibers.
-                conn.fiberOn = true;
-                self.fiberTasks.async(||_{ job } { runFiberJob(@reinterpret(usize, job)); });
-                self.fiberSpawned = true;   // tick re-drives until quiescent
-            } else if !self.srv.ps.pool.submit(runHandlerJob, @reinterpret(usize, job)) {
-                // Backlog full: shed 503 — undo the dispatch (the worker
-                // never saw the job; both channel refs die here).
-                self.srv.ownAlloc.deallocBytes(job);
-                conn.bchan = null;
-                conn.bodyMode = 0;
-                conn.state = CONN_READING;
-                ch.release();
-                ch.release();
-                self.respondErrorClose(slot, 503);
-                return false;
-            }
-
-            // Drop the consumed header region NOW — from here the front of
-            // readBuf is body framing (the job owns its own header copy).
+            conn.fiberOn = true;
+            self.fiberTasks.async(||_{ job } { runFiberJob(job); });
+            // From here the front of readBuf is body framing.
             rest := conn.readLen - hdrTotal;
             if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
             conn.readLen = rest;
             conn.resetParse();
             self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
-            // Pump whatever body framing already arrived with the headers
-            // (may complete the body immediately → CONN_HANDLING).
-            _ = self.pumpBody(slot, null, 0);
             return false;
         }
 
@@ -5138,7 +4056,7 @@ WorkerServer :: struct {
 
         // A request that runs off the reactor fiber goes after the responses
         // that wait in `wbuf`: the end of `serveBuffered` sends them first.
-        reactor := self.core != null and self.srv.ps == null and onReactor();
+        reactor := onReactor();
         if !reactor and self.waitingOut(slot) > 0 { return false; }
 
         // canonicalize the routable path (percent-decode + dot-segment
@@ -5164,142 +4082,61 @@ WorkerServer :: struct {
 
         // HEAD is decided by the PARSED method, before the handler
         // runs — a handler mutating req.method must not flip body
-        // suppression. The pool path stamps it on the slot too, so the
-        // handler-timeout sweep's 504 suppresses its body for a HEAD.
+        // suppression.
         isHead := asciiIeq(req.method, "head");
 
-        // Expose the per-request budget to the handler (advisory in
-        // inline mode, also loop-enforced in pool mode below).
+        // Expose the per-request budget to the handler (advisory; a
+        // handler that parks on the reactor fiber is also loop-enforced).
         req.deadlineMs = self.srv.cfg.handlerTimeoutMs;
 
-        // Pooled dispatch: freeze this connection (CONN_HANDLING — no
-        // reads, no eviction, no recycling, so the job's request views
-        // into the read buffer stay valid), hand the job to a worker,
-        // and return; the completion re-enters via drainCompletions.
-        // A full backlog sheds with 503 (httpz backpressure).
-        // fiber mode takes the SAME job-copy shape — the fiber's
-        // suspension points make the conn's readBuf just as unsafe to
-        // view as a worker's (the buffer stays frozen, but the copy keeps
-        // one ownership rule for all non-inline dispatch).
-        if !reactor and (self.srv.ps != null or self.srv.cfg.fibers or self.core != null) {
-            // 0.1: the job OWNS a copy of the raw request bytes. The worker
-            // must never read the conn's readBuf after dispatch — a handler
-            // timeout (sweepDeadlines) frees the slot mid-run, and a
-            // reusing connection rewrites or reallocs the buffer under the
-            // worker's views. One allocation carries the job header + the
-            // bytes tail; runHandlerJob frees them together. The request
-            // views are rebuilt over the copy from the parse offsets above
-            // (method at 0, path at hd.pathOff — inside the target, which for
-            // absolute-form is PAST ps — authority at hd.authOff, version at
-            // hd.vs, headers at hd.hdrStart, body — Content-Length or compacted
-            // chunked — at he + 4). A synthetic "/" path (empty-path
-            // absolute-form) is a static literal, valid on any thread — no
-            // rebuild.
-            job : *HandlerJob = self.srv.ownAlloc.allocBytes(@sizeOf(HandlerJob) + total).(*HandlerJob);
-            jb : [*]u8 = @reinterpret([*]u8, job);
-            raw : [*]u8 = *jb[@sizeOf(HandlerJob)];
-            c.memcpy(raw, conn.readBuf, total);
-            jreq := req;
-            jreq.method      = string{ ptr = raw, len = req.method.len };
-            if !hd.pathStaticRoot { jreq.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
-            if hd.authLen > 0 { jreq.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
-            jreq.version     = string{ ptr = *raw[hd.vs], len = req.version.len };
-            jreq.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
-            jreq.body        = string{ ptr = *raw[he + 4], len = req.body.len };
-            job.* = HandlerJob{
-                handler = self.srv.handler, appCtx = self.srv.ctx, ps = self.srv.ps,
-                alloc = self.srv.ownAlloc, req = jreq,
-                slot = slot, gen = conn.gen, keep = keep, consumed = total,
-                serverName = self.srv.cfg.serverName,
-                compressResponses = self.srv.cfg.compressResponses,
-                compressMinSize = self.srv.cfg.compressMinSize,
-                compressLevel = self.srv.cfg.compressLevel,
-                srv = self,
-            };
-            conn.state = CONN_HANDLING;
-            // Reading parks below — drop any unresolved
-            // cross-direction want with its cross-armed watch.
-            self.tlsWantDrop(slot);
-            conn.headReq = isHead;
-            if self.srv.ps == null {
-                // (cooperative): no hard handler deadline — the loop
-                // cannot preempt a fiber it is hosting (inline semantics;
-                // Request.deadlineMs stays the advisory budget).
-                conn.handlerDeadline = 0;
-                self.wheelUnlink(slot);
-                conn.fiberOn = true;
-                self.fiberTasks.async(||_{ job } { runFiberJob(@reinterpret(usize, job)); });
-                self.fiberSpawned = true;   // tick re-drives until quiescent
-            } else {
-                // Arm the handler deadline as the slot enters
-                // CONN_HANDLING. The tick sweep enforces it (504 + close)
-                // if the worker overruns. 0 disables (no timeout). Distinct
-                // from conn.deadline (delivery), which the sweep skips while
-                // CONN_HANDLING.
-                if self.srv.cfg.handlerTimeoutMs > 0 {
-                    conn.handlerDeadline = event.deadlineIn(self.srv.cfg.handlerTimeoutMs);
-                    self.armSlot(slot, conn.handlerDeadline);
-                } else {
-                    conn.handlerDeadline = 0;
-                }
-                if !self.srv.ps.pool.submit(runHandlerJob, @reinterpret(usize, job)) {
-                    self.srv.ownAlloc.deallocBytes(job);
-                    conn.state = CONN_READING;
-                    conn.handlerDeadline = 0;
-                    self.respondErrorClose(slot, 503);
-                    return false;
-                }
-            }
-            // 0.2: PARK the read watch while the worker holds the request.
-            // The loop ignores readiness on a CONN_HANDLING slot anyway, and
-            // both backends are level-triggered — pipelined bytes arriving
-            // mid-handler would otherwise make wait() return the same
-            // readable event instantly every tick (100% CPU for the whole
-            // handler runtime). drainCompletions re-arms on attach; the
-            // 504 sweep path deliberately does NOT (it always closes).
-            self.readOff(slot);
-            return false;
-        }
-
-        // Dispatch under a per-request arena: everything the handler
-        // (and serialization) allocates through the implicit context
-        // dies with the request — response bytes survive because
-        // serialize copies them into ownAlloc inside the push scope.
-        // Serialize while the request views are still valid (the body
-        // may reference the read buffer), THEN drop the served bytes —
-        // writeMore's pipelining check must see only the remainder —
-        // and only then start sending (memmove, overlap-safe).
-        // (The handler field must be loaded — `self.srv.handler(...)` would
-        // be parsed as a dot-call on a function named `handler`.)
         if reactor { return self.serveOnReactor(slot, *req, keep, isHead, total, false); }
-        h := self.srv.handler;
-        resp : Response = .{};
-        reqArena := mem.Arena.init(self.srv.ownAlloc, 65536);
-        push .{ allocator = reqArena } {
-            h(*req, *resp, self.srv.ctx);
-            if resp.upgrade != null {
-                self.stageSwitch(slot, *resp);
-            } else {
-                encoding := prepareContentEncoding(*req, *resp,
-                    self.srv.cfg.compressResponses, self.srv.cfg.compressMinSize,
-                    self.srv.cfg.compressLevel, context.allocator);
-                // HEAD runs the handler like GET; serialization suppresses
-                // the body bytes (and never drives a stream producer).
-                self.serializeResponse(slot, *resp, keep, isHead, encoding);
-            }
-        }
-        if up := resp.upgrade { conn.switched = Switch{ upgrade = up, arena = .task(reqArena) }; }
-        else { reqArena.deinit(); }
-        // A real request produced a response and begins sending: count it
-        // served (inline path, loop thread). The pooled path counts in
-        // drainCompletions instead — never inside the worker.
-        countAdd(*self.stRequests, 1);
-        rest := conn.readLen - total;
-        if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
-        conn.readLen = rest;
-        conn.resetParse();   // the next pipelined request now starts at 0
-        self.writeMore(slot, true);
-        return true;
+
+        // Off the reactor fiber a `FiberJob` serves the request: it owns a
+        // copy of the request bytes, and the connection waits in
+        // CONN_HANDLING (no reads, no eviction, no recycling) until
+        // `finalizeFibers` attaches the response.
+        job := self.newJob(slot, *req, *hd, he, total, keep, false) ?? {
+            self.respondErrorClose(slot, 503);
+            return false;
+        };
+        conn.state = CONN_HANDLING;
+        // Reading pauses below — drop any unresolved cross-direction want
+        // with its cross-armed watch.
+        self.tlsWantDrop(slot);
+        conn.headReq = isHead;
+        // (cooperative): no hard handler deadline — Request.deadlineMs stays
+        // the advisory budget.
+        conn.handlerDeadline = 0;
+        self.wheelUnlink(slot);
+        conn.fiberOn = true;
+        self.fiberTasks.async(||_{ job } { runFiberJob(job); });
+        self.readOff(slot);
+        return false;
+    }
+
+    // A `FiberJob` for the request of `slot`, with a copy of the first
+    // `copied` bytes of its read buffer, which the views of the request point
+    // into. A streamed request copies its head alone. Null where the
+    // allocator has no memory.
+    newJob :: (self: *WorkerServer, slot: i64, req: *Request, hd: *ReqHead, he: i64, copied: i64, keep: bool, streamed: bool) -> ?*FiberJob {
+        conn: *Conn = *self.conns[slot];
+        job : *FiberJob = self.srv.ownAlloc.allocBytes(@sizeOf(FiberJob) + copied).(*FiberJob);
+        if job == null { return null; }
+        jb : [*]u8 = @reinterpret([*]u8, job);
+        raw : [*]u8 = *jb[@sizeOf(FiberJob)];
+        c.memcpy(raw, conn.readBuf, copied);
+        jreq := req.*;
+        jreq.method = string{ ptr = raw, len = req.method.len };
+        if !hd.pathStaticRoot { jreq.path = string{ ptr = *raw[hd.pathOff], len = req.path.len }; }
+        if hd.authLen > 0 { jreq.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
+        jreq.version = string{ ptr = *raw[hd.vs], len = req.version.len };
+        jreq.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
+        jreq.body = if streamed then "" else string{ ptr = *raw[he + 4], len = req.body.len };
+        job.* = FiberJob{
+            srv = self, req = jreq, slot = slot, gen = conn.gen, keep = keep,
+            consumed = if streamed then 0 else copied, streamed = streamed,
+        };
+        return job;
     }
 
     // Runs the handler of the request in `slot` on the reactor fiber, with
@@ -5645,170 +4482,11 @@ WorkerServer :: struct {
         c.streaming = false;
     }
 
-    // Attach every queued pool completion to its connection: drop the
-    // served request bytes, take the response, start writing. A
-    // completion whose generation no longer matches (the conn was
-    // closed by Server.close) just frees its bytes.
-    drainCompletions :: (self: *WorkerServer) {
-        if self.srv.ps == null { return; }
-        ps := self.srv.ps;
-        ps.mu.lock();
-        n := ps.doneLen;
-        ps.doneLen = 0;
-        // copy out under the lock; the list is small (<= backlog + workers).
-        // Scratch buffer from ownAlloc (thread-safe, and freed below) —
-        // not context.allocator, which would both depend on a transient
-        // scope and leak (this buffer must be reclaimed every drain).
-        batch : [*]Completion = self.srv.ownAlloc.allocBytes(if n > 0 then n * @sizeOf(Completion) else 8).([*]Completion);
-        i : i64 = 0;
-        while i < n {
-            batch[i] = ps.done[i];
-            i += 1;
-        }
-        ps.mu.unlock();
-
-        i = 0;
-        while i < n {
-            done := batch[i];
-            i += 1;
-            conn: *Conn = *self.conns[done.slot];
-            if (conn.state != CONN_HANDLING and conn.state != CONN_BODY) or conn.gen != done.gen {
-                if done.out.buf != null { self.srv.ownAlloc.deallocBytes(done.out.buf); }
-                // the conn died before attach — abort the feeder (the
-                // worker may still be pumping) and drop the conn-side ref.
-                if done.ochan != null {
-                    done.ochan.abort();
-                    done.ochan.release();
-                }
-                dropSwitch(done.switched);
-                continue;
-            }
-            // From here every path that closes the slot drops the switch with it.
-            conn.switched = done.switched;
-            // The worker could not allocate even the response head. No bytes
-            // escaped, so drop the completion and close the connection.
-            if done.out.buf == null {
-                if done.ochan != null { done.ochan.abort(); done.ochan.release(); }
-                self.emit(EventKind.WRITE_FAULT, done.slot, 0);
-                self.connClose(done.slot);
-                continue;
-            }
-            // EARLY RESPONSE: the handler answered while the body was
-            // still streaming (CONN_BODY). The inbound stream is unfinished
-            // — it can never pipeline: stop reading, discard the buffered
-            // framing, fault the channel (harmless — the worker already
-            // returned) and force close-after-response (linger: the client
-            // is likely still uploading). The worker already serialized
-            // Connection: close (the reader never drained — see
-            // runHandlerJob's keep downgrade).
-            early := conn.state == CONN_BODY;
-            if early {
-                if conn.bodyParked {
-                    conn.bodyParked = false;
-                    self.bodyParkedN -= 1;
-                } else {
-                    self.readOff(done.slot);
-                }
-                conn.readLen = 0;
-                conn.resetParse();
-                conn.bodyMode = 0;
-                conn.lingerClose = true;
-            }
-            // the conn's channel reference is done either way — a
-            // normal completion follows bodyEof (channel already finished);
-            // the early path faults it first.
-            if conn.bchan != null {
-                if early { conn.bchan.finish(true); }
-                conn.bchan.release();
-                conn.bchan = null;
-            }
-            // 0.2: re-arm the read watch parked at dispatch (pipelined bytes
-            // may be waiting in the kernel buffer; without this the conn
-            // would sit deaf until the keepalive deadline evicted it). A
-            // re-arm failure means the fd is unusable — drop the connection
-            // and this completion's bytes. (Early-response conns must NOT
-            // re-arm: inbound is discard-only until the linger close.)
-            if !early {
-                rae := false;
-                self.readOn(done.slot) catch { rae = true; };
-                if rae {
-                    self.srv.ownAlloc.deallocBytes(done.out.buf);
-                    // the chan is NOT attached yet, so the
-                    // connClose below cannot see it — abort + release here
-                    // or the pumping worker blocks until Server.close and
-                    // the chan (struct + 64 KB) leaks.
-                    if done.ochan != null {
-                        done.ochan.abort();
-                        done.ochan.release();
-                    }
-                    self.emit(EventKind.READ_FAULT, done.slot, 0);
-                    self.connClose(done.slot);
-                    continue;
-                }
-            }
-            if done.streamed {
-                // Chunked: stage the worker-built head into a bounded scratch
-                // and wire up the worker-fed channel — the loop never
-                // runs producer code; writeMore pulls the body from there.
-                // Free the worker's head buffer once copied.
-                cap := STREAM_BUF_CAP;
-                if done.out.len > cap { cap = done.out.len; }
-                raw := self.srv.ownAlloc.allocBytes(cap);
-                if raw == null {
-                    self.srv.ownAlloc.deallocBytes(done.out.buf);
-                    if done.ochan != null { done.ochan.abort(); done.ochan.release(); }
-                    self.emit(EventKind.WRITE_FAULT, done.slot, 0);
-                    self.connClose(done.slot);
-                    continue;
-                }
-                sb : [*]u8 = raw.([*]u8);
-                c.memcpy(sb, done.out.buf, done.out.len);
-                self.srv.ownAlloc.deallocBytes(done.out.buf);
-                conn.outBuf = sb;
-                conn.outLen = done.out.len;
-                conn.outSent = 0;
-                conn.outOwned = true;   // per-stream scratch, freed at stream end
-                conn.closeAfter = done.closeAfter;
-                conn.streaming = true;
-                conn.ochan = done.ochan;
-                conn.producer = null;
-                conn.producerCtx = 0;
-                conn.streamOff = 0;
-                conn.streamDone = false;
-            } else {
-                conn.outBuf = done.out.buf;
-                conn.outLen = done.out.len;
-                conn.outSent = 0;
-                conn.outOwned = true;   // worker-allocated, freed when sent
-                conn.closeAfter = done.closeAfter and done.switched == null;
-                conn.streaming = false;
-            }
-            // Count the request served HERE — on the loop thread, as its
-            // completion is drained — not inside the worker (avoids a
-            // cross-thread counter bump). A stale completion (slot recycled)
-            // was already skipped above and is not counted.
-            countAdd(*self.stRequests, 1);
-            // drop the served bytes (memmove — overlap-safe, and the
-            // kernel-grade copy beats a byte loop on multi-KB pipelines)
-            rest := conn.readLen - done.consumed;
-            if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[done.consumed], rest); }
-            conn.readLen = rest;
-            conn.resetParse();   // the next pipelined request now starts at 0
-            conn.state = CONN_READING;
-            self.setDeadline(done.slot, self.srv.cfg.timeoutRequestMs);
-            self.writeMore(done.slot, false);
-        }
-        self.srv.ownAlloc.deallocBytes(batch);
-    }
-
     // Refill the streaming scratch (outBuf) with the next chunk —
-    // up to STREAM_PIECE body bytes, framed as `<hexlen>\r\n<data>\r\n`.
-    // a pool-mode stream (c.ochan != null) TAKES the bytes from the
-    // worker-fed channel — nonblocking; an empty-but-running channel
-    // returns false with NOTHING staged (the caller pauses the drain; the
-    // worker's next feed wakes the loop). The inline path still pulls the
-    // producer directly (the loop IS the handler thread there). End of
-    // body stages the terminating `0\r\n\r\n` and marks streamDone.
+    // up to STREAM_PIECE body bytes, framed as `<hexlen>\r\n<data>\r\n`,
+    // pulled from the producer (or its encoder). A pending encoder returns
+    // 0 with NOTHING staged (the caller pauses the drain until the next
+    // turn of the loop). End of body stages the terminating `0\r\n\r\n` and marks streamDone.
     // Returns true iff something was staged. Memory is bounded: outBuf is
     // one STREAM_BUF_CAP scratch reused every refill.
     streamRefill :: (self: *WorkerServer, slot: i64) -> i64 {
@@ -5826,16 +4504,7 @@ WorkerServer :: struct {
         // outBuf/outLen to the contiguous framed span.
         DATA_OFF :: 18;   // 16 hex digits + "\r\n"
         produced : i64 = 0;
-        if c.ochan != null {
-            n, takeStatus := c.ochan.take(*c.outBuf[DATA_OFF], STREAM_PIECE);
-            if n == 0 and takeStatus == .pending { return 0; }
-            if n == 0 and takeStatus == .producerFault { return -1; }
-            produced = n;
-            // channel progress refreshes the delivery deadline — a
-            // PROGRESSING worker-paced stream must outlive one fixed
-            // window; a stalled one still dies at the stall bound.
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
-        } else if c.encodedProducer != null {
+        if c.encodedProducer != null {
             failed := false;
             step := c.encodedProducer.next(string{ ptr = *c.outBuf[DATA_OFF], len = STREAM_PIECE }) catch {
                 failed = true;
@@ -5844,7 +4513,7 @@ WorkerServer :: struct {
             if failed { return -1; }
             if step.status == .pending {
                 // Re-enter on the next loop turn, not recursively in this
-                // writable drain. This bounds cooperative work per tick.
+                // writable drain. This bounds cooperative work per turn.
                 self.wakeLoop();
                 return 0;
             }
@@ -5894,7 +4563,7 @@ WorkerServer :: struct {
         // On a worker loop, a response with a pipelined request behind it
         // waits in `wbuf` for the responses after it, up to
         // `WBUF_RETAIN_CAP`: `serveBuffered` sends the burst at once.
-        if inServe and c.readLen > 0 and self.core != null and !c.outOwned and !c.closeAfter and c.switched == null and c.outLen < WBUF_RETAIN_CAP {
+        if inServe and c.readLen > 0 and !c.outOwned and !c.closeAfter and c.switched == null and c.outLen < WBUF_RETAIN_CAP {
             c.state = CONN_READING;
             self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
             return;
@@ -5942,10 +4611,9 @@ WorkerServer :: struct {
                     self.connClose(slot);
                     return;
                 }
-                // the worker-fed channel is empty but still running —
-                // pause the drain until the feed wakes the loop. Drop the
-                // write watch: a level-triggered writable with nothing
-                // staged would spin the loop. (unless a blocked TLS
+                // the encoder is pending — pause the drain until the next
+                // turn of the loop. Drop the write watch: a writable with
+                // nothing staged would spin the loop. (unless a blocked TLS
                 // READ owns the cross-armed watch — its retry needs it.)
                 if c.writeArmed and !c.tlsRdWantWrite {
                     self.writeOff(slot);
@@ -5970,19 +4638,13 @@ WorkerServer :: struct {
             destroyEncodedProducer(c.encodedProducer, self.srv.ownAlloc);
             c.encodedProducer = null;
         }
-        // the stream is over — drop the conn's channel reference (the
-        // worker released its side when the pump ended).
-        if c.ochan != null {
-            c.ochan.release();
-            c.ochan = null;
-        }
         // keep the watch when a blocked TLS read cross-armed it.
         if c.writeArmed and !c.tlsRdWantWrite {
             self.writeOff(slot);
             c.writeArmed = false;
         }
-        // free only per-response buffers (pool attach, stream
-        // scratch); the persistent wbuf is reused by the next response.
+        // free only per-response buffers (stream scratch); the
+        // persistent wbuf is reused by the next response.
         if c.outOwned { self.srv.ownAlloc.deallocBytes(c.outBuf); }
         c.outBuf = null;
         c.outOwned = true;
@@ -6651,12 +5313,10 @@ private TaskConn :: struct {
                 sh.emit(EventKind.TLS_HANDSHAKE_FAULT, -1, 0);
                 return;
             }
-            if srv.cfg.fibers {
-                if proto := tls.alpn() {
-                    if proto == "h2" {
-                        self.serveH2();
-                        return;
-                    }
+            if proto := tls.alpn() {
+                if proto == "h2" {
+                    self.serveH2();
+                    return;
                 }
             }
         }
@@ -6711,7 +5371,7 @@ private TaskConn :: struct {
                 deadline = time.monoNs() + cfg.timeoutRequestMs * 1000000;
             }
             // the cleartext preface of HTTP/2, on the first request.
-            if cfg.fibers and self.tls == null and self.served == 0 {
+            if self.tls == null and self.served == 0 {
                 n := if self.len < H2_PREFACE.len then self.len else H2_PREFACE.len;
                 held := string{ ptr = self.buf, len = n };
                 if held == H2_PREFACE[0 .. n] {

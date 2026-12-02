@@ -213,13 +213,12 @@ contentEncoding :: scope {
         re == .Recv
     }
 
-    runServerCases :: (app: *App, poolCount: i64) -> bool {
+    runServerCases :: (app: *App) -> bool {
         cfg : http.Config = .{
             port = 0,
             maxConn = 16,
             timeoutRequestMs = 5000,
             timeoutKeepaliveMs = 5000,
-            threadPoolCount = poolCount,
             compressResponses = true,
             compressMinSize = 1024,
             compressLevel = 6,
@@ -406,7 +405,7 @@ contentEncoding :: scope {
         ok
     }
 
-    @test("negotiated gzip and deflate content encoding across inline and pooled servers") {
+    @test("negotiated gzip and deflate content encoding") {
         raw := context.allocator.allocBytes(BODY_LEN);
         try test.expect(raw != null, "alloc body");
         defer context.allocator.deallocBytes(raw);
@@ -420,8 +419,7 @@ contentEncoding :: scope {
         defer context.allocator.deallocBytes(bodyPacked.ptr);
         app : App = .{ body = body, packed = bodyPacked };
 
-        try test.expect(runServerCases(*app, 0), "inline server cases");
-        try test.expect(runServerCases(*app, 2), "pooled server cases");
+        try test.expect(runServerCases(*app), "server cases");
 
         try test.expect(malformedResponseFails("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\nbad"), "bad gzip CL");
         try test.expect(malformedResponseFails("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n3\r\nbadX\r\n0\r\n\r\n"), "bad gzip chunked");
@@ -896,7 +894,7 @@ encodingModes :: scope {
         ok
     }
 
-    runInlineOrPool :: (app: *App, mode: i64) -> bool {
+    runServerMode :: (app: *App, mode: i64) -> bool {
         cfg : http.Config = .{
             port = 0,
             maxConn = 16,
@@ -906,7 +904,6 @@ encodingModes :: scope {
             compressResponses = true,
             compressMinSize = 32,
         };
-        if mode == 1 { cfg.threadPoolCount = 2; }
         srv, se := http.Server.init(cfg, route, @reinterpret(usize, app));
         if se { return false; }
         t, te := thread.Thread.spawn(serverEntry, *srv);
@@ -918,7 +915,7 @@ encodingModes :: scope {
         ok
     }
 
-    @test("content-encoding framing, faults, policy, and fairness across inline and pool modes") {
+    @test("content-encoding framing, faults, policy, and fairness") {
         raw := context.allocator.allocBytes(BODY_LEN);
         try test.expect(raw != null, "alloc body");
         defer context.allocator.deallocBytes(raw);
@@ -937,12 +934,11 @@ encodingModes :: scope {
             hugeCalls = atomic.Atomic(i64).init(0),
             pingSeen = atomic.Atomic(i64).init(-1),
         };
-        try test.expect(runInlineOrPool(*app, 0), "inline mode");
-        try test.expect(runInlineOrPool(*app, 1), "pool mode");
+        try test.expect(runServerMode(*app, 0), "server");
     }
 
     inline if @host.os == .macos {
-        @test("content-encoding framing and fairness in fiber mode") {
+        @test("content-encoding framing and fairness on a worker loop") {
             raw := context.allocator.allocBytes(BODY_LEN);
             try test.expect(raw != null, "alloc body");
             defer context.allocator.deallocBytes(raw);
@@ -973,7 +969,6 @@ encodingModes :: scope {
                     timeoutKeepaliveMs = 5000,
                     compressResponses = true,
                     compressMinSize = 32,
-                    fibers = true,
                 };
                 srv := try http.Server.init(cfg, route, @reinterpret(usize, *app));
                 t := try thread.Thread.spawn(serverEntry, *srv);
@@ -981,7 +976,7 @@ encodingModes :: scope {
                 srv.stop();
                 t.join();
                 srv.close();
-                try test.expect(ok, "fiber mode");
+                try test.expect(ok, "worker loop");
             }
         }
     }
@@ -1040,46 +1035,6 @@ encodingAllocation :: scope {
         true
     }
 
-    outChanCase :: (lp: event.Loop, failAt: i64) -> (bool, i64) {
-        gpa := TrackingAllocator.init(cAllocator);
-        failing : FailingAllocator = .{ parent = gpa, failAt = failAt };
-        channel := wire.createOutChan(failing, lp);
-        success := channel != null;
-        if channel != null { channel.release(); }
-        expected := if failAt == 0 then success and failing.failures == 0
-                    else !success and failing.failures == 1;
-        return expected and failing.live == 0 and gpa.leakCount() == 0, failing.sequence;
-    }
-
-    outChanSweep :: () -> bool {
-        lp, le := event.Loop.init();
-        if le { return false; }
-        baseline, count := outChanCase(lp, 0);
-        ok := baseline and count >= 2;
-        at : i64 = 1;
-        while ok and at <= count {
-            passed, _ := outChanCase(lp, at);
-            ok = passed;
-            at += 1;
-        }
-        lp.close();
-        ok
-    }
-
-    serializationCase :: (chunked: bool, fail: bool) -> bool {
-        gpa := TrackingAllocator.init(cAllocator);
-        failing : FailingAllocator = .{ parent = gpa, failAt = if fail then 1 else 0 };
-        resp : http.Response = .{ body = "body" };
-        date := "Thu, 01 Jan 1970 00:00:00 GMT";
-        output := if chunked
-            then wire.serializeChunkedHead(*resp, true, failing, date, "")
-            else wire.serializeBytes(*resp, true, failing, false, date, "");
-        success := output.buf != null;
-        if output.buf != null { failing.deallocBytes(output.buf); }
-        expected := if fail then !success and failing.failures == 1 else success;
-        expected and failing.live == 0 and gpa.leakCount() == 0
-    }
-
     clientDecoderAllocation :: (packed: string, failAt: i64) -> bool {
         gpa := TrackingAllocator.init(cAllocator);
         failing : FailingAllocator = .{ parent = gpa, failAt = failAt };
@@ -1103,11 +1058,6 @@ encodingAllocation :: scope {
         defer context.allocator.deallocBytes(packed.ptr);
         try test.expect(encodedSweep(.gzip), "gzip producer sweep");
         try test.expect(encodedSweep(.deflate), "deflate producer sweep");
-        try test.expect(outChanSweep(), "outChan sweep");
-        try test.expect(serializationCase(false, false), "serialize fixed ok");
-        try test.expect(serializationCase(false, true), "serialize fixed fail");
-        try test.expect(serializationCase(true, false), "serialize chunked ok");
-        try test.expect(serializationCase(true, true), "serialize chunked fail");
         try test.expect(clientDecoderAllocation(packed, 1), "client decoder fail 1");
         try test.expect(clientDecoderAllocation(packed, 2), "client decoder fail 2");
     }
