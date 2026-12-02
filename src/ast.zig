@@ -251,6 +251,13 @@ pub fn isEffectiveCSignature(fd: *const FnDecl) bool {
     return fd.abi == .c or fd.extern_export != .none;
 }
 
+/// True when a call passes `fd` its arguments by the C convention with no
+/// implicit sx context: an effective-C signature, or an `abi(.naked)` function,
+/// whose asm reads the C argument registers.
+pub fn takesCConvention(fd: *const FnDecl) bool {
+    return isEffectiveCSignature(fd) or fd.abi == .naked;
+}
+
 /// The number of fixed parameters a signature declares — the argument index at
 /// which its variadic tail begins. The two tail forms hold their tail
 /// differently: `...` binds no `Param`, while `..name: []U` keeps its

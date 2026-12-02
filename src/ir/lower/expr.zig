@@ -4585,6 +4585,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         }
                     }
                     const sig_ty = self.functionSignatureType(fid) orelse return Ref.none;
+                    if (refuseSliceCollapsingValue(self, fid, eff_fn_name, node.span)) break :blk self.poison(sig_ty);
                     break :blk self.builder.emit(.{ .func_ref = fid }, sig_ty);
                 }
             }
@@ -6887,6 +6888,26 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
 /// `compareOppositeSignedness` with the constant `n` of type `n_ty` on one
 /// side: inside the range of `other_ty` it compares as an `other_ty`, and
 /// outside it lies below or above every `other_ty` value.
+/// Refuse the function-pointer value of an extern whose C ABI passes a slice
+/// parameter or result as its pointer alone: a call through a function
+/// pointer passes the whole slice. A call of the name passes the pointer.
+fn refuseSliceCollapsingValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) bool {
+    const f = self.module.getFunction(fid);
+    if (!f.is_extern) return false;
+    const tt = &self.module.types;
+    const slice_param: ?StringId = for (f.params) |p| {
+        if (tt.get(p.ty) == .slice) break p.name;
+    } else null;
+    if (slice_param == null and tt.get(f.ret) != .slice) return false;
+    const d = self.diagnostics orelse return true;
+    const id = if (slice_param) |p|
+        d.addFmtId(.err, span, "'{s}' has no function-pointer value: the extern takes its slice parameter '{s}' as one C pointer, and a call through a function pointer passes the whole slice", .{ name, tt.getString(p) })
+    else
+        d.addFmtId(.err, span, "'{s}' has no function-pointer value: the extern gives its slice result as one C pointer, and a call through a function pointer takes the whole slice", .{name});
+    d.addHelpFmt(id, span, null, "declare the C pointer as '[*:0]u8' or '[*]T', or call '{s}' from a lambda", .{name});
+    return true;
+}
+
 fn compareWithConstant(self: *Lowering, op: ast.BinaryOp.Op, n: i64, n_ty: TypeId, other: Ref, other_ty: TypeId, constant_left: bool) Ref {
     const value = self.intConstantValue(n, n_ty);
     const range = self.intLiteralRange(other_ty).?;
