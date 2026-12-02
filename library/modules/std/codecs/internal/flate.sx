@@ -116,7 +116,6 @@ Inflater :: struct {
     distValues: [32]u32;
     clValues: [19]u32;
     lengths: [320]u8;
-    subBits: [2048]u8;
 
     make :: (maxOutput: i64) -> (*Inflater, !compress.Error) {
         if maxOutput < 0 { raise .InvalidArgument; }
@@ -160,9 +159,16 @@ Inflater :: struct {
     // Fills `table` for the prefix code of `lengths[..n]` with `root` root
     // bits and the symbol payloads `values`. Unused codes decode as BAD.
     // The count of entries used.
+    //
+    // The codes of a complete code come in canonical order, sorted by
+    // length, as bit-reversed codewords that a carry from the top bit
+    // advances. The root table starts at the shortest length, takes one
+    // entry for each codeword, and doubles at each next length, so that a
+    // codeword of `len` bits fills every entry that ends in it.
     build :: (self: *Inflater, table: [*]u32, root: i64, lengths: [*]u8, n: i64, values: [*]u32) -> (i64, !compress.Error) {
         counts : [16]i64 = ---;
-        next : [16]i64 = ---;
+        offsets : [16]i64 = ---;
+        sorted : [288]u16 = ---;
         i := 0;
         while i < 16 { counts[i] = 0; i += 1; }
         s := 0;
@@ -177,84 +183,100 @@ Inflater :: struct {
             if counts[len] > 0 { maxLen = len; }
             len += 1;
         }
-        // An incomplete code is a single code of one bit, or none.
-        if left > 0 and maxLen > 1 { raise .InvalidData; }
-        code := 0;
-        len = 1;
-        while len < 16 {
-            code = (code + counts[len - 1]) << 1;
-            next[len] = code;
-            len += 1;
-        }
         size := 1 << root;
-        sub := self.subBits[..].ptr;
-        if maxLen > root {
+        if left > 0 {
+            // An incomplete code is a single code of one bit, or none.
+            if maxLen > 1 { raise .InvalidData; }
             i = 0;
-            while i < size { sub[i] = 0; i += 1; }
+            while i < size { table[i] = BAD; i += 1; }
             s = 0;
             while s < n {
-                len = lengths[s].(i64);
-                if len > root {
-                    rev := reverse(next[len], len);
-                    next[len] += 1;
-                    r := rev & (size - 1);
-                    if len - root > sub[r].(i64) { sub[r] = (len - root).(u8); }
+                if lengths[s] == 1 {
+                    at := 0;
+                    while at < size { table[at] = values[s] | 1; at += 2; }
                 }
                 s += 1;
             }
-            code = 0;
-            len = 1;
-            while len < 16 {
-                code = (code + counts[len - 1]) << 1;
-                next[len] = code;
-                len += 1;
-            }
+            return size;
         }
-        // A complete code writes every entry, so only an incomplete one
-        // needs BAD in the entries no code reaches.
-        incomplete := left > 0;
-        if incomplete {
-            i = 0;
-            while i < size { table[i] = BAD; i += 1; }
-        }
-        total := size;
-        if maxLen > root {
-            i = 0;
-            while i < size {
-                if sub[i] > 0 {
-                    width := sub[i].(i64);
-                    table[i] = (SUBTABLE | (total << 16).(u32) | (width << 8).(u32) | root.(u32));
-                    if incomplete {
-                        j := 0;
-                        while j < (1 << width) { table[total + j] = BAD; j += 1; }
-                    }
-                    total += 1 << width;
-                }
-                i += 1;
-            }
-        }
+        offsets[1] = 0;
+        len = 1;
+        while len < 15 { offsets[len + 1] = offsets[len] + counts[len]; len += 1; }
         s = 0;
         while s < n {
-            len = lengths[s].(i64);
-            if len > 0 {
-                rev := reverse(next[len], len);
-                next[len] += 1;
-                if len <= root {
-                    entry := values[s] | len.(u32);
-                    at := rev;
-                    while at < size { table[at] = entry; at += 1 << len; }
-                } else {
-                    pointer := table[rev & (size - 1)];
-                    base := (pointer >> 16).(i64);
-                    width := ((pointer >> 8) & 31).(i64);
-                    entry := values[s] | (len - root).(u32);
-                    at := rev >> root;
-                    while at < (1 << width) { table[base + at] = entry; at += 1 << (len - root); }
-                }
+            l := lengths[s].(i64);
+            if l != 0 {
+                sorted[offsets[l]] = s.(u16);
+                offsets[l] += 1;
             }
             s += 1;
         }
-        total
+        k := 0;
+        codeword := 0;
+        len = 1;
+        while counts[len] == 0 { len += 1; }
+        count := counts[len];
+        end := 1 << len;
+        while len <= root {
+            while count > 0 {
+                table[codeword] = values[sorted[k]] | len.(u32);
+                k += 1;
+                if codeword == end - 1 {
+                    while len < root {
+                        c.memcpy(*table[end], table, end * 4);
+                        end = end << 1;
+                        len += 1;
+                    }
+                    return size;
+                }
+                bit := 1 << (63 - bits.leadingZeros((codeword ^ (end - 1)).(u64)));
+                codeword = (codeword & (bit - 1)) | bit;
+                count -= 1;
+            }
+            while true {
+                len += 1;
+                if len <= root {
+                    c.memcpy(*table[end], table, end * 4);
+                    end = end << 1;
+                }
+                count = counts[len];
+                if count != 0 { break; }
+            }
+        }
+        // The codewords longer than `root` bits, in subtables. A subtable is
+        // as wide as the codewords left that share its root bits need.
+        end = size;
+        prefix := -1;
+        start := 0;
+        while true {
+            if (codeword & (size - 1)) != prefix {
+                prefix = codeword & (size - 1);
+                start = end;
+                width := len - root;
+                used := count;
+                while used < (1 << width) {
+                    width += 1;
+                    used = (used << 1) + counts[root + width];
+                }
+                end = start + (1 << width);
+                table[prefix] = SUBTABLE | (start << 16).(u32) | (width << 8).(u32) | root.(u32);
+            }
+            entry := values[sorted[k]] | (len - root).(u32);
+            k += 1;
+            at := start + (codeword >> root);
+            stride := 1 << (len - root);
+            while at < end { table[at] = entry; at += stride; }
+            full := (1 << len) - 1;
+            if codeword == full { return end; }
+            bit := 1 << (63 - bits.leadingZeros((codeword ^ full).(u64)));
+            codeword = (codeword & (bit - 1)) | bit;
+            count -= 1;
+            while count == 0 {
+                len += 1;
+                count = counts[len];
+            }
+        }
+        end
     }
 
     // Reads the code lengths of a dynamic block and builds its tables.
@@ -745,7 +767,7 @@ Deflater :: struct {
 
     configure :: (self: *Deflater, level: i64) {
         self.level = level;
-        DEPTH : [11]i64 = .[0, 2, 4, 6, 8, 16, 32, 64, 128, 256, 1024];
+        DEPTH : [11]i64 = .[0, 4, 4, 6, 8, 16, 32, 64, 128, 256, 1024];
         NICE : [11]i64 = .[0, 16, 16, 32, 32, 64, 128, 258, 258, 258, 258];
         self.depth = DEPTH[level];
         self.nice = NICE[level];
@@ -872,42 +894,60 @@ Deflater :: struct {
         i := start;
         literalStart := start;
         last := end - 4;
+        // The match that waits for the lazy search after it, at `pendAt`.
+        // The one search below takes both roles, so that it inlines. `i`
+        // is the next position that no search inserted.
+        pendLen := 0;
+        pendDist := 0;
+        pendAt := 0;
+        steps := 0;
         // The hash reads 4 bytes, and a match reaches no further than the
         // end of the input.
-        while i <= last {
-            best := findMatch(p, i, end, heads, chain, mask, base, shift, depth, nice, 0);
-            if best.len == 0 {
-                i += if fast then 1 + ((i - literalStart) >> 5) else 1;
+        while true {
+            if pendLen > 0 and (steps >= lazy or pendLen >= nice or i > last) {
+                seqs[count] = (pendAt - literalStart).(u32);
+                seqs[count + 1] = pendLen.(u32);
+                seqs[count + 2] = pendDist.(u32);
+                count += 3;
+                matchEnd := pendAt + pendLen;
+                stride := if fast and pendLen > 16 then 4 else 1;
+                stop := if matchEnd <= last then matchEnd else last + 1;
+                j := i;
+                while j < stop {
+                    h := hashWord(load32(p, j), shift);
+                    chain[j & mask] = heads[h];
+                    heads[h] = (j + base).(u32);
+                    j += stride;
+                }
+                i = matchEnd;
+                literalStart = i;
+                pendLen = 0;
                 continue;
             }
-            // A search inserts its position; `inserted` is the last. The
-            // search after a match reads half the depth, for a longer one.
-            inserted := i;
-            step := 0;
-            while step < lazy and best.len < nice and i + 1 <= last {
-                next := findMatch(p, i + 1, end, heads, chain, mask, base, shift, depth >> 1, nice, best.len);
-                inserted = i + 1;
-                if next.dist == 0 { break; }
-                best = next;
-                i += 1;
-                step += 1;
+            if i > last { break; }
+            // The search after a match reads half the depth, for a longer
+            // one.
+            m := findMatch(p, i, end, heads, chain, mask, base, shift, if pendLen > 0 then depth >> 1 else depth, nice, pendLen);
+            i += 1;
+            if pendLen > 0 {
+                if m.dist == 0 {
+                    steps = lazy;
+                } else {
+                    pendLen = m.len;
+                    pendDist = m.dist;
+                    pendAt = i - 1;
+                    steps += 1;
+                }
+                continue;
             }
-            seqs[count] = (i - literalStart).(u32);
-            seqs[count + 1] = best.len.(u32);
-            seqs[count + 2] = best.dist.(u32);
-            count += 3;
-            matchEnd := i + best.len;
-            j := inserted + 1;
-            stride := if fast and best.len > 16 then 4 else 1;
-            stop := if matchEnd <= last then matchEnd else last + 1;
-            while j < stop {
-                h := hashWord(load32(p, j), shift);
-                chain[j & mask] = heads[h];
-                heads[h] = (j + base).(u32);
-                j += stride;
+            if m.len == 0 {
+                if fast { i += (i - 1 - literalStart) >> 5; }
+                continue;
             }
-            i = matchEnd;
-            literalStart = i;
+            pendLen = m.len;
+            pendDist = m.dist;
+            pendAt = i - 1;
+            steps = 0;
         }
         seqs[count] = (end - literalStart).(u32);
         seqs[count + 1] = 0;
