@@ -6448,9 +6448,9 @@ when `@cpu.has` of it is true (through `!`, `and`, `or`, and a comparison with
 `a or b` the proof of `!a`. After `if !@cpu.has(f) { return; }` the feature
 `f` is proven. A proof does not leave the paths that it guards: after a loop,
 a `match`, a `??` fallback or an inlined body, the code has only what every
-path to it proves. A global's initializer, which builds constant data, has
-only the target CPU's features. An `@intrinsic` has no address: a reference of
-it, and its promotion to a `Closure`, is an error.
+path to it proves. A global's initializer and a `@run` build constant data,
+so they have only the target CPU's features. An `@intrinsic` has no address: a
+reference of it, and its promotion to a `Closure`, is an error.
 
 A branch whose condition holds only when `@cpu.has` of a feature of another
 architecture than the target's is true does not run, and it is not compiled.

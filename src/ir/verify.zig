@@ -103,7 +103,7 @@ pub fn verifyModule(module: *const Module, allowed: Allowed) Violations {
             const sites = cpu_proof.unprovenSites(module.alloc, module, fid);
             defer module.alloc.free(sites);
             for (sites) |site| {
-                if (site.callee != .intrinsic_ref and func.isComptimeOnly() and func.initializes == null) continue;
+                if (site.callee != .intrinsic_ref and func.isComptimeOnly() and func.comptime_role != .run_wrapper) continue;
                 out.add(fid, site.block, site.index, .cpu_unproven);
             }
         }

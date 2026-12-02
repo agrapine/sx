@@ -381,7 +381,7 @@ pub fn reportUnprovenCpu(self: *Lowering) void {
         if (caller.under_construction or caller.blocks.items.len == 0) continue;
         const sites = cpu_proof.unprovenSites(self.alloc, self.module, FuncId.fromIndex(@intCast(fi)));
         for (sites) |site| {
-            if (site.callee != .intrinsic_ref and caller.isComptimeOnly() and caller.initializes == null) continue;
+            if (site.callee != .intrinsic_ref and caller.isComptimeOnly() and caller.comptime_role != .run_wrapper) continue;
             const span = caller.blocks.items[site.block.index()].insts.items[site.index].span;
             const at: ast.Span = .{ .start = span.start, .end = span.end };
             d.current_source_file = caller.source_file;
@@ -398,6 +398,10 @@ pub fn reportUnprovenCpu(self: *Lowering) void {
             const list = featureList(missing.items, self.alloc);
             if (caller.initializes != null) {
                 d.addFmt(.err, at, "'{s}' needs the CPU features {s}, and a global's initializer proves only the target's baseline", .{ name, list });
+                continue;
+            }
+            if (caller.comptime_role == .run_wrapper) {
+                d.addFmt(.err, at, "'{s}' needs the CPU features {s}, and '@run' proves only the target's baseline", .{ name, list });
                 continue;
             }
             const id = d.addFmtId(.err, at, "'{s}' needs the CPU features {s}, which are not proven here", .{ name, list });

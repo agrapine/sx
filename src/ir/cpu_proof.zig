@@ -1,9 +1,8 @@
 //! The CPU features proven in a finished IR function. At the entry block they
 //! are the target's baseline and the function's `@cpu.enable`. At another
 //! block they are the intersection, over the edges that reach it, of what
-//! holds before the edge and what a `cond_br` edge proves. A global's run
-//! wrapper builds constant data, which any code reads: it proves the baseline
-//! only.
+//! holds before the edge and what a `cond_br` edge proves. A run wrapper
+//! builds constant data, which any code reads: it proves the baseline only.
 const std = @import("std");
 const inst = @import("inst.zig");
 const module_mod = @import("module.zig");
@@ -75,7 +74,7 @@ pub fn entrySets(alloc: std.mem.Allocator, module: *const Module, fid: FuncId) [
     @memset(sets, null);
     if (blocks.len == 0) return sets;
     var entry = module.cpu_baseline;
-    const builds_constant_data = func.initializes != null;
+    const builds_constant_data = func.comptime_role == .run_wrapper;
     if (!builds_constant_data) entry.setUnion(inst.cpuSetOf(func.cpu_features));
     sets[0] = entry;
 
