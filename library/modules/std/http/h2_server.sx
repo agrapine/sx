@@ -466,7 +466,9 @@ H2ServerStream :: struct {
     // Tier 1: the fiber of a handler that runs off the reactor fiber, until
     // it returns.
     fiber: ?*evm.evented.Fiber = null;
-    // Tier 1: the stream left the open streams while its handler runs.
+    // Tier 1: a reset took the stream out of the open streams while its
+    // handler runs. `takeWork` gives it back to `spare` once the handler
+    // posted it.
     gone: bool = false;
     // Backing bytes for `method`, `path` and `authority`.
     meta: List(u8);
@@ -511,6 +513,9 @@ H2ServerConn :: struct {
     // of the last read. Tier 1 started those before `toStartAt`.
     toStart: List(*H2ServerStream);
     toStartAt: i64 = 0;
+    // Tier 1: the streams that a reset took out of the open streams and
+    // that `takeWork` did not give back yet.
+    goneLive: i64 = 0;
     // Tier 1: the socket can hold bytes that no read took.
     readMore: bool = false;
     // Tier 1: the kick list of the loop, and 1 while the connection is on
@@ -758,8 +763,6 @@ H2ServerConn :: struct {
         s.fiber = null;
         if self.dead.load(.acquire) {
             freeStream(s);
-        } else if s.gone {
-            self.recycleStream(s);
         } else {
             self.post(s);
         }
@@ -1236,6 +1239,12 @@ H2ServerConn :: struct {
             self.resetStream(id, H2_REFUSED_STREAM);
             return;
         }
+        // A reset stream counts here until its handler returned: a peer
+        // that resets each stream it opens starts no handlers without bound.
+        if self.streams.len + self.goneLive >= self.opts.maxStreams * 2 {
+            self.resetStream(id, H2_ENHANCE_YOUR_CALM);
+            return;
+        }
         s := self.takeStream(id, end);
         valid := true;
         regular := false;
@@ -1376,6 +1385,10 @@ H2ServerConn :: struct {
         } else {
             s.meta.clear();
         }
+        if self.spare.len >= self.opts.maxStreams {
+            freeStream(s);
+            return;
+        }
         self.spare.append(s);
     }
 
@@ -1411,7 +1424,7 @@ H2ServerConn :: struct {
             }
             j = (j + 1) & mask;
         }
-        if s.blocked { dropFrom(*self.blockedStreams, s); }
+        if s.blocked { dropFrom(*self.blockedStreams, 0, s); }
         s.blocked = false;
     }
 
@@ -1494,16 +1507,18 @@ H2ServerConn :: struct {
             return;
         }
         if !s.started {
-            dropFrom(*self.toStart, s);
+            dropFrom(*self.toStart, self.toStartAt, s);
             self.finish(s);
             return;
         }
-        // Tier 1: the handler runs off the reactor. The stream leaves the
-        // open streams at once, the cancel ends the waits of its handler,
-        // and the handler gives the stream back once it returns.
+        // Tier 1: the handler runs off the reactor, or it returned and its
+        // stream waits on `done`. The stream leaves the open streams at
+        // once, the cancel ends the waits of its handler, and `takeWork`
+        // gives the stream back once the handler posted it.
         if self.opts.kick != null {
             self.unlink(s);
             s.gone = true;
+            self.goneLive += 1;
             if f := s.fiber { self.opts.core.requestCancel(f); }
             return;
         }
@@ -1561,6 +1576,11 @@ H2ServerConn :: struct {
         while t := oldest {
             oldest = t.doneNext;
             t.doneNext = null;
+            if t.gone {
+                self.goneLive -= 1;
+                self.recycleStream(t);
+                continue;
+            }
             // The task has put the stream on the list. It returns at once.
             if self.opts.kick == null { t.group.cancel(); }
             self.respond(t);
@@ -1875,10 +1895,10 @@ private keepBuf :: (buf: *List(u8), a: Allocator) {
     }
 }
 
-// Takes `s` out of `list`, which holds it.
-private dropFrom :: (list: *List(*H2ServerStream), s: *H2ServerStream) {
-    for t, i in list.items, 0.. {
-        if t != s { continue; }
+// Takes `s` out of `list`, which holds it at `from` or after.
+private dropFrom :: (list: *List(*H2ServerStream), from: i64, s: *H2ServerStream) {
+    for i in from..list.len {
+        if list.items[i] != s { continue; }
         list.items[i] = list.items[list.len - 1];
         list.items.len -= 1;
         return;

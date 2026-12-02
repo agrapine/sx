@@ -776,3 +776,230 @@ inline if @host.os == .macos {
         }
     }
 }
+
+h2s :: @import "modules/std/http/h2_server.sx";
+
+// A connection on Tier 1 that the test drives turn by turn: the handlers
+// never run, and each stream that the test marks as started stands for a
+// handler that runs off the reactor until the test calls `offReactorDone`.
+h2ResetRaces :: scope {
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        _ := req;
+        _ := ctx;
+        resp.body = "ok";
+    }
+
+    kick :: (ctx: usize, h: *h2s.H2ServerConn) {
+        _ := ctx;
+        _ := h;
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) {
+        _ := ctx;
+        _ := slot;
+        _ := gen;
+    }
+
+    Rig :: struct {
+        h: *h2s.H2ServerConn;
+        peer: i32;
+        server: i32;
+        live: i64 = 0;
+        liveWord: u32 = 0;
+    }
+
+    begin :: (rig: *Rig, streamBody: bool) -> ! {
+        pair : [2]i32 = .[0, 0];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        rig.peer = pair[0];
+        rig.server = pair[1];
+        opts : h2s.H2ServeOpts = .{
+            handler = route, appCtx = 0, maxStreams = 4, idleTimeoutMs = 0, writeTimeoutMs = 0,
+            streamBody = streamBody, maxBody = 65536, maxHeaderBlock = 65536, serverName = "t",
+            ended = ended, endedCtx = 0, slot = 0, gen = 0,
+            kick = kick, live = *rig.live, liveWord = *rig.liveWord,
+        };
+        rig.h = h2s.H2ServerConn.open(context.allocator, rig.server, null, opts, .[]);
+        pre := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        c.write(rig.peer, pre.ptr, pre.len);
+        frame(rig, 4, 0, 0, .[]);
+        try turn(rig);
+    }
+
+    frame :: (rig: *Rig, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        c.write(rig.peer, head[..].ptr, 9);
+        if payload.len > 0 { c.write(rig.peer, payload.ptr, payload.len); }
+    }
+
+    // HEADERS of a GET on `stream`, with END_STREAM where `end`.
+    open :: (rig: *Rig, stream: i64, end: bool) -> ! {
+        block := http.hpackEncode(.[
+            .{ name = ":method", value = "GET" },
+            .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+        defer context.allocator.free(block);
+        frame(rig, 1, if end then 5 else 4, stream, block);
+        try turn(rig);
+    }
+
+    reset :: (rig: *Rig, stream: i64) -> ! {
+        code : [4]u8 = .[0, 0, 0, 8];
+        frame(rig, 3, 0, stream, code[..]);
+        try turn(rig);
+    }
+
+    // Reads the frames that the peer wrote, and takes them.
+    turn :: (rig: *Rig) -> ! {
+        try test.expect(rig.h.read() != null);
+        rig.h.process() catch { try test.expect(false); };
+    }
+
+    // The handler of each stream of `toStart` starts off the reactor.
+    dispatch :: (rig: *Rig) -> List(*h2s.H2ServerStream) {
+        out : List(*h2s.H2ServerStream) = .{};
+        h := rig.h;
+        while h.toStartAt < h.toStart.len {
+            s := h.toStart.items[h.toStartAt];
+            h.toStartAt += 1;
+            s.started = true;
+            _ = h.refs.fetchAdd(1, .relaxed);
+            rig.live += 1;
+            out.append(s);
+        }
+        out
+    }
+
+    // The handler of `s` gave work: `s` goes on `attention`.
+    queue :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        s.attnQueued.store(1, .seqCst);
+        s.attnNext = rig.h.attention.load(.relaxed);
+        rig.h.attention.store(s, .seqCst);
+    }
+
+    returns :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, body = "ok", stream = s };
+        }
+        rig.h.offReactorDone(s);
+    }
+
+    close :: (rig: *Rig) {
+        rig.h.stopping.store(true, .release);
+        rig.h.end();
+        rig.h.release();
+        c.close(rig.peer);
+        c.close(rig.server);
+    }
+
+    @test("a reset of an h2 stream whose handler returned off the reactor ends the stream once") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        try reset(*rig, 1);
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.streams.len, 0);
+        try test.expectEqual(rig.h.goneLive, 0);
+        try test.expectEqual(rig.live, 0);
+        close(*rig);
+    }
+
+    @test("a reset h2 stream whose handler is on the attention list goes to no new stream before the connection took it") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        try open(*rig, 5, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        // Each handler gave work: stream 5 first, then stream 1.
+        queue(*rig, started.items[1]);
+        queue(*rig, started.items[0]);
+        try reset(*rig, 1);
+        returns(*rig, started.items[0]);
+        try open(*rig, 7, true);
+        rig.h.takeWork();
+        try test.expectEqual(started.items[1].attnQueued.load(.seqCst), 0);
+        late := dispatch(*rig);
+        defer late.deinit();
+        try test.expect(late.items[0] != started.items[0]);
+        returns(*rig, started.items[1]);
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.streams.len, 0);
+        close(*rig);
+    }
+
+    @test("a cancel of an h2 stream that waits to start leaves the started streams before the cursor") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        try open(*rig, 1, true);
+        first := dispatch(*rig);
+        defer first.deinit();
+        // The handler of stream 1 parked: the turn ends with the cursor
+        // after it. Its stream goes back to `spare` before the next turn.
+        returns(*rig, first.items[0]);
+        rig.h.takeWork();
+        try open(*rig, 3, false);
+        try open(*rig, 5, false);
+        try reset(*rig, 3);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 1);
+        try test.expectEqual(rig.h.toStart.items[rig.h.toStartAt].id, 5);
+        late := dispatch(*rig);
+        defer late.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        rig.h.flag(late.items[0]);
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 peer that resets each stream while its handler runs gets ENHANCE_YOUR_CALM past twice the stream limit") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        running : List(*h2s.H2ServerStream) = .{};
+        defer running.deinit();
+        id := 1;
+        while id < 20 {
+            try open(*rig, id, true);
+            got := dispatch(*rig);
+            for s in got.items { running.append(s); }
+            got.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            if rig.h.streams.len > 0 { try reset(*rig, id); }
+            id += 2;
+        }
+        try test.expectEqual(running.len, 8);
+        try test.expectEqual(rig.h.goneLive, 8);
+        for s in running.items { returns(*rig, s); }
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.goneLive, 0);
+        try test.expect(rig.h.spare.len <= 4);
+        try open(*rig, 21, true);
+        try test.expectEqual(rig.h.streams.len, 1);
+        late := dispatch(*rig);
+        defer late.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+}
