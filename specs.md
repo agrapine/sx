@@ -6345,6 +6345,7 @@ is an ordinary type reference to that declaration.
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 | `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
+| `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
 
 These are used with `inline if` for compile-time conditional compilation:
 
@@ -6378,6 +6379,74 @@ over a static type, `and` / `or`, `not`, bool literals, module consts with a
 bool-literal value (`ENABLED :: false`), and a field read of a comptime
 struct; an unfoldable condition falls back to a runtime `if`, where both
 branches are checked as usual.
+
+### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
+
+The target CPU is `--cpu` with `--features`. With no `--cpu` it is `apple-m1`
+on macOS `aarch64` and `generic` on every other target; `--cpu generic` is the
+`generic` CPU on every target, macOS `aarch64` included. A `--cpu` name that
+the LLVM target of the triple does not know is an error.
+
+`@host.cpu` holds the features of the target CPU, per architecture:
+`@host.cpu.x86.<feature>`, `@host.cpu.aarch64.<feature>` and
+`@host.cpu.wasm.<feature>` are `bool` constants. A field of another
+architecture than the target's is `false`. The features are the ones of the
+LLVM backends (`modules/std/target/cpu.sx` lists them); a feature named
+`a-b.c` in LLVM is the field `aB_c`. A read of one field needs no import, like
+every scalar `@host` field; reading `@host.cpu` or `@host.cpu.x86` whole needs
+`modules/std/target.sx`, which declares the struct types. A field that does not
+exist is an error at its read, also in an operand of `and` or `or` that the
+condition does not evaluate.
+
+```sx
+HAS_PCLMUL :: @host.cpu.x86.pclmul;   // a `bool` constant
+inline if @host.cpu.aarch64.crc { … }  // the target CPU has CRC-32
+```
+
+`@cpu.has(.arch.feature, …)` is a runtime `bool`: true when the CPU that runs
+the program has every feature. One `@cpu.has` names features of one
+architecture, each once. A feature of the target CPU folds to `true`, and a
+feature of another architecture, or one that the target OS gives no way to
+probe, folds to `false`. A feature that a process cannot use (a privileged
+one) is an error. `@cpu.has` is `false` at compile time (`@run`). It is a
+runtime test, so `inline if @cpu.has(…)` is an error.
+
+`@cpu.enable(.arch.feature, …)` after a function's return type lets its body
+use the features: the function is compiled for the target CPU plus them. A
+`@cpu.enable` function of another architecture than the target's compiles to
+a stub. `@cpu.enable` is not allowed on `main`, on an OS entry point, on an
+`extern` or `export` function, on a `@get` or `@set` accessor, or on a
+function with a compile-time value parameter.
+
+`@intrinsic("llvm.…")` declares, in `modules/std/arch`, a bodyless function
+that is the LLVM intrinsic of that exact name. Its parameters and result are
+integers, floats, pointers, or `@Vector`s of integers or floats, and its
+signature is the intrinsic's. A parameter that LLVM takes as an immediate is a
+compile-time `$` parameter, and only such a parameter is. `@cpu.require(…)`
+names the features that a call needs. An `extern` that names an `llvm.*`
+symbol is an error. An `@intrinsic` does not run at compile time: a `@run`
+that reaches one is an error at the call.
+
+A call of an `@intrinsic`, and a call or a reference of a `@cpu.enable`
+function, needs each of its features to be proven where it is written: the
+target CPU has it, the calling function has `@cpu.enable` of it, or the code is
+in the branch of an `if` whose condition holds only when `@cpu.has` of it is
+true (through `!`, `and`, `or`, `== true` and `== false`). A feature that the
+`then` branch of `if !@cpu.has(f) { return; }` does not reach is proven after
+the `if`.
+
+```sx
+@import "modules/std/arch/x86.sx";
+
+fold :: (x: @Vector(2, i64), k: @Vector(2, i64)) -> @Vector(2, i64) @cpu.enable(.x86.pclmul) {
+    x86.pclmulqdq(x, k, 0x00) ^ x86.pclmulqdq(x, k, 0x11)
+}
+
+step :: (x: @Vector(2, i64), k: @Vector(2, i64)) -> @Vector(2, i64) {
+    if @cpu.has(.x86.pclmul) { return fold(x, k); }
+    x
+}
+```
 
 In value position a folded `inline if` produces its taken arm's value:
 
@@ -6865,7 +6934,7 @@ a warnings-only build still exits 0.
 | Flag | Description |
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
-| `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: generic). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture |
+| `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: `apple-m1` on macOS `aarch64`, `generic` on other targets). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture. A name that the LLVM target does not know is an error |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
 | `-o <path>` | Output path (overrides `outputPath`) |
 
