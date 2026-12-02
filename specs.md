@@ -6452,13 +6452,13 @@ path to it proves. A global's initializer and a `@run` build constant data,
 so they have only the target CPU's features. An `@intrinsic` has no address: a
 reference of it, and its promotion to a `Closure`, is an error.
 
-A branch whose condition holds only when `@cpu.has` of a feature of another
-architecture than the target's is true does not run, and it is not compiled.
-The same holds for `b` in `a and b` when `a` is such a test. A condition that
-is a `bool` literal, or a `@cpu.has` of another architecture through `!`,
-`and`, `or` and a comparison with `true` or `false`, decides its branch before
-the program runs: every check (typing, error inference, the assignment of a
-named return) sees only the branch that runs.
+Code that runs only when `@cpu.has` of a feature of another architecture than
+the target's is true does not run, and it is not compiled: on x86-64, the code
+after `if !ready or !@cpu.has(.aarch64.crc) { return; }` is not compiled. A
+condition that is a `bool` literal, or a `@cpu.has` of another architecture
+through `!`, `and`, `or` and a comparison with `true` or `false`, decides its
+branch before the program runs: every check (typing, error inference, the
+assignment of a named return) sees only the branch that runs.
 
 ```sx
 @import "modules/std/arch/x86.sx";

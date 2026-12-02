@@ -1006,16 +1006,22 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     const else_bb: ?BlockId = if (has_else) self.freshBlock("if.else") else null;
     const merge_params: []const TypeId = if (is_value) &.{result_type} else &.{};
     const merge_bb = self.freshBlockWithParams("if.merge", merge_params);
+    const false_foreign = lower_cpu.narrowsToForeignArch(self, ie.condition, false);
+    const dead_false: ?BlockId = if (!has_else and false_foreign) self.freshBlock("if.foreign") else null;
 
     // Conditional branch
     self.builder.condBrCpu(
         cond,
         then_bb,
         &.{},
-        if (else_bb) |eb| eb else merge_bb,
+        else_bb orelse dead_false orelse merge_bb,
         &.{},
         lower_cpu.cpuEdges(ie.condition),
     );
+    if (dead_false) |bb| {
+        self.builder.switchToBlock(bb);
+        self.builder.emitUnreachable();
+    }
 
     // Then branch
     self.builder.switchToBlock(then_bb);
@@ -1095,7 +1101,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     if (has_else) {
         self.builder.switchToBlock(else_bb.?);
         self.applyNarrowing(present_false.items);
-        if (lower_cpu.narrowsToForeignArch(self, ie.condition, false)) {
+        if (false_foreign) {
             self.builder.emitUnreachable();
             else_diverged = true;
         } else if (is_value) {
@@ -1127,7 +1133,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
             }
         }
         if (!else_diverged) joinNarrowEdge(self, &merged, self.narrowSnapshot());
-    } else {
+    } else if (!false_foreign) {
         self.applyNarrowing(present_false.items);
         joinNarrowEdge(self, &merged, self.narrowSnapshot());
     }
@@ -1276,7 +1282,13 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     // order: the body comes after every block the condition creates.
     const body_bb = self.freshBlock("while.body");
     const exit_bb = self.freshBlock("while.exit");
-    self.builder.condBrCpu(cond.test_bit, body_bb, &.{}, exit_bb, &.{}, lower_cpu.cpuEdges(we.condition));
+    const exit_foreign = lower_cpu.narrowsToForeignArch(self, we.condition, false);
+    const dead_exit: ?BlockId = if (exit_foreign) self.freshBlock("while.foreign") else null;
+    self.builder.condBrCpu(cond.test_bit, body_bb, &.{}, dead_exit orelse exit_bb, &.{}, lower_cpu.cpuEdges(we.condition));
+    if (dead_exit) |bb| {
+        self.builder.switchToBlock(bb);
+        self.builder.emitUnreachable();
+    }
 
     // Body
     self.builder.switchToBlock(body_bb);
@@ -1311,7 +1323,9 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
         self.builder.br(header_bb, &.{});
     }
 
-    // Continue at exit
+    // Continue at exit, which only a `break` reaches when the condition's
+    // false edge proves a feature of another architecture.
+    if (exit_foreign) _ = self.builder.leave();
     self.builder.switchToBlock(exit_bb);
     return self.builder.constInt(0, .void);
 }
