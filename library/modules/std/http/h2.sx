@@ -1199,13 +1199,17 @@ private H2ClientWatch :: struct {
     rdLive: bool = false;
     wrLive: bool = false;
     ending: bool = false;
+    // The fibers in `await`, and `endWatch` while it waits for the end. The
+    // last of them frees the watch once `retired`.
+    waiters: u8 = 0;
+    retired: bool = false;
 
     // Waits until an event of the socket comes after `mark`, `word` moves
     // from `seen`, the clock of `time.monoNs` reaches `deadlineNs`, or a
     // cancel. Arms the write watch where `wants.write`, and the read watch
     // again where io_uring ended it. Gives null at once where the loop
-    // refuses to arm a watch that the wait needs. The writer waits with
-    // `writer`.
+    // refuses to arm a watch that the wait needs, and gives null where the
+    // watch ended during the wait. The writer waits with `writer`.
     await :: (self: *H2ClientWatch, wants: FdWants, word: *u32, seen: u32, deadlineNs: ?i64, mark: u32, writer: bool) -> (?FdWake, !IoErr.Canceled) {
         if !self.rdLive { self.rdLive = evm.evented.watchReady(self.core, self.fd, *self.rop.op); }
         if wants.write and !self.wrLive {
@@ -1214,8 +1218,15 @@ private H2ClientWatch :: struct {
         if !self.rdLive or (wants.write and !self.wrLive) { return null; }
         if self.seq.load(.relaxed) != mark { return .ready; }
         if writer { self.wtarget = word; } else { self.target = word; }
+        self.waiters += 1;
         canceled := false;
         context.io.futexWait(word, seen, io.untilNs(deadlineNs)) catch { canceled = true; };
+        self.waiters -= 1;
+        if self.retired {
+            if self.waiters == 0 { self.a.deallocBytes(self); }
+            if canceled { raise .Canceled; }
+            return null;
+        }
         taken := if writer then self.wtarget == null else self.target == null;
         if writer { self.wtarget = null; } else { self.target = null; }
         if canceled { raise .Canceled; }
@@ -1587,12 +1598,24 @@ H2Conn :: struct {
     }
 
     // Ends the watch of the socket, on its worker, and returns once no
-    // event of it follows.
+    // event of it follows. A fiber that waits on the watch goes on, and
+    // the last of them frees it.
     endWatch :: (self: *H2Conn) {
         w := self.watch ?? { return; };
         self.watch = null;
+        w.retired = true;
+        if t := w.target {
+            w.target = null;
+            h2Bump(t);
+        }
+        if t := w.wtarget {
+            w.wtarget = null;
+            h2Bump(t);
+        }
+        w.waiters += 1;
         evm.evented.endHeldWatch(*w.hold);
-        w.a.deallocBytes(w);
+        w.waiters -= 1;
+        if w.waiters == 0 { w.a.deallocBytes(w); }
     }
 
     // Takes `s` out of the open streams. The stream that takes its place in
