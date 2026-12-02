@@ -571,6 +571,9 @@ private Conn :: struct {
     // fiberDone (+ fiberEarly when it responded over an unfinished body)
     // and finalizeFibers attaches the response.
     fiberOn: bool = false;
+    // The fiber of the `FiberJob` while its handler runs: the sweep cancels
+    // it at the handler deadline.
+    jobFiber: ?*evm.evented.Fiber = null;
     fiberWord: u32 = 0;
     fiberDone: bool = false;
     fiberEarly: bool = false;
@@ -891,6 +894,13 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
 private runFiberJob :: (job: *FiberJob) {
     srv := job.srv;
     cfg := *srv.srv.cfg;
+    // A sweep or a close before the start of the task ended the request.
+    start: *Conn = *srv.conns[job.slot];
+    if start.gen != job.gen or (start.state != CONN_HANDLING and start.state != CONN_BODY) {
+        srv.srv.ownAlloc.deallocBytes(job);
+        return;
+    }
+    start.jobFiber = evm.evented.currentFiber(srv.core?!);
     resp : Response = .{};
     arena := mem.Arena.init(srv.srv.ownAlloc, 65536);
     keep := job.keep;
@@ -906,21 +916,27 @@ private runFiberJob :: (job: *FiberJob) {
         isHead := asciiIeq(job.req.method, "head");
         h(*job.req, *resp, srv.srv.ctx);
         conn: *Conn = *srv.conns[job.slot];
+        if conn.gen == job.gen { conn.jobFiber = null; }
         // The connection of the request ended or faulted under its body:
         // no response.
         faulted = job.readFault and conn.gen == job.gen;
         // A closed or reused slot makes the response moot.
         if !faulted and conn.gen == job.gen and (conn.state == CONN_HANDLING or conn.state == CONN_BODY) {
             early := conn.state == CONN_BODY;
-            if early {
-                // The handler answered over an unfinished body: reads stop,
-                // the buffered framing goes, and the connection closes with
-                // a linger after the response.
+            // A receive that found no memory dropped bytes of the stream
+            // while the handler ran (`closeAfter`): the response is the last
+            // one.
+            if early or conn.closeAfter {
                 keep = false;
                 if up := resp.upgrade {
                     refused = up;
                     resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
                 }
+            }
+            if early {
+                // The handler answered over an unfinished body: reads stop,
+                // the buffered framing goes, and the connection closes with
+                // a linger after the response.
                 srv.readOff(job.slot);
                 srv.tlsWantDrop(job.slot);
                 conn.readLen = 0;
@@ -940,6 +956,7 @@ private runFiberJob :: (job: *FiberJob) {
             conn.readLen = rest;
             conn.resetParse();
             conn.fiberEarly = early;
+            conn.handlerDeadline = 0;
             conn.fiberDone = true;
             srv.fiberDoneN += 1;
             if !conn.doneListed {
@@ -960,7 +977,8 @@ private runFiberJob :: (job: *FiberJob) {
     } else {
         arena.deinit();
     }
-    if faulted {
+    // `dropSwitch` above can park: the slot can be another connection now.
+    if faulted and srv.conns[job.slot].gen == job.gen {
         srv.emit(EventKind.READ_FAULT, job.slot, 0);
         srv.connClose(job.slot);
     }
@@ -1977,7 +1995,7 @@ WorkerServer :: struct {
         if c.state == CONN_FREE { return 0; }
         if c.state == CONN_HANDLING { return c.handlerDeadline; }
         if c.state == CONN_H2 { return 0; }
-        if c.state == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null { return c.handlerDeadline; }
+        if c.state == CONN_BODY and c.bodyMode == 0 and (c.inlineFiber != null or c.fiberOn) { return c.handlerDeadline; }
         return c.deadline;
     }
 
@@ -2493,6 +2511,7 @@ WorkerServer :: struct {
             io.wakeWord(*conn.fiberWord);
             conn.fiberOn = false;
         }
+        conn.jobFiber = null;
         if conn.fiberDone {
             conn.fiberDone = false;
             self.fiberDoneN -= 1;
@@ -2752,7 +2771,7 @@ WorkerServer :: struct {
                 continue;
             }
             st := c.state;
-            failedBody := st == CONN_BODY and c.bodyMode == 0 and c.inlineFiber != null;
+            failedBody := st == CONN_BODY and c.bodyMode == 0 and (c.inlineFiber != null or c.fiberOn);
             // Handler-deadline enforcement for an inline handler that parked
             // on the reactor fiber (an inline handler that runs can't be
             // preempted): reply 504, cancel the fiber of the handler, and
@@ -2764,10 +2783,15 @@ WorkerServer :: struct {
                 c.handlerDeadline = 0;
                 // A handler that parked on the reactor fiber still views the
                 // read buffer: the new generation keeps its response off the
-                // slot, and the read watch stays paused until the close.
+                // slot, and the read watch stays paused until the close. A
+                // `FiberJob` that did not start yet ends at its start.
                 if f := c.inlineFiber {
                     c.gen += 1;
                     self.core?!.requestCancel(f);
+                } else if c.fiberOn {
+                    c.gen += 1;
+                    if f := c.jobFiber { self.core?!.requestCancel(f); }
+                    c.jobFiber = null;
                 }
                 // Discard any pipelined bytes; serialize the 504.
                 resp : Response = .{ status = 504, body = reasonFor(504) };
@@ -2917,6 +2941,7 @@ WorkerServer :: struct {
             context.io.futexWaitUncancelable(*self.loopWord, seen);
         }
         self.core = null;
+        self.worker = null;
     }
 
     // The task of a shard of `Server.startShards` on its worker.
@@ -3227,19 +3252,15 @@ WorkerServer :: struct {
     // delivery deadline, never in total).
     bodyEof :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        // a fiber parked in readBody is woken by state changes too
-        // (this eof may arrive with no byte progress this pump — e.g. the
-        // trailer's final CRLF alone).
-        if c.fiberOn { io.wakeWord(*c.fiberWord); }
         c.bodyMode = 0;
         self.readOff(slot);
         c.state = CONN_HANDLING;
         // Reading just parked for the handler stretch —
         // drop any unresolved cross-direction want + cross-armed watch.
         self.tlsWantDrop(slot);
-        // A handler that parked on the reactor path gets a handler deadline.
-        // A `FiberJob` has none.
-        if self.srv.cfg.handlerTimeoutMs > 0 and c.inlineFiber != null {
+        // A handler that parked on the reactor path, or a `FiberJob`, gets a
+        // handler deadline.
+        if self.srv.cfg.handlerTimeoutMs > 0 and (c.inlineFiber != null or c.fiberOn) {
             c.handlerDeadline = self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
             self.armSlot(slot, c.handlerDeadline);
         } else {
@@ -3266,7 +3287,6 @@ WorkerServer :: struct {
         c.bodyMode = 0;
         c.closeAfter = true;
         c.lingerClose = true;   // the client is mid-upload: linger so the response lands
-        if c.fiberOn { io.wakeWord(*c.fiberWord); }   // -1 to a parked reader
         countAdd(*self.st4xx, 1);
         self.emit(EventKind.PARSE_ERROR, slot, 400);
         // Give the handler's response time to materialize — the delivery
@@ -3427,12 +3447,6 @@ WorkerServer :: struct {
         }
         if progressed and self.conns[slot].state == CONN_BODY {
             self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
-            // byte progress wakes the conn's fiber (a parked reader).
-            // (The eof transition wakes inside
-            // bodyEof — it can arrive with no byte progress.)
-            if self.conns[slot].fiberOn {
-                io.wakeWord(*self.conns[slot].fiberWord);
-            }
         }
         return got;
     }
@@ -3457,7 +3471,9 @@ WorkerServer :: struct {
             if got > 0 { return got; }
             if c.state != CONN_BODY { return 0; }
             if c.bodyMode == 0 { return self.bodyFailed(slot); }
-            if c.readLen == c.readCap and !self.growReadBuf(slot, 0) {
+            // A receive of the ring grows the buffer past `readBufCap`: a
+            // framing line that long is bad framing.
+            if c.readLen >= self.srv.cfg.readBufCap or (c.readLen == c.readCap and !self.growReadBuf(slot, 0)) {
                 self.bodyAbort(slot);
                 return self.bodyFailed(slot);
             }
@@ -3487,7 +3503,8 @@ WorkerServer :: struct {
     // The end of a body read in bad framing or a read fault. A handler that
     // parked gets its handler deadline here.
     bodyFailed :: (self: *WorkerServer, slot: i64) -> i64 {
-        if self.conns[slot].inlineFiber != null { self.armHandlerDeadline(slot); }
+        c: *Conn = *self.conns[slot];
+        if c.inlineFiber != null or c.fiberOn { self.armHandlerDeadline(slot); }
         return -1;
     }
 
@@ -3976,14 +3993,16 @@ WorkerServer :: struct {
             // The DELIVERY deadline bounds body progress (stall-based —
             // pumpBody refreshes it on every piece).
             conn.handlerDeadline = 0;
-            conn.fiberOn = true;
-            self.fiberTasks.async(||_{ job } { runFiberJob(job); });
-            // From here the front of readBuf is body framing.
+            // From here the front of readBuf is body framing. The slot is
+            // whole before the task starts: a task with no memory for a
+            // fiber runs at once.
             rest := conn.readLen - hdrTotal;
             if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
             conn.readLen = rest;
             conn.resetParse();
             self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            conn.fiberOn = true;
+            self.fiberTasks.async(||_{ job } { runFiberJob(job); });
             return false;
         }
 
@@ -4106,13 +4125,12 @@ WorkerServer :: struct {
         // with its cross-armed watch.
         self.tlsWantDrop(slot);
         conn.headReq = isHead;
-        // (cooperative): no hard handler deadline — Request.deadlineMs stays
-        // the advisory budget.
-        conn.handlerDeadline = 0;
-        self.wheelUnlink(slot);
+        // The sweep cancels the job at the handler deadline and sends 504.
         conn.fiberOn = true;
-        self.fiberTasks.async(||_{ job } { runFiberJob(job); });
+        self.armHandlerDeadline(slot);
         self.readOff(slot);
+        // A task with no memory for a fiber runs at once.
+        self.fiberTasks.async(||_{ job } { runFiberJob(job); });
         return false;
     }
 
