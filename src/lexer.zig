@@ -243,6 +243,10 @@ pub const Lexer = struct {
                     .{ "@get", Tag.at_get },
                     .{ "@set", Tag.at_set },
                     .{ "@context.extend", Tag.at_context_extend },
+                    .{ "@intrinsic", Tag.at_intrinsic },
+                    .{ "@cpu.require", Tag.at_cpu_require },
+                    .{ "@cpu.enable", Tag.at_cpu_enable },
+                    .{ "@cpu.has", Tag.at_cpu_has },
                 };
                 inline for (directives) |d| {
                     const keyword = d[0];

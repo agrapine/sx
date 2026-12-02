@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const instances = @import("../instances.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -187,7 +188,7 @@ pub fn comptimeIndexOf(self: *Lowering, index: *const Node) ?i64 {
         .int_literal => |lit| return lit.value,
         .char_literal => |lit| return lit.value,
         else => {
-            const cv = self.evalComptimeValue(index) orelse return null;
+            const cv = self.evalComptimeValue(index).get() orelse return null;
             return if (cv == .int_val) cv.int_val else null;
         },
     }
@@ -1540,6 +1541,7 @@ pub fn monomorphizePackFn(
 
     const name_id = self.module.types.internString(owned_name);
     const fid = self.builder.beginFunction(name_id, params.items, ret_ty);
+    lower_cpu.applyFnDeclAttrs(self, fd, fid);
     self.pack_instances.put(instances.ownKey(self.alloc, key), fid) catch @panic("out of memory");
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
     self.builder.currentFunc().is_naked = (fd.abi == .naked);
@@ -1638,7 +1640,7 @@ pub fn monomorphizePackFn(
 
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
-    self.lowerFunctionBody(fd.body, ret_ty, refused != null);
+    if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, refused != null);
     if (refused) |answer| if (!self.expansion.awaiting()) lower_returns.refuseAnswer(self, fd, fd.name, answer);
     self.builder.finalize();
     self.instanceEnded(&self.pack_instances, key, fid);

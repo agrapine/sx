@@ -398,6 +398,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .default_value,
         .inferred_type,
         .intrinsic_expr,
+        .cpu_has,
         => {},
     }
 }

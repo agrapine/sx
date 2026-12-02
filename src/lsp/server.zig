@@ -12,6 +12,8 @@ const sx = struct {
     pub const print = @import("../print.zig");
 };
 const lsp = @import("types.zig");
+const contracts = @import("../contracts.zig");
+const cpu_features = @import("../cpu_features.zig");
 const doc_mod = @import("document.zig");
 const DocumentStore = doc_mod.DocumentStore;
 const Document = doc_mod.Document;
@@ -747,6 +749,10 @@ pub const Server = struct {
         var items = std.ArrayList(lsp.CompletionItem).empty;
 
         if (extractDotPrefix(doc.source, cursor_offset)) |prefix| {
+            if (try self.appendCompilerFactCompletions(&items, prefix)) {
+                const items_json = try lsp.completionItemsJson(self.allocator, items.items);
+                return try self.sendResponse(id_json, items_json);
+            }
             if (doc.sema orelse doc.last_good_sema) |sema| {
                 // `context.` — the assembled Context's fields: the builtin
                 // prefix plus every `@context.extend` field in the workspace.
@@ -788,6 +794,39 @@ pub const Server = struct {
 
         const items_json = try lsp.completionListJson(self.allocator, items.items);
         try self.sendResponse(id_json, items_json);
+    }
+
+    /// The members of the compiler's facts after `prefix`: the fields of
+    /// `@host`, the architectures of `@host.cpu`, the features of
+    /// `@host.cpu.<arch>`, and the forms of `@cpu`. False for any other prefix.
+    fn appendCompilerFactCompletions(self: *Server, items: *std.ArrayList(lsp.CompletionItem), prefix: []const u8) !bool {
+        if (std.mem.eql(u8, prefix, "@host")) {
+            for (contracts.find("@host").?.fields) |f| {
+                try items.append(self.allocator, .{ .label = f.name, .kind = @intFromEnum(lsp.CompletionItemKind.Field), .detail = f.type_name });
+            }
+            return true;
+        }
+        if (std.mem.eql(u8, prefix, "@host.cpu")) {
+            for (std.enums.values(cpu_features.Arch)) |arch| {
+                try items.append(self.allocator, .{ .label = @tagName(arch), .kind = @intFromEnum(lsp.CompletionItemKind.Field), .detail = "CPU features" });
+            }
+            return true;
+        }
+        if (std.mem.startsWith(u8, prefix, "@host.cpu.")) {
+            const arch = std.meta.stringToEnum(cpu_features.Arch, prefix["@host.cpu.".len..]) orelse return false;
+            for (cpu_features.features) |f| {
+                if (f.arch != arch) continue;
+                try items.append(self.allocator, .{ .label = f.sx_name, .kind = @intFromEnum(lsp.CompletionItemKind.Field), .detail = f.llvm_name });
+            }
+            return true;
+        }
+        if (std.mem.eql(u8, prefix, "@cpu")) {
+            for ([_][]const u8{ "has", "require", "enable" }) |form| {
+                try items.append(self.allocator, .{ .label = form, .kind = @intFromEnum(lsp.CompletionItemKind.Keyword), .detail = "@cpu" });
+            }
+            return true;
+        }
+        return false;
     }
 
     fn collectMatchEnumCompletions(self: *Server, items: *std.ArrayList(lsp.CompletionItem), doc: *const Document, cursor_offset: u32) !void {
@@ -2729,6 +2768,8 @@ pub const Server = struct {
         }
 
         if (start == dot_pos) return null;
+        // An `@` name (`@host`, `@cpu`) keeps its `@`.
+        if (start > 0 and source[start - 1] == '@') start -= 1;
         const prefix = source[start..dot_pos];
 
         var trimmed_start: usize = 0;

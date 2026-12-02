@@ -97,3 +97,37 @@ test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the
     const plist = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ app, "Contents", "Info.plist" }), a, .unlimited);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>ITSAppUsesNonExemptEncryption</key>\n    <false/>") != null);
 }
+
+test "a call of an @intrinsic of another architecture than the target's is an error at the call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    // SSE2 is in every x86-64 CPU, so the declaration needs no `@cpu.require`.
+    try tmp.dir.createDirPath(io, "lib/modules/std/arch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/modules/std/arch/probe.sx",
+        .data = "probe :: scope {\n    madd :: (a: @Vector(8, i16), b: @Vector(8, i16)) -> @Vector(4, i32) @intrinsic(\"llvm.x86.sse2.pmadd.wd\");\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data = "@import \"modules/std.sx\";\n@import \"modules/std/arch/probe.sx\";\n\nmain :: () {\n    a : @Vector(8, i16) = .[1, 2, 3, 4, 5, 6, 7, 8];\n    print(\"{}\\n\", probe.madd(a, a)[0]);\n}\n",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("SX_STDLIB_PATH", try std.fs.path.join(a, &.{ abs_tmp, "lib" }));
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "build", "main.sx", "--target", "aarch64-linux-gnu", "-o", "main" },
+        .cwd = .{ .path = abs_tmp },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "'llvm.x86.sse2.pmadd.wd' is an intrinsic of 'x86', and the target is not") != null);
+}

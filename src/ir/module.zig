@@ -6,6 +6,9 @@ const ast = @import("../ast.zig");
 const verify = @import("verify.zig");
 const compiler_hooks = @import("compiler_hooks.zig");
 
+pub const CpuSet = inst.CpuSet;
+pub const cpuSetOf = inst.cpuSetOf;
+
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
 const TypeTable = types.TypeTable;
@@ -72,6 +75,8 @@ pub const Module = struct {
     /// From there the type table holds every set's final layout, so a size is
     /// measured straight off it.
     open_sets_final: bool = false,
+    /// The CPU features that the target enables in every function.
+    cpu_baseline: CpuSet = CpuSet.initEmpty(),
     /// Measurements published BEFORE the freeze, for types whose sets nothing can
     /// still grow. A published measurement is the program's final answer for that
     /// type — which is what lets a compile-time evaluation read a set's size
@@ -997,14 +1002,26 @@ pub const Builder = struct {
     }
 
     pub fn condBr(self: *Builder, cond: Ref, then_target: BlockId, then_args: []const Ref, else_target: BlockId, else_args: []const Ref) void {
-        const t_args = self.module.slice_arena.allocator().dupe(Ref, then_args) catch unreachable;
-        const e_args = self.module.slice_arena.allocator().dupe(Ref, else_args) catch unreachable;
+        self.condBrCpu(cond, then_target, then_args, else_target, else_args, .{ .then = CpuSet.initEmpty(), .@"else" = CpuSet.initEmpty() });
+    }
+
+    /// A `cond_br` whose edges prove the CPU features of `cpu`.
+    pub fn condBrCpu(self: *Builder, cond: Ref, then_target: BlockId, then_args: []const Ref, else_target: BlockId, else_args: []const Ref, cpu: inst.CpuEdges) void {
+        const arena = self.module.slice_arena.allocator();
+        const t_args = arena.dupe(Ref, then_args) catch unreachable;
+        const e_args = arena.dupe(Ref, else_args) catch unreachable;
+        const edges: ?*const inst.CpuEdges = if (cpu.then.count() == 0 and cpu.@"else".count() == 0) null else blk: {
+            const owned = arena.create(inst.CpuEdges) catch unreachable;
+            owned.* = cpu;
+            break :blk owned;
+        };
         self.emitVoid(.{ .cond_br = .{
             .cond = cond,
             .then_target = then_target,
             .then_args = t_args,
             .else_target = else_target,
             .else_args = e_args,
+            .cpu = edges,
         } }, .void);
     }
 

@@ -646,8 +646,8 @@ pub fn compileCToObjects(
                         llvm_version,
                         selection.clang_triple,
                         target_config.sysroot,
-                        if (target_config.cpu) |cp| std.mem.span(cp) else null,
-                        if (target_config.features) |f| std.mem.span(f) else null,
+                        std.mem.span(target_config.getCpu()),
+                        std.mem.span(target_config.getFeatures()),
                     );
                     cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
                     if (loadCachedObject(cache_path.?)) |cached| {
@@ -665,7 +665,7 @@ pub fn compileCToObjects(
                 src_z.ptr,
                 args_ptr,
                 args_len,
-                target_config.cpu,
+                target_config.getCpu(),
                 target_config.features,
                 &err_msg,
             );
@@ -790,8 +790,8 @@ pub fn compileCWithEmcc(
                         emcc_version.?,
                         triple,
                         null,
-                        null,
-                        null,
+                        std.mem.span(target_config.getCpu()),
+                        std.mem.span(target_config.getFeatures()),
                     );
                     cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
                     if (loadCachedObject(cache_path.?)) |cached| {
@@ -809,6 +809,8 @@ pub fn compileCWithEmcc(
 
             var argv = std.ArrayList([]const u8).empty;
             try argv.appendSlice(allocator, &.{ emcc, "-c", opt_flag, src, "-o", out_path });
+            try argv.append(allocator, try std.fmt.allocPrint(allocator, "-mcpu={s}", .{target_config.getCpu()}));
+            if (target_config.baselineHasFeature("simd128") orelse false) try argv.append(allocator, "-msimd128");
             // wasm64: compile C sources with memory64 support
             if (target_config.isWasm64()) {
                 try argv.append(allocator, "-sMEMORY64");

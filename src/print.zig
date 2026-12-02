@@ -11,6 +11,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const contracts = @import("contracts.zig");
+const cpu_features = @import("cpu_features.zig");
 const token = @import("sxlex").token;
 
 const Node = ast.Node;
@@ -167,6 +168,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         .undef_literal => try writer.writeAll("---"),
         .default_value => try writer.writeAll("@default"),
         .caller_site => try writer.writeAll("@caller"),
+        .cpu_has => |set| try printCpuFeatureSet("@cpu.has", set, writer),
         .break_expr => try writer.writeAll("break"),
         .continue_expr => try writer.writeAll("continue"),
         .char_literal => |l| {
@@ -1288,6 +1290,15 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
     }
     if (fd.is_get) try writer.writeAll(" @get");
     if (fd.is_set) try writer.writeAll(" @set");
+    if (fd.llvm_intrinsic) |name| try writer.print(" @intrinsic(\"{s}\")", .{name});
+    if (fd.cpu_require) |set| {
+        try writer.writeByte(' ');
+        try printCpuFeatureSet("@cpu.require", set, writer);
+    }
+    if (fd.cpu_enable) |set| {
+        try writer.writeByte(' ');
+        try printCpuFeatureSet("@cpu.enable", set, writer);
+    }
     try printAbi(fd.abi, writer);
     switch (fd.extern_export) {
         .none => {},
@@ -1295,7 +1306,7 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
         .export_ => try writer.writeAll(" export"),
     }
     if (fd.extern_export != .none) try printLinkageTail(fd.extern_lib, fd.extern_name, writer);
-    if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr) {
+    if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) {
         try writer.writeByte(';');
     } else if (fd.is_arrow) {
         try writer.writeAll(" => ");
@@ -1305,6 +1316,17 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
         try writer.writeByte(' ');
         try emitBare(fd.body, writer);
     }
+}
+
+fn printCpuFeatureSet(head: []const u8, set: ast.CpuFeatureSet, writer: Writer) anyerror!void {
+    try writer.writeAll(head);
+    try writer.writeByte('(');
+    for (set.features, 0..) |index, i| {
+        if (i > 0) try writer.writeAll(", ");
+        const f = cpu_features.features[index];
+        try writer.print(".{s}.{s}", .{ @tagName(f.arch), f.sx_name });
+    }
+    try writer.writeByte(')');
 }
 
 fn printStructBody(sd: *const ast.StructDecl, writer: Writer) anyerror!void {

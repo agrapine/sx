@@ -737,9 +737,9 @@ const Expansion = struct {
             // projects here, and a miss is unfoldable rather than a name the
             // driver waits on.
             .field_access => |fa| {
-                const on_struct = if (ex.self.evalComptimeValue(fa.object)) |root| root == .struct_val else false;
+                const on_struct = if (ex.self.evalComptimeValue(fa.object).get()) |root| root == .struct_val else false;
                 if (!on_struct) return ex.driveQualified(bool, driveCondition, node, src, depth);
-                const v = ex.self.evalComptimeValue(node) orelse return null;
+                const v = ex.self.evalComptimeValue(node).get() orelse return null;
                 return if (v == .bool_val) v.bool_val else null;
             },
             .comptime_expr => |ce| {
@@ -760,7 +760,7 @@ const Expansion = struct {
     /// `==` tests, read through the routes a condition takes.
     fn driveValue(ex: *Expansion, node: *const Node, src: ?[]const u8, depth: u8) ?Lowering.ComptimeValue {
         if (depth > 16) return null;
-        if (ex.self.evalComptimeValue(node)) |v| return v;
+        if (ex.self.evalComptimeValue(node).get()) |v| return v;
         switch (node.data) {
             .int_literal => |il| return .{ .int_val = il.value },
             .char_literal => |cl| return .{ .int_val = cl.value },
@@ -784,7 +784,7 @@ const Expansion = struct {
                 return ex.driveValue(decl.value, cd.source_file, depth + 1);
             },
             .field_access => |fa| {
-                if (ex.self.evalComptimeValue(fa.object)) |root| if (root == .struct_val) return null;
+                if (ex.self.evalComptimeValue(fa.object).get()) |root| if (root == .struct_val) return null;
                 if (ex.self.qualifiedTypeName(fa.object)) |enum_name| {
                     defer ex.self.alloc.free(enum_name);
                     if (ex.enumTag(enum_name, fa.field)) |tag| return tag;

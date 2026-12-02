@@ -1,4 +1,5 @@
 const std = @import("std");
+const static_branch = @import("static_branch.zig");
 const ast = @import("../ast.zig");
 const lower = @import("lower.zig");
 const lower_decl = @import("lower/decl.zig");
@@ -320,6 +321,9 @@ pub const ErrorAnalysis = struct {
                 return nested.contributeRaisedValue(b.stmts[b.stmts.len - 1], tags, edges, dyn, enclosing_fd);
             },
             .if_expr => |ie| if (ie.else_branch) |eb| {
+                if (ie.binding_name == null) if (self.l.staticBranchOutcome(ie.condition)) |outcome| {
+                    return self.contributeRaisedValue(if (outcome) ie.then_branch else eb, tags, edges, dyn, enclosing_fd);
+                };
                 const scope = payloadScope(ie.binding_name, ie.condition, self.locals);
                 var nested = self;
                 nested.locals = &scope;
@@ -341,6 +345,7 @@ pub const ErrorAnalysis = struct {
             .int_literal,
             .float_literal,
             .bool_literal,
+            .cpu_has,
             .string_literal,
             .char_literal,
             .enum_literal,
@@ -508,6 +513,10 @@ pub const ErrorAnalysis = struct {
                 nested.eachTailCallee(b.stmts[b.stmts.len - 1], target, enclosing_fd, visitor);
             },
             .if_expr => |ie| {
+                if (ie.binding_name == null) if (self.l.staticBranchOutcome(ie.condition)) |outcome| {
+                    if (static_branch.takenBranch(ie, outcome)) |taken| self.eachTailCallee(taken, target, enclosing_fd, visitor);
+                    return;
+                };
                 const scope = payloadScope(ie.binding_name, ie.condition, self.locals);
                 var nested = self;
                 nested.locals = &scope;
@@ -596,6 +605,7 @@ pub const ErrorAnalysis = struct {
             .default_value,
             .inferred_type,
             .intrinsic_expr,
+            .cpu_has,
             .library_decl,
             .framework_decl,
             .function_type_expr,
@@ -985,10 +995,15 @@ pub const ErrorAnalysis = struct {
                     var nested = self;
                     nested.locals = &scope;
                     nested.collectErrorSites(stmt, tags, edges, dyn, enclosing_fd);
+                    if (static_branch.staticallyDiverges(stmt, self.l.cpuArch())) break;
                 }
             },
             .if_expr => |ie| {
                 self.collectErrorSites(ie.condition, tags, edges, dyn, enclosing_fd);
+                if (ie.binding_name == null) if (self.l.staticBranchOutcome(ie.condition)) |outcome| {
+                    if (static_branch.takenBranch(ie, outcome)) |taken| self.collectErrorSites(taken, tags, edges, dyn, enclosing_fd);
+                    return;
+                };
                 const scope = payloadScope(ie.binding_name, ie.condition, self.locals);
                 var nested = self;
                 nested.locals = &scope;
@@ -1168,6 +1183,7 @@ pub const ErrorAnalysis = struct {
             .caller_site,
             .comptime_pack_ref,
             .intrinsic_expr,
+            .cpu_has,
             .break_expr,
             .continue_expr,
             => {},
@@ -1189,6 +1205,7 @@ pub const ErrorAnalysis = struct {
             .int_literal,
             .float_literal,
             .bool_literal,
+            .cpu_has,
             .string_literal,
             .char_literal,
             .identifier,
@@ -1616,6 +1633,7 @@ pub const ErrorAnalysis = struct {
             .caller_site,
             .comptime_pack_ref,
             .intrinsic_expr,
+            .cpu_has,
             .break_expr,
             .continue_expr,
             => {},
