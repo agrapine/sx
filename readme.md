@@ -51,6 +51,7 @@ sx lsp                   # start language server
 - [Compression, PNG, and ZIP](docs/compression.md)
 - [Images: decoders, the image view and SVG icons](docs/images.md)
 - [Video and audio: the media player and its views](docs/media.md)
+- [Web pages: the web view, its messages and its snapshots](docs/web.md)
 - [Miniz-to-stdlib crosswalk](docs/compression-miniz-crosswalk.md)
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
@@ -418,6 +419,8 @@ root.clipboard = (*plat).(fluent.Clipboard);
 **Selecting text on UIKit** — the view takes Copy and Select All on the selection of text that is not editable that a fluent root offers, while no field has the focus. The app hands the platform what the root's selection offers after each frame, `gPlat.offerSelection(gRoot.selection.offer())`. The system edit menu shows over the selection while the offer asks for it, which a touch selection does while no finger moves it, and goes when the offer stops asking. Select All shows it again, over the selection the root offers next. Copy and Select All, from the menu or from ⌘C and ⌘A on a hardware keyboard, reach the root as the keys `.copy` and `.selectAll` in the next batch.
 
 **Video and audio** — `AppleMediaPlayer.open(source)` of `modules/platform/apple_media.sx` plays a file or an `http` or `https` URL through AVFoundation on iOS and macOS, and is a `fluent.MediaPlayer`. `fluent.videoPlayer`, `fluent.videoView` and `fluent.audioPlayer` show a player in the layout, with the controls of an HTML media element. [docs/media.md](docs/media.md) describes the player and the views.
+
+**Web pages** — `AppleWebPage.open(size, script)` of `modules/platform/apple_web.sx` is a WKWebView on iOS and macOS, and is a `fluent.WebPage`: it loads HTML from a string or from a URL, injects `script` before the scripts of each page, sends messages to the page and takes the messages that the page sends, and gives a snapshot of its pixels. `fluent.webView(page, pageSize)` places a page in the layout, scaled to its frame. On UIKit, `gPlat.placeWebPages(gRoot.snapshot.webList.items)` after each frame lays each WKWebView over the frame. [docs/web.md](docs/web.md) describes the page, the view and the snapshots.
 
 **A window with no title bar on SDL** — `SdlPlatform{ titleBar = .transparent }` lays a macOS window's content under a title bar that draws its buttons alone; any other host keeps the system's title bar. `windowButtons()` gives the frame those buttons cover, in the window's points from its top-left corner, for a toolbar to keep clear of, and null where the content lies under none: below the system's title bar, in full screen, on another host. `dragRegion` answers whether a point of the content moves the window when dragged. The pointer over such a point is the window's, so the content receives a `.pointerLeave`; a gesture that began on the content keeps the pointer until its button is up. A Windows window has no drag region: SDL's hit test there takes the system's title bar, its buttons and the resize borders for content, so the platform sets none. Under the transparent title bar the active window moves by its drag region alone, so the content takes a press anywhere else in the title bar's strip.
 
