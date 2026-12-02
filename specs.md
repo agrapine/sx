@@ -6382,7 +6382,7 @@ branches are checked as usual.
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 
-The target CPU is `--cpu` with `--features`. With no `--cpu` it is `apple-m1`
+The target CPU is `--cpu`. With no `--cpu` it is `apple-m1`
 on macOS `aarch64` and `generic` on every other target; `--cpu generic` is the
 `generic` CPU on every target, macOS `aarch64` included. A `--cpu` name that
 the LLVM target of the triple does not know is an error.
@@ -6408,15 +6408,27 @@ the program has every feature. One `@cpu.has` names features of one
 architecture, each once. A feature of the target CPU folds to `true`, and a
 feature of another architecture, or one that the target OS gives no way to
 probe, folds to `false`. A feature that a process cannot use (a privileged
-one) is an error. `@cpu.has` is `false` at compile time (`@run`). It is a
-runtime test, so `inline if @cpu.has(…)` is an error.
+one) is an error. `@cpu.has(f)` is true only when the CPU also has each
+feature that LLVM enables with `f` and that the OS can probe. `@cpu.has` is
+`false` at compile time (`@run`). It is a runtime test, so
+`inline if @cpu.has(…)` is an error.
 
 `@cpu.enable(.arch.feature, …)` after a function's return type lets its body
 use the features: the function is compiled for the target CPU plus them. A
 `@cpu.enable` function of another architecture than the target's compiles to
-a stub. `@cpu.enable` is not allowed on `main`, on an OS entry point, on an
-`extern` or `export` function, on a `@get` or `@set` accessor, or on a
-function with a compile-time value parameter.
+a stub. `@cpu.enable` is not allowed where no SX caller proves the features:
+on `main`, on an OS entry point, on an `extern` or `export` function, on a
+`@get` or `@set` accessor, on a function with a compile-time value
+parameter, on an `impl` method, on a method of an `@OpenVariant`, on an
+inherent method that an `impl` adopts, on a method of an `@ObjcClass` or a
+`@JniClass`, and on an `abi(.c)` function that takes or returns a vector
+wider than the target CPU's vector registers.
+
+On x86-64, the default SX convention passes a value that holds a vector wider
+than the vector registers of the target CPU (16 bytes, 32 with AVX, 64 with
+AVX-512F) by address, and returns it through a hidden pointer. A
+`@cpu.enable` function and its caller then agree on where the value is. The C
+convention (`abi(.c)`, `extern`) is the platform's.
 
 `@intrinsic("llvm.…")` declares, in `modules/std/arch`, a bodyless function
 that is the LLVM intrinsic of that exact name. Its parameters and result are
@@ -6427,13 +6439,26 @@ names the features that a call needs. An `extern` that names an `llvm.*`
 symbol is an error. An `@intrinsic` does not run at compile time: a `@run`
 that reaches one is an error at the call.
 
-A call of an `@intrinsic`, and a call or a reference of a `@cpu.enable`
-function, needs each of its features to be proven where it is written: the
-target CPU has it, the calling function has `@cpu.enable` of it, or the code is
-in the branch of an `if` whose condition holds only when `@cpu.has` of it is
-true (through `!`, `and`, `or`, `== true` and `== false`). A feature that the
-`then` branch of `if !@cpu.has(f) { return; }` does not reach is proven after
-the `if`.
+A call of an `@intrinsic`, and a call, a reference or a `Closure` of a
+`@cpu.enable` function, needs each of its features to be proven on every path
+that reaches it: the target CPU has it, the calling function has `@cpu.enable`
+of it, or each path to the code passes a branch on a condition that holds only
+when `@cpu.has` of it is true (through `!`, `and`, `or`, and a comparison with
+`true` or `false`). In `a and b` the operand `b` has the proof of `a`, and in
+`a or b` the proof of `!a`. After `if !@cpu.has(f) { return; }` the feature
+`f` is proven. A proof does not leave the paths that it guards: after a loop,
+a `match`, a `??` fallback or an inlined body, the code has only what every
+path to it proves. A global's initializer, which builds constant data, has
+only the target CPU's features. An `@intrinsic` has no address: a reference of
+it, and its promotion to a `Closure`, is an error.
+
+A branch whose condition holds only when `@cpu.has` of a feature of another
+architecture than the target's is true does not run, and it is not compiled.
+The same holds for `b` in `a and b` when `a` is such a test. A condition that
+is a `bool` literal, or a `@cpu.has` of another architecture through `!`,
+`and`, `or` and a comparison with `true` or `false`, decides its branch before
+the program runs: every check (typing, error inference, the assignment of a
+named return) sees only the branch that runs.
 
 ```sx
 @import "modules/std/arch/x86.sx";

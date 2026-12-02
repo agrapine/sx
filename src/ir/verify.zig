@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const inst = @import("inst.zig");
 const module_mod = @import("module.zig");
+const cpu_proof = @import("cpu_proof.zig");
 
 const TypeId = types.TypeId;
 const TypeTable = types.TypeTable;
@@ -44,6 +45,10 @@ pub const Check = enum {
     awaiting,
     /// The function's body is still being built.
     under_construction,
+    /// A call, a function reference or a closure needs CPU features that
+    /// its block does not prove (`cpu_proof`), and no error has been
+    /// reported.
+    cpu_unproven,
 };
 
 /// The recovery values the lowering's state lets a function hold.
@@ -89,7 +94,19 @@ pub fn verifyModule(module: *const Module, allowed: Allowed) Violations {
     var out: Violations = .{ .alloc = module.alloc };
     for (module.functions.items, 0..) |func, i| {
         const fid = FuncId.fromIndex(@intCast(i));
-        if (func.under_construction) out.add(fid, null, null, .under_construction) else verifyInto(&out, module, fid, allowed);
+        if (func.under_construction) {
+            out.add(fid, null, null, .under_construction);
+            continue;
+        }
+        verifyInto(&out, module, fid, allowed);
+        if (!allowed.poison) {
+            const sites = cpu_proof.unprovenSites(module.alloc, module, fid);
+            defer module.alloc.free(sites);
+            for (sites) |site| {
+                if (site.callee != .intrinsic_ref and func.isComptimeOnly() and func.initializes == null) continue;
+                out.add(fid, site.block, site.index, .cpu_unproven);
+            }
+        }
     }
     return out;
 }

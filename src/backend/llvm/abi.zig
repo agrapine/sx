@@ -385,7 +385,7 @@ pub const AbiLowering = struct {
     /// HFAs, mid-size, and large structs as their raw LLVM types — those
     /// paths are already correct without C-style register packing.
     pub fn abiCoerceDefaultParamType(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef) c.LLVMTypeRef {
-        if (self.e.isMemoryResident(ir_ty)) return self.e.cached_ptr;
+        if (self.e.isMemoryResident(ir_ty) or self.e.holdsWideVector(ir_ty)) return self.e.cached_ptr;
         if (self.e.target_config.isWasm32()) return llvm_ty;
         switch (self.e.ir_mod.types.get(ir_ty)) {
             .slice => return llvm_ty,

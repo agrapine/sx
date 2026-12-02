@@ -194,6 +194,15 @@ pub const ProtocolResolver = struct {
         if (self.protocolImplMethod(proto_ty, p_name, ty, method)) |exact| return exact;
         if (!self.hasConcreteImplDecl(proto_ty, p_name, ty)) return null;
         const adopted = self.l.plainStructAdoptableMethod(ty, method) orelse return null;
+        if (adopted.fd.cpu_enable) |set| {
+            if (self.l.diagnostics) |d| {
+                const saved = d.current_source_file;
+                defer d.current_source_file = saved;
+                d.current_source_file = adopted.source orelse adopted.fd.body.source_file;
+                d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on a method that an 'impl' of '{s}' adopts: its callers cannot prove the features", .{p_name});
+            }
+            return null;
+        }
         return .{ .fd = adopted.fd, .concrete = ty, .source = adopted.source, .is_synthesized_default = false };
     }
 

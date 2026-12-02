@@ -422,6 +422,9 @@ pub const LLVMEmitter = struct {
 
     // Target configuration (stored for ABI decisions during emission)
     target_config: TargetConfig,
+    /// On x86-64, the bytes of the widest vector register that the baseline
+    /// CPU has (16, 32 with AVX, 64 with AVX-512F). Null on other targets.
+    baseline_vector_bytes: ?u64,
 
     // The module's build config, which the comptime evaluations of emission
     // read and write `@BuildOptions` through.
@@ -569,6 +572,7 @@ pub const LLVMEmitter = struct {
             .objc_msg_send_value = null,
             .jni_slots = std.StringHashMap(JniSlotPair).init(alloc),
             .target_config = target_config,
+            .baseline_vector_bytes = target_config.baselineVectorBytes(),
             .build_config = &ir_mod.build_config,
             .di_files = std.StringHashMap(c.LLVMMetadataRef).init(alloc),
             .frame_str_cache = std.StringHashMap(c.LLVMValueRef).init(alloc),
@@ -2151,6 +2155,10 @@ pub const LLVMEmitter = struct {
                 if (param.ty == .void or self.isMemoryResident(param.ty)) continue;
                 const passed = self.ref_map.get(@intCast(pi)).?;
                 const own = self.toLLVMType(param.ty);
+                if (!needs_c_abi_sig and self.holdsWideVector(param.ty)) {
+                    self.ref_map.put(@intCast(pi), c.LLVMBuildLoad2(self.builder, own, passed, "wide")) catch unreachable;
+                    continue;
+                }
                 if (c.LLVMTypeOf(passed) != own) self.ref_map.put(@intCast(pi), self.coerceArg(passed, own)) catch unreachable;
             }
         }
@@ -2794,11 +2802,49 @@ pub const LLVMEmitter = struct {
     }
 
     /// Whether a `ret`-typed result returns through a hidden `sret` pointer at
-    /// parameter 0: a memory-resident result in either convention, and every
-    /// result the C ABI returns indirectly.
+    /// parameter 0: a memory-resident result in either convention, a result
+    /// that holds a wide vector in the default convention, and every result
+    /// the C ABI returns indirectly.
     pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: bool, is_extern: bool) bool {
         if (c_abi) return self.needsByval(ret, self.toLLVMType(ret), is_extern);
-        return self.isMemoryResident(ret);
+        return self.isMemoryResident(ret) or self.holdsWideVector(ret);
+    }
+
+    /// On x86-64, a type that holds a vector wider than `baseline_vector_bytes`.
+    /// The default SX ABI passes it by address and returns it through `sret`:
+    /// the registers that hold it by value depend on the CPU features of each
+    /// function, and a `@cpu.enable` function has more than its caller.
+    pub fn holdsWideVector(self: *LLVMEmitter, ty: TypeId) bool {
+        const limit = self.baseline_vector_bytes orelse return false;
+        if (ty == .void or ty == .noreturn) return false;
+        return llvmHoldsWideVector(c.LLVMGetModuleDataLayout(self.llvm_module), self.toLLVMType(ty), limit);
+    }
+
+    fn llvmHoldsWideVector(dl: c.LLVMTargetDataRef, ty: c.LLVMTypeRef, limit: u64) bool {
+        switch (c.LLVMGetTypeKind(ty)) {
+            c.LLVMVectorTypeKind => return c.LLVMABISizeOfType(dl, ty) > limit,
+            c.LLVMArrayTypeKind => return llvmHoldsWideVector(dl, c.LLVMGetElementType(ty), limit),
+            c.LLVMStructTypeKind => {
+                var i: c_uint = 0;
+                while (i < c.LLVMCountStructElementTypes(ty)) : (i += 1) {
+                    if (llvmHoldsWideVector(dl, c.LLVMStructGetTypeAtIndex(ty, i), limit)) return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// An argument `val` of IR type `ir_ty` for a default-ABI parameter of
+    /// LLVM type `param_ty`. A value that holds a wide vector goes to a stack
+    /// slot, and the callee gets the slot's address.
+    pub fn defaultArg(self: *LLVMEmitter, val: c.LLVMValueRef, ir_ty: TypeId, param_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        if (self.holdsWideVector(ir_ty) and !self.isMemoryResident(ir_ty)) {
+            const slot = self.residentSlot(ir_ty);
+            _ = c.LLVMBuildStore(self.builder, val, slot);
+            return slot;
+        }
+        return self.coerceArg(val, param_ty);
     }
 
     /// Mark the sret parameter of `call` with `sret(<ret_llvm>)`.

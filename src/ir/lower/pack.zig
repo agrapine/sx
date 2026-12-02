@@ -1640,7 +1640,7 @@ pub fn monomorphizePackFn(
 
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
-    self.lowerFunctionBody(fd.body, ret_ty, refused != null);
+    if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, refused != null);
     if (refused) |answer| if (!self.expansion.awaiting()) lower_returns.refuseAnswer(self, fd, fd.name, answer);
     self.builder.finalize();
     self.instanceEnded(&self.pack_instances, key, fid);

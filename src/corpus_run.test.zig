@@ -342,6 +342,8 @@ const BuildConfig = struct {
     /// The `--cpu` of every `sx` invocation of the example (`native`, an LLVM
     /// CPU name).
     cpu: ?[]const u8 = null,
+    /// The `--opt` of the example's build and run (`0`, `1`, `2`, `3`).
+    opt: ?[]const u8 = null,
     /// Bundle smoke-test directive (requires `aot`). After a successful build the
     /// runner asserts each `expect` entry exists under `app` (repo-relative, and
     /// inside `SANDBOX_DIR` — the runner deletes it), then `rm -rf`s the `app`.
@@ -575,6 +577,7 @@ fn withTargetFlags(a: std.mem.Allocator, base: []const []const u8, cfg: BuildCon
     try v.appendSlice(a, base);
     if (cfg.target) |t| try v.appendSlice(a, &.{ "--target", t });
     if (cfg.cpu) |cp| try v.appendSlice(a, &.{ "--cpu", cp });
+    if (cfg.opt) |o| try v.appendSlice(a, &.{ "--opt", o });
     return v.items;
 }
 

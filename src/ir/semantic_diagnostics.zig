@@ -1,4 +1,5 @@
 const std = @import("std");
+const static_branch = @import("static_branch.zig");
 const ast = @import("../ast.zig");
 const imports = @import("../imports.zig");
 const contracts = @import("../contracts.zig");
@@ -766,16 +767,19 @@ pub const UnknownTypeChecker = struct {
         type_vals: *std.ArrayList([]const u8),
     ) void {
         switch (node.data) {
-            .block => |b| for (b.stmts) |s| self.walkBodyTypes(s, declared, in_scope, type_vals),
+            .block => |b| for (b.stmts) |s| {
+                self.walkBodyTypes(s, declared, in_scope, type_vals);
+                if (self.lowering) |l| if (static_branch.staticallyDiverges(s, l.cpuArch())) break;
+            },
             .if_expr => |ie| {
                 self.walkBodyTypes(ie.condition, declared, in_scope, type_vals);
-                // A statically-decided `inline if` lowers only the taken
-                // branch (lowerIfExpr's evalComptimeCondition gate), so only
-                // that branch's annotations are live — a type behind a
+                // A statically-decided `inline if`, and an `if` that
+                // `static_branch` decides, lower only the taken branch, so
+                // only that branch's annotations are live — a type behind a
                 // disabled target/feature must not error from the dead
                 // branch. Unfoldable conditions walk both.
-                const live: ?bool = if (ie.is_comptime)
-                    (if (self.lowering) |l| l.evalComptimeCondition(ie.condition) else null)
+                const live: ?bool = if (self.lowering) |l|
+                    (if (ie.is_comptime) l.evalComptimeCondition(ie.condition) else l.staticBranchOutcome(ie.condition))
                 else
                     null;
                 if (live) |is_true| {

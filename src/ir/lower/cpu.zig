@@ -19,6 +19,8 @@ const Ref = inst_mod.Ref;
 const FuncId = inst_mod.FuncId;
 const Function = inst_mod.Function;
 const CpuSet = mod_mod.CpuSet;
+const cpu_proof = @import("../cpu_proof.zig");
+const static_branch = @import("../static_branch.zig");
 
 /// The directory, under a library root, whose files may declare `@intrinsic`.
 const arch_dir = "modules/std/arch";
@@ -46,13 +48,11 @@ fn featureList(set: []const u16, alloc: std.mem.Allocator) []const u8 {
 }
 
 /// Copies the CPU attributes of `fd` to its IR function: the `@cpu.require`
-/// of an `@intrinsic`, or the `@cpu.enable` of a body. A body under
-/// construction proves its own `@cpu.enable`.
+/// of an `@intrinsic`, or the `@cpu.enable` of a body.
 pub fn applyFnDeclAttrs(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
     const set = fd.cpu_enable orelse fd.cpu_require orelse return;
     const func = self.module.getFunctionMut(fid);
     func.cpu_features = set.features;
-    if (self.builder.cursor.func == fid) self.builder.cursor.cpu_proven.setUnion(mod_mod.cpuSetOf(set.features));
 }
 
 /// Refuses `@cpu.enable` where the function's entry is not an SX call that
@@ -75,11 +75,49 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
         return;
     }
     const tc = self.target_config orelse return;
+    if (fd.abi == .c) if (tc.baselineVectorBytes()) |limit| {
+        const ret_wide = holdsVectorWiderThan(self, self.resolveReturnType(fd), limit);
+        var param_wide = false;
+        for (fd.params) |*p| {
+            if (holdsVectorWiderThan(self, self.resolveParamType(p), limit)) param_wide = true;
+        }
+        if (ret_wide or param_wide)
+            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an 'abi(.c)' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{limit});
+    };
     if (tc.isWasm()) for (set.features) |index| {
         const f = cpu_features.features[index];
         if (f.arch == .wasm and !(tc.baselineHasFeature(f.llvm_name.ptr) orelse false))
-            d.addFmt(.err, set.span, "WebAssembly cannot enable '.wasm.{s}' in one function: build with '--features +{s}'", .{ f.sx_name, f.llvm_name });
+            d.addFmt(.err, set.span, "WebAssembly cannot enable '.wasm.{s}' in one function: build with a '--cpu' that has it", .{f.sx_name});
     };
+}
+
+/// Refuses `@cpu.enable` on the methods of an `impl` and of an
+/// `@OpenVariant`: a call through a protocol value or an open set dispatches
+/// through a table, where no caller proves the features.
+pub fn refuseCpuEnableMethods(self: *Lowering, decls: []const *const Node) void {
+    for (decls) |decl| {
+        switch (decl.data) {
+            .impl_block => |ib| refuseCpuEnableIn(self, decl, ib.methods, "an 'impl' method"),
+            .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+            .const_decl => |cd| switch (cd.value.data) {
+                .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+                else => {},
+            },
+            .namespace_decl => |ns| refuseCpuEnableMethods(self, ns.decls),
+            .scope_decl => |scope| refuseCpuEnableMethods(self, scope.decls),
+            else => {},
+        }
+    }
+}
+
+fn refuseCpuEnableIn(self: *Lowering, decl: *const Node, methods: []const *Node, what: []const u8) void {
+    const d = self.diagnostics orelse return;
+    for (methods) |m| {
+        if (m.data != .fn_decl) continue;
+        const set = m.data.fn_decl.cpu_enable orelse continue;
+        self.setDeclarationContext(decl);
+        d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on {s}: its callers cannot prove the features", .{what});
+    }
 }
 
 /// The type descriptor of `ty` for `sx_llvm_check_intrinsic`, or null for a
@@ -98,6 +136,26 @@ fn descriptor(self: *Lowering, ty: TypeId) ?[]const u8 {
             return std.fmt.allocPrint(self.alloc, "v{d}{s}", .{ v.length, elem }) catch null;
         },
         else => return null,
+    }
+}
+
+/// True when `ty` holds a vector whose size, rounded up to a power of two,
+/// is more than `limit` bytes.
+fn holdsVectorWiderThan(self: *Lowering, ty: TypeId, limit: u64) bool {
+    if (ty.isBuiltin()) return false;
+    switch (self.module.types.get(ty)) {
+        .vector => |v| {
+            const bytes = self.module.types.typeSizeBytes(v.element) * v.length;
+            return std.math.ceilPowerOfTwo(u64, @intCast(bytes)) catch unreachable > limit;
+        },
+        .array => |a| return holdsVectorWiderThan(self, a.element, limit),
+        .@"struct" => |st| {
+            for (st.fields) |f| {
+                if (holdsVectorWiderThan(self, f.ty, limit)) return true;
+            }
+            return false;
+        },
+        else => return false,
     }
 }
 
@@ -140,9 +198,13 @@ pub fn declareLlvmIntrinsic(self: *Lowering, fd: *const ast.FnDecl, name: []cons
         if (d) |diags| diags.addFmt(.err, span, "{s}", .{std.mem.span(msg)});
         return;
     }
-    for (fd.params, 0..) |p, i| {
+    for (fd.params, params.items, 0..) |p, param, i| {
         const imm = i < 64 and (imm_mask >> @intCast(i)) & 1 == 1;
-        if (imm and !p.is_comptime) {
+        const wide = if (self.module.types.integerLayout(param.ty)) |layout| layout.width > 64 else false;
+        if (imm and wide) {
+            if (d) |diags| diags.addFmt(.err, p.type_expr.span, "an immediate of '{s}' is at most 64 bits wide", .{intrinsic_name});
+            ok = false;
+        } else if (imm and !p.is_comptime) {
             if (d) |diags| diags.addFmt(.err, p.name_span, "'{s}' takes an immediate here: write the parameter '${s}'", .{ intrinsic_name, p.name });
             ok = false;
         } else if (!imm and p.is_comptime) {
@@ -160,6 +222,7 @@ pub fn declareLlvmIntrinsic(self: *Lowering, fd: *const ast.FnDecl, name: []cons
     func.has_implicit_ctx = false;
     func.source_file = self.current_source_file;
     func.llvm_intrinsic = self.module.types.internString(intrinsic_name);
+    func.llvm_imm_mask = imm_mask;
     applyFnDeclAttrs(self, fd, fid);
     self.bindDeclFuncId(fd, fid);
 }
@@ -251,12 +314,7 @@ pub fn lowerLlvmIntrinsicCall(self: *Lowering, fd: *const ast.FnDecl, call_node:
             out.* = self.coerceToType(value, self.builder.getRefType(value), param.ty);
         }
     }
-    if (!self.builder.cpuProven(func.cpu_features)) self.builder.cpu_unproven.append(self.module.alloc, .{
-        .func = self.builder.cursor.func.?,
-        .callee = fid,
-        .span = .{ .start = span.start, .end = span.end },
-    }) catch unreachable;
-    return self.builder.emit(.{ .call_llvm_intrinsic = .{ .name = func.llvm_intrinsic.?, .args = args, .requires = func.cpu_features } }, func.ret);
+    return self.builder.emit(.{ .call_llvm_intrinsic = .{ .name = func.llvm_intrinsic.?, .args = args, .imm_mask = func.llvm_imm_mask, .requires = func.cpu_features } }, func.ret);
 }
 
 /// `@cpu.has(…)`: a `.cpu_has` of the set. A feature that a process cannot
@@ -273,7 +331,7 @@ pub fn lowerCpuHas(self: *Lowering, set: ast.CpuFeatureSet) Ref {
 }
 
 /// The CPU features that hold when `cond` is `polarity`: `@cpu.has`, `!`,
-/// `and`, `or`, `== true` and `== false`.
+/// `and`, `or`, and a comparison with `true` or `false`.
 pub fn cpuNarrowedBy(cond: *const Node, polarity: bool) CpuSet {
     switch (cond.data) {
         .cpu_has => |set| return if (polarity) mod_mod.cpuSetOf(set.features) else CpuSet.initEmpty(),
@@ -292,9 +350,14 @@ pub fn cpuNarrowedBy(cond: *const Node, polarity: bool) CpuSet {
                 return l;
             },
             .eq, .neq => {
-                const lit = if (b.rhs.data == .bool_literal) b.rhs.data.bool_literal.value else return CpuSet.initEmpty();
+                const lit, const operand = if (b.rhs.data == .bool_literal)
+                    .{ b.rhs.data.bool_literal.value, b.lhs }
+                else if (b.lhs.data == .bool_literal)
+                    .{ b.lhs.data.bool_literal.value, b.rhs }
+                else
+                    return CpuSet.initEmpty();
                 const same = (lit == (b.op == .eq));
-                return cpuNarrowedBy(b.lhs, if (same) polarity else !polarity);
+                return cpuNarrowedBy(operand, if (same) polarity else !polarity);
             },
             else => return CpuSet.initEmpty(),
         },
@@ -302,32 +365,40 @@ pub fn cpuNarrowedBy(cond: *const Node, polarity: bool) CpuSet {
     }
 }
 
-/// Reports each call or reference that the builder recorded without the
-/// CPU features of its callee.
+/// Reports each call, function reference or closure whose callee's CPU
+/// features are not proven where it stands, and each reference of an
+/// `@intrinsic`.
 pub fn reportUnprovenCpu(self: *Lowering) void {
     const d = self.diagnostics orelse return;
     const saved = d.current_source_file;
     defer d.current_source_file = saved;
-    for (self.builder.cpu_unproven.items) |u| {
-        const caller = self.module.getFunction(u.func);
-        if (caller.isComptimeOnly()) continue;
-        const callee = self.module.getFunction(u.callee);
-        d.current_source_file = caller.source_file;
-        if (u.intrinsic_ref) {
-            d.addFmt(.err, .{ .start = u.span.start, .end = u.span.end }, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(callee.name)});
-            continue;
+    for (self.module.functions.items, 0..) |*caller, fi| {
+        if (caller.under_construction or caller.blocks.items.len == 0) continue;
+        const sites = cpu_proof.unprovenSites(self.alloc, self.module, FuncId.fromIndex(@intCast(fi)));
+        for (sites) |site| {
+            if (site.callee != .intrinsic_ref and caller.isComptimeOnly() and caller.initializes == null) continue;
+            const span = caller.blocks.items[site.block.index()].insts.items[site.index].span;
+            const at: ast.Span = .{ .start = span.start, .end = span.end };
+            d.current_source_file = caller.source_file;
+            const name = switch (site.callee) {
+                .intrinsic_ref => |fid| {
+                    d.addFmt(.err, at, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(self.module.getFunction(fid).name)});
+                    continue;
+                },
+                .func => |fid| self.module.types.getString(self.module.getFunction(fid).name),
+                .intrinsic => |n| self.module.types.getString(n),
+            };
+            var missing: std.ArrayList(u16) = .empty;
+            var it = site.missing.iterator(.{});
+            while (it.next()) |i| missing.append(self.alloc, @intCast(i)) catch {};
+            const list = featureList(missing.items, self.alloc);
+            if (caller.initializes != null) {
+                d.addFmt(.err, at, "'{s}' needs the CPU features {s}, and a global's initializer proves only the target's baseline", .{ name, list });
+                continue;
+            }
+            const id = d.addFmtId(.err, at, "'{s}' needs the CPU features {s}, which are not proven here", .{ name, list });
+            d.addHelpFmt(id, at, null, "test them with 'if @cpu.has({s}) {{ … }}', or call from a function with '@cpu.enable({s})'", .{ list, list });
         }
-        var missing: std.ArrayList(u16) = .empty;
-        for (callee.cpu_features) |i| {
-            if (!self.builder.cpu_baseline.isSet(i)) missing.append(self.alloc, i) catch {};
-        }
-        d.current_source_file = caller.source_file;
-        const id = d.addFmtId(.err, .{ .start = u.span.start, .end = u.span.end }, "'{s}' needs the CPU features {s}, which are not proven here", .{
-            self.module.types.getString(callee.name), featureList(missing.items, self.alloc),
-        });
-        d.addHelpFmt(id, .{ .start = u.span.start, .end = u.span.end }, null, "test them with 'if @cpu.has({s}) {{ … }}', or call from a function with '@cpu.enable({s})'", .{
-            featureList(missing.items, self.alloc), featureList(missing.items, self.alloc),
-        });
     }
 }
 
@@ -340,15 +411,32 @@ pub fn enablesForeignArch(self: *Lowering, fd: *const ast.FnDecl) bool {
     return targetArch(tc) != cpu_features.features[set.features[0]].arch;
 }
 
-/// False when `set` holds a feature of another architecture than the
-/// target's: no branch under it is lowered. Null otherwise; a feature of the
-/// target CPU folds to true only in emission, so `@run` (where `@cpu.has`
-/// is false) still takes the portable branch.
-pub fn staticCpuHas(self: *Lowering, set: ast.CpuFeatureSet) ?bool {
-    const tc = self.target_config orelse return null;
-    const target = targetArch(tc);
-    for (set.features) |index| {
-        if (cpu_features.features[index].arch != target) return false;
+/// The outcome of `cond` that is decided before the program runs
+/// (`static_branch`). A feature of the target CPU folds to true only in
+/// emission, so `@run` (where `@cpu.has` is false) still takes the portable
+/// branch.
+pub fn staticBranchOutcome(self: *Lowering, cond: *const Node) ?bool {
+    return static_branch.staticBranchOutcome(cond, cpuArch(self));
+}
+
+/// The architecture of the target's CPU features, or null without a target.
+pub fn cpuArch(self: *Lowering) ?cpu_features.Arch {
+    return targetArch(self.target_config orelse return null);
+}
+
+/// The `cond_br` edges of a branch on `cond`.
+pub fn cpuEdges(cond: *const Node) inst_mod.CpuEdges {
+    return .{ .then = cpuNarrowedBy(cond, true), .@"else" = cpuNarrowedBy(cond, false) };
+}
+
+/// True when `cond` being `polarity` proves a feature of another
+/// architecture than the target's: no run reaches a branch under it, which
+/// is not lowered.
+pub fn narrowsToForeignArch(self: *Lowering, cond: *const Node, polarity: bool) bool {
+    const arch = cpuArch(self) orelse return false;
+    var it = cpuNarrowedBy(cond, polarity).iterator(.{});
+    while (it.next()) |i| {
+        if (cpu_features.features[i].arch != arch) return true;
     }
-    return null;
+    return false;
 }

@@ -2396,6 +2396,11 @@ pub const Parser = struct {
                 }
             }
 
+            switch (self.tokens.tag(self.tok)) {
+                .at_cpu_enable, .at_cpu_require, .at_intrinsic => return self.fail("'@cpu.enable' and '@intrinsic' are not allowed on a method of an '@ObjcClass' or a '@JniClass': the runtime calls it, and no SX caller proves the features"),
+                else => {},
+            }
+
             // Method body is optional: `;` → declaration (extern or inherited
             // method we just want to call); `{ ... }` → sx-side block body
             // for sx-defined classes; `=> expr;` → expression-body form
@@ -2995,9 +3000,8 @@ pub const Parser = struct {
                 return self.fail("a '@set' accessor takes exactly the receiver and one value parameter");
         }
 
-        const cpu = try self.parseCpuAnnotations();
-
-        const abi = try self.parseOptionalAbi();
+        const cpu = try self.parseFnAnnotations();
+        const abi = cpu.abi orelse .default;
         const extern_export = self.parseOptionalExternExport();
         if (cpu.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
             return self.failAt(cpu.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
@@ -3090,20 +3094,26 @@ pub const Parser = struct {
         } });
     }
 
-    const CpuAnnotations = struct {
+    const FnAnnotations = struct {
+        abi: ?ast.ABI = null,
         llvm_intrinsic: ?[]const u8 = null,
         llvm_intrinsic_span: ast.Span = .{ .start = 0, .end = 0 },
         require: ?ast.CpuFeatureSet = null,
         enable: ?ast.CpuFeatureSet = null,
     };
 
-    /// The `@intrinsic("llvm.…")`, `@cpu.require(…)` and `@cpu.enable(…)`
-    /// annotations after a function's return type, each at most once.
-    fn parseCpuAnnotations(self: *Parser) anyerror!CpuAnnotations {
-        var out: CpuAnnotations = .{};
+    /// The `abi(…)`, `@intrinsic("llvm.…")`, `@cpu.require(…)` and
+    /// `@cpu.enable(…)` annotations after a function's return type, in any
+    /// order, each at most once.
+    fn parseFnAnnotations(self: *Parser) anyerror!FnAnnotations {
+        var out: FnAnnotations = .{};
         while (true) {
             const ann_start = self.tokens.start(self.tok);
             switch (self.tokens.tag(self.tok)) {
+                .kw_abi => {
+                    if (out.abi != null) return self.fail("a function takes one 'abi(…)'");
+                    out.abi = try self.parseOptionalAbi();
+                },
                 .at_intrinsic => {
                     if (out.llvm_intrinsic != null) return self.fail("a function takes one '@intrinsic'");
                     self.advance();

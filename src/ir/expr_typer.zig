@@ -215,7 +215,11 @@ pub const ExprTyper = struct {
                 // If-else types as its branches' unified type. A `noreturn`
                 // branch (one that diverges — `return` / `raise` / `break` /
                 // `continue`) unifies away, so the expression takes the other
-                // branch's type; both diverging → `noreturn`.
+                // branch's type; both diverging → `noreturn`. An `if` that
+                // `static_branch` decides types as its taken branch.
+                if (ie.else_branch != null and ie.binding_name == null) if (self.l.staticBranchOutcome(ie.condition)) |outcome| {
+                    return if (outcome) self.l.thenBranchType(&ie, .bool) else self.l.inferExprType(ie.else_branch.?);
+                };
                 if (ie.else_branch) |eb| {
                     const then_ty = self.l.thenBranchType(&ie, self.l.inferExprType(ie.condition));
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);

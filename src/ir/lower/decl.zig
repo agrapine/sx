@@ -284,6 +284,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // a member declared before its set still finds it, and every member has the
     // layout the admission checks measure.
     admitOpenVariants(self, decls);
+    lower_cpu.refuseCpuEnableMethods(self, decls);
     // Pass 1a': assemble the program Context — append the collected
     // `@context.extend` fields to the registered Context struct. Must run
     // after `scanDecls` (every named type an extension can reference is
@@ -592,7 +593,7 @@ fn cpuFeaturesValue(self: *Lowering, tc: anytype) ?Lowering.ComptimeValue {
             if (f.arch == arch) count += 1;
         }
         const names = self.alloc.alloc([*:0]const u8, count) catch return null;
-        const enabled = self.alloc.alloc(i8, count) catch return null;
+        const enabled = self.alloc.alloc(?bool, count) catch return null;
         const feats = self.alloc.alloc(Field, count) catch return null;
         var i: usize = 0;
         for (cpu_features.features) |f| {
@@ -600,12 +601,13 @@ fn cpuFeaturesValue(self: *Lowering, tc: anytype) ?Lowering.ComptimeValue {
             names[i] = f.llvm_name.ptr;
             i += 1;
         }
-        if (target_arch == arch) tc.baselineHasFeatures(names, enabled) else @memset(enabled, 0);
+        if (target_arch == arch) tc.baselineHasFeatures(names, enabled) else @memset(enabled, false);
         i = 0;
         for (cpu_features.features, 0..) |f, index| {
             if (f.arch != arch) continue;
-            feats[i] = .{ .name = f.sx_name, .value = .{ .bool_val = enabled[i] == 1 } };
-            if (enabled[i] == 1) self.builder.cpu_baseline.set(index);
+            const on = enabled[i] orelse false;
+            feats[i] = .{ .name = f.sx_name, .value = .{ .bool_val = on } };
+            if (on) self.module.cpu_baseline.set(index);
             i += 1;
         }
         arch_fields[ai] = .{ .name = arch_name, .value = .{ .struct_val = feats } };

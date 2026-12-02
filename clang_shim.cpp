@@ -269,7 +269,7 @@ extern "C" int sx_llvm_cpu_is_valid(const char *triple, const char *cpu)
 
 extern "C" int sx_llvm_subtarget_has_features(const char *triple, const char *cpu,
                                               const char *features, const char *const *names,
-                                              int count, signed char *out)
+                                              int count, SxFeatureState *out)
 {
     auto sti = subtargetInfo(triple, cpu, features);
     if (!sti) return 0;
@@ -278,7 +278,9 @@ extern "C" int sx_llvm_subtarget_has_features(const char *triple, const char *cp
         bool known = false;
         for (const llvm::SubtargetFeatureKV &kv : all)
             if (std::strcmp(kv.Key, names[i]) == 0) known = true;
-        out[i] = !known ? -1 : sti->checkFeatures("+" + std::string(names[i])) ? 1 : 0;
+        out[i] = !known                                             ? SX_FEATURE_UNKNOWN
+                 : sti->checkFeatures("+" + std::string(names[i])) ? SX_FEATURE_ENABLED
+                                                                   : SX_FEATURE_DISABLED;
     }
     return 1;
 }
@@ -299,7 +301,7 @@ static llvm::Type *descriptorType(llvm::LLVMContext &ctx, llvm::StringRef d)
         size_t digits = 0;
         while (digits < d.size() && d[digits] >= '0' && d[digits] <= '9') digits++;
         unsigned lanes = 0;
-        if (digits == 0 || d.take_front(digits).getAsInteger(10, lanes)) return nullptr;
+        if (digits == 0 || d.take_front(digits).getAsInteger(10, lanes) || lanes == 0) return nullptr;
         llvm::Type *elem = descriptorType(ctx, d.drop_front(digits));
         if (!elem || elem->isVoidTy() || elem->isVectorTy()) return nullptr;
         return llvm::FixedVectorType::get(elem, lanes);

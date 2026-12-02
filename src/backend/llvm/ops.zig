@@ -1594,7 +1594,10 @@ pub const Ops = struct {
     /// whose features cover it. A constant operand stays a constant inside
     /// the wrapper, so an `immarg` operand stays an immediate. Lowering
     /// checked the declaration against the intrinsic's signature.
-    pub fn emitLlvmIntrinsic(self: Ops, name: []const u8, args: []const Ref, requires: []const u16) void {
+    /// A call of the LLVM intrinsic `name` through an internal wrapper with
+    /// the `requires` target features. Argument `i` with bit `i` of
+    /// `imm_mask` is an immediate: the wrapper holds its constant.
+    pub fn emitLlvmIntrinsic(self: Ops, name: []const u8, args: []const Ref, requires: []const u16, imm_mask: u64) void {
         const e = self.e;
         const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
         const fn_ty = c.LLVMIntrinsicGetType(e.context, id, null, 0);
@@ -1610,7 +1613,7 @@ pub const Ops = struct {
         var passed_tys: std.ArrayList(c.LLVMTypeRef) = .empty;
         defer passed_tys.deinit(e.alloc);
         for (values, 0..) |v, i| {
-            if (c.LLVMIsAConstantInt(v) != null) {
+            if (imm_mask >> @intCast(i) & 1 == 1) {
                 wrapper_name.print(e.alloc, ".{d}_{d}", .{ i, c.LLVMConstIntGetZExtValue(v) }) catch unreachable;
             } else {
                 passed.append(e.alloc, v) catch unreachable;
@@ -1640,8 +1643,8 @@ pub const Ops = struct {
             const inner = e.alloc.alloc(c.LLVMValueRef, values.len) catch unreachable;
             defer e.alloc.free(inner);
             var next: c_uint = 0;
-            for (values, inner) |v, *slot| {
-                if (c.LLVMIsAConstantInt(v) != null) {
+            for (values, inner, 0..) |v, *slot, i| {
+                if (imm_mask >> @intCast(i) & 1 == 1) {
                     slot.* = v;
                 } else {
                     slot.* = c.LLVMGetParam(w, next);
@@ -1660,13 +1663,13 @@ pub const Ops = struct {
     }
 
     pub fn emitCallLlvmIntrinsic(self: Ops, call_op: ir_inst.CallLlvmIntrinsic) void {
-        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(call_op.name), call_op.args, call_op.requires);
+        self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(call_op.name), call_op.args, call_op.requires, call_op.imm_mask);
     }
 
     pub fn emitCall(self: Ops, instruction: *const Inst, call_op: Call) void {
         // Evaluate comptime functions at compile time
         const callee_func = &self.e.ir_mod.functions.items[call_op.callee.index()];
-        if (callee_func.llvm_intrinsic) |name| return self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(name), call_op.args, callee_func.cpu_features);
+        if (callee_func.llvm_intrinsic) |name| return self.emitLlvmIntrinsic(self.e.ir_mod.types.getString(name), call_op.args, callee_func.cpu_features, callee_func.llvm_imm_mask);
 
         // Welded `compiler`-library functions are comptime-only — they have no
         // runtime symbol (the comptime interp dispatches them to a Zig handler).
@@ -1804,6 +1807,10 @@ pub const Ops = struct {
                         continue;
                     }
                 };
+                if (!callee_needs_c_abi) if (param_tys[j - sret_off]) |ir_ty| {
+                    args[j] = self.e.defaultArg(args[j], ir_ty, param_types[j]);
+                    continue;
+                };
                 args[j] = self.e.coerceArg(args[j], param_types[j]);
             }
         }
@@ -1900,7 +1907,7 @@ pub const Ops = struct {
         // Mirror the callee declaration's hidden out-pointer at arg 0.
         const ret_ir = ir_ret orelse instruction.ty;
         const uses_sret = (fp_is_c_abi and ir_ret != null and self.e.needsByval(ir_ret.?, raw_ret_ty, false)) or
-            (!fp_is_c_abi and self.e.isMemoryResident(ret_ir));
+            (!fp_is_c_abi and self.e.returnsThroughSret(ret_ir, false, false));
         const sret_off: usize = if (uses_sret) 1 else 0;
 
         // An argument of a `void` param passes nothing. `passed_at[j]` is the
@@ -1972,7 +1979,7 @@ pub const Ops = struct {
                         // i64); the indirect call type must match it.
                         const llvm_pty = self.e.abiCoerceDefaultParamType(fp[fp_idx], raw_struct);
                         param_tys[j] = llvm_pty;
-                        args[j] = self.e.coerceArg(args[j], llvm_pty);
+                        args[j] = self.e.defaultArg(args[j], fp[fp_idx], llvm_pty);
                     }
                 } else {
                     param_tys[j] = c.LLVMTypeOf(args[j]);
@@ -2572,7 +2579,7 @@ pub const Ops = struct {
             passed_at[user_args_count] = i;
             user_args_count += 1;
         }
-        const uses_sret = self.e.isMemoryResident(instruction.ty);
+        const uses_sret = self.e.returnsThroughSret(instruction.ty, false, false);
         const ctx_slots: usize = (if (has_ctx) @as(usize, 1) else 0) + (if (uses_sret) @as(usize, 1) else 0);
         const total_args = ctx_slots + 1 + user_args_count; // [sret?] + [ctx?] + env + user_args
 
@@ -2605,7 +2612,7 @@ pub const Ops = struct {
                     // the indirect call type must match it.
                     const llvm_pty = self.e.abiCoerceDefaultParamType(pty, self.e.toLLVMType(pty));
                     param_tys[ctx_slots + 1 + j] = llvm_pty;
-                    args[ctx_slots + 1 + j] = self.e.coerceArg(args[ctx_slots + 1 + j], llvm_pty);
+                    args[ctx_slots + 1 + j] = self.e.defaultArg(args[ctx_slots + 1 + j], pty, llvm_pty);
                 } else {
                     param_tys[ctx_slots + 1 + j] = c.LLVMTypeOf(args[ctx_slots + 1 + j]);
                 }
@@ -2621,7 +2628,7 @@ pub const Ops = struct {
         const result = c.LLVMBuildCall2(self.e.builder, fn_ty, fn_ptr, args.ptr, @intCast(total_args), if (is_void or uses_sret) "" else "ccall");
         if (uses_sret) {
             self.e.markSretArg(result, self.e.toLLVMType(instruction.ty));
-            self.e.mapRef(sret_slot);
+            self.e.mapRef(self.e.residentPart(sret_slot, instruction.ty));
         } else if (!is_void) {
             self.e.mapRef(result);
         } else {

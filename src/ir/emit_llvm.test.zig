@@ -1889,3 +1889,34 @@ test "@cpu.has folds a baseline feature to true and a feature of another archite
     try std.testing.expect(std.mem.indexOf(u8, ir_str, "load atomic i64, ptr @__sx_cpu_features monotonic, align 8") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir_str, "define internal i64 @__sx_cpu_probe() #") != null);
 }
+
+fn wideVectorIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const vec = module.types.vectorOf(.i32, 8);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "wide"), &.{.{ .name = str(&module, "a"), .ty = vec }}, vec);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    b.ret(Ref.fromIndex(0), vec);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_wide_vector", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "the default ABI passes a vector wider than the baseline's vector registers by address on x86-64" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { config: @import("../target.zig").TargetConfig, signature: []const u8 }{
+        .{ .config = .{ .triple = "x86_64-linux-gnu" }, .signature = "@sx.wide(ptr sret(<8 x i32>) %0, ptr %1)" },
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3" }, .signature = "<8 x i32> @sx.wide(<8 x i32> %0)" },
+        .{ .config = .{ .triple = "aarch64-linux-gnu" }, .signature = "<8 x i32> @sx.wide(<8 x i32> %0)" },
+    };
+    for (cases) |case| {
+        const text = try wideVectorIr(alloc, case.config);
+        defer alloc.free(text);
+        if (std.mem.indexOf(u8, text, case.signature) == null) std.debug.print("expected '{s}' in:\n{s}\n", .{ case.signature, text });
+        try std.testing.expect(std.mem.indexOf(u8, text, case.signature) != null);
+    }
+}

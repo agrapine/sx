@@ -1,5 +1,4 @@
 const std = @import("std");
-const mod_mod = @import("../module.zig");
 const lower_cpu = @import("cpu.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -1009,19 +1008,17 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     const merge_bb = self.freshBlockWithParams("if.merge", merge_params);
 
     // Conditional branch
-    self.builder.condBr(
+    self.builder.condBrCpu(
         cond,
         then_bb,
         &.{},
         if (else_bb) |eb| eb else merge_bb,
         &.{},
+        lower_cpu.cpuEdges(ie.condition),
     );
 
     // Then branch
     self.builder.switchToBlock(then_bb);
-    const cpu_entry = self.builder.cursor.cpu_proven;
-    var cpu_merged: ?mod_mod.CpuSet = null;
-    self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(ie.condition, true));
     var then_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer then_scope.deinit();
     const outer_scope = self.scope;
@@ -1057,7 +1054,10 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     defer entry_snap.deinit(self.alloc);
     var merged: ?std.ArrayList(Narrowing) = null;
     self.applyNarrowing(present_true.items);
-    if (is_value) {
+    if (lower_cpu.narrowsToForeignArch(self, ie.condition, true)) {
+        self.builder.emitUnreachable();
+        then_diverged = true;
+    } else if (is_value) {
         var v = if (result_type == .unresolved) self.lowerReachedOperand(node, ie.then_branch) else self.lowerExpr(ie.then_branch);
         // A value-position arm that DIVERGES (its value is `noreturn`, e.g. a
         // trailing `process.exit(...)`) must terminate its block, NOT branch a
@@ -1089,16 +1089,16 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     }
     self.scope = outer_scope;
     if (!then_diverged) joinNarrowEdge(self, &merged, self.narrowSnapshot());
-    if (!then_diverged) cpu_merged = self.builder.cursor.cpu_proven;
     self.narrowSet(entry_snap.items);
-    self.builder.cursor.cpu_proven = cpu_entry;
-    self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(ie.condition, false));
 
     // Else branch
     if (has_else) {
         self.builder.switchToBlock(else_bb.?);
         self.applyNarrowing(present_false.items);
-        if (is_value) {
+        if (lower_cpu.narrowsToForeignArch(self, ie.condition, false)) {
+            self.builder.emitUnreachable();
+            else_diverged = true;
+        } else if (is_value) {
             var v = if (result_type == .unresolved) self.lowerReachedOperand(node, ie.else_branch.?) else self.lowerExpr(ie.else_branch.?);
             // Diverging value-position arm terminates rather than feeding a
             // `<badref>` to the merge phi (see the then-arm note above).
@@ -1131,10 +1131,6 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         self.applyNarrowing(present_false.items);
         joinNarrowEdge(self, &merged, self.narrowSnapshot());
     }
-    if (!has_else or !else_diverged) {
-        if (cpu_merged) |*m| m.setIntersection(self.builder.cursor.cpu_proven) else cpu_merged = self.builder.cursor.cpu_proven;
-    }
-    self.builder.cursor.cpu_proven = cpu_merged orelse cpu_entry;
     self.target_type = saved_target;
 
     if (merged) |*m| {
@@ -1175,9 +1171,9 @@ fn enterMerge(self: *Lowering, merge_bb: BlockId) bool {
 /// Returns true/false if the condition is known at compile time, null otherwise.
 /// `and` and `or` fold by their left operand alone where it decides them.
 pub fn tryConstBoolCondition(self: *Lowering, node: *const Node) ?bool {
+    if (lower_cpu.staticBranchOutcome(self, node)) |outcome| return outcome;
     switch (node.data) {
         .bool_literal => |bl| return bl.value,
-        .cpu_has => |set| return lower_cpu.staticCpuHas(self, set),
         .unary_op => |u| {
             if (u.op != .not) return null;
             return !(tryConstBoolCondition(self, u.operand) orelse return null);
@@ -1280,7 +1276,7 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     // order: the body comes after every block the condition creates.
     const body_bb = self.freshBlock("while.body");
     const exit_bb = self.freshBlock("while.exit");
-    self.builder.condBr(cond.test_bit, body_bb, &.{}, exit_bb, &.{});
+    self.builder.condBrCpu(cond.test_bit, body_bb, &.{}, exit_bb, &.{}, lower_cpu.cpuEdges(we.condition));
 
     // Body
     self.builder.switchToBlock(body_bb);
@@ -1308,7 +1304,9 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
         self.loop_defer_base = old_defer_base;
     }
 
-    self.lowerBlock(we.body);
+    if (lower_cpu.narrowsToForeignArch(self, we.condition, true)) {
+        self.builder.emitUnreachable();
+    } else self.lowerBlock(we.body);
     if (!self.currentBlockHasTerminator()) {
         self.builder.br(header_bb, &.{});
     }

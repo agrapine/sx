@@ -4549,6 +4549,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk_fv self.resolveFuncByName(eff_fn_name);
                 };
                 if (value_fid) |fid| {
+                    if (self.module.getFunction(fid).llvm_intrinsic != null) {
+                        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(self.module.getFunction(fid).name)});
+                        break :blk self.poison(.unresolved);
+                    }
                     // Auto-promote bare function → closure when target_type is closure
                     if (self.target_type) |tt| {
                         if (!tt.isBuiltin()) {
@@ -5890,13 +5894,14 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const rhs_bb = self.freshBlock("and.rhs");
         const merge_bb = self.freshBlockWithParams("and.merge", &.{.bool});
         const false_val = self.builder.constBool(false);
-        self.builder.condBr(lhs, rhs_bb, &.{}, merge_bb, &.{false_val});
+        self.builder.condBrCpu(lhs, rhs_bb, &.{}, merge_bb, &.{false_val}, lower_cpu.cpuEdges(bop.lhs));
         self.builder.switchToBlock(rhs_bb);
-        const cpu_entry = self.builder.cursor.cpu_proven;
-        self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(bop.lhs, true));
-        const rhs = self.lowerShortCircuitRhs(node);
-        self.builder.cursor.cpu_proven = cpu_entry;
-        self.builder.br(merge_bb, &.{rhs});
+        if (lower_cpu.narrowsToForeignArch(self, bop.lhs, true)) {
+            self.builder.emitUnreachable();
+        } else {
+            const rhs = self.lowerShortCircuitRhs(node);
+            self.builder.br(merge_bb, &.{rhs});
+        }
         self.builder.switchToBlock(merge_bb);
         return self.builder.blockParam(merge_bb, 0, .bool);
     }
@@ -5906,13 +5911,14 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const rhs_bb = self.freshBlock("or.rhs");
         const merge_bb = self.freshBlockWithParams("or.merge", &.{.bool});
         const true_val = self.builder.constBool(true);
-        self.builder.condBr(lhs, merge_bb, &.{true_val}, rhs_bb, &.{});
+        self.builder.condBrCpu(lhs, merge_bb, &.{true_val}, rhs_bb, &.{}, lower_cpu.cpuEdges(bop.lhs));
         self.builder.switchToBlock(rhs_bb);
-        const cpu_entry = self.builder.cursor.cpu_proven;
-        self.builder.cursor.cpu_proven.setUnion(lower_cpu.cpuNarrowedBy(bop.lhs, false));
-        const rhs = self.lowerShortCircuitRhs(node);
-        self.builder.cursor.cpu_proven = cpu_entry;
-        self.builder.br(merge_bb, &.{rhs});
+        if (lower_cpu.narrowsToForeignArch(self, bop.lhs, false)) {
+            self.builder.emitUnreachable();
+        } else {
+            const rhs = self.lowerShortCircuitRhs(node);
+            self.builder.br(merge_bb, &.{rhs});
+        }
         self.builder.switchToBlock(merge_bb);
         return self.builder.blockParam(merge_bb, 0, .bool);
     }

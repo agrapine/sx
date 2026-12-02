@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const intrinsics = @import("intrinsics.zig");
+const cpu_features = @import("../cpu_features.zig");
 const TypeId = types.TypeId;
 const StringId = types.StringId;
 
@@ -515,6 +516,8 @@ pub const Call = struct {
 pub const CallLlvmIntrinsic = struct {
     name: StringId,
     args: []const Ref,
+    /// Bit `i` set: argument `i` is an immediate (`Function.llvm_imm_mask`).
+    imm_mask: u64,
     /// The feature-set index of the declaration's `@cpu.require`: indices into
     /// `cpu_features.features`.
     requires: []const u16,
@@ -758,6 +761,23 @@ pub const CondBranch = struct {
     then_args: []const Ref,
     else_target: BlockId,
     else_args: []const Ref,
+    /// The CPU features that each edge proves: the `@cpu.has` tests that
+    /// hold when `cond` is true, and when it is false.
+    cpu: ?*const CpuEdges = null,
+};
+
+/// A set of CPU features: bit `i` is `cpu_features.features[i]`.
+pub const CpuSet = std.StaticBitSet(cpu_features.features.len);
+
+pub fn cpuSetOf(indices: []const u16) CpuSet {
+    var set = CpuSet.initEmpty();
+    for (indices) |i| set.set(i);
+    return set;
+}
+
+pub const CpuEdges = struct {
+    then: CpuSet,
+    @"else": CpuSet,
 };
 
 pub const SwitchBranch = struct {
@@ -878,6 +898,9 @@ pub const Function = struct {
     /// `@intrinsic("llvm.…")`: the LLVM intrinsic that this bodyless
     /// declaration binds. A call of it calls the intrinsic.
     llvm_intrinsic: ?StringId = null,
+    /// Bit `i` set: parameter `i` of the `llvm_intrinsic` is an immediate
+    /// (`ImmArg`), whose argument is a constant.
+    llvm_imm_mask: u64 = 0,
 
     /// The features that a call or a reference of the function needs: its
     /// `@cpu.require` or `@cpu.enable`, as indices into

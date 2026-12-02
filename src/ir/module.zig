@@ -5,16 +5,9 @@ const inst = @import("inst.zig");
 const ast = @import("../ast.zig");
 const verify = @import("verify.zig");
 const compiler_hooks = @import("compiler_hooks.zig");
-const cpu_features = @import("../cpu_features.zig");
 
-/// A set of CPU features: bit `i` is `cpu_features.features[i]`.
-pub const CpuSet = std.StaticBitSet(cpu_features.features.len);
-
-pub fn cpuSetOf(indices: []const u16) CpuSet {
-    var set = CpuSet.initEmpty();
-    for (indices) |i| set.set(i);
-    return set;
-}
+pub const CpuSet = inst.CpuSet;
+pub const cpuSetOf = inst.cpuSetOf;
 
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
@@ -82,6 +75,8 @@ pub const Module = struct {
     /// From there the type table holds every set's final layout, so a size is
     /// measured straight off it.
     open_sets_final: bool = false,
+    /// The CPU features that the target enables in every function.
+    cpu_baseline: CpuSet = CpuSet.initEmpty(),
     /// Measurements published BEFORE the freeze, for types whose sets nothing can
     /// still grow. A published measurement is the program's final answer for that
     /// type — which is what lets a compile-time evaluation read a set's size
@@ -461,11 +456,6 @@ pub const Builder = struct {
     /// which recovery values a function may hold; null when no lowering
     /// drives this builder.
     recovery: ?Recovery = null,
-    /// The CPU features that the target enables in every function.
-    cpu_baseline: CpuSet = CpuSet.initEmpty(),
-    /// Each call or reference whose callee's CPU features are not in
-    /// `cpu_baseline` or the cursor's `cpu_proven`.
-    cpu_unproven: std.ArrayList(CpuUnproven) = .empty,
 
     pub const RecoveryOp = enum { poison, awaiting };
 
@@ -490,20 +480,6 @@ pub const Builder = struct {
         /// Control left before the cursor: nothing emitted is kept until the
         /// cursor moves to a block an edge reaches.
         dead: bool = false,
-        /// The CPU features proven where the cursor is: the function's
-        /// `@cpu.enable` and each `@cpu.has` condition that holds on every
-        /// path here.
-        cpu_proven: CpuSet = CpuSet.initEmpty(),
-    };
-
-    /// A call or a reference of a function, emitted where the function's CPU
-    /// features are not proven, or a reference of an `@intrinsic`, which has
-    /// no address.
-    pub const CpuUnproven = struct {
-        func: FuncId,
-        callee: FuncId,
-        span: Span,
-        intrinsic_ref: bool = false,
     };
 
     pub fn init(module: *Module) Builder {
@@ -536,7 +512,7 @@ pub const Builder = struct {
         std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0 and f.summary.isEmpty());
         f.under_construction = true;
         const outer = self.cursor;
-        self.cursor = .{ .func = func, .counter = @intCast(f.params.len), .cpu_proven = cpuSetOf(f.cpu_features) };
+        self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
         return outer;
     }
 
@@ -772,32 +748,6 @@ pub const Builder = struct {
         func.refs.append(self.module.alloc, .{ .block = block_id, .index = @intCast(block.insts.items.len) }) catch unreachable;
         block.insts.append(self.module.alloc, instruction) catch unreachable;
         self.cursor.counter += 1;
-        switch (instruction.op) {
-            .call => |c| self.checkCpuProof(c.callee, instruction.span),
-            .func_ref => |callee| {
-                if (self.module.getFunction(callee).llvm_intrinsic != null) {
-                    self.cpu_unproven.append(self.module.alloc, .{ .func = self.cursor.func.?, .callee = callee, .span = instruction.span, .intrinsic_ref = true }) catch unreachable;
-                } else self.checkCpuProof(callee, instruction.span);
-            },
-            else => {},
-        }
-    }
-
-    /// Records a call or a reference of `callee` whose CPU features the
-    /// cursor does not prove.
-    fn checkCpuProof(self: *Builder, callee: FuncId, span: Span) void {
-        if (!self.cpuProven(self.module.getFunction(callee).cpu_features)) {
-            self.cpu_unproven.append(self.module.alloc, .{ .func = self.cursor.func.?, .callee = callee, .span = span }) catch unreachable;
-        }
-    }
-
-    /// True when every one of `features` is in the baseline or proven at the
-    /// cursor.
-    pub fn cpuProven(self: *const Builder, features: []const u16) bool {
-        for (features) |i| {
-            if (!self.cpu_baseline.isSet(i) and !self.cursor.cpu_proven.isSet(i)) return false;
-        }
-        return true;
     }
 
     fn isRecovery(op: Op) bool {
@@ -1052,14 +1002,26 @@ pub const Builder = struct {
     }
 
     pub fn condBr(self: *Builder, cond: Ref, then_target: BlockId, then_args: []const Ref, else_target: BlockId, else_args: []const Ref) void {
-        const t_args = self.module.slice_arena.allocator().dupe(Ref, then_args) catch unreachable;
-        const e_args = self.module.slice_arena.allocator().dupe(Ref, else_args) catch unreachable;
+        self.condBrCpu(cond, then_target, then_args, else_target, else_args, .{ .then = CpuSet.initEmpty(), .@"else" = CpuSet.initEmpty() });
+    }
+
+    /// A `cond_br` whose edges prove the CPU features of `cpu`.
+    pub fn condBrCpu(self: *Builder, cond: Ref, then_target: BlockId, then_args: []const Ref, else_target: BlockId, else_args: []const Ref, cpu: inst.CpuEdges) void {
+        const arena = self.module.slice_arena.allocator();
+        const t_args = arena.dupe(Ref, then_args) catch unreachable;
+        const e_args = arena.dupe(Ref, else_args) catch unreachable;
+        const edges: ?*const inst.CpuEdges = if (cpu.then.count() == 0 and cpu.@"else".count() == 0) null else blk: {
+            const owned = arena.create(inst.CpuEdges) catch unreachable;
+            owned.* = cpu;
+            break :blk owned;
+        };
         self.emitVoid(.{ .cond_br = .{
             .cond = cond,
             .then_target = then_target,
             .then_args = t_args,
             .else_target = else_target,
             .else_args = e_args,
+            .cpu = edges,
         } }, .void);
     }
 
