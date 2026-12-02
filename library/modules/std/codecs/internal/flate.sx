@@ -5,6 +5,7 @@
 @import "modules/std/core.sx";
 @import "modules/std/c.sx";
 @import "modules/std/bits.sx";
+@import "modules/std/simd.sx";
 @import "modules/std/compress.sx";
 private huffman :: @import "modules/std/codecs/internal/huffman.sx";
 
@@ -12,6 +13,7 @@ private LEN_BASE : [29]i64 = .[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 
 private LEN_EXTRA : [29]i64 = .[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 private DIST_BASE : [30]i64 = .[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 private DIST_EXTRA : [30]i64 = .[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+private PATTERN_STEP : [8]i64 = .[8, 8, 8, 9, 8, 10, 12, 14];
 private CL_ORDER : [19]i64 = .[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 // A decoding table entry: the bits it consumes (bits 0..7), the extra bits
@@ -208,8 +210,13 @@ Inflater :: struct {
                 len += 1;
             }
         }
-        i = 0;
-        while i < size { table[i] = BAD; i += 1; }
+        // A complete code writes every entry, so only an incomplete one
+        // needs BAD in the entries no code reaches.
+        incomplete := left > 0;
+        if incomplete {
+            i = 0;
+            while i < size { table[i] = BAD; i += 1; }
+        }
         total := size;
         if maxLen > root {
             i = 0;
@@ -217,8 +224,10 @@ Inflater :: struct {
                 if sub[i] > 0 {
                     width := sub[i].(i64);
                     table[i] = (SUBTABLE | (total << 16).(u32) | (width << 8).(u32) | root.(u32));
-                    j := 0;
-                    while j < (1 << width) { table[total + j] = BAD; j += 1; }
+                    if incomplete {
+                        j := 0;
+                        while j < (1 << width) { table[total + j] = BAD; j += 1; }
+                    }
                     total += 1 << width;
                 }
                 i += 1;
@@ -348,44 +357,63 @@ Inflater :: struct {
             litMask := ((1 << LITLEN_ROOT) - 1).(u64);
             distMask := ((1 << DIST_ROOT) - 1).(u64);
             // The fast loop runs while 16 input bytes remain and the output
-            // has room for the longest match with an 8-byte overshoot, so a
-            // step checks no bound. A refill gives 56 bits: three literals,
-            // or a length and a distance with their extra bits.
+            // has room for two literals and the longest match with a 16-byte
+            // overshoot, so a step checks no bound. A refill gives 56 bits:
+            // three literals, or a length and a distance with their extra
+            // bits. Literals that end in a match keep the entry they read
+            // and refill once more.
             p := src.ptr;
             acc := br.acc;
             count := br.count;
             ip := br.at;
             inEnd := src.len - 16;
-            room := if limit < dst.len - 8 then limit else dst.len - 8;
-            outEnd := room - 258;
+            room := if limit < dst.len - 16 then limit else dst.len - 16;
+            outEnd := room - 260;
             ended := false;
             while ip < inEnd and pos < outEnd {
                 acc = acc | (load64(p, ip) << count.(u64));
                 ip += (63 - count) >> 3;
                 count = count | 56;
                 e := litlen[(acc & litMask).(i64)];
+                if (e & LITERAL) != 0 {
+                    acc = acc >> (e & 255).(u64);
+                    count -= (e & 255).(i64);
+                    out[pos] = (e >> 16).(u8);
+                    e = litlen[(acc & litMask).(i64)];
+                    if (e & LITERAL) != 0 {
+                        acc = acc >> (e & 255).(u64);
+                        count -= (e & 255).(i64);
+                        out[pos + 1] = (e >> 16).(u8);
+                        e = litlen[(acc & litMask).(i64)];
+                        if (e & LITERAL) != 0 {
+                            acc = acc >> (e & 255).(u64);
+                            count -= (e & 255).(i64);
+                            out[pos + 2] = (e >> 16).(u8);
+                            pos += 3;
+                            continue;
+                        }
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                    acc = acc | (load64(p, ip) << count.(u64));
+                    ip += (63 - count) >> 3;
+                    count = count | 56;
+                }
                 if (e & SUBTABLE) != 0 {
                     acc = acc >> litRoot.(u64);
                     count -= litRoot;
                     e = litlen[(e >> 16).(i64) + (acc & ((1.(u64) << ((e >> 8) & 31).(u64)) - 1)).(i64)];
+                    if (e & LITERAL) != 0 {
+                        acc = acc >> (e & 255).(u64);
+                        count -= (e & 255).(i64);
+                        out[pos] = (e >> 16).(u8);
+                        pos += 1;
+                        continue;
+                    }
                 }
                 acc = acc >> (e & 255).(u64);
                 count -= (e & 255).(i64);
-                if (e & LITERAL) != 0 {
-                    out[pos] = (e >> 16).(u8);
-                    e = litlen[(acc & litMask).(i64)];
-                    if (e & LITERAL) == 0 { pos += 1; continue; }
-                    acc = acc >> (e & 255).(u64);
-                    count -= (e & 255).(i64);
-                    out[pos + 1] = (e >> 16).(u8);
-                    e = litlen[(acc & litMask).(i64)];
-                    if (e & LITERAL) == 0 { pos += 2; continue; }
-                    acc = acc >> (e & 255).(u64);
-                    count -= (e & 255).(i64);
-                    out[pos + 2] = (e >> 16).(u8);
-                    pos += 3;
-                    continue;
-                }
                 if (e & (END | BAD)) != 0 {
                     if (e & BAD) != 0 { raise .InvalidData; }
                     ended = true;
@@ -410,9 +438,16 @@ Inflater :: struct {
                 count -= dextra.(i64);
                 if distance > pos { raise .InvalidData; }
                 from := pos - distance;
-                // A copy writes whole 8-byte words, at least two, which the
-                // room past `outEnd` holds.
-                if distance >= 8 {
+                // A copy writes whole words past `length`, which the room
+                // past `outEnd` holds.
+                if distance >= 16 {
+                    simd.store(*out[pos], simd.load(@Vector(16, u8), *out[from]));
+                    k := 16;
+                    while k < length {
+                        simd.store(*out[pos + k], simd.load(@Vector(16, u8), *out[from + k]));
+                        k += 16;
+                    }
+                } else if distance >= 8 {
                     store64(out, pos, load64(out, from));
                     store64(out, pos + 8, load64(out, from + 8));
                     k := 16;
@@ -421,14 +456,28 @@ Inflater :: struct {
                         k += 8;
                     }
                 } else if distance == 1 {
-                    v := out[from].(u64) * 0x0101010101010101;
-                    store64(out, pos, v);
-                    store64(out, pos + 8, v);
+                    v := simd.splat(@Vector(16, u8), out[from]);
+                    simd.store(*out[pos], v);
                     k := 16;
-                    while k < length { store64(out, pos + k, v); k += 8; }
+                    while k < length { simd.store(*out[pos + k], v); k += 16; }
                 } else {
-                    k := 0;
-                    while k < length { out[pos + k] = out[from + k]; k += 1; }
+                    // The first 8 bytes repeat the pattern, and from then on
+                    // a word read back by the least multiple of `distance`
+                    // not below 8 repeats it.
+                    out[pos] = out[from];
+                    out[pos + 1] = out[from + 1];
+                    out[pos + 2] = out[from + 2];
+                    out[pos + 3] = out[from + 3];
+                    out[pos + 4] = out[from + 4];
+                    out[pos + 5] = out[from + 5];
+                    out[pos + 6] = out[from + 6];
+                    out[pos + 7] = out[from + 7];
+                    step := PATTERN_STEP[distance];
+                    k := 8;
+                    while k < length {
+                        store64(out, pos + k, load64(out, pos + k - step));
+                        k += 8;
+                    }
                 }
                 pos += length;
             }
@@ -576,6 +625,59 @@ private assignCodes :: (depth: [*]u8, codes: [*]u16, n: i64) {
 
 private Match :: struct { len: i64; dist: i64; }
 
+private hashWord :: (word: u32, shift: u64) -> i64 {
+    (((word.(u64) * 2654435761) & 4294967295) >> shift).(i64)
+}
+
+private matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
+    len := 0;
+    while b + len + 8 <= limit {
+        diff := load64(p, a + len) ^ load64(p, b + len);
+        if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
+        len += 8;
+    }
+    while b + len < limit and p[a + len] == p[b + len] { len += 1; }
+    len
+}
+
+// The longest match at `i` longer than `atLeast` among the newest `depth`
+// positions of its hash in `heads` and `chain`, which then take `i`; a
+// distance of 0 when there is none. The tables and parameters come as
+// arguments, so that the stores to the tables reload none of them.
+private findMatch :: (p: [*]u8, i: i64, end: i64, heads: [*]u32, chain: [*]u32, mask: i64, base: i64, shift: u64, depth: i64, nice: i64, atLeast: i64) -> Match {
+    best := Match{ len = atLeast, dist = 0 };
+    word := load32(p, i);
+    // Past a restart in the middle of a call `base` is below 1, and an
+    // empty bucket holds 0.
+    low := if base > 1 then base else 1;
+    h := hashWord(word, shift);
+    entry := heads[h].(i64);
+    chain[i & mask] = entry.(u32);
+    heads[h] = (i + base).(u32);
+    limit := if end - i > MAX_MATCH then i + MAX_MATCH else end;
+    if i + atLeast >= limit { return best; }
+    left := depth;
+    previous := i;
+    while left > 0 and entry >= low {
+        cand := entry - base;
+        // A chain runs to older positions. A link past the window or to a
+        // newer position was written over.
+        if cand >= previous or i - cand > WINDOW or i - cand > mask { break; }
+        // A longer match also holds the 4 bytes that end at `best.len`.
+        if (best.len == 0 or load32(p, cand + best.len - 3) == load32(p, i + best.len - 3)) and load32(p, cand) == word {
+            len := 4 + matchLength(p, cand + 4, i + 4, limit);
+            if len > best.len {
+                best = .{ len = len, dist = i - cand };
+                if len >= nice or i + len >= limit { break; }
+            }
+        }
+        previous = cand;
+        entry = chain[cand & mask].(i64);
+        left -= 1;
+    }
+    best
+}
+
 Deflater :: struct {
     alloc: Allocator;
     level: i64;
@@ -691,65 +793,10 @@ Deflater :: struct {
         }
     }
 
-    hash :: (self: *Deflater, word: u32) -> i64 {
-        (((word.(u64) * 2654435761) & 4294967295) >> (32 - self.tableBits).(u64)).(i64)
-    }
-
-    // Makes `i` the newest position of its hash.
-    insert :: (self: *Deflater, p: [*]u8, i: i64) {
-        h := self.hash(load32(p, i));
-        self.chain[i & (self.chain.len - 1)] = self.heads[h];
-        self.heads[h] = (i + self.base).(u32);
-    }
-
-    matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
-        len := 0;
-        while b + len + 8 <= limit {
-            diff := load64(p, a + len) ^ load64(p, b + len);
-            if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
-            len += 8;
-        }
-        while b + len < limit and p[a + len] == p[b + len] { len += 1; }
-        len
-    }
-
     // The longest match at `i` among the newest `depth` positions of its
     // hash, which then takes `i`.
     search :: (self: *Deflater, p: [*]u8, i: i64, end: i64) -> Match {
-        best := Match{ len = 0, dist = 0 };
-        word := load32(p, i);
-        heads := self.heads.ptr;
-        chain := self.chain.ptr;
-        mask := self.chain.len - 1;
-        base := self.base;
-        // Past a restart in the middle of a call `base` is below 1, and an
-        // empty bucket holds 0.
-        low := if base > 1 then base else 1;
-        h := self.hash(word);
-        entry := heads[h].(i64);
-        chain[i & mask] = entry.(u32);
-        heads[h] = (i + base).(u32);
-        limit := if end - i > MAX_MATCH then i + MAX_MATCH else end;
-        nice := self.nice;
-        depth := self.depth;
-        previous := i;
-        while depth > 0 and entry >= low {
-            cand := entry - base;
-            // A chain runs to older positions. A link past the window or
-            // to a newer position was written over.
-            if cand >= previous or i - cand > WINDOW or i - cand > mask { break; }
-            if load32(p, cand) == word and (best.len == 0 or (i + best.len < limit and p[cand + best.len] == p[i + best.len])) {
-                len := 4 + Deflater.matchLength(p, cand + 4, i + 4, limit);
-                if len > best.len {
-                    best = .{ len = len, dist = i - cand };
-                    if len >= nice or i + len >= limit { break; }
-                }
-            }
-            previous = cand;
-            entry = chain[cand & mask].(i64);
-            depth -= 1;
-        }
-        best
+        findMatch(p, i, end, self.heads.ptr, self.chain.ptr, self.chain.len - 1, self.base, (32 - self.tableBits).(u64), self.depth, self.nice, 0)
     }
 
     // Writes the raw DEFLATE stream of `src` to `dst`; the bytes written.
@@ -812,6 +859,12 @@ Deflater :: struct {
     parse :: (self: *Deflater, src: string, start: i64, end: i64) -> i64 {
         p := src.ptr;
         seqs := self.seqs.ptr;
+        heads := self.heads.ptr;
+        chain := self.chain.ptr;
+        mask := self.chain.len - 1;
+        base := self.base;
+        shift := (32 - self.tableBits).(u64);
+        depth := self.depth;
         lazy := self.lazy;
         nice := self.nice;
         fast := self.level <= 1;
@@ -822,18 +875,19 @@ Deflater :: struct {
         // The hash reads 4 bytes, and a match reaches no further than the
         // end of the input.
         while i <= last {
-            best := self.search(p, i, end);
+            best := findMatch(p, i, end, heads, chain, mask, base, shift, depth, nice, 0);
             if best.len == 0 {
                 i += if fast then 1 + ((i - literalStart) >> 5) else 1;
                 continue;
             }
-            // A search inserts its position; `inserted` is the last.
+            // A search inserts its position; `inserted` is the last. The
+            // search after a match reads half the depth, for a longer one.
             inserted := i;
             step := 0;
             while step < lazy and best.len < nice and i + 1 <= last {
-                next := self.search(p, i + 1, end);
+                next := findMatch(p, i + 1, end, heads, chain, mask, base, shift, depth >> 1, nice, best.len);
                 inserted = i + 1;
-                if next.len <= best.len { break; }
+                if next.dist == 0 { break; }
                 best = next;
                 i += 1;
                 step += 1;
@@ -845,8 +899,11 @@ Deflater :: struct {
             matchEnd := i + best.len;
             j := inserted + 1;
             stride := if fast and best.len > 16 then 4 else 1;
-            while j < matchEnd and j <= last {
-                self.insert(p, j);
+            stop := if matchEnd <= last then matchEnd else last + 1;
+            while j < stop {
+                h := hashWord(load32(p, j), shift);
+                chain[j & mask] = heads[h];
+                heads[h] = (j + base).(u32);
                 j += stride;
             }
             i = matchEnd;
