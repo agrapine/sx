@@ -107,7 +107,7 @@ private asciiIeq :: (a: string, bLower: string) -> bool {
 HttpErr :: error {
     Bind;    // socket/bind/listen failed for the configured address; or
              // bindAddr / unixPath was unusable
-    Memory;  // the server could not allocate its slot table
+    Memory;  // the server could not allocate its shard
     Config;  // a Config field out of its range, or an invalid combination
              // (unixPath with bindAddr or reusePort): see each field's doc
 }
@@ -395,6 +395,9 @@ WHEEL_RANGE :: 16777216;
 // bytes, null in the high bit. `SLOT_LIMIT` is the most slots of a shard.
 private SlotIx :: @int(31, .unsigned);
 private SLOT_LIMIT :: 2147483647;
+// A shard makes its slots in chunks of `CHUNK_SLOTS`.
+private CHUNK_SHIFT :: 8;
+private CHUNK_SLOTS :: 256;
 // The most bytes the read buffer of a slot holds: `hdrEnd` is 31 bits.
 private READ_BUF_LIMIT :: 2147483647;
 
@@ -649,6 +652,9 @@ private Conn :: struct {
     wop: event.RingOp = .{};
 
     has :: (self: *Conn, b: ConnBits) -> bool { (self.bits & b) != @default }
+    // The length of the responses that wait in `wbuf` for the rest of a
+    // pipelined burst: the next response goes after them.
+    waitingOut :: (self: *Conn) -> i64 { if self.has(.outOwned) then 0 else self.outLen }
     on :: (self: *Conn, b: ConnBits) { self.bits = self.bits | b; }
     off :: (self: *Conn, b: ConnBits) { self.bits = self.bits & ~b; }
     put :: (self: *Conn, b: ConnBits, v: bool) {
@@ -765,7 +771,7 @@ private bodyInlineRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
 private onInlineDetach :: (ctx: *void) {
     ir : *InlineReq = ctx;
     srv := ir.srv;
-    conn: *Conn = *srv.conns[ir.slot];
+    conn: *Conn = srv.slotAt(ir.slot);
     ir.detached = true;
     conn.put(.headReq, ir.isHead);
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
@@ -933,7 +939,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
 // the slot after the drive.
 private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     srv : *WorkerServer = @reinterpret(*WorkerServer, ctx);
-    conn: *Conn = *srv.conns[slot];
+    conn: *Conn = srv.slotAt(slot);
     if conn.gen != gen or conn.state != CONN_H2 { return; }
     x := conn.ext?!;
     if h := x.h2 { h.release(); }
@@ -967,7 +973,7 @@ private runFiberJob :: (job: *FiberJob) {
     srv := job.srv;
     cfg := *srv.srv.cfg;
     // A sweep or a close before the start of the task ended the request.
-    start: *Conn = *srv.conns[job.slot];
+    start: *Conn = srv.slotAt(job.slot);
     if start.gen != job.gen or (start.state != CONN_HANDLING and start.state != CONN_BODY) {
         srv.srv.ownAlloc.deallocBytes(job);
         return;
@@ -987,7 +993,7 @@ private runFiberJob :: (job: *FiberJob) {
         }
         isHead := asciiIeq(job.req.method, "head");
         h(*job.req, *resp, srv.srv.ctx);
-        conn: *Conn = *srv.conns[job.slot];
+        conn: *Conn = srv.slotAt(job.slot);
         if conn.gen == job.gen { conn.ext?!.jobFiber = null; }
         // The connection of the request ended or faulted under its body:
         // no response.
@@ -1042,7 +1048,7 @@ private runFiberJob :: (job: *FiberJob) {
     }
     if up := resp.upgrade {
         sw := Switch{ upgrade = up, arena = .task(arena) };
-        if attached { srv.conns[job.slot].ext?!.switched = sw; }
+        if attached { srv.slotAt(job.slot).ext?!.switched = sw; }
         else { dropSwitch(sw); }
     } else if up := refused {
         dropSwitch(Switch{ upgrade = up, arena = .task(arena) });
@@ -1050,7 +1056,7 @@ private runFiberJob :: (job: *FiberJob) {
         arena.deinit();
     }
     // `dropSwitch` above can park: the slot can be another connection now.
-    if faulted and srv.conns[job.slot].gen == job.gen {
+    if faulted and srv.slotAt(job.slot).gen == job.gen {
         srv.emit(EventKind.READ_FAULT, job.slot, 0);
         srv.connClose(job.slot);
     }
@@ -1103,29 +1109,15 @@ private listenTcp :: (cfg: *Config) -> (i32, !HttpErr) {
     return lfd;
 }
 
-// A shard of `srv` on the listener `lfd`, with `maxConn` free slots, or null
+// A shard of `srv` on the listener `lfd`, with no slot yet, or null
 // where the allocator gives no memory.
-private newShard :: (srv: *Server, oa: Allocator, maxConn: i64, lfd: i32) -> ?*WorkerServer {
-    slots : [*]Conn = mem.alloc(oa, Conn, maxConn).ptr;
-    if slots == null { return null; }
+private newShard :: (srv: *Server, oa: Allocator, lfd: i32) -> ?*WorkerServer {
     dh : [*]?SlotIx = mem.alloc(oa, ?SlotIx, WHEEL_DUE + 1).ptr;
-    if dh == null {
-        oa.deallocBytes(slots);
-        return null;
-    }
-    sh := mem.make(oa, WorkerServer{ srv = srv, lfd = lfd, conns = slots, freeHead = 0, wheelHeads = dh });
+    if dh == null { return null; }
+    sh := mem.make(oa, WorkerServer{ srv = srv, lfd = lfd, wheelHeads = dh });
     if sh == null {
         oa.deallocBytes(dh);
-        oa.deallocBytes(slots);
         return null;
-    }
-    i : i64 = 0;
-    while i < maxConn {
-        slots[i] = Conn{};
-        // thread the initial free list in index order (head = 0,
-        // so the first accept lands in slot 0 — tests rely on it).
-        if i + 1 < maxConn { slots[i].next = (i + 1).(SlotIx); }
-        i += 1;
     }
     wi : i64 = 0;
     while wi <= WHEEL_DUE {
@@ -1584,7 +1576,7 @@ Server :: struct {
         }
 
         oa := context.allocator;
-        sh := newShard(null, oa, cfg.maxConn, lfd) ?? {
+        sh := newShard(null, oa, lfd) ?? {
             closeListener(lfd, cfg.unixPath);
             raise .Memory;
         };
@@ -1686,12 +1678,12 @@ Server :: struct {
         while k < n {
             if listens {
                 lfd := listenTcp(*cfg) catch { break; };
-                arr[k] = newShard(self, self.ownAlloc, self.cfg.maxConn, lfd) ?? {
+                arr[k] = newShard(self, self.ownAlloc, lfd) ?? {
                     c.close(lfd);
                     break;
                 };
             } else {
-                sh := newShard(self, self.ownAlloc, self.cfg.maxConn, -1) ?? { break; };
+                sh := newShard(self, self.ownAlloc, -1) ?? { break; };
                 sh.hand = mem.alloc(self.ownAlloc, i32, HAND_RING).ptr;
                 if sh.hand == null {
                     sh.free(self.ownAlloc);
@@ -1902,7 +1894,14 @@ WorkerServer :: struct {
     waitUntil: ?i64 = null;
     // The value of `loopWord` before the last pumps of `driveWorker`.
     loopSeen: u32 = 0;
-    conns: [*]Conn = null;
+    // The slots, in chunks of `CHUNK_SLOTS` made at first use. A chunk
+    // never moves: an io_uring op in flight holds the address of `rop` and
+    // `wop` of its slot, and `serveOnReactor` holds its slot across a
+    // handler that parks.
+    chunks: [*][*]Conn = null;
+    chunkCap: i64 = 0;
+    // The slots made, at most `maxConn`.
+    slotHigh: i64 = 0;
     // `stopBegun` guards the one-time quiesce (listener removed, idles
     // closed).
     stopBegun: bool = false;
@@ -1921,7 +1920,7 @@ WorkerServer :: struct {
     stBytesIn:  i64 = 0;
     stBytesOut: i64 = 0;
 
-    // The head of the free-slot list, null where each slot is in use.
+    // The head of the free-slot list, null where each slot made is in use.
     // Threaded through Conn.next: freeSlot pops, connClose pushes.
     freeHead: ?SlotIx = null;
     // how many CONN_WRITING streams wait for the next turn of the loop
@@ -1963,25 +1962,25 @@ WorkerServer :: struct {
     // ── deadline wheel (loop-thread only) ───────────────────────────
 
     wheelLink :: (self: *WorkerServer, slot: i64, b: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.wheelBucket = b.(u16);
         c.wheelPrev = null;
         c.next = self.wheelHeads[b];
-        if h := self.wheelHeads[b] { self.conns[h].wheelPrev = slot.(SlotIx); }
+        if h := self.wheelHeads[b] { self.slotAt(h).wheelPrev = slot.(SlotIx); }
         self.wheelHeads[b] = slot.(SlotIx);
         if b < WHEEL_DUE { self.wheelOcc[b >> 6] |= (1).(u64) << (b & 63).(u64); }
         self.wheelCount += 1;
     }
 
     wheelUnlink :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         b := c.wheelBucket ?? { return; };
-        if p := c.wheelPrev { self.conns[p].next = c.next; }
+        if p := c.wheelPrev { self.slotAt(p).next = c.next; }
         else {
             self.wheelHeads[b] = c.next;
             if c.next == null and b < WHEEL_DUE { self.wheelOcc[b >> 6] &= ~((1).(u64) << (b & 63).(u64)); }
         }
-        if n := c.next { self.conns[n].wheelPrev = c.wheelPrev; }
+        if n := c.next { self.slotAt(n).wheelPrev = c.wheelPrev; }
         c.wheelBucket = null;
         c.wheelPrev = null;
         c.next = null;
@@ -1994,13 +1993,13 @@ WorkerServer :: struct {
     wheelFile :: (self: *WorkerServer, slot: i64, at: i64) {
         now := self.wheelNow;
         if at <= now {
-            self.conns[slot].wheelAt = at;
+            self.slotAt(slot).wheelAt = at;
             self.wheelLink(slot, WHEEL_DUE);
             return;
         }
         f := at;
         if f - now >= WHEEL_RANGE { f = now + WHEEL_RANGE - 1; }
-        self.conns[slot].wheelAt = f;
+        self.slotAt(slot).wheelAt = f;
         d := f - now;
         lv : i64 = 3;
         if d < 64 { lv = 0; } else if d < 4096 { lv = 1; } else if d < 262144 { lv = 2; }
@@ -2011,7 +2010,7 @@ WorkerServer :: struct {
     wheelCascade :: (self: *WorkerServer, b: i64) {
         while slot := self.wheelHeads[b] {
             self.wheelUnlink(slot);
-            self.wheelFile(slot, self.conns[slot].wheelAt);
+            self.wheelFile(slot, self.slotAt(slot).wheelAt);
         }
     }
 
@@ -2074,8 +2073,7 @@ WorkerServer :: struct {
 
     // Files the slot at `dl` unless the wheel holds it at or before `dl`:
     // a deadline that moves later costs no wheel work.
-    armSlot :: (self: *WorkerServer, slot: i64, dl: i64) {
-        c: *Conn = *self.conns[slot];
+    armSlot :: (self: *WorkerServer, slot: i64, c: *Conn, dl: i64) {
         if c.wheelBucket != null and dl >= c.wheelAt { return; }
         // A free slot has no deadline, and its `next` links the free list.
         if c.state == CONN_FREE { return; }
@@ -2095,11 +2093,10 @@ WorkerServer :: struct {
 
     // Sets the deadline of the slot `ms` from now and files it in the
     // wheel.
-    setDeadline :: (self: *WorkerServer, slot: i64, ms: i64) {
-        c: *Conn = *self.conns[slot];
+    setDeadline :: (self: *WorkerServer, slot: i64, c: *Conn, ms: i64) {
         dl := self.deadlineIn(ms);
         c.deadline = dl.(@int(63, .signed));
-        self.armSlot(slot, dl);
+        self.armSlot(slot, c, dl);
     }
 
     // `event.deadlineIn(ms)`, from the tick of the worker of the shard.
@@ -2110,7 +2107,7 @@ WorkerServer :: struct {
     // The deadline the sweep enforces for the current state of the slot, or
     // none.
     relevantDeadline :: (self: *WorkerServer, slot: i64) -> ?@int(63, .signed) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.state == CONN_FREE { return null; }
         return c.deadline;
     }
@@ -2150,7 +2147,7 @@ WorkerServer :: struct {
     // the read step again where bytes arrived during the pause: an
     // edge-triggered watch reports no bytes that arrived before.
     readOn :: (self: *WorkerServer, slot: i64) -> !event.Error {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         core := self.core?!;
         if !c.has(.watching) {
             c.rop.waiter = self;
@@ -2180,14 +2177,14 @@ WorkerServer :: struct {
     }
 
     readOff :: (self: *WorkerServer, slot: i64) {
-        self.conns[slot].on(.readPaused);
+        self.slotAt(slot).on(.readPaused);
     }
 
     // Ends the read interest of the connection in `slot` for good: its
     // descriptor closes or goes to another owner. This ends the write watch
     // too.
     readDrop :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         core := self.core?!;
         self.writeCancel(slot);
         if c.has(.watching) {
@@ -2211,7 +2208,7 @@ WorkerServer :: struct {
     // watch, or the cancel of one whose event follows, takes no second arm:
     // the handler of its event arms it.
     writeOn :: (self: *WorkerServer, slot: i64) -> !event.Error {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.writeInFlight) { return; }
         c.wop.waiter = self;
         c.wop.done = slot.(u32);
@@ -2227,7 +2224,7 @@ WorkerServer :: struct {
     // Ends the write watch of the connection in `slot`. A watch whose cancel
     // is sent takes no second cancel.
     writeCancel :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if !c.has(.writeInFlight) or c.has(.writeCanceling) { return; }
         c.put(.writeInFlight, evm.evented.unwatchWriteOnce(self.core?!, c.fd, *c.wop));
         c.put(.writeCanceling, c.has(.writeInFlight));
@@ -2238,7 +2235,7 @@ WorkerServer :: struct {
     }
 
     connReadReady :: (self: *WorkerServer, slot: i64, res: i32, flags: u32) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if (flags & event.READY_MORE) == 0 {
             if !c.has(.watching) {
                 c.off(.rdLive);
@@ -2270,7 +2267,7 @@ WorkerServer :: struct {
     // The event of the write watch of the connection in `slot`: readiness,
     // or the cancel of `writeOff` (a negative `res`).
     connWriteReady :: (self: *WorkerServer, slot: i64, res: i32) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.off(.writeInFlight);
         c.off(.writeCanceling);
         if c.state == CONN_FREE or !c.has(.watching) {
@@ -2297,7 +2294,7 @@ WorkerServer :: struct {
     // Its buffer goes back to the ring at once: the bytes go to `readBuf`.
     connRecv :: (self: *WorkerServer, slot: i64, res: i32, flags: u32) {
         inline if @host.os == .linux {
-            c: *Conn = *self.conns[slot];
+            c: *Conn = self.slotAt(slot);
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
             more := evm.evented.ringMore(flags);
@@ -2365,7 +2362,7 @@ WorkerServer :: struct {
     // Arms the receive of `slot` again, or closes the connection (false).
     recvArm :: (self: *WorkerServer, slot: i64) -> bool {
         inline if @host.os == .linux {
-            c: *Conn = *self.conns[slot];
+            c: *Conn = self.slotAt(slot);
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
             if !evm.evented.recvMulti(core, c.fd, br, *c.rop) {
@@ -2384,7 +2381,7 @@ WorkerServer :: struct {
     // Cancels the receive of `slot`: `readBuf` holds bytes that no step
     // takes.
     recvStop :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.recvStopped) { return; }
         c.on(.recvStopped);
         c.off(.recvWanted);
@@ -2396,7 +2393,7 @@ WorkerServer :: struct {
     // A step of `slot` wants bytes: the receive that `recvStop` canceled
     // goes on.
     recvRestart :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if !c.has(.recvStopped) or !c.has(.watching) or c.has(.recvEof) { return; }
         c.on(.recvWanted);
         if !c.has(.recvLive) { _ = self.recvArm(slot); }
@@ -2407,7 +2404,7 @@ WorkerServer :: struct {
     // not fit at `readBufCap`. Where no step reads the buffer, the receive
     // stops, and the buffer takes the bytes that came before the stop.
     recvAppend :: (self: *WorkerServer, slot: i64, src: [*]u8, n: i64) {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         // Pipelined bytes behind a response in flight that do not fit at
         // `readBufCap` are a flood: the connection closes after the
         // response.
@@ -2433,7 +2430,7 @@ WorkerServer :: struct {
     // `capped`, above `READ_BUF_LIMIT`, or where the allocator has no
     // memory.
     recvKeep :: (self: *WorkerServer, slot: i64, src: [*]u8, n: i64, capped: bool) -> bool {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         countAdd(*self.stBytesIn, n);
         need := conn.readLen + n;
         if need > conn.readCap {
@@ -2453,7 +2450,7 @@ WorkerServer :: struct {
     // Queues the unsent bytes of the response of `slot` as one ring send.
     // The buffer stays as it is until the completion.
     sendRing :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.state = CONN_WRITING;
         c.wop.waiter = self;
         c.wop.done = slot.(u32);
@@ -2471,7 +2468,7 @@ WorkerServer :: struct {
 
     // The completion of the ring send of the connection in `slot`.
     connSent :: (self: *WorkerServer, slot: i64, res: i32) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.off(.writeInFlight);
         c.off(.writeCanceling);
         if c.state == CONN_FREE or !c.has(.watching) {
@@ -2493,7 +2490,7 @@ WorkerServer :: struct {
     // A closed slot whose ops gave their last events goes back to the free
     // list.
     settleDrain :: (self: *WorkerServer, slot: i64) {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         if !conn.has(.draining) or conn.has(.rdLive) or conn.has(.writeInFlight) { return; }
         if conn.fd >= 0 {
             c.close(conn.fd);
@@ -2514,7 +2511,7 @@ WorkerServer :: struct {
 
     // Puts the slot on the redrive list once.
     scheduleRedrive :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.on(.redrive);
         if c.has(.redriveListed) { return; }
         c.on(.redriveListed);
@@ -2525,8 +2522,7 @@ WorkerServer :: struct {
     // After a response under a worker loop: a connection that waits for a
     // request runs its read step again where bytes arrived that no read
     // took.
-    redriveIfPending :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+    redriveIfPending :: (self: *WorkerServer, slot: i64, c: *Conn) {
         if (c.state == CONN_KEEPALIVE or c.state == CONN_READING) and c.has(.watching) and !c.has(.readPaused) and c.has(.readPending) {
             self.scheduleRedrive(slot);
         }
@@ -2536,7 +2532,7 @@ WorkerServer :: struct {
     // while bytes waited.
     redriveAll :: (self: *WorkerServer) {
         while slot := self.redriveHead {
-            c: *Conn = *self.conns[slot];
+            c: *Conn = self.slotAt(slot);
             self.redriveHead = c.redriveNext;
             c.redriveNext = null;
             c.off(.redriveListed);
@@ -2586,16 +2582,57 @@ WorkerServer :: struct {
         return x;
     }
 
-    // A free slot off the free list, or null at maxConn.
+    slotAt :: (self: *WorkerServer, i: i64) -> *Conn {
+        p : *Conn = *self.chunks[i >> CHUNK_SHIFT][i & (CHUNK_SLOTS - 1)];
+        return p;
+    }
+
+    // Makes the next chunk of slots and puts its slots on the free list in
+    // index order. False at `maxConn` slots, or where the allocator has no
+    // memory.
+    addChunk :: (self: *WorkerServer) -> bool {
+        n := self.srv.cfg.maxConn - self.slotHigh;
+        if n <= 0 { return false; }
+        if n > CHUNK_SLOTS { n = CHUNK_SLOTS; }
+        oa := self.srv.ownAlloc;
+        k := self.slotHigh >> CHUNK_SHIFT;
+        if k == self.chunkCap {
+            cap := if self.chunkCap == 0 then 4 else self.chunkCap * 2;
+            table : [*][*]Conn = mem.alloc(oa, [*]Conn, cap).ptr;
+            if table == null { return false; }
+            if k > 0 {
+                c.memcpy(table, self.chunks, k * @sizeOf([*]Conn));
+                oa.deallocBytes(self.chunks);
+            }
+            self.chunks = table;
+            self.chunkCap = cap;
+        }
+        chunk : [*]Conn = mem.alloc(oa, Conn, n).ptr;
+        if chunk == null { return false; }
+        i : i64 = 0;
+        while i < n {
+            chunk[i] = Conn{};
+            if i + 1 < n { chunk[i].next = (self.slotHigh + i + 1).(SlotIx); }
+            i += 1;
+        }
+        self.chunks[k] = chunk;
+        self.freeHead = self.slotHigh.(SlotIx);
+        self.slotHigh += n;
+        return true;
+    }
+
+    // A free slot off the free list, or null at maxConn or where the
+    // allocator has no memory for a new chunk.
     freeSlot :: (self: *WorkerServer) -> ?i64 {
-        s := self.freeHead ?? { return null; };
-        self.freeHead = self.conns[s].next;
-        self.conns[s].next = null;
+        if self.freeHead == null and !self.addChunk() { return null; }
+        s := self.freeHead?!;
+        self.freeHead = self.slotAt(s).next;
+        self.slotAt(s).next = null;
         return s;
     }
 
     connClose :: (self: *WorkerServer, slot: i64) {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         // push onto the free list exactly once per FREE transition
         // (a re-close of an already-free slot — close()'s teardown sweep
         // tolerates them — must not corrupt the list with a cycle).
@@ -2741,7 +2778,7 @@ WorkerServer :: struct {
 
     // Runs the step of the connection in `slot` that its readiness gives.
     dispatchReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool, eof: bool) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.state == CONN_FREE { return; }
         if c.state == CONN_H2 {
             if h := c.h2Conn() { self.h2Turn(slot, h, readable or eof or (writable and h.tlsRdWantWrite)); }
@@ -2794,8 +2831,8 @@ WorkerServer :: struct {
     finalizeH2 :: (self: *WorkerServer) {
         if self.h2EndedN == 0 { return; }
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            if self.conns[i].has(.h2Ended) { self.connClose(i); }
+        while i < self.slotHigh {
+            if self.slotAt(i).has(.h2Ended) { self.connClose(i); }
             i += 1;
         }
     }
@@ -2804,7 +2841,7 @@ WorkerServer :: struct {
     // drives, with the bytes it read so far. The receive of the buffer ring
     // ends first: the connection reads the socket itself.
     startH2 :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.off(.writeArmed);
         c.state = CONN_H2;
         c.deadline = null;
@@ -2822,7 +2859,7 @@ WorkerServer :: struct {
     // Opens the HTTP/2 connection of `slot` on the read watch of the slot.
     // Its first turn comes through a kick.
     openH2 :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         x := self.ensureExt(c) ?? {
             self.connClose(slot);
             return;
@@ -2884,7 +2921,7 @@ WorkerServer :: struct {
     // After a turn of `h`: the write watch where the socket took not all
     // bytes, the next deadline, and a kick where the socket can hold more.
     h2After :: (self: *WorkerServer, slot: i64, h: *H2ServerConn) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if h.writeBlocked or h.tlsRdWantWrite {
             c.on(.writeArmed);
             awe := false;
@@ -2901,7 +2938,7 @@ WorkerServer :: struct {
         if at := h.nextDeadline() {
             dl := (at + 999999) / 1000000;
             c.deadline = dl.(@int(63, .signed));
-            self.armSlot(slot, dl);
+            self.armSlot(slot, c, dl);
         } else {
             c.deadline = null;
         }
@@ -2925,7 +2962,7 @@ WorkerServer :: struct {
     finalizeFibers :: (self: *WorkerServer) {
         if self.doneHead == null { return; }
         while i := self.doneHead {
-            c: *Conn = *self.conns[i];
+            c: *Conn = self.slotAt(i);
             x := c.ext?!;
             self.doneHead = x.doneNext;
             x.doneNext = null;
@@ -2951,7 +2988,7 @@ WorkerServer :: struct {
             }
             countAdd(*self.stRequests, 1);
             c.state = CONN_READING;
-            self.setDeadline(i, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(i, c, self.srv.cfg.timeoutRequestMs);
             self.writeMore(i, false);
         }
     }
@@ -2965,7 +3002,7 @@ WorkerServer :: struct {
         self.wheelAdvance(event.deadlineIn(0));
         while slot := self.wheelHeads[WHEEL_DUE] {
             self.wheelUnlink(slot);
-            c: *Conn = *self.conns[slot];
+            c: *Conn = self.slotAt(slot);
             if c.state == CONN_FREE { continue; }
             // A state with no deadline (CONN_HANDLING with no handler
             // deadline) is skipped.
@@ -2973,7 +3010,7 @@ WorkerServer :: struct {
             if !event.expired(rel) {
                 // The deadline moved on (keep-alive refresh, 504 window,
                 // state change): file the slot at the current value.
-                self.armSlot(slot, rel);
+                self.armSlot(slot, c, rel);
                 continue;
             }
             if c.state == CONN_H2 {
@@ -3025,7 +3062,7 @@ WorkerServer :: struct {
                 // request deadline is typically long expired by now and the
                 // next sweep would kill the 504 before it drains.
                 c.state = CONN_WRITING;
-                self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+                self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
                 self.writeMore(slot, false);
             }
             // a lingering conn expiring is NORMAL linger completion
@@ -3084,8 +3121,8 @@ WorkerServer :: struct {
             if self.srv.cfg.unixPath.len > 0 { fs.deleteFile(self.srv.cfg.unixPath) catch {}; }
         }
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            c := self.conns[i];
+        while i < self.slotHigh {
+            c := self.slotAt(i);
             if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) {
                 self.connClose(i);
             } else if c.state == CONN_H2 {
@@ -3101,8 +3138,8 @@ WorkerServer :: struct {
     inFlight :: (self: *WorkerServer) -> i64 {
         n : i64 = 0;
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            c := self.conns[i];
+        while i < self.slotHigh {
+            c := self.slotAt(i);
             st := c.state;
             if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
@@ -3148,9 +3185,9 @@ WorkerServer :: struct {
         drainDeadline := event.deadlineIn(self.srv.cfg.shutdownTimeoutMs);
         while self.inFlight() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            if self.conns[i].state != CONN_FREE { self.connClose(i); }
-            if f := self.conns[i].inlineFiber { core.requestCancel(f); }
+        while i < self.slotHigh {
+            if self.slotAt(i).state != CONN_FREE { self.connClose(i); }
+            if f := self.slotAt(i).inlineFiber { core.requestCancel(f); }
             i += 1;
         }
         self.fiberTasks.cancel();
@@ -3199,8 +3236,8 @@ WorkerServer :: struct {
     // request arenas and its listener.
     closeShard :: (self: *WorkerServer) {
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            if self.conns[i].state != CONN_FREE { self.connClose(i); }
+        while i < self.slotHigh {
+            if self.slotAt(i).state != CONN_FREE { self.connClose(i); }
             i += 1;
         }
         // The closes above woke each task parked on a body read: a woken
@@ -3210,15 +3247,15 @@ WorkerServer :: struct {
         self.fiberTasks.cancel();
         self.fiberDoneN = 0;
         while slot := self.doneHead {
-            x := self.conns[slot].ext?!;
+            x := self.slotAt(slot).ext?!;
             self.doneHead = x.doneNext;
             x.doneNext = null;
-            self.conns[slot].off(.doneListed);
+            self.slotAt(slot).off(.doneListed);
         }
         oa := self.srv.ownAlloc;
         i = 0;
-        while i < self.srv.cfg.maxConn {
-            c: *Conn = *self.conns[i];
+        while i < self.slotHigh {
+            c: *Conn = self.slotAt(i);
             if c.readBuf != null {
                 oa.deallocBytes(c.readBuf);
                 c.readBuf = null;
@@ -3254,13 +3291,18 @@ WorkerServer :: struct {
         self.freeArenasN = 0;
     }
 
-    // Frees the slot table, the wheel and the shard.
+    // Frees the chunks of slots, the chunk table, the wheel and the shard.
     free :: (self: *WorkerServer, oa: Allocator) {
         if self.hand != null {
             self.closeHanded();
             oa.deallocBytes(self.hand);
         }
-        oa.deallocBytes(self.conns);
+        k : i64 = 0;
+        while (k << CHUNK_SHIFT) < self.slotHigh {
+            oa.deallocBytes(self.chunks[k]);
+            k += 1;
+        }
+        if self.chunks != null { oa.deallocBytes(self.chunks); }
         oa.deallocBytes(self.wheelHeads);
         oa.deallocBytes(self);
     }
@@ -3447,12 +3489,12 @@ WorkerServer :: struct {
 
     // Gives the accepted connection `fd` a slot and starts its first read.
     takeConn :: (self: *WorkerServer, fd: i32) {
-        slot := self.freeSlot() ?? {                 // at maxConn: shed
+        slot := self.freeSlot() ?? {                 // at maxConn or with no memory: shed
             c.close(fd);
             self.emit(EventKind.ACCEPT_FAULT, -1, 0);
             return;
         };
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.readBuf == null {
             initCap : i64 = READ_BUF_INITIAL;
             if initCap > self.srv.cfg.readBufCap { initCap = self.srv.cfg.readBufCap; }
@@ -3464,7 +3506,7 @@ WorkerServer :: struct {
         c.readLen = 0;
         c.served = 0;
         c.off(.closeAfter);
-        self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+        self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
         // The accept counts before the read watch: the close of a slot whose
         // watch fails has its accept.
         countAdd(*self.stAccepted, 1);
@@ -3504,7 +3546,7 @@ WorkerServer :: struct {
     // buffered; Closed/Fatal drops the connection. The request deadline (set at
     // accept) bounds a stalled handshake — the deadline sweep closes it.
     driveHandshake :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         step := c.ext?!.tls.handshake();
         if step == TlsStep.WantWrite {
             if !c.has(.writeArmed) {
@@ -3538,7 +3580,7 @@ WorkerServer :: struct {
             }
             c.state = CONN_READING;
             c.readLen = 0;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
             self.readMore(slot);   // serve any request bytes already decrypted
             return;
         }
@@ -3554,7 +3596,7 @@ WorkerServer :: struct {
     // BODY-COMPLETE (the upload itself was bounded by the stall-refreshed
     // delivery deadline, never in total).
     bodyEof :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.bodyMode = 0;
         self.readOff(slot);
         c.state = CONN_HANDLING;
@@ -3566,7 +3608,7 @@ WorkerServer :: struct {
         if self.srv.cfg.handlerTimeoutMs > 0 and (c.inlineFiber != null or c.has(.fiberOn)) {
             dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
             c.deadline = dl.(@int(63, .signed));
-            self.armSlot(slot, dl);
+            self.armSlot(slot, c, dl);
         } else {
             c.deadline = null;
             self.wheelUnlink(slot);
@@ -3581,7 +3623,7 @@ WorkerServer :: struct {
     // 400-class parse error — note the wire status is whatever the handler
     // responds (a second response cannot be spliced in).
     bodyAbort :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         self.readOff(slot);
         // Reading stops for good on this slot (it idles
         // for the owed completion) — a live cross-armed write watch would
@@ -3595,7 +3637,7 @@ WorkerServer :: struct {
         self.emit(EventKind.PARSE_ERROR, slot, 400);
         // Give the handler's response time to materialize — the delivery
         // deadline may be mid-refresh-cycle from the aborted upload.
-        self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+        self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
     }
 
     // Decode the body framing buffered at the front of readBuf and copy
@@ -3606,7 +3648,7 @@ WorkerServer :: struct {
     // bytes — the next pipelined request — stay buffered).
     // Gives the count of bytes copied to `dst`.
     pumpBody :: (self: *WorkerServer, slot: i64, dst: [*]u8, cap: i64) -> i64 {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         progressed := false;
         got : i64 = 0;
         while conn.bodyMode != 0 {
@@ -3749,8 +3791,8 @@ WorkerServer :: struct {
             conn.readLen = rest.(u32);
             progressed = true;
         }
-        if progressed and self.conns[slot].state == CONN_BODY {
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+        if progressed and self.slotAt(slot).state == CONN_BODY {
+            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
         }
         return got;
     }
@@ -3765,7 +3807,7 @@ WorkerServer :: struct {
     // the handler returns.
     readBodyInline :: (self: *WorkerServer, slot: i64, gen: i64, fault: *bool, dst: [*]u8, cap: i64) -> i64 {
         if cap <= 0 { return 0; }
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         while true {
             if c.gen != gen { return -1; }
             if c.state != CONN_BODY { return 0; }
@@ -3807,7 +3849,7 @@ WorkerServer :: struct {
     // The end of a body read in bad framing or a read fault. A handler that
     // parked gets its handler deadline here.
     bodyFailed :: (self: *WorkerServer, slot: i64) -> i64 {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.inlineFiber != null or c.has(.fiberOn) { self.armHandlerDeadline(slot); }
         return -1;
     }
@@ -3815,11 +3857,11 @@ WorkerServer :: struct {
     // The handler deadline of the slot from now, or none where
     // `handlerTimeoutMs` is 0.
     armHandlerDeadline :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if self.srv.cfg.handlerTimeoutMs > 0 {
             dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
             c.deadline = dl.(@int(63, .signed));
-            self.armSlot(slot, dl);
+            self.armSlot(slot, c, dl);
         } else {
             c.deadline = null;
             self.wheelUnlink(slot);
@@ -3833,8 +3875,8 @@ WorkerServer :: struct {
     resumeStreamPumps :: (self: *WorkerServer) {
         if self.streamWaitingN == 0 { return; }
         i : i64 = 0;
-        while i < self.srv.cfg.maxConn {
-            c: *Conn = *self.conns[i];
+        while i < self.slotHigh {
+            c: *Conn = self.slotAt(i);
             if c.state == CONN_WRITING and c.has(.streamWaiting) {
                 c.off(.streamWaiting);
                 self.streamWaitingN -= 1;
@@ -3849,7 +3891,7 @@ WorkerServer :: struct {
     // Grow the slot's read buffer to at least `target` (0 = double),
     // never past cfg.readBufCap. False when already at the limit.
     growReadBuf :: (self: *WorkerServer, slot: i64, target: i64) -> bool {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         want := if target > 0 then target else conn.readCap.(i64) * 2;
         if want <= conn.readCap { return true; }
         if want > self.srv.cfg.readBufCap { want = self.srv.cfg.readBufCap; }
@@ -3861,7 +3903,7 @@ WorkerServer :: struct {
     // where `want` is past `READ_BUF_LIMIT` or the allocator has no memory.
     growReadBufTo :: (self: *WorkerServer, slot: i64, want: i64) -> bool {
         if want > READ_BUF_LIMIT { return false; }
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
         if nb == null { return false; }
         if conn.readLen > 0 { c.memcpy(nb, conn.readBuf, conn.readLen); }
@@ -3879,7 +3921,7 @@ WorkerServer :: struct {
     // False where the handler views the buffer and the allocator has no
     // memory for the sidecar that holds it: the buffer stays.
     dropReadBuf :: (self: *WorkerServer, slot: i64) -> bool {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         held := false;
         if conn.inlineFiber != null and conn.readBuf != null {
             x := self.ensureExt(conn) ?? { return false; };
@@ -3912,7 +3954,7 @@ WorkerServer :: struct {
     //     want would spin one futile retry per turn. The always-armed read
     //     watch delivers the retry; the ready loop routes it to writeMore.
     tlsRdWantClear :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if !c.has(.tlsRdWantWrite) { return; }
         c.off(.tlsRdWantWrite);
         if c.has(.writeArmed) and c.state != CONN_WRITING {
@@ -3932,7 +3974,7 @@ WorkerServer :: struct {
     // still holds the pending record, so the want re-establishes itself on
     // the first connRead/connWrite after the slot returns to an I/O state.
     tlsWantDrop :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         c.off(.tlsWrWantRead);
         if !c.has(.tlsRdWantWrite) { return; }
         c.off(.tlsRdWantWrite);
@@ -3943,7 +3985,7 @@ WorkerServer :: struct {
     }
 
     connRead :: (self: *WorkerServer, slot: i64, buf: [*]u8, cap: i64) -> (i64, !) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.tls) {
             n, step := c.ext?!.tls.read(buf, cap);
             if step == TlsStep.Done {
@@ -3987,8 +4029,7 @@ WorkerServer :: struct {
         return nq;
     }
 
-    connWrite :: (self: *WorkerServer, slot: i64, buf: [*]u8, len: i64) -> (i64, !) {
-        c: *Conn = *self.conns[slot];
+    connWrite :: (self: *WorkerServer, slot: i64, c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         if c.has(.tls) {
             n, step := c.ext?!.tls.write(buf, len);
             if step == TlsStep.Done {
@@ -4033,14 +4074,14 @@ WorkerServer :: struct {
     // stream is unrecoverable, so treat it as a write fault and close.
     // Returns false when the connection was closed.
     sendContinue :: (self: *WorkerServer, slot: i64) -> bool {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.contSent) { return true; }
         c.on(.contSent);
         msg := "HTTP/1.1 100 Continue\r\n\r\n";
         mp : [*]u8 = msg.ptr;
         off : i64 = 0;
         while off < msg.len {
-            nq, we := self.connWrite(slot, *mp[off], msg.len - off);
+            nq, we := self.connWrite(slot, c, *mp[off], msg.len - off);
             if we {   // WouldBlock or fault — see above: both close
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
@@ -4053,10 +4094,10 @@ WorkerServer :: struct {
     }
 
     readMore :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.state == CONN_KEEPALIVE {
             c.state = CONN_READING;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
         }
         if c.has(.recvRing) {
             c.off(.readPending);
@@ -4105,7 +4146,7 @@ WorkerServer :: struct {
     // the response of each request buffered before the end go out, then the
     // connection closes.
     serveToEnd :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         // Reads pause while the response goes out: writeMore calls
         // serveToEnd after the full send.
         if c.state == CONN_WRITING {
@@ -4122,7 +4163,7 @@ WorkerServer :: struct {
 
     // The read buffer of `slot` is full at `readBufCap`.
     readOverLimit :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         // A response is in flight (CONN_WRITING) — NEVER
         // serialize a second response over a draining outBuf
         // (that leaks the old buffer and splices error bytes
@@ -4160,7 +4201,7 @@ WorkerServer :: struct {
     // next parse — a pending partial write pauses the drain and
     // writeMore resumes it).
     serveBuffered :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         gen := c.gen;
         while c.gen == gen and c.state == CONN_READING {
             if !self.tryServeOne(slot) { break; }
@@ -4170,8 +4211,8 @@ WorkerServer :: struct {
 
     // `canonTarget` on the read buffer of `slot`. A refused path gets 400,
     // and the connection closes.
-    canonPath :: (self: *WorkerServer, slot: i64, req: *Request, pathOff: i64, pathStaticRoot: bool) -> bool {
-        if canonTarget(self.conns[slot].readBuf, req, pathOff, pathStaticRoot) { return true; }
+    canonPath :: (self: *WorkerServer, slot: i64, conn: *Conn, req: *Request, pathOff: i64, pathStaticRoot: bool) -> bool {
+        if canonTarget(conn.readBuf, req, pathOff, pathStaticRoot) { return true; }
         self.respondErrorClose(slot, 400);
         return false;
     }
@@ -4179,7 +4220,7 @@ WorkerServer :: struct {
     // Parse one request off the front of the buffer; false = incomplete
     // (need more bytes) or the connection left the READING state.
     tryServeOne :: (self: *WorkerServer, slot: i64) -> bool {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         buf := string{ ptr = conn.readBuf, len = conn.readLen };
 
         // the cleartext preface of HTTP/2, on the first request.
@@ -4231,11 +4272,11 @@ WorkerServer :: struct {
             // The responses that wait in `wbuf` go out before the body of
             // this request is read: the end of `serveBuffered` sends them,
             // and `writeMore` parses this request again after them.
-            if self.waitingOut(slot) > 0 { return false; }
+            if conn.waitingOut() > 0 { return false; }
             // The request is CONSUMED this cycle (dispatch is unconditional
             // from here; every failure path below closes the conn), so the
             // once-only path canonicalization is safe now.
-            if !self.canonPath(slot, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
+            if !self.canonPath(slot, conn, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
             // An Expect: 100-continue client is told to proceed — the body
             // WILL be read. (Harmless if some body bytes already arrived.)
             if hd.expectContinue and !self.sendContinue(slot) { return false; }
@@ -4293,7 +4334,7 @@ WorkerServer :: struct {
                 if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
                 conn.readLen = rest.(u32);
                 conn.resetParse();
-                self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+                self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
                 return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
             }
 
@@ -4324,7 +4365,7 @@ WorkerServer :: struct {
             conn.resetParse();
             // The request deadline bounds body progress: pumpBody refreshes
             // it on each piece.
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
             conn.on(.fiberOn);
             self.fiberTasks.async(||_{ job } { runFiberJob(job); });
             return false;
@@ -4375,7 +4416,7 @@ WorkerServer :: struct {
                 // headers complete, chunked body still incoming —
                 // tell an Expect: 100-continue client to proceed (once),
                 // after the responses that wait in `wbuf`.
-                if hd.expectContinue and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
+                if hd.expectContinue and conn.waitingOut() == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
             if cr.status == ChunkStatus.TOO_BIG { self.respondErrorClose(slot, 413); return false; }
@@ -4400,7 +4441,7 @@ WorkerServer :: struct {
                 // headers complete, a non-empty declared body still
                 // incoming — tell an Expect: 100-continue client to
                 // proceed (once), after the responses that wait in `wbuf`.
-                if hd.expectContinue and hd.clen > 0 and self.waitingOut(slot) == 0 and !self.sendContinue(slot) { return false; }
+                if hd.expectContinue and hd.clen > 0 and conn.waitingOut() == 0 and !self.sendContinue(slot) { return false; }
                 return false;
             }
             req.body = string{ ptr = *conn.readBuf[he + 4], len = hd.clen };
@@ -4409,13 +4450,13 @@ WorkerServer :: struct {
         // A request that runs off the reactor fiber goes after the responses
         // that wait in `wbuf`: the end of `serveBuffered` sends them first.
         reactor := onReactor();
-        if !reactor and self.waitingOut(slot) > 0 { return false; }
+        if !reactor and conn.waitingOut() > 0 { return false; }
 
         // canonicalize the routable path (percent-decode + dot-segment
         // removal, in place — see canonPath). Runs HERE — only once the
         // request is COMPLETE — because a partial-body retry re-parses the
         // raw bytes; an earlier rewrite would corrupt the re-parse.
-        if !self.canonPath(slot, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
+        if !self.canonPath(slot, conn, *req, hd.pathOff, hd.pathStaticRoot) { return false; }
 
         // keep-alive: 1.1 default on, 1.0 default off, header overrides.
         // (RFC 9110 §7.6.1): Connection is a comma-separated token
@@ -4470,7 +4511,7 @@ WorkerServer :: struct {
     // into. A streamed request copies its head alone. Null where the
     // allocator has no memory.
     newJob :: (self: *WorkerServer, slot: i64, req: *Request, hd: *ReqHead, he: i64, copied: i64, keep: bool, streamed: bool) -> ?*FiberJob {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         // The job waits on the word of the sidecar of the slot.
         if self.ensureExt(conn) == null { return null; }
         job : *FiberJob = self.srv.ownAlloc.allocBytes(@sizeOf(FiberJob) + copied).(*FiberJob);
@@ -4505,7 +4546,8 @@ WorkerServer :: struct {
             self.respondErrorClose(slot, 503);
             return false;
         };
-        gen := self.conns[slot].gen;
+        conn: *Conn = self.slotAt(slot);
+        gen := conn.gen;
         ir : InlineReq = .{ srv = self, slot = slot, gen = gen, ra = ra, isHead = isHead };
         if streamed {
             req.bodyReadFn = bodyInlineRead;
@@ -4527,7 +4569,6 @@ WorkerServer :: struct {
                 w.inlineDetachCtx = null;
                 w.activeReqArena = null;
             }
-            conn: *Conn = *self.conns[slot];
             live = !ir.readFault and conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
             kp := keep;
             if live and conn.state == CONN_BODY {
@@ -4560,7 +4601,6 @@ WorkerServer :: struct {
                 }
             }
         }
-        conn: *Conn = *self.conns[slot];
         detached := ir.detached;
         if !detached and (resp.upgrade != null or refused != null) { self.hotArena = null; }
         if up := resp.upgrade {
@@ -4598,7 +4638,7 @@ WorkerServer :: struct {
         conn.resetParse();
         if detached or streamed {
             conn.state = CONN_READING;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
             rae := false;
             if !early { self.readOn(slot) catch { rae = true; }; }
             if rae {
@@ -4672,8 +4712,7 @@ WorkerServer :: struct {
     // across requests and connections, freed only by Server.close).
     // Gives the slot a write buffer of at least `need` bytes that holds the
     // first `keep` bytes of the one before it.
-    ensureWbuf :: (self: *WorkerServer, slot: i64, need: i64, keep: i64) {
-        conn: *Conn = *self.conns[slot];
+    ensureWbuf :: (self: *WorkerServer, conn: *Conn, need: i64, keep: i64) {
         if conn.wbufCap >= need { return; }
         want := ((need + 4095) / 4096) * 4096;
         nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
@@ -4683,13 +4722,6 @@ WorkerServer :: struct {
         conn.wbufCap = want;
     }
 
-    // The length of the responses that wait in `wbuf` for the rest of a
-    // pipelined burst: the next response goes after them.
-    waitingOut :: (self: *WorkerServer, slot: i64) -> i64 {
-        c: *Conn = *self.conns[slot];
-        return if c.has(.outOwned) then 0 else c.outLen;
-    }
-
     // Writes the responses that wait in `wbuf` while the handler of the
     // request after them runs on a fiber (CONN_HANDLING). Bytes that the
     // socket does not take go out on write events (`outDrain`), and the
@@ -4697,10 +4729,10 @@ WorkerServer :: struct {
     // read goes on after the handler. A write fault closes the slot: the
     // handler finds a new generation when it returns.
     drainWaiting :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.outOwned) { return; }
         while c.outSent < c.outLen {
-            nq, we := self.connWrite(slot, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
             if we == .WouldBlock {
                 c.on(.outDrain);
                 if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
@@ -4735,7 +4767,7 @@ WorkerServer :: struct {
     }
 
     startStream :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, encoding: Encoding) -> bool {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         x := self.ensureExt(c) ?? { return false; };
         encoded : *EncodedProducer = null;
         if encoding != .identity {
@@ -4786,7 +4818,7 @@ WorkerServer :: struct {
     // the inline paths serialize into the slot's persistent wbuf
     // (outOwned = false) — zero per-response allocations on the fast path.
     serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding) {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
         if resp.streamed and resp.producer != null and !headOnly and !noBody {
             if self.startStream(slot, resp, keep, encoding) { return; }
@@ -4800,8 +4832,8 @@ WorkerServer :: struct {
             // whole response — the producer is never pulled, no chunk and
             // no terminator is emitted (conn.has(.streaming) stays false).
             hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
-            base := self.waitingOut(slot);
-            self.ensureWbuf(slot, base + hl, base);
+            base := conn.waitingOut();
+            self.ensureWbuf(conn, base + hl, base);
             conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *conn.wbuf[base]);
             conn.outBuf = conn.wbuf;
             if base == 0 { conn.outSent = 0; }
@@ -4812,8 +4844,8 @@ WorkerServer :: struct {
         }
         hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, noBody, false);
         bodyLen : i64 = if headOnly or noBody then 0 else resp.body.len;
-        base := self.waitingOut(slot);
-        self.ensureWbuf(slot, base + hl + bodyLen, base);
+        base := conn.waitingOut();
+        self.ensureWbuf(conn, base + hl + bodyLen, base);
         w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
         if bodyLen > 0 { c.memcpy(*conn.wbuf[w], resp.body.ptr, bodyLen); }
         conn.outBuf = conn.wbuf;
@@ -4826,10 +4858,10 @@ WorkerServer :: struct {
 
     // Stage a 101 head in the slot's persistent write buffer.
     stageSwitch :: (self: *WorkerServer, slot: i64, resp: *Response) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         date := self.dateNow();
-        base := self.waitingOut(slot);
-        self.ensureWbuf(slot, base + switchHeadLen(resp, date, self.srv.cfg.serverName), base);
+        base := c.waitingOut();
+        self.ensureWbuf(c, base + switchHeadLen(resp, date, self.srv.cfg.serverName), base);
         c.outLen = base + switchHeadWrite(resp, date, self.srv.cfg.serverName, *c.wbuf[base]);
         c.outBuf = c.wbuf;
         if base == 0 { c.outSent = 0; }
@@ -4846,7 +4878,7 @@ WorkerServer :: struct {
     // Returns true iff something was staged. Memory is bounded: outBuf is
     // one STREAM_BUF_CAP scratch reused every refill.
     streamRefill :: (self: *WorkerServer, slot: i64) -> i64 {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.streamDone) { return 0; }
         // Stage the chunk header room at the front, data after it, then the
         // trailing CRLF — but the header length is variable (hex digits), so
@@ -4915,14 +4947,14 @@ WorkerServer :: struct {
     // the `serveBuffered` loop, which serves the next pipelined request:
     // the stack stays flat for a deep pipeline.
     writeMore :: (self: *WorkerServer, slot: i64, inServe: bool) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         gen := c.gen;
         // On a worker loop, a response with a pipelined request behind it
         // waits in `wbuf` for the responses after it, up to
         // `WBUF_RETAIN_CAP`: `serveBuffered` sends the burst at once.
         if inServe and c.readLen > 0 and !c.has(.outOwned) and !c.has(.closeAfter) and !c.switching() and c.outLen < WBUF_RETAIN_CAP {
             c.state = CONN_READING;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
             return;
         }
         while true {
@@ -4932,7 +4964,7 @@ WorkerServer :: struct {
                 return;
             }
             while c.outSent < c.outLen {
-                nq, we := self.connWrite(slot, *c.outBuf[c.outSent], c.outLen - c.outSent);
+                nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
                 if we == .WouldBlock {
                     // a TLS write that wants READABILITY must not arm
                     // the write watch (connWrite already dropped it) — the
@@ -5030,17 +5062,17 @@ WorkerServer :: struct {
             // in the buffer and closes the connection.
             c.state = CONN_READING;
             if !inServe { self.serveToEnd(slot); }
-            else if c.readLen > 0 { self.setDeadline(slot, self.srv.cfg.timeoutRequestMs); }
+            else if c.readLen > 0 { self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs); }
         } else if c.readLen > 0 {
             // pipelined bytes already buffered: keep serving
             c.state = CONN_READING;
-            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
             if !inServe { self.serveBuffered(slot); }
         } else {
             c.state = CONN_KEEPALIVE;
-            self.setDeadline(slot, self.srv.cfg.timeoutKeepaliveMs);
+            self.setDeadline(slot, c, self.srv.cfg.timeoutKeepaliveMs);
         }
-        if c.gen == gen { self.redriveIfPending(slot); }
+        if c.gen == gen { self.redriveIfPending(slot, c); }
     }
 
     // Give a drained 101's connection to its Upgrade.take. Bytes the client
@@ -5048,7 +5080,7 @@ WorkerServer :: struct {
     // buffers); the slot lets go of the socket and the TLS session and is
     // freed with the request scope once take returns.
     handOver :: (self: *WorkerServer, slot: i64) {
-        conn: *Conn = *self.conns[slot];
+        conn: *Conn = self.slotAt(slot);
         if conn.has(.recvRing) and conn.has(.watching) {
             self.readDrop(slot);
             if conn.has(.rdLive) {
@@ -5112,7 +5144,7 @@ WorkerServer :: struct {
     // EOF or the linger deadline. The slot owes nothing — beginStop and
     // the force-close path may drop it at any time.
     beginLinger :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         // Linger discards RAW bytes — any pending TLS
         // want is moot, and a surviving cross-armed write watch would spin
         // against the CONN_LINGER arm (which ignores writable) until the
@@ -5128,7 +5160,7 @@ WorkerServer :: struct {
         c.state = CONN_LINGER;
         c.readLen = 0;
         c.resetParse();
-        self.setDeadline(slot, self.srv.cfg.lingerTimeoutMs);
+        self.setDeadline(slot, c, self.srv.cfg.lingerTimeoutMs);
         // Level-triggered: bytes that arrived before the re-arm are
         // reported on the next wait; drain what is already queued now.
         self.lingerDrain(slot);
@@ -5137,7 +5169,7 @@ WorkerServer :: struct {
     // Discard inbound bytes on a lingering conn. EOF (or any read fault)
     // ends the linger — the client has seen our FIN + response by then.
     lingerDrain :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = *self.conns[slot];
+        c: *Conn = self.slotAt(slot);
         if c.has(.recvRing) {
             c.off(.readPending);
             if c.has(.recvEof) { self.connClose(slot); }
@@ -5187,11 +5219,11 @@ WorkerServer :: struct {
     // already-expired deadline), send.
     sendErrorClose :: (self: *WorkerServer, slot: i64, status: i64) {
         resp : Response = .{ status = status, body = reasonFor(status) };
-        self.conns[slot].readLen = 0;
-        self.conns[slot].resetParse();
+        self.slotAt(slot).readLen = 0;
+        self.slotAt(slot).resetParse();
         // error closes linger so the response above actually lands.
-        self.conns[slot].on(.lingerClose);
-        self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+        self.slotAt(slot).on(.lingerClose);
+        self.setDeadline(slot, self.slotAt(slot), self.srv.cfg.timeoutRequestMs);
         errArena := mem.Arena.init(self.srv.ownAlloc, 4096);
         push .{ allocator = errArena } {
             // headOnly=false: an error reply may not know the method (the
