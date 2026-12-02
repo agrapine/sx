@@ -235,7 +235,45 @@ static std::string cpuFlag(const clang::driver::Driver &drv,
         contains_error);
     llvm::Triple triple(llvm::Triple::normalize(
         parsed.getLastArgValue(clang::options::OPT_target, drv.getTargetTriple())));
-    return (triple.isX86() ? "-march=" : "-mcpu=") + std::string(cpu);
+    if (!triple.isX86()) return "-mcpu=" + std::string(cpu);
+    // `-march=generic` is no x86 architecture: the baseline is `x86-64`.
+    if (std::strcmp(cpu, "generic") == 0) return "-march=x86-64";
+    return "-march=" + std::string(cpu);
+}
+
+/// The MC subtarget of `triple` (null: the default triple), `cpu` and
+/// `features`, or nullptr when LLVM has no target for the triple.
+static std::unique_ptr<llvm::MCSubtargetInfo>
+subtargetInfo(const char *triple, const char *cpu, const char *features)
+{
+    llvm::InitializeAllTargetInfos();
+    llvm::InitializeAllTargetMCs();
+    const std::string normalized = llvm::Triple::normalize(
+        triple ? std::string(triple) : llvm::sys::getDefaultTargetTriple());
+    const llvm::Triple tt(normalized);
+    std::string err;
+    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(tt, err);
+    if (!target) return nullptr;
+    return std::unique_ptr<llvm::MCSubtargetInfo>(
+        target->createMCSubtargetInfo(tt, cpu ? cpu : "", features ? features : ""));
+}
+
+extern "C" int sx_llvm_cpu_is_valid(const char *triple, const char *cpu)
+{
+    auto sti = subtargetInfo(triple, "", "");
+    return sti && sti->isCPUStringValid(cpu) ? 1 : 0;
+}
+
+extern "C" int sx_llvm_subtarget_has_feature(const char *triple, const char *cpu,
+                                             const char *features, const char *feature)
+{
+    auto sti = subtargetInfo(triple, cpu, features);
+    if (!sti) return -1;
+    bool known = false;
+    for (const llvm::SubtargetFeatureKV &kv : sti->getAllProcessorFeatures())
+        if (std::strcmp(kv.Key, feature) == 0) known = true;
+    if (!known) return -1;
+    return sti->checkFeatures("+" + std::string(feature)) ? 1 : 0;
 }
 
 /// Runs the clang driver over `filename` with `-c`, the user args and

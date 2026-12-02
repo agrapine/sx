@@ -27,9 +27,9 @@ pub const JniClassEmission = struct {
 pub const TargetConfig = struct {
     /// Target triple (e.g. "aarch64-apple-darwin"). Null = host default.
     triple: ?[*:0]const u8 = null,
-    /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = "generic" for sx
-    /// code and Clang's default CPU of the triple for `@import c`. `--cpu
-    /// native` becomes the host's name and features (`resolveCpu`).
+    /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = no `--cpu`, which
+    /// `getCpu` answers with the default CPU of the target. `--cpu native`
+    /// becomes the host's name and features (`resolveCpu`).
     cpu: ?[*:0]const u8 = null,
     /// CPU features string (e.g. "+avx2,-sse4a"). Null = "".
     features: ?[*:0]const u8 = null,
@@ -250,33 +250,50 @@ pub const TargetConfig = struct {
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
-    /// CPU, and `--cpu generic` with the default. A host that gives no
-    /// features (Apple Silicon) leaves `features` null. `native` with a target
-    /// of another architecture is `error.NativeCpuForeignArch`.
+    /// CPU. A host that gives no features (Apple Silicon) leaves `features`
+    /// null. `native` with a target of another architecture is
+    /// `error.NativeCpuForeignArch`, an empty name is `error.EmptyCpu`, and a
+    /// name that the LLVM target of the triple does not know is
+    /// `error.UnknownCpu`.
     pub fn resolveCpu(self: *TargetConfig, allocator: std.mem.Allocator) !void {
         const cpu = std.mem.span(self.cpu orelse return);
-        if (std.mem.eql(u8, cpu, "generic")) {
-            self.cpu = null;
-            return;
+        if (std.mem.eql(u8, cpu, "native")) {
+            const host_arch = switch (builtin.cpu.arch) {
+                .aarch64 => self.isAarch64(),
+                .x86_64 => self.isX86_64(),
+                else => self.triple == null,
+            };
+            if (!host_arch) return error.NativeCpuForeignArch;
+            const name = c.LLVMGetHostCPUName();
+            defer c.LLVMDisposeMessage(name);
+            const features = c.LLVMGetHostCPUFeatures();
+            defer c.LLVMDisposeMessage(features);
+            self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
+            const host_features = std.mem.span(features);
+            self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
         }
-        if (!std.mem.eql(u8, cpu, "native")) return;
-        const host_arch = switch (builtin.cpu.arch) {
-            .aarch64 => self.isAarch64(),
-            .x86_64 => self.isX86_64(),
-            else => self.triple == null,
-        };
-        if (!host_arch) return error.NativeCpuForeignArch;
-        const name = c.LLVMGetHostCPUName();
-        defer c.LLVMDisposeMessage(name);
-        const features = c.LLVMGetHostCPUFeatures();
-        defer c.LLVMDisposeMessage(features);
-        self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
-        const host_features = std.mem.span(features);
-        self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
+        if (std.mem.span(self.cpu.?).len == 0) return error.EmptyCpu;
+        if (c.sx_llvm_cpu_is_valid(self.triple, self.cpu.?) == 0) return error.UnknownCpu;
     }
 
+    /// The LLVM CPU of the target: the `--cpu` name, else `apple-m1` on
+    /// macOS `aarch64` (every Mac of that architecture has at least its
+    /// features) and `generic` on the other targets.
     pub fn getCpu(self: TargetConfig) [*:0]const u8 {
-        return self.cpu orelse "generic";
+        if (self.cpu) |cpu| return cpu;
+        if (self.isMacOS() and self.isAarch64()) return "apple-m1";
+        return "generic";
+    }
+
+    /// 1 when the baseline subtarget (`getCpu`, `getFeatures`) enables the
+    /// LLVM feature `feature`, 0 when it does not, and null when the LLVM
+    /// target of the triple does not know the feature.
+    pub fn baselineHasFeature(self: TargetConfig, feature: [*:0]const u8) ?bool {
+        return switch (c.sx_llvm_subtarget_has_feature(self.triple, self.getCpu(), self.getFeatures(), feature)) {
+            1 => true,
+            0 => false,
+            else => null,
+        };
     }
 
     pub fn getFeatures(self: TargetConfig) [*:0]const u8 {

@@ -704,11 +704,16 @@ fn computeTestCacheKey(
 ) u64 {
     const Wyhash = std.hash.Wyhash;
     var key = main.computeCacheKey(source, import_sources, target_config, compiler_hash);
-    key = Wyhash.hash(key, "sx-test-v1");
+    key = Wyhash.hash(key, "sx-test-v2");
+    key = Wyhash.hash(key, "\x01linker");
     if (target_config.linker) |l| key = Wyhash.hash(key, l);
+    key = Wyhash.hash(key, "\x01sysroot");
     if (target_config.sysroot) |s| key = Wyhash.hash(key, s);
+    key = Wyhash.hash(key, "\x01libpaths");
     for (target_config.lib_paths) |p| key = Wyhash.hash(key, p);
+    key = Wyhash.hash(key, "\x01frameworkpaths");
     for (target_config.framework_paths) |p| key = Wyhash.hash(key, p);
+    key = Wyhash.hash(key, "\x01linkflags");
     for (target_config.extra_link_flags) |f| key = Wyhash.hash(key, f);
     return key;
 }
@@ -1115,7 +1120,8 @@ fn printTestUsage() void {
         \\  --emit-obj           Keep debug object (DWARF) for lldb/gdb
         \\  --no-cache           Bypass the cached test binary
         \\  --target <target>    Cross-compile target
-        \\  --cpu <name>         LLVM CPU name, or native for the host CPU
+        \\  --cpu <name>         LLVM CPU name, or native for the host CPU (default: apple-m1
+        \\                       on macOS aarch64, generic on other targets)
         \\  -L <path>            Library search path (repeatable)
         \\  -F <path>            Framework search path (repeatable)
         \\  --lflags <flag>      Extra linker flag (repeatable)

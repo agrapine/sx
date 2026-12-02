@@ -77,6 +77,19 @@ SxCSymbolList *sx_clang_object_exported_symbols(
 
 void sx_clang_free_symbol_list(SxCSymbolList *list);
 
+/* --- Target CPU facts from the LLVM target registry --- */
+
+/* 1 when `cpu` names a processor of the LLVM target of `triple` (null: the
+   default triple), 0 otherwise. */
+int sx_llvm_cpu_is_valid(const char *triple, const char *cpu);
+
+/* 1 when the subtarget of `triple` (null: the default triple), `cpu` and
+   `features` (comma-separated, `+avx2,-sse4a`) enables the LLVM feature
+   `feature` (no `+`), 0 when it does not, -1 when the triple has no LLVM
+   target or the target does not know the feature. */
+int sx_llvm_subtarget_has_feature(const char *triple, const char *cpu,
+                                  const char *features, const char *feature);
+
 /* --- Lifecycle of JIT-linked C objects --- */
 
 typedef struct SxJitCLifecycle SxJitCLifecycle;
