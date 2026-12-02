@@ -186,7 +186,7 @@ add5 := makeAdder(5);
 boxed :: (n: i64) -> Closure(i64) -> i64 { return mem.closure(|x: i64|_{ n } x + n); }
 ```
 
-A `|…|` literal IS its env struct. The body sees its parameters, its locals, and module-level names; enclosing locals only through `_{ … }`, by value. Copies fork; `*$F/(…) -> R` shares. `Closure` is the erased `{ fnPtr, env }`: function pointers and empty-env literals promote to it with a null env, and a capturing one gets there through `mem.closure(f, alloc = context.allocator)`, which `alloc.free(cl)` releases. A nominal is callable through `impl (i64) -> i64 for T { call :: … }`.
+A `|…|` literal IS its env struct. The body sees its parameters, its locals, and module-level names; enclosing locals only through `_{ … }`, by value. Copies fork; `*$F/(…) -> R` shares. `Closure` is the erased `{ fnPtr, env }`: functions and empty-env literals promote to it without an allocation, and a capturing one gets there through `mem.closure(f, alloc = context.allocator)`, which `alloc.free(cl)` releases. Only such a `Closure` owns its env: `free` on a promoted one, or on one that borrows `*f`, is undefined. A nominal is callable through `impl (i64) -> i64 for T { call :: … }`.
 
 ### Constraints and interfaces
 

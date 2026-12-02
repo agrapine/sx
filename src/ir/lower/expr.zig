@@ -4530,7 +4530,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                 if (!self.checkSlotChannel(declared_ret, slot_ret, node.span))
                                     break :blk self.poison(.unresolved);
                             }
-                            if (tt_info == .closure) {
+                            // A signature that differs falls through to the
+                            // function value, whose coercion refuses it.
+                            if (tt_info == .closure and self.fnPromotesTo(fid, tt)) {
                                 const tramp_id = self.createBareFnTrampoline(fid, tt_info.closure);
                                 break :blk self.builder.closureCreate(tramp_id, Ref.none, tt);
                             }
@@ -4543,7 +4545,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             if (tt_info == .optional and !tt_info.optional.child.isBuiltin()) {
                                 const child = tt_info.optional.child;
                                 const child_info = self.module.types.get(child);
-                                if (child_info == .closure) {
+                                if (child_info == .closure and self.fnPromotesTo(fid, child)) {
                                     const tramp_id = self.createBareFnTrampoline(fid, child_info.closure);
                                     break :blk self.builder.closureCreate(tramp_id, Ref.none, child);
                                 }
@@ -4583,6 +4585,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         }
                     }
                     const sig_ty = self.functionSignatureType(fid) orelse return Ref.none;
+                    if (refuseSliceCollapsingValue(self, fid, eff_fn_name, node.span)) break :blk self.poison(sig_ty);
                     break :blk self.builder.emit(.{ .func_ref = fid }, sig_ty);
                 }
             }
@@ -6880,6 +6883,26 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
     }
     const non_negative = self.builder.emit(.{ .cmp_ge = .{ .lhs = signed, .rhs = zero } }, .bool);
     return self.builder.emit(.{ .bool_and = .{ .lhs = non_negative, .rhs = unsigned_cmp } }, .bool);
+}
+
+/// Refuse the function-pointer value of an extern whose C ABI passes a slice
+/// parameter or result as its pointer alone: a call through a function
+/// pointer passes the whole slice. A call of the name passes the pointer.
+fn refuseSliceCollapsingValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) bool {
+    const f = self.module.getFunction(fid);
+    if (!f.is_extern) return false;
+    const tt = &self.module.types;
+    const slice_param: ?StringId = for (f.params) |p| {
+        if (tt.get(p.ty) == .slice) break p.name;
+    } else null;
+    if (slice_param == null and tt.get(f.ret) != .slice) return false;
+    const d = self.diagnostics orelse return true;
+    const id = if (slice_param) |p|
+        d.addFmtId(.err, span, "'{s}' has no function-pointer value: the extern takes its slice parameter '{s}' as one C pointer, and a call through a function pointer passes the whole slice", .{ name, tt.getString(p) })
+    else
+        d.addFmtId(.err, span, "'{s}' has no function-pointer value: the extern gives its slice result as one C pointer, and a call through a function pointer takes the whole slice", .{name});
+    d.addHelpFmt(id, span, null, "declare the C pointer as '[*:0]u8' or '[*]T', or call '{s}' from a lambda", .{name});
+    return true;
 }
 
 /// `compareOppositeSignedness` with the constant `n` of type `n_ty` on one

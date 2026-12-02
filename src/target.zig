@@ -1163,8 +1163,10 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 }
 
 /// Build an Apple Darwin triple for `arch` using the host OS version suffix
-/// from `LLVMGetDefaultTargetTriple()`. Without the version suffix, `ld` warns
-/// about a missing platform load command.
+/// from `LLVMGetDefaultTargetTriple()`, or `darwin20.0.0` (macOS 11, the first
+/// macOS of arm64) off a Darwin host. Without a version, `ld` warns about a
+/// missing platform load command and clang reads macOS 10.4, which has no
+/// thread-local storage.
 pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]const u8 {
     const host = c.LLVMGetDefaultTargetTriple();
     defer c.LLVMDisposeMessage(host);
@@ -1172,8 +1174,8 @@ pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]c
     var it = std.mem.splitScalar(u8, span, '-');
     _ = it.next();
     _ = it.next();
-    const os_part = it.next() orelse "darwin";
-    const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin";
+    const os_part = it.next() orelse "";
+    const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin20.0.0";
     return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
 }
 
