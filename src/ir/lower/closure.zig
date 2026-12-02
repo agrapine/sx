@@ -1070,8 +1070,30 @@ fn trampolineEnv(self: *Lowering) Ref {
 }
 
 fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
-    if (ret != .void) self.builder.ret(result, ret) else self.builder.retVoid();
+    returnForwarded(self, result, ret);
     self.builder.finalize();
+}
+
+/// Returns the result of the call a synthesized function forwards to. A
+/// `noreturn` call left the function, so its block ends unreachable.
+fn returnForwarded(self: *Lowering, result: Ref, ret: TypeId) void {
+    switch (ret) {
+        .noreturn => self.builder.emitUnreachable(),
+        .void => self.builder.retVoid(),
+        else => self.builder.ret(result, ret),
+    }
+}
+
+/// Ends a trampoline by calling the function pointer `callee` of type `ty`
+/// with the trampoline's parameters from `first_arg` on.
+fn endCallThrough(self: *Lowering, first_arg: u32, callee: Ref, ty: TypeId, info: types.TypeInfo.FunctionInfo) void {
+    var args = std.ArrayList(Ref).empty;
+    defer args.deinit(self.alloc);
+    if (self.fnPtrTypeWantsCtx(ty)) args.append(self.alloc, Ref.fromIndex(0)) catch unreachable;
+    for (info.params, 0..) |_, i| args.append(self.alloc, Ref.fromIndex(first_arg + @as(u32, @intCast(i)))) catch unreachable;
+    const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
+    const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
+    endTrampoline(self, result, info.ret);
 }
 
 /// `@callPtr` for a bare function type: the env holds the pointer, and the
@@ -1079,15 +1101,24 @@ fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
 fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInfo) FuncId {
     const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_fnptr", info.params, info.ret);
-    const callee = self.builder.load(trampolineEnv(self), ty);
-    var args = std.ArrayList(Ref).empty;
-    defer args.deinit(self.alloc);
-    if (self.fnPtrTypeWantsCtx(ty)) args.append(self.alloc, Ref.fromIndex(0)) catch unreachable;
-    for (info.params, 0..) |_, i| args.append(self.alloc, Ref.fromIndex(t.first_arg + @as(u32, @intCast(i)))) catch unreachable;
-    const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
-    const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
-    endTrampoline(self, result, info.ret);
+    endCallThrough(self, t.first_arg, self.builder.load(trampolineEnv(self), ty), ty, info);
     self.builder.restoreCursor(saved);
+    return t.id;
+}
+
+/// The thunk a function pointer of type `ty` erases to `Closure` through. The
+/// env word IS the pointer, so the thunk calls the env. One per signature.
+pub fn fnPointerThunk(self: *Lowering, ty: TypeId) FuncId {
+    if (self.fn_pointer_thunks.get(ty)) |fid| return fid;
+    const info = self.module.types.get(ty).function;
+    const name = std.fmt.allocPrint(self.alloc, "__fnptr_thunk_{s}", .{self.mangleTypeName(ty)}) catch @panic("out of memory");
+    defer self.alloc.free(name);
+    const saved = self.builder.cursor;
+    const t = beginTrampoline(self, name, info.params, info.ret);
+    const callee = self.builder.emit(.{ .bitcast = .{ .operand = trampolineEnv(self), .from = self.module.types.ptrTo(.void), .to = ty } }, ty);
+    endCallThrough(self, t.first_arg, callee, ty, info);
+    self.builder.restoreCursor(saved);
+    self.fn_pointer_thunks.put(ty, t.id) catch @panic("out of memory");
     return t.id;
 }
 
@@ -1119,6 +1150,13 @@ fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncI
     endTrampoline(self, result, ret_ty);
     self.builder.restoreCursor(saved);
     return t.id;
+}
+
+/// Whether the function `fid` promotes to the `Closure` type `closure_ty`: the
+/// signatures agree as they do for a function pointer.
+pub fn fnPromotesTo(self: *Lowering, fid: FuncId, closure_ty: TypeId) bool {
+    const sig = self.functionSignatureType(fid) orelse return false;
+    return self.coercionResolver().classify(sig, closure_ty) == .function_to_closure;
 }
 
 /// Create a trampoline function that wraps a bare function for closure auto-promotion.
@@ -1175,14 +1213,7 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     }
     const owned_args = self.alloc.dupe(Ref, call_args.items) catch unreachable;
     const result = self.builder.emit(.{ .call = .{ .callee = bare_func_id, .args = owned_args } }, closure_info.ret);
-
-    // Return result (or void)
-    if (closure_info.ret != .void) {
-        self.builder.ret(result, closure_info.ret);
-    } else {
-        self.builder.retVoid();
-    }
-    self.builder.finalize();
+    endTrampoline(self, result, closure_info.ret);
 
     // Restore builder state
     self.builder.restoreCursor(saved_cursor);
@@ -1244,11 +1275,7 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     const owned_args = self.alloc.dupe(Ref, call_args.items) catch unreachable;
     const result = self.builder.emit(.{ .call = .{ .callee = closure_func_id, .args = owned_args } }, closure_ret);
     if (closure_ret == fn_info.ret) {
-        if (fn_info.ret != .void) {
-            self.builder.ret(result, fn_info.ret);
-        } else {
-            self.builder.retVoid();
-        }
+        returnForwarded(self, result, fn_info.ret);
     } else {
         // ∅-widening: closure returns the success value; wrap `{value, 0}`
         // into the slot's failable tuple.

@@ -864,6 +864,8 @@ pub const Lowering = struct {
     /// The `@callPtr` trampoline synthesized for a callable type, so one type
     /// persists through one trampoline however many times `closure` erases it.
     persist_trampolines: std.AutoHashMap(TypeId, inst_mod.FuncId),
+    /// The thunk each function-pointer type erases to `Closure` through.
+    fn_pointer_thunks: std.AutoHashMap(TypeId, inst_mod.FuncId),
     /// The function `==` calls for a struct or payload enum, in the order the
     /// functions were opened.
     equality_functions: std.AutoArrayHashMapUnmanaged(TypeId, inst_mod.FuncId) = .empty,
@@ -2305,6 +2307,7 @@ pub const Lowering = struct {
             .lifted_callables = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
             .persist_trampolines = std.AutoHashMap(TypeId, inst_mod.FuncId).init(module.alloc),
+            .fn_pointer_thunks = std.AutoHashMap(TypeId, inst_mod.FuncId).init(module.alloc),
             .open_sets = std.AutoHashMap(*const ast.OpenSetDecl, lower_open_set.Set).init(module.alloc),
             .open_set_by_type = std.AutoHashMap(TypeId, *const ast.OpenSetDecl).init(module.alloc),
             .open_variant_of = std.AutoHashMap(TypeId, *const ast.OpenSetDecl).init(module.alloc),
@@ -3859,10 +3862,10 @@ pub const Lowering = struct {
     }
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its
-    /// value is a constant: a constant op, a function, a lambda with no env, an
-    /// aggregate of constants, a module constant or a read through its address,
-    /// an operation that reads only the values of constants, or the call of the
-    /// `@run` wrapper that computes one.
+    /// value is a constant: a constant op, a function, a lambda with no env, a
+    /// `Closure` whose env is a constant, an aggregate of constants, a module
+    /// constant or a read through its address, an operation that reads only the
+    /// values of constants, or the call of the `@run` wrapper that computes one.
     pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
         const op = self.builder.refOpIn(owner, ref) orelse return null;
         return switch (op) {
@@ -3888,7 +3891,11 @@ pub const Lowering = struct {
             },
             .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
             .global_get, .global_addr => |g| if (self.module.globals.items[g.index()].is_const) self.builder.emit(op, ty) else null,
-            .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
+            .closure_create => |cc| {
+                if (cc.env.isNone()) return self.builder.emit(op, ty);
+                const env_ty = self.builder.refTypeIn(owner, cc.env) orelse return null;
+                return self.builder.closureCreate(cc.func, self.constantAgain(owner, cc.env, env_ty) orelse return null, ty);
+            },
             .load => |l| {
                 // A `|…|_{ }` literal is its env struct, which has no fields.
                 if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
@@ -6271,6 +6278,8 @@ pub const Lowering = struct {
     // --- lower/closure.zig (lower_closure) ---
     pub const lowerLambda = lower_closure.lowerLambda;
     pub const createBareFnTrampoline = lower_closure.createBareFnTrampoline;
+    pub const fnPointerThunk = lower_closure.fnPointerThunk;
+    pub const fnPromotesTo = lower_closure.fnPromotesTo;
     pub const createClosureToBareFnAdapter = lower_closure.createClosureToBareFnAdapter;
     pub const collectCaptures = lower_closure.collectCaptures;
     pub const uniqueLambdaOf = lower_closure.uniqueLambdaOf;

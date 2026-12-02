@@ -2646,6 +2646,13 @@ compute :: (x: i32) -> i32 { x * x; }
 main :: () { }
 ```
 
+The convention is part of the type. An `abi(.c)`, `extern`, `export` or
+`abi(.naked)` function takes its arguments by the C convention with no implicit
+sx context, so its type states `abi(.c)`. An `extern` takes a slice parameter
+or result as one C pointer, but a call through a function pointer passes the
+whole slice. Such an extern thus has no function-pointer value: call it by its
+name, or from a lambda.
+
 ### Type Aliases
 A name bound to an existing type.
 ```sx
@@ -5490,14 +5497,18 @@ calls directly, a `Closure` prepends the env pointer and calls indirectly throug
 `fnPtr`, and a callable nominal calls its `impl`'s `call`.
 
 #### Auto-Promotion
-A **function pointer** and an **empty-env** lambda promote to `Closure` where one
-is expected: the compiler emits a static thunk that ignores the env parameter,
-and the value's env word is null. Neither allocates.
+A **function** and an **empty-env** lambda promote to `Closure` where one is
+expected and the signatures agree. Neither allocates. A function the source names
+there gets a static thunk that ignores the env parameter, and the env word is
+null. A function-pointer value is its own env word: the thunk of its signature
+calls the pointer the env holds.
 ```sx
 double :: (x: i32) -> i32 { return x * 2; }
 apply :: (f: Closure(i32) -> i32, x: i32) -> i32 { return f(x); }
+via :: (f: $F/(i32) -> i32, x: i32) -> i32 { return apply(f, x); }
 apply(double, 10);          // static thunk, null env
-apply(|x: i32| x * 3, 10);  // empty env — same thunk shape
+via(double, 10);            // F is '(i32) -> i32': the pointer is the env word
+apply(|x: i32| x * 3, 10);  // empty env — same thunk shape as 'double'
 ```
 
 A **capturing** lambda does not promote. Its env has to live somewhere and a
@@ -5552,6 +5563,7 @@ mem :: scope {
   `p := mem.make(alloc, @envOf(f))` is null for a 0-sized env, so an erased empty
   lambda carries a null env word and funds nothing.
 - `mem.free(alloc, cl)` releases the env through the allocator that funded it.
+  It is only for a `Closure` whose env `mem.closure` allocated (see Memory).
 
 #### Factory Functions
 A factory either returns the unique lambda or erases it, and the return type says
@@ -5597,14 +5609,21 @@ A `|…|` literal allocates nothing: its env is the value, living wherever the
 binding, parameter, or temporary lives. Heap enters at `mem.closure(f, alloc)` and
 only there, defaulting to `context.allocator` — the compiler initializes
 `context` with the default `mem.CAllocator` (malloc/free wrapper) at the start of `main()`, and
-`push Context` overrides it. An auto-promoted function pointer or empty lambda
-has a null env and funds nothing.
+`push Context` overrides it. An auto-promoted function or empty lambda funds
+nothing.
 ```sx
 base  := 10;
 arena := mem.Arena.init(context.allocator, 4096);
 f  := |x: i64|_{ base } -> i64 x + base;   // env in f's storage
 cb := mem.closure(f, arena);                   // env copied into the arena
 ```
+
+A `Closure` owns its env only when `mem.closure` allocated it, from a callable
+that was not a `Closure`. `mem.free` is for that `Closure` alone. Any other
+`Closure` owns no env: the env word of a promoted function or empty lambda is
+null, the env word of a promoted function-pointer value is the code address, and
+the env word of `*f` is the address of `f`. `mem.free` on such a `Closure`, also
+after `mem.closure` passed it through, is undefined behavior.
 
 ### Function Call
 ```sx

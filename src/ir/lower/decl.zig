@@ -4143,7 +4143,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // fn-ptr coercion type-safe: anything typed by name as `(args) -> ret` of an
     // `extern` decl can be assigned to / passed as a `abi(.c)` fn-pointer
     // without a call-convention mismatch.
-    const cc: Function.CallingConvention = if (fd.abi == .c or is_extern_decl or fd.extern_export == .export_) .c else .default;
+    const cc: Function.CallingConvention = if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
 
     // Symbol-name override: `extern … "csym"` / `export … "csym"` (fd.extern_name).
     // Declare under the C name and map the sx name → C name so call sites resolve
@@ -4492,7 +4492,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     func.ret = ret_ty;
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) .external else .internal;
-    if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
+    if (ast.takesCConvention(fd)) func.call_conv = .c;
     // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
@@ -4676,7 +4676,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
 
     // Set calling convention. `export` defines promote to C ABI (gap ii).
-    if (fd.abi == .c or fd.extern_export == .export_) {
+    if (ast.takesCConvention(fd)) {
         self.builder.currentFunc().call_conv = .c;
     }
 

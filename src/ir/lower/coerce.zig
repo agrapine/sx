@@ -1729,7 +1729,7 @@ pub fn declSignatureType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
     var param_ids = std.ArrayList(TypeId).empty;
     defer param_ids.deinit(self.alloc);
     for (effective) |*param| param_ids.append(self.alloc, self.resolveParamType(param)) catch {};
-    const cc: types.TypeInfo.CallConv = if (ast.isEffectiveCSignature(fd)) .c else .default;
+    const cc: types.TypeInfo.CallConv = if (ast.takesCConvention(fd)) .c else .default;
     return self.module.types.functionTypeVariadic(param_ids.items, self.resolveReturnType(fd), cc, is_c_variadic);
 }
 
@@ -2051,7 +2051,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             return refusedCoercion(self, dst_ty);
         },
         .closure_signature_reject, .function_signature_reject => {
-            if (self.externalErrorsExist()) return val;
+            if (self.externalErrorsExist()) return refusedCoercion(self, dst_ty);
             if (self.diagnostics) |d| {
                 const cs = self.builder.current_span;
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
@@ -2060,6 +2060,9 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             }
             return refusedCoercion(self, dst_ty);
         },
+        // The function pointer IS the env word, and its signature's thunk calls
+        // through it: the pair is {thunk, pointer}.
+        .function_to_closure => return self.builder.closureCreate(self.fnPointerThunk(src_ty), val, dst_ty),
         // An empty-env unique erases like a bare function does: the lowered
         // function already takes the env slot, so the pair is {fn, null}.
         .unique_to_closure => {
