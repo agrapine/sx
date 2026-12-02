@@ -516,6 +516,9 @@ H2ServerConn :: struct {
     // Tier 1: the streams that a reset took out of the open streams and
     // that `takeWork` did not give back yet.
     goneLive: i64 = 0;
+    // Tier 1: the handlers of the connection that run off the reactor.
+    // Only they put streams on `attention` and `done`.
+    offReactor: i64 = 0;
     // Tier 1: the socket can hold bytes that no read took.
     readMore: bool = false;
     // Tier 1: the kick list of the loop, and 1 while the connection is on
@@ -698,6 +701,7 @@ H2ServerConn :: struct {
                 return false;
             }
             if self.readMore and reads < H2S_TURN_READS and self.inbuf.len - self.inAt < H2S_IN_MAX { continue; }
+            if self.offReactor == 0 and self.attention.load(.relaxed) == null and self.done.load(.relaxed) == null { break; }
             // A handler that gives work after the load below kicks the
             // connection. The `.seqCst` pair with `rouse`.
             self.waiting.store(1, .seqCst);
@@ -732,19 +736,25 @@ H2ServerConn :: struct {
                 }
                 w.inlineDetachFn = null;
                 w.inlineDetachCtx = null;
-                // `takeWork` of the turn takes it, after the work that the
-                // handler gave on `attention`.
-                self.post(s);
+                // A stream on `attention` waits for `takeWork` of the turn,
+                // which takes that work first.
+                if s.attnQueued.load(.relaxed) == 0 {
+                    self.respond(s);
+                } else {
+                    self.post(s);
+                }
                 continue;
             }
             _ = self.refs.fetchAdd(1, .relaxed);
             self.opts.live.* += 1;
+            self.offReactor += 1;
             refused := false;
             push .{ allocator = self.a } {
                 self.opts.tasks.concurrentOnWorker(self.opts.core, self.opts.worker, ||_{ s } { h2RunTask(s); }) catch { refused = true; };
             }
             if refused {
                 self.opts.live.* -= 1;
+                self.offReactor -= 1;
                 _ = self.refs.fetchSub(1, .relaxed);
                 s.started = false;
                 self.resetStream(s.id, H2_REFUSED_STREAM);
@@ -761,6 +771,7 @@ H2ServerConn :: struct {
     // worker of the connection.
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.fiber = null;
+        self.offReactor -= 1;
         if self.dead.load(.acquire) {
             freeStream(s);
         } else {
@@ -997,13 +1008,29 @@ H2ServerConn :: struct {
         self.inbuf.ensureCapacity(self.inbuf.len + H2S_READ);
         dst := *self.inbuf.items.ptr[self.inbuf.len];
         if tls := self.tls {
-            got, step := tls.read(dst, H2S_READ);
-            self.tlsRdWantWrite = step == TlsStep.WantWrite;
-            if step == TlsStep.WantRead or step == TlsStep.WantWrite { return false; }
-            if step != TlsStep.Done { return null; }
-            self.inbuf.items.len += got;
+            // Records until the session holds no more bytes: a burst of
+            // small records takes one read of the turn.
+            total := 0;
+            more := true;
+            while total < H2S_READ {
+                got, step := tls.read(*dst[total], H2S_READ - total);
+                self.tlsRdWantWrite = step == TlsStep.WantWrite;
+                if step == TlsStep.WantRead or step == TlsStep.WantWrite {
+                    more = false;
+                    break;
+                }
+                if step != TlsStep.Done {
+                    // The next read gives the end again, after these bytes.
+                    if total > 0 { break; }
+                    return null;
+                }
+                if got == 0 { break; }
+                total += got;
+            }
+            if total == 0 { return more; }
+            self.inbuf.items.len += total;
             self.lastActiveNs = time.monoNs();
-            return true;
+            return more;
         }
         n, e := socket.readNb(self.fd, dst, H2S_READ);
         if e == .WouldBlock { return false; }
@@ -2291,6 +2318,7 @@ private h2OnInlineDetach :: (ctx: *void) {
     il.detached = true;
     il.s.fiber = evm.evented.currentFiber(conn.opts.core);
     conn.opts.live.* += 1;
+    conn.offReactor += 1;
     _ = conn.refs.fetchAdd(1, .relaxed);
     conn.kick();
 }
