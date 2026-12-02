@@ -170,8 +170,8 @@ Config :: struct {
     // the server's `cfg.port`.
     port: i64 = 8080;
     backlog: i32 = 128;
-    // The connections of each shard: `run` with `reusePort` runs a shard on
-    // each worker of its core.
+    // The connections of each shard: `run` on a worker of a `.pinned` core
+    // runs a shard on each worker of the core.
     maxConn: i64 = 256;
     // MAXIMUM bytes one request (headers + body) may occupy. The
     // per-connection buffer starts at READ_BUF_INITIAL and grows on
@@ -343,6 +343,11 @@ private WBUF_RETAIN_CAP :: 65536;
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
 private ACCEPT_RETRY_MS :: 50;
+
+// The accepted connections that the ring of a shard with no listener
+// holds. Where the ring is full, the shard of the listener serves the
+// connection.
+private HAND_RING :: 256;
 
 // The first chunk of a request arena, and the most request arenas that a
 // server keeps free.
@@ -1468,6 +1473,9 @@ Server :: struct {
     // shards, and only `close` frees them.
     shards: [*]*WorkerServer = null;
     shardN: i64 = 0;
+    // Without `reusePort`: the shards that the shard of `init` gives its
+    // accepted connections to in turn, itself first.
+    handN: i64 = 0;
     // The tasks of the shards 1..shardN-1, and how many did not return.
     shardTasks: io.Group = .{};
     shardsLive: atomic.Atomic(i64) = .{ value = 0 };
@@ -1585,9 +1593,11 @@ Server :: struct {
     // fresh Server can be init'd and run() again in the same process).
     //
     // On a worker of a `.pinned` core, the shard of `init` runs on the loop
-    // of the calling worker. With `reusePort` on TCP, each other worker of
-    // the core runs a shard of its own on its own listener of the port.
-    // Elsewhere, a task for each connection serves it through `context.io`.
+    // of the calling worker, and each other worker of the core runs a shard
+    // of its own. With `reusePort` on TCP, each shard has its own listener of
+    // the port. Else the shard of `init` accepts each connection and gives
+    // it to the shards in turn. Elsewhere, a task for each connection serves
+    // it through `context.io`.
     run :: (self: *Server) {
         sh := self.shard;
         sh.srv = self;
@@ -1602,12 +1612,15 @@ Server :: struct {
         self.runTasks();
     }
 
-    // Binds a listener of the port for each other worker of `core` and runs a
-    // shard on it there. Where a bind fails, the shard of `init` serves alone.
+    // Runs a shard on each other worker of `core`. With `reusePort` on TCP,
+    // each shard binds a listener of its own on the port. Else the shard of
+    // `init` accepts each connection and gives it to the shards in turn.
+    // Where a bind or an allocation fails, the shard of `init` serves alone.
     startShards :: (self: *Server, core: *evm.evented.Core) {
         n := core.workerCount;
-        if n < 2 or !self.cfg.reusePort or self.cfg.unixPath.len > 0 or self.shardN > 0 { return; }
+        if n < 2 or self.shardN > 0 { return; }
         if self.stopping.load(.acquire) { return; }
+        listens := self.cfg.reusePort and self.cfg.unixPath.len == 0;
         me := evm.evented.currentWorkerIndex()?!;
         arr : [*]*WorkerServer = mem.alloc(self.ownAlloc, *WorkerServer, n).ptr;
         if arr == null { return; }
@@ -1616,17 +1629,27 @@ Server :: struct {
         cfg := self.cfg;
         k : i64 = 1;
         while k < n {
-            lfd := listenTcp(*cfg) catch { break; };
-            arr[k] = newShard(self, self.ownAlloc, self.cfg.maxConn, lfd) ?? {
-                c.close(lfd);
-                break;
-            };
+            if listens {
+                lfd := listenTcp(*cfg) catch { break; };
+                arr[k] = newShard(self, self.ownAlloc, self.cfg.maxConn, lfd) ?? {
+                    c.close(lfd);
+                    break;
+                };
+            } else {
+                sh := newShard(self, self.ownAlloc, self.cfg.maxConn, -1) ?? { break; };
+                sh.hand = mem.alloc(self.ownAlloc, i32, HAND_RING).ptr;
+                if sh.hand == null {
+                    sh.free(self.ownAlloc);
+                    break;
+                }
+                arr[k] = sh;
+            }
             k += 1;
         }
         if k < n {
             j : i64 = 1;
             while j < k {
-                c.close(arr[j].lfd);
+                arr[j].dropListener();
                 arr[j].free(self.ownAlloc);
                 j += 1;
             }
@@ -1646,9 +1669,15 @@ Server :: struct {
             if refused {
                 sh.dropListener();
                 _ = self.shardsLive.fetchSub(1, .seqCst);
+                // The shard of `init` serves the connections of this one.
+                if sh.hand != null {
+                    self.ownAlloc.deallocBytes(sh.hand);
+                    sh.hand = null;
+                }
             }
             k += 1;
         }
+        if !listens { self.handN = n; }
     }
 
     // Waits until the task of each shard of `startShards` returned.
@@ -1846,6 +1875,14 @@ WorkerServer :: struct {
     h2EndedN: i64 = 0;
     // The HTTP/2 connections that wait for a turn of the loop.
     h2Kicks: atomic.Atomic(?*H2ServerConn) = .{ value = null };
+    // A shard with no listener: the accepted connections that the shard of
+    // the listener gives it, a ring of `HAND_RING` descriptors. The shard of
+    // the listener writes `handTail`, this shard `handHead`.
+    hand: [*]i32 = null;
+    handHead: u64 = 0;
+    handTail: u64 = 0;
+    // The shard of the listener: the shard that gets the next connection.
+    handNext: i64 = 0;
     // The HTTP/2 handlers that run off the reactor fiber. The loop word
     // wakes at 0.
     h2Live: i64 = 0;
@@ -2999,6 +3036,13 @@ WorkerServer :: struct {
     // `core`. False where the loop refuses the listener.
     attachWorker :: (self: *WorkerServer, core: *evm.evented.Core) -> bool {
         self.lop.srv = self;
+        if self.lfd < 0 {
+            self.core = core;
+            self.worker = evm.evented.currentWorker();
+            self.lfdRemoved = true;
+            self.loopSeen = @atomicLoad(u32, *self.loopWord, .acquire);
+            return true;
+        }
         inline if @host.os == .linux {
             self.lop.op.handler = onListenAccept;
             self.lopMulti = evm.evented.acceptMulti(core, self.lfd, *self.lop.op);
@@ -3054,7 +3098,7 @@ WorkerServer :: struct {
 
     // Closes the listener of a shard that no worker runs.
     dropListener :: (self: *WorkerServer) {
-        c.close(self.lfd);
+        if self.lfd >= 0 { c.close(self.lfd); }
         self.lfd = -1;
         self.lfdRemoved = true;
     }
@@ -3125,6 +3169,13 @@ WorkerServer :: struct {
 
     // Frees the slot table, the wheel and the shard.
     free :: (self: *WorkerServer, oa: Allocator) {
+        if self.hand != null {
+            while self.handHead != self.handTail {
+                c.close(self.hand[(self.handHead % HAND_RING).(i64)]);
+                self.handHead += 1;
+            }
+            oa.deallocBytes(self.hand);
+        }
         oa.deallocBytes(self.conns);
         oa.deallocBytes(self.wheelHeads);
         oa.deallocBytes(self);
@@ -3135,7 +3186,7 @@ WorkerServer :: struct {
     // evictions, the body and stream pumps that a task woke, and the
     // handler tasks that ended.
     driveWorker :: (self: *WorkerServer, maxWaitMs: i64) {
-        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and self.h2Kicks.load(.relaxed) == null and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
+        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and self.h2Kicks.load(.relaxed) == null and !self.handed() and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
             waitMs := maxWaitMs;
             if at := self.wheelFirst() {
                 left := event.remainingMs(at);
@@ -3164,6 +3215,7 @@ WorkerServer :: struct {
                 self.acceptArm();
             }
         }
+        self.takeHanded();
         self.sweepDeadlines();
         self.resumeStreamPumps();
         self.finalizeFibers();
@@ -3181,7 +3233,7 @@ WorkerServer :: struct {
             // accept + fcntls on darwin — see socket.sx).
             fd, ae := socket.acceptConnNb(self.lfd);
             if ae { return; }   // WouldBlock = drained; Fault = nothing to do here
-            self.takeConn(fd);
+            self.placeConn(fd);
         }
     }
 
@@ -3205,7 +3257,7 @@ WorkerServer :: struct {
                 return;
             }
             if res >= 0 {
-                self.takeConn(res);
+                self.placeConn(res);
             } else {
                 e := -res;
                 if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
@@ -3245,6 +3297,53 @@ WorkerServer :: struct {
             self.lopWatching = false;
             self.emit(EventKind.LISTEN_ERROR, -1, 0);
             self.srv.stop();
+        }
+    }
+
+    // The shard of the listener: gives the accepted connection `fd` to the
+    // next shard in turn. A shard whose ring is full does not take it, and
+    // this shard serves it.
+    placeConn :: (self: *WorkerServer, fd: i32) {
+        n := self.srv.handN;
+        if n > 1 {
+            k := self.handNext;
+            self.handNext = if k + 1 < n then k + 1 else 0;
+            if k > 0 and self.srv.shards[k].offer(fd) { return; }
+        }
+        self.takeConn(fd);
+    }
+
+    // The shard of the listener puts `fd` on the ring of this shard. False
+    // where the ring is full, or where no worker runs this shard.
+    offer :: (self: *WorkerServer, fd: i32) -> bool {
+        if self.hand == null { return false; }
+        tail := self.handTail;
+        if tail - @atomicLoad(u64, *self.handHead, .acquire) >= HAND_RING { return false; }
+        self.hand[(tail % HAND_RING).(i64)] = fd;
+        @atomicStore(u64, *self.handTail, tail + 1, .release);
+        io.wakeWord(*self.loopWord);
+        return true;
+    }
+
+    handed :: (self: *WorkerServer) -> bool {
+        return self.hand != null and @atomicLoad(u64, *self.handTail, .acquire) != self.handHead;
+    }
+
+    // Takes the connections on the ring of this shard. After the stop
+    // began, it closes them.
+    takeHanded :: (self: *WorkerServer) {
+        if self.hand == null { return; }
+        tail := @atomicLoad(u64, *self.handTail, .acquire);
+        head := self.handHead;
+        while head != tail {
+            fd := self.hand[(head % HAND_RING).(i64)];
+            head += 1;
+            @atomicStore(u64, *self.handHead, head, .release);
+            if self.stopBegun {
+                c.close(fd);
+            } else {
+                self.takeConn(fd);
+            }
         }
     }
 

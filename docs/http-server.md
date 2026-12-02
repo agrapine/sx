@@ -52,8 +52,10 @@ races or use-after-free; get it right and the server is simple to reason about.
   connection gets a 504 (an HTTP/2 stream gets a 504, or RST_STREAM CANCEL
   after its head), and its parked wait returns `Canceled`. A handler
   that computes without parking stalls its worker: there is no preemption.
-  With `reusePort` on TCP, each other worker of the core serves a shard of its
-  own on its own listener of the port.
+  Each other worker of the core serves a shard of its own. With `reusePort`
+  on TCP, each shard has its own listener of the port. Else the worker of
+  `run` accepts each connection and gives it to the shards in turn, and the
+  connection stays on the worker of its shard.
 - **On a task of each connection** (`io.Threaded`, `io.Dispatch`, a
   `.stealing` `io.Evented`, any other `Io`): the server accepts with
   `netAccept` and serves each connection as a `concurrent` task with
