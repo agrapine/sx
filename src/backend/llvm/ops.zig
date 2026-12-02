@@ -1587,20 +1587,19 @@ pub const Ops = struct {
         }
     }
 
-    /// A call of the LLVM intrinsic `name`, through an internal wrapper
-    /// function whose `"target-features"` enable `requires`: the caller may
-    /// have proven the features by `@cpu.has` alone, which gives its own
-    /// subtarget none of them. The inliner folds the wrapper into a caller
-    /// whose features cover it. A constant operand stays a constant inside
-    /// the wrapper, so an `immarg` operand stays an immediate. Lowering
-    /// checked the declaration against the intrinsic's signature.
-    /// A call of the LLVM intrinsic `name` through an internal wrapper with
-    /// the `requires` target features. Argument `i` with bit `i` of
-    /// `imm_mask` is an immediate: the wrapper holds its constant.
+    /// A call of the LLVM intrinsic `name` through an internal wrapper whose
+    /// `"target-features"` enable `requires`: a caller proven by `@cpu.has`
+    /// alone has none of them. Argument `i` with bit `i` of `imm_mask` is an
+    /// immediate, a constant inside the wrapper. An operand or a result that
+    /// holds a vector wider than `baseline_vector_bytes` crosses the call in
+    /// memory, because the wrapper's vector registers are not the caller's.
     pub fn emitLlvmIntrinsic(self: Ops, name: []const u8, args: []const Ref, requires: []const u16, imm_mask: u64) void {
         const e = self.e;
         const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
         const fn_ty = c.LLVMIntrinsicGetType(e.context, id, null, 0);
+        const ret_ty = c.LLVMGetReturnType(fn_ty);
+        const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
+        const wide_ret = !is_void and e.llvmHoldsWideVector(ret_ty);
         const values = e.alloc.alloc(c.LLVMValueRef, args.len) catch unreachable;
         defer e.alloc.free(values);
         for (args, values) |arg, *v| v.* = e.resolveRef(arg);
@@ -1612,17 +1611,27 @@ pub const Ops = struct {
         defer passed.deinit(e.alloc);
         var passed_tys: std.ArrayList(c.LLVMTypeRef) = .empty;
         defer passed_tys.deinit(e.alloc);
+        const out_slot: ?c.LLVMValueRef = if (wide_ret) e.buildEntryAlloca(ret_ty, "mem") else null;
+        if (out_slot) |slot| {
+            passed.append(e.alloc, slot) catch unreachable;
+            passed_tys.append(e.alloc, e.cached_ptr) catch unreachable;
+        }
         for (values, 0..) |v, i| {
             if (imm_mask >> @intCast(i) & 1 == 1) {
                 wrapper_name.print(e.alloc, ".{d}_{d}", .{ i, c.LLVMConstIntGetZExtValue(v) }) catch unreachable;
+            } else if (e.llvmHoldsWideVector(c.LLVMTypeOf(v))) {
+                const slot = e.buildEntryAlloca(c.LLVMTypeOf(v), "mem");
+                _ = c.LLVMBuildStore(e.builder, v, slot);
+                passed.append(e.alloc, slot) catch unreachable;
+                passed_tys.append(e.alloc, e.cached_ptr) catch unreachable;
             } else {
                 passed.append(e.alloc, v) catch unreachable;
                 passed_tys.append(e.alloc, c.LLVMTypeOf(v)) catch unreachable;
             }
         }
         wrapper_name.append(e.alloc, 0) catch unreachable;
-        const ret_ty = c.LLVMGetReturnType(fn_ty);
-        const wrapper_ty = c.LLVMFunctionType(ret_ty, passed_tys.items.ptr, @intCast(passed_tys.items.len), 0);
+        const wrapper_ret = if (wide_ret) c.LLVMVoidTypeInContext(e.context) else ret_ty;
+        const wrapper_ty = c.LLVMFunctionType(wrapper_ret, passed_tys.items.ptr, @intCast(passed_tys.items.len), 0);
         const wrapper_z: [*:0]const u8 = @ptrCast(wrapper_name.items.ptr);
         const wrapper = c.LLVMGetNamedFunction(e.llvm_module, wrapper_z) orelse blk: {
             const w = c.LLVMAddFunction(e.llvm_module, wrapper_z, wrapper_ty);
@@ -1642,24 +1651,31 @@ pub const Ops = struct {
             c.LLVMPositionBuilderAtEnd(e.builder, entry);
             const inner = e.alloc.alloc(c.LLVMValueRef, values.len) catch unreachable;
             defer e.alloc.free(inner);
-            var next: c_uint = 0;
+            var next: c_uint = if (wide_ret) 1 else 0;
             for (values, inner, 0..) |v, *slot, i| {
                 if (imm_mask >> @intCast(i) & 1 == 1) {
                     slot.* = v;
-                } else {
-                    slot.* = c.LLVMGetParam(w, next);
-                    next += 1;
+                    continue;
                 }
+                const param = c.LLVMGetParam(w, next);
+                next += 1;
+                const ty = c.LLVMTypeOf(v);
+                slot.* = if (e.llvmHoldsWideVector(ty)) c.LLVMBuildLoad2(e.builder, ty, param, "") else param;
             }
             const decl = c.LLVMGetIntrinsicDeclaration(e.llvm_module, id, null, 0);
-            const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
             const result = c.LLVMBuildCall2(e.builder, fn_ty, decl, inner.ptr, @intCast(inner.len), "");
-            if (is_void) _ = c.LLVMBuildRetVoid(e.builder) else _ = c.LLVMBuildRet(e.builder, result);
+            if (wide_ret) {
+                _ = c.LLVMBuildStore(e.builder, result, c.LLVMGetParam(w, 0));
+                _ = c.LLVMBuildRetVoid(e.builder);
+            } else if (is_void) {
+                _ = c.LLVMBuildRetVoid(e.builder);
+            } else {
+                _ = c.LLVMBuildRet(e.builder, result);
+            }
             break :blk w;
         };
-        const is_void = c.LLVMGetTypeKind(ret_ty) == c.LLVMVoidTypeKind;
-        const result = c.LLVMBuildCall2(e.builder, wrapper_ty, wrapper, passed.items.ptr, @intCast(passed.items.len), if (is_void) "" else "intrinsic");
-        e.mapRef(result);
+        const call = c.LLVMBuildCall2(e.builder, wrapper_ty, wrapper, passed.items.ptr, @intCast(passed.items.len), if (is_void or wide_ret) "" else "intrinsic");
+        e.mapRef(if (out_slot) |slot| c.LLVMBuildLoad2(e.builder, ret_ty, slot, "intrinsic") else call);
     }
 
     pub fn emitCallLlvmIntrinsic(self: Ops, call_op: ir_inst.CallLlvmIntrinsic) void {

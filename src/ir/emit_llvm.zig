@@ -2815,19 +2815,24 @@ pub const LLVMEmitter = struct {
     /// the registers that hold it by value depend on the CPU features of each
     /// function, and a `@cpu.enable` function has more than its caller.
     pub fn holdsWideVector(self: *LLVMEmitter, ty: TypeId) bool {
-        const limit = self.baseline_vector_bytes orelse return false;
         if (ty == .void or ty == .noreturn) return false;
-        return llvmHoldsWideVector(c.LLVMGetModuleDataLayout(self.llvm_module), self.toLLVMType(ty), limit);
+        return self.llvmHoldsWideVector(self.toLLVMType(ty));
     }
 
-    fn llvmHoldsWideVector(dl: c.LLVMTargetDataRef, ty: c.LLVMTypeRef, limit: u64) bool {
+    /// `holdsWideVector` of an LLVM type.
+    pub fn llvmHoldsWideVector(self: *LLVMEmitter, ty: c.LLVMTypeRef) bool {
+        const limit = self.baseline_vector_bytes orelse return false;
+        return holdsVectorWiderThan(c.LLVMGetModuleDataLayout(self.llvm_module), ty, limit);
+    }
+
+    fn holdsVectorWiderThan(dl: c.LLVMTargetDataRef, ty: c.LLVMTypeRef, limit: u64) bool {
         switch (c.LLVMGetTypeKind(ty)) {
             c.LLVMVectorTypeKind => return c.LLVMABISizeOfType(dl, ty) > limit,
-            c.LLVMArrayTypeKind => return llvmHoldsWideVector(dl, c.LLVMGetElementType(ty), limit),
+            c.LLVMArrayTypeKind => return holdsVectorWiderThan(dl, c.LLVMGetElementType(ty), limit),
             c.LLVMStructTypeKind => {
                 var i: c_uint = 0;
                 while (i < c.LLVMCountStructElementTypes(ty)) : (i += 1) {
-                    if (llvmHoldsWideVector(dl, c.LLVMStructGetTypeAtIndex(ty, i), limit)) return true;
+                    if (holdsVectorWiderThan(dl, c.LLVMStructGetTypeAtIndex(ty, i), limit)) return true;
                 }
                 return false;
             },

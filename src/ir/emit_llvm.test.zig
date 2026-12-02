@@ -1920,3 +1920,47 @@ test "the default ABI passes a vector wider than the baseline's vector registers
         try std.testing.expect(std.mem.indexOf(u8, text, case.signature) != null);
     }
 }
+
+fn wideIntrinsicIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const words = module.types.vectorOf(.i16, 16);
+    const sums = module.types.vectorOf(.i32, 8);
+    const params = [_]Function.Param{
+        .{ .name = str(&module, "a"), .ty = words },
+        .{ .name = str(&module, "b"), .ty = words },
+    };
+    const avx2 = [_]u16{cpuFeatureIndex(.x86, "avx2")};
+    var declaration = Function.init(str(&module, "pmaddwd256"), &params, sums);
+    declaration.llvm_intrinsic = str(&module, "llvm.x86.avx2.pmadd.wd");
+    declaration.cpu_features = &avx2;
+    const intrinsic = module.addFunction(declaration);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "madd"), &params, sums);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const result = b.emit(.{ .call_llvm_intrinsic = .{
+        .callee = intrinsic,
+        .args = &.{ Ref.fromIndex(0), Ref.fromIndex(1) },
+    } }, sums);
+    b.ret(result, sums);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_wide_intrinsic", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "an intrinsic wrapper takes and gives a vector wider than the baseline's vector registers by address on x86-64" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { config: @import("../target.zig").TargetConfig, wrapper: []const u8 }{
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, .wrapper = "define internal void @__sx_intrinsic.llvm.x86.avx2.pmadd.wd(ptr %0, ptr %1, ptr %2)" },
+        .{ .config = .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3" }, .wrapper = "define internal <8 x i32> @__sx_intrinsic.llvm.x86.avx2.pmadd.wd(<16 x i16> %0, <16 x i16> %1)" },
+    };
+    for (cases) |case| {
+        const text = try wideIntrinsicIr(alloc, case.config);
+        defer alloc.free(text);
+        if (std.mem.indexOf(u8, text, case.wrapper) == null) std.debug.print("expected '{s}' in:\n{s}\n", .{ case.wrapper, text });
+        try std.testing.expect(std.mem.indexOf(u8, text, case.wrapper) != null);
+    }
+}
