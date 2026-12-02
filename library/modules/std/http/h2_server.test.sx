@@ -809,12 +809,16 @@ h2ResetRaces :: scope {
     }
 
     begin :: (rig: *Rig, streamBody: bool) -> ! {
+        try beginTimed(rig, streamBody, 0, 0);
+    }
+
+    beginTimed :: (rig: *Rig, streamBody: bool, idleMs: i64, writeMs: i64) -> ! {
         pair : [2]i32 = .[0, 0];
         try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
         rig.peer = pair[0];
         rig.server = pair[1];
         opts : h2s.H2ServeOpts = .{
-            handler = route, appCtx = 0, maxStreams = 4, idleTimeoutMs = 0, writeTimeoutMs = 0,
+            handler = route, appCtx = 0, maxStreams = 4, idleTimeoutMs = idleMs, writeTimeoutMs = writeMs,
             streamBody = streamBody, maxBody = 65536, maxHeaderBlock = 65536, serverName = "t",
             ended = ended, endedCtx = 0, slot = 0, gen = 0,
             kick = kick, live = *rig.live, liveWord = *rig.liveWord,
@@ -869,6 +873,7 @@ h2ResetRaces :: scope {
             h.toStartAt += 1;
             s.started = true;
             _ = h.refs.fetchAdd(1, .relaxed);
+            h.offReactor += 1;
             rig.live += 1;
             out.append(s);
         }
@@ -887,6 +892,13 @@ h2ResetRaces :: scope {
             s.resp = http.Response{ status = 200, body = "ok", stream = s };
         }
         rig.h.offReactorDone(s);
+    }
+
+    // The handler of `s` is past its timeout.
+    overdue :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        at := time.monoNs() - 1;
+        s.handlerDeadline = at;
+        rig.h.handlerDue = at;
     }
 
     close :: (rig: *Rig) {
@@ -1001,5 +1013,67 @@ h2ResetRaces :: scope {
         returns(*rig, late.items[0]);
         rig.h.takeWork();
         close(*rig);
+    }
+    @test("the write timeout of an h2 504 that waits for the socket counts from its first write") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try beginTimed(*rig, false, 0, 100);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        try test.expect(rig.h.write());
+        c.usleep(150000);
+        // The socket takes no more bytes.
+        try test.expect(socket.setNonblocking(rig.server));
+        junk : [4096]u8 = ---;
+        while true {
+            _, e := socket.writeNb(rig.server, *junk[0], 4096);
+            if e { break; }
+        }
+        overdue(*rig, started.items[0]);
+        try test.expect(rig.h.timer(time.monoNs()));
+        try test.expect(rig.h.pending() > 0);
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 connection whose last handler passed its timeout is idle from the 504") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try beginTimed(*rig, false, 100, 0);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        c.usleep(150000);
+        overdue(*rig, started.items[0]);
+        try test.expect(rig.h.timer(time.monoNs()));
+        try test.expectEqual(rig.h.streams.len, 0);
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a draining h2 connection whose last handler passed its timeout ends at that timer") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        rig.h.goaway(http.H2_NO_ERROR);
+        overdue(*rig, started.items[0]);
+        try test.expect(!rig.h.timer(time.monoNs()));
+        try test.expect(rig.h.dead.load(.acquire));
+        returns(*rig, started.items[0]);
+        rig.h.release();
+        c.close(rig.peer);
+        c.close(rig.server);
     }
 }
