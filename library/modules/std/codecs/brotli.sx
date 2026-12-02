@@ -747,6 +747,8 @@ brotli :: scope {
         }
     }
 
+    private Match :: struct { len: i64; dist: i64; score: i64; }
+
     private DistanceSymbol :: struct { symbol: i64; extra: i64; count: i64; }
 
     private Mark :: struct { pos: i64; acc: u64; count: i64; }
@@ -913,8 +915,10 @@ brotli :: scope {
             result.tableBits = 0;
             result.ways = 1;
             if options.quality >= 3 { result.ways = 2; }
-            if options.quality >= 5 { result.ways = 4; }
-            if options.quality >= 9 { result.ways = 8; }
+            if options.quality >= 4 { result.ways = 4; }
+            if options.quality >= 5 { result.ways = 8; }
+            if options.quality >= 7 { result.ways = 16; }
+            if options.quality >= 10 { result.ways = 32; }
             result.base = 1;
             result.commands = .{ ptr = null, len = 0 };
             raw := result.alloc.allocBytes(6 * 704 * 8);
@@ -936,6 +940,7 @@ brotli :: scope {
             wanted := bits.bitLength(len) + 1;
             if wanted < 10 { wanted = 10; }
             if wanted > 17 { wanted = 17; }
+            if wanted > 20 - bits.trailingZeros(self.ways) { wanted = 20 - bits.trailingZeros(self.ways); }
             if wanted > self.tableBits {
                 size := (1 << wanted) * self.ways;
                 raw := self.alloc.allocBytes(size * 4);
@@ -1028,79 +1033,93 @@ brotli :: scope {
             len
         }
 
+        hashOf :: (self: *Compressor, word: i64) -> i64 {
+            (((word.(u64) * 506832829) & 4294967295) >> (32 - self.tableBits).(u64)).(i64) * self.ways
+        }
+
+        // The best match at `i` by the score of RFC 7932 encoders: 135 per
+        // copied byte, less 30 per bit of the distance, with a bonus for
+        // the last distance and a smaller one for the other three of the
+        // ring.
+        search :: (self: *Compressor, p: [*]u8, i: i64, end: i64, window: i64, ring: *[4]i64) -> Match {
+            best := Match{ len = 0, dist = 0, score = 100 };
+            word := load32(p, i);
+            k := 0;
+            while k < 4 {
+                d := ring[k];
+                if d <= i and d <= window and load32(p, i - d) == word {
+                    len := 4 + Compressor.matchLength(p, i - d + 4, i + 4, end);
+                    score := 135 * len + (if k == 0 then 15 else -40);
+                    if score > best.score { best = .{ len = len, dist = d, score = score }; }
+                }
+                k += 1;
+            }
+            table := self.table.ptr;
+            base := self.base;
+            bucket := self.hashOf(word);
+            k = 0;
+            while k < self.ways {
+                entry := table[bucket + k].(i64);
+                if entry >= base {
+                    cand := entry - base;
+                    dist := i - cand;
+                    if dist > 0 and dist <= window and load32(p, cand) == word {
+                        len := 4 + Compressor.matchLength(p, cand + 4, i + 4, end);
+                        score := 135 * len - 30 * (bits.bitLength(dist) - 1);
+                        if score > best.score { best = .{ len = len, dist = dist, score = score }; }
+                    }
+                }
+                k += 1;
+            }
+            table[bucket + (i & (self.ways - 1))] = (i + base).(u32);
+            best
+        }
+
         compressBlock :: (self: *Compressor, w: *BitWriter, src: string, start: i64, end: i64, window: i64, ring: *[4]i64) {
             mark := Mark{ pos = w.pos, acc = w.acc, count = w.count };
             savedRing := ring.*;
+            parseRing := ring.*;
             p := src.ptr;
             table := self.table.ptr;
-            shift := 32 - self.tableBits;
             ways := self.ways;
             base := self.base;
-            lazy := self.options.quality >= 5;
+            quality := self.options.quality;
+            lazySteps := if quality >= 7 then 4 else if quality >= 4 then 1 else 0;
+            stride := if quality >= 4 then 1 else 3;
+            skip := if quality >= 4 then 512 else 32;
             commands := self.commands.ptr;
             count := 0;
             i := start;
             literalStart := start;
             last := end - 4;
-            skip := if self.options.quality >= 5 then 64 else 32;
             while i <= last {
-                bestLen := 0;
-                bestDist := 0;
-                word := load32(p, i);
-                if i - ring[0] >= 0 and load32(p, i - ring[0]) == word {
-                    bestLen = 4 + Compressor.matchLength(p, i - ring[0] + 4, i + 4, end);
-                    bestDist = ring[0];
-                }
-                bucket := ((((word.(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
-                k := 0;
-                while k < ways {
-                    entry := table[bucket + k].(i64);
-                    if entry >= base {
-                        cand := entry - base;
-                        dist := i - cand;
-                        if dist > 0 and dist <= window and load32(p, cand) == word {
-                            len := 4 + Compressor.matchLength(p, cand + 4, i + 4, end);
-                            if len > bestLen { bestLen = len; bestDist = dist; }
-                        }
-                    }
-                    k += 1;
-                }
-                table[bucket + (i & (ways - 1))] = (i + base).(u32);
-                if bestLen < 4 {
+                best := self.search(p, i, end, window, *parseRing);
+                if best.len == 0 {
                     i += 1 + ((i - literalStart) / skip);
                     continue;
                 }
-                if lazy and i + 1 <= last and bestLen < 64 {
-                    next := load32(p, i + 1);
-                    nb := ((((next.(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
-                    k = 0;
-                    better := false;
-                    while k < ways {
-                        entry := table[nb + k].(i64);
-                        if entry >= base {
-                            cand := entry - base;
-                            dist := i + 1 - cand;
-                            if dist > 0 and dist <= window and load32(p, cand) == next {
-                                len := 4 + Compressor.matchLength(p, cand + 4, i + 5, end);
-                                if len > bestLen + 1 { bestLen = len; bestDist = dist; better = true; }
-                            }
-                        }
-                        k += 1;
-                    }
-                    if better {
-                        table[nb + ((i + 1) & (ways - 1))] = (i + 1 + base).(u32);
-                        i += 1;
-                    }
+                step := 0;
+                while step < lazySteps and i + 1 <= last and best.len < 128 {
+                    next := self.search(p, i + 1, end, window, *parseRing);
+                    if next.score < best.score + 175 { break; }
+                    best = next;
+                    i += 1;
+                    step += 1;
                 }
                 commands[count] = (i - literalStart).(u32);
-                commands[count + 1] = bestLen.(u32);
-                commands[count + 2] = bestDist.(u32);
+                commands[count + 1] = best.len.(u32);
+                commands[count + 2] = best.dist.(u32);
                 count += 3;
-                matchEnd := i + bestLen;
+                if best.dist != parseRing[0] {
+                    parseRing[3] = parseRing[2];
+                    parseRing[2] = parseRing[1];
+                    parseRing[1] = parseRing[0];
+                    parseRing[0] = best.dist;
+                }
+                matchEnd := i + best.len;
                 j := i + 1;
-                stride := if self.options.quality >= 5 then 1 else 3;
                 while j + 4 <= matchEnd and j <= last {
-                    h := ((((load32(p, j).(u64) * 506832829) & 4294967295) >> shift.(u64)).(i64)) * ways;
+                    h := self.hashOf(load32(p, j));
                     table[h + (j & (ways - 1))] = (j + base).(u32);
                     j += stride;
                 }
