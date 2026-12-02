@@ -53,6 +53,9 @@ H2ServeOpts :: struct {
     endedCtx: usize;
     slot: i64;
     gen: i64;
+    // The connection runs on the loop of a worker of an `http.Server`. Else
+    // it waits on its socket through an `H2Wake`.
+    onWorker: bool = false;
 }
 
 // Queued bytes above which the connection queues no more DATA until the
@@ -409,6 +412,8 @@ H2ServerConn :: struct {
     prefaceSeen: bool = false;
     // The task of the connection waits on it for a wake.
     wakeWord: u32 = 0;
+    // The wait of `serve` where the connection is not on a worker loop.
+    waker: H2Wake = .{};
     // 1 while the task waits for a wake. A handler that gives it work wakes
     // it only then: else the task sees `attention` and `done` before it
     // waits.
@@ -478,6 +483,7 @@ H2ServerConn :: struct {
     // Lets go of the connection, and frees it where it is the last hold.
     release :: (self: *H2ServerConn) {
         if self.refs.fetchSub(1, .acqRel) != 1 { return; }
+        self.waker.close();
         a := self.a;
         mem.free(a, self.table);
         a.deallocBytes(self);
@@ -486,6 +492,7 @@ H2ServerConn :: struct {
     // Wakes the connection's task to see the work of a handler.
     kick :: (self: *H2ServerConn) {
         io.wakeWord(*self.wakeWord);
+        if self.waker.rd >= 0 { self.waker.wake(); }
     }
 
     // Wakes the task where it waits. The `.seqCst` pair with `serve`: either
@@ -498,6 +505,10 @@ H2ServerConn :: struct {
 
     // The body of the connection's task.
     serve :: (self: *H2ServerConn) {
+        if !self.opts.onWorker and !self.waker.open() {
+            self.end();
+            return;
+        }
         settings : [12]u8 = ---;
         put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
         put32(settings[..], 2, self.opts.maxStreams);
@@ -590,10 +601,19 @@ H2ServerConn :: struct {
                     continue;
                 }
                 waited := true;
-                r := io.awaitReadyOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch {
-                    waited = false;
-                    .timedOut
-                };
+                r : H2WaitEnd = .timedOut;
+                if self.opts.onWorker {
+                    w := io.awaitReadyOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch {
+                        waited = false;
+                        .timedOut
+                    };
+                    r = if w == .ready then .ready else if w == .woken then .woken else .timedOut;
+                } else {
+                    r = self.waker.wait(self.fd, wants.read, wants.write, *self.wakeWord, seen, deadline) catch {
+                        waited = false;
+                        .timedOut
+                    };
+                }
                 self.waiting.store(0, .relaxed);
                 if !waited or self.stopping.load(.acquire) { break; }
                 // A wake brings work of a handler and no bytes to read. After
