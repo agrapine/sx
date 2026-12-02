@@ -440,6 +440,14 @@ fluent.setGlobalFont(glyphs);
 fluent.Label{ text = "Add a stock", weight = 700 };
 ```
 
+On macOS and iOS, `addSystemFaces()` loads the system fonts CoreText gives: SF Pro as the family `SYSTEM_UI` (`"system-ui"`) and SF Mono as `UI_MONOSPACE` (`"ui-monospace"`), each upright and italic at the weights 100 to 900. CoreText shapes and draws the text of a system face. It sets a code point the face holds no glyph for in a font of the face's cascade list, at the face's weight and italic: an emoji in the colour emoji face, an ideograph, kana or hangul in a CJK face, a symbol in a symbol face, and bold Hebrew in a bold Hebrew face. A variation selector 16 asks for a colour face. A glyph CoreText sets in a font other than the face's is drawn in the face of that font. The cache adds that face to its fallbacks, at the weight of the font's traits, the first time CoreText uses the font. A code point no font holds draws as the box of LastResort, and a colour glyph is drawn in its own colours. Text in a font file face falls back to the system face of its weight and italic, SF Mono for a monospace face: a code point the file holds no glyph for, or one before a variation selector 16, is set in that system face, and a joiner, a variation selector, an emoji modifier or a tag stays in the face of the code point before it. A byte of the text that opens no UTF-8 sequence is U+FFFD. The Metal offscreen target opens on the same faces and falls back in the same way.
+
+```sx
+glyphs.init();
+glyphs.addSystemFaces();
+fluent.Label{ text = "Price 184.25", family = UI_MONOSPACE };
+```
+
 Text names the OpenType features it is shaped with the same way, as a component's `features` and a `fluent.Font`'s: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
 
 ```sx
