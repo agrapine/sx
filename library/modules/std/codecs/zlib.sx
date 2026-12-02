@@ -1,7 +1,8 @@
 // RFC 1950 zlib framing over DEFLATE.
 //
-// Allocating operations return allocator-owned bytes. `_into` operations
-// return the initialized prefix borrowed from the caller's output buffer.
+// Allocating operations return bytes owned by context.allocator. `Into`
+// operations return the initialized prefix borrowed from the caller's
+// output buffer.
 
 zlib :: scope {
     @import "modules/std/core.sx";
@@ -73,6 +74,15 @@ zlib :: scope {
         // The bytes the zlib stream `src` holds: the written prefix of
         // `dst`, borrowed from it.
         decompressInto :: (self: *Decompressor, src: string, dst: string) -> (string, !compress.Error) {
+            result := try self.decompressPrefix(src, dst);
+            if result.consumed != src.len { raise .InvalidData; }
+            result.bytes
+        }
+
+        // The bytes the zlib stream at the front of `src` holds, the
+        // written prefix of `dst`, and the count of bytes of `src` up to
+        // the end of its checksum.
+        decompressPrefix :: (self: *Decompressor, src: string, dst: string) -> (compress.DecodeResult, !compress.Error) {
             if src.len < 2 { raise .UnexpectedEnd; }
             cmf := src[0].(i64);
             flg := src[1].(i64);
@@ -81,10 +91,9 @@ zlib :: scope {
             result := try self.state.run(src, 2, dst);
             at := 2 + result.consumed;
             if at + 4 > src.len { raise .UnexpectedEnd; }
-            if at + 4 != src.len { raise .InvalidData; }
             sum := (src[at].(i64) << 24) | (src[at + 1].(i64) << 16) | (src[at + 2].(i64) << 8) | src[at + 3].(i64);
             if adler32(dst[..result.written]) != sum { raise .ChecksumMismatch; }
-            dst[..result.written]
+            compress.DecodeResult{ bytes = dst[..result.written], consumed = at + 4 }
         }
 
         deinit :: (self: *Decompressor) {
@@ -188,28 +197,32 @@ zlib :: scope {
     // The zlib stream of `data`, owned, from context.allocator.
     encode :: (data: string, options: Options = .{}) -> (string, !compress.Error) {
         try options.validate();
-        result := compressPath(data, options.level, options.strategy, .fastest, context.allocator);
-        if result.ptr == null { raise .AllocationFailed; }
-        result
+        size := try bound(data.len);
+        raw := context.allocator.allocBytes(size);
+        if raw == null { raise .AllocationFailed; }
+        written := encodeInto(data, string{ ptr = raw.([*]u8), len = size }, options) catch |e| {
+            context.allocator.deallocBytes(raw);
+            raise e;
+        };
+        written
     }
 
     // The zlib stream of `data`: the written prefix of `output`, borrowed
-    // from it.
+    // from it. The default strategy runs on a `Compressor`, the others on
+    // an `Encoder`.
     encodeInto :: (data: string, output: string, options: Options = .{}) -> (string, !compress.Error) {
         try options.validate();
         if options.strategy == .default {
-            return try compressInto(data, output, options.level, context.allocator);
+            compressor := try Compressor.init(options);
+            defer compressor.deinit();
+            return try compressor.compressInto(data, output);
         }
         encoder := try Encoder.init(options);
         defer encoder.deinit();
         inputAt := 0;
         outputAt := 0;
         while true {
-            input := "";
-            if inputAt < data.len { input = data[inputAt..]; }
-            destination := "";
-            if outputAt < output.len { destination = output[outputAt..]; }
-            progress := try encoder.flush(input, destination, .finish);
+            progress := try encoder.flush(data[inputAt..], output[outputAt..], .finish);
             inputAt += progress.consumed;
             outputAt += progress.produced;
             if progress.status == .done { return output[..outputAt]; }
@@ -218,30 +231,39 @@ zlib :: scope {
         raise .InvalidData;
     }
 
+    // The bytes the zlib stream at the front of `data` inflates to, owned,
+    // from context.allocator, and the count of bytes of `data` the stream
+    // takes.
     decodePrefix :: (data: string, maxOutput: i64 = 1073741824) -> (compress.DecodeResult, !compress.Error) {
-        try validateOutputLimit(maxOutput);
-        bytes, consumed := try decompressWithConsumed(data, maxOutput, context.allocator);
-        result : compress.DecodeResult = .{ bytes = bytes, consumed = consumed };
-        result
+        decompressor := try Decompressor.init(maxOutput);
+        defer decompressor.deinit();
+        flate.decodeOwned(*decompressor, data, maxOutput)
     }
 
     // The bytes the zlib stream `data` inflates to, owned, from context.allocator.
     decode :: (data: string, maxOutput: i64 = 1073741824) -> (string, !compress.Error) {
-        try validateOutputLimit(maxOutput);
-        decompressExact(data, maxOutput, context.allocator)
+        result := try decodePrefix(data, maxOutput);
+        if result.consumed != data.len {
+            context.allocator.deallocBytes(result.bytes.ptr);
+            raise .InvalidData;
+        }
+        result.bytes
     }
 
+    // The bytes the zlib stream at the front of `data` inflates to: the
+    // written prefix of `output`, borrowed from it, and the count of bytes
+    // of `data` the stream takes.
     decodeIntoPrefix :: (data: string, output: string) -> (compress.DecodeResult, !compress.Error) {
-        written, consumed := try decompressIntoWithConsumed(data, output, context.allocator);
-        result : compress.DecodeResult = .{ bytes = output[..written], consumed = consumed };
-        result
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressPrefix(data, output)
     }
 
     // The bytes the zlib stream `data` inflates to: the written prefix of
     // `output`, borrowed from it.
     decodeInto :: (data: string, output: string) -> (string, !compress.Error) {
-        result := try decodeIntoPrefix(data, output);
-        if result.consumed != data.len { raise .InvalidData; }
-        result.bytes
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressInto(data, output)
     }
 }
