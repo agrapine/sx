@@ -169,12 +169,17 @@ Inflater :: struct {
     // codeword of `len` bits fills every entry that ends in it.
     build :: (self: *Inflater, table: [*]u32, root: i64, lengths: [*]u8, n: i64, values: [*]u32) -> (i64, !compress.Error) {
         counts : [16]i64 = ---;
+        odd : [16]i64 = ---;
         offsets : [16]i64 = ---;
         sorted : [288]u16 = ---;
         i := 0;
-        while i < 16 { counts[i] = 0; i += 1; }
+        while i < 16 { counts[i] = 0; odd[i] = 0; i += 1; }
+        // Two tables of counts halve the chains of increments of one length.
         s := 0;
-        while s < n { counts[lengths[s]] += 1; s += 1; }
+        while s + 1 < n { counts[lengths[s]] += 1; odd[lengths[s + 1]] += 1; s += 2; }
+        if s < n { counts[lengths[s]] += 1; }
+        i = 0;
+        while i < 16 { counts[i] += odd[i]; i += 1; }
         counts[0] = 0;
         left := 1;
         maxLen := 0;
@@ -295,13 +300,24 @@ Inflater :: struct {
         cl := self.codelens[..].ptr;
         unused := try self.build(cl, CL_ROOT, lens, 19, self.clValues[..].ptr);
         total := hlit + hdist;
+        // The reader works in locals: a symbol with its repeat takes at
+        // most 14 bits, and 4 of them fit a refill.
+        acc := br.acc;
+        count := br.count;
         i = 0;
         while i < total {
-            if br.count < 14 { br.refill(); }
-            if br.overrun > 8 { raise .UnexpectedEnd; }
-            e := cl[(br.acc & 127).(i64)];
+            if count < 14 {
+                br.acc = acc;
+                br.count = count;
+                br.refill();
+                if br.overrun > 8 { raise .UnexpectedEnd; }
+                acc = br.acc;
+                count = br.count;
+            }
+            e := cl[(acc & 127).(i64)];
             if (e & BAD) != 0 { raise .InvalidData; }
-            unused2 := br.take((e & 255).(i64));
+            acc = acc >> (e & 255).(u64);
+            count -= (e & 255).(i64);
             symbol := (e >> 16).(i64);
             if symbol < 16 {
                 lens[i] = symbol.(u8);
@@ -313,15 +329,24 @@ Inflater :: struct {
             if symbol == 16 {
                 if i == 0 { raise .InvalidData; }
                 value = lens[i - 1];
-                repeat = 3 + br.take(2);
+                repeat = 3 + (acc & 3).(i64);
+                acc = acc >> 2;
+                count -= 2;
             } else if symbol == 17 {
-                repeat = 3 + br.take(3);
+                repeat = 3 + (acc & 7).(i64);
+                acc = acc >> 3;
+                count -= 3;
             } else {
-                repeat = 11 + br.take(7);
+                repeat = 11 + (acc & 127).(i64);
+                acc = acc >> 7;
+                count -= 7;
             }
             if i + repeat > total { raise .InvalidData; }
-            while repeat > 0 { lens[i] = value; i += 1; repeat -= 1; }
+            c.memset(*lens[i], value.(i32), repeat);
+            i += repeat;
         }
+        br.acc = acc;
+        br.count = count;
         if lens[256] == 0 { raise .InvalidData; }
         unused3 := try self.build(self.litlen[..].ptr, LITLEN_ROOT, lens, hlit, self.litlenValues[..].ptr);
         unused4 := try self.build(self.dist[..].ptr, DIST_ROOT, (*(lens[hlit])).([*]u8), hdist, self.distValues[..].ptr);
@@ -464,7 +489,8 @@ Inflater :: struct {
                 // past `outEnd` holds.
                 if distance >= 16 {
                     simd.store(*out[pos], simd.load(@Vector(16, u8), *out[from]));
-                    k := 16;
+                    simd.store(*out[pos + 16], simd.load(@Vector(16, u8), *out[from + 16]));
+                    k := 32;
                     while k < length {
                         simd.store(*out[pos + k], simd.load(@Vector(16, u8), *out[from + k]));
                         k += 16;
@@ -472,7 +498,9 @@ Inflater :: struct {
                 } else if distance >= 8 {
                     store64(out, pos, load64(out, from));
                     store64(out, pos + 8, load64(out, from + 8));
-                    k := 16;
+                    store64(out, pos + 16, load64(out, from + 16));
+                    store64(out, pos + 24, load64(out, from + 24));
+                    k := 32;
                     while k < length {
                         store64(out, pos + k, load64(out, from + k));
                         k += 8;
@@ -480,7 +508,8 @@ Inflater :: struct {
                 } else if distance == 1 {
                     v := simd.splat(@Vector(16, u8), out[from]);
                     simd.store(*out[pos], v);
-                    k := 16;
+                    simd.store(*out[pos + 16], v);
+                    k := 32;
                     while k < length { simd.store(*out[pos + k], v); k += 16; }
                 } else {
                     // The first 8 bytes repeat the pattern, and from then on
