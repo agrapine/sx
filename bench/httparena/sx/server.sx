@@ -1,5 +1,6 @@
 // The sx entry of HttpArena (bench/httparena/README.md). It serves four
-// listeners, each on `--loops` threads that share the port with SO_REUSEPORT:
+// ports on one `io.Evented` of `--loops` workers. Each worker has its own
+// listener of each port, which share the port with SO_REUSEPORT:
 //   8080  HTTP/1.1, WebSocket, and gRPC over h2c prior knowledge
 //   8081  HTTP/1.1 over TLS (ALPN http/1.1)
 //   8082  HTTP/2 over h2c prior knowledge
@@ -9,7 +10,6 @@
 @import "modules/std/strconv.sx";
 @import "modules/std/ascii.sx";
 @import "modules/std/slice.sx";
-@import "modules/std/atomic.sx";
 @import "modules/std/http.sx";
 @import "modules/std/http/websocket.sx";
 tlsp :: @import "modules/std/http/tls_mbedtls.sx";
@@ -33,38 +33,6 @@ items : List(Item) = .{};
 // The directory that /static/ serves. Each request reads its file again, so
 // a file that changes on disk is served as it is now.
 staticDir : string = "/data/static";
-
-// One listener thread: the configuration of its server and its routes.
-Loop :: struct {
-    cfg: http.Config;
-    router: *http.Router;
-    fibers: bool;
-    thread: thread.Thread = .{};
-    // The server of the loop, once it listens.
-    srv: atomic.Atomic(?*http.Server) = .{ value = null };
-}
-
-serveLoop :: (arg: *void) -> *void abi(.c) {
-    l : *Loop = arg;
-    gpa := GPA.init();
-    ev : io.Evented = .{ threadLimit = 0 };
-    ev.setup() catch { c.exit(1); };
-    push .{ allocator = gpa, io = *ev } {
-        cfg := l.cfg;
-        cfg.fibers = l.fibers;
-        srv, e := http.Server.init(cfg, http.dispatch, @reinterpret(usize, l.router));
-        if e {
-            print("server: cannot listen on port {}\n", cfg.port);
-            c.exit(1);
-            return null;
-        }
-        l.srv.store(*srv, .release);
-        srv.run();
-        srv.close();
-    }
-    ev.deinit();
-    null
-}
 
 // The sum of each query parameter whose value is an integer.
 querySum :: (path: string) -> i64 {
@@ -329,31 +297,44 @@ main :: () -> i32 {
     h2cfg.port = 8443;
     h2cfg.tls = *tls2;
 
-    loops := mem.alloc(context.allocator, Loop, 4 * count);
-    k := 0;
-    while k < count {
-        loops[4 * k] = Loop{ cfg = h1cfg, router = *plain, fibers = true };
-        loops[4 * k + 1] = Loop{ cfg = tlscfg, router = *secure, fibers = false };
-        loops[4 * k + 2] = Loop{ cfg = h2ccfg, router = *h2c, fibers = true };
-        loops[4 * k + 3] = Loop{ cfg = h2cfg, router = *h2, fibers = true };
-        k += 1;
-    }
-    for *l in loops {
-        l.thread = thread.Thread.spawn(serveLoop, l) catch { print("server: cannot start a thread\n"); return 1; };
-    }
-    print("server: {} loops on each of 8080, 8081, 8082, 8443\n", count);
-    // docker stop sends SIGTERM to the server, which is the process 1 of its
-    // container: a process 1 without a handler ignores it.
-    _ = process.waitSignal(.[process.SIGTERM, process.SIGINT]) catch 0;
-    for *l in loops {
-        while true {
-            if srv := l.srv.load(.acquire) {
-                srv.stop();
+    gpa := GPA.init();
+    ev : io.Evented = .{ threadLimit = count - 1, allocator = gpa };
+    ev.setup() catch {
+        print("server: no io.Evented\n");
+        return 1;
+    };
+    h1cfg.fibers = true;
+    h2ccfg.fibers = true;
+    h2cfg.fibers = true;
+    code : i32 = 0;
+    push .{ allocator = gpa, io = *ev } {
+        cfgs : [4]http.Config = .[ h1cfg, tlscfg, h2ccfg, h2cfg ];
+        routers : [4]*http.Router = .[ *plain, *secure, *h2c, *h2 ];
+        servers : [4]http.Server = ---;
+        started := 0;
+        g : io.Group = .{};
+        while started < 4 {
+            srv, e := http.Server.init(cfgs[started], http.dispatch, @reinterpret(usize, routers[started]));
+            if e {
+                print("server: cannot listen on port {}\n", cfgs[started].port);
+                code = 1;
                 break;
             }
-            io.sleep(io.ms(1)) catch {};
+            servers[started] = srv;
+            ps : *http.Server = *servers[started];
+            g.async(||_{ ps } { ps.run(); });
+            started += 1;
         }
+        if code == 0 {
+            print("server: {} workers on each of 8080, 8081, 8082, 8443\n", count);
+            // docker stop sends SIGTERM to the server, which is the process 1
+            // of its container: a process 1 without a handler ignores it.
+            _ = process.waitSignal(.[process.SIGTERM, process.SIGINT]) catch 0;
+        }
+        for k in 0..started { servers[k].stop(); }
+        g.await() catch {};
+        for k in 0..started { servers[k].close(); }
     }
-    for *l in loops { l.thread.join(); }
-    0
+    ev.deinit();
+    code
 }
