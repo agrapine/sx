@@ -1398,19 +1398,13 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
     self.lazyLowerFunction(declareBodyLocalFn(self, fd.name, fd));
 }
 
-/// A body-local function with a compile-time value parameter is a template
-/// that `declareFunction` does not see: its `@cpu.enable` is checked here.
-fn validateLocalCpuEnable(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) void {
-    if (Lowering.hasComptimeParams(fd)) lower_cpu.validateCpuEnable(self, fd, name);
-}
-
 /// Declare the body-local function `fd` as `name` for the statements after it,
 /// under a name of its own for block-scoped shadowing; answers that name. Each
 /// body declaring it declares one function under each set of type bindings in
 /// force, alike when its return is inferred and when it lowers. The function
 /// lowers in the local types in view at its latest declaration.
 pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
-    validateLocalCpuEnable(self, name, fd);
+    lower_cpu.validateCpuEnable(self, fd, name);
     recordBodyLocalFn(self, fd, self.captureLocalTypes());
     const scope = self.scope orelse {
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
