@@ -6885,9 +6885,6 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
     return self.builder.emit(.{ .bool_and = .{ .lhs = non_negative, .rhs = unsigned_cmp } }, .bool);
 }
 
-/// `compareOppositeSignedness` with the constant `n` of type `n_ty` on one
-/// side: inside the range of `other_ty` it compares as an `other_ty`, and
-/// outside it lies below or above every `other_ty` value.
 /// Refuse the function-pointer value of an extern whose C ABI passes a slice
 /// parameter or result as its pointer alone: a call through a function
 /// pointer passes the whole slice. A call of the name passes the pointer.
@@ -6908,6 +6905,9 @@ fn refuseSliceCollapsingValue(self: *Lowering, fid: FuncId, name: []const u8, sp
     return true;
 }
 
+/// `compareOppositeSignedness` with the constant `n` of type `n_ty` on one
+/// side: inside the range of `other_ty` it compares as an `other_ty`, and
+/// outside it lies below or above every `other_ty` value.
 fn compareWithConstant(self: *Lowering, op: ast.BinaryOp.Op, n: i64, n_ty: TypeId, other: Ref, other_ty: TypeId, constant_left: bool) Ref {
     const value = self.intConstantValue(n, n_ty);
     const range = self.intLiteralRange(other_ty).?;
