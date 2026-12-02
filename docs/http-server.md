@@ -377,13 +377,19 @@ ts.setAlpn(.["h2", "http/1.1"]);
 cfg : http.Config = .{ …, tls = *ts, streamRequestBody = true };
 ```
 
-An HTTP/2 connection leaves the loop's own read and write watches. A task of
-its own is the one writer of the connection: it reads and writes the socket
-through `context.io`, encodes HPACK and keeps the flow control. The handler
-of each stream runs as a task of its own, on the thread of the connection. A
-handler that returns hands its response to the task of the connection, which
-writes the responses of the handlers that returned in one batch. The frames,
-HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
+On a worker loop, the loop drives an HTTP/2 connection on the read and write
+watches of its slot. One fiber at a time reads and writes the socket, encodes
+HPACK and keeps the flow control. A stream whose request ended in the frames
+of a read runs its handler inline on the reactor fiber, and its response
+leaves in the same write as the other frames of that read. A handler that
+parks goes on off the reactor fiber, and the loop goes on with the other
+streams. A stream whose body still comes runs its handler as a task on the
+worker of the connection. Without a worker loop, a task of the connection
+does this work through `context.io`, and the handler of each stream runs as
+a task of its own. A handler that returns off the fiber that drives the
+connection hands its response to that fiber, which writes the responses of
+the handlers that returned in one batch. The frames, HPACK and flow control
+are those of the client in `std/http/h2.sx`. The handler is the same
 `(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.

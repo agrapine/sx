@@ -371,8 +371,8 @@ private CONN_TLS_HANDSHAKE :u8: 5;// negotiating TLS before the first request:
 private CONN_LINGER    :u8: 6;   // error response fully sent + SHUT_WR done:
                          // reading + discarding inbound until EOF or the
                          // linger deadline, then close. Owes nothing.
-private CONN_H2        :u8: 8;   // an HTTP/2 connection: its own fiber
-                         // reads and writes the socket (see H2ServerConn)
+private CONN_H2        :u8: 8;   // an HTTP/2 connection that the loop drives
+                         // (see H2ServerConn.react)
 private CONN_BODY      :u8: 7;   // headers dispatched to the handler, body
                          // still STREAMING: the handler decodes it from the
                          // read buffer through req.readBody. At end-of-body
@@ -581,7 +581,7 @@ private Conn :: struct {
     // with `fiberDone` false.
     doneListed: bool = false;
     doneNext: ?i64 = null;
-    // CONN_H2: the connection and its fiber, until it ends. h2Ended marks a
+    // CONN_H2: the connection, until it ends. h2Ended marks a
     // connection that ended by itself, whose slot the loop closes after the
     // drive.
     h2: ?H2Fiber = null;
@@ -869,8 +869,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
     selected
 }
 
-// An HTTP/2 connection of a slot. The loop wakes the task that serves it
-// after each change it makes to the connection.
+// An HTTP/2 connection of a slot, which the loop drives.
 private H2Fiber :: struct {
     conn: *H2ServerConn;
 }
@@ -886,6 +885,22 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     conn.h2Ended = true;
     srv.h2EndedN += 1;
     io.wakeWord(*srv.loopWord);
+}
+
+// The `kick` of an HTTP/2 connection of a worker loop: `ctx` is the
+// *WorkerServer. The connection goes on the kick list of the loop, which
+// holds it until its turn. Any thread can kick.
+private h2Kick :: (ctx: usize, h: *H2ServerConn) {
+    srv : *WorkerServer = @reinterpret(*WorkerServer, ctx);
+    if h.kickQueued.swap(1, .seqCst) != 0 { return; }
+    _ = h.refs.fetchAdd(1, .relaxed);
+    cur : ?*H2ServerConn = null;
+    while true {
+        cur = srv.h2Kicks.load(.acquire);
+        h.kickNext = cur;
+        if srv.h2Kicks.compareExchange(cur, h, .seqCst, .relaxed) == null { break; }
+    }
+    if cur == null { io.wakeWord(*srv.loopWord); }
 }
 
 // The task of a `FiberJob`. It serializes the response into the write
@@ -1827,6 +1842,11 @@ WorkerServer :: struct {
     doneHead: ?i64 = null;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
+    // The HTTP/2 connections that wait for a turn of the loop.
+    h2Kicks: atomic.Atomic(?*H2ServerConn) = .{ value = null };
+    // The HTTP/2 handlers that run off the reactor fiber. The loop word
+    // wakes at 0.
+    h2Live: i64 = 0;
     // The `FiberJob` tasks and the HTTP/2 connections, and the word that a
     // task that ends wakes the loop on.
     fiberTasks: io.Group = .{};
@@ -1994,7 +2014,6 @@ WorkerServer :: struct {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return 0; }
         if c.state == CONN_HANDLING { return c.handlerDeadline; }
-        if c.state == CONN_H2 { return 0; }
         if c.state == CONN_BODY and c.bodyMode == 0 and (c.inlineFiber != null or c.fiberOn) { return c.handlerDeadline; }
         return c.deadline;
     }
@@ -2475,14 +2494,11 @@ WorkerServer :: struct {
         // (a re-close of an already-free slot — close()'s teardown sweep
         // tolerates them — must not corrupt the list with a cycle).
         wasActive := conn.state != CONN_FREE;
-        // The fiber of an HTTP/2 connection owns its socket and its TLS
-        // session, and closes the fd once it ends.
+        // An HTTP/2 connection ends at once and closes its TLS session
+        // while the descriptor is open.
         if h := conn.h2 {
             conn.h2 = null;
-            h.conn.stop();
-            countAdd(*self.stClosed, 1);
-            self.emit(EventKind.CLOSE, slot, 0);
-            conn.fd = -1;
+            h.conn.shut();
         }
         if conn.h2Ended {
             conn.h2Ended = false;
@@ -2536,9 +2552,7 @@ WorkerServer :: struct {
         conn.switched = null;
         self.unlinkRedrive(slot);
         if conn.fd >= 0 {
-            if conn.state != CONN_H2 {
-                self.readDrop(slot);
-            }
+            self.readDrop(slot);
             // A watch whose last event follows holds the file on io_uring:
             // the descriptor closes at that event.
             if conn.rdLive or conn.writeInFlight { conn.closeFd = conn.fd; }
@@ -2616,6 +2630,10 @@ WorkerServer :: struct {
     dispatchReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool, eof: bool) {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return; }
+        if c.state == CONN_H2 {
+            if h := c.h2 { self.h2Turn(slot, h.conn, readable or eof or (writable and h.conn.tlsRdWantWrite)); }
+            return;
+        }
         if c.state == CONN_HANDLING {               // buffer frozen until the handler returns
             if writable and c.outDrain { self.drainWaiting(slot); }
             return;
@@ -2669,26 +2687,46 @@ WorkerServer :: struct {
         }
     }
 
-    // hand the connection of `slot` to an HTTP/2 connection on a fiber of
-    // its own, with the bytes it read so far.
+    // hand the connection of `slot` to an HTTP/2 connection that the loop
+    // drives, with the bytes it read so far. The receive of the buffer ring
+    // ends first: the connection reads the socket itself.
     startH2 :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
-        self.readDrop(slot);
         c.writeArmed = false;
         c.state = CONN_H2;
         c.deadline = 0;
         self.wheelUnlink(slot);
-        if c.rdLive and c.recvRing {
-            c.h2Wait = true;
-            return;
+        if c.recvRing {
+            self.readDrop(slot);
+            if c.rdLive {
+                c.h2Wait = true;
+                return;
+            }
         }
         self.openH2(slot);
     }
 
-    // Opens the HTTP/2 connection of `slot` once no read of the server
-    // follows on its descriptor.
+    // Opens the HTTP/2 connection of `slot` on the read watch of the slot.
+    // Its first turn comes through a kick.
     openH2 :: (self: *WorkerServer, slot: i64) {
         c: *Conn = *self.conns[slot];
+        if c.recvRing {
+            c.recvRing = false;
+            c.recvLive = false;
+            c.recvStopped = false;
+            c.recvWanted = false;
+            c.rop.srv = self;
+            c.rop.slot = slot;
+            c.rop.op.handler = onConnRead;
+            if !evm.evented.watchReady(self.core?!, c.fd, *c.rop.op) {
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
+            c.watching = true;
+        }
+        c.readPaused = false;
+        c.readPending = false;
         maxBody := if self.srv.cfg.maxBody > 0 then self.srv.cfg.maxBody else self.srv.cfg.readBufCap;
         opts := H2ServeOpts{
             handler = self.srv.handler, appCtx = self.srv.ctx,
@@ -2701,7 +2739,10 @@ WorkerServer :: struct {
             maxHeaderBlock = self.srv.cfg.readBufCap,
             serverName = self.srv.cfg.serverName,
             ended = h2SlotEnded, endedCtx = @reinterpret(usize, self),
-            slot = slot, gen = c.gen, onWorker = true,
+            slot = slot, gen = c.gen,
+            kick = h2Kick, kickCtx = @reinterpret(usize, self),
+            tasks = *self.fiberTasks, core = self.core?!, worker = evm.evented.currentWorkerIndex()?!,
+            live = *self.h2Live, liveWord = *self.loopWord,
         };
         initial := string{ ptr = c.readBuf, len = c.readLen };
         h2 := H2ServerConn.open(self.srv.ownAlloc, c.fd, c.tls, opts, initial);
@@ -2710,13 +2751,52 @@ WorkerServer :: struct {
         c.tls = null;
         c.readLen = 0;
         c.resetParse();
-        // The fiber and the fibers of its streams take the allocator of
-        // their spawn. `close` can run them after `run` and its scope
-        // returned, so they take the server's own allocator.
-        // The slot holds the connection before its task can end it.
         c.h2 = H2Fiber{ conn = h2 };
-        push .{ allocator = self.srv.ownAlloc } {
-            self.fiberTasks.async(||_{ h2 } { h2ServeConn(h2); });
+        h2.begin();
+        h2.kick();
+    }
+
+    // A turn of the HTTP/2 connection `h` of `slot`. Where a handler parked
+    // in it, the calling fiber is off the reactor and returns at once.
+    h2Turn :: (self: *WorkerServer, slot: i64, h: *H2ServerConn, readable: bool) {
+        if h.react(readable) { self.h2After(slot, h); }
+    }
+
+    // After a turn of `h`: the write watch where the socket took not all
+    // bytes, the next deadline, and a kick where the socket can hold more.
+    h2After :: (self: *WorkerServer, slot: i64, h: *H2ServerConn) {
+        c: *Conn = *self.conns[slot];
+        if h.writeBlocked or h.tlsRdWantWrite {
+            c.writeArmed = true;
+            awe := false;
+            self.writeOn(slot) catch { awe = true; };
+            if awe {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
+        } else {
+            c.writeArmed = false;
+        }
+        if h.readMore { h.kick(); }
+        if at := h.nextDeadline() {
+            c.deadline = (at + 999999) / 1000000;
+            self.armSlot(slot, c.deadline);
+        } else {
+            c.deadline = 0;
+        }
+    }
+
+    // The turn of each HTTP/2 connection that a kick gave the loop.
+    takeH2Kicks :: (self: *WorkerServer) {
+        if self.h2Kicks.load(.relaxed) == null { return; }
+        next := self.h2Kicks.swap(null, .acqRel);
+        while h := next {
+            next = h.kickNext;
+            h.kickNext = null;
+            h.kickQueued.store(0, .seqCst);
+            if !h.dead.load(.acquire) { self.h2Turn(h.opts.slot, h, false); }
+            h.release();
         }
     }
 
@@ -2772,6 +2852,12 @@ WorkerServer :: struct {
                 // The deadline moved on (keep-alive refresh, 504 window,
                 // state change): file the slot at the current value.
                 self.armSlot(slot, rel);
+                continue;
+            }
+            if c.state == CONN_H2 {
+                if h := c.h2 {
+                    if h.conn.timer(time.monoNs()) { self.h2After(slot, h.conn); }
+                }
                 continue;
             }
             st := c.state;
@@ -2938,12 +3024,15 @@ WorkerServer :: struct {
         }
         self.fiberTasks.cancel();
         // `close` frees the ops that the last events of the watches name,
-        // and the server that a parked `Upgrade.take` returns to.
+        // and the server that a parked `Upgrade.take` returns to. A
+        // detached HTTP/2 handler holds its connection until it returns.
         while true {
             seen := @atomicLoad(u32, *self.loopWord, .acquire);
-            if self.drainingN == 0 and !self.lopLive and self.handOverN == 0 { break; }
+            self.takeH2Kicks();
+            if self.drainingN == 0 and !self.lopLive and self.handOverN == 0 and self.h2Live == 0 { break; }
             context.io.futexWaitUncancelable(*self.loopWord, seen);
         }
+        self.takeH2Kicks();
         self.core = null;
         self.worker = null;
     }
@@ -3039,7 +3128,7 @@ WorkerServer :: struct {
     // evictions, the body and stream pumps that a task woke, and the
     // handler tasks that ended.
     driveWorker :: (self: *WorkerServer, maxWaitMs: i64) {
-        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
+        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and self.h2Kicks.load(.relaxed) == null and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
             waitMs := maxWaitMs;
             if at := self.wheelFirst() {
                 left := event.remainingMs(at);
@@ -3071,6 +3160,7 @@ WorkerServer :: struct {
         self.sweepDeadlines();
         self.resumeStreamPumps();
         self.finalizeFibers();
+        self.takeH2Kicks();
         self.finalizeH2();
         self.redriveAll();
     }
