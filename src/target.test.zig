@@ -93,6 +93,8 @@ test "expandTargetTriple expands shorthands and passes full triples through" {
     const mac = try target.expandTargetTriple(a, "macos");
     defer a.free(mac);
     try std.testing.expect(std.mem.startsWith(u8, mac, "aarch64-apple-darwin"));
+    const mac_version = mac["aarch64-apple-darwin".len..];
+    try std.testing.expect(mac_version.len > 0 and std.ascii.isDigit(mac_version[0]));
 
     const raw = try target.expandTargetTriple(a, "riscv64-linux-gnu");
     defer a.free(raw);
