@@ -760,6 +760,7 @@ private onInlineDetach :: (ctx: *void) {
     ir : *InlineReq = ctx;
     srv := ir.srv;
     conn: *Conn = *srv.conns[ir.slot];
+    srv.flushWaiting(ir.slot);
     ir.detached = true;
     conn.headReq = ir.isHead;
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
@@ -4121,6 +4122,16 @@ WorkerServer :: struct {
         if c.contSent { return true; }
         c.contSent = true;
         msg := "HTTP/1.1 100 Continue\r\n\r\n";
+        // Behind responses that wait in `wbuf`, the interim response waits
+        // too: the end of `serveBuffered` sends them in order.
+        base := self.waitingOut(slot);
+        if base > 0 {
+            self.ensureWbuf(slot, base + msg.len, base);
+            for i in 0..msg.len { c.wbuf[base + i] = msg[i]; }
+            c.outBuf = c.wbuf;
+            c.outLen = base + msg.len;
+            return true;
+        }
         mp : [*]u8 = msg.ptr;
         off : i64 = 0;
         while off < msg.len {
@@ -4242,8 +4253,9 @@ WorkerServer :: struct {
         c: *Conn = *self.conns[slot];
         gen := c.gen;
         while c.gen == gen and c.state == CONN_READING {
-            if !self.tryServeOne(slot) { return; }
+            if !self.tryServeOne(slot) { break; }
         }
+        if c.gen == gen and c.state == CONN_READING and c.outSent < c.outLen { self.writeMore(slot, false); }
     }
 
     // (RFC 3986 §2.1, §5.2.4): canonicalize the routable path —
@@ -4937,6 +4949,7 @@ WorkerServer :: struct {
             self.tlsWantDrop(slot);
             conn.headReq = isHead;
             if self.srv.ps == null {
+                self.flushWaiting(slot);
                 // (cooperative): no hard handler deadline — the loop
                 // cannot preempt a fiber it is hosting (inline semantics;
                 // Request.deadlineMs stays the advisory budget).
@@ -5192,13 +5205,42 @@ WorkerServer :: struct {
     // make the slot's persistent write buffer hold at least `need`
     // bytes (rounded up to a 4 KB multiple; grown via ownAlloc, retained
     // across requests and connections, freed only by Server.close).
-    ensureWbuf :: (self: *WorkerServer, slot: i64, need: i64) {
-        c: *Conn = *self.conns[slot];
-        if c.wbufCap >= need { return; }
+    // Gives the slot a write buffer of at least `need` bytes that holds the
+    // first `keep` bytes of the one before it.
+    ensureWbuf :: (self: *WorkerServer, slot: i64, need: i64, keep: i64) {
+        conn: *Conn = *self.conns[slot];
+        if conn.wbufCap >= need { return; }
         want := ((need + 4095) / 4096) * 4096;
-        if c.wbuf != null { self.srv.ownAlloc.deallocBytes(c.wbuf); }
-        c.wbuf = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
-        c.wbufCap = want;
+        nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
+        if keep > 0 { c.memcpy(nb, conn.wbuf, keep); }
+        if conn.wbuf != null { self.srv.ownAlloc.deallocBytes(conn.wbuf); }
+        conn.wbuf = nb;
+        conn.wbufCap = want;
+    }
+
+    // The length of the responses that wait in `wbuf` for the rest of a
+    // pipelined burst: the next response goes after them.
+    waitingOut :: (self: *WorkerServer, slot: i64) -> i64 {
+        c: *Conn = *self.conns[slot];
+        return if c.outOwned then 0 else c.outLen;
+    }
+
+    // Writes the responses that wait in `wbuf` before a step that leaves the
+    // serve of the burst. Bytes that the socket does not take stay, and the
+    // next response goes after them.
+    flushWaiting :: (self: *WorkerServer, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        if c.outOwned { return; }
+        while c.outSent < c.outLen {
+            nq, we := self.connWrite(slot, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            if we { return; }
+            countAdd(*self.stBytesOut, nq);
+            c.outSent += nq;
+        }
+        c.outBuf = null;
+        c.outOwned = true;
+        c.outLen = 0;
+        c.outSent = 0;
     }
 
     startStream :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, encoding: Encoding) -> bool {
@@ -5219,17 +5261,20 @@ WorkerServer :: struct {
         // cap would otherwise be held hostage by streamRefill's layout.
         date := self.dateNow();
         hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
+        // The responses that wait in `wbuf` go before the head.
+        waiting := if c.outOwned then 0 else c.outLen - c.outSent;
         cap := STREAM_BUF_CAP;
-        if hl > cap { cap = hl; }
+        if waiting + hl > cap { cap = waiting + hl; }
         raw := self.srv.ownAlloc.allocBytes(cap);
         if raw == null {
             if encoded != null { destroyEncodedProducer(encoded, self.srv.ownAlloc); }
             return false;
         }
         sb : [*]u8 = raw.([*]u8);
-        w := respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, sb);
+        for i in 0..waiting { sb[i] = c.wbuf[c.outSent + i]; }
+        w := respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *sb[waiting]);
         c.outBuf = sb;
-        c.outLen = w;
+        c.outLen = waiting + w;
         c.outSent = 0;
         c.outOwned = true;
         c.closeAfter = !keep;
@@ -5263,10 +5308,11 @@ WorkerServer :: struct {
             // whole response — the producer is never pulled, no chunk and
             // no terminator is emitted (conn.streaming stays false).
             hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
-            self.ensureWbuf(slot, hl);
-            conn.outLen = respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, conn.wbuf);
+            base := self.waitingOut(slot);
+            self.ensureWbuf(slot, base + hl, base);
+            conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *conn.wbuf[base]);
             conn.outBuf = conn.wbuf;
-            conn.outSent = 0;
+            if base == 0 { conn.outSent = 0; }
             conn.outOwned = false;
             conn.closeAfter = !keep;
             conn.streaming = false;
@@ -5274,12 +5320,13 @@ WorkerServer :: struct {
         }
         hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, noBody, false);
         bodyLen : i64 = if headOnly or noBody then 0 else resp.body.len;
-        self.ensureWbuf(slot, hl + bodyLen);
-        w := respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, conn.wbuf);
+        base := self.waitingOut(slot);
+        self.ensureWbuf(slot, base + hl + bodyLen, base);
+        w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
         if bodyLen > 0 { c.memcpy(*conn.wbuf[w], resp.body.ptr, bodyLen); }
         conn.outBuf = conn.wbuf;
         conn.outLen = w + bodyLen;
-        conn.outSent = 0;
+        if base == 0 { conn.outSent = 0; }
         conn.outOwned = false;
         conn.closeAfter = !keep;
         conn.streaming = false;
@@ -5289,10 +5336,11 @@ WorkerServer :: struct {
     stageSwitch :: (self: *WorkerServer, slot: i64, resp: *Response) {
         c: *Conn = *self.conns[slot];
         date := self.dateNow();
-        self.ensureWbuf(slot, switchHeadLen(resp, date, self.srv.cfg.serverName));
-        c.outLen = switchHeadWrite(resp, date, self.srv.cfg.serverName, c.wbuf);
+        base := self.waitingOut(slot);
+        self.ensureWbuf(slot, base + switchHeadLen(resp, date, self.srv.cfg.serverName), base);
+        c.outLen = base + switchHeadWrite(resp, date, self.srv.cfg.serverName, *c.wbuf[base]);
         c.outBuf = c.wbuf;
-        c.outSent = 0;
+        if base == 0 { c.outSent = 0; }
         c.outOwned = false;
         c.closeAfter = false;
         c.streaming = false;
@@ -5544,6 +5592,14 @@ WorkerServer :: struct {
     writeMore :: (self: *WorkerServer, slot: i64, inServe: bool) {
         c: *Conn = *self.conns[slot];
         gen := c.gen;
+        // On a worker loop, a response with a pipelined request behind it
+        // waits in `wbuf` for the responses after it, up to
+        // `WBUF_RETAIN_CAP`: `serveBuffered` sends the burst at once.
+        if inServe and c.readLen > 0 and self.core != null and !c.outOwned and !c.closeAfter and c.switched == null and c.outLen < WBUF_RETAIN_CAP {
+            c.state = CONN_READING;
+            self.setDeadline(slot, self.srv.cfg.timeoutRequestMs);
+            return;
+        }
         while true {
             if c.recvRing and c.outSent < c.outLen and !c.outOwned and !(inServe and c.readLen > 0) {
                 self.sendRing(slot);
