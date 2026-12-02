@@ -583,11 +583,12 @@ pub fn errorChannelOf(self: *Lowering, ret_ty: TypeId) ?TypeId {
 }
 
 /// The return type a `Closure` or function-pointer slot calls through, seen
-/// past an optional wrapper, or null when `slot` is neither.
+/// past an optional wrapper, or null when `slot` is neither. An `@Init(T)` or
+/// an `@BuildBlock(P)` has the shape of a `Closure` but is no such slot.
 pub fn slotReturnType(self: *Lowering, slot: TypeId) ?TypeId {
     if (slot.isBuiltin()) return null;
     return switch (self.module.types.get(slot)) {
-        .closure => |c| c.ret,
+        .closure => |c| if (c.init_target == null and c.build_protocol == null) c.ret else null,
         .function => |f| f.ret,
         .optional => |o| slotReturnType(self, o.child),
         else => null,
