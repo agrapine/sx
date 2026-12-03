@@ -6939,7 +6939,12 @@ dependencies do not contribute tests). Composable flags:
 - `path.sx::pattern` — target a file and add a filter pattern
 - `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
 - `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
-- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`
+- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+
+On a terminal, `sx test` shows the compile as one transient `Compiling` line.
+Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
+`--progress-interval` seconds (default 30) until the compile completes. A
+compile that ends within the interval writes no such line.
 
 Assertion, allocation-stats, temporary-directory, golden-file, and formatting
 helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
