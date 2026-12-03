@@ -1375,3 +1375,132 @@ sigpipeOutlive :: scope {
         while i < 20 { pump(5); i += 1; }
     }
 }
+
+zcSends :: scope {
+    BODY :: 65536;
+    BIG :: 8388608;
+
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        n : i64 = if req.path == "/big" then BIG else BODY;
+        b : [*]u8 = context.allocator.allocBytes(n);
+        c.memset(b, 'z', n);
+        resp.body = string{ ptr = b, len = n };
+    }
+
+    liveSlot :: (sh: *http.WorkerServer) -> i64 {
+        i : i64 = 0;
+        while i < sh.slotHigh {
+            if sh.slotAt(i).state != 0 { return i; }
+            i += 1;
+        }
+        -1
+    }
+
+    wholeBody :: (resp: string) -> bool {
+        resp.len > BODY and resp[resp.len - 1] == 'z' and contains(resp, "Content-Length: 65536\r\n")
+    }
+
+    @test("a response of 64 KiB arrives whole, and on io_uring a connection whose zero-copy send the kernel copied sends with copies from then on") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route, 0);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the first response arrives whole");
+            pump(5);
+            sh := srv.shard;
+            live := liveSlot(sh);
+            try test.expect(live >= 0, "live conn slot");
+            // A send to a local socket is a copy in the kernel.
+            try test.expectEqual(sh.slotAt(live).has(.zcOff), sh.slotAt(live).has(.recvRing));
+            try test.expect(!sh.zcRefused, "a TCP socket takes a zero-copy send");
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the second response arrives whole");
+        }
+    }
+
+    @test("a client that closes during the zero-copy send of a large response frees its slot, and the server goes on") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route, 0);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            big := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(fd, big.ptr, big.len);
+            pump(30);
+            c.close(fd);
+            sh := srv.shard;
+            t := 0;
+            while t < 400 {
+                pump(5);
+                if srv.stats().activeConns == 0 and sh.drainingN == 0 { break; }
+                t += 1;
+            }
+            try test.expectEqual(srv.stats().activeConns, 0);
+            try test.expectEqual(sh.drainingN, 0);
+
+            fd2 := dialPort(srv.cfg.port);
+            try test.expect(fd2 >= 0, "dial again");
+            defer c.close(fd2);
+            try test.expect(wholeBody(roundtrip(fd2, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", rbuf, cap)), "the next connection gets its response");
+        }
+    }
+
+    @test("a zero-copy send that a Unix socket refuses goes again with a copy") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+            td := try test.tmpDir();
+            defer td.deinit();
+            sockPath := pathJoin(td.path, "zc.sock");
+            defer mem.free(context.allocator, sockPath);
+            srv := try http.Server.init(.{ unixPath = sockPath, maxConn = 4, requestCount = 10 }, route, 0);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            ua, uok := socket.addrUnix(sockPath);
+            try test.expect(uok, "addrUnix");
+            fd := socket.socket(socket.addrFamily(*ua), socket.SOCK_STREAM, 0);
+            try test.expect(fd >= 0, "socket");
+            defer c.close(fd);
+            try test.expect(socket.connectTo(fd, *ua) == 0 and socket.setNonblocking(fd), "dial the Unix socket");
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the response arrives whole");
+            pump(5);
+            sh := srv.shard;
+            live := liveSlot(sh);
+            try test.expect(live >= 0, "live conn slot");
+            try test.expectEqual(sh.zcRefused, sh.slotAt(live).has(.recvRing));
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the second response arrives whole");
+        }
+    }
+}

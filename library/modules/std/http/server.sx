@@ -343,6 +343,8 @@ private WBUF_RETAIN_CAP :: 65536;
 // shard, and the most buffers of each kind that a pool keeps.
 private WBUF_POOL_SIZE :: 4096;
 private BUF_POOL_MAX :: 256;
+// The fewest bytes of a ring send that goes as a SEND_ZC.
+private ZC_MIN :: 8192;
 
 // A buffer in a pool of a shard: its first 8 bytes link the next one.
 private PoolBuf :: struct {
@@ -434,6 +436,10 @@ private onConnSent :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connSent(op.done.(i64), res);
 }
 
+private onConnSentZc :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).connSentZc(op.done.(i64), res, flags);
+}
+
 private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).listenReady(res, flags);
 }
@@ -523,6 +529,15 @@ private ConnBits :: enum flags u64 {
     writeInFlight;
     // The cancel of the write watch is sent.
     writeCanceling;
+    // The write op is a SEND_ZC: `wop` and the bytes of the send stay with
+    // the kernel until its last completion.
+    zcSend;
+    // The first completion of the SEND_ZC failed: the connection closes at
+    // its last completion.
+    zcFault;
+    // The kernel copied the bytes of a SEND_ZC of the connection: its sends
+    // copy from here on.
+    zcOff;
     // The slot closed, and it is free once the last event of each op came.
     // A draining slot keeps its descriptor in `fd` where an event of an op
     // follows: it closes at that last event.
@@ -2161,6 +2176,8 @@ WorkerServer :: struct {
     ringSpare: ?*PoolBuf = null;
     ringSpareN: i64 = 0;
     ringAlloc: ?Allocator = null;
+    // The kernel refused a SEND_ZC of the shard: each ring send copies.
+    zcRefused: bool = false;
     gap1: [park.LINE]u8 = ---;
 
     // The current Date header value for a response serialized on the loop
@@ -2534,8 +2551,9 @@ WorkerServer :: struct {
         return true;
     }
 
-    // Queues the unsent bytes of the response of `slot` as one ring send.
-    // The buffer stays as it is until the completion.
+    // Queues the unsent bytes of the response of `slot` as one ring send:
+    // a SEND_ZC from `ZC_MIN` bytes. The buffer stays as it is until the
+    // last completion.
     sendRing :: (self: *WorkerServer, slot: i64) {
         c: *Conn = self.slotAt(slot);
         c.state = CONN_WRITING;
@@ -2544,6 +2562,16 @@ WorkerServer :: struct {
         c.wop.handler = onConnSent;
         inline if @host.os == .linux {
             data := string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
+            if data.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff) {
+                c.wop.handler = onConnSentZc;
+                if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop) {
+                    c.on(.zcSend);
+                    c.on(.writeInFlight);
+                    return;
+                }
+                self.zcRefused = true;
+                c.wop.handler = onConnSent;
+            }
             if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop) {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
@@ -2572,6 +2600,51 @@ WorkerServer :: struct {
         c.outSent += res.(i64);
         self.writeMore(slot, false);
         self.redriveAll();
+    }
+
+    // A completion of the SEND_ZC of the connection in `slot`. The first
+    // gives the count of bytes sent, and with IORING_CQE_F_MORE the second
+    // follows once the kernel holds the bytes no more. The write buffer
+    // and `wop` stay with the send until the last completion, and the
+    // response goes on from there.
+    connSentZc :: (self: *WorkerServer, slot: i64, res: i32, flags: u32) {
+        inline if @host.os == .linux {
+            c: *Conn = self.slotAt(slot);
+            live := c.state != CONN_FREE and c.has(.watching);
+            if evm.evented.ringNotif(flags) {
+                if evm.evented.zcCopied(res) { c.on(.zcOff); }
+            } else {
+                if res > 0 {
+                    if live {
+                        countAdd(*self.stBytesOut, res.(i64));
+                        c.outSent += res.(i64);
+                    }
+                } else if res == -posix.EOPNOTSUPP or res == -posix.EINVAL {
+                    // No byte went: the next ring send copies them.
+                    self.zcRefused = true;
+                } else {
+                    c.on(.zcFault);
+                }
+                if evm.evented.ringMore(flags) { return; }
+            }
+            fault := c.has(.zcFault);
+            c.off(.zcSend);
+            c.off(.zcFault);
+            c.off(.writeInFlight);
+            c.off(.writeCanceling);
+            if !live {
+                self.settleDrain(slot);
+                return;
+            }
+            if fault {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+                self.redriveAll();
+                return;
+            }
+            self.writeMore(slot, false);
+            self.redriveAll();
+        }
     }
 
     // A closed slot whose ops gave their last events goes back to the free
@@ -3589,6 +3662,7 @@ WorkerServer :: struct {
         c.readLen = 0;
         c.served = 0;
         c.off(.closeAfter);
+        c.off(.zcOff);
         self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
         // The accept counts before the read watch: the close of a slot whose
         // watch fails has its accept.
