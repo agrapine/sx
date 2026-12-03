@@ -4883,10 +4883,12 @@ fn boxedAs(self: *Lowering, av: Ref, dst: TypeId, span: ast.Span) Ref {
 }
 
 /// `@convert(T, v, alloc = context.allocator)` — the `impl Into(T) for S`
-/// conversion, funded from `alloc`. An interface or open-set target has no
-/// allocating conversion; a pair with no impl is a diagnostic.
+/// conversion, funded from `alloc` and run with `context.allocator` bound to
+/// it. The call's default fills `alloc`, so three arguments arrive. An
+/// interface or open-set target has no allocating conversion; a pair with no
+/// impl is a diagnostic.
 fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
-    if (c.args.len < 2 or c.args.len > 3) {
+    if (c.args.len != 3) {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{c.args.len});
         return self.poison(.unresolved);
     }
@@ -4908,19 +4910,16 @@ fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     }
     const val = self.lowerExpr(c.args[1]);
     const src_ty = self.builder.getRefType(val);
-    var alloc: ?Ref = null;
-    if (c.args.len == 3) {
-        const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator")) orelse {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "@convert's allocator needs the 'Allocator' interface in scope — @import \"modules/std.sx\"", .{});
-            return self.builder.constUndef(dst);
-        };
-        const saved_target = self.target_type;
-        self.target_type = alloc_ty;
-        const av = self.lowerExpr(c.args[2]);
-        self.target_type = saved_target;
-        const avt = self.builder.getRefType(av);
-        alloc = if (avt == alloc_ty) av else self.coerceOrErase(av, avt, alloc_ty, c.args[2]);
-    }
+    const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator")) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "@convert's allocator needs the 'Allocator' interface in scope — @import \"modules/std.sx\"", .{});
+        return self.builder.constUndef(dst);
+    };
+    const saved_target = self.target_type;
+    self.target_type = alloc_ty;
+    const av = self.lowerExpr(c.args[2]);
+    self.target_type = saved_target;
+    const avt = self.builder.getRefType(av);
+    const alloc = if (avt == alloc_ty) av else self.coerceOrErase(av, avt, alloc_ty, c.args[2]);
     if (self.lowerConvert(val, c.args[1], src_ty, dst, alloc)) |converted| return converted;
     if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "no 'impl Into({s}) for {s}'", .{ self.formatTypeName(dst), self.formatTypeName(src_ty) });
     return self.builder.constUndef(dst);
@@ -4955,7 +4954,7 @@ fn lowerCoerceIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
         }
         return self.builder.constUndef(dst);
     }
-    return self.lowerCoerce(val, c.args[1], src_ty, dst);
+    return self.lowerCoerce(val, src_ty, dst);
 }
 
 /// `@reinterpret(T, v)` reads `v`'s bytes as `T` without conversion, through

@@ -24,8 +24,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // Use the operand's *actual* lowered Ref type rather than reaching
     // back through inferExprType — the latter doesn't cover every
     // expression shape (notably lambdas), and a wrong src_ty here can
-    // route the cast through coerceToType (e.g. a bogus i64→ptr bitcast)
-    // and silently skip the user-space Into fallback.
+    // route the cast through coerceToType (e.g. a bogus i64→ptr bitcast).
     const src_ty = self.builder.getRefType(operand);
     const target_explicit = self.target_type != null;
     const dst_ty = self.target_type orelse .unresolved;
@@ -69,7 +68,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // PLANNING: the `xx`-head decision (conversions.zig). `.coerce` falls
-    // through to the built-in ladder + the user-`Into` fallback below.
+    // through to the built-in ladder below.
     switch (self.coercionResolver().classifyXX(src_ty, dst_ty)) {
         // A boxed value has three spelled readings; `xx` is none of them.
         .unbox_any => {
@@ -180,7 +179,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     if (!target_explicit) return self.coerceExplicit(operand, src_ty, dst_ty);
-    return self.lowerCoerce(operand, operand_node, src_ty, dst_ty);
+    return self.lowerCoerce(operand, src_ty, dst_ty);
 }
 
 fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
@@ -192,13 +191,11 @@ fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
     return self.builder.constUndef(dst_ty);
 }
 
-/// `@coerce(T, v)`, the ladder `xx` and `.(T)` enter: the compiler's
-/// conversions, then `@convert` funded from the context allocator when they
-/// make no progress. A pair neither rung takes is a diagnostic.
-pub fn lowerCoerce(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId) Ref {
+/// The compiler's conversion `xx` and `.(T)` enter after the classifier's
+/// special arms. A pair with no conversion is a diagnostic.
+pub fn lowerCoerce(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {
     if (self.coercionResolver().classify(src_ty, dst_ty) != .none)
         return self.coerceExplicit(operand, src_ty, dst_ty);
-    if (self.lowerConvert(operand, operand_node, src_ty, dst_ty, null)) |converted| return converted;
     _ = diagnoseUnmodeledCoercion(self, src_ty, dst_ty, .explicit);
     return self.builder.constUndef(dst_ty);
 }
@@ -308,13 +305,12 @@ fn isGlyphFreeImplicit(plan: @import("../conversions.zig").CoercionResolver.Coer
 pub fn tryPackImplMatch(
     self: *Lowering,
     operand: Ref,
-    operand_node: *const Node,
     src_ty: TypeId,
     dst_ty: TypeId,
     proto_name: []const u8,
     pack_key: []const u8,
     guard_key: u64,
-    alloc: ?Ref,
+    alloc: Ref,
 ) ?Ref {
     // PLANNING: select the matching pack impl + its `convert` (registry).
     const match = self.protocolResolver().matchPackImpl(src_ty, pack_key) orelse return null;
@@ -351,19 +347,13 @@ pub fn tryPackImplMatch(
     defer _ = self.convert_reentrancy.remove(guard_key);
 
     const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
-    const func = &self.module.functions.items[@intFromEnum(fid)];
-    const ret_ty = func.ret;
-    const params = func.params;
-    const final_args = intoConvertArgs(self, operand, operand_node, func, alloc) orelse return operand;
-    self.coerceCallArgs(final_args, params);
-    return self.builder.call(fid, final_args, ret_ty);
+    return callConvert(self, fid, operand, alloc);
 }
 
 /// `@convert(T, v, alloc)`: the `impl Into(T) for S` call, `convert`
-/// monomorphized for the pair and funded from `alloc` (the context allocator
-/// when null). Null when no impl exists; a visibility or duplicate fault is a
-/// diagnostic.
-pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId, alloc: ?Ref) ?Ref {
+/// monomorphized for the pair and funded from `alloc`. Null when no impl
+/// exists; a visibility or duplicate fault is a diagnostic.
+pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId, alloc: Ref) ?Ref {
     // Reentrancy guard — pack (src, dst) into a u64.
     const guard_key: u64 = (@as(u64, src_ty.index()) << 32) | @as(u64, dst_ty.index());
     if (self.convert_reentrancy.contains(guard_key)) {
@@ -372,7 +362,7 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
                 self.mangleTypeName(src_ty), self.mangleTypeName(dst_ty),
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
 
     // Build lookup key: "Into\x00<dst_mangled>\x00<src_mangled>".
@@ -400,7 +390,7 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
     const has_concrete = entries_opt != null and entries_opt.?.items.len > 0;
     if (!has_concrete) {
         // Concrete miss — try the pack map before emitting a diagnostic.
-        if (self.tryPackImplMatch(operand, operand_node, src_ty, dst_ty, proto_name, pack_key, guard_key, alloc)) |result| {
+        if (self.tryPackImplMatch(operand, src_ty, dst_ty, proto_name, pack_key, guard_key, alloc)) |result| {
             return result;
         }
         return null;
@@ -419,23 +409,23 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
             const saved = diags.current_source_file;
             diags.current_source_file = operand_node.source_file orelse self.current_source_file;
             defer diags.current_source_file = saved;
-            diags.addFmt(.err, operand_node.span, "no visible xx conversion from '{s}' to '{s}' — impl exists in another module but is not imported", .{
-                self.mangleTypeName(src_ty), self.mangleTypeName(dst_ty),
+            diags.addFmt(.err, operand_node.span, "@convert has no visible 'impl Into({s}) for {s}' — impl exists in another module but is not imported", .{
+                self.mangleTypeName(dst_ty), self.mangleTypeName(src_ty),
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
     if (visible_impls.items.len > 1) {
         if (self.diagnostics) |diags| {
             const saved = diags.current_source_file;
             diags.current_source_file = operand_node.source_file orelse self.current_source_file;
             defer diags.current_source_file = saved;
-            diags.addFmt(.err, operand_node.span, "duplicate xx conversion from '{s}' to '{s}': impls in {s} and {s}", .{
-                self.mangleTypeName(src_ty),            self.mangleTypeName(dst_ty),
+            diags.addFmt(.err, operand_node.span, "@convert has duplicate 'impl Into({s}) for {s}': impls in {s} and {s}", .{
+                self.mangleTypeName(dst_ty),            self.mangleTypeName(src_ty),
                 visible_impls.items[0].defining_module, visible_impls.items[1].defining_module,
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
     const entry = visible_impls.items[0];
 
@@ -463,34 +453,32 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
     defer _ = self.convert_reentrancy.remove(guard_key);
 
     const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
-    const func = &self.module.functions.items[@intFromEnum(fid)];
-    const ret_ty = func.ret;
-    const params = func.params;
-    const final_args = intoConvertArgs(self, operand, operand_node, func, alloc) orelse return operand;
-    self.coerceCallArgs(final_args, params);
-    return self.builder.call(fid, final_args, ret_ty);
+    return callConvert(self, fid, operand, alloc);
 }
 
-/// `convert(self, alloc)` — `alloc` or `context.allocator`.
-fn intoConvertArgs(self: *Lowering, operand: Ref, operand_node: *const Node, func: *const Function, alloc: ?Ref) ?[]Ref {
-    const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator"));
-    const alloc_ref = if (alloc) |r| r else self.ambientAllocator() orelse {
-        if (self.diagnostics) |d| {
-            d.addFmt(.err, operand_node.span, "this conversion funds from context.allocator — import std or write '@convert(T, v, <alloc>)'", .{});
-        }
-        return null;
-    };
-    var alloc_val = alloc_ref;
-    if (alloc_ty) |aty| {
-        const got = self.builder.getRefType(alloc_val);
-        if (!self.module.types.sameType(got, aty)) {
-            alloc_val = self.coerceOrErase(alloc_val, got, aty, operand_node);
-        }
-    }
-    const pair = self.alloc.alloc(Ref, 2) catch return null;
-    pair[0] = operand;
-    pair[1] = alloc_val;
-    return self.prependCtxIfNeeded(func, pair);
+/// `convert(v, alloc)`, called under a context whose `allocator` is `alloc`.
+/// A context with no `allocator` field passes on unchanged.
+fn callConvert(self: *Lowering, fid: inst_mod.FuncId, operand: Ref, alloc: Ref) Ref {
+    const saved_ctx_ref = self.current_ctx_ref;
+    defer self.current_ctx_ref = saved_ctx_ref;
+    if (contextWithAllocator(self, alloc)) |slot| self.current_ctx_ref = slot;
+    const func = &self.module.functions.items[@intFromEnum(fid)];
+    const pair = self.alloc.dupe(Ref, &.{ operand, alloc }) catch unreachable;
+    const args = self.prependCtxIfNeeded(func, pair);
+    self.coerceCallArgs(args, func.params);
+    return self.builder.call(fid, args, func.ret);
+}
+
+/// A copy of the current context with `allocator` set to `alloc`, or null
+/// when the context has no `allocator` field.
+fn contextWithAllocator(self: *Lowering, alloc: Ref) ?Ref {
+    if (!self.implicit_ctx_enabled or self.current_ctx_ref == Ref.none) return null;
+    const ctx_ty = self.module.types.findByName(self.module.types.internString("Context")) orelse return null;
+    const field = self.contextFieldByName("allocator") orelse return null;
+    const slot = self.builder.alloca(ctx_ty);
+    self.builder.store(slot, self.builder.load(self.current_ctx_ref, ctx_ty));
+    self.builder.store(self.builder.structGepTyped(slot, field.index, self.module.types.ptrTo(field.ty), ctx_ty), alloc);
+    return slot;
 }
 
 /// True for expression shapes that name an addressable storage location

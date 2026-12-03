@@ -1303,11 +1303,10 @@ largest :: (xs: []$T/Ord) -> T { … }          // bound: any T conforming to Or
 Into :: constraint(Target: Type) {
     convert :: (self: *Self, alloc: Allocator) -> Target;
 }
-// Dest-inferred `xx val` at a `T` slot, or `val.(T)`, falls through the
-// built-in conversion ladder to an `impl Into(T) for
-// Source` lookup; the compiler monomorphizes `convert` for the (Source, T)
-// pair and emits a direct call. `.(T)` funds from `context.allocator`;
-// `@convert(T, val, alloc)` names another.
+// `@convert(T, val, alloc = context.allocator)` is the one entry to an
+// `impl Into(T) for Source`: the compiler monomorphizes `convert` for the
+// (Source, T) pair and emits a direct call, with `context.allocator` bound to
+// `alloc` for the call. `xx` and `.(T)` never reach `Into`.
 ```
 
 **A constraint makes no value.** Every value spelling — a
@@ -3395,10 +3394,11 @@ An explicit `xx` in a comparison still takes its target from the OTHER operand:
 `t : <type of a> = xx b; a == t`. A comparison yields `bool`; the surrounding
 context is never the target of an operand.
 
-Only a modeled conversion converts, implicitly or through `.(T)`. When the
-explicit built-in ladder has no conversion, it tries the user `Into` / `@convert`
-implementation; if neither applies, the pair is a compile error
-(`no conversion from 'A' to 'B'`). Equal storage size grants no conversion.
+Only a modeled conversion converts, implicitly or through `.(T)`. A pair the
+built-in ladder does not convert is a compile error
+(`no conversion from 'A' to 'B'`), even when an `impl Into(B) for A` exists:
+`@convert` is the only call of that impl. Equal storage size grants no
+conversion.
 Dest-inferred `xx` is also an error when the value is already the slot type
 (`already 'i64'`) or an implicit conversion already applies
 (`already converts to '*void'`).
@@ -6136,7 +6136,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 - `@tag(v: $T)` — an enum value's tag: a typed enum's tag in its tag type; a boxed one as an `any` view typed by its tag type.
 - `@variant($E: Type, index: i64, payload: $P) -> E` — the `E` holding the variant `@typeInfo(E).enum.fields[index]` names, built as its construction `.name{payload}` builds it: the tag is the variant's value and `payload` converts to the variant's payload type. `index` is a compile-time integer, and a payload-free variant takes `{}` — so a variant chosen by reflection is built without spelling its name.
 - `variantIndex(av: any) -> ?i64` — the sequential ordinal of a boxed enum value's variant, null when its tag names none.
-- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`.
+- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`: `convert` runs with `context.allocator` bound to `alloc`. A context with no `allocator` field is not changed.
 - `@coerce($T: Type, v: $S) -> T` — the ladder `xx` and `.(T)` enter: `@as`, then `@convert` from the context allocator when the compiler's conversions make no progress.
 - `@reinterpret($T: Type, v: $S) -> T` — `v`'s bytes read as a `T`. No conversion runs on either side: the value's storage is the result, byte for byte. `T` is a type known at compile time, and the pairing is admitted when `@sizeOf(T)` equals `@sizeOf(S)` and that size is not zero — any other pair is a compile-time error naming both sizes. The evaluator reads the same bytes, so a `@run` call folds to the same value compiled code computes.
 - `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`. `p.(Q)` between interfaces is the handle build plus `@assert(<row present>, "re-erasure to 'Q' failed")` at the site.

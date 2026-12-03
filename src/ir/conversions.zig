@@ -19,13 +19,12 @@ const Lowering = lower.Lowering;
 ///   - `classify(src, dst)` — the built-in coercion ladder consumed by
 ///     `coerceToType` (the shared, recursive value-conversion path).
 ///   - `classifyXX(src, dst)` — the `xx`-operator head consumed by `lowerXX`
-///     (Any unbox, no-op, protocol erasure, protocol→pointer, else the ladder
-///     + the user-`Into` fallback).
+///     (Any unbox, no-op, protocol erasure, protocol→pointer, else the ladder).
 pub const CoercionResolver = struct {
     l: *Lowering,
 
     /// The built-in coercion the `coerceToType` ladder will emit for `src → dst`.
-    /// `.none` means no built-in applies; explicit conversion tries user `Into`.
+    /// `.none` means no built-in applies.
     pub const CoercionPlan = enum {
         no_op,
         unbox_any, // any → concrete
@@ -427,7 +426,7 @@ pub const CoercionResolver = struct {
     }
 
     /// The `xx`-operator head decision for `lowerXX`. `.coerce` defers to the
-    /// built-in ladder (`coerceToType` / `classify`) + the user-`Into` fallback.
+    /// built-in ladder (`coerceToType` / `classify`).
     /// Branch order mirrors `lowerXX` exactly.
     pub const XXPlan = enum {
         unbox_any, // src is Any → unbox (lowerXX adds the f32/f64 match dispatch)
@@ -439,7 +438,7 @@ pub const CoercionResolver = struct {
         protocol_to_pointer, // src is a protocol, dst is a pointer → recover ctx
         protocol_to_raw, // src is a protocol, dst is @Interface → build {ctx, typeId} field-wise
         protocol_to_any, // src is a protocol, dst is any → the {ctx, typeId} prefix view
-        coerce, // built-in ladder + user `Into` fallback
+        coerce, // built-in ladder
     };
 
     /// Is `dst_ty` the `@Interface` view — the declared contract struct
