@@ -145,7 +145,6 @@ Push (one frame each):
 
 - `raise EXPR` — at the raise site.
 - `try X` — on X's failure path, wherever that failure routes next.
-- a failing `@intCast` — at the cast.
 
 Clear (every absorbing site — the error stops here):
 
@@ -278,8 +277,8 @@ traces and DWARF can never disagree:
 
 **Producer (compile time)**
 
-1. `lower.zig` reaches a failure site — `lowerRaise`, `lowerTry`'s
-   propagation branch, or `lowerIntCastIntrinsic` — and
+1. `lower.zig` reaches a failure site — `lowerRaise` or `lowerTry`'s
+   propagation branch — and
    (when `tracesEnabled()`) emits the niladic `.trace_frame` op via
    `placeholderTraceFrame()`, whose result feeds a separate `sx_trace_push`
    call via `emitTracePush()`. Absorbing sites emit `emitTraceClear()` →
