@@ -1564,3 +1564,119 @@ vecBodies :: scope {
         }
     }
 }
+
+fiberJobBodies :: scope {
+    BODY :: 8192;
+
+    // Fills each block it frees with 0xEE before it gives the block back.
+    Scribble :: struct {
+        inner: Allocator;
+    }
+
+    impl Allocator for Scribble {
+        allocBytes :: (self: *Scribble, size: i64) -> *void {
+            raw := self.inner.allocBytes(size + 16);
+            if raw == null { return null; }
+            raw.(*i64).* = size;
+            b : [*]u8 = raw.([*]u8);
+            return (*b[16]).(*void);
+        }
+        deallocBytes :: (self: *Scribble, ptr: *void) {
+            if ptr == null { return; }
+            b : [*]u8 = ptr.([*]u8);
+            head : [*]u8 = *b[-16];
+            c.memset(b, 0xEE, head.(*void).(*i64).*);
+            self.inner.deallocBytes(head.(*void));
+        }
+    }
+
+    // `/park` parks its handler, so that a request behind it on its
+    // connection runs as a `FiberJob`.
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path == "/park" {
+            io.sleep(io.ms(20)) catch {};
+            resp.body = "parked";
+            return;
+        }
+        if req.path == "/made" {
+            b : [*]u8 = context.allocator.allocBytes(BODY);
+            c.memset(b, 'm', BODY);
+            resp.body = string{ ptr = b, len = BODY };
+            return;
+        }
+        resp.body = req.body;
+    }
+
+    // The body of the second response in `buf[0 .. total]`, once it is whole.
+    secondBody :: (buf: [*]u8, total: i64) -> ?string {
+        s := string{ ptr = buf, len = total };
+        at := 1;
+        while at + 9 <= s.len and s[at .. at + 9] != "HTTP/1.1 " { at += 1; }
+        while at + 4 <= s.len {
+            if s[at .. at + 4] == "\r\n\r\n" {
+                if total < at + 4 + BODY { return null; }
+                return string{ ptr = *buf[at + 4], len = BODY };
+            }
+            at += 1;
+        }
+        return null;
+    }
+
+    // Sends `text` on a new connection and gives the body of the second
+    // response.
+    pipeline :: (port: i64, text: string, buf: [*]u8, cap: i64) -> string {
+        fd := dialPort(port);
+        if fd < 0 { return ""; }
+        defer c.close(fd);
+        sendAll(fd, text);
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 {
+            pump(5);
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if b := secondBody(buf, total) { return b; }
+            tries += 1;
+        }
+        ""
+    }
+
+    allOf :: (body: string, ch: u8) -> bool {
+        if body.len != BODY { return false; }
+        for b in body { if b != ch { return false; } }
+        true
+    }
+
+    @test("a pipelined request that runs behind a parked handler sends a large body of its arena and of its request whole") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 2 * BODY + 4096;
+            buf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(buf);
+            scribble : Scribble = .{ inner = context.allocator };
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 100 };
+            srv : http.Server = ---;
+            push .{ allocator = scribble } {
+                srv = try http.Server.init(cfg, route, 0);
+            }
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            made := pipeline(srv.cfg.port, "GET /park HTTP/1.1\r\nHost: t\r\n\r\nGET /made HTTP/1.1\r\nHost: t\r\n\r\n", buf, cap);
+            try test.expect(allOf(made, 'm'), "the body of the arena arrives whole");
+
+            post : [*]u8 = context.allocator.allocBytes(BODY + 128);
+            defer context.allocator.deallocBytes(post);
+            head := "GET /park HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 8192\r\n\r\n";
+            c.memcpy(post, head.ptr, head.len);
+            c.memset(*post[head.len], 'e', BODY);
+            echoed := pipeline(srv.cfg.port, string{ ptr = post, len = head.len + BODY }, buf, cap);
+            try test.expect(allOf(echoed, 'e'), "the body of the request arrives whole");
+        }
+    }
+}
