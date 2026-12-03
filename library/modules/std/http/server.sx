@@ -234,10 +234,9 @@ Config :: struct {
     // `reusePort` on a core with more than one worker, each shard calls it
     // on its own worker, so calls can run at the same time, and `slot` is
     // an index in the slot table of that shard. `detail` is the
-    // HTTP status for PARSE_ERROR, otherwise an errno-ish code or 0. The
-    // signature mirrors the handler convention (fn-ptr + an opaque ctx word
-    // the user gives init via onEventCtx). The user formats however they
-    // want; the server never allocates for this.
+    // HTTP status for PARSE_ERROR, otherwise an errno-ish code or 0. `ctx`
+    // is `onEventCtx`. The user formats however they want; the server never
+    // allocates for this.
     onEvent: (ctx: usize, ev: EventKind, slot: i64, detail: i64) -> void = null;
     onEventCtx: usize = 0;
     // TLS: when set, every accepted connection is served over
@@ -1068,7 +1067,7 @@ private runFiberJob :: (job: *FiberJob) {
             job.req.bodyReadCtx = @reinterpret(usize, job);
         }
         isHead := asciiIeq(job.req.method, "head");
-        h(*job.req, *resp, srv.srv.ctx);
+        h(*job.req, *resp);
         conn: *Conn = srv.slotAt(job.slot);
         if conn.gen == job.gen { conn.ext?!.jobFiber = null; }
         // The connection of the request ended or faulted under its body:
@@ -1573,14 +1572,21 @@ private canonTarget :: (buf: [*]u8, req: *Request, pathOff: i64, pathStaticRoot:
     return true;
 }
 
+// The handler of each request of a server.
+Handler :: Closure(*Request, *Response) -> void;
+
+// A `Handler` that calls the callable that `p` points to.
+private borrowHandler :: (p: *$T) -> Handler {
+    return .{ fnPtr = @callPtr(T), env = p };
+}
+
 Server :: struct {
     cfg: Config;
     ownAlloc: Allocator;
-    // The handler's third argument is `ctx`, an opaque word the app
-    // gave init — typically a pointer to its own state (store handle,
-    // config), since the server owns the call site.
-    handler: (*Request, *Response, usize) -> void;
-    ctx: usize = 0;
+    handler: Handler;
+    // `init` boxed the state of the handler with `ownAlloc`, and `close`
+    // frees it. The env of any other handler is not the server's.
+    ownsHandlerEnv: bool = false;
     // Set by stop() (possibly from another thread) and observed by each
     // shard between its turns.
     stopping: atomic.Atomic(bool) = .{ value = false };
@@ -1624,7 +1630,12 @@ Server :: struct {
         return st;
     }
 
-    init :: (cfg: Config, handler: (*Request, *Response, usize) -> void, ctx: usize) -> (Server, !HttpErr) {
+    // `handler` is a `*Router`, a pointer to a nominal with
+    // `impl (*Request, *Response) -> void`, a pointer to a lambda, a
+    // function, a lambda or a `Handler`. A pointer is borrowed: its referent
+    // outlives the server. A lambda or a nominal value with state is copied
+    // into memory of `context.allocator`, which `close` frees.
+    init :: (cfg: Config, handler: $H) -> (Server, !HttpErr) {
         if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
             raise .Config;
         }
@@ -1658,7 +1669,15 @@ Server :: struct {
             raise .Memory;
         };
 
-        return Server{ cfg = cfg, ownAlloc = oa, handler = handler, ctx = ctx, shard = sh };
+        inline if H is closure {
+            return Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh };
+        } else if H is (*Request, *Response) -> void {
+            return Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh };
+        } else if H is pointer {
+            return Server{ cfg = cfg, ownAlloc = oa, handler = borrowHandler(handler), shard = sh };
+        } else {
+            return Server{ cfg = cfg, ownAlloc = oa, handler = mem.closure(handler, oa), ownsHandlerEnv = @sizeOf(H) > 0, shard = sh };
+        }
     }
 
     // Frees what init and the shards hold: the connections, buffers, slot
@@ -1686,6 +1705,10 @@ Server :: struct {
         self.shardN = 0;
         sh0.free(self.ownAlloc);
         self.shard = null;
+        if self.ownsHandlerEnv {
+            self.ownAlloc.deallocBytes(self.handler.env);
+            self.ownsHandlerEnv = false;
+        }
     }
 
     // ── graceful shutdown ────────────────────────────────────────────
@@ -3223,7 +3246,7 @@ WorkerServer :: struct {
         c.off(.readPending);
         maxBody := if self.srv.cfg.maxBody > 0 then self.srv.cfg.maxBody else self.srv.cfg.readBufCap;
         opts := H2ServeOpts{
-            handler = self.srv.handler, appCtx = self.srv.ctx,
+            handler = self.srv.handler,
             maxStreams = self.srv.cfg.h2MaxStreams,
             idleTimeoutMs = self.srv.cfg.h2IdleTimeoutMs,
             writeTimeoutMs = self.srv.cfg.h2WriteTimeoutMs,
@@ -5131,7 +5154,7 @@ WorkerServer :: struct {
         early := false;
         refused : ?Upgrade = null;
         push .{ allocator = *ra.arena } {
-            h(req, *resp, self.srv.ctx);
+            h(req, *resp);
             if !ir.detached {
                 w.inlineDetachFn = null;
                 w.inlineDetachCtx = null;
@@ -6645,7 +6668,7 @@ private TaskConn :: struct {
         sent := true;
         readFault : ?BodyFault = null;
         push .{ allocator = arena } {
-            h(*req, *resp, srv.ctx);
+            h(*req, *resp);
             if streamed {
                 if f := self.bodyFault {
                     if f != .Framing { readFault = f; }
@@ -6745,7 +6768,7 @@ private TaskConn :: struct {
         cfg := *srv.cfg;
         maxBody := if cfg.maxBody > 0 then cfg.maxBody else cfg.readBufCap;
         opts := H2ServeOpts{
-            handler = srv.handler, appCtx = srv.ctx,
+            handler = srv.handler,
             maxStreams = cfg.h2MaxStreams,
             idleTimeoutMs = cfg.h2IdleTimeoutMs,
             writeTimeoutMs = cfg.h2WriteTimeoutMs,

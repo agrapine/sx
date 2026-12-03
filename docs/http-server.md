@@ -10,18 +10,34 @@ web framework. See [SECURITY.md](../SECURITY.md) for the security posture.
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 
-handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+handler :: (req: *http.Request, resp: *http.Response) {
     if req.path == "/healthz" { resp.body = "ok"; return; }
     resp.status = 404; resp.body = "not found";
 }
 
 main :: () -> i32 {
-    s, e := http.Server.init(http.Config{ port = 8080 }, handler, 0);
+    s, e := http.Server.init(http.Config{ port = 8080 }, handler);
     if e { return 1; }
     s.run();          // serve until s.stop()
     s.close();
     return 0;
 }
+```
+
+The handler of `Server.init` is one of these:
+
+- A function or a lambda with no captures: `http.Server.init(cfg, handler)`.
+- A pointer to an `http.Router` (`*router`), to a struct with
+  `impl (*http.Request, *http.Response) -> void`, or to a lambda that
+  captures. The server borrows it: the referent must outlive the server.
+- A lambda that captures, or a struct value with that `impl`. `init` copies
+  it into memory of `context.allocator`, and `close` frees that copy.
+- An `http.Handler` (`Closure(*Request, *Response) -> void`). The server
+  does not free its env.
+
+```sx
+app : App = .{ … };
+srv, e := http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ app = *app } serve(app, req, resp));
 ```
 
 `Server.run()` serves until `Server.stop()` is requested, then drains and
@@ -67,7 +83,7 @@ ev : io.Evented = .{};
 ev.setup() catch { … };
 push .{ io = *ev } {
     cfg : http.Config = .{ port = 8080, reusePort = true, streamRequestBody = true };
-    srv, e := http.Server.init(cfg, handler, ctx);
+    srv, e := http.Server.init(cfg, handler);
     … srv.run(); srv.close();
 }
 ev.deinit();
@@ -412,7 +428,7 @@ a task of its own. A handler that returns off the fiber that drives the
 connection hands its response to that fiber, which writes the responses of
 the handlers that returned in one batch. The frames, HPACK and flow control
 are those of the client in `std/http/h2.sx`. The handler is the same
-`(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
+handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
 
@@ -420,7 +436,7 @@ A handler reads the body in parts and writes the response in parts while it
 runs:
 
 ```sx
-handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+handler :: (req: *http.Request, resp: *http.Response) {
     buf : [8192]u8 = ---;
     while true {
         n := req.read(buf[..]) catch { return; };   // parks until bytes come
@@ -658,7 +674,7 @@ main :: () -> i32 {
     };
     cfg : http.Config = .{ port = 443 };
     cfg.tls = xx @server;                       // null (the default) = plaintext
-    srv, e := http.Server.init(cfg, handler, 0);
+    srv, e := http.Server.init(cfg, handler);
     if e { return 1; }
     srv.run();
     server.deinit();
@@ -843,8 +859,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Supported (stable API):**
 
-- `Server.init` / `run` / `stop` / `close`; `Config`; the
-  `(*Request, *Response, usize)` handler convention.
+- `Server.init` / `run` / `stop` / `close`; `Config`; `http.Handler`
+  (`Closure(*Request, *Response) -> void`).
 - HTTP/1.1 request parsing with the hardening guards (smuggling, overflow,
   resource caps), keep-alive + pipelining, handlers on a worker loop and on a
   task of each connection.
