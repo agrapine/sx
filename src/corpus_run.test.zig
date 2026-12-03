@@ -1745,9 +1745,14 @@ fn parseArgs(args: []const [:0]const u8) !CliOpts {
         if (std.mem.eql(u8, arg, "--update-goldens")) {
             opts.mode = .update;
         } else if (std.mem.eql(u8, arg, "--name")) {
+            if (opts.name_filter != null) return error.DuplicateName;
             i += 1;
-            if (i >= args.len) return error.MissingNameValue;
+            if (i >= args.len or args[i].len == 0) return error.MissingNameValue;
             opts.name_filter = args[i];
+        } else if (std.mem.cutPrefix(u8, arg, "--name=")) |val| {
+            if (opts.name_filter != null) return error.DuplicateName;
+            if (val.len == 0) return error.MissingNameValue;
+            opts.name_filter = val;
         } else {
             return error.UnknownArg;
         }
@@ -1777,7 +1782,7 @@ pub fn main(init: std.process.Init) !u8 {
     return if (reportFailures("examples", sweep.ran, opts.mode, failures.items)) 0 else 1;
 }
 
-test "parseArgs: parses --update-goldens and --name and rejects unknown or incomplete flags" {
+test "parseArgs: parses --update-goldens and --name and rejects unknown, empty, incomplete, or duplicate flags" {
     const defaults = try parseArgs(&[_][:0]const u8{"corpus"});
     try std.testing.expectEqual(Mode.verify, defaults.mode);
     try std.testing.expect(defaults.name_filter == null);
@@ -1786,7 +1791,14 @@ test "parseArgs: parses --update-goldens and --name and rejects unknown or incom
     try std.testing.expectEqual(Mode.update, both.mode);
     try std.testing.expectEqualStrings("examples/a.sx,examples/b.sx", both.name_filter.?);
 
+    const inline_name = try parseArgs(&[_][:0]const u8{ "corpus", "--name=examples/a.sx" });
+    try std.testing.expectEqual(Mode.verify, inline_name.mode);
+    try std.testing.expectEqualStrings("examples/a.sx", inline_name.name_filter.?);
+
     try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name" }));
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name", "" }));
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name=" }));
+    try std.testing.expectError(error.DuplicateName, parseArgs(&[_][:0]const u8{ "corpus", "--name", "examples/a.sx", "--name=examples/b.sx" }));
     try std.testing.expectError(error.UnknownArg, parseArgs(&[_][:0]const u8{ "corpus", "--bogus" }));
 }
 

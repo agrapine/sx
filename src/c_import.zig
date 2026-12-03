@@ -149,6 +149,7 @@ pub const CachedHeader = struct {
     bytes: []const u8,
     quoted_includes: []const []const u8,
     canonical_path: []const u8,
+    canonical_owned: ?[:0]u8 = null,
 };
 
 pub const IncludeDepCache = struct {
@@ -165,6 +166,15 @@ pub const IncludeDepCache = struct {
     }
 
     pub fn deinit(self: *IncludeDepCache) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |hdr| {
+                self.allocator.free(hdr.bytes);
+                self.allocator.free(hdr.quoted_includes);
+                if (hdr.canonical_owned) |p| self.allocator.free(p);
+            }
+        }
         self.files.deinit();
     }
 
@@ -172,19 +182,33 @@ pub const IncludeDepCache = struct {
     /// directories followed by `..` resolve identically to Clang.
     pub fn load(self: *IncludeDepCache, raw_path: []const u8) !?CachedHeader {
         if (self.files.get(raw_path)) |cached| return cached;
+        const key = try self.allocator.dupe(u8, raw_path);
+        errdefer self.allocator.free(key);
+
         const bytes = std.Io.Dir.readFileAlloc(.cwd(), self.io, raw_path, self.allocator, .limited(64 * 1024 * 1024)) catch {
-            try self.files.put(raw_path, null);
+            try self.files.put(key, null);
             return null;
         };
-        var incs = std.ArrayList([]const u8).empty;
-        try scanQuotedIncludes(self.allocator, bytes, &incs);
-        const canonical = std.Io.Dir.realPathFileAlloc(.cwd(), self.io, raw_path, self.allocator) catch raw_path;
+        errdefer self.allocator.free(bytes);
+
+        const quoted_includes = blk: {
+            var incs = std.ArrayList([]const u8).empty;
+            errdefer incs.deinit(self.allocator);
+            try scanQuotedIncludes(self.allocator, bytes, &incs);
+            break :blk try incs.toOwnedSlice(self.allocator);
+        };
+        errdefer self.allocator.free(quoted_includes);
+
+        const canonical_owned: ?[:0]u8 = std.Io.Dir.realPathFileAlloc(.cwd(), self.io, raw_path, self.allocator) catch null;
+        errdefer if (canonical_owned) |p| self.allocator.free(p);
+
         const entry: CachedHeader = .{
             .bytes = bytes,
-            .quoted_includes = try incs.toOwnedSlice(self.allocator),
-            .canonical_path = canonical,
+            .quoted_includes = quoted_includes,
+            .canonical_path = if (canonical_owned) |p| p else key,
+            .canonical_owned = canonical_owned,
         };
-        try self.files.put(raw_path, entry);
+        try self.files.put(key, entry);
         return entry;
     }
 };
@@ -203,22 +227,38 @@ pub fn collectIncludeDepBytes(
     root_bytes: []const u8,
     include_dirs: []const []const u8,
 ) ![]const []const u8 {
-    const Pending = struct { path: []const u8, quoted_includes: []const []const u8 };
+    const Pending = struct {
+        path: []const u8,
+        owned_path: ?[]u8 = null,
+        quoted_includes: []const []const u8,
+    };
 
     var root_incs = std.ArrayList([]const u8).empty;
     defer root_incs.deinit(allocator);
     try scanQuotedIncludes(allocator, root_bytes, &root_incs);
 
     var dep_bytes = std.ArrayList([]const u8).empty;
+    errdefer dep_bytes.deinit(allocator);
+
+    const real_root_owned: ?[:0]u8 = std.Io.Dir.realPathFileAlloc(.cwd(), cache.io, root_path, allocator) catch null;
+    defer if (real_root_owned) |p| allocator.free(p);
+
+    var queue = std.ArrayList(Pending).empty;
+    defer {
+        for (queue.items) |item| {
+            if (item.owned_path) |p| allocator.free(p);
+        }
+        queue.deinit(allocator);
+    }
+
+    // `visited` borrows `real_root_owned` and `queue` paths, so it deinits first.
     var visited = std.StringHashMap(void).init(allocator);
     defer visited.deinit();
     try visited.put(root_path, {});
-    if (std.Io.Dir.realPathFileAlloc(.cwd(), cache.io, root_path, allocator)) |real_root| {
+    if (real_root_owned) |real_root| {
         try visited.put(real_root, {});
-    } else |_| {}
+    }
 
-    var queue = std.ArrayList(Pending).empty;
-    defer queue.deinit(allocator);
     try queue.append(allocator, .{ .path = root_path, .quoted_includes = root_incs.items });
 
     var idx: usize = 0;
@@ -240,13 +280,16 @@ pub fn collectIncludeDepBytes(
             while (dir_idx <= include_dirs.len) : (dir_idx += 1) {
                 const dir = if (dir_idx == 0) base else include_dirs[dir_idx - 1];
                 const cand = try std.fs.path.join(allocator, &.{ dir, inc });
+                var kept = false;
+                defer if (!kept) allocator.free(cand);
                 if (visited.contains(cand)) break;
                 const hdr = (try cache.load(cand)) orelse continue;
                 if (visited.contains(hdr.canonical_path)) break;
+                try queue.append(allocator, .{ .path = cand, .owned_path = cand, .quoted_includes = hdr.quoted_includes });
+                kept = true;
                 try visited.put(cand, {});
                 try visited.put(hdr.canonical_path, {});
                 try dep_bytes.append(allocator, hdr.bytes);
-                try queue.append(allocator, .{ .path = cand, .quoted_includes = hdr.quoted_includes });
                 break;
             }
         }
@@ -617,28 +660,45 @@ const CacheLock = struct {
     }
 };
 
-/// Subprocess worker for `sx __compile-c-object <cache_path> <cpu> <features> <src> [-- <clang_args...>]`.
+/// Subprocess worker for `sx __compile-c-object <cache_path> <src> [--cpu <cpu>] [--features <features>] [-- <clang_args...>]`.
 pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    if (args.len < 4) return error.InvalidArguments;
-    const clang_args: []const []const u8 = if (args.len == 4)
-        &.{}
-    else if (std.mem.eql(u8, args[4], "--"))
-        args[5..]
-    else
-        return error.InvalidArguments;
+    if (args.len < 2) return error.InvalidArguments;
+    const cache_path_arg = args[0];
+    const src_arg = args[1];
+    var cpu_arg: ?[]const u8 = null;
+    var features_arg: ?[]const u8 = null;
+    var clang_args: []const []const u8 = &.{};
 
-    if (std.fs.path.dirname(args[0])) |dir| {
+    var arg_i: usize = 2;
+    while (arg_i < args.len) : (arg_i += 1) {
+        if (std.mem.eql(u8, args[arg_i], "--")) {
+            clang_args = args[arg_i + 1 ..];
+            break;
+        } else if (std.mem.eql(u8, args[arg_i], "--cpu")) {
+            arg_i += 1;
+            if (arg_i >= args.len) return error.InvalidArguments;
+            cpu_arg = args[arg_i];
+        } else if (std.mem.eql(u8, args[arg_i], "--features")) {
+            arg_i += 1;
+            if (arg_i >= args.len) return error.InvalidArguments;
+            features_arg = args[arg_i];
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    if (std.fs.path.dirname(cache_path_arg)) |dir| {
         std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
     }
 
-    const cache_path = try allocator.dupeZ(u8, args[0]);
+    const cache_path = try allocator.dupeZ(u8, cache_path_arg);
     defer allocator.free(cache_path);
-    const cpu_z: ?[:0]u8 = if (args[1].len > 0) try allocator.dupeZ(u8, args[1]) else null;
-    defer if (cpu_z) |p| allocator.free(p);
-    const features_z: ?[:0]u8 = if (args[2].len > 0) try allocator.dupeZ(u8, args[2]) else null;
-    defer if (features_z) |p| allocator.free(p);
-    const src_z = try allocator.dupeZ(u8, args[3]);
+    const src_z = try allocator.dupeZ(u8, src_arg);
     defer allocator.free(src_z);
+    const cpu_z: ?[:0]u8 = if (cpu_arg) |cpu| try allocator.dupeZ(u8, cpu) else null;
+    defer if (cpu_z) |p| allocator.free(p);
+    const features_z: ?[:0]u8 = if (features_arg) |feat| try allocator.dupeZ(u8, feat) else null;
+    defer if (features_z) |p| allocator.free(p);
 
     var lock = CacheLock.acquire(allocator, cache_path);
     defer lock.release();
@@ -676,7 +736,7 @@ pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, args: []const 
     if (obj_buf == null) {
         if (err_msg) |e| {
             defer std.c.free(err_msg);
-            std.debug.print("clang compile error for '{s}': {s}\n", .{ args[3], std.mem.span(e) });
+            std.debug.print("clang compile error for '{s}': {s}\n", .{ src_arg, std.mem.span(e) });
         }
         return error.CompileError;
     }
@@ -834,7 +894,9 @@ pub fn compileCToObjects(
             var cached_obj: ?c.LLVMMemoryBufferRef = null;
             if (cache_ok) {
                 if (std.Io.Dir.readFileAlloc(.cwd(), io, src, allocator, .limited(64 * 1024 * 1024))) |src_bytes| {
+                    defer allocator.free(src_bytes);
                     const dep_bytes = collectIncludeDepBytes(allocator, &dep_cache, src, src_bytes, inc_dirs.items) catch &.{};
+                    defer if (dep_bytes.len > 0) allocator.free(dep_bytes);
                     const key = cSourceCacheKey(
                         src_bytes,
                         header_bytes.items,
@@ -881,7 +943,7 @@ pub fn compileCToObjects(
             const worker_count: usize = @min(cacheable_misses.items.len, max_workers);
             if (worker_count >= 2) {
                 const cpu_str = std.mem.span(target_config.getCpu());
-                const features_str = std.mem.span(target_config.getFeatures());
+                const features_opt: ?[]const u8 = if (target_config.features) |f| std.mem.span(f) else null;
                 // Build every child argv on the main thread: `sx.heap.allocator`
                 // serves one thread, so worker threads only spawn and wait via `io`.
                 const worker_argvs = try allocator.alloc([]const []const u8, cacheable_misses.items.len);
@@ -893,17 +955,37 @@ pub fn compileCToObjects(
                 for (cacheable_misses.items, 0..) |job_idx, m_idx| {
                     const job = jobs.items[job_idx];
                     const c_argc: usize = @intCast(job.args_len);
-                    const argv = try allocator.alloc([]const u8, 7 + c_argc);
-                    argv[0] = worker_exe;
-                    argv[1] = "__compile-c-object";
-                    argv[2] = job.cache_path.?;
-                    argv[3] = cpu_str;
-                    argv[4] = features_str;
-                    argv[5] = job.src;
-                    argv[6] = "--";
-                    for (0..c_argc) |k| {
-                        argv[7 + k] = std.mem.span(job.args_ptr[k]);
+                    const feat_len: usize = if (features_opt != null) 2 else 0;
+                    const clang_len: usize = if (c_argc > 0) 1 + c_argc else 0;
+                    const argv = try allocator.alloc([]const u8, 6 + feat_len + clang_len);
+                    var k: usize = 0;
+                    argv[k] = worker_exe;
+                    k += 1;
+                    argv[k] = "__compile-c-object";
+                    k += 1;
+                    argv[k] = job.cache_path.?;
+                    k += 1;
+                    argv[k] = job.src;
+                    k += 1;
+                    argv[k] = "--cpu";
+                    k += 1;
+                    argv[k] = cpu_str;
+                    k += 1;
+                    if (features_opt) |feat| {
+                        argv[k] = "--features";
+                        k += 1;
+                        argv[k] = feat;
+                        k += 1;
                     }
+                    if (c_argc > 0) {
+                        argv[k] = "--";
+                        k += 1;
+                        for (0..c_argc) |arg_i| {
+                            argv[k] = std.mem.span(job.args_ptr[arg_i]);
+                            k += 1;
+                        }
+                    }
+                    std.debug.assert(k == argv.len);
                     worker_argvs[m_idx] = argv;
                     built_argvs += 1;
                 }
@@ -1082,8 +1164,10 @@ pub fn compileCWithEmcc(
             var cache_path: ?[:0]const u8 = null;
             if (cache_ok) {
                 if (std.Io.Dir.readFileAlloc(.cwd(), io, src, allocator, .limited(64 * 1024 * 1024))) |src_bytes| {
+                    defer allocator.free(src_bytes);
                     if (emcc_version == null) emcc_version = emccVersionLine(allocator, io);
                     const dep_bytes = collectIncludeDepBytes(allocator, &dep_cache, src, src_bytes, inc_dirs.items) catch &.{};
+                    defer if (dep_bytes.len > 0) allocator.free(dep_bytes);
                     const key = cSourceCacheKey(
                         src_bytes,
                         header_bytes.items,

@@ -1285,11 +1285,17 @@ pub const Lowering = struct {
     scanned_namespaces: ast.DeclLists,
     /// How many namespace scans the running scan is inside.
     namespace_scan_depth: u32 = 0,
+    /// Canonical paths of enclosing namespace-owner sources currently being
+    /// scanned, refcounted per frame.
+    active_scan_sources: std.StringHashMap(u32),
+    /// True while scanning a namespace whose target module reaches an active
+    /// enclosing scan.
+    in_cyclic_namespace: bool = false,
     /// Declarations from nested namespace scans whose globals initialize once
     /// the outermost scan registers its own globals.
     namespace_globals: std.ArrayListUnmanaged(*const Node) = .empty,
-    /// Unresolved declarations from nested namespace scans retried once the
-    /// outermost scan finishes its own declarations.
+    /// Declarations from cyclic namespace scans finished once their enclosing
+    /// non-cyclic scan completes primary registration.
     deferred_namespace_decls: std.ArrayListUnmanaged(*const Node) = .empty,
     settled_namespaces: ast.DeclLists,
     settled_decls: std.AutoHashMap(*const Node, void),
@@ -2295,6 +2301,7 @@ pub const Lowering = struct {
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .held_decls = std.AutoHashMap(imports_mod.DeclId, []const u8).init(module.alloc),
             .scanned_namespaces = .init(module.alloc),
+            .active_scan_sources = std.StringHashMap(u32).init(module.alloc),
             .settled_namespaces = .init(module.alloc),
             .settled_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .layout_reserved_namespaces = .init(module.alloc),

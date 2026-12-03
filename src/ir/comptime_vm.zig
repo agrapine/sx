@@ -61,15 +61,25 @@ const OpTag = std.meta.Tag(inst_mod.Op);
 const TypeId = types.TypeId;
 const FuncId = inst_mod.FuncId;
 
-// The error return-trace buffer (sx_trace.c, linked into the compiler) — the same
-// one emit_llvm reads after a `@run` to render the comptime escape trace. A
-// comptime failable that raises emits `sx_trace_push(trace_frame())` as it unwinds;
-// the VM services those calls natively so the escape trace populates as it unwinds.
+// Error return-trace runtime (`sx_trace.c`, linked into the compiler). Each
+// `Evaluation` swaps in its own `SxTraceRing` while running and restores the
+// caller's ring on exit.
 extern fn sx_trace_push(frame: u64) void;
 extern fn sx_trace_clear() void;
 extern fn sx_trace_len() u32;
 extern fn sx_trace_truncated() u32;
 extern fn sx_trace_frame_at(i: u32) u64;
+extern fn sx_trace_swap(ring: ?*anyopaque) ?*anyopaque;
+
+pub const sx_trace_cap: u32 = 32;
+
+/// Layout must match `SxTraceRing` in `library/vendors/sx_trace_runtime/sx_trace.c`.
+pub const SxTraceRing = extern struct {
+    frames: [sx_trace_cap]u64 = @splat(0),
+    count: u32 = 0,
+    head: u32 = 0,
+    truncated: u32 = 0,
+};
 const Span = inst_mod.Span;
 
 /// A comptime memory address — a REAL host pointer (`@intFromPtr`), since the
@@ -267,6 +277,10 @@ pub const Evaluation = struct {
     /// evaluation hands the compiler its target ABI back until it resumes.
     target_pointer_size: u8,
     vm: Vm,
+    /// Dedicated return-trace ring active while this evaluation runs.
+    trace_ring: SxTraceRing = .{},
+    /// Active ring saved across park/resume cycles (`&e.trace_ring` initially).
+    active_trace_ring: ?*anyopaque = null,
     /// Storage for the explicit callback argument (the `@BuildOptions` address).
     extra_arg: [1]Reg = .{null_addr},
     future: std.Io.Future(Error!Reg),
@@ -294,12 +308,27 @@ pub const Evaluation = struct {
         return e.vm.reached_recovery;
     }
 
+    pub fn traceLen(e: *const Evaluation) u32 {
+        return e.trace_ring.count;
+    }
+
+    pub fn traceTruncated(e: *const Evaluation) bool {
+        return e.trace_ring.truncated != 0;
+    }
+
+    /// Frame `idx` in oldest-to-newest order over surviving frames, or null when out of range.
+    pub fn traceFrameAt(e: *const Evaluation, idx: u32) ?u64 {
+        if (idx >= e.trace_ring.count) return null;
+        const base: u32 = if (e.trace_ring.count == sx_trace_cap) e.trace_ring.head else 0;
+        return e.trace_ring.frames[(base + idx) % sx_trace_cap];
+    }
+
     /// Hand the awaited fact's answer to the parked evaluation and run it on.
     /// The resume lands AT the awaiting instruction, with every frame below it
     /// the one that parked — nothing before it runs a second time.
     pub fn resumeWith(e: *Evaluation, resolution: FactResolution) void {
         @constCast(&e.module.types).pointer_size = @sizeOf(usize);
-        e.vm.deliverFact(resolution);
+        e.deliver(resolution);
         e.pump();
     }
 
@@ -312,6 +341,22 @@ pub const Evaluation = struct {
         e.gpa.destroy(e);
     }
 
+    fn launch(e: *Evaluation, extra: []const Reg) void {
+        e.active_trace_ring = &e.trace_ring;
+        {
+            const prev_trace = sx_trace_swap(e.active_trace_ring);
+            defer e.active_trace_ring = sx_trace_swap(prev_trace);
+            e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, e.func_id, extra });
+        }
+        e.pump();
+    }
+
+    fn deliver(e: *Evaluation, resolution: FactResolution) void {
+        const prev_trace = sx_trace_swap(e.active_trace_ring);
+        defer e.active_trace_ring = sx_trace_swap(prev_trace);
+        e.vm.deliverFact(resolution);
+    }
+
     /// Run until the task finishes or its scheduler leaves a fact unanswered.
     /// Every nested frame lives on the task's stack, so a park suspends the
     /// complete chain and each loop turn resumes the same continuation.
@@ -319,7 +364,7 @@ pub const Evaluation = struct {
         while (e.vm.pending_fact) |request| {
             const scheduler = e.vm.fact_scheduler.?;
             switch (scheduler.resolve(scheduler.ctx, request)) {
-                .now => |resolution| e.vm.deliverFact(resolution),
+                .now => |resolution| e.deliver(resolution),
                 .later => {
                     e.restoreTargetWidth();
                     e.state = .{ .parked = request };
@@ -428,8 +473,7 @@ fn startEvaluation(
         };
         break :blk &e.extra_arg;
     } else &.{};
-    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, extra });
-    e.pump();
+    e.launch(extra);
     return e;
 }
 
@@ -478,8 +522,6 @@ pub fn runTestFunc(
     source_map: ?*const std.StringHashMap([:0]const u8),
     capture_output: *std.ArrayList(u8),
 ) *Evaluation {
-    sx_trace_clear();
-    defer sx_trace_clear();
     last_bail_reason = null;
     last_bail_was_bridge = false;
     const e = gpa.create(Evaluation) catch @panic("comptime VM: out of memory (test evaluation)");
@@ -504,8 +546,7 @@ pub fn runTestFunc(
         return e;
     }
     @constCast(&module.types).pointer_size = @sizeOf(usize);
-    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, &[_]Reg{} });
-    e.pump();
+    e.launch(&.{});
     return e;
 }
 
@@ -2563,6 +2604,13 @@ pub const Vm = struct {
         if (std.mem.eql(u8, name, "sx_trace_frame_at")) {
             const idx: u32 = if (args.len >= 1) @truncate(frame.get(args[0].index())) else 0;
             return @as(Reg, sx_trace_frame_at(idx));
+        }
+        if (std.mem.eql(u8, name, "sx_trace_swap")) {
+            const addr = if (args.len >= 1) frame.get(args[0].index()) else null_addr;
+            if (addr != null_addr) try self.touch(addr, @sizeOf(SxTraceRing), .write);
+            const ring: ?*anyopaque = if (addr == null_addr) null else @ptrFromInt(@as(usize, @intCast(addr)));
+            const prev = sx_trace_swap(ring);
+            return if (prev) |p| @intCast(@intFromPtr(p)) else null_addr;
         }
         if (self.capture_output) |cap| {
             if (std.mem.eql(u8, name, "write") and args.len >= 3) {

@@ -292,7 +292,7 @@ pub fn run(
     const cache_bin = try std.fmt.allocPrint(allocator, ".sx-cache/test-{x:0>16}", .{cache_key});
     var binary_cached = cache_ready and fileExists(io, cache_bin);
 
-    const comptime_info = try collectComptimeInfo(allocator, comp.resolved_root.?, discovered_files);
+    const comptime_info = try collectComptimeInfo(allocator, &comp, discovered_files);
     const has_comptime_stage = comptime_info.files.len > 0;
     var use_subset_comptime = binary_cached and has_comptime_stage and
         !comptime_info.disables_subset and
@@ -742,114 +742,129 @@ fn matchTargetFile(
     return null;
 }
 
-fn isContextReflectionIntrinsic(name: []const u8) bool {
-    return std.mem.eql(u8, name, "@sizeOf") or
-        std.mem.eql(u8, name, "@alignOf") or
-        std.mem.eql(u8, name, "@offsetOf") or
-        std.mem.eql(u8, name, "@fields") or
-        std.mem.eql(u8, name, "@typeInfo");
+fn canonicalModuleKey(comp: *const sx.core.Compilation, path: []const u8) []const u8 {
+    if (comp.module_cache.declarations.fileEnvironment(path)) |env| {
+        return comp.module_cache.declarations.environment(env).source;
+    }
+    return path;
 }
 
-fn nodeMentionsContext(node: *const sx.ast.Node) bool {
+fn isReachableFile(
+    comp: *const sx.core.Compilation,
+    reachable: *const std.StringHashMap(void),
+    path: []const u8,
+) bool {
+    return reachable.contains(path) or reachable.contains(canonicalModuleKey(comp, path));
+}
+
+fn enqueueReachableFile(
+    allocator: std.mem.Allocator,
+    comp: *const sx.core.Compilation,
+    reachable: *std.StringHashMap(void),
+    queue: *std.ArrayList([]const u8),
+    path: []const u8,
+) !void {
+    const canon = canonicalModuleKey(comp, path);
+    if (!reachable.contains(path)) {
+        try reachable.put(path, {});
+        try queue.append(allocator, path);
+    }
+    if (!std.mem.eql(u8, canon, path) and !reachable.contains(canon)) {
+        try reachable.put(canon, {});
+        try queue.append(allocator, canon);
+    }
+}
+
+fn namesContextType(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Context") or std.mem.endsWith(u8, name, ".Context");
+}
+
+fn isWholeProgramIntrinsic(name: []const u8) bool {
+    return std.mem.eql(u8, name, "@tests") or std.mem.eql(u8, name, "@rawFindType");
+}
+
+/// True when `node` references `@tests` or `@rawFindType`, or — when
+/// `check_context` is set because an excluded module declares `@context.extend`
+/// — mentions `Context` or uses bare `context` outside `field_access.object`.
+fn nodeDisablesSubset(node: *const sx.ast.Node, check_context: bool) bool {
     switch (node.data) {
-        .namespace_decl => return false,
-        .identifier => |id| if (std.mem.eql(u8, id.name, "Context") or std.mem.eql(u8, id.name, "context")) return true,
-        .type_expr => |te| if (std.mem.eql(u8, te.name, "Context") or std.mem.endsWith(u8, te.name, ".Context")) return true,
-        .field_access => |fa| if (std.mem.eql(u8, fa.field, "Context")) return true,
+        .namespace_decl, .scope_decl => return false,
+        .identifier => |id| {
+            if (isWholeProgramIntrinsic(id.name)) return true;
+            if (check_context and (std.mem.eql(u8, id.name, "Context") or std.mem.eql(u8, id.name, "context"))) return true;
+            return false;
+        },
+        .type_expr => |te| {
+            if (check_context and namesContextType(te.name)) return true;
+        },
+        .parameterized_type_expr => |pt| {
+            if (check_context and namesContextType(pt.name)) return true;
+        },
+        .struct_literal => |sl| {
+            if (check_context) {
+                if (sl.struct_name) |sn| if (namesContextType(sn)) return true;
+            }
+        },
+        .impl_block => |ib| {
+            if (check_context and namesContextType(ib.target_type)) return true;
+        },
+        .ufcs_alias => |ua| {
+            if (isWholeProgramIntrinsic(ua.target)) return true;
+            if (check_context and namesContextType(ua.target)) return true;
+            return false;
+        },
+        .field_access => |fa| {
+            if (isWholeProgramIntrinsic(fa.field)) return true;
+            if (check_context and std.mem.eql(u8, fa.field, "Context")) return true;
+            // `context.field` reads one field by name and does not observe Context layout or field lists.
+            if (fa.object.data == .identifier and std.mem.eql(u8, fa.object.data.identifier.name, "context")) {
+                return false;
+            }
+            return nodeDisablesSubset(fa.object, check_context);
+        },
         else => {},
     }
     return switch (node.data) {
-        .namespace_decl => false,
-        inline else => |payload| valueMentionsContext(@TypeOf(payload), payload),
+        .namespace_decl, .scope_decl, .identifier, .ufcs_alias, .field_access => false,
+        inline else => |payload| valueDisablesSubset(@TypeOf(payload), payload, check_context),
     };
 }
 
-fn valueMentionsContext(comptime T: type, value: T) bool {
+fn valueDisablesSubset(comptime T: type, value: T, check_context: bool) bool {
     if (comptime !sx.ast.holdsNode(T)) return false;
     return switch (@typeInfo(T)) {
         .pointer => |p| switch (p.size) {
-            .one => nodeMentionsContext(value),
+            .one => nodeDisablesSubset(value, check_context),
             .slice => blk: {
                 for (value) |elem| {
-                    if (valueMentionsContext(p.child, elem)) break :blk true;
+                    if (valueDisablesSubset(p.child, elem, check_context)) break :blk true;
                 }
                 break :blk false;
             },
             else => false,
         },
-        .optional => |o| if (value) |inner| valueMentionsContext(o.child, inner) else false,
+        .optional => |o| if (value) |inner| valueDisablesSubset(o.child, inner, check_context) else false,
         .@"struct" => |s| blk: {
             inline for (s.fields) |f| {
-                if (valueMentionsContext(f.type, @field(value, f.name))) break :blk true;
+                if (valueDisablesSubset(f.type, @field(value, f.name), check_context)) break :blk true;
             }
             break :blk false;
         },
         .@"union" => switch (value) {
-            inline else => |payload| valueMentionsContext(@TypeOf(payload), payload),
+            inline else => |payload| valueDisablesSubset(@TypeOf(payload), payload, check_context),
         },
         else => false,
     };
 }
 
-/// True when `node` reflects on whole-program state (`@tests` or `Context`
-/// layout/fields) that differs between a subset compilation and the full suite.
-fn nodeUsesWholeProgramReflection(node: *const sx.ast.Node) bool {
-    switch (node.data) {
-        .namespace_decl => return false,
-        .identifier => |id| if (std.mem.eql(u8, id.name, "@tests")) return true,
-        .call => |call| {
-            if (call.callee.data == .identifier) {
-                const name = call.callee.data.identifier.name;
-                if (std.mem.eql(u8, name, "@tests")) return true;
-                if (isContextReflectionIntrinsic(name)) {
-                    for (call.args) |arg| {
-                        if (nodeMentionsContext(arg)) return true;
-                    }
-                }
-            }
-        },
-        else => {},
-    }
-    return switch (node.data) {
-        .namespace_decl => false,
-        inline else => |payload| valueUsesWholeProgramReflection(@TypeOf(payload), payload),
-    };
-}
-
-fn valueUsesWholeProgramReflection(comptime T: type, value: T) bool {
-    if (comptime !sx.ast.holdsNode(T)) return false;
-    return switch (@typeInfo(T)) {
-        .pointer => |p| switch (p.size) {
-            .one => nodeUsesWholeProgramReflection(value),
-            .slice => blk: {
-                for (value) |elem| {
-                    if (valueUsesWholeProgramReflection(p.child, elem)) break :blk true;
-                }
-                break :blk false;
-            },
-            else => false,
-        },
-        .optional => |o| if (value) |inner| valueUsesWholeProgramReflection(o.child, inner) else false,
-        .@"struct" => |s| blk: {
-            inline for (s.fields) |f| {
-                if (valueUsesWholeProgramReflection(f.type, @field(value, f.name))) break :blk true;
-            }
-            break :blk false;
-        },
-        .@"union" => switch (value) {
-            inline else => |payload| valueUsesWholeProgramReflection(@TypeOf(payload), payload),
-        },
-        else => false,
-    };
-}
-
-/// Walks the resolved AST to find targeted files containing comptime/both
-/// `@test` declarations and detect whole-program reflection inside them.
+/// Finds targeted files containing comptime/both `@test` declarations and
+/// reports whether subset lowering is unsafe for their transitive closure.
 fn collectComptimeInfo(
     allocator: std.mem.Allocator,
-    root: *const sx.ast.Node,
+    comp: *sx.core.Compilation,
     target_files: []const []const u8,
 ) !ComptimeInfo {
+    const root = comp.resolved_root orelse return .{ .files = &.{}, .disables_subset = false };
     if (root.data != .root) return .{ .files = &.{}, .disables_subset = false };
 
     var target_map = std.StringHashMap([]const u8).init(allocator);
@@ -861,19 +876,22 @@ fn collectComptimeInfo(
 
     var comptime_set = std.StringHashMap(void).init(allocator);
     defer comptime_set.deinit();
+    var comptime_sources = std.StringHashMap(void).init(allocator);
+    defer comptime_sources.deinit();
     var comptime_files = std.ArrayList([]const u8).empty;
-    var disables_subset = false;
+    errdefer comptime_files.deinit(allocator);
 
     const Walker = struct {
         allocator: std.mem.Allocator,
+        comp: *const sx.core.Compilation,
         target_files: []const []const u8,
         target_map: *const std.StringHashMap([]const u8),
         resolved_cache: *std.StringHashMap(?[]const u8),
         comptime_set: *std.StringHashMap(void),
+        comptime_sources: *std.StringHashMap(void),
         comptime_files: *std.ArrayList([]const u8),
         decl_lists: sx.ast.DeclLists,
         seen_tests: std.AutoHashMap(*const sx.ast.Node, void),
-        disables_subset: *bool,
 
         fn walkDecls(self: *@This(), decls: []const *sx.ast.Node) std.mem.Allocator.Error!void {
             if (!self.decl_lists.enter(decls)) return;
@@ -910,9 +928,9 @@ fn collectComptimeInfo(
                         try self.comptime_set.put(target, {});
                         try self.comptime_files.append(self.allocator, target);
                     }
-                    if (!self.disables_subset.* and nodeUsesWholeProgramReflection(td.body)) {
-                        self.disables_subset.* = true;
-                    }
+                    try self.comptime_sources.put(target, {});
+                    try self.comptime_sources.put(file, {});
+                    try self.comptime_sources.put(canonicalModuleKey(self.comp, file), {});
                 },
                 else => {},
             }
@@ -921,95 +939,264 @@ fn collectComptimeInfo(
 
     var walker: Walker = .{
         .allocator = allocator,
+        .comp = comp,
         .target_files = target_files,
         .target_map = &target_map,
         .resolved_cache = &resolved_cache,
         .comptime_set = &comptime_set,
+        .comptime_sources = &comptime_sources,
         .comptime_files = &comptime_files,
         .decl_lists = .init(allocator),
         .seen_tests = .init(allocator),
-        .disables_subset = &disables_subset,
     };
     defer walker.decl_lists.deinit();
     defer walker.seen_tests.deinit();
     try walker.walkDecls(root.data.root.decls);
 
-    if (comptime_files.items.len > 0 and !disables_subset) {
-        const HelperScanner = struct {
-            allocator: std.mem.Allocator,
-            target_files: []const []const u8,
-            target_map: *const std.StringHashMap([]const u8),
-            resolved_cache: *std.StringHashMap(?[]const u8),
-            comptime_set: *const std.StringHashMap(void),
-            decl_lists: sx.ast.DeclLists,
-            found: bool = false,
+    if (comptime_files.items.len == 0) {
+        return .{ .files = &.{}, .disables_subset = false };
+    }
 
-            fn scanDecls(self: *@This(), decls: []const *sx.ast.Node) std.mem.Allocator.Error!void {
-                if (self.found or !self.decl_lists.enter(decls)) return;
-                for (decls) |decl| {
-                    if (self.found) return;
-                    try self.scanNode(decl);
-                }
+    // Transitive files compiled in the comptime subset: comptime targets, the
+    // subset root's implicit stdlib imports, import_graph edges, and
+    // branch-local @import targets inside module drivers.
+    var reachable = std.StringHashMap(void).init(allocator);
+    defer reachable.deinit();
+    var reachable_list = std.ArrayList([]const u8).empty;
+    defer reachable_list.deinit(allocator);
+
+    var src_it = comptime_sources.keyIterator();
+    while (src_it.next()) |path| {
+        try enqueueReachableFile(allocator, comp, &reachable, &reachable_list, path.*);
+    }
+    for ([_][]const u8{ "modules/std/test.sx", sx.imports.core_module }) |implicit_mod| {
+        if (comp.module_cache.paths.resolve(".", implicit_mod)) |resolved| {
+            if (resolved.kind == .file and comp.module_cache.modules.contains(resolved.path)) {
+                try enqueueReachableFile(allocator, comp, &reachable, &reachable_list, resolved.path);
             }
+        } else |_| {}
+    }
 
-            fn scanNode(self: *@This(), node: *const sx.ast.Node) std.mem.Allocator.Error!void {
+    const BranchImportFinder = struct {
+        allocator: std.mem.Allocator,
+        comp: *const sx.core.Compilation,
+        reachable: *std.StringHashMap(void),
+        queue: *std.ArrayList([]const u8),
+        decl_lists: sx.ast.DeclLists,
+
+        fn walkDecls(self: *@This(), decls: []const *sx.ast.Node) std.mem.Allocator.Error!void {
+            if (!self.decl_lists.enter(decls)) return;
+            for (decls) |decl| try self.walkNode(decl);
+        }
+
+        fn walkNode(self: *@This(), node: *const sx.ast.Node) std.mem.Allocator.Error!void {
+            switch (node.data) {
+                .namespace_decl => |ns| try enqueueReachableFile(self.allocator, self.comp, self.reachable, self.queue, ns.target_module_path),
+                .scope_decl => |sc| try self.walkDecls(sc.decls),
+                .block => |b| try self.walkDecls(b.stmts),
+                .if_expr => |ie| if (ie.is_comptime) {
+                    try self.walkNode(ie.then_branch);
+                    if (ie.else_branch) |eb| try self.walkNode(eb);
+                },
+                .match_expr => |me| if (me.is_comptime) {
+                    for (me.arms) |arm| try self.walkNode(arm.body);
+                },
+                .for_expr => |fe| if (fe.is_inline) {
+                    try self.walkNode(fe.body);
+                },
+                .import_decl => |imp| try enqueueReachableFile(self.allocator, self.comp, self.reachable, self.queue, imp.path),
+                .spread_decl => |sp| if (sp.source.data == .import_decl) {
+                    try enqueueReachableFile(self.allocator, self.comp, self.reachable, self.queue, sp.source.data.import_decl.path);
+                },
+                else => {},
+            }
+        }
+    };
+
+    var branch_finder: BranchImportFinder = .{
+        .allocator = allocator,
+        .comp = comp,
+        .reachable = &reachable,
+        .queue = &reachable_list,
+        .decl_lists = .init(allocator),
+    };
+    defer branch_finder.decl_lists.deinit();
+
+    var qi: usize = 0;
+    while (qi < reachable_list.items.len) : (qi += 1) {
+        const cur = reachable_list.items[qi];
+        if (comp.import_graph.get(cur)) |edges| {
+            var edge_it = edges.keyIterator();
+            while (edge_it.next()) |dep| {
+                try enqueueReachableFile(allocator, comp, &reachable, &reachable_list, dep.*);
+            }
+        }
+        if (comp.module_cache.modules.get(cur)) |mod| {
+            try branch_finder.walkDecls(mod.decls);
+        }
+    }
+
+    const ContextExtendFinder = struct {
+        comp: *const sx.core.Compilation,
+        reachable: *const std.StringHashMap(void),
+        decl_lists: sx.ast.DeclLists,
+        found: bool = false,
+
+        fn walkDecls(self: *@This(), decls: []const *sx.ast.Node) void {
+            if (self.found or !self.decl_lists.enter(decls)) return;
+            for (decls) |decl| {
                 if (self.found) return;
-                switch (node.data) {
-                    .namespace_decl => |ns| try self.scanDecls(ns.decls),
-                    .scope_decl => |sc| try self.scanDecls(sc.decls),
-                    .block => |b| try self.scanDecls(b.stmts),
-                    .if_expr => |ie| if (ie.is_comptime) {
-                        try self.scanNode(ie.then_branch);
-                        if (ie.else_branch) |eb| try self.scanNode(eb);
-                    },
-                    .match_expr => |me| if (me.is_comptime) {
-                        for (me.arms) |arm| try self.scanNode(arm.body);
-                    },
-                    .for_expr => |fe| if (fe.is_inline) {
-                        try self.scanNode(fe.body);
-                    },
-                    .fn_decl => |fd| {
-                        const file = node.source_file orelse return;
-                        const target = (try matchTargetFile(
-                            self.allocator,
-                            self.target_files,
-                            self.target_map,
-                            self.resolved_cache,
-                            file,
-                        )) orelse return;
-                        if (self.comptime_set.contains(target) and nodeUsesWholeProgramReflection(fd.body)) {
-                            self.found = true;
-                        }
-                    },
-                    .const_decl => |cd| {
-                        const file = node.source_file orelse return;
-                        const target = (try matchTargetFile(
-                            self.allocator,
-                            self.target_files,
-                            self.target_map,
-                            self.resolved_cache,
-                            file,
-                        )) orelse return;
-                        if (self.comptime_set.contains(target) and nodeUsesWholeProgramReflection(cd.value)) {
-                            self.found = true;
-                        }
-                    },
-                    else => {},
-                }
+                self.walkNode(decl);
             }
-        };
+        }
 
-        var scanner: HelperScanner = .{
-            .allocator = allocator,
-            .target_files = target_files,
-            .target_map = &target_map,
-            .resolved_cache = &resolved_cache,
-            .comptime_set = &comptime_set,
-            .decl_lists = .init(allocator),
-        };
-        defer scanner.decl_lists.deinit();
-        try scanner.scanDecls(root.data.root.decls);
-        if (scanner.found) disables_subset = true;
+        fn walkNode(self: *@This(), node: *const sx.ast.Node) void {
+            if (self.found) return;
+            switch (node.data) {
+                .namespace_decl => |ns| self.walkDecls(ns.decls),
+                .scope_decl => |sc| self.walkDecls(sc.decls),
+                .block => |b| self.walkDecls(b.stmts),
+                .if_expr => |ie| if (ie.is_comptime) {
+                    self.walkNode(ie.then_branch);
+                    if (ie.else_branch) |eb| self.walkNode(eb);
+                },
+                .match_expr => |me| if (me.is_comptime) {
+                    for (me.arms) |arm| self.walkNode(arm.body);
+                },
+                .for_expr => |fe| if (fe.is_inline) {
+                    self.walkNode(fe.body);
+                },
+                .import_decl => |imp| if (self.comp.module_cache.modules.get(imp.path)) |mod| {
+                    self.walkDecls(mod.decls);
+                },
+                .spread_decl => |sp| if (sp.source.data == .import_decl) {
+                    if (self.comp.module_cache.modules.get(sp.source.data.import_decl.path)) |mod| {
+                        self.walkDecls(mod.decls);
+                    }
+                },
+                .context_extend_decl => {
+                    const file = node.source_file orelse {
+                        self.found = true;
+                        return;
+                    };
+                    if (!isReachableFile(self.comp, self.reachable, file)) {
+                        self.found = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+
+    var ctx_finder: ContextExtendFinder = .{
+        .comp = comp,
+        .reachable = &reachable,
+        .decl_lists = .init(allocator),
+    };
+    defer ctx_finder.decl_lists.deinit();
+    ctx_finder.walkDecls(root.data.root.decls);
+
+    const ReachableScanner = struct {
+        comp: *const sx.core.Compilation,
+        comptime_sources: *const std.StringHashMap(void),
+        check_context: bool,
+        decl_lists: sx.ast.DeclLists,
+        found: bool = false,
+
+        fn scanDecls(self: *@This(), decls: []const *sx.ast.Node) void {
+            if (self.found or !self.decl_lists.enter(decls)) return;
+            for (decls) |decl| {
+                if (self.found) return;
+                self.scanNode(decl);
+            }
+        }
+
+        fn scanNode(self: *@This(), node: *const sx.ast.Node) void {
+            if (self.found) return;
+            switch (node.data) {
+                .namespace_decl => |ns| self.scanDecls(ns.decls),
+                .scope_decl => |sc| self.scanDecls(sc.decls),
+                .block => |b| self.scanDecls(b.stmts),
+                .if_expr => |ie| if (ie.is_comptime) {
+                    if (nodeDisablesSubset(ie.condition, self.check_context)) {
+                        self.found = true;
+                        return;
+                    }
+                    self.scanNode(ie.then_branch);
+                    if (ie.else_branch) |eb| self.scanNode(eb);
+                } else if (nodeDisablesSubset(node, self.check_context)) {
+                    self.found = true;
+                },
+                .match_expr => |me| if (me.is_comptime) {
+                    if (nodeDisablesSubset(me.subject, self.check_context)) {
+                        self.found = true;
+                        return;
+                    }
+                    for (me.arms) |arm| {
+                        if (arm.pattern) |pat| {
+                            if (nodeDisablesSubset(pat, self.check_context)) {
+                                self.found = true;
+                                return;
+                            }
+                        }
+                        self.scanNode(arm.body);
+                        if (self.found) return;
+                    }
+                } else if (nodeDisablesSubset(node, self.check_context)) {
+                    self.found = true;
+                },
+                .for_expr => |fe| if (fe.is_inline) {
+                    for (fe.iterables) |it| {
+                        if (nodeDisablesSubset(it.expr, self.check_context)) {
+                            self.found = true;
+                            return;
+                        }
+                        if (it.range_end) |re| {
+                            if (nodeDisablesSubset(re, self.check_context)) {
+                                self.found = true;
+                                return;
+                            }
+                        }
+                    }
+                    self.scanNode(fe.body);
+                } else if (nodeDisablesSubset(node, self.check_context)) {
+                    self.found = true;
+                },
+                .test_decl => |td| {
+                    // Only tests in comptime target files are lowered in the subset.
+                    const file = node.source_file orelse return;
+                    if (!self.comptime_sources.contains(file) and
+                        !self.comptime_sources.contains(canonicalModuleKey(self.comp, file))) return;
+                    if (nodeDisablesSubset(td.body, self.check_context)) {
+                        self.found = true;
+                    }
+                },
+                .import_decl => {},
+                .spread_decl => |sp| {
+                    if (sp.source.data != .import_decl and sp.source.data != .c_import_decl) {
+                        if (nodeDisablesSubset(sp.source, self.check_context)) self.found = true;
+                    }
+                },
+                else => {
+                    if (nodeDisablesSubset(node, self.check_context)) {
+                        self.found = true;
+                    }
+                },
+            }
+        }
+    };
+
+    var scanner: ReachableScanner = .{
+        .comp = comp,
+        .comptime_sources = &comptime_sources,
+        .check_context = ctx_finder.found,
+        .decl_lists = .init(allocator),
+    };
+    defer scanner.decl_lists.deinit();
+    for (reachable_list.items) |path| {
+        const mod = comp.module_cache.modules.get(path) orelse continue;
+        scanner.scanDecls(mod.decls);
+        if (scanner.found) break;
     }
 
     const lessThan = struct {
@@ -1021,7 +1208,7 @@ fn collectComptimeInfo(
 
     return .{
         .files = try comptime_files.toOwnedSlice(allocator),
-        .disables_subset = disables_subset,
+        .disables_subset = scanner.found,
     };
 }
 
@@ -1176,23 +1363,21 @@ fn listCachedBinaryTests(
     allocator: std.mem.Allocator,
     io: std.Io,
     bin_path: []const u8,
-    opts: ?*const TestOpts,
+    opts: *const TestOpts,
 ) !?[]const CachedTestRecord {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, bin_path);
     try argv.append(allocator, "--list-records");
-    if (opts) |o| {
-        for (o.filters.items) |f| {
-            try argv.append(allocator, "--filter");
-            try argv.append(allocator, f);
-        }
-        for (o.excludes.items) |e| {
-            try argv.append(allocator, "--exclude");
-            try argv.append(allocator, e);
-        }
-        if (o.exact) try argv.append(allocator, "--exact");
+    for (opts.filters.items) |f| {
+        try argv.append(allocator, "--filter");
+        try argv.append(allocator, f);
     }
+    for (opts.excludes.items) |e| {
+        try argv.append(allocator, "--exclude");
+        try argv.append(allocator, e);
+    }
+    if (opts.exact) try argv.append(allocator, "--exact");
     const r = std.process.run(allocator, io, .{ .argv = argv.items }) catch return null;
     defer allocator.free(r.stderr);
     if (r.term != .exited or r.term.exited != 0) {

@@ -530,6 +530,7 @@ pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLV
     const program = try loadJIT(obj_buf, c_objects, priority_dylibs);
 
     // Reset host TLS runtime slots before executing JIT code; compilation shares this thread.
+    _ = sx_trace_swap(null);
     sx_trace_clear();
     sx_fiber_set_worker(null);
     sx_jni_env_tl_set(null);
@@ -664,6 +665,7 @@ fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBuffer
 }
 
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+extern fn sx_trace_swap(ring: ?*anyopaque) ?*anyopaque;
 extern fn sx_trace_clear() void;
 extern fn sx_fiber_set_worker(w: ?*anyopaque) void;
 extern fn sx_jni_env_tl_set(env: ?*anyopaque) void;

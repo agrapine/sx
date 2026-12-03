@@ -36,14 +36,6 @@ const Value = @import("comptime_value.zig").Value;
 const comptime_vm = @import("comptime_vm.zig");
 const reachability = @import("reachability.zig");
 
-// The vendored error-trace ring buffer (library/vendors/sx_trace_runtime/sx_trace.c)
-// is linked into the compiler. Comptime `@run` evaluation pushes frames to it via
-// extern `sx_trace_push` calls; after a `@run` we read it here to render the
-// return trace for an escaping comptime error.
-extern fn sx_trace_len() u32;
-extern fn sx_trace_frame_at(i: u32) u64;
-extern fn sx_trace_clear() void;
-
 fn isIdentByte(b: u8) bool {
     return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_';
 }
@@ -1159,8 +1151,7 @@ pub const LLVMEmitter = struct {
     /// return null. On success, return the value part (error channel stripped):
     /// `void_val` for a pure failable, the lone value for `(T, !)`, the
     /// value-tuple for multi-value.
-    pub fn checkComptimeFailable(self: *LLVMEmitter, result: Value, fail_ty: TypeId, label: []const u8) ?Value {
-        defer sx_trace_clear();
+    pub fn checkComptimeFailable(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, result: Value, fail_ty: TypeId, label: []const u8) ?Value {
         const channel = self.comptimeErrChannel(fail_ty) orelse return result;
         var tag: u32 = 0;
         var success: Value = .void_val;
@@ -1180,7 +1171,7 @@ pub const LLVMEmitter = struct {
         if (tag == 0) {
             return success;
         }
-        self.reportComptimeEscape(label, tag);
+        self.reportComptimeEscape(evaluation, label, tag);
         self.comptime_failed = true;
         return null;
     }
@@ -1196,16 +1187,19 @@ pub const LLVMEmitter = struct {
     }
 
     /// Print the locked comptime-escape diagnostic: the raised tag name, the
-    /// resolved return trace from the thread-local buffer, and a help line.
-    fn reportComptimeEscape(self: *LLVMEmitter, label: []const u8, tag: u32) void {
+    /// resolved return trace from the evaluation's ring, and a help line.
+    fn reportComptimeEscape(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, label: []const u8, tag: u32) void {
         const tname = self.ir_mod.types.tags.getName(tag);
         std.debug.print("error: comptime `@run` ({s}) raised an unhandled error: {s}\n", .{ label, tname });
-        const n = sx_trace_len();
+        const n = evaluation.traceLen();
         if (n > 0) {
             std.debug.print("error return trace (most recent call last):\n", .{});
+            if (evaluation.traceTruncated()) {
+                std.debug.print("  ... older frames omitted (buffer full)\n", .{});
+            }
             var i: u32 = 0;
             while (i < n) : (i += 1) {
-                const packed_frame = sx_trace_frame_at(i);
+                const packed_frame = evaluation.traceFrameAt(i) orelse continue;
                 const fid: u32 = @intCast(packed_frame >> 32);
                 const offset: u32 = @truncate(packed_frame);
                 if (fid >= self.ir_mod.functions.items.len) continue;
@@ -1258,8 +1252,6 @@ pub const LLVMEmitter = struct {
             if (!std.mem.startsWith(u8, fname, "__run")) continue;
 
             const func_id = ir_inst.FuncId.fromIndex(@intCast(i));
-            sx_trace_clear();
-            defer sx_trace_clear();
             // The comptime VM is the SOLE evaluator. A `@run` side-effect writes
             // its `print` output directly to fd 1 via host-FFI. A bail is a
             // build-gating error naming the reason.
@@ -1272,7 +1264,7 @@ pub const LLVMEmitter = struct {
             };
             // A bare failable `@run f();` whose error escapes → diagnostic + halt.
             if (self.comptimeErrChannel(func.ret) != null) {
-                _ = self.checkComptimeFailable(result, func.ret, "top-level statement");
+                _ = self.checkComptimeFailable(evaluation, result, func.ret, "top-level statement");
             }
         }
     }
@@ -1387,8 +1379,6 @@ pub const LLVMEmitter = struct {
     fn evalComptimeGlobal(self: *LLVMEmitter, global_name: StringId, func_id: FuncId) ?Value {
         // The comptime VM is the SOLE evaluator. A bail is ALWAYS a
         // build-gating error naming the reason.
-        sx_trace_clear();
-        defer sx_trace_clear();
         const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, self.build_config, self.import_sources, null, .{});
         defer evaluation.destroy();
         const gname = self.ir_mod.types.getString(global_name);
@@ -1402,7 +1392,7 @@ pub const LLVMEmitter = struct {
         // is the value.
         const cf_ret = self.ir_mod.getFunction(func_id).ret;
         if (self.comptimeErrChannel(cf_ret) == null) return result;
-        return self.checkComptimeFailable(result, cf_ret, gname);
+        return self.checkComptimeFailable(evaluation, result, cf_ret, gname);
     }
 
     fn markConstGlobalRefs(self: *LLVMEmitter, cv: ir_inst.ConstantValue, used: *std.AutoHashMap(u32, void), pending: *std.ArrayList(u32)) void {

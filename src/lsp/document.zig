@@ -176,14 +176,14 @@ pub const DocumentStore = struct {
         return !std.mem.eql(u8, rel, "..") and !std.mem.startsWith(u8, rel, "../");
     }
 
-    /// Evicts every loaded document outside `keep_prefix`.
-    pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: []const u8) void {
+    /// Evicts every loaded document outside `keep_prefix`, or all documents when null.
+    pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: ?[]const u8) void {
         var keep_buffer = std.heap.stackFallback(key_capacity, self.backing);
         const keep_alloc = keep_buffer.get();
-        const keep_canon: ?[]const u8 = if (keep_prefix.len == 0)
-            null
+        const keep_canon: ?[]const u8 = if (keep_prefix) |prefix|
+            sx.imports.canonicalizePath(keep_alloc, prefix) catch return
         else
-            sx.imports.canonicalizePath(keep_alloc, keep_prefix) catch null;
+            null;
         defer if (keep_canon) |prefix| keep_alloc.free(prefix);
 
         var it = self.by_path.iterator();
@@ -239,30 +239,6 @@ pub const DocumentStore = struct {
         };
         defer self.backing.free(bytes);
         return self.createDocument(key, bytes, -1);
-    }
-
-    /// Try to list .sx files in a directory. Returns null if path is not a directory.
-    pub fn listDirectoryFiles(self: *DocumentStore, dir_path: []const u8) ?[]const []const u8 {
-        const dir = std.Io.Dir.openDir(.cwd(), self.io, dir_path, .{ .iterate = true }) catch return null;
-        defer dir.close(self.io);
-
-        var file_paths = std.ArrayList([]const u8).empty;
-        var it = dir.iterate();
-        while (it.next(self.io) catch null) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".sx")) continue;
-            const full_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
-            file_paths.append(self.allocator, full_path) catch continue;
-        }
-
-        // Sort for deterministic order
-        std.mem.sort([]const u8, file_paths.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-
-        return file_paths.toOwnedSlice(self.allocator) catch null;
     }
 
     /// Recursively load and analyse every `.sx` file under the workspace root so

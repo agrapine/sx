@@ -1785,27 +1785,30 @@ test "scope enumeration resolves spread conflicts privacy cycles and pinned alia
     }
 }
 
-test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefixes" {
+test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefixes and evicts all on null" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
 
     var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
     defer store.deinit();
 
     const abs_inside = try std.fs.path.join(alloc, &.{ cwd, "keep", "b.sx" });
+    const reenter = try std.fmt.allocPrint(alloc, "../{s}/keep/reenter.sx", .{std.fs.path.basename(cwd)});
     _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
     _ = try store.openOrUpdate(abs_inside, "b :: 2;", 1);
+    _ = try store.openOrUpdate(reenter, "r :: 1;", 1);
     _ = try store.openOrUpdate("keep_other/c.sx", "c :: 3;", 1);
     _ = try store.openOrUpdate("outside.sx", "d :: 4;", 1);
     store.evictExceptPrefix("keep");
     try std.testing.expect(store.get("keep/a.sx") != null);
     try std.testing.expect(store.get(abs_inside) != null);
+    try std.testing.expect(store.get(reenter) != null);
     try std.testing.expect(store.get("keep_other/c.sx") == null);
     try std.testing.expect(store.get("outside.sx") == null);
 
-    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
     const abs_outside = try std.fs.path.join(alloc, &.{ parent, "evict-outside", "x.sx" });
     _ = try store.openOrUpdate("local.sx", "x :: 1;", 1);
     _ = try store.openOrUpdate("..dots.sx", "y :: 2;", 1);
@@ -1815,6 +1818,7 @@ test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefi
     try std.testing.expect(store.get("local.sx") != null);
     try std.testing.expect(store.get("..dots.sx") != null);
     try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get(reenter) != null);
     try std.testing.expect(store.get("../outside.sx") == null);
     try std.testing.expect(store.get(abs_outside) == null);
 
@@ -1844,6 +1848,27 @@ test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefi
         try std.testing.expect(store.get("../sibling/rel.sx") != null);
         try std.testing.expect(store.get("../../outside.sx") == null);
     }
+
+    store.evictExceptPrefix(null);
+    try std.testing.expectEqual(@as(u32, 0), store.by_path.count());
+}
+
+test "evictExceptPrefix keeps loaded documents when prefix canonicalization fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, failing.allocator());
+    defer store.deinit();
+
+    _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate("outside.sx", "b :: 2;", 1);
+
+    const oversize = try std.testing.allocator.alloc(u8, 4 * std.Io.Dir.max_path_bytes + 64);
+    defer std.testing.allocator.free(oversize);
+    @memset(oversize, 'a');
+
+    failing.fail_index = failing.alloc_index;
+    store.evictExceptPrefix(oversize);
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get("outside.sx") != null);
 }
 
 test "evicting a C-importing module leaves its namespace target path intact for importers" {

@@ -177,8 +177,7 @@ test "bench/report.sx rejects missing shapes, invalid cores, missing keys, and c
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var dirbuf: [4096]u8 = undefined;
-    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     const bin = try std.fs.path.join(a, &.{ dir, "report" });
     try buildReport(a, io, repo_root, bin);
 

@@ -235,9 +235,9 @@ fn absoluteFrom(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8)
     return lexicalNormalize(allocator, joined);
 }
 
-/// `relativePath` over the segments alone: null when `dir` keeps a `..`
-/// segment past the prefix the two share, which only the names of the
-/// directories above could climb back.
+/// `relativePath` over the segments alone: null when `dir` or `path` keeps a
+/// `..` segment past the prefix the two share, which only the working
+/// directory can resolve.
 fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
     var dir_it = std.mem.tokenizeScalar(u8, dir, '/');
     var path_it = std.mem.tokenizeScalar(u8, path, '/');
@@ -256,6 +256,7 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
         hops += 1;
     }
     const tail = std.mem.trimStart(u8, rest orelse path[path_it.index..], "/");
+    if (std.mem.eql(u8, tail, "..") or std.mem.startsWith(u8, tail, "../")) return null;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (0..hops) |_| try out.appendSlice(allocator, "../");
