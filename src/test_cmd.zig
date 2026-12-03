@@ -139,7 +139,7 @@ pub fn run(
                 std.debug.print("error: --target requires a value\n", .{});
                 return error.CompileError;
             }
-            target_config.triple = (try sx.target.expandTargetTriple(allocator, raw_args[i])).ptr;
+            try sx.target.setTarget(&target_config, allocator, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--cpu")) {
             i += 1;
             if (i >= raw_args.len) {

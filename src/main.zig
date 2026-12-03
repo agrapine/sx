@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("error: --target requires a value\n", .{});
                 std.process.exit(1);
             }
-            target_config.triple = (try sx.target.expandTargetTriple(allocator, args[i])).ptr;
+            try sx.target.setTarget(&target_config, allocator, args[i]);
         } else if (std.mem.eql(u8, arg, "--cpu")) {
             i += 1;
             if (i >= args.len) {
@@ -507,7 +507,7 @@ fn printUsage() void {
         \\  lsp    Start language server (LSP)
         \\
         \\Options:
-        \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim (default: host)
+        \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim, aarch64-none, aarch64-sox (default: host)
         \\  --cpu <name>        LLVM CPU name, or native for the host CPU (default: apple-m1 on
         \\                      macOS aarch64, generic on other targets)
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3

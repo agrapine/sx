@@ -3893,7 +3893,8 @@ pub const LLVMEmitter = struct {
     /// (success — exit code truncated to u8 downstream); else resolve the
     /// member's `Owner.Member` spelling, hand it + the tag to
     /// `sx_trace_report_unhandled` (prints the header + return trace to stderr),
-    /// and `ret i32 1`.
+    /// and `ret i32 1`. A bare-metal target (`.none`, `.sox`) has no trace
+    /// runtime: its error branch is `ret i32 1` alone.
     pub fn emitFailableMainRet(self: *LLVMEmitter, value: ?c.LLVMValueRef, tag_val: c.LLVMValueRef, tag_ty: TypeId) void {
         const llvm_func = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(self.builder));
         const tag_i32 = self.coerceArg(self.channelTag(tag_val, tag_ty), self.cached_i32);
@@ -3910,6 +3911,10 @@ pub const LLVMEmitter = struct {
 
         // Error: resolve the member spelling, report to stderr, exit 1.
         c.LLVMPositionBuilderAtEnd(self.builder, err_bb);
+        if (self.target_config.isNone() or self.target_config.isSox()) {
+            _ = c.LLVMBuildRet(self.builder, c.LLVMConstInt(self.cached_i32, 1, 0));
+            return;
+        }
         const global = self.reflection().getOrBuildTagQualifiedNameArray();
         const idx = c.LLVMBuildZExt(self.builder, tag_i32, self.cached_i64, "main.tagidx");
         const string_ty = self.getStringStructType();
