@@ -1,0 +1,1246 @@
+// A layered layout of a directed graph, as ELK Layered gives one. Each
+// connected component goes through the phases of ELK Layered: greedy cycle
+// breaking, network simplex layering, dummy nodes on long edges, barycenter
+// layer sweeps against crossings, Brandes-Köpf node placement, and
+// orthogonal or polyline edge routing. The components then stack across the
+// layers, `componentSpacing` apart.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/slice.sx";
+@import "modules/ui/types.sx";
+
+// The way the layers follow each other: `right` puts the first layer at
+// the left.
+Direction :: enum { right; down; left; up; }
+
+EdgeRouting :: enum { orthogonal; polyline; }
+
+// Which Brandes-Köpf placement gives each node its place across the layers:
+// the narrowest of the four alignments, as ELK takes, or the mean of their
+// two middle places.
+Placement :: enum { smallest; balanced; }
+
+LayeredOptions :: struct {
+    direction: Direction = .right;
+    routing: EdgeRouting = .orthogonal;
+    placement: Placement = .smallest;
+    // Between two nodes of one layer.
+    nodeSpacing: f32 = 20.0;
+    // Between two layers.
+    layerSpacing: f32 = 20.0;
+    // Between two edges that run side by side.
+    edgeSpacing: f32 = 10.0;
+    // Between an edge and a node.
+    edgeNodeSpacing: f32 = 10.0;
+    componentSpacing: f32 = 20.0;
+    padding: f32 = 12.0;
+    // The layer sweeps that may pass without fewer crossings before the
+    // ordering stops.
+    thoroughness: i64 = 7;
+}
+
+// A node and, once laid out, its frame: x, y is its top left corner. Its
+// `outs` are ports in a fixed order on the side its edges leave from, the
+// first nearest the top for `right` and `left`, nearest the left for
+// `down` and `up`.
+LayeredNode :: struct {
+    width: f32;
+    height: f32;
+    outs: i64 = 0;
+    x: f32 = 0.0;
+    y: f32 = 0.0;
+    layer: i64 = 0;
+}
+
+// An edge and, once laid out, the points of its route from the border of
+// its source, or its port, to the border of its target.
+LayeredEdge :: struct {
+    source: i64;
+    target: i64;
+    out: ?i64 = null;
+    points: List(Point) = .{};
+    // Whether cycle breaking turned the edge against the direction.
+    reversed: bool = false;
+}
+
+LayeredGraph :: struct {
+    nodes: List(LayeredNode) = .{};
+    edges: List(LayeredEdge) = .{};
+    options: LayeredOptions = .{};
+    width: f32 = 0.0;
+    height: f32 = 0.0;
+
+    deinit :: (self: *LayeredGraph) {
+        for i in 0..self.edges.len { self.edges.items[i].points.deinit(); }
+        self.nodes.deinit();
+        self.edges.deinit();
+    }
+
+    addNode :: (self: *LayeredGraph, width: f32, height: f32, outs: i64 = 0) -> i64 {
+        self.nodes.append(.{ width = width, height = height, outs = outs });
+        self.nodes.len - 1
+    }
+
+    addEdge :: (self: *LayeredGraph, source: i64, target: i64, out: ?i64 = null) -> i64 {
+        self.edges.append(.{ source = source, target = target, out = out });
+        self.edges.len - 1
+    }
+
+    // Places every node, routes every edge, and sets the size of the whole.
+    layout :: (self: *LayeredGraph) {
+        n := self.nodes.len;
+        comp := mem.allocSlice(i64, n);
+        defer mem.free(context.allocator, comp);
+        for i in 0..n { comp[i] = i; }
+        for e in self.edges.items { unite(comp, e.source, e.target); }
+        vertical := self.options.direction == .down or self.options.direction == .up;
+        across : f32 = 0.0;
+        along : f32 = 0.0;
+        first := true;
+        for i in 0..n {
+            if findRoot(comp, i) != i { continue; }
+            members : List(i64) = .{};
+            defer members.deinit();
+            for j in 0..n { if findRoot(comp, j) == i { members.append(j); } }
+            c : Component = .{ g = self };
+            defer c.deinit();
+            c.run(members.items);
+            if !first { across += self.options.componentSpacing; }
+            first = false;
+            c.place(across);
+            across += c.acrossSize;
+            if c.alongSize > along { along = c.alongSize; }
+        }
+        pad := self.options.padding;
+        self.width = (if vertical then across else along) + 2.0 * pad;
+        self.height = (if vertical then along else across) + 2.0 * pad;
+        // Components laid out along +x and +y turn to the direction here.
+        for i in 0..n {
+            nd : *LayeredNode = *self.nodes.items[i];
+            match self.options.direction {
+                case .right: {}
+                case .down: {}
+                case .left: nd.x = self.width - 2.0 * pad - nd.x - nd.width;
+                case .up: nd.y = self.height - 2.0 * pad - nd.y - nd.height;
+            }
+            nd.x += pad;
+            nd.y += pad;
+        }
+        for i in 0..self.edges.len {
+            e : *LayeredEdge = *self.edges.items[i];
+            for k in 0..e.points.len {
+                p : *Point = *e.points.items[k];
+                match self.options.direction {
+                    case .right: {}
+                    case .down: {}
+                    case .left: p.x = self.width - 2.0 * pad - p.x;
+                    case .up: p.y = self.height - 2.0 * pad - p.y;
+                }
+                p.x += pad;
+                p.y += pad;
+            }
+        }
+    }
+}
+
+findRoot :: (parent: []i64, i: i64) -> i64 {
+    r := i;
+    while parent[r] != r { r = parent[r]; }
+    r
+}
+
+unite :: (parent: []i64, a: i64, b: i64) {
+    ra := findRoot(parent, a);
+    rb := findRoot(parent, b);
+    if ra < rb { parent[rb] = ra; } else if rb < ra { parent[ra] = rb; }
+}
+
+// A node of a component's layering: a node of the graph, or a dummy node
+// that a long edge runs through.
+Item :: struct {
+    node: ?i64 = null;
+    edge: i64 = 0;
+    along: f32 = 0.0;
+    across: f32 = 0.0;
+    layer: i64 = 0;
+    order: i64 = 0;
+    // The middle of the item across the layers.
+    pos: f32 = 0.0;
+    // Room before and after the item across the layers, for a self loop
+    // or an edge that turns round it.
+    lead: f32 = 0.0;
+    trail: f32 = 0.0;
+}
+
+// A part of an edge between items of two layers next to each other, `from`
+// in the earlier layer.
+Seg :: struct {
+    from: i64;
+    to: i64;
+    edge: i64;
+    // The out of `from` it leaves, a fraction of `from`'s side.
+    port: ?f32 = null;
+    // Where it leaves `from` and reaches `to`, from their middles across
+    // the layers.
+    fromAt: f32 = 0.0;
+    toAt: f32 = 0.0;
+}
+
+// An edge of the layering problem, after cycle breaking and merging.
+RankEdge :: struct {
+    from: i64;
+    to: i64;
+    weight: i64;
+    tree: bool = false;
+    cut: i64 = 0;
+}
+
+Component :: struct {
+    g: *LayeredGraph;
+    items: List(Item) = .{};
+    segs: List(Seg) = .{};
+    layers: List(List(i64)) = .{};
+    // The items each edge runs through, from its source to its target.
+    chains: List(List(i64)) = .{};
+    edgeIds: List(i64) = .{};
+    layerAt: List(f32) = .{};
+    layerSize: List(f32) = .{};
+    gapSlots: List(i64) = .{};
+    slotOf: List(i64) = .{};
+    acrossSize: f32 = 0.0;
+    alongSize: f32 = 0.0;
+
+    deinit :: (self: *Component) {
+        for i in 0..self.layers.len { self.layers.items[i].deinit(); }
+        for i in 0..self.chains.len { self.chains.items[i].deinit(); }
+        self.items.deinit();
+        self.segs.deinit();
+        self.layers.deinit();
+        self.chains.deinit();
+        self.edgeIds.deinit();
+        self.layerAt.deinit();
+        self.layerSize.deinit();
+        self.gapSlots.deinit();
+        self.slotOf.deinit();
+    }
+
+    vertical :: (self: *Component) -> bool => self.g.options.direction == .down or self.g.options.direction == .up;
+
+    run :: (self: *Component, members: []i64) {
+        g := self.g;
+        local := mem.allocSlice(i64, g.nodes.len);
+        defer mem.free(context.allocator, local);
+        for m, k in members, 0.. {
+            nd := g.nodes.items[m];
+            local[m] = k;
+            self.items.append(.{
+                node = m,
+                along = if self.vertical() then nd.height else nd.width,
+                across = if self.vertical() then nd.width else nd.height,
+            });
+        }
+        for e, i in g.edges.items, 0.. {
+            if local[e.source] < members.len and members[local[e.source]] == e.source { self.edgeIds.append(i); }
+        }
+        n := members.len;
+        // Cycle breaking: the greedy order of Eades, Lin and Smyth.
+        rank := self.greedyOrder(local);
+        defer mem.free(context.allocator, rank);
+        rankEdges : List(RankEdge) = .{};
+        defer rankEdges.deinit();
+        for id in self.edgeIds.items {
+            e : *LayeredEdge = *g.edges.items[id];
+            a := local[e.source];
+            b := local[e.target];
+            if a == b { continue; }
+            e.reversed = rank[a] > rank[b];
+            from := if e.reversed then b else a;
+            to := if e.reversed then a else b;
+            merged := false;
+            for k in 0..rankEdges.len {
+                r : *RankEdge = *rankEdges.items[k];
+                if r.from == from and r.to == to { r.weight += 1; merged = true; break; }
+            }
+            if !merged { rankEdges.append(.{ from = from, to = to, weight = 1 }); }
+        }
+        layer := networkSimplex(n, rankEdges.items);
+        defer mem.free(context.allocator, layer);
+        top : i64 = 0;
+        for i in 0..n {
+            self.items.items[i].layer = layer[i];
+            if layer[i] > top { top = layer[i]; }
+            g.nodes.items[members[i]].layer = layer[i];
+        }
+        // Dummy nodes for each layer a long edge crosses.
+        for id in self.edgeIds.items {
+            e := g.edges.items[id];
+            a := local[e.source];
+            b := local[e.target];
+            chain : List(i64) = .{};
+            if a == b {
+                chain.append(a);
+                self.chains.append(chain);
+                continue;
+            }
+            from := if e.reversed then b else a;
+            to := if e.reversed then a else b;
+            chain.append(from);
+            prev := from;
+            for l in (self.items.items[from].layer + 1)..self.items.items[to].layer {
+                self.items.append(.{ edge = id, layer = l });
+                d := self.items.len - 1;
+                self.segs.append(.{ from = prev, to = d, edge = id, port = if prev == from then self.portOf(id, from) else null });
+                chain.append(d);
+                prev = d;
+            }
+            self.segs.append(.{ from = prev, to = to, edge = id, port = if prev == from then self.portOf(id, from) else null });
+            chain.append(to);
+            self.chains.append(chain);
+        }
+        for _ in 0..(top + 1) { self.layers.append(.{}); }
+        for i in 0..self.items.len { self.layers.items[self.items.items[i].layer].append(i); }
+        self.orderLayers();
+        self.assignPorts();
+        for ci in 0..self.chains.len {
+            chain := self.chains.items[ci];
+            if chain.len == 1 { self.items.items[chain.items[0]].lead += g.options.edgeNodeSpacing; }
+        }
+        for ci in 0..self.chains.len {
+            e := g.edges.items[self.edgeIds.items[ci]];
+            if !e.reversed { continue; }
+            out := e.out ?? continue;
+            outs := g.nodes.items[e.source].outs;
+            if outs <= 0 { continue; }
+            it : *Item = *self.items.items[local[e.source]];
+            if (out + 1) * 2 < outs + 1 { it.lead += g.options.edgeNodeSpacing; } else { it.trail += g.options.edgeNodeSpacing; }
+        }
+        self.placeAcross();
+        self.placeAlong();
+    }
+
+    // The port an edge leaves `from` by, as a fraction of its side, when
+    // `from` is the edge's source and the edge runs with the direction.
+    portOf :: (self: *Component, id: i64, from: i64) -> ?f32 {
+        e := self.g.edges.items[id];
+        if e.reversed { return null; }
+        out := e.out ?? return null;
+        nd := self.g.nodes.items[self.items.items[from].node?!];
+        if nd.outs <= 0 { return null; }
+        (out.(f32) + 1.0) / (nd.outs.(f32) + 1.0)
+    }
+
+    // The place of each node in the greedy order: sinks go last and sources
+    // first as they appear, and otherwise the node with the most outgoing
+    // over incoming edges goes first.
+    greedyOrder :: (self: *Component, local: []i64) -> []i64 {
+        g := self.g;
+        n := self.items.len;
+        indeg := mem.allocSlice(i64, n);
+        outdeg := mem.allocSlice(i64, n);
+        done := mem.allocSlice(bool, n);
+        rank := mem.allocSlice(i64, n);
+        defer { mem.free(context.allocator, indeg); mem.free(context.allocator, outdeg); mem.free(context.allocator, done); }
+        for id in self.edgeIds.items {
+            e := g.edges.items[id];
+            a := local[e.source];
+            b := local[e.target];
+            if a == b { continue; }
+            outdeg[a] += 1;
+            indeg[b] += 1;
+        }
+        nextLeft : i64 = 0;
+        nextRight : i64 = n - 1;
+        left := 0;
+        while left < n {
+            progress := true;
+            while progress {
+                progress = false;
+                for i in 0..n {
+                    if done[i] { continue; }
+                    if outdeg[i] == 0 {
+                        done[i] = true; rank[i] = nextRight; nextRight -= 1; left += 1; progress = true;
+                        self.dropEdges(local, i, indeg, outdeg, done);
+                    } else if indeg[i] == 0 {
+                        done[i] = true; rank[i] = nextLeft; nextLeft += 1; left += 1; progress = true;
+                        self.dropEdges(local, i, indeg, outdeg, done);
+                    }
+                }
+            }
+            if left >= n { break; }
+            best : ?i64 = null;
+            for i in 0..n {
+                if done[i] { continue; }
+                if b := best {
+                    if outdeg[i] - indeg[i] > outdeg[b] - indeg[b] { best = i; }
+                } else { best = i; }
+            }
+            b := best?!;
+            done[b] = true;
+            rank[b] = nextLeft;
+            nextLeft += 1;
+            left += 1;
+            self.dropEdges(local, b, indeg, outdeg, done);
+        }
+        rank
+    }
+
+    dropEdges :: (self: *Component, local: []i64, i: i64, indeg: []i64, outdeg: []i64, done: []bool) {
+        for id in self.edgeIds.items {
+            e := self.g.edges.items[id];
+            a := local[e.source];
+            b := local[e.target];
+            if a == b { continue; }
+            if a == i and !done[b] { indeg[b] -= 1; }
+            if b == i and !done[a] { outdeg[a] -= 1; }
+        }
+    }
+
+    // The place of an item's segment end across the layers, in slots: its
+    // order, moved within the item by its port.
+    endPos :: (self: *Component, s: Seg, atFrom: bool) -> f32 {
+        if atFrom {
+            o := self.items.items[s.from].order.(f32);
+            if p := s.port { return o + (p - 0.5) * 0.9; }
+            return o;
+        }
+        self.items.items[s.to].order.(f32)
+    }
+
+    crossings :: (self: *Component) -> i64 {
+        total : i64 = 0;
+        pair : List(i64) = .{};
+        defer pair.deinit();
+        for l in 0..(self.layers.len - 1) {
+            pair.clear();
+            for i in 0..self.segs.len { if self.items.items[self.segs.items[i].from].layer == l { pair.append(i); } }
+            for i in 0..pair.len {
+                a := self.segs.items[pair.items[i]];
+                for j in (i + 1)..pair.len {
+                    b := self.segs.items[pair.items[j]];
+                    da := self.endPos(a, true) - self.endPos(b, true);
+                    db := self.endPos(a, false) - self.endPos(b, false);
+                    if (da < 0.0 and db > 0.0) or (da > 0.0 and db < 0.0) { total += 1; }
+                }
+            }
+        }
+        total
+    }
+
+    // Orders each layer by layer sweeps: a sweep down sorts each layer by
+    // the barycenter of its items' neighbours in the layer before it, and a
+    // sweep up by those in the layer after it. An item with no neighbour
+    // there keeps its place. The order with the fewest crossings stays.
+    orderLayers :: (self: *Component) {
+        // The first order: depth first from each item of the first layers.
+        seen := mem.allocSlice(bool, self.items.len);
+        defer mem.free(context.allocator, seen);
+        next := mem.allocSlice(i64, self.layers.len);
+        defer mem.free(context.allocator, next);
+        for l in 0..self.layers.len {
+            for i in self.layers.items[l].items { self.visitOrder(i, seen, next); }
+        }
+        for l in 0..self.layers.len { self.sortLayerByOrder(l); }
+        best := self.crossings();
+        bestOrder := mem.allocSlice(i64, self.items.len);
+        defer mem.free(context.allocator, bestOrder);
+        for i in 0..self.items.len { bestOrder[i] = self.items.items[i].order; }
+        idle : i64 = 0;
+        while idle < self.g.options.thoroughness and best > 0 {
+            for l in 1..self.layers.len { self.sweep(l, true); }
+            for k in 0..(self.layers.len - 1) { self.sweep(self.layers.len - 2 - k, false); }
+            now := self.crossings();
+            if now < best {
+                best = now;
+                idle = 0;
+                for i in 0..self.items.len { bestOrder[i] = self.items.items[i].order; }
+            } else {
+                idle += 1;
+            }
+        }
+        for i in 0..self.items.len { self.items.items[i].order = bestOrder[i]; }
+        for l in 0..self.layers.len { self.sortLayerByOrder(l); }
+    }
+
+    visitOrder :: (self: *Component, i: i64, seen: []bool, next: []i64) {
+        if seen[i] { return; }
+        seen[i] = true;
+        it : *Item = *self.items.items[i];
+        it.order = next[it.layer];
+        next[it.layer] += 1;
+        for s in self.segs.items { if s.from == i { self.visitOrder(s.to, seen, next); } }
+    }
+
+    sortLayerByOrder :: (self: *Component, l: i64) {
+        layer : *List(i64) = *self.layers.items[l];
+        for a in 1..layer.len {
+            b := a;
+            while b > 0 and self.items.items[layer.items[b - 1]].order > self.items.items[layer.items[b]].order {
+                t := layer.items[b];
+                layer.items[b] = layer.items[b - 1];
+                layer.items[b - 1] = t;
+                b -= 1;
+            }
+        }
+        for k in 0..layer.len { self.items.items[layer.items[k]].order = k; }
+    }
+
+    sweep :: (self: *Component, l: i64, down: bool) {
+        layer : *List(i64) = *self.layers.items[l];
+        key := mem.allocSlice(f32, layer.len);
+        defer mem.free(context.allocator, key);
+        for k in 0..layer.len {
+            i := layer.items[k];
+            sum : f32 = 0.0;
+            cnt : f32 = 0.0;
+            for s in self.segs.items {
+                if down and s.to == i { sum += self.endPos(s, true); cnt += 1.0; }
+                if !down and s.from == i { sum += self.endPos(s, false); cnt += 1.0; }
+            }
+            key[k] = if cnt > 0.0 then sum / cnt else k.(f32);
+        }
+        for a in 1..layer.len {
+            b := a;
+            while b > 0 and key[b - 1] > key[b] {
+                tk := key[b];
+                key[b] = key[b - 1];
+                key[b - 1] = tk;
+                t := layer.items[b];
+                layer.items[b] = layer.items[b - 1];
+                layer.items[b - 1] = t;
+                b -= 1;
+            }
+        }
+        for k in 0..layer.len { self.items.items[layer.items[k]].order = k; }
+    }
+
+    // Gives each end of a segment at a node its own point on the node's
+    // side: an out its place in the outs, and the other ends of a side
+    // even spaces in the order of the items they lead to.
+    assignPorts :: (self: *Component) {
+        ends : List(i64) = .{};
+        defer ends.deinit();
+        for i in 0..self.items.len {
+            it := self.items.items[i];
+            nd := it.node ?? continue;
+            outs := self.g.nodes.items[nd].outs;
+            for side in 0..2 {
+                ends.clear();
+                for si in 0..self.segs.len {
+                    sg := self.segs.items[si];
+                    if side == 0 and sg.from == i {
+                        if p := sg.port { self.segs.items[si].fromAt = it.across * (p - 0.5); continue; }
+                        if outs > 0 { continue; }
+                        ends.append(si);
+                    }
+                    if side == 1 and sg.to == i { ends.append(si); }
+                }
+                for a in 1..ends.len {
+                    b := a;
+                    while b > 0 and self.otherEnd(ends.items[b - 1], side == 0) > self.otherEnd(ends.items[b], side == 0) {
+                        t := ends.items[b];
+                        ends.items[b] = ends.items[b - 1];
+                        ends.items[b - 1] = t;
+                        b -= 1;
+                    }
+                }
+                for k in 0..ends.len {
+                    at := it.across * ((k + 1).(f32) / (ends.len + 1).(f32) - 0.5);
+                    if side == 0 { self.segs.items[ends.items[k]].fromAt = at; } else { self.segs.items[ends.items[k]].toAt = at; }
+                }
+            }
+        }
+    }
+
+    // The slot of the end of segment `si` away from the node: its `to` end
+    // when `atFrom`, else its `from` end.
+    otherEnd :: (self: *Component, si: i64, atFrom: bool) -> f32 {
+        sg := self.segs.items[si];
+        if atFrom { return self.endPos(sg, false); }
+        self.endPos(sg, true)
+    }
+
+    // The least distance between the middles of two items next to each
+    // other in a layer, `a` before `b` in the alignment's order; `flip`
+    // when that order runs against the layer's.
+    sep :: (self: *Component, a: i64, b: i64, flip: bool = false) -> f32 {
+        o := self.g.options;
+        ia := self.items.items[a];
+        ib := self.items.items[b];
+        gap := if ia.node != null and ib.node != null then o.nodeSpacing
+            else if ia.node == null and ib.node == null then o.edgeSpacing
+            else o.edgeNodeSpacing;
+        ia.across * 0.5 + gap + ib.across * 0.5 + (if flip then ia.lead + ib.trail else ia.trail + ib.lead)
+    }
+
+    // The items next to `i` in the layer before it (`up`) or after it.
+    neighbours :: (self: *Component, i: i64, up: bool, out: *List(i64)) {
+        out.clear();
+        for s in self.segs.items {
+            if up and s.to == i { out.append(s.from); }
+            if !up and s.from == i { out.append(s.to); }
+        }
+        for a in 1..out.len {
+            b := a;
+            while b > 0 and self.items.items[out.items[b - 1]].order > self.items.items[out.items[b]].order {
+                t := out.items[b];
+                out.items[b] = out.items[b - 1];
+                out.items[b - 1] = t;
+                b -= 1;
+            }
+        }
+    }
+
+    // Brandes-Köpf: four alignments of items into blocks along their median
+    // neighbours, each compacted, then the narrowest kept or the four
+    // balanced.
+    placeAcross :: (self: *Component) {
+        n := self.items.len;
+        // Type 1 conflicts: a segment between two dummy items crossing a
+        // segment that ends at a node keeps the dummies straight.
+        conflict := mem.allocSlice(bool, self.segs.len);
+        defer mem.free(context.allocator, conflict);
+        for l in 1..self.layers.len {
+            for si in 0..self.segs.len {
+                a := self.segs.items[si];
+                if self.items.items[a.to].layer != l { continue; }
+                if self.items.items[a.from].node == null and self.items.items[a.to].node == null { continue; }
+                for b in self.segs.items {
+                    if self.items.items[b.to].layer != l { continue; }
+                    if self.items.items[b.from].node != null or self.items.items[b.to].node != null { continue; }
+                    da := self.items.items[a.from].order - self.items.items[b.from].order;
+                    db := self.items.items[a.to].order - self.items.items[b.to].order;
+                    if (da < 0 and db > 0) or (da > 0 and db < 0) { conflict[si] = true; }
+                }
+            }
+        }
+        xs : [4][]f32 = ---;
+        for k in 0..4 { xs[k] = self.alignment((k & 1) != 0, (k & 2) != 0, conflict); }
+        defer { for k in 0..4 { mem.free(context.allocator, xs[k]); } }
+        widths : [4]f32 = ---;
+        lows : [4]f32 = ---;
+        highs : [4]f32 = ---;
+        for k in 0..4 {
+            lo := f32.inf;
+            hi := -f32.inf;
+            for i in 0..n {
+                half := self.items.items[i].across * 0.5;
+                if xs[k][i] - half - self.items.items[i].lead < lo { lo = xs[k][i] - half - self.items.items[i].lead; }
+                if xs[k][i] + half + self.items.items[i].trail > hi { hi = xs[k][i] + half + self.items.items[i].trail; }
+            }
+            widths[k] = hi - lo;
+            lows[k] = lo;
+            highs[k] = hi;
+        }
+        narrow : i64 = 0;
+        for k in 1..4 { if widths[k] < widths[narrow] { narrow = k; } }
+        if self.g.options.placement == .smallest {
+            for i in 0..n { self.items.items[i].pos = xs[narrow][i]; }
+            return;
+        }
+        for k in 0..4 {
+            right := (k & 1) != 0;
+            delta := if right then highs[narrow] - highs[k] else lows[narrow] - lows[k];
+            for i in 0..n { xs[k][i] += delta; }
+        }
+        for i in 0..n {
+            v : [4]f32 = .[xs[0][i], xs[1][i], xs[2][i], xs[3][i]];
+            for a in 1..4 {
+                b := a;
+                while b > 0 and v[b - 1] > v[b] { t := v[b]; v[b] = v[b - 1]; v[b - 1] = t; b -= 1; }
+            }
+            self.items.items[i].pos = (v[1] + v[2]) * 0.5;
+        }
+    }
+
+    // One alignment: `right` aligns from the last item of each layer
+    // towards the first, `up` takes the neighbours in the layer after.
+    alignment :: (self: *Component, right: bool, up: bool, conflict: []bool) -> []f32 {
+        n := self.items.len;
+        root := mem.allocSlice(i64, n);
+        align := mem.allocSlice(i64, n);
+        defer { mem.free(context.allocator, root); mem.free(context.allocator, align); }
+        for i in 0..n { root[i] = i; align[i] = i; }
+        // pos: the order seen from the side the alignment starts at.
+        pos := mem.allocSlice(i64, n);
+        defer mem.free(context.allocator, pos);
+        for i in 0..n {
+            o := self.items.items[i].order;
+            pos[i] = if right then self.layers.items[self.items.items[i].layer].len - 1 - o else o;
+        }
+        ws : List(i64) = .{};
+        defer ws.deinit();
+        nl := self.layers.len;
+        for li in 0..nl {
+            l := if up then nl - 1 - li else li;
+            layer := self.layers.items[l];
+            // The place of the last item this layer aligned with, if any.
+            prev : ?i64 = null;
+            for k in 0..layer.len {
+                v := layer.items[if right then layer.len - 1 - k else k];
+                self.neighbours(v, !up, *ws);
+                if ws.len == 0 { continue; }
+                if right {
+                    for a in 0..(ws.len / 2) { t := ws.items[a]; ws.items[a] = ws.items[ws.len - 1 - a]; ws.items[ws.len - 1 - a] = t; }
+                }
+                lo := (ws.len - 1) / 2;
+                hi := ws.len / 2;
+                for m in lo..(hi + 1) {
+                    w := ws.items[m];
+                    free := true;
+                    if p := prev { free = p < pos[w]; }
+                    if align[v] == v and free and !self.conflicted(v, w, conflict) {
+                        align[w] = v;
+                        root[v] = root[w];
+                        align[v] = root[v];
+                        prev = pos[w];
+                    }
+                }
+            }
+        }
+        // Compaction: each block as far towards the start side as the
+        // blocks before it allow, then back towards the blocks after it.
+        x := mem.allocSlice(f32, n);
+        placed := mem.allocSlice(bool, n);
+        defer mem.free(context.allocator, placed);
+        // Each item's shift from its block's root, which keeps the
+        // segments inside a block straight between their ports.
+        shift := mem.allocSlice(f32, n);
+        defer mem.free(context.allocator, shift);
+        sign : f32 = if right then -1.0 else 1.0;
+        for i in 0..n {
+            if root[i] != i { continue; }
+            v := i;
+            while align[v] != i {
+                w := align[v];
+                for sg in self.segs.items {
+                    if sg.from == v and sg.to == w { shift[w] = shift[v] + sign * (sg.fromAt - sg.toAt); break; }
+                    if sg.from == w and sg.to == v { shift[w] = shift[v] + sign * (sg.toAt - sg.fromAt); break; }
+                }
+                v = w;
+            }
+        }
+        finished : List(i64) = .{};
+        defer finished.deinit();
+        for i in 0..n { if root[i] == i { self.placeBlock(i, root, align, shift, right, x, placed, *finished); } }
+        for k in 0..finished.len {
+            v := finished.items[finished.len - 1 - k];
+            least : ?f32 = null;
+            w := v;
+            while true {
+                if p := self.before(w, !right) {
+                    d := x[root[p]] + shift[p] - self.sep(w, p, right) - shift[w];
+                    if l := least { if d < l { least = d; } } else { least = d; }
+                }
+                w = align[w];
+                if w == v { break; }
+            }
+            if l := least { if l > x[v] { x[v] = l; } }
+        }
+        for i in 0..n { if root[i] != i { x[i] = x[root[i]] + shift[i]; } }
+        if right { for i in 0..n { x[i] = 0.0 - x[i]; } }
+        x
+    }
+
+    conflicted :: (self: *Component, v: i64, w: i64, conflict: []bool) -> bool {
+        for s, k in self.segs.items, 0.. {
+            if conflict[k] and ((s.from == v and s.to == w) or (s.from == w and s.to == v)) { return true; }
+        }
+        false
+    }
+
+    // The item before `i` in its layer, from the alignment's start side.
+    before :: (self: *Component, i: i64, right: bool) -> ?@int(63, .signed) {
+        it := self.items.items[i];
+        layer := self.layers.items[it.layer];
+        if right {
+            if it.order + 1 >= layer.len { return null; }
+            return layer.items[it.order + 1].(@int(63, .signed));
+        }
+        if it.order == 0 { return null; }
+        layer.items[it.order - 1].(@int(63, .signed))
+    }
+
+    // Places block `v` past the blocks before it, each placed first, and
+    // lists it after them in `finished`.
+    placeBlock :: (self: *Component, v: i64, root: []i64, align: []i64, shift: []f32, right: bool, x: []f32, placed: []bool, finished: *List(i64)) {
+        if placed[v] { return; }
+        placed[v] = true;
+        x[v] = 0.0;
+        first := true;
+        w := v;
+        while true {
+            if p := self.before(w, right) {
+                u := root[p];
+                self.placeBlock(u, root, align, shift, right, x, placed, finished);
+                d := x[u] + shift[p] + self.sep(p, w, right) - shift[w];
+                if first or d > x[v] { x[v] = d; }
+                first = false;
+            }
+            w = align[w];
+            if w == v { break; }
+        }
+        finished.append(v);
+    }
+
+    // The place of each layer along the direction: each layer as deep as
+    // its deepest item, the gap after it wide enough for the slots of the
+    // edges that bend in it.
+    placeAlong :: (self: *Component) {
+        o := self.g.options;
+        minPos := f32.inf;
+        maxPos := -f32.inf;
+        for it in self.items.items {
+            if it.pos - it.across * 0.5 - it.lead < minPos { minPos = it.pos - it.across * 0.5 - it.lead; }
+            if it.pos + it.across * 0.5 + it.trail > maxPos { maxPos = it.pos + it.across * 0.5 + it.trail; }
+        }
+        for i in 0..self.items.len { self.items.items[i].pos -= minPos; }
+        self.acrossSize = maxPos - minPos;
+        for i in 0..self.segs.len { self.slotOf.append(0); }
+        for l in 0..self.layers.len {
+            size : f32 = 0.0;
+            for i in self.layers.items[l].items { if self.items.items[i].along > size { size = self.items.items[i].along; } }
+            self.layerSize.append(size);
+            self.gapSlots.append(if o.routing == .orthogonal then self.assignSlots(l) else 0);
+        }
+        at : f32 = 0.0;
+        for l in 0..self.layers.len {
+            self.layerAt.append(at);
+            at += self.layerSize.items[l];
+            if l + 1 < self.layers.len { at += self.gapWidth(l); }
+        }
+        self.alongSize = at;
+    }
+
+    gapWidth :: (self: *Component, l: i64) -> f32 {
+        o := self.g.options;
+        k := self.gapSlots.items[l];
+        need := 2.0 * o.edgeNodeSpacing + (if k > 1 then (k - 1).(f32) * o.edgeSpacing else 0.0);
+        math.max(o.layerSpacing, need)
+    }
+
+    // The point a segment leaves its `from` item at, across the layers.
+    fromAcross :: (self: *Component, s: Seg) -> f32 => self.items.items[s.from].pos + s.fromAt;
+
+    toAcross :: (self: *Component, s: Seg) -> f32 => self.items.items[s.to].pos + s.toAt;
+
+    // Gives each segment that bends in the gap after layer `l` a slot, so
+    // that no two segments whose bends overlap share one and the order of
+    // each two crosses the fewest of their ends. Gives the slot count.
+    assignSlots :: (self: *Component, l: i64) -> i64 {
+        o := self.g.options;
+        list : List(i64) = .{};
+        defer list.deinit();
+        for si in 0..self.segs.len {
+            s := self.segs.items[si];
+            if self.items.items[s.from].layer != l { continue; }
+            if math.abs(self.fromAcross(s) - self.toAcross(s)) < 0.01 { continue; }
+            list.append(si);
+        }
+        m := list.len;
+        if m == 0 { return 0; }
+        // Segments from one point or to one point share one slot.
+        group := mem.allocSlice(i64, m);
+        defer mem.free(context.allocator, group);
+        for a in 0..m { group[a] = a; }
+        for a in 0..m {
+            for b in (a + 1)..m {
+                sa := self.segs.items[list.items[a]];
+                sb := self.segs.items[list.items[b]];
+                same := (sa.from == sb.from and math.abs(self.fromAcross(sa) - self.fromAcross(sb)) < 0.01)
+                    or (sa.to == sb.to and math.abs(self.toAcross(sa) - self.toAcross(sb)) < 0.01);
+                if same { unite(group, a, b); }
+            }
+        }
+        lo := mem.allocSlice(f32, m);
+        hi := mem.allocSlice(f32, m);
+        defer { mem.free(context.allocator, lo); mem.free(context.allocator, hi); }
+        for a in 0..m { lo[a] = f32.inf; hi[a] = -f32.inf; }
+        for a in 0..m {
+            r := findRoot(group, a);
+            s := self.segs.items[list.items[a]];
+            y0 := self.fromAcross(s);
+            y1 := self.toAcross(s);
+            lo[r] = math.min(lo[r], math.min(y0, y1));
+            hi[r] = math.max(hi[r], math.max(y0, y1));
+        }
+        // before[a * m + b]: group a takes a slot before group b.
+        before := mem.allocSlice(bool, m * m);
+        defer mem.free(context.allocator, before);
+        for a in 0..m {
+            if findRoot(group, a) != a { continue; }
+            for b in (a + 1)..m {
+                if findRoot(group, b) != b { continue; }
+                if lo[a] > hi[b] + o.edgeSpacing or lo[b] > hi[a] + o.edgeSpacing { continue; }
+                ab := self.crossCount(list.items, group, a, b, lo, hi);
+                ba := self.crossCount(list.items, group, b, a, lo, hi);
+                if ba < ab { before[b * m + a] = true; } else { before[a * m + b] = true; }
+            }
+        }
+        // Slots by longest path over the groups, a cycle broken at its
+        // first group.
+        slot := mem.allocSlice(i64, m);
+        done := mem.allocSlice(bool, m);
+        defer { mem.free(context.allocator, slot); mem.free(context.allocator, done); }
+        count : i64 = 0;
+        for a in 0..m { if findRoot(group, a) == a { count += 1; } else { done[a] = true; } }
+        top : i64 = 0;
+        left := count;
+        while left > 0 {
+            pick : ?i64 = null;
+            for a in 0..m {
+                if done[a] { continue; }
+                free := true;
+                for b in 0..m { if !done[b] and b != a and before[b * m + a] { free = false; break; } }
+                if free { pick = a; break; }
+            }
+            if pick == null { for a in 0..m { if !done[a] { pick = a; break; } } }
+            a := pick?!;
+            s : i64 = 0;
+            for b in 0..m {
+                if done[b] and findRoot(group, b) == b and b != a and (before[b * m + a] or before[a * m + b]) {
+                    if slot[b] + 1 > s { s = slot[b] + 1; }
+                }
+            }
+            slot[a] = s;
+            if s + 1 > top { top = s + 1; }
+            done[a] = true;
+            left -= 1;
+        }
+        for a in 0..m { self.slotOf.items[list.items[a]] = slot[findRoot(group, a)]; }
+        top
+    }
+
+    // The crossings when group `a` takes a slot before group `b`: the ends
+    // that come into `b` from the layer before cross `a`'s bend, and the
+    // ends that leave `a` towards the layer after cross `b`'s bend.
+    crossCount :: (self: *Component, list: []i64, group: []i64, a: i64, b: i64, lo: []f32, hi: []f32) -> i64 {
+        total : i64 = 0;
+        for k in 0..list.len {
+            s := self.segs.items[list[k]];
+            r := findRoot(group, k);
+            if r == b {
+                y := self.fromAcross(s);
+                if y > lo[a] and y < hi[a] { total += 1; }
+            }
+            if r == a {
+                y := self.toAcross(s);
+                if y > lo[b] and y < hi[b] { total += 1; }
+            }
+        }
+        total
+    }
+
+    // The point between the layers where a segment's bend runs.
+    slotAlong :: (self: *Component, si: i64) -> f32 {
+        o := self.g.options;
+        l := self.items.items[self.segs.items[si].from].layer;
+        start := self.layerAt.items[l] + self.layerSize.items[l];
+        width := self.gapWidth(l);
+        k := self.gapSlots.items[l];
+        used := if k > 1 then (k - 1).(f32) * o.edgeSpacing else 0.0;
+        start + (width - used) * 0.5 + self.slotOf.items[si].(f32) * o.edgeSpacing
+    }
+
+    // Places the component's nodes `across` past the start, and routes its
+    // edges.
+    place :: (self: *Component, across: f32) {
+        g := self.g;
+        vertical := self.vertical();
+        for it in self.items.items {
+            i := it.node ?? continue;
+            nd : *LayeredNode = *g.nodes.items[i];
+            lAt := self.layerAt.items[it.layer];
+            if vertical {
+                nd.x = across + it.pos - it.across * 0.5;
+                nd.y = lAt;
+            } else {
+                nd.x = lAt;
+                nd.y = across + it.pos - it.across * 0.5;
+            }
+        }
+        for ci in 0..self.chains.len {
+            id := self.edgeIds.items[ci];
+            chain := self.chains.items[ci];
+            pts : List(Point) = .{};
+            if chain.len == 1 {
+                self.selfLoop(chain.items[0], *pts, across);
+            } else {
+                self.route(id, chain.items, *pts, across);
+            }
+            e : *LayeredEdge = *g.edges.items[id];
+            e.points.deinit();
+            e.points = pts;
+        }
+    }
+
+    point :: (self: *Component, along: f32, acrossAt: f32, across: f32) -> Point {
+        if self.vertical() { return .{ x = across + acrossAt, y = along }; }
+        .{ x = along, y = across + acrossAt }
+    }
+
+    // The far border of an item along the direction, or its near one: an
+    // item starts where its layer starts.
+    farSide :: (self: *Component, i: i64) -> f32 {
+        it := self.items.items[i];
+        self.layerAt.items[it.layer] + it.along
+    }
+
+    nearSide :: (self: *Component, i: i64) -> f32 {
+        it := self.items.items[i];
+        self.layerAt.items[it.layer]
+    }
+
+    route :: (self: *Component, id: i64, chain: []i64, pts: *List(Point), across: f32) {
+        o := self.g.options;
+        e := self.g.edges.items[id];
+        for k in 0..(chain.len - 1) {
+            a := chain[k];
+            b := chain[k + 1];
+            si : i64 = 0;
+            for s, j in self.segs.items, 0.. { if s.from == a and s.to == b and s.edge == id { si = j; break; } }
+            s := self.segs.items[si];
+            y0 := self.fromAcross(s);
+            y1 := self.toAcross(s);
+            if k == 0 { pts.append(self.point(self.farSide(a), y0, across)); }
+            if o.routing == .orthogonal {
+                if math.abs(y0 - y1) >= 0.01 {
+                    x := self.slotAlong(si);
+                    pts.append(self.point(x, y0, across));
+                    pts.append(self.point(x, y1, across));
+                }
+            }
+            if k + 1 < chain.len - 1 {
+                // A dummy node: the edge runs straight through its layer.
+                if o.routing == .orthogonal {
+                    pts.append(self.point(self.layerAt.items[self.items.items[b].layer], y1, across));
+                    pts.append(self.point(self.layerAt.items[self.items.items[b].layer] + self.layerSize.items[self.items.items[b].layer], y1, across));
+                } else {
+                    pts.append(self.point(self.layerAt.items[self.items.items[b].layer] + self.layerSize.items[self.items.items[b].layer] * 0.5, y1, across));
+                }
+            } else {
+                pts.append(self.point(self.nearSide(b), y1, across));
+            }
+        }
+        if o.routing == .orthogonal {
+            // Two points in a row on one line become one.
+            k := 1;
+            while k + 1 < pts.len {
+                p := pts.items[k - 1];
+                q := pts.items[k];
+                r := pts.items[k + 1];
+                straight := (math.abs(p.x - q.x) < 0.01 and math.abs(q.x - r.x) < 0.01) or (math.abs(p.y - q.y) < 0.01 and math.abs(q.y - r.y) < 0.01);
+                if straight { pts.remove(k); } else { k += 1; }
+            }
+        }
+        if e.reversed {
+            // An edge against the direction that leaves an out turns round
+            // its source, past the side nearer its out.
+            u := chain[chain.len - 1];
+            nd := self.g.nodes.items[e.source];
+            if out := e.out { if nd.outs > 0 {
+                it := self.items.items[u];
+                gap := o.edgeNodeSpacing;
+                at := it.pos - it.across * 0.5 + it.across * (out.(f32) + 1.0) / (nd.outs.(f32) + 1.0);
+                beyond := if at < it.pos then it.pos - it.across * 0.5 - it.lead else it.pos + it.across * 0.5 + it.trail;
+                last := pts.items[pts.len - 1];
+                pts.items.len -= 1;
+                y := if self.vertical() then last.x - across else last.y - across;
+                pts.append(self.point(self.nearSide(u) - gap, y, across));
+                pts.append(self.point(self.nearSide(u) - gap, beyond, across));
+                pts.append(self.point(self.farSide(u) + gap, beyond, across));
+                pts.append(self.point(self.farSide(u) + gap, at, across));
+                pts.append(self.point(self.farSide(u), at, across));
+            } }
+            slice.reverse(pts.items);
+        }
+    }
+
+    // A loop over the side of a node that comes first across the layers,
+    // from a third of its depth to two thirds.
+    selfLoop :: (self: *Component, i: i64, pts: *List(Point), across: f32) {
+        o := self.g.options;
+        it := self.items.items[i];
+        near := self.nearSide(i);
+        top := it.pos - it.across * 0.5;
+        a1 := near + it.along / 3.0;
+        a2 := near + it.along * 2.0 / 3.0;
+        pts.append(self.point(a1, top, across));
+        pts.append(self.point(a1, top - o.edgeNodeSpacing, across));
+        pts.append(self.point(a2, top - o.edgeNodeSpacing, across));
+        pts.append(self.point(a2, top, across));
+    }
+}
+
+// Network simplex layering (Gansner et al.): the layer of each of `n`
+// nodes such that each edge runs at least one layer forward and the sum of
+// the edges' lengths times their weights is least. The first layer is 0.
+networkSimplex :: (n: i64, edges: []RankEdge) -> []i64 {
+    rank := mem.allocSlice(i64, n);
+    if n == 0 { return rank; }
+    // The longest path ranking: each node one layer before its nearest
+    // successor.
+    done := mem.allocSlice(bool, n);
+    defer mem.free(context.allocator, done);
+    for i in 0..n { longestPath(i, edges, rank, done); }
+    inTree := mem.allocSlice(bool, n);
+    defer mem.free(context.allocator, inTree);
+    // A feasible tree of tight edges, grown from node 0.
+    inTree[0] = true;
+    while true {
+        size := growTight(n, edges, rank, inTree);
+        if size >= n { break; }
+        best : ?i64 = null;
+        bestSlack : i64 = 0;
+        for k in 0..edges.len {
+            e := edges[k];
+            if inTree[e.from] == inTree[e.to] { continue; }
+            s := rank[e.to] - rank[e.from] - 1;
+            if best == null or s < bestSlack { best = k; bestSlack = s; }
+        }
+        e := edges[best?!];
+        delta := if inTree[e.from] then bestSlack else 0 - bestSlack;
+        for i in 0..n { if inTree[i] { rank[i] += delta; } }
+    }
+    low := mem.allocSlice(i64, n);
+    lim := mem.allocSlice(i64, n);
+    parent := mem.allocSlice(i64, n);
+    parentEdge := mem.allocSlice(i64, n);
+    defer {
+        mem.free(context.allocator, low); mem.free(context.allocator, lim);
+        mem.free(context.allocator, parent); mem.free(context.allocator, parentEdge);
+    }
+    treeLowLim(n, edges, low, lim, parent, parentEdge);
+    cutValues(n, edges, lim, parent, parentEdge);
+    while true {
+        leave : ?i64 = null;
+        for k in 0..edges.len { if edges[k].tree and edges[k].cut < 0 { leave = k; break; } }
+        lk := leave ?? break;
+        le := edges[lk];
+        // The subtree below the leaving edge: the end farther from the root.
+        tail := if lim[le.from] < lim[le.to] then le.from else le.to;
+        flip := tail == le.to;
+        enter : ?i64 = null;
+        enterSlack : i64 = 0;
+        for k in 0..edges.len {
+            e := edges[k];
+            fromIn := low[tail] <= lim[e.from] and lim[e.from] <= lim[tail];
+            toIn := low[tail] <= lim[e.to] and lim[e.to] <= lim[tail];
+            if flip == fromIn and flip != toIn {
+                s := rank[e.to] - rank[e.from] - 1;
+                if enter == null or s < enterSlack { enter = k; enterSlack = s; }
+            }
+        }
+        ek := enter ?? break;
+        edges[lk].tree = false;
+        edges[ek].tree = true;
+        treeLowLim(n, edges, low, lim, parent, parentEdge);
+        cutValues(n, edges, lim, parent, parentEdge);
+        // Ranks again from the root along the tree.
+        order := mem.allocSlice(i64, n);
+        for i in 0..n { order[lim[i] - 1] = i; }
+        for k in 0..n {
+            v := order[n - 1 - k];
+            if lim[v] == n { continue; }
+            pe := edges[parentEdge[v]];
+            rank[v] = if pe.from == v then rank[parent[v]] - 1 else rank[parent[v]] + 1;
+        }
+        mem.free(context.allocator, order);
+    }
+    least := rank[0];
+    for i in 0..n { if rank[i] < least { least = rank[i]; } }
+    for i in 0..n { rank[i] -= least; }
+    rank
+}
+
+longestPath :: (i: i64, edges: []RankEdge, rank: []i64, done: []bool) {
+    if done[i] { return; }
+    done[i] = true;
+    first := true;
+    for e in edges {
+        if e.from != i { continue; }
+        longestPath(e.to, edges, rank, done);
+        r := rank[e.to] - 1;
+        if first or r < rank[i] { rank[i] = r; }
+        first = false;
+    }
+    if first { rank[i] = 0; }
+}
+
+// Adds to the tree each node a tight edge reaches from it, and gives the
+// tree's size.
+growTight :: (n: i64, edges: []RankEdge, rank: []i64, inTree: []bool) -> i64 {
+    grown := true;
+    while grown {
+        grown = false;
+        for k in 0..edges.len {
+            e := edges[k];
+            if inTree[e.from] == inTree[e.to] { continue; }
+            if rank[e.to] - rank[e.from] - 1 != 0 { continue; }
+            inTree[e.from] = true;
+            inTree[e.to] = true;
+            edges[k].tree = true;
+            grown = true;
+        }
+    }
+    size : i64 = 0;
+    for i in 0..n { if inTree[i] { size += 1; } }
+    size
+}
+
+// Postorder numbers of the tree from node 0: `lim` a node's number and
+// `low` the least number below it.
+treeLowLim :: (n: i64, edges: []RankEdge, low: []i64, lim: []i64, parent: []i64, parentEdge: []i64) {
+    seen := mem.allocSlice(bool, n);
+    defer mem.free(context.allocator, seen);
+    next : i64 = 1;
+    lowLim(0, edges, seen, *next, low, lim, parent, parentEdge);
+}
+
+lowLim :: (v: i64, edges: []RankEdge, seen: []bool, next: *i64, low: []i64, lim: []i64, parent: []i64, parentEdge: []i64) {
+    seen[v] = true;
+    first := next.*;
+    for k in 0..edges.len {
+        e := edges[k];
+        if !e.tree { continue; }
+        w : ?i64 = null;
+        if e.from == v { w = e.to; }
+        if e.to == v { w = e.from; }
+        if o := w {
+            if seen[o] { continue; }
+            parent[o] = v;
+            parentEdge[o] = k;
+            lowLim(o, edges, seen, next, low, lim, parent, parentEdge);
+        }
+    }
+    low[v] = first;
+    lim[v] = next.*;
+    next.* += 1;
+}
+
+// The cut value of each tree edge, children before parents.
+cutValues :: (n: i64, edges: []RankEdge, lim: []i64, parent: []i64, parentEdge: []i64) {
+    order := mem.allocSlice(i64, n);
+    defer mem.free(context.allocator, order);
+    for i in 0..n { order[lim[i] - 1] = i; }
+    for k in 0..n {
+        child := order[k];
+        if lim[child] == n { continue; }
+        pk := parentEdge[child];
+        pe := edges[pk];
+        childIsTail := pe.from == child;
+        cut := pe.weight;
+        for j in 0..edges.len {
+            if j == pk { continue; }
+            e := edges[j];
+            out := e.from == child;
+            if !out and e.to != child { continue; }
+            other := if out then e.to else e.from;
+            toHead := out == childIsTail;
+            cut += if toHead then e.weight else 0 - e.weight;
+            if e.tree and parent[other] == child {
+                cut += if toHead then 0 - e.cut else e.cut;
+            }
+        }
+        edges[pk].cut = cut;
+    }
+}
