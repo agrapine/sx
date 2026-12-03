@@ -1,0 +1,491 @@
+// A 3D scene of a graph on a GPU backend: nodes as spheres and edges as
+// tubes, seen through an orbit camera. The camera orbits, pans, zooms and
+// fits the scene, projects a point to the screen and casts the ray under a
+// screen point; the scene picks the node or the edge that ray meets. A
+// SceneRenderer draws the scene into the open frame or pass with depth,
+// one instanced draw for the nodes and one for the edges.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+
+// Screen points are in pixels from the top left of the viewport.
+ScreenPoint :: struct {
+    x: f32;
+    y: f32;
+    // The distance from the eye along the view direction.
+    depth: f32;
+}
+
+Ray :: struct {
+    origin: math.Vec3;
+    // Of length 1.
+    dir: math.Vec3;
+}
+
+// The camera's pitch stays this far short of straight up or down, where
+// its up would be its view direction.
+PITCH_LIMIT : f32 : 1.55;
+
+// A camera on a sphere round `target`: `yaw` turns it about the y axis,
+// from looking along -z at yaw 0, and `pitch` raises it towards +y.
+OrbitCamera :: struct {
+    target: math.Vec3 = .{ x = 0.0, y = 0.0, z = 0.0 };
+    distance: f32 = 100.0;
+    yaw: f32 = 0.0;
+    pitch: f32 = 0.0;
+    // The vertical field of view, in radians.
+    fov: f32 = 0.8;
+    near: f32 = 0.1;
+    far: f32 = 10000.0;
+    minDistance: f32 = 1.0;
+    maxDistance: f32 = 5000.0;
+
+    forward :: (self: OrbitCamera) -> math.Vec3 {
+        cp := math.cos(self.pitch);
+        .{ x = 0.0 - cp * math.sin(self.yaw), y = 0.0 - math.sin(self.pitch), z = 0.0 - cp * math.cos(self.yaw) }
+    }
+
+    eye :: (self: OrbitCamera) -> math.Vec3 => self.target.sub(self.forward().scale(self.distance));
+
+    right :: (self: OrbitCamera) -> math.Vec3 => self.forward().cross(.{ x = 0.0, y = 1.0, z = 0.0 }).normalize();
+
+    up :: (self: OrbitCamera) -> math.Vec3 => self.right().cross(self.forward());
+
+    view :: (self: OrbitCamera) -> math.Mat4 => math.Mat4.lookAt(self.eye(), self.target, .{ x = 0.0, y = 1.0, z = 0.0 });
+
+    projection :: (self: OrbitCamera, width: f32, height: f32) -> math.Mat4 {
+        math.Mat4.perspective(self.fov, width / height, self.near, self.far)
+    }
+
+    viewProjection :: (self: OrbitCamera, width: f32, height: f32) -> math.Mat4 {
+        self.projection(width, height).mul(self.view())
+    }
+
+    // Turns the camera round the target by `yaw` and `pitch` radians.
+    orbit :: (self: *OrbitCamera, yaw: f32, pitch: f32) {
+        self.yaw += yaw;
+        self.pitch = math.clamp(self.pitch + pitch, 0.0 - PITCH_LIMIT, PITCH_LIMIT);
+    }
+
+    // The world size of one pixel at the target, for a viewport `height`
+    // pixels high.
+    pixelSize :: (self: OrbitCamera, height: f32) -> f32 {
+        2.0 * self.distance * math.tan(self.fov * 0.5) / height
+    }
+
+    // Moves the target with the screen: by `dx` pixels to the right and
+    // `dy` pixels down, so the point under a drag stays under it.
+    pan :: (self: *OrbitCamera, dx: f32, dy: f32, height: f32) {
+        s := self.pixelSize(height);
+        self.target = self.target.sub(self.right().scale(dx * s)).add(self.up().scale(dy * s));
+    }
+
+    // Moves the camera towards the target by `factor`: over 1 closer.
+    zoom :: (self: *OrbitCamera, factor: f32) {
+        self.distance = math.clamp(self.distance / factor, self.minDistance, self.maxDistance);
+    }
+
+    // Looks at the sphere of `radius` round `center` from as near as shows
+    // all of it in a `width` by `height` viewport.
+    fit :: (self: *OrbitCamera, center: math.Vec3, radius: f32, width: f32, height: f32) {
+        self.target = center;
+        half := math.tan(self.fov * 0.5);
+        narrow := math.min(half, half * width / height);
+        self.distance = math.clamp(radius * math.sqrt(1.0 + narrow * narrow) / narrow, self.minDistance, self.maxDistance);
+    }
+
+    // Where `p` shows in a `width` by `height` viewport; null when it is
+    // not in front of the camera.
+    project :: (self: OrbitCamera, p: math.Vec3, width: f32, height: f32) -> ?ScreenPoint {
+        depth := p.sub(self.eye()).dot(self.forward());
+        if depth < self.near { return null; }
+        c := self.viewProjection(width, height).mulVec4(.{ x = p.x, y = p.y, z = p.z, w = 1.0 });
+        .{ x = (c.x / c.w + 1.0) * 0.5 * width, y = (1.0 - c.y / c.w) * 0.5 * height, depth = depth }
+    }
+
+    // The ray from the eye through the screen point x, y.
+    ray :: (self: OrbitCamera, x: f32, y: f32, width: f32, height: f32) -> Ray {
+        half := math.tan(self.fov * 0.5);
+        nx := (2.0 * x / width - 1.0) * half * width / height;
+        ny := (1.0 - 2.0 * y / height) * half;
+        dir := self.forward().add(self.right().scale(nx)).add(self.up().scale(ny)).normalize();
+        .{ origin = self.eye(), dir = dir }
+    }
+}
+
+SceneNode :: struct {
+    position: math.Vec3;
+    radius: f32 = 1.0;
+    color: [4]f32 = .[0.8, 0.8, 0.8, 1.0];
+}
+
+// A tube from node `a` to node `b`.
+SceneEdge :: struct {
+    a: i64;
+    b: i64;
+    width: f32 = 0.2;
+    color: [4]f32 = .[0.6, 0.6, 0.6, 1.0];
+}
+
+PickKind :: enum { node; edge; }
+
+// What a pick meets, and its distance from the eye along the ray.
+Pick :: struct {
+    kind: PickKind;
+    index: i64;
+    distance: f32;
+}
+
+Scene :: struct {
+    nodes: List(SceneNode) = .{};
+    edges: List(SceneEdge) = .{};
+
+    deinit :: (self: *Scene) {
+        self.nodes.deinit();
+        self.edges.deinit();
+    }
+
+    addNode :: (self: *Scene, position: math.Vec3, radius: f32 = 1.0, color: [4]f32 = .[0.8, 0.8, 0.8, 1.0]) -> i64 {
+        self.nodes.append(.{ position = position, radius = radius, color = color });
+        self.nodes.len - 1
+    }
+
+    addEdge :: (self: *Scene, a: i64, b: i64, width: f32 = 0.2, color: [4]f32 = .[0.6, 0.6, 0.6, 1.0]) -> i64 {
+        self.edges.append(.{ a = a, b = b, width = width, color = color });
+        self.edges.len - 1
+    }
+
+    // The middle of the nodes' bounds and the radius of the sphere round
+    // it that holds every node; null for no nodes.
+    bounds :: (self: *Scene) -> ?(math.Vec3, f32) {
+        if self.nodes.len == 0 { return null; }
+        lo := self.nodes.items[0].position;
+        hi := lo;
+        for n in self.nodes.items {
+            lo = .{ x = math.min(lo.x, n.position.x - n.radius), y = math.min(lo.y, n.position.y - n.radius), z = math.min(lo.z, n.position.z - n.radius) };
+            hi = .{ x = math.max(hi.x, n.position.x + n.radius), y = math.max(hi.y, n.position.y + n.radius), z = math.max(hi.z, n.position.z + n.radius) };
+        }
+        center := lo.add(hi).scale(0.5);
+        radius : f32 = 0.0;
+        for n in self.nodes.items {
+            r := n.position.distance(center) + n.radius;
+            if r > radius { radius = r; }
+        }
+        .{ center, radius }
+    }
+
+    // The nearest node the ray meets, else the nearest edge; null for
+    // neither. A node or an edge counts `slop` world units wider.
+    pickRay :: (self: *Scene, ray: Ray, slop: f32 = 0.0) -> ?Pick {
+        best : ?Pick = null;
+        for n, i in self.nodes.items, 0.. {
+            oc := ray.origin.sub(n.position);
+            r := n.radius + slop;
+            b := oc.dot(ray.dir);
+            c := oc.dot(oc) - r * r;
+            disc := b * b - c;
+            if disc < 0.0 { continue; }
+            root := math.sqrt(disc);
+            t := 0.0 - b - root;
+            if t < 0.0 { t = 0.0 - b + root; }
+            if t < 0.0 { continue; }
+            if p := best { if t >= p.distance { continue; } }
+            best = .{ kind = .node, index = i, distance = t };
+        }
+        if best != null { return best; }
+        for e, i in self.edges.items, 0.. {
+            a := self.nodes.items[e.a].position;
+            v := self.nodes.items[e.b].position.sub(a);
+            w0 := ray.origin.sub(a);
+            bb := ray.dir.dot(v);
+            cc := v.dot(v);
+            dd := ray.dir.dot(w0);
+            ee := v.dot(w0);
+            denom := cc - bb * bb;
+            tc : f32 = if denom > 0.000001 then (ee - bb * dd) / denom else 0.0;
+            if cc > 0.0 { tc = math.clamp(tc, 0.0, 1.0); } else { tc = 0.0; }
+            sc := bb * tc - dd;
+            if sc < 0.0 { continue; }
+            gap := w0.add(ray.dir.scale(sc)).sub(v.scale(tc)).length();
+            if gap > e.width * 0.5 + slop { continue; }
+            if p := best { if sc >= p.distance { continue; } }
+            best = .{ kind = .edge, index = i, distance = sc };
+        }
+        best
+    }
+
+    // What shows under the screen point x, y; a node or an edge counts
+    // `slopPixels` wider on the screen at the target's distance.
+    pick :: (self: *Scene, camera: OrbitCamera, x: f32, y: f32, width: f32, height: f32, slopPixels: f32 = 0.0) -> ?Pick {
+        self.pickRay(camera.ray(x, y, width, height), slopPixels * camera.pixelSize(height))
+    }
+}
+
+// The shading language of the backend a SceneRenderer draws on: MSL for
+// Metal, GLSL ES 3.0 for GLES.
+SceneShading :: enum { msl; glslEs; }
+
+// The light of a scene: from `direction`, relative to the camera's right,
+// up and backward axes, with `ambient` lighting the side away from it.
+SceneLight :: struct {
+    direction: [3]f32 = .[-0.3, 0.6, 1.0];
+    ambient: f32 = 0.45;
+    diffuse: f32 = 0.55;
+}
+
+SPHERE_RINGS :: 10;
+SPHERE_SEGMENTS :: 16;
+TUBE_SEGMENTS :: 8;
+
+// The instance buffers a renderer writes, one not in flight per frame.
+InstanceBuffers :: struct {
+    buffers: List(BufferHandle) = .{};
+    sizes: List(i64) = .{};
+
+    // A buffer of at least `bytes` that no frame in flight reads.
+    take :: (self: *InstanceBuffers, gpu: GPU, bytes: i64) -> ?BufferHandle {
+        for i in 0..self.buffers.len {
+            b := self.buffers.items[i];
+            if gpu.bufferInFlight(b) { continue; }
+            if self.sizes.items[i] < bytes {
+                gpu.destroyBuffer(b);
+                size := math.max(bytes, 2 * self.sizes.items[i]);
+                nb := gpu.createBuffer(size);
+                if nb == 0 { return null; }
+                self.buffers.items[i] = nb;
+                self.sizes.items[i] = size;
+                return nb;
+            }
+            return b;
+        }
+        nb := gpu.createBuffer(bytes);
+        if nb == 0 { return null; }
+        self.buffers.append(nb);
+        self.sizes.append(bytes);
+        nb
+    }
+
+    deinit :: (self: *InstanceBuffers, gpu: GPU) {
+        for b in self.buffers.items { gpu.destroyBuffer(b); }
+        self.buffers.deinit();
+        self.sizes.deinit();
+    }
+}
+
+SceneRenderer :: struct {
+    gpu: GPU;
+    shader: ShaderHandle = 0;
+    vertices: BufferHandle = 0;
+    indices: IndexHandle = 0;
+    sphereCount: i32 = 0;
+    tubeFirst: i32 = 0;
+    tubeCount: i32 = 0;
+    nodeBuffers: InstanceBuffers = .{};
+    edgeBuffers: InstanceBuffers = .{};
+    light: SceneLight = .{};
+
+    // Makes the shader and the sphere and tube meshes on the renderer's
+    // GPU; false when the backend cannot make one of them.
+    setup :: (self: *SceneRenderer, shading: SceneShading) -> bool {
+        self.shader = if shading == .msl then self.gpu.createShader(SCENE_MSL, "") else self.gpu.createShader(SCENE_VERT_ES, SCENE_FRAG_ES);
+        if self.shader == 0 { return false; }
+        verts : List(MeshVertex) = .{};
+        defer verts.deinit();
+        idx : List(u32) = .{};
+        defer idx.deinit();
+        for r in 0..(SPHERE_RINGS + 1) {
+            polar := math.PI.(f32) * r.(f32) / SPHERE_RINGS.(f32);
+            for s in 0..(SPHERE_SEGMENTS + 1) {
+                around := math.TAU.(f32) * s.(f32) / SPHERE_SEGMENTS.(f32);
+                n : [3]f32 = .[math.sin(polar) * math.cos(around), math.cos(polar), 0.0 - math.sin(polar) * math.sin(around)];
+                verts.append(.{ position = n, normal = n, uv = .[0.0, 0.0] });
+            }
+        }
+        row := SPHERE_SEGMENTS + 1;
+        for r in 0..SPHERE_RINGS {
+            for s in 0..SPHERE_SEGMENTS {
+                a := (r * row + s).(u32);
+                b := ((r + 1) * row + s).(u32);
+                idx.append(a); idx.append(b); idx.append(a + 1);
+                idx.append(a + 1); idx.append(b); idx.append(b + 1);
+            }
+        }
+        self.sphereCount = idx.len.(i32);
+        base := verts.len.(u32);
+        for s in 0..(TUBE_SEGMENTS + 1) {
+            around := math.TAU.(f32) * s.(f32) / TUBE_SEGMENTS.(f32);
+            n : [3]f32 = .[math.cos(around), 0.0, 0.0 - math.sin(around)];
+            verts.append(.{ position = n, normal = n, uv = .[0.0, 0.0] });
+            verts.append(.{ position = .[n[0], 1.0, n[2]], normal = n, uv = .[0.0, 1.0] });
+        }
+        self.tubeFirst = idx.len.(i32);
+        for s in 0..TUBE_SEGMENTS {
+            a := base + (2 * s).(u32);
+            idx.append(a); idx.append(a + 2); idx.append(a + 1);
+            idx.append(a + 1); idx.append(a + 2); idx.append(a + 3);
+        }
+        self.tubeCount = idx.len.(i32) - self.tubeFirst;
+        vbytes := verts.len * @sizeOf(MeshVertex);
+        ibytes := idx.len * 4;
+        self.vertices = self.gpu.createBuffer(vbytes);
+        self.indices = self.gpu.createIndexBuffer(ibytes);
+        if self.vertices == 0 or self.indices == 0 { return false; }
+        self.gpu.updateBuffer(self.vertices, *verts.items[0], vbytes);
+        self.gpu.updateIndexBuffer(self.indices, *idx.items[0], ibytes);
+        true
+    }
+
+    deinit :: (self: *SceneRenderer) {
+        self.nodeBuffers.deinit(self.gpu);
+        self.edgeBuffers.deinit(self.gpu);
+        self.gpu.destroyIndexBuffer(self.indices);
+        self.gpu.destroyBuffer(self.vertices);
+        self.gpu.destroyShader(self.shader);
+    }
+
+    // Draws `scene` as `camera` sees it into the open frame or pass, a
+    // `width` by `height` viewport. It tests and writes depth, draws
+    // opaque and culls back faces, and leaves depth off, alpha blending
+    // and no culling set after it.
+    draw :: (self: *SceneRenderer, scene: *Scene, camera: OrbitCamera, width: f32, height: f32) {
+        gpu := self.gpu;
+        viewProj := camera.viewProjection(width, height);
+        r := camera.right();
+        u := camera.up();
+        f := camera.forward();
+        d := self.light.direction;
+        toLight := r.scale(d[0]).add(u.scale(d[1])).sub(f.scale(d[2])).normalize();
+        light : [8]f32 = .[toLight.x, toLight.y, toLight.z, 0.0, self.light.ambient, self.light.diffuse, 0.0, 0.0];
+
+        gpu.setDepthMode(.less);
+        gpu.setBlendMode(.opaque);
+        gpu.setCullMode(.back);
+        gpu.setShader(self.shader);
+        gpu.setVertexBuffer(self.vertices);
+        gpu.setIndexBuffer(self.indices);
+        gpu.setVertexConstants(1, *viewProj.data[0], 64);
+        gpu.setFragmentConstants(0, *light[0], 32);
+
+        if scene.nodes.len > 0 {
+            inst := mem.alloc(context.allocator, MeshInstance, scene.nodes.len);
+            defer mem.free(context.allocator, inst);
+            for n, i in scene.nodes.items, 0.. {
+                s := n.radius;
+                p := n.position;
+                inst[i] = .{ transform = .[s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, p.x, p.y, p.z, 1.0], color = n.color };
+            }
+            bytes := scene.nodes.len * @sizeOf(MeshInstance);
+            if buf := self.nodeBuffers.take(gpu, bytes) {
+                gpu.updateBuffer(buf, inst.ptr, bytes);
+                gpu.setInstanceBuffer(buf);
+                gpu.drawIndexedInstanced(0, self.sphereCount, scene.nodes.len.(i32));
+            }
+        }
+        if scene.edges.len > 0 {
+            inst := mem.alloc(context.allocator, MeshInstance, scene.edges.len);
+            defer mem.free(context.allocator, inst);
+            for e, i in scene.edges.items, 0.. {
+                a := scene.nodes.items[e.a].position;
+                v := scene.nodes.items[e.b].position.sub(a);
+                len := v.length();
+                y := if len > 0.0 then v.scale(1.0 / len) else math.Vec3{ x = 0.0, y = 1.0, z = 0.0 };
+                side := if math.abs(y.y) < 0.9 then math.Vec3{ x = 0.0, y = 1.0, z = 0.0 } else math.Vec3{ x = 1.0, y = 0.0, z = 0.0 };
+                x := side.cross(y).normalize();
+                z := x.cross(y);
+                w := e.width * 0.5;
+                inst[i] = .{
+                    transform = .[x.x * w, x.y * w, x.z * w, 0.0, v.x, v.y, v.z, 0.0, z.x * w, z.y * w, z.z * w, 0.0, a.x, a.y, a.z, 1.0],
+                    color = e.color,
+                };
+            }
+            bytes := scene.edges.len * @sizeOf(MeshInstance);
+            if buf := self.edgeBuffers.take(gpu, bytes) {
+                gpu.updateBuffer(buf, inst.ptr, bytes);
+                gpu.setInstanceBuffer(buf);
+                gpu.drawIndexedInstanced(self.tubeFirst, self.tubeCount, scene.edges.len.(i32));
+            }
+        }
+        gpu.setDepthMode(.disabled);
+        gpu.setBlendMode(.alpha);
+        gpu.setCullMode(.none);
+    }
+}
+
+SCENE_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct MeshInstance {
+    float4x4 transform;
+    float4 color;
+};
+
+struct Light {
+    float4 toLight;
+    float4 shade;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+    float4 color;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  uint iid [[instance_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& viewProj [[buffer(1)]],
+                  device const MeshInstance* instances [[buffer(9)]]) {
+    float4x4 t = instances[iid].transform;
+    VOut o;
+    o.position = viewProj * t * float4(float3(verts[vid].position), 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3x3(t[0].xyz, t[1].xyz, t[2].xyz) * float3(verts[vid].normal);
+    o.color = instances[iid].color;
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]], constant Light& light [[buffer(0)]]) {
+    float lit = light.shade.x + light.shade.y * max(dot(normalize(v.normal), light.toLight.xyz), 0.0);
+    return float4(v.color.rgb * lit, v.color.a);
+}
+MSL;
+
+SCENE_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 3) in mat4 iTransform;
+layout(location = 7) in vec4 iColor;
+uniform mat4 uProj;
+out vec3 vNormal;
+out vec4 vColor;
+void main() {
+    vNormal = mat3(iTransform) * aNormal;
+    vColor = iColor;
+    gl_Position = uProj * iTransform * vec4(aPos, 1.0);
+}
+GLSL;
+
+SCENE_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vNormal;
+in vec4 vColor;
+layout(std140) uniform uFrag0 {
+    vec4 toLight;
+    vec4 shade;
+};
+out vec4 FragColor;
+void main() {
+    float lit = shade.x + shade.y * max(dot(normalize(vNormal), toLight.xyz), 0.0);
+    FragColor = vec4(vColor.rgb * lit, vColor.a);
+}
+GLSL;
