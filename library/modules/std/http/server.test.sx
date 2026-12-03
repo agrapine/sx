@@ -890,7 +890,7 @@ nodelayCloexec :: scope {
 rentedBuffers :: scope {
     route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "rented"; }
 
-    @test("an idle keep-alive connection holds no read buffer and no write buffer, and its next request takes them from the pool of its shard") {
+    @test("an idle keep-alive connection holds no read or write buffer, and its next request takes a write buffer from the pool of its shard and a read buffer where no ring buffer holds it") {
         ev : io.Evented = .{ threadLimit = 0 };
         ev.setup() catch { @panic("no setup of io.Evented"); };
         defer ev.deinit();
@@ -925,10 +925,125 @@ rentedBuffers :: scope {
                 try test.expect(live >= 0, "live conn slot");
                 try test.expect(sh.slotAt(live).readBuf == null, "an idle connection holds no read buffer");
                 try test.expect(sh.slotAt(live).wbuf == null, "an idle connection holds no write buffer");
-                try test.expectEqual(sh.readPoolN, 1);
+                // On io_uring the request is served from the ring buffer
+                // of its receive.
+                try test.expectEqual(sh.readPoolN, if sh.slotAt(live).has(.recvRing) then 0 else 1);
                 try test.expectEqual(sh.wbufPoolN, 1);
                 round += 1;
             }
+        }
+    }
+}
+
+private parkGate : i64 = 0;
+
+ringViews :: scope {
+    // A round trip that yields to the server between its reads.
+    ask :: (fd: i32, text: string, buf: [*]u8, cap: i64) -> string {
+        c.write(fd, text.ptr, text.len);
+        total : i64 = 0;
+        tries := 0;
+        while tries < 100000 {
+            context.io.sleep(io.ms(0)) catch {};
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re { total += n; }
+            if respComplete(buf, total) { return string{ ptr = buf, len = total }; }
+            tries += 1;
+        }
+        ""
+    }
+
+    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        if req.path.len > 6 and req.path[0 .. 6] == "/park/" {
+            p := req.path;
+            while parkGate == 0 { context.io.sleep(io.ms(1)) catch {}; }
+            resp.body = p;
+            return;
+        }
+        resp.body = "b";
+    }
+
+    @test("a request whose body passes the first receive is read in a read buffer of the pool, which goes back to the pool after it") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+            body : [*]u8 = context.allocator.allocBytes(4000);
+            defer context.allocator.deallocBytes(body);
+            c.memset(body, 'x', 4000);
+
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route, 0);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            head := "POST /u HTTP/1.1\r\nHost: t\r\nContent-Length: 4000\r\n\r\n";
+            c.write(fd, head.ptr, head.len);
+            c.write(fd, body, 1000);
+            pump(20);
+            resp := ask(fd, string{ ptr = *body[1000], len = 3000 }, rbuf, cap);
+            try test.expect(contains(resp, "\r\n\r\nb"), "the response to the upload");
+            pump(5);
+            sh := srv.shard;
+            live : i64 = -1;
+            i : i64 = 0;
+            while i < sh.slotHigh {
+                if sh.slotAt(i).state != 0 { live = i; break; }
+                i += 1;
+            }
+            try test.expect(live >= 0, "live conn slot");
+            try test.expect(sh.slotAt(live).readBuf == null, "an idle connection holds no read buffer");
+            try test.expectEqual(sh.readPoolN, 1);
+        }
+    }
+
+    @test("the path that a handler views before it parks holds its bytes while 600 requests of another connection come") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 4096;
+            abuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(abuf);
+            bbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(bbuf);
+
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 1000 };
+            srv := try http.Server.init(cfg, route, 0);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            a := dialPort(srv.cfg.port);
+            try test.expect(a >= 0, "dial a");
+            defer c.close(a);
+            areq := "GET /park/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(a, areq.ptr, areq.len);
+            pump(20);
+
+            b := dialPort(srv.cfg.port);
+            try test.expect(b >= 0, "dial b");
+            defer c.close(b);
+            breq := "GET /bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb HTTP/1.1\r\nHost: t\r\n\r\n";
+            n := 0;
+            while n < 600 {
+                resp := ask(b, breq, bbuf, cap);
+                try test.expect(contains(resp, "\r\n\r\nb"), "a response to b");
+                n += 1;
+            }
+
+            parkGate = 1;
+            resp := roundtrip(a, "", abuf, cap);
+            try test.expect(contains(resp, "\r\n\r\n/park/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "the parked handler answers with its path");
         }
     }
 }

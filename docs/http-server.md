@@ -106,6 +106,12 @@ once each returned.
   request. It gives them back when it waits for its next request, so an idle
   keep-alive connection holds neither. A buffer that grew past the pool size
   stays with its connection. The pools are freed at `Server.close()`.
+- On io_uring, a plaintext request that one receive gives whole is parsed and
+  served from the buffer of the worker's buffer ring that the kernel filled:
+  no read buffer and no copy. Bytes left after the dispatch move to a read
+  buffer of the pool, and the ring buffer goes back to the kernel. A handler
+  that parks keeps the ring buffer's memory until it returns: a spare buffer
+  of the shard takes its place in the ring, so the ring keeps all its buffers.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected

@@ -586,6 +586,15 @@ private ConnBits :: enum flags u64 {
     tlsWrWantRead;
     // The connection runs TLS: `ext` holds its session.
     tls;
+    // `readBuf` is the ring buffer `Conn.ringBid` of the worker: the request
+    // that one receive gave whole is parsed and served from it, with no
+    // copy. `ringRelease` gives it back to the kernel.
+    ringView;
+    // A handler that parked views its request in the ring memory that the
+    // detach took from the ring (`ringHold`): `readBuf`, or
+    // `ConnExt.heldReadBuf` after a growth. It goes back to the spare list
+    // of the shard when the handler returns (`ringGive`).
+    ringHeld;
 }
 
 private Conn :: struct {
@@ -600,8 +609,11 @@ private Conn :: struct {
     // `bodyRemaining` counting trailer lines).
     bodyMode: u8 = 0;
     // The bucket of the deadline wheel that holds the slot (see `wheelAt`).
-    wheelBucket: ?u16 = null;
+    wheelBucket: ?@int(15, .unsigned) = null;
     bchState: u8 = 0;
+    // The id of the ring buffer that `readBuf` is (`ringView`): a ring has
+    // at most 32768 buffers.
+    ringBid: ?@int(15, .unsigned) = null;
     // Bumped on close: a job completion of an earlier connection of the
     // slot is dropped.
     gen: u32 = 0;
@@ -789,6 +801,7 @@ private onInlineDetach :: (ctx: *void) {
     conn.put(.headReq, ir.isHead);
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
     srv.hotArena = null;
+    if conn.has(.ringView) { srv.ringHold(conn); }
     // A handler that reads its body keeps the read watch: its events wake
     // the reader. The handler deadline starts at the end of the body. A
     // body that ended in bad framing or a read fault keeps CONN_BODY, so
@@ -1985,7 +1998,7 @@ WorkerServer :: struct {
 
     wheelLink :: (self: *WorkerServer, slot: i64, b: i64) {
         c: *Conn = self.slotAt(slot);
-        c.wheelBucket = b.(u16);
+        c.wheelBucket = b.(@int(15, .unsigned));
         c.wheelPrev = null;
         c.next = self.wheelHeads[b];
         if h := self.wheelHeads[b] { self.slotAt(h).wheelPrev = slot.(SlotIx); }
@@ -2140,6 +2153,14 @@ WorkerServer :: struct {
     // wall clock set to 1969-12-31 23:59:59 and serve the zeroed buffer.
     dateSecs: i64 = -(1 << 62);
     dateCache: DateBuf = .{};
+    // On io_uring: buffers of the ring size from the allocator of the ring,
+    // `ringAlloc`, at most `BUF_POOL_MAX`. A detach gives one to the ring in
+    // place of the ring buffer that the parked handler views (`ringHold`),
+    // and that memory comes back to the list when the handler returns. A
+    // receive is viewed in its ring buffer only where the list holds one.
+    ringSpare: ?*PoolBuf = null;
+    ringSpareN: i64 = 0;
+    ringAlloc: ?Allocator = null;
     gap1: [park.LINE]u8 = ---;
 
     // The current Date header value for a response serialized on the loop
@@ -2313,7 +2334,10 @@ WorkerServer :: struct {
     }
 
     // A completion of the multishot receive of the connection in `slot`.
-    // Its buffer goes back to the ring at once: the bytes go to `readBuf`.
+    // A connection that waits for a request with no byte buffered views the
+    // ring buffer of the completion (`ringView`) until the dispatch of its
+    // bytes returns. Else the bytes go to `readBuf`, and the buffer goes
+    // back to the ring at once.
     connRecv :: (self: *WorkerServer, slot: i64, res: i32, flags: u32) {
         inline if @host.os == .linux {
             c: *Conn = self.slotAt(slot);
@@ -2322,6 +2346,7 @@ WorkerServer :: struct {
             more := evm.evented.ringMore(flags);
             handing := c.has(.h2Wait) or c.has(.takeWait);
             if bid := evm.evented.recvBufferId(flags) {
+                viewed := false;
                 if res > 0 {
                     if handing {
                         if !self.recvKeep(slot, br.buffer(bid), res.(i64), false) {
@@ -2331,11 +2356,36 @@ WorkerServer :: struct {
                             self.connClose(slot);
                         }
                     } else if c.has(.watching) and c.state != CONN_LINGER and !c.has(.closeAfter) {
-                        self.recvAppend(slot, br.buffer(bid), res.(i64));
+                        // The view needs a spare buffer, which a detach of its
+                        // handler gives the ring, and read buffers of the
+                        // pool larger than a ring buffer: the bytes move to
+                        // one where the view ends with bytes left, and a
+                        // view is no buffer of the pool size.
+                        if c.readBuf == null and (c.state == CONN_READING or c.state == CONN_KEEPALIVE) and !c.has(.readPaused)
+                            and c.inlineFiber == null and !c.has(.fiberOn) and self.readPoolSize > br.size {
+                            if self.ringSpare == null {
+                                self.ringAlloc = br.allocator;
+                                nb := br.allocator.allocBytes(br.size);
+                                if nb != null { self.ringGive(nb.([*]u8)); }
+                            }
+                            viewed = self.ringSpare != null;
+                        }
+                        if viewed {
+                            c.readBuf = br.buffer(bid);
+                            c.readLen = res.(u32);
+                            c.readCap = br.size.(u32);
+                            c.ringBid = bid.(@int(15, .unsigned));
+                            c.on(.ringView);
+                            countAdd(*self.stBytesIn, res.(i64));
+                        } else {
+                            self.recvAppend(slot, br.buffer(bid), res.(i64));
+                        }
                     }
                 }
-                br.recycle(bid);
-                br.publish();
+                if !viewed {
+                    br.recycle(bid);
+                    br.publish();
+                }
             }
             if !more {
                 c.off(.recvLive);
@@ -2377,6 +2427,20 @@ WorkerServer :: struct {
             if c.has(.readPaused) and !(c.state == CONN_WRITING and c.has(.tlsWrWantRead)) { return; }
             self.dispatchReady(slot, true, false, c.has(.recvEof));
             if !onReactor() { return; }
+            if c.has(.ringView) {
+                if c.readLen == 0 {
+                    vb := c.ringBid?!;
+                    c.readBuf = null;
+                    c.readCap = 0;
+                    c.ringBid = null;
+                    c.off(.ringView);
+                    br.recycle(vb.(u16));
+                    br.publish();
+                } else if !self.ringRelease(c, true) {
+                    self.emit(EventKind.READ_FAULT, slot, 0);
+                    self.connClose(slot);
+                }
+            }
             self.redriveAll();
         }
     }
@@ -3916,9 +3980,14 @@ WorkerServer :: struct {
 
     // Moves the read buffer of `slot` to one of `want` bytes, or gives false
     // where `want` is past `READ_BUF_LIMIT` or the allocator has no memory.
+    // A ring view moves to a read buffer of the pool where `want` fits it.
     growReadBufTo :: (self: *WorkerServer, slot: i64, want: i64) -> bool {
         if want > READ_BUF_LIMIT { return false; }
         conn: *Conn = self.slotAt(slot);
+        if conn.has(.ringView) and want <= self.readPoolSize {
+            if !self.ringRelease(conn, true) { return false; }
+            return conn.readBuf != null or self.rentReadBuf(conn);
+        }
         nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
         if nb == null { return false; }
         if conn.readLen > 0 { c.memcpy(nb, conn.readBuf, conn.readLen); }
@@ -3937,6 +4006,7 @@ WorkerServer :: struct {
     // memory for the sidecar that holds it: the buffer stays.
     dropReadBuf :: (self: *WorkerServer, slot: i64) -> bool {
         conn: *Conn = self.slotAt(slot);
+        if conn.has(.ringView) { return self.ringRelease(conn, false); }
         held := false;
         if conn.inlineFiber != null and conn.readBuf != null {
             x := self.ensureExt(conn) ?? { return false; };
@@ -3971,12 +4041,20 @@ WorkerServer :: struct {
 
     // The read buffer of `conn` holds no byte and no view: a buffer of the
     // pool size goes back to the pool. A buffer of another size stays with
-    // the slot for its next request.
+    // the slot for its next request. A ring buffer (`ringView`) is smaller
+    // than the pool size: the end of `connRecv` gives it back.
     idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readCap.(i64) == self.readPoolSize { self.giveReadBuf(conn); }
+        if conn.readCap.(i64) != self.readPoolSize { return; }
+        self.putReadBuf(conn.readBuf, conn.readCap);
+        conn.readBuf = null;
+        conn.readCap = 0;
     }
 
     giveReadBuf :: (self: *WorkerServer, conn: *Conn) {
+        if conn.has(.ringView) {
+            self.ringRelease(conn, false);
+            return;
+        }
         self.putReadBuf(conn.readBuf, conn.readCap);
         conn.readBuf = null;
         conn.readCap = 0;
@@ -4022,8 +4100,68 @@ WorkerServer :: struct {
     // back to the pool, and a buffer that a receive grew past `readBufCap`
     // goes to the allocator. A buffer between the two stays with the slot.
     closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readCap.(i64) != self.readPoolSize and conn.readCap.(i64) <= self.srv.cfg.readBufCap { return; }
+        if !conn.has(.ringView) and conn.readCap.(i64) != self.readPoolSize and conn.readCap.(i64) <= self.srv.cfg.readBufCap { return; }
         self.giveReadBuf(conn);
+    }
+
+    // Ends the view of `conn` on its ring buffer, and gives the buffer back
+    // to the kernel. With `keep`, the `readLen` bytes of the view move to a
+    // read buffer of the pool first: false where the allocator has no
+    // memory for it, and the view stays.
+    ringRelease :: (self: *WorkerServer, conn: *Conn, keep: bool) -> bool {
+        inline if @host.os == .linux {
+            src := conn.readBuf;
+            conn.readBuf = null;
+            if keep and conn.readLen > 0 {
+                if !self.rentReadBuf(conn) {
+                    conn.readBuf = src;
+                    return false;
+                }
+                c.memcpy(conn.readBuf, src, conn.readLen);
+            } else {
+                conn.readCap = 0;
+            }
+            br := evm.evented.workerBufRing(self.core?!, 0, 0)?!;
+            br.recycle((conn.ringBid?!).(u16));
+            br.publish();
+            conn.ringBid = null;
+            conn.off(.ringView);
+        }
+        return true;
+    }
+
+    // The handler of the request in the ring buffer of `conn` parked: a
+    // spare buffer takes the place of that buffer in the ring, and the slot
+    // keeps the memory of the buffer while the handler views it.
+    ringHold :: (self: *WorkerServer, conn: *Conn) {
+        inline if @host.os == .linux {
+            br := evm.evented.workerBufRing(self.core?!, 0, 0)?!;
+            bid := (conn.ringBid?!).(u16);
+            sp := self.ringSpare?!;
+            self.ringSpare = sp.next;
+            self.ringSpareN -= 1;
+            vb : *void = sp;
+            _ = br.replace(bid, vb.([*]u8));
+            br.recycle(bid);
+            br.publish();
+            conn.ringBid = null;
+            conn.off(.ringView);
+            conn.on(.ringHeld);
+        }
+    }
+
+    // Puts the ring-size buffer `b` on the spare list, or gives it to the
+    // allocator of the ring where the list is full.
+    ringGive :: (self: *WorkerServer, b: [*]u8) {
+        if self.ringSpareN < BUF_POOL_MAX {
+            vb : *void = b;
+            pb : *PoolBuf = vb.(*PoolBuf);
+            pb.next = self.ringSpare;
+            self.ringSpare = pb;
+            self.ringSpareN += 1;
+            return;
+        }
+        self.ringAlloc?!.deallocBytes(b);
     }
 
     // Puts the write buffer `b` of `cap` bytes on the pool, or gives it to
@@ -4042,6 +4180,11 @@ WorkerServer :: struct {
     }
 
     freePools :: (self: *WorkerServer) {
+        while b := self.ringSpare {
+            self.ringSpare = b.next;
+            self.ringAlloc?!.deallocBytes(b);
+        }
+        self.ringSpareN = 0;
         while b := self.readPool {
             self.readPool = b.next;
             self.srv.ownAlloc.deallocBytes(b);
@@ -4439,6 +4582,12 @@ WorkerServer :: struct {
                 if hd.authLen > 0 { req.authority = string{ ptr = *raw[hd.authOff], len = hd.authLen }; }
                 req.version = string{ ptr = *raw[hd.vs], len = req.version.len };
                 req.headersRaw = string{ ptr = *raw[hd.hdrStart], len = req.headersRaw.len };
+                // The body reader takes its bytes from a read buffer of the
+                // slot, which grows and moves.
+                if conn.has(.ringView) and !self.ringRelease(conn, true) {
+                    self.respondErrorClose(slot, 503);
+                    return false;
+                }
                 if hd.teCount > 0 {
                     conn.bodyMode = 2;
                     conn.bchState = 0;
@@ -4720,11 +4869,19 @@ WorkerServer :: struct {
             }
         }
         detached := ir.detached;
+        consumed := total;
         if !detached and (resp.upgrade != null or refused != null) { self.hotArena = null; }
         if up := resp.upgrade {
             sw := Switch{ upgrade = up, arena = .reactor(ra) };
             if live { conn.ext?!.switched = sw; } else { self.dropHeld(sw); }
         } else if up := refused {
+            // The drop can park. The connection closes after the 500 of the
+            // refused upgrade: its bytes past the request go with the view.
+            if conn.has(.ringView) {
+                self.ringRelease(conn, false);
+                conn.readLen = 0;
+                consumed = 0;
+            }
             self.dropHeld(Switch{ upgrade = up, arena = .reactor(ra) });
             live = live and conn.gen == gen;
         } else {
@@ -4733,7 +4890,28 @@ WorkerServer :: struct {
         // The slot of a detached handler stays draining until here: a
         // `dropHeld` above can park. Until `inlineFiber` is null, a growth of
         // the read buffer keeps the first buffer in `heldReadBuf`.
-        if detached { conn.inlineFiber = null; }
+        if detached {
+            conn.inlineFiber = null;
+            // The ring memory of a `ringHold` is the held buffer after a
+            // growth, else the read buffer: its bytes past the request move
+            // to a read buffer of the pool below.
+            if conn.has(.ringHeld) {
+                if x := conn.ext {
+                    if x.heldReadBuf != null {
+                        self.ringGive(x.heldReadBuf);
+                        x.heldReadBuf = null;
+                        conn.off(.ringHeld);
+                    }
+                }
+                if conn.has(.ringHeld) and !live {
+                    self.ringGive(conn.readBuf);
+                    conn.readBuf = null;
+                    conn.readCap = 0;
+                    conn.readLen = 0;
+                    conn.off(.ringHeld);
+                }
+            }
+        }
         if x := conn.ext {
             if x.heldReadBuf != null {
                 self.srv.ownAlloc.deallocBytes(x.heldReadBuf);
@@ -4750,11 +4928,26 @@ WorkerServer :: struct {
             return false;
         }
         countAdd(*self.stRequests, 1);
-        rest := conn.readLen - total;
-        if total > 0 and rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[total], rest); }
+        rest := conn.readLen - consumed;
+        if consumed > 0 and rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
         conn.readLen = rest.(u32);
         conn.resetParse();
         if detached or streamed {
+            if conn.has(.ringHeld) {
+                ring := conn.readBuf;
+                conn.readBuf = null;
+                conn.readCap = 0;
+                if rest > 0 {
+                    if self.rentReadBuf(conn) {
+                        c.memcpy(conn.readBuf, ring, rest);
+                    } else {
+                        conn.readLen = 0;
+                        conn.on(.closeAfter);
+                    }
+                }
+                self.ringGive(ring);
+                conn.off(.ringHeld);
+            }
             conn.state = CONN_READING;
             self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
             rae := false;

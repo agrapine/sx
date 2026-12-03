@@ -2426,7 +2426,9 @@ evented :: scope {
         // Linux 5.19). Only the worker that set it up uses it.
         BufRing :: struct {
             entries: [*]ur.BufEntry = null;
-            bytes: [*]u8 = null;
+            // The memory of each buffer id: an allocation of `size` bytes
+            // from `allocator`.
+            addrs: [*][*]u8 = null;
             count: i64 = 0;
             size: i64 = 0;
             group: u16 = 0;
@@ -2436,7 +2438,17 @@ evented :: scope {
             allocator: Allocator = context.allocator;
 
             buffer :: (br: *BufRing, bid: u16) -> [*]u8 {
-                return *br.bytes[bid.(i64) * br.size];
+                return br.addrs[bid];
+            }
+
+            // Gives buffer id `bid` the memory `b` (`size` bytes from
+            // `allocator`) in place of its own, which the caller takes and
+            // frees with `allocator`. Only for a buffer that the kernel does
+            // not hold: its completion came, and no `recycle` of it followed.
+            replace :: (br: *BufRing, bid: u16, b: [*]u8) -> [*]u8 {
+                old := br.addrs[bid];
+                br.addrs[bid] = b;
+                return old;
             }
 
             // Gives the buffer `bid` back to the kernel at the next `publish`.
@@ -2459,9 +2471,20 @@ evented :: scope {
                 if br.entries == null { return; }
                 ur.unregisterBufRing(br.ringFd, br.group);
                 mem.pageAllocator.deallocBytes(br.entries);
-                br.allocator.deallocBytes(br.bytes);
+                freeBufs(br.allocator, br.addrs, br.count);
                 br.entries = null;
+                br.addrs = null;
             }
+        }
+
+        // Frees the first `n` buffers of `addrs`, then `addrs`.
+        freeBufs :: (a: Allocator, addrs: [*][*]u8, n: i64) {
+            i : i64 = 0;
+            while i < n {
+                a.deallocBytes(addrs[i]);
+                i += 1;
+            }
+            a.deallocBytes(addrs);
         }
 
         // Sets up `br` on the ring of the worker of the calling fiber, with
@@ -2472,18 +2495,25 @@ evented :: scope {
             if count <= 0 or count > 32768 or (count & (count - 1)) != 0 or size <= 0 or size > 0xffffffff { return false; }
             ents := mem.pageAllocator.allocBytes(count * @sizeOf(ur.BufEntry));
             if ents == null { return false; }
-            bytes := context.allocator.allocBytes(count * size);
-            if bytes == null {
+            addrs : [*][*]u8 = mem.alloc(context.allocator, [*]u8, count).ptr;
+            if addrs == null {
                 mem.pageAllocator.deallocBytes(ents);
                 return false;
+            }
+            made : i64 = 0;
+            while made < count {
+                b := context.allocator.allocBytes(size);
+                if b == null { break; }
+                addrs[made] = b.([*]u8);
+                made += 1;
             }
             fd := w.loop.ring?!.fd;
-            if !ur.registerBufRing(fd, ents, count.(u32), group) {
-                context.allocator.deallocBytes(bytes);
+            if made < count or !ur.registerBufRing(fd, ents, count.(u32), group) {
+                freeBufs(context.allocator, addrs, made);
                 mem.pageAllocator.deallocBytes(ents);
                 return false;
             }
-            br.* = .{ entries = ents.([*]ur.BufEntry), bytes = bytes.([*]u8), count = count, size = size, group = group, ringFd = fd, allocator = context.allocator };
+            br.* = .{ entries = ents.([*]ur.BufEntry), addrs = addrs, count = count, size = size, group = group, ringFd = fd, allocator = context.allocator };
             for i in 0..count { br.recycle(i.(u16)); }
             br.publish();
             return true;
