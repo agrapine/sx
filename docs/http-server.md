@@ -91,8 +91,8 @@ once each returned.
 - The handler runs under a **per-request arena**: everything it allocates
   through the implicit context dies with the request. On a worker loop, a
   plaintext response body of 4 KiB or more goes to the socket from its own
-  memory, after the head in the write buffer, and the request arena stays
-  until the send ends. A smaller body, a TLS body and a body that views the
+  memory, after the head in the write buffer. A body in the request arena
+  keeps the arena until the send ends. A smaller body, a TLS body and a body that views the
   request bytes are copied into the write buffer of the connection.
 
 ### Allocator and thread-safety rules
