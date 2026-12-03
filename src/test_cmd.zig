@@ -19,6 +19,7 @@ const TestOpts = struct {
     no_cache: bool = false,
     show_timing: bool = false,
     explicit_opt: bool = false,
+    progress_interval_s: i64 = 30,
     extra_args: std.ArrayList([]const u8) = .empty,
 };
 
@@ -91,6 +92,16 @@ pub fn run(
                 return error.CompileError;
             }
             opts.timeout = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--progress-interval")) {
+            i += 1;
+            if (i >= raw_args.len) {
+                std.debug.print("error: --progress-interval requires a positive integer (seconds)\n", .{});
+                return error.CompileError;
+            }
+            opts.progress_interval_s = positiveInt(raw_args[i]) orelse {
+                std.debug.print("error: --progress-interval requires a positive integer (seconds), got '{s}'\n", .{raw_args[i]});
+                return error.CompileError;
+            };
         } else if (std.mem.eql(u8, arg, "--fail-fast")) {
             opts.fail_fast = true;
         } else if (std.mem.eql(u8, arg, "--update-goldens")) {
@@ -286,6 +297,8 @@ pub fn run(
     const show_status = !opts.list_only and !opts.no_run;
     const compile_start = std.Io.Timestamp.now(io, .awake);
     var compile_line_live = false;
+    var compile_progress: ?CompileProgress = null;
+    defer stopCompileProgress(allocator, io, &compile_progress);
 
     if (show_status) {
         if (binary_cached and !discovered.has_comptime_stage) {
@@ -293,6 +306,8 @@ pub fn run(
         } else if (is_tty) {
             printCompilingLive(allocator, target_summary);
             compile_line_live = true;
+        } else {
+            compile_progress = try CompileProgress.start(allocator, io, target_summary, compile_start, opts.progress_interval_s);
         }
     }
 
@@ -307,6 +322,7 @@ pub fn run(
         timer.mark();
         const ir_mod = comp.lowerOnly() catch {
             clearTransientLine(compile_line_live);
+            stopCompileProgress(allocator, io, &compile_progress);
             comp.renderDiagnostics();
             return error.CompileError;
         };
@@ -336,6 +352,7 @@ pub fn run(
             if (show_status and discovered.has_comptime_stage) {
                 clearTransientLine(compile_line_live);
                 compile_line_live = false;
+                stopCompileProgress(allocator, io, &compile_progress);
                 const compile_ns: i64 = @intCast(@max(0, compile_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
                 printPhaseHeader(allocator, .compiled, target_summary, compile_ns, "binary cached");
             }
@@ -343,6 +360,7 @@ pub fn run(
             timer.mark();
             comp.generateCode() catch {
                 clearTransientLine(compile_line_live);
+                stopCompileProgress(allocator, io, &compile_progress);
                 comp.renderDiagnostics();
                 return error.CompileError;
             };
@@ -389,6 +407,7 @@ pub fn run(
                 bin_path_opt = built_path;
             }
 
+            stopCompileProgress(allocator, io, &compile_progress);
             if (show_status) {
                 const compile_ns: i64 = @intCast(@max(0, compile_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
                 printPhaseHeader(allocator, .compiled, target_summary, compile_ns, null);
@@ -397,6 +416,7 @@ pub fn run(
     } else if (show_status) {
         clearTransientLine(compile_line_live);
         compile_line_live = false;
+        stopCompileProgress(allocator, io, &compile_progress);
         comp.renderDiagnostics();
         const compile_ns: i64 = @intCast(@max(0, compile_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
         printPhaseHeader(allocator, .compiled, target_summary, compile_ns, "comptime only");
@@ -843,6 +863,57 @@ fn printCompilingLive(allocator: std.mem.Allocator, target_summary: []const u8) 
     writeStderr(msg);
 }
 
+/// The task that writes a compile progress line each interval while stderr
+/// is not a terminal. It allocates nothing: `sx.heap.allocator` serves one
+/// thread.
+const CompileProgress = struct {
+    task: std.Io.Future(std.Io.Cancelable!void),
+    line_buf: []u8,
+
+    const line_fmt = "  ⋯ Compiling {s}... ({d}s)\n";
+
+    fn start(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        target_summary: []const u8,
+        compile_start: std.Io.Timestamp,
+        interval_s: i64,
+    ) !?CompileProgress {
+        const line_buf = try allocator.alloc(u8, std.fmt.count(line_fmt, .{ target_summary, std.math.maxInt(i64) }));
+        const task = io.concurrent(writeLines, .{ io, target_summary, compile_start, std.Io.Duration.fromSeconds(interval_s), line_buf }) catch {
+            allocator.free(line_buf);
+            return null;
+        };
+        return .{ .task = task, .line_buf = line_buf };
+    }
+
+    /// Each line goes out in one write under the stderr lock of
+    /// `std.debug.print`, so it does not split a diagnostic.
+    fn writeLines(
+        io: std.Io,
+        target_summary: []const u8,
+        compile_start: std.Io.Timestamp,
+        interval: std.Io.Duration,
+        line_buf: []u8,
+    ) std.Io.Cancelable!void {
+        while (true) {
+            try io.sleep(interval, .awake);
+            const elapsed_s = compile_start.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds();
+            const stderr = std.debug.lockStderr(line_buf);
+            defer std.debug.unlockStderr();
+            stderr.file_writer.interface.print(line_fmt, .{ target_summary, elapsed_s }) catch {};
+        }
+    }
+};
+
+fn stopCompileProgress(allocator: std.mem.Allocator, io: std.Io, progress: *?CompileProgress) void {
+    const p = progress.* orelse return;
+    var task = p.task;
+    task.cancel(io) catch {};
+    allocator.free(p.line_buf);
+    progress.* = null;
+}
+
 const PhaseKind = enum { compiled, cached };
 
 fn printPhaseHeader(
@@ -1084,6 +1155,11 @@ fn formatDur(allocator: std.mem.Allocator, dur_ns: i64) ![]const u8 {
     return std.fmt.allocPrint(allocator, "{d}.{d:0>2}s", .{ secs, hundredths });
 }
 
+fn positiveInt(text: []const u8) ?i64 {
+    const n = std.fmt.parseInt(i64, text, 10) catch return null;
+    return if (n > 0) n else null;
+}
+
 fn writeStderr(s: []const u8) void {
     if (s.len == 0) return;
     _ = std.c.write(2, s.ptr, s.len);
@@ -1126,6 +1202,9 @@ fn printTestUsage() void {
         \\  -F <path>            Framework search path (repeatable)
         \\  --lflags <flag>      Extra linker flag (repeatable)
         \\  --time               Show compilation and execution timing breakdown
+        \\  --progress-interval <secs>
+        \\                       Seconds between compile progress lines when stderr is
+        \\                       not a terminal (default: 30)
         \\
     , .{});
 }
