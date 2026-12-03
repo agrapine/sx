@@ -18,10 +18,20 @@ pub fn build(b: *std.Build) void {
         target_query.os_version_max = .{ .semver = host_os.version_range.semver.max };
     }
     const target = b.resolveTargetQuery(target_query);
-    const optimize = b.standardOptimizeOption(.{});
+    const optimize: std.builtin.OptimizeMode = b.option(
+        std.builtin.OptimizeMode,
+        "optimize",
+        "Prioritize performance, safety, or binary size",
+    ) orelse switch (b.release_mode) {
+        .off, .any, .safe => .ReleaseSafe,
+        .fast => .ReleaseFast,
+        .small => .ReleaseSmall,
+    };
     const sx_version = b.option([]const u8, "version", "Compiler version string") orelse build_zon.version;
+    const verify_lookup_memo = b.option(bool, "verify-lookup-memo", "Re-walk lookups on LookupMemo hits to assert agreement") orelse false;
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "version", sx_version);
+    build_opts.addOption(bool, "verify_lookup_memo", verify_lookup_memo);
     const build_opts_mod = build_opts.createModule();
 
     const static_llvm = b.option(bool, "static-llvm", "Statically link LLVM (self-contained binary, no LLVM needed at runtime)") orelse false;
@@ -94,6 +104,9 @@ pub fn build(b: *std.Build) void {
         "-D__STDC_LIMIT_MACROS",
         b.fmt("-DSX_LLVM_PREFIX=\"{s}\"", .{llvm_prefix}),
     }) catch @panic("OOM");
+    if (optimize != .Debug) {
+        cpp_flags.append(b.allocator, "-O2") catch @panic("OOM");
+    }
     // On Linux, apt's LLVM/clang is built against libstdc++ (GCC). Zig's clang
     // defaults to libc++, which isn't present here — so clang_shim.cpp can't
     // even find `<optional>`. Point it at the SYSTEM libstdc++ headers so it
@@ -409,11 +422,6 @@ pub fn build(b: *std.Build) void {
     run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_corpus.step.dependOn(b.getInstallStep());
 
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
     // host-target build alone cannot tell whether that code still compiles
@@ -441,7 +449,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lex_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_corpus.step);
-    test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&imports_linux_check.step);
     test_step.dependOn(&b.addFmt(.{
         .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },

@@ -149,11 +149,45 @@ pub const Selection = struct {
         expression: struct { selection: *const Selection, node: *const ast.Node },
     };
 
-    fn entity(located: Located, visiting: *std.ArrayList(Declaration)) ?Entity {
+    const query_scratch_capacity = 8192;
+
+    const QueryBackend = struct {
+        selection: *const Selection,
+        scratch: std.mem.Allocator,
+
+        pub fn plainImports(self: QueryBackend, context: DeclarationContext, files: *std.ArrayList(DeclarationContext)) !void {
+            const file = self.selection.findFile(context.table).?;
+            const selection = if (context.table.environment(context.environment).scope_path.len == 0)
+                file
+            else if (context.block) |block|
+                try @constCast(file).inBlock(block)
+            else
+                return;
+            for (selection.flat.items) |imported| try files.append(self.scratch, imported.context.?.root());
+        }
+
+        pub fn moduleContext(self: QueryBackend, context: DeclarationContext, path: []const u8) ?DeclarationContext {
+            return self.selection.moduleContext(context, path);
+        }
+
+        pub fn fileMemo(self: QueryBackend, context: DeclarationContext) !?*lookup.FileMemo {
+            return self.selection.fileMemo(context);
+        }
+
+        pub fn namespaceContext(self: QueryBackend, decl: Declaration) ?DeclarationContext {
+            return self.selection.namespaceContext(decl);
+        }
+
+        pub fn equivalentDeclarations(self: QueryBackend, a: Declaration, b: Declaration) bool {
+            return self.selection.equivalentDeclarationsWith(a, b, self.scratch);
+        }
+    };
+
+    fn entity(located: Located, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) ?Entity {
         const decl = located.declaration;
         const self = located.selection;
         for (visiting.items) |previous| if (std.meta.eql(previous, decl)) return null;
-        visiting.append(self.alloc, decl) catch @panic("out of memory");
+        visiting.append(scratch, decl) catch @panic("out of memory");
         defer _ = visiting.pop();
         if (decl.info().scope) |scope| return .{ .scope = decl.table.scopeInfo(scope).path };
         if (decl.info().kind == .namespace) {
@@ -164,18 +198,18 @@ pub const Selection = struct {
         const ref = decl.info().ref orelse return .{ .declaration = decl };
         if (ref != .const_decl) return .{ .declaration = decl };
         const node = ref.const_decl.value;
-        if (imports.aliasPath(self.alloc, node)) |path| {
-            defer self.alloc.free(path);
-            if (if (DeclarationContext.author(decl)) |context| self.locateContext(path, context, context.source(), visiting) else self.locate(path, visiting)) |target| return entity(target, visiting);
+        if (imports.aliasPath(scratch, node)) |path| {
+            defer scratch.free(path);
+            if (if (DeclarationContext.author(decl)) |context| self.locateContext(path, context, context.source(), visiting, scratch) else self.locate(path, visiting, scratch)) |target| return entity(target, visiting, scratch);
             if (@import("types.zig").Type.fromTypeExpr(node) != null)
                 return .{ .expression = .{ .selection = self, .node = node } };
             return null;
         }
         if (node.data == .call) {
-            const path = imports.aliasPath(self.alloc, node.data.call.callee) orelse return .{ .declaration = decl };
-            defer self.alloc.free(path);
-            const target = self.locate(path, visiting) orelse return null;
-            const resolved = entity(target, visiting) orelse return null;
+            const path = imports.aliasPath(scratch, node.data.call.callee) orelse return .{ .declaration = decl };
+            defer scratch.free(path);
+            const target = self.locate(path, visiting, scratch) orelse return null;
+            const resolved = entity(target, visiting, scratch) orelse return null;
             if (resolved == .declaration) {
                 const raw = resolved.declaration.info().ref orelse return null;
                 const inner = imports.innerDeclRef(raw) orelse raw;
@@ -189,27 +223,27 @@ pub const Selection = struct {
         };
     }
 
-    fn sameEntity(a: Entity, b: Entity, visiting: *std.ArrayList(Declaration)) bool {
+    fn sameEntity(a: Entity, b: Entity, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
             .declaration => |d| std.meta.eql(d, b.declaration),
             .scope => |path| sameFieldNames(path, b.scope),
             .namespace => |selection| selection == b.namespace,
-            .expression => |e| sameExpression(e.selection, e.node, b.expression.selection, b.expression.node, visiting),
+            .expression => |e| sameExpression(e.selection, e.node, b.expression.selection, b.expression.node, visiting, scratch),
         };
     }
 
-    fn sameExpression(a: *const Selection, x: *const ast.Node, b: *const Selection, y: *const ast.Node, visiting: *std.ArrayList(Declaration)) bool {
-        if (imports.aliasPath(a.alloc, x)) |xp| {
-            defer a.alloc.free(xp);
-            const yp = imports.aliasPath(b.alloc, y) orelse return false;
-            defer b.alloc.free(yp);
-            const xl = a.locate(xp, visiting);
-            const yl = b.locate(yp, visiting);
+    fn sameExpression(a: *const Selection, x: *const ast.Node, b: *const Selection, y: *const ast.Node, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) bool {
+        if (imports.aliasPath(scratch, x)) |xp| {
+            defer scratch.free(xp);
+            const yp = imports.aliasPath(scratch, y) orelse return false;
+            defer scratch.free(yp);
+            const xl = a.locate(xp, visiting, scratch);
+            const yl = b.locate(yp, visiting, scratch);
             if (xl != null or yl != null) {
-                const left: Entity = if (xl) |l| entity(l, visiting) orelse return false else .{ .expression = .{ .selection = a, .node = x } };
-                const right: Entity = if (yl) |r| entity(r, visiting) orelse return false else .{ .expression = .{ .selection = b, .node = y } };
-                return sameEntity(left, right, visiting);
+                const left: Entity = if (xl) |l| entity(l, visiting, scratch) orelse return false else .{ .expression = .{ .selection = a, .node = x } };
+                const right: Entity = if (yl) |r| entity(r, visiting, scratch) orelse return false else .{ .expression = .{ .selection = b, .node = y } };
+                return sameEntity(left, right, visiting, scratch);
             }
             return std.mem.eql(u8, xp, yp);
         }
@@ -217,24 +251,24 @@ pub const Selection = struct {
         return switch (x.data) {
             .function_type_expr => |t| t.abi == y.data.function_type_expr.abi and
                 t.is_c_variadic == y.data.function_type_expr.is_c_variadic and
-                sameExpressions(a, t.param_types, b, y.data.function_type_expr.param_types, visiting) and
-                sameOptionalExpression(a, t.return_type, b, y.data.function_type_expr.return_type, visiting),
+                sameExpressions(a, t.param_types, b, y.data.function_type_expr.param_types, visiting, scratch) and
+                sameOptionalExpression(a, t.return_type, b, y.data.function_type_expr.return_type, visiting, scratch),
             .closure_type_expr => |t| std.meta.eql(t.pack_name, y.data.closure_type_expr.pack_name) and
                 std.meta.eql(t.pack_projection, y.data.closure_type_expr.pack_projection) and
-                sameExpressions(a, t.param_types, b, y.data.closure_type_expr.param_types, visiting) and
-                sameOptionalExpression(a, t.return_type, b, y.data.closure_type_expr.return_type, visiting),
-            .tuple_type_expr => |t| sameExpressions(a, t.field_types, b, y.data.tuple_type_expr.field_types, visiting) and sameFieldNames(t.field_names, y.data.tuple_type_expr.field_names),
+                sameExpressions(a, t.param_types, b, y.data.closure_type_expr.param_types, visiting, scratch) and
+                sameOptionalExpression(a, t.return_type, b, y.data.closure_type_expr.return_type, visiting, scratch),
+            .tuple_type_expr => |t| sameExpressions(a, t.field_types, b, y.data.tuple_type_expr.field_types, visiting, scratch) and sameFieldNames(t.field_names, y.data.tuple_type_expr.field_names),
             .parameterized_type_expr => |t| blk: {
                 const left = ast.Node{ .span = x.span, .data = .{ .identifier = .{ .name = t.name, .is_raw = t.is_raw } } };
                 const right = ast.Node{ .span = y.span, .data = .{ .identifier = .{ .name = y.data.parameterized_type_expr.name, .is_raw = y.data.parameterized_type_expr.is_raw } } };
-                break :blk sameExpression(a, &left, b, &right, visiting) and sameExpressions(a, t.args, b, y.data.parameterized_type_expr.args, visiting);
+                break :blk sameExpression(a, &left, b, &right, visiting, scratch) and sameExpressions(a, t.args, b, y.data.parameterized_type_expr.args, visiting, scratch);
             },
-            .pointer_type_expr => |t| sameExpression(a, t.pointee_type, b, y.data.pointer_type_expr.pointee_type, visiting),
-            .many_pointer_type_expr => |t| t.sentinel == y.data.many_pointer_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.many_pointer_type_expr.element_type, visiting),
-            .slice_type_expr => |t| t.sentinel == y.data.slice_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.slice_type_expr.element_type, visiting),
-            .optional_type_expr => |t| sameExpression(a, t.inner_type, b, y.data.optional_type_expr.inner_type, visiting),
-            .array_type_expr => |t| t.sentinel == y.data.array_type_expr.sentinel and sameExpression(a, t.length, b, y.data.array_type_expr.length, visiting) and sameExpression(a, t.element_type, b, y.data.array_type_expr.element_type, visiting),
-            .call => |c| sameExpression(a, c.callee, b, y.data.call.callee, visiting) and sameExpressions(a, c.args, b, y.data.call.args, visiting),
+            .pointer_type_expr => |t| sameExpression(a, t.pointee_type, b, y.data.pointer_type_expr.pointee_type, visiting, scratch),
+            .many_pointer_type_expr => |t| t.sentinel == y.data.many_pointer_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.many_pointer_type_expr.element_type, visiting, scratch),
+            .slice_type_expr => |t| t.sentinel == y.data.slice_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.slice_type_expr.element_type, visiting, scratch),
+            .optional_type_expr => |t| sameExpression(a, t.inner_type, b, y.data.optional_type_expr.inner_type, visiting, scratch),
+            .array_type_expr => |t| t.sentinel == y.data.array_type_expr.sentinel and sameExpression(a, t.length, b, y.data.array_type_expr.length, visiting, scratch) and sameExpression(a, t.element_type, b, y.data.array_type_expr.element_type, visiting, scratch),
+            .call => |c| sameExpression(a, c.callee, b, y.data.call.callee, visiting, scratch) and sameExpressions(a, c.args, b, y.data.call.args, visiting, scratch),
             .int_literal => |v| v.value == y.data.int_literal.value,
             else => x == y,
         };
@@ -248,33 +282,33 @@ pub const Selection = struct {
         return true;
     }
 
-    fn sameOptionalExpression(a: *const Selection, x: ?*ast.Node, b: *const Selection, y: ?*ast.Node, visiting: *std.ArrayList(Declaration)) bool {
-        if (x) |node| return sameExpression(a, node, b, y orelse return false, visiting);
+    fn sameOptionalExpression(a: *const Selection, x: ?*ast.Node, b: *const Selection, y: ?*ast.Node, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) bool {
+        if (x) |node| return sameExpression(a, node, b, y orelse return false, visiting, scratch);
         return y == null;
     }
 
-    fn sameExpressions(a: *const Selection, x: []const *ast.Node, b: *const Selection, y: []const *ast.Node, visiting: *std.ArrayList(Declaration)) bool {
+    fn sameExpressions(a: *const Selection, x: []const *ast.Node, b: *const Selection, y: []const *ast.Node, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) bool {
         if (x.len != y.len) return false;
-        for (x, y) |left, right| if (!sameExpression(a, left, b, right, visiting)) return false;
+        for (x, y) |left, right| if (!sameExpression(a, left, b, right, visiting, scratch)) return false;
         return true;
     }
 
-    fn equivalent(a: Located, b: Located, visiting: *std.ArrayList(Declaration)) bool {
+    fn equivalent(a: Located, b: Located, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) bool {
         if (std.meta.eql(a.declaration, b.declaration)) return true;
-        const left = entity(a, visiting) orelse return false;
-        const right = entity(b, visiting) orelse return false;
-        visiting.appendSlice(a.selection.alloc, &.{ a.declaration, b.declaration }) catch @panic("out of memory");
+        const left = entity(a, visiting, scratch) orelse return false;
+        const right = entity(b, visiting, scratch) orelse return false;
+        visiting.appendSlice(scratch, &.{ a.declaration, b.declaration }) catch @panic("out of memory");
         defer visiting.shrinkRetainingCapacity(visiting.items.len - 2);
-        return sameEntity(left, right, visiting);
+        return sameEntity(left, right, visiting, scratch);
     }
 
-    fn one(candidates: []const *Selection, name: []const u8, visiting: *std.ArrayList(Declaration)) ?Located {
+    fn one(candidates: []const *Selection, name: []const u8, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) ?Located {
         var selected: ?Located = null;
         for (candidates) |candidate| {
             const decl = candidate.publicOwn(name) orelse continue;
             const current = Located{ .selection = candidate, .declaration = decl };
             if (selected) |previous| {
-                if (!equivalent(previous, current, visiting)) return null;
+                if (!equivalent(previous, current, visiting, scratch)) return null;
             } else selected = current;
         }
         return selected;
@@ -358,81 +392,98 @@ pub const Selection = struct {
         return targets[0].context;
     }
 
-    pub fn equivalentDeclarations(self: *const Selection, a: Declaration, b: Declaration) bool {
+    fn equivalentDeclarationsWith(self: *const Selection, a: Declaration, b: Declaration, scratch: std.mem.Allocator) bool {
         var visiting = std.ArrayList(Declaration).empty;
-        defer visiting.deinit(self.alloc);
-        return equivalent(.{ .selection = self.owner(a), .declaration = a }, .{ .selection = self.owner(b), .declaration = b }, &visiting);
+        defer visiting.deinit(scratch);
+        return equivalent(.{ .selection = self.owner(a), .declaration = a }, .{ .selection = self.owner(b), .declaration = b }, &visiting, scratch);
+    }
+
+    pub fn equivalentDeclarations(self: *const Selection, a: Declaration, b: Declaration) bool {
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        return self.equivalentDeclarationsWith(a, b, fallback.get());
     }
 
     pub const Qualifier = lookup.Qualifier;
 
-    fn qualifier(located: Located, _: *std.ArrayList(Declaration)) ?Qualifier {
-        var query = lookup.Query(*const Selection).init(located.selection, located.selection.alloc);
+    fn qualifier(located: Located, _: *std.ArrayList(Declaration), scratch: std.mem.Allocator) ?Qualifier {
+        var query = lookup.Query(QueryBackend).init(.{ .selection = located.selection, .scratch = scratch }, scratch);
         defer query.deinit();
         return query.qualifier(.{ .declaration = located.declaration, .view = located.view orelse located.selection.context orelse return null, .pinned_view = located.pinned_view }) catch @panic("out of memory");
     }
 
-    fn locateContext(self: *const Selection, name: []const u8, context: DeclarationContext, requester: []const u8, _: *std.ArrayList(Declaration)) ?Located {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+    fn locateContext(self: *const Selection, name: []const u8, context: DeclarationContext, requester: []const u8, _: *std.ArrayList(Declaration), scratch: std.mem.Allocator) ?Located {
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
         defer query.deinit();
         const result = query.select(name, context, requester) catch @panic("out of memory");
         return if (result == .selected) .{ .selection = self.owner(result.selected.declaration), .declaration = result.selected.declaration, .view = result.selected.view, .pinned_view = result.selected.pinned_view } else null;
     }
 
     pub fn spreadTarget(self: *const Selection, node: *const ast.Node) lookup.SpreadTarget {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        const scratch = fallback.get();
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
         defer query.deinit();
         return query.spreadTarget(self.context.?, node) catch @panic("out of memory");
     }
 
-    fn locate(self: *const Selection, name: []const u8, visiting: *std.ArrayList(Declaration)) ?Located {
-        if (self.context) |context| return self.locateContext(name, context, context.source(), visiting);
+    fn locate(self: *const Selection, name: []const u8, visiting: *std.ArrayList(Declaration), scratch: std.mem.Allocator) ?Located {
+        if (self.context) |context| return self.locateContext(name, context, context.source(), visiting, scratch);
         if (std.mem.indexOfScalar(u8, name, '.')) |dot| {
             const targets = self.namespace(name[0..dot]) orelse return null;
             const rest = name[dot + 1 ..];
-            if (std.mem.indexOfScalar(u8, rest, '.') == null) return one(targets, rest, visiting);
+            if (std.mem.indexOfScalar(u8, rest, '.') == null) return one(targets, rest, visiting, scratch);
             var selected: ?Located = null;
             for (targets) |target| {
-                const current = target.locate(rest, visiting) orelse continue;
+                const current = target.locate(rest, visiting, scratch) orelse continue;
                 if (selected) |previous| {
-                    if (!equivalent(previous, current, visiting)) return null;
+                    if (!equivalent(previous, current, visiting, scratch)) return null;
                 } else selected = current;
             }
             return selected;
         }
         if (self.own.get(name)) |decl| return .{ .selection = self, .declaration = decl };
-        return one(self.flat.items, name, visiting);
+        return one(self.flat.items, name, visiting, scratch);
     }
 
     pub fn isScope(self: *const Selection, name: []const u8) bool {
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        const scratch = fallback.get();
         var visiting = std.ArrayList(Declaration).empty;
-        defer visiting.deinit(self.alloc);
-        const located = self.locate(name, &visiting) orelse return false;
-        const target = qualifier(located, &visiting) orelse return false;
+        defer visiting.deinit(scratch);
+        const located = self.locate(name, &visiting, scratch) orelse return false;
+        const target = qualifier(located, &visiting, scratch) orelse return false;
         return target == .scope;
     }
 
     pub fn selectPath(self: *const Selection, name: []const u8) lookup.Selection {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        const scratch = fallback.get();
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
         defer query.deinit();
         const context = self.context orelse return .missing;
         return query.select(name, context, context.source()) catch @panic("out of memory");
     }
 
     pub fn members(self: *const Selection, name: []const u8) !?[]const lookup.Selected {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        const scratch = fallback.get();
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
         defer query.deinit();
         const context = self.context orelse return null;
         const selected = try query.select(name, context, context.source());
         if (selected != .selected) return null;
         const target = try query.qualifier(selected.selected) orelse return null;
-        return try query.enumerateMembers(target, context.source());
+        const raw = try query.enumerateMembers(target, context.source());
+        defer scratch.free(raw);
+        return try self.alloc.dupe(lookup.Selected, raw);
     }
 
     pub fn select(self: *const Selection, name: []const u8) ?Declaration {
+        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
+        const scratch = fallback.get();
         var visiting = std.ArrayList(Declaration).empty;
-        defer visiting.deinit(self.alloc);
-        return (self.locate(name, &visiting) orelse return null).declaration;
+        defer visiting.deinit(scratch);
+        return (self.locate(name, &visiting, scratch) orelse return null).declaration;
     }
 };
 
@@ -477,12 +528,15 @@ pub fn Registry(comptime T: type) type {
         }
 
         pub fn merge(self: *Self, other: Self) !void {
+            try self.declarations.ensureUnusedCapacity(other.declarations.count());
             var declarations = other.declarations.iterator();
-            while (declarations.next()) |entry| try self.declarations.put(entry.key_ptr.*, entry.value_ptr.*);
+            while (declarations.next()) |entry| self.declarations.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+            try self.members.ensureUnusedCapacity(other.members.count());
             var members = other.members.iterator();
-            while (members.next()) |entry| try self.members.put(entry.key_ptr.*, entry.value_ptr.*);
+            while (members.next()) |entry| self.members.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+            try self.local.ensureUnusedCapacity(other.local.count());
             var local = other.local.iterator();
-            while (local.next()) |entry| try self.local.put(entry.key_ptr.*, entry.value_ptr.*);
+            while (local.next()) |entry| self.local.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
         }
     };
 }

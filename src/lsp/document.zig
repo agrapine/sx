@@ -150,6 +150,53 @@ pub const DocumentStore = struct {
         self.retired.clearRetainingCapacity();
     }
 
+    pub fn deinit(self: *DocumentStore) void {
+        self.reclaim();
+        var it = self.by_path.valueIterator();
+        while (it.next()) |doc| self.destroyDocument(doc.*);
+        self.by_path.deinit();
+        self.retired.deinit(self.allocator);
+    }
+
+    fn destroyDocument(self: *DocumentStore, doc: *Document) void {
+        if (doc.last_good) |last_good| last_good.release();
+        if (doc.analysis) |analysis| analysis.release();
+        doc.text.release();
+        self.allocator.free(doc.path);
+        self.allocator.destroy(doc);
+    }
+
+    pub fn evict(self: *DocumentStore, path: []const u8) void {
+        const removed = self.by_path.fetchRemove(path) orelse blk: {
+            var buffer: KeyBuffer = undefined;
+            const key = self.canonKey(&buffer, path);
+            if (std.mem.eql(u8, key, path)) break :blk null;
+            break :blk self.by_path.fetchRemove(key);
+        };
+        if (removed) |entry| self.destroyDocument(entry.value);
+        self.reclaim();
+    }
+
+    fn hasPathPrefix(path: []const u8, prefix: []const u8) bool {
+        if (prefix.len == 0 or !std.mem.startsWith(u8, path, prefix)) return false;
+        return path.len == prefix.len or prefix[prefix.len - 1] == '/' or path[prefix.len] == '/';
+    }
+
+    /// Evicts every loaded document whose canonical path is outside `keep_prefix`.
+    pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: []const u8) void {
+        var buffer: KeyBuffer = undefined;
+        const keep_key = self.canonKey(&buffer, keep_prefix);
+        var it = self.by_path.iterator();
+        while (it.next()) |entry| {
+            const path = entry.key_ptr.*;
+            if (hasPathPrefix(path, keep_key) or hasPathPrefix(path, keep_prefix)) continue;
+            const doc = entry.value_ptr.*;
+            self.by_path.removeByPtr(entry.key_ptr);
+            self.destroyDocument(doc);
+        }
+        self.reclaim();
+    }
+
     fn retire(self: *DocumentStore, analysis: *SharedArena) !void {
         try self.retired.append(self.allocator, analysis);
     }
@@ -261,18 +308,29 @@ pub const DocumentStore = struct {
         return self.createDocument(key, source, version);
     }
 
-    /// The one place `source` changes. Copies and lexes into a fresh arena
-    /// first, so an allocation failure leaves the document's previous
-    /// source/tokens/version triple intact and mutually consistent.
-    fn setSource(self: *DocumentStore, doc: *Document, source: []const u8, version: i64) !void {
+    const SourceText = struct {
+        arena: *SharedArena,
+        source: [:0]const u8,
+        tokens: sx.token_list.TokenList,
+    };
+
+    fn buildSourceText(self: *DocumentStore, source: []const u8) !SourceText {
         const text = try SharedArena.create(self.backing);
         errdefer text.release();
         const owned = try text.allocator().dupeZ(u8, source);
         const tokens = try sx.lexer.lex(text.allocator(), owned);
+        return .{ .arena = text, .source = owned, .tokens = tokens };
+    }
+
+    /// The one place `source` changes. Copies and lexes into a fresh arena
+    /// first, so an allocation failure leaves the document's previous
+    /// source/tokens/version triple intact and mutually consistent.
+    fn setSource(self: *DocumentStore, doc: *Document, source: []const u8, version: i64) !void {
+        const built = try self.buildSourceText(source);
         doc.text.release();
-        doc.text = text;
-        doc.tokens = tokens;
-        doc.source = owned;
+        doc.text = built.arena;
+        doc.tokens = built.tokens;
+        doc.source = built.source;
         doc.version = version;
     }
 
@@ -281,19 +339,19 @@ pub const DocumentStore = struct {
         errdefer self.allocator.destroy(doc);
         const path_owned = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_owned);
+        const built = try self.buildSourceText(source);
+        errdefer built.arena.release();
         doc.* = .{
             .path = path_owned,
-            .source = undefined,
-            .tokens = undefined,
-            .text = try SharedArena.create(self.backing),
-            .version = undefined,
+            .source = built.source,
+            .tokens = built.tokens,
+            .text = built.arena,
+            .version = version,
             .root = null,
             .sema = null,
             .imports = &.{},
             .c_source_locations = std.StringHashMap(sx.c_import.CSourceLocation).init(self.allocator),
         };
-        errdefer doc.text.release();
-        try self.setSource(doc, source, version);
         try self.by_path.put(path_owned, doc);
         return doc;
     }
@@ -526,6 +584,7 @@ pub const DocumentStore = struct {
             for ([_][]const sx.sema.Symbol{ imp_sema.symbols, imp_sema.imported_candidates }) |symbols| {
                 for (symbols) |sym| {
                     const declaration = sym.declaration orelse continue;
+                    if (declaration.info().visibility == .private) continue;
                     const entry = try candidate_declarations.getOrPut(declaration);
                     if (entry.found_existing) continue;
                     var candidate = sym;

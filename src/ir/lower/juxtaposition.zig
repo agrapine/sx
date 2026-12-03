@@ -32,6 +32,7 @@ pub fn settleStatement(self: *Lowering, node: *const Node) void {
 /// Rewrite one juxtaposition into the reading its head's type names.
 pub fn settle(self: *Lowering, node: *const Node) void {
     const jx = node.data.juxtaposition;
+    if (self.site_index) |idx| idx.saveUnsettled(node, jx);
     const target = @constCast(node);
     target.data = if (constructs(self, jx.expr))
         aggregate(self, node, jx)
@@ -406,6 +407,10 @@ fn walk(self: *Lowering, node: *const Node) void {
 /// A declaration carrying its own source file walks under that file, so a
 /// module's heads resolve where they were written.
 fn walkIn(self: *Lowering, node: *const Node) void {
+    if (node.data != .namespace_decl) {
+        const gop = self.settled_decls.getOrPut(node) catch @panic("out of memory");
+        if (gop.found_existing) return;
+    }
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     self.setDeclarationContext(node);

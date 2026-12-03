@@ -292,6 +292,9 @@ pub fn run(
     const cache_bin = try std.fmt.allocPrint(allocator, ".sx-cache/test-{x:0>16}", .{cache_key});
     const binary_cached = cache_ready and fileExists(io, cache_bin);
 
+    const has_comptime_stage = discovered.comptime_files.len > 0;
+    const use_subset_comptime = binary_cached and has_comptime_stage and discovered.comptime_files.len < discovered.files.len and !opts.list_only and !opts.no_run;
+
     const target_summary = try formatTargetSummary(allocator, discovered.files);
     const is_tty = std.c.isatty(2) == 1;
     const show_status = !opts.list_only and !opts.no_run;
@@ -301,7 +304,7 @@ pub fn run(
     defer stopCompileProgress(allocator, io, &compile_progress);
 
     if (show_status) {
-        if (binary_cached and !discovered.has_comptime_stage) {
+        if (binary_cached and !has_comptime_stage) {
             printPhaseHeader(allocator, .cached, target_summary, null, null);
         } else if (is_tty) {
             printCompilingLive(allocator, target_summary);
@@ -314,29 +317,71 @@ pub fn run(
     // 4. Lower (when comptime-stage tests are present) and build/cache the AOT
     //    binary BEFORE executing tests so compilation finishes cleanly once and
     //    the user immediately sees `Compiled ...` followed by `Testing ...`.
+    var ct_comp_opt: ?sx.core.Compilation = null;
+    defer if (ct_comp_opt) |*c| c.deinit();
+    var cached_list_lines: ?[]const []const u8 = null;
     var ir_mod_opt: ?*sx.ir.Module = null;
     var comptime_selected: usize = 0;
     var runtime_selected: usize = 0;
 
-    if (discovered.has_comptime_stage and !opts.list_only and !opts.no_run) {
+    if (has_comptime_stage and !opts.list_only and !opts.no_run) {
         timer.mark();
-        const ir_mod = comp.lowerOnly() catch {
-            clearTransientLine(compile_line_live);
-            stopCompileProgress(allocator, io, &compile_progress);
-            comp.renderDiagnostics();
-            return error.CompileError;
-        };
-        timer.record("lower");
-        ir_mod_opt = ir_mod;
+        if (use_subset_comptime) {
+            const ct_synth_src = try synthesizeComptimeRoot(allocator, discovered.comptime_files);
+            ct_comp_opt = sx.core.Compilation.init(allocator, io, ".sx-test-comptime.sx", ct_synth_src, target_config, stdlib_paths);
+            const ct_comp = &ct_comp_opt.?;
+            ct_comp.test_target_files = discovered.comptime_files;
 
-        for (ir_mod.compiled_tests.items) |ct| {
-            if (!compiledTestSelected(allocator, &ct, &opts)) continue;
-            if (ct.stage != .runtime) comptime_selected += 1;
-            if (ct.stage != .comptime_) runtime_selected += 1;
+            ct_comp.parse() catch {
+                clearTransientLine(compile_line_live);
+                stopCompileProgress(allocator, io, &compile_progress);
+                ct_comp.renderDiagnostics();
+                return error.CompileError;
+            };
+            ct_comp.resolveImports() catch {
+                clearTransientLine(compile_line_live);
+                stopCompileProgress(allocator, io, &compile_progress);
+                ct_comp.renderDiagnostics();
+                return error.CompileError;
+            };
+            const ir_mod = ct_comp.lowerOnly() catch {
+                clearTransientLine(compile_line_live);
+                stopCompileProgress(allocator, io, &compile_progress);
+                ct_comp.renderDiagnostics();
+                return error.CompileError;
+            };
+            timer.record("lower");
+            ir_mod_opt = ir_mod;
+
+            var comptime_only_selected: usize = 0;
+            for (ir_mod.compiled_tests.items) |ct| {
+                if (!compiledTestSelected(allocator, &ct, &opts)) continue;
+                if (ct.stage != .runtime) comptime_selected += 1;
+                if (ct.stage == .comptime_) comptime_only_selected += 1;
+            }
+            const listed = try listCachedBinaryTests(allocator, io, cache_bin, &opts);
+            cached_list_lines = listed;
+            runtime_selected = listed.len -| comptime_only_selected;
+        } else {
+            const ir_mod = comp.lowerOnly() catch {
+                clearTransientLine(compile_line_live);
+                stopCompileProgress(allocator, io, &compile_progress);
+                comp.renderDiagnostics();
+                return error.CompileError;
+            };
+            timer.record("lower");
+            ir_mod_opt = ir_mod;
+
+            for (ir_mod.compiled_tests.items) |ct| {
+                if (!compiledTestSelected(allocator, &ct, &opts)) continue;
+                if (ct.stage != .runtime) comptime_selected += 1;
+                if (ct.stage != .comptime_) runtime_selected += 1;
+            }
         }
     }
 
-    const need_runtime_binary = opts.list_only or opts.no_run or !discovered.has_comptime_stage or runtime_selected > 0;
+    const active_comp = if (ct_comp_opt) |*c| c else &comp;
+    const need_runtime_binary = opts.list_only or opts.no_run or !has_comptime_stage or runtime_selected > 0;
 
     var cleanup_tmp_bin: ?[]const u8 = null;
     defer if (cleanup_tmp_bin) |p| {
@@ -349,7 +394,7 @@ pub fn run(
             timer.mark();
             timer.record("cache");
             bin_path_opt = cache_bin;
-            if (show_status and discovered.has_comptime_stage) {
+            if (show_status and has_comptime_stage) {
                 clearTransientLine(compile_line_live);
                 compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
@@ -417,7 +462,7 @@ pub fn run(
         clearTransientLine(compile_line_live);
         compile_line_live = false;
         stopCompileProgress(allocator, io, &compile_progress);
-        comp.renderDiagnostics();
+        active_comp.renderDiagnostics();
         const compile_ns: i64 = @intCast(@max(0, compile_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
         printPhaseHeader(allocator, .compiled, target_summary, compile_ns, "comptime only");
     }
@@ -468,7 +513,7 @@ pub fn run(
             var cap_buf = std.ArrayList(u8).empty;
             defer cap_buf.deinit(allocator);
             const t0 = std.Io.Timestamp.now(io, .awake);
-            const eval = sx.ir.comptime_vm.runTestFunc(allocator, ir_mod, ct.thunk_fid, &comp.import_sources, &cap_buf);
+            const eval = sx.ir.comptime_vm.runTestFunc(allocator, ir_mod, ct.thunk_fid, &active_comp.import_sources, &cap_buf);
             defer eval.destroy();
             const dur_ns: i64 = @intCast(@max(0, t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
 
@@ -549,9 +594,26 @@ pub fn run(
         try argv.append(allocator, "--comptime-summary");
         try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}:{d}:{d}", .{ comptime_passed, comptime_failed, comptime_skipped }));
     }
-    for (comptime_failed_indices.items) |ct_idx| {
-        try argv.append(allocator, "--comptime-failed");
-        try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{ct_idx}));
+    if (comptime_failed_indices.items.len > 0) {
+        if (use_subset_comptime) {
+            const all_lines = if (opts.filters.items.len == 0 and opts.excludes.items.len == 0)
+                cached_list_lines.?
+            else
+                try listCachedBinaryTests(allocator, io, cache_bin, null);
+            const ir_mod = ir_mod_opt.?;
+            for (comptime_failed_indices.items) |ct_idx| {
+                const expected = try formatListLine(allocator, &ir_mod.compiled_tests.items[ct_idx]);
+                if (findBinaryTestIndex(all_lines, expected)) |bin_idx| {
+                    try argv.append(allocator, "--comptime-failed");
+                    try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{bin_idx}));
+                }
+            }
+        } else {
+            for (comptime_failed_indices.items) |ct_idx| {
+                try argv.append(allocator, "--comptime-failed");
+                try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{ct_idx}));
+            }
+        }
     }
     if (opts.extra_args.items.len > 0) {
         try argv.append(allocator, "--");
@@ -581,7 +643,7 @@ pub fn run(
 
 const DiscoveryResult = struct {
     files: []const []const u8,
-    has_comptime_stage: bool,
+    comptime_files: []const []const u8,
 };
 
 fn discoverTestFiles(
@@ -612,7 +674,7 @@ fn discoverTestFiles(
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
     var matched = std.ArrayList([]const u8).empty;
-    var has_comptime_stage = false;
+    var comptime_matched = std.ArrayList([]const u8).empty;
 
     for (candidates.items) |cand| {
         const canon = sx.imports.canonicalizeEntryPath(allocator, cand);
@@ -623,23 +685,23 @@ fn discoverTestFiles(
         defer allocator.free(bytes);
 
         if (!hasTestDeclHint(bytes)) continue;
-        if (!has_comptime_stage) {
-            if (std.mem.indexOf(u8, bytes, ".comptime") != null or std.mem.indexOf(u8, bytes, ".both") != null) {
-                has_comptime_stage = true;
-            }
+        if (std.mem.indexOf(u8, bytes, ".comptime") != null or std.mem.indexOf(u8, bytes, ".both") != null) {
+            try comptime_matched.append(allocator, canon);
         }
         try matched.append(allocator, canon);
     }
 
-    std.mem.sort([]const u8, matched.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    const lessThan = struct {
+        fn cmp(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
-    }.lessThan);
+    }.cmp;
+    std.mem.sort([]const u8, matched.items, {}, lessThan);
+    std.mem.sort([]const u8, comptime_matched.items, {}, lessThan);
 
     return .{
         .files = try matched.toOwnedSlice(allocator),
-        .has_comptime_stage = has_comptime_stage,
+        .comptime_files = try comptime_matched.toOwnedSlice(allocator),
     };
 }
 
@@ -699,10 +761,9 @@ fn joinPath(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![]
     return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, name });
 }
 
-fn synthesizeTestRoot(allocator: std.mem.Allocator, files: []const []const u8) ![:0]const u8 {
+fn synthesizeRoot(allocator: std.mem.Allocator, preamble: []const u8, files: []const []const u8) ![:0]const u8 {
     var buf = std.ArrayList(u8).empty;
-    try buf.appendSlice(allocator, "@import \"modules/test_runner.sx\";\n");
-    try buf.appendSlice(allocator, "@import \"modules/build.sx\";\n");
+    try buf.appendSlice(allocator, preamble);
     for (files, 0..) |file, idx| {
         try buf.appendSlice(allocator, try std.fmt.allocPrint(allocator, "__sx_test_file_{d} :: @import \"", .{idx}));
         for (file) |ch| {
@@ -716,6 +777,69 @@ fn synthesizeTestRoot(allocator: std.mem.Allocator, files: []const []const u8) !
     return slice[0 .. slice.len - 1 :0];
 }
 
+fn synthesizeTestRoot(allocator: std.mem.Allocator, files: []const []const u8) ![:0]const u8 {
+    return synthesizeRoot(allocator, "@import \"modules/test_runner.sx\";\n@import \"modules/build.sx\";\n", files);
+}
+
+fn synthesizeComptimeRoot(allocator: std.mem.Allocator, files: []const []const u8) ![:0]const u8 {
+    return synthesizeRoot(allocator, "@import \"modules/std/test.sx\";\n", files);
+}
+
+fn listCachedBinaryTests(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bin_path: []const u8,
+    opts: ?*const TestOpts,
+) ![]const []const u8 {
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, bin_path);
+    try argv.append(allocator, "--list");
+    if (opts) |o| {
+        for (o.filters.items) |f| {
+            try argv.append(allocator, "--filter");
+            try argv.append(allocator, f);
+        }
+        for (o.excludes.items) |e| {
+            try argv.append(allocator, "--exclude");
+            try argv.append(allocator, e);
+        }
+        if (o.exact) try argv.append(allocator, "--exact");
+    }
+    const r = std.process.run(allocator, io, .{ .argv = argv.items }) catch return error.CompileError;
+    defer allocator.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0) {
+        allocator.free(r.stdout);
+        return error.CompileError;
+    }
+    var lines = std.ArrayList([]const u8).empty;
+    var it = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try lines.append(allocator, line);
+    }
+    return try lines.toOwnedSlice(allocator);
+}
+
+fn formatListLine(allocator: std.mem.Allocator, ct: *const sx.ir.Module.CompiledTest) ![]const u8 {
+    const stage_tag: []const u8 = switch (ct.stage) {
+        .comptime_ => "[comptime] ",
+        .both => "[both] ",
+        .runtime => "",
+    };
+    if (ct.scope.len > 0) {
+        return std.fmt.allocPrint(allocator, "{s}:{d}  {s}{s}::{s}", .{ ct.file, ct.line, stage_tag, ct.scope, ct.name });
+    }
+    return std.fmt.allocPrint(allocator, "{s}:{d}  {s}{s}", .{ ct.file, ct.line, stage_tag, ct.name });
+}
+
+fn findBinaryTestIndex(all_lines: []const []const u8, expected: []const u8) ?usize {
+    for (all_lines, 0..) |line, idx| {
+        if (std.mem.eql(u8, line, expected)) return idx;
+    }
+    return null;
+}
+
 fn computeTestCacheKey(
     source: [:0]const u8,
     import_sources: *const std.StringHashMap([:0]const u8),
@@ -723,7 +847,7 @@ fn computeTestCacheKey(
     compiler_hash: u64,
 ) u64 {
     const Wyhash = std.hash.Wyhash;
-    var key = main.computeCacheKey(source, import_sources, target_config, compiler_hash);
+    var key = sx.target.computeCacheKey(source, import_sources, target_config, compiler_hash);
     key = Wyhash.hash(key, "sx-test-v2");
     key = Wyhash.hash(key, "\x01linker");
     if (target_config.linker) |l| key = Wyhash.hash(key, l);

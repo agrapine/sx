@@ -162,7 +162,7 @@ test "sx test with stderr on a pipe writes a progress line each interval while t
         \\@import "modules/std.sx";
         \\
         \\slowCompile :: () -> i64 {
-        \\    c.usleep(3_500_000);
+        \\    c.usleep(2_300_000);
         \\    return 1;
         \\}
         \\

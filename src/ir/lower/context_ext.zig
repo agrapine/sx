@@ -44,7 +44,9 @@ pub fn collectContextExtensions(self: *Lowering, decls: []const *const Node) voi
     // walk — dedup by node identity here so one declaration is one entry.
     var seen_nodes = std.AutoHashMap(*const Node, void).init(self.alloc);
     defer seen_nodes.deinit();
-    gatherEntries(self, decls, &entries, &seen_nodes);
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    gatherEntries(self, decls, &entries, &seen_nodes, &namespaces);
     if (entries.items.len == 0) return;
 
     // Deterministic order: (declaring module path, field name). Stable, so a
@@ -90,7 +92,7 @@ pub fn collectContextExtensions(self: *Lowering, decls: []const *const Node) voi
     }
 
     // Collision with a field the declared `Context` struct already carries.
-    if (findContextStructDecl(decls)) |ctx| {
+    if (findContextStructDecl(self.alloc, decls)) |ctx| {
         for (ext) |*e| {
             for (ctx.decl.field_names) |fname| {
                 if (!std.mem.eql(u8, e.name, fname)) continue;
@@ -429,6 +431,7 @@ fn gatherEntries(
     decls: []const *const Node,
     entries: *std.ArrayList(ContextFieldDecl),
     seen_nodes: *std.AutoHashMap(*const Node, void),
+    namespaces: *ast.DeclLists,
 ) void {
     for (decls) |decl| {
         switch (decl.data) {
@@ -447,8 +450,8 @@ fn gatherEntries(
             // A namespaced import wraps its module's decls inline — descend so
             // `ns :: @import "m"` still contributes m's context fields —
             // imports gate existence, never visibility.
-            .namespace_decl => |ns| gatherEntries(self, ns.decls, entries, seen_nodes),
-            .scope_decl => |scope| gatherEntries(self, scope.decls, entries, seen_nodes),
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) gatherEntries(self, ns.decls, entries, seen_nodes, namespaces),
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) gatherEntries(self, scope.decls, entries, seen_nodes, namespaces),
             else => {},
         }
     }
@@ -473,14 +476,24 @@ const ContextStructRef = struct { node: *const Node, decl: ast.StructDecl };
 
 /// Find the `Context :: struct {...}` declaration (same shapes as
 /// `detectContextDecl`) so builtin-field collisions can name its site.
-fn findContextStructDecl(decls: []const *const Node) ?ContextStructRef {
+fn findContextStructDecl(alloc: std.mem.Allocator, decls: []const *const Node) ?ContextStructRef {
+    var namespaces = ast.DeclLists.init(alloc);
+    defer namespaces.deinit();
+    return findContextStructDeclIn(decls, &namespaces);
+}
+
+fn findContextStructDeclIn(decls: []const *const Node, namespaces: *ast.DeclLists) ?ContextStructRef {
     for (decls) |decl| {
         switch (decl.data) {
             .struct_decl => |sd| if (std.mem.eql(u8, sd.name, "Context")) return .{ .node = decl, .decl = sd },
             .const_decl => |cd| if (std.mem.eql(u8, cd.name, "Context") and cd.value.data == .struct_decl)
                 return .{ .node = decl, .decl = cd.value.data.struct_decl },
-            .namespace_decl => |ns| if (findContextStructDecl(ns.decls)) |found| return found,
-            .scope_decl => |scope| if (findContextStructDecl(scope.decls)) |found| return found,
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) {
+                if (findContextStructDeclIn(ns.decls, namespaces)) |found| return found;
+            },
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) {
+                if (findContextStructDeclIn(scope.decls, namespaces)) |found| return found;
+            },
             else => {},
         }
     }

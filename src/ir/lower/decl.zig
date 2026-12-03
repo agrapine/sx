@@ -337,6 +337,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     if (self.diagnostics) |diags| {
         var binding_namespaces = ast.DeclLists.init(self.alloc);
         defer binding_namespaces.deinit();
+        var checked_binding_decls = std.AutoHashMap(*const Node, void).init(self.alloc);
+        defer checked_binding_decls.deinit();
         const checker = semantic_diagnostics.UnknownTypeChecker{
             .alloc = self.alloc,
             .diagnostics = diags,
@@ -344,25 +346,20 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
             .index = &self.program_index,
             .main_file = self.main_file,
             .binding_namespaces = &binding_namespaces,
+            .checked_binding_decls = &checked_binding_decls,
             .lowering = self,
         };
         checker.run(expanded);
         if (active_test_decls.len > 0) checker.run(active_test_decls);
     }
-    // Pass 1f': index every source site, so `@caller` can read a call's
-    // (file, declaration, ordinal, id) without consulting lowering state — the
-    // index is a function of the parsed declarations alone, which is what makes
-    // a site stable across instantiation order and optimization level.
-    if (source_site.build(self.alloc, expanded, .{
-        .stdlib_roots = self.stdlib_paths,
-        .main_dir = self.mainDir(),
-        .main_file = self.main_file,
-    })) |built| {
-        const owned = self.alloc.create(source_site.SiteIndex) catch null;
-        if (owned) |p| {
-            p.* = built;
-            self.site_index = p;
-        }
+    // Pass 1f': defer source-site indexing until a site consumer queries it.
+    if (self.alloc.create(source_site.SiteIndex)) |p| {
+        p.* = source_site.initDeferred(self.alloc, expanded, .{
+            .stdlib_roots = self.stdlib_paths,
+            .main_dir = self.mainDir(),
+            .main_file = self.main_file,
+        });
+        self.site_index = p;
     } else |_| {}
     // Pass 1g: reject infinitely-sized types — a nominal aggregate that contains
     // ITSELF (or a mutual peer) BY VALUE has no finite layout and would otherwise
@@ -664,7 +661,14 @@ pub fn lowerDeferredTypeFns(self: *Lowering) void {
 
 /// Lower a list of top-level declarations (used by irComptimeEval — non-lazy path).
 pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    lowerDeclsIn(self, authored, &namespaces);
+}
+
+fn lowerDeclsIn(self: *Lowering, authored: []const *const Node, namespaces: *ast.DeclLists) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     for (decls) |decl| {
         self.setDeclarationContext(decl);
         const is_imported = if (self.main_file) |mf|
@@ -720,8 +724,8 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
             },
             .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null) {
-                    self.lowerDecls(ns.decls);
+                if (self.main_file != null and namespaces.enter(ns.decls)) {
+                    lowerDeclsIn(self, ns.decls, namespaces);
                 }
             },
             else => {},
@@ -733,6 +737,23 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
 /// declaration in this list is registered: a member may be written before the set
 /// it joins, and its own layout has to exist before it can be measured.
 fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
+    // Every declaration is registered, so a generic member's head that still
+    // reaches no set never will.
+    self.reportUnreachedGenericHeads();
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    var seen = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer seen.deinit();
+    admitOpenVariantsIn(self, decls, &namespaces, &seen);
+    self.open_set_decls_admitted = true;
+}
+
+fn admitOpenVariantsIn(
+    self: *Lowering,
+    decls: []const *const Node,
+    namespaces: *ast.DeclLists,
+    seen: *std.AutoHashMap(*const Node, void),
+) void {
     for (decls) |decl| {
         switch (decl.data) {
             .struct_decl => |sd| {
@@ -740,6 +761,7 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
                 // A generic member is measured per instantiation, at the
                 // instantiation site — the template itself has no layout.
                 if (sd.type_params.len > 0) continue;
+                if ((seen.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
                 self.setDeclarationContext(decl);
                 const ty = self.resolveName(sd.name);
                 if (ty == .unresolved) continue;
@@ -749,6 +771,7 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
                 if (cd.value.data != .struct_decl) continue;
                 const sd = cd.value.data.struct_decl;
                 if (sd.open_variant_of == null or sd.type_params.len > 0) continue;
+                if ((seen.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
                 self.setDeclarationContext(decl);
                 const ty = self.resolveName(sd.name);
                 if (ty == .unresolved) continue;
@@ -758,15 +781,11 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
             // (`scanDecls`), so its members join their sets here too: what a set
             // has as members is what the program declares, not how a consumer
             // spelled the import that reached it.
-            .namespace_decl => |ns| admitOpenVariants(self, ns.decls),
-            .scope_decl => |scope| admitOpenVariants(self, scope.decls),
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) admitOpenVariantsIn(self, ns.decls, namespaces, seen),
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) admitOpenVariantsIn(self, scope.decls, namespaces, seen),
             else => {},
         }
     }
-    // Every declaration is registered, so a generic member's head that still
-    // reaches no set never will.
-    self.reportUnreachedGenericHeads();
-    self.open_set_decls_admitted = true;
 }
 
 /// Detect whether `Context :: struct {...}` is declared anywhere in the
@@ -775,10 +794,20 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
 /// function gets the implicit param. Otherwise the program runs with a
 /// bare C ABI (no global Context, no implicit param, no FFI wrappers).
 pub fn detectContextDecl(decls: []const *const Node) bool {
+    return detectContextDeclWithAlloc(std.heap.page_allocator, decls);
+}
+
+fn detectContextDeclWithAlloc(alloc: std.mem.Allocator, decls: []const *const Node) bool {
+    var namespaces = ast.DeclLists.init(alloc);
+    defer namespaces.deinit();
+    return detectContextDeclIn(decls, &namespaces);
+}
+
+fn detectContextDeclIn(decls: []const *const Node, namespaces: *ast.DeclLists) bool {
     for (decls) |decl| {
         const found = switch (decl.data) {
-            .namespace_decl => |ns| detectContextDecl(ns.decls),
-            .scope_decl => |scope| detectContextDecl(scope.decls),
+            .namespace_decl => |ns| namespaces.enter(ns.decls) and detectContextDeclIn(ns.decls, namespaces),
+            .scope_decl => |scope| namespaces.enter(scope.decls) and detectContextDeclIn(scope.decls, namespaces),
             else => isContextDecl(decl),
         };
         if (found) return true;
@@ -796,7 +825,7 @@ pub fn isContextDecl(decl: *const Node) bool {
 
 /// Implicit-context mode is on exactly when `decls` declare `Context`.
 pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
-    self.implicit_ctx_enabled = detectContextDecl(decls);
+    self.implicit_ctx_enabled = detectContextDeclWithAlloc(self.alloc, decls);
     self.module.has_implicit_ctx = self.implicit_ctx_enabled;
 }
 
@@ -954,28 +983,23 @@ fn comptimeScalarType(self: *Lowering, node: *const Node) ?TypeId {
     };
 }
 
-/// Registration is INCREMENTAL once a driver's comptime evaluation has already
-/// registered part of the declaration space: a declaration is scanned exactly
-/// once, whichever pass reached it first, so the whole-program pass adds only
-/// what the decided space did not already carry. Off entirely until an
-/// expansion-time scan arms it — a program without a driver evaluation
-/// registers through the untouched pass.
+/// Return declarations not yet claimed by any scan; namespace nodes stay in
+/// the list so recursive scans still enter their target declarations.
 fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
-    if (!self.incremental_scan) return decls;
     var out = std.ArrayList(*const Node).empty;
     for (decls) |decl| {
-        // A namespaced module's list is not fixed while expansion runs — a
-        // driver written there still lands its group in it — so the node itself
-        // never counts as scanned; the recursion dedups on what it holds NOW.
         if (decl.data == .namespace_decl) {
-            out.append(self.alloc, decl) catch {};
+            out.append(self.alloc, decl) catch @panic("out of memory");
             continue;
         }
         if (self.scanned_decls.contains(decl)) continue;
-        out.append(self.alloc, decl) catch {};
+        out.append(self.alloc, decl) catch @panic("out of memory");
     }
-    const fresh = out.toOwnedSlice(self.alloc) catch decls;
-    return if (self.expansion.scheduled()) withoutPendingReads(self, fresh) else fresh;
+    const fresh = out.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    if (fresh.len == 0 or !self.expansion.scheduled()) return fresh;
+    const filtered = withoutPendingReads(self, fresh);
+    if (filtered.ptr != fresh.ptr) self.alloc.free(fresh);
+    return filtered;
 }
 
 /// While a driver decides, a declaration that reads a name an undecided group
@@ -1156,14 +1180,17 @@ const ReadCollector = struct {
 /// not reached yet and the recursion registers a struct ahead of the generic
 /// template its field head names.
 fn claimDecl(self: *Lowering, decl: *const Node) bool {
-    if (!self.incremental_scan or decl.data == .namespace_decl) return true;
+    if (decl.data == .namespace_decl) return true;
     const gop = self.scanned_decls.getOrPut(decl) catch return true;
     return !gop.found_existing;
 }
 
 /// Pass 1: Scan declarations — register ASTs and extern stubs, but don't lower bodies.
 pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
-    const decls = freshDecls(self, ast.scopeDeclarations(self.alloc, all_decls) catch @panic("out of memory"));
+    const scoped = ast.scopeDeclarations(self.alloc, all_decls) catch @panic("out of memory");
+    defer self.alloc.free(scoped);
+    const decls = freshDecls(self, scoped);
+    defer self.alloc.free(decls);
     if (decls.len == 0) return;
     registerLiteralModuleConsts(self, decls);
     for (decls) |decl| {
@@ -1212,26 +1239,36 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     // reserve, in declaration order: the FIRST at id 0, the rest at fresh
     // nonzero ids, matching the per-decl registration order so the
     // first-author-keeps-0 assignment holds.
-    var shadow_first = std.AutoHashMap(types.StringId, *const anyopaque).init(self.alloc);
-    defer shadow_first.deinit();
-    var genuine_shadows = std.AutoHashMap(types.StringId, void).init(self.alloc);
+    var fresh_type_names = std.StringHashMap(*const anyopaque).init(self.alloc);
+    defer fresh_type_names.deinit();
+    var genuine_shadows = std.StringHashMap(void).init(self.alloc);
     defer genuine_shadows.deinit();
     for (decls) |decl| {
         const td = topLevelTypeDecl(decl) orelse continue;
         if (td.isGeneric()) continue;
-        const sk = self.module.types.internString(td.name());
-        const gop = shadow_first.getOrPut(sk) catch continue;
+        const gop = fresh_type_names.getOrPut(td.name()) catch continue;
         if (gop.found_existing) {
-            if (gop.value_ptr.* != td.key()) genuine_shadows.put(sk, {}) catch {};
+            if (gop.value_ptr.* != td.key()) genuine_shadows.put(td.name(), {}) catch {};
         } else gop.value_ptr.* = td.key();
     }
-    for (decls) |decl| {
-        const td = topLevelTypeDecl(decl) orelse continue;
-        if (td.isGeneric()) continue;
-        const sk = self.module.types.internString(td.name());
-        if (!genuine_shadows.contains(sk)) continue;
-        self.setDeclarationContext(decl);
-        self.reserveShadowSlot(td);
+    if (fresh_type_names.count() > 0 and decls.len < scoped.len) {
+        for (scoped) |decl| {
+            const td = topLevelTypeDecl(decl) orelse continue;
+            if (td.isGeneric()) continue;
+            if (fresh_type_names.get(td.name())) |first_key| {
+                if (first_key != td.key() and self.scanned_decls.contains(decl))
+                    genuine_shadows.put(td.name(), {}) catch {};
+            }
+        }
+    }
+    if (genuine_shadows.count() > 0) {
+        for (decls) |decl| {
+            const td = topLevelTypeDecl(decl) orelse continue;
+            if (td.isGeneric()) continue;
+            if (!genuine_shadows.contains(td.name())) continue;
+            self.setDeclarationContext(decl);
+            self.reserveShadowSlot(td);
+        }
     }
     reserveStructLayouts(self, decls);
     // The signatures below resolve their `!` channels against these bindings; a
@@ -1239,8 +1276,41 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     reserveErrorSetSlots(self, decls);
     self.resolveForwardIdentifierAliases(decls);
     resolveErrorCompositionAliases(self, decls);
+    var pending = std.ArrayList(*const Node).empty;
+    defer pending.deinit(self.alloc);
+    var all_vars = std.ArrayList(*const Node).empty;
+    defer all_vars.deinit(self.alloc);
     for (decls) |decl| {
         if (!claimDecl(self, decl)) continue;
+        if (decl.data == .namespace_decl) {
+            if (pending.items.len > 0) {
+                var foreign = std.ArrayList(*const Node).empty;
+                defer foreign.deinit(self.alloc);
+                var keep: usize = 0;
+                for (pending.items) |p| {
+                    if (differentSource(self, p.source_file, decl.source_file)) {
+                        foreign.append(self.alloc, p) catch @panic("out of memory");
+                    } else {
+                        pending.items[keep] = p;
+                        keep += 1;
+                    }
+                }
+                pending.items.len = keep;
+                if (foreign.items.len > 0) finishScannedDecls(self, foreign.items);
+            }
+            self.setDeclarationContext(decl);
+            const ns = &decl.data.namespace_decl;
+            self.registerNamespacedRuntimeClasses(ns);
+            if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) {
+                self.namespace_scan_depth += 1;
+                defer self.namespace_scan_depth -= 1;
+                self.scanDecls(ns.decls);
+            }
+            pending.append(self.alloc, decl) catch @panic("out of memory");
+            continue;
+        }
+        pending.append(self.alloc, decl) catch @panic("out of memory");
+        if (decl.data == .var_decl) all_vars.append(self.alloc, decl) catch @panic("out of memory");
         self.setDeclarationContext(decl);
         switch (decl.data) {
             .fn_decl => |fd| {
@@ -1522,14 +1592,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |*ns| {
-                self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) {
-                    self.namespace_scan_depth += 1;
-                    defer self.namespace_scan_depth -= 1;
-                    self.scanDecls(ns.decls);
-                }
-            },
+            .namespace_decl => unreachable,
             .ufcs_alias => |ua| {
                 if (decl.visibility == .private) {
                     // A private alias dispatches only in its declaring file
@@ -1552,6 +1615,29 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             else => {},
         }
     }
+    if (pending.items.len > 0) finishScannedDecls(self, pending.items);
+    // Every mutable-global symbol now exists, so relocatable initializers can
+    // refer forward as well as backward (`p : *T = @later`). Fill payloads in
+    // a separate pass without changing declaration/global ordering. A
+    // namespace's globals wait for the outermost scan's pass, which comes after
+    // every list it entered registered its globals.
+    if (self.namespace_scan_depth > 0) {
+        for (all_vars.items) |decl| self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory");
+    } else {
+        const ns_globals = self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory");
+        defer self.alloc.free(ns_globals);
+        initializeTopLevelGlobals(self, ns_globals);
+        initializeTopLevelGlobals(self, all_vars.items);
+    }
+}
+
+fn differentSource(self: *const Lowering, a: ?[]const u8, b: ?[]const u8) bool {
+    const sa = a orelse self.main_file orelse return false;
+    const sb = b orelse self.main_file orelse return false;
+    return !std.mem.eql(u8, sa, sb);
+}
+
+fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     self.resolveForwardIdentifierAliases(decls);
     resolveCompositeAliases(self, decls);
     // Retry only impls that could not be registered in declaration order
@@ -1630,17 +1716,6 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, .{ .value = cd.value, .ty = field.ty });
             fields_registered = true;
         }
-    }
-    // Every mutable-global symbol now exists, so relocatable initializers can
-    // refer forward as well as backward (`p : *T = @later`). Fill payloads in
-    // a separate pass without changing declaration/global ordering. A
-    // namespace's globals wait for the outermost scan's pass, which comes after
-    // every list it entered registered its globals.
-    if (self.namespace_scan_depth > 0) {
-        for (decls) |decl| if (decl.data == .var_decl) self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory");
-    } else {
-        initializeTopLevelGlobals(self, self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory"));
-        initializeTopLevelGlobals(self, decls);
     }
     // Pass 2b: untyped consts whose RHS is a CONST-AGGREGATE leaf
     // (`L :: K.len`, `E :: K[1]`, `R :: LIT.r`) register with the count
@@ -1738,7 +1813,24 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
 }
 
 fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
-    if (!self.context_settled) self.refreshed_constants.append(self.alloc, decls) catch @panic("out of memory");
+    if (!self.context_settled) {
+        var needs_refresh = false;
+        for (decls) |decl| {
+            if (decl.data == .const_decl and decl.data.const_decl.type_annotation == null) {
+                switch (decl.data.const_decl.value.data) {
+                    .binary_op, .unary_op, .identifier, .field_access => {
+                        needs_refresh = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (needs_refresh) {
+            const copy = self.alloc.dupe(*const Node, decls) catch @panic("out of memory");
+            self.refreshed_constants.append(self.alloc, copy) catch @panic("out of memory");
+        }
+    }
     var changed = true;
     while (changed) {
         changed = false;
@@ -2483,6 +2575,7 @@ fn errorCount(self: *Lowering) usize {
 
 fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     for (decls) |decl| {
@@ -2492,12 +2585,14 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
             continue;
         }
         if (decl.data == .runtime_class_decl) {
+            if ((self.layout_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
             self.setDeclarationContext(decl);
             _ = self.reserveRuntimeClassType(&decl.data.runtime_class_decl);
             continue;
         }
         const td = topLevelTypeDecl(decl) orelse continue;
         if (td != .@"struct" or td.isGeneric()) continue;
+        if ((self.layout_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
         self.setDeclarationContext(decl);
         _ = self.reserveStructLayout(td.@"struct", decl.source_file);
     }
@@ -2510,11 +2605,13 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
 /// a nearer author's slot.
 fn reserveErrorSetSlots(self: *Lowering, authored: []const *const Node) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     for (decls) |decl| {
         const esd = switch (topLevelTypeDecl(decl) orelse continue) {
             .@"error" => |e| e,
             else => continue,
         };
+        if ((self.error_set_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
         self.setDeclarationContext(decl);
         self.reserveShadowErrorSetSlot(esd);
     }

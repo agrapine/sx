@@ -5,6 +5,65 @@ const c = llvm.c;
 const zig_backend = @import("zig_backend.zig");
 const jit_emutls = @import("jit_emutls.zig");
 
+var default_triple_buf: [256]u8 = undefined;
+var default_triple_len: usize = 0;
+var default_triple_ready: std.atomic.Value(bool) = .init(false);
+var default_triple_lock: std.atomic.Mutex = .unlocked;
+
+/// Process-lifetime cache of `LLVMGetDefaultTargetTriple()`.
+pub fn defaultTargetTriple() []const u8 {
+    if (default_triple_ready.load(.acquire)) {
+        return default_triple_buf[0..default_triple_len];
+    }
+    while (!default_triple_lock.tryLock()) {
+        std.Thread.yield() catch {};
+    }
+    defer default_triple_lock.unlock();
+    if (default_triple_ready.load(.monotonic)) {
+        return default_triple_buf[0..default_triple_len];
+    }
+    const dt = c.LLVMGetDefaultTargetTriple();
+    defer c.LLVMDisposeMessage(dt);
+    const span = std.mem.span(dt);
+    std.debug.assert(span.len <= default_triple_buf.len);
+    @memcpy(default_triple_buf[0..span.len], span);
+    default_triple_len = span.len;
+    default_triple_ready.store(true, .release);
+    return default_triple_buf[0..span.len];
+}
+
+pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: TargetConfig, compiler_hash: u64) u64 {
+    const Wyhash = std.hash.Wyhash;
+    var key = Wyhash.hash(compiler_hash, source);
+
+    var import_hash: u64 = 0;
+    var it = import_sources.iterator();
+    while (it.next()) |entry| {
+        var h = Wyhash.hash(0, entry.key_ptr.*);
+        h = Wyhash.hash(h, entry.value_ptr.*);
+        import_hash ^= h;
+    }
+    key = Wyhash.hash(key, std.mem.asBytes(&import_hash));
+
+    key = Wyhash.hash(key, "\x01triple");
+    if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));
+    key = Wyhash.hash(key, "\x01cpu");
+    key = Wyhash.hash(key, std.mem.span(target_config.getCpu()));
+    key = Wyhash.hash(key, "\x01features");
+    key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
+    key = Wyhash.hash(key, "\x01opt");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
+    key = Wyhash.hash(key, "\x01llvm");
+    var llvm_major: c_uint = 0;
+    var llvm_minor: c_uint = 0;
+    var llvm_patch: c_uint = 0;
+    c.LLVMGetVersion(&llvm_major, &llvm_minor, &llvm_patch);
+    const llvm_version = [3]c_uint{ llvm_major, llvm_minor, llvm_patch };
+    key = Wyhash.hash(key, std.mem.asBytes(&llvm_version));
+
+    return key;
+}
+
 /// One sx-defined `@JniClass("...")` declaration's Java-source emission.
 /// Populated by lowering and surfaced to the sx Android bundler in
 /// `library/modules/platform/bundle.sx` via `BuildConfig.jniClass*`,
@@ -229,24 +288,18 @@ pub const TargetConfig = struct {
         return 1;
     }
 
+    fn effectiveTriple(self: TargetConfig) []const u8 {
+        if (self.triple) |t| return std.mem.span(t);
+        return defaultTargetTriple();
+    }
+
     fn tripleHasPrefix(self: TargetConfig, prefix1: []const u8, prefix2: []const u8) bool {
-        if (self.triple) |t| {
-            const span = std.mem.span(t);
-            return std.mem.startsWith(u8, span, prefix1) or std.mem.startsWith(u8, span, prefix2);
-        }
-        const dt = c.LLVMGetDefaultTargetTriple();
-        defer c.LLVMDisposeMessage(dt);
-        const span = std.mem.span(dt);
+        const span = self.effectiveTriple();
         return std.mem.startsWith(u8, span, prefix1) or std.mem.startsWith(u8, span, prefix2);
     }
 
     fn tripleContains(self: TargetConfig, needle: []const u8) bool {
-        if (self.triple) |t| {
-            return std.mem.indexOf(u8, std.mem.span(t), needle) != null;
-        }
-        const dt = c.LLVMGetDefaultTargetTriple();
-        defer c.LLVMDisposeMessage(dt);
-        return std.mem.indexOf(u8, std.mem.span(dt), needle) != null;
+        return std.mem.indexOf(u8, self.effectiveTriple(), needle) != null;
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
@@ -1216,9 +1269,7 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 /// missing platform load command and clang reads macOS 10.4, which has no
 /// thread-local storage.
 pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]const u8 {
-    const host = c.LLVMGetDefaultTargetTriple();
-    defer c.LLVMDisposeMessage(host);
-    const span = std.mem.span(host);
+    const span = defaultTargetTriple();
     var it = std.mem.splitScalar(u8, span, '-');
     _ = it.next();
     _ = it.next();
