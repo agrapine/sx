@@ -31,7 +31,10 @@ The handler of `Server.init` is one of these:
   `impl (*http.Request, *http.Response) -> void`, or to a lambda that
   captures. The server borrows it: the referent must outlive the server.
 - A lambda that captures, or a struct value with that `impl`. `init` copies
-  it into memory of `context.allocator`, and `close` frees that copy.
+  it into memory of `context.allocator`, and `close` frees that copy. Where
+  no memory is left, `init` raises `HttpErr.Memory`.
+  The handlers of all workers share that one copy: a handler that changes
+  its state synchronizes the change.
 - An `http.Handler` (`Closure(*Request, *Response) -> void`). The server
   does not free its env.
 
