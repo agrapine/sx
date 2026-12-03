@@ -339,6 +339,15 @@ private RECV_BUF_COUNT :: 512;
 // connections keep whatever they grew (a retention policy, not a size
 // limit).
 private WBUF_RETAIN_CAP :: 65536;
+// The size of a write buffer that a connection rents from the pool of its
+// shard, and the most buffers of each kind that a pool keeps.
+private WBUF_POOL_SIZE :: 4096;
+private BUF_POOL_MAX :: 256;
+
+// A buffer in a pool of a shard: its first 8 bytes link the next one.
+private PoolBuf :: struct {
+    next: ?*PoolBuf = null;
+}
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
 private ACCEPT_RETRY_MS :: 50;
@@ -597,7 +606,10 @@ private Conn :: struct {
     // slot is dropped.
     gen: u32 = 0;
     bits: ConnBits = .outOwned;
-    readBuf: [*]u8 = null;   // grows toward config.readBufCap, reused across connections
+    // The read buffer, rented from the pool of the shard at the first read
+    // of a request and given back where the connection waits for its next
+    // request. It grows toward config.readBufCap.
+    readBuf: [*]u8 = null;
     readLen: u32 = 0;
     readCap: u32 = 0;
     // The parse progress of the request at the front of `readBuf`, reset
@@ -607,9 +619,10 @@ private Conn :: struct {
     // resumes at scanPos - 3, so a terminator across reads is found).
     hdrEnd: ?@int(31, .unsigned) = null;
     scanPos: u32 = 0;
-    // The persistent write buffer of inline serialization: it grows on
-    // demand, serves each request and each connection of the slot, and is
-    // freed only when the shard frees its slots.
+    // The write buffer of inline serialization, rented from the pool of the
+    // shard at the first response of a request and given back where the
+    // connection waits for its next request. A buffer that grew past the
+    // pool size stays with the slot.
     wbuf: [*]u8 = null;
     wbufCap: i64 = 0;
 
@@ -1111,10 +1124,11 @@ private listenTcp :: (cfg: *Config) -> (i32, !HttpErr) {
 
 // A shard of `srv` on the listener `lfd`, with no slot yet, or null
 // where the allocator gives no memory.
-private newShard :: (srv: *Server, oa: Allocator, lfd: i32) -> ?*WorkerServer {
+private newShard :: (srv: *Server, cfg: *Config, oa: Allocator, lfd: i32) -> ?*WorkerServer {
     dh : [*]?SlotIx = mem.alloc(oa, ?SlotIx, WHEEL_DUE + 1).ptr;
     if dh == null { return null; }
-    sh := mem.make(oa, WorkerServer{ srv = srv, lfd = lfd, wheelHeads = dh });
+    rps : i64 = if cfg.readBufCap < READ_BUF_INITIAL then cfg.readBufCap else READ_BUF_INITIAL;
+    sh := mem.make(oa, WorkerServer{ srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps });
     if sh == null {
         oa.deallocBytes(dh);
         return null;
@@ -1576,7 +1590,7 @@ Server :: struct {
         }
 
         oa := context.allocator;
-        sh := newShard(null, oa, lfd) ?? {
+        sh := newShard(null, *cfg, oa, lfd) ?? {
             closeListener(lfd, cfg.unixPath);
             raise .Memory;
         };
@@ -1678,12 +1692,12 @@ Server :: struct {
         while k < n {
             if listens {
                 lfd := listenTcp(*cfg) catch { break; };
-                arr[k] = newShard(self, self.ownAlloc, lfd) ?? {
+                arr[k] = newShard(self, *self.cfg, self.ownAlloc, lfd) ?? {
                     c.close(lfd);
                     break;
                 };
             } else {
-                sh := newShard(self, self.ownAlloc, -1) ?? { break; };
+                sh := newShard(self, *self.cfg, self.ownAlloc, -1) ?? { break; };
                 sh.hand = mem.alloc(self.ownAlloc, i32, HAND_RING).ptr;
                 if sh.hand == null {
                     sh.free(self.ownAlloc);
@@ -1902,6 +1916,14 @@ WorkerServer :: struct {
     chunkCap: i64 = 0;
     // The slots made, at most `maxConn`.
     slotHigh: i64 = 0;
+    // The read buffers of `readPoolSize` bytes and the write buffers of
+    // `WBUF_POOL_SIZE` bytes that no connection holds. A connection holds a
+    // buffer of the pool size only while a request is active.
+    readPool: ?*PoolBuf = null;
+    readPoolN: i64 = 0;
+    readPoolSize: i64 = 0;
+    wbufPool: ?*PoolBuf = null;
+    wbufPoolN: i64 = 0;
     // `stopBegun` guards the one-time quiesce (listener removed, idles
     // closed).
     stopBegun: bool = false;
@@ -2431,6 +2453,7 @@ WorkerServer :: struct {
     // memory.
     recvKeep :: (self: *WorkerServer, slot: i64, src: [*]u8, n: i64, capped: bool) -> bool {
         conn: *Conn = self.slotAt(slot);
+        if conn.readBuf == null and !self.rentReadBuf(conn) { return false; }
         countAdd(*self.stBytesIn, n);
         need := conn.readLen + n;
         if need > conn.readCap {
@@ -2496,12 +2519,9 @@ WorkerServer :: struct {
             c.close(conn.fd);
             conn.fd = -1;
         }
-        if conn.wbufCap > WBUF_RETAIN_CAP {
-            self.srv.ownAlloc.deallocBytes(conn.wbuf);
-            conn.wbuf = null;
-            conn.wbufCap = 0;
-        }
+        self.closedWbuf(conn);
         if conn.inlineFiber != null { return; }
+        self.closedReadBuf(conn);
         conn.off(.draining);
         self.drainingN -= 1;
         conn.next = self.freeHead;
@@ -2726,18 +2746,11 @@ WorkerServer :: struct {
         }
         conn.on(.outOwned);
         conn.off(.outDrain);
-        // readBuf (and wbuf) stay allocated — reused by the next
-        // connection here. Exception: an over-cap wbuf (grown by one huge
-        // response) is released now instead of pinning the high-water mark
-        // for the server's lifetime .
-        if conn.wbufCap > WBUF_RETAIN_CAP and !conn.has(.writeInFlight) {
-            self.srv.ownAlloc.deallocBytes(conn.wbuf);
-            conn.wbuf = null;
-            conn.wbufCap = 0;
-        }
-        // A read buffer that a receive grew past `readBufCap` goes too: the
-        // next connection of the slot takes a new one.
-        if conn.readCap > self.srv.cfg.readBufCap { self.dropReadBuf(slot); }
+        // A send in flight holds the write buffer, and the views of a
+        // detached handler hold the read buffer: `settleDrain` gives them
+        // back.
+        if !conn.has(.writeInFlight) { self.closedWbuf(conn); }
+        if conn.inlineFiber == null { self.closedReadBuf(conn); }
         conn.state = CONN_FREE;
         conn.gen += 1;
         self.wheelUnlink(slot);
@@ -2907,6 +2920,9 @@ WorkerServer :: struct {
         c.off(.tls);
         c.readLen = 0;
         c.resetParse();
+        // The session holds its own copy of the bytes: the slot holds no
+        // read buffer while HTTP/2 runs on it.
+        self.giveReadBuf(c);
         x.h2 = h2;
         h2.begin();
         h2.kick();
@@ -3278,6 +3294,7 @@ WorkerServer :: struct {
             }
             i += 1;
         }
+        self.freePools();
         if self.lfd >= 0 { c.close(self.lfd); }
         self.lfd = -1;
         if hot := self.hotArena {
@@ -3495,12 +3512,6 @@ WorkerServer :: struct {
             return;
         };
         c: *Conn = self.slotAt(slot);
-        if c.readBuf == null {
-            initCap : i64 = READ_BUF_INITIAL;
-            if initCap > self.srv.cfg.readBufCap { initCap = self.srv.cfg.readBufCap; }
-            c.readBuf = mem.alloc(self.srv.ownAlloc, u8, initCap).ptr;
-            c.readCap = initCap.(u32);
-        }
         c.fd = fd;
         c.state = CONN_READING;
         c.readLen = 0;
@@ -3892,6 +3903,10 @@ WorkerServer :: struct {
     // never past cfg.readBufCap. False when already at the limit.
     growReadBuf :: (self: *WorkerServer, slot: i64, target: i64) -> bool {
         conn: *Conn = self.slotAt(slot);
+        if conn.readBuf == null {
+            if !self.rentReadBuf(conn) { return false; }
+            if target <= conn.readCap { return true; }
+        }
         want := if target > 0 then target else conn.readCap.(i64) * 2;
         if want <= conn.readCap { return true; }
         if want > self.srv.cfg.readBufCap { want = self.srv.cfg.readBufCap; }
@@ -3930,10 +3945,113 @@ WorkerServer :: struct {
                 held = true;
             }
         }
-        if !held { self.srv.ownAlloc.deallocBytes(conn.readBuf); }
+        if !held { self.putReadBuf(conn.readBuf, conn.readCap); }
         conn.readBuf = null;
         conn.readCap = 0;
         return true;
+    }
+
+    // Gives `conn` a read buffer of `readPoolSize` bytes from the pool of
+    // the shard, or from the allocator where the pool is empty. False where
+    // the allocator has no memory.
+    rentReadBuf :: (self: *WorkerServer, conn: *Conn) -> bool {
+        if b := self.readPool {
+            self.readPool = b.next;
+            self.readPoolN -= 1;
+            vb : *void = b;
+            conn.readBuf = vb.([*]u8);
+        } else {
+            nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, self.readPoolSize).ptr;
+            if nb == null { return false; }
+            conn.readBuf = nb;
+        }
+        conn.readCap = self.readPoolSize.(u32);
+        return true;
+    }
+
+    // The read buffer of `conn` holds no byte and no view: a buffer of the
+    // pool size goes back to the pool. A buffer of another size stays with
+    // the slot for its next request.
+    idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
+        if conn.readCap.(i64) == self.readPoolSize { self.giveReadBuf(conn); }
+    }
+
+    giveReadBuf :: (self: *WorkerServer, conn: *Conn) {
+        self.putReadBuf(conn.readBuf, conn.readCap);
+        conn.readBuf = null;
+        conn.readCap = 0;
+    }
+
+    // Puts the read buffer `b` of `cap` bytes on the pool, or gives it to
+    // the allocator where it is of another size or the pool is full. A
+    // buffer under 8 bytes cannot hold the link of the pool.
+    putReadBuf :: (self: *WorkerServer, b: [*]u8, cap: u32) {
+        if b == null { return; }
+        if cap.(i64) == self.readPoolSize and cap >= 8 and self.readPoolN < BUF_POOL_MAX {
+            vb : *void = b;
+            pb : *PoolBuf = vb.(*PoolBuf);
+            pb.next = self.readPool;
+            self.readPool = pb;
+            self.readPoolN += 1;
+            return;
+        }
+        self.srv.ownAlloc.deallocBytes(b);
+    }
+
+    // The write buffer of `conn` holds no byte that a send needs: a buffer
+    // of `WBUF_POOL_SIZE` bytes goes back to the pool. A larger buffer stays
+    // with the slot for its next response.
+    idleWbuf :: (self: *WorkerServer, conn: *Conn) {
+        if conn.wbufCap != WBUF_POOL_SIZE { return; }
+        self.putWbuf(conn.wbuf, conn.wbufCap);
+        conn.wbuf = null;
+        conn.wbufCap = 0;
+    }
+
+    // The connection of `conn` closed: a write buffer of the pool size goes
+    // back to the pool, and a buffer above `WBUF_RETAIN_CAP` goes to the
+    // allocator. A buffer between the two stays with the slot.
+    closedWbuf :: (self: *WorkerServer, conn: *Conn) {
+        if conn.wbufCap != WBUF_POOL_SIZE and conn.wbufCap <= WBUF_RETAIN_CAP { return; }
+        self.putWbuf(conn.wbuf, conn.wbufCap);
+        conn.wbuf = null;
+        conn.wbufCap = 0;
+    }
+
+    // The connection of `conn` closed: a read buffer of the pool size goes
+    // back to the pool, and a buffer that a receive grew past `readBufCap`
+    // goes to the allocator. A buffer between the two stays with the slot.
+    closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
+        if conn.readCap.(i64) != self.readPoolSize and conn.readCap.(i64) <= self.srv.cfg.readBufCap { return; }
+        self.giveReadBuf(conn);
+    }
+
+    // Puts the write buffer `b` of `cap` bytes on the pool, or gives it to
+    // the allocator where it is of another size or the pool is full.
+    putWbuf :: (self: *WorkerServer, b: [*]u8, cap: i64) {
+        if b == null { return; }
+        if cap == WBUF_POOL_SIZE and self.wbufPoolN < BUF_POOL_MAX {
+            vb : *void = b;
+            pb : *PoolBuf = vb.(*PoolBuf);
+            pb.next = self.wbufPool;
+            self.wbufPool = pb;
+            self.wbufPoolN += 1;
+            return;
+        }
+        self.srv.ownAlloc.deallocBytes(b);
+    }
+
+    freePools :: (self: *WorkerServer) {
+        while b := self.readPool {
+            self.readPool = b.next;
+            self.srv.ownAlloc.deallocBytes(b);
+        }
+        self.readPoolN = 0;
+        while b := self.wbufPool {
+            self.wbufPool = b.next;
+            self.srv.ownAlloc.deallocBytes(b);
+        }
+        self.wbufPoolN = 0;
     }
 
     // CROSS-DIRECTION WANTS: a DATA-phase TLS
@@ -4707,19 +4825,42 @@ WorkerServer :: struct {
     // scratch (≥ STREAM_BUF_CAP) that first carries the response head, then
     // is refilled one chunk-framed piece at a time by writeMore pulling the
     // producer. Memory stays bounded regardless of total body size.
-    // make the slot's persistent write buffer hold at least `need`
-    // bytes (rounded up to a 4 KB multiple; grown via ownAlloc, retained
-    // across requests and connections, freed only by Server.close).
-    // Gives the slot a write buffer of at least `need` bytes that holds the
-    // first `keep` bytes of the one before it.
-    ensureWbuf :: (self: *WorkerServer, conn: *Conn, need: i64, keep: i64) {
-        if conn.wbufCap >= need { return; }
+    // Gives the slot a write buffer of at least `need` bytes, rounded up to
+    // a multiple of 4096, that holds the first `keep` bytes of the one
+    // before it. A buffer of `WBUF_POOL_SIZE` bytes comes from the pool of
+    // the shard. False where the allocator has no memory: the buffer stays.
+    ensureWbuf :: (self: *WorkerServer, conn: *Conn, need: i64, keep: i64) -> bool {
+        if conn.wbufCap >= need { return true; }
+        if conn.wbuf == null and need <= WBUF_POOL_SIZE {
+            if b := self.wbufPool {
+                self.wbufPool = b.next;
+                self.wbufPoolN -= 1;
+                vb : *void = b;
+                conn.wbuf = vb.([*]u8);
+                conn.wbufCap = WBUF_POOL_SIZE;
+                return true;
+            }
+        }
         want := ((need + 4095) / 4096) * 4096;
         nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
+        if nb == null { return false; }
         if keep > 0 { c.memcpy(nb, conn.wbuf, keep); }
-        if conn.wbuf != null { self.srv.ownAlloc.deallocBytes(conn.wbuf); }
+        self.putWbuf(conn.wbuf, conn.wbufCap);
         conn.wbuf = nb;
         conn.wbufCap = want;
+        return true;
+    }
+
+    // The allocator has no memory for the next response of `conn`: the
+    // `base` bytes of the responses before it go out, then the connection
+    // closes.
+    noWbuf :: (conn: *Conn, base: i64) {
+        conn.outBuf = conn.wbuf;
+        conn.outLen = base;
+        if base == 0 { conn.outSent = 0; }
+        conn.off(.outOwned);
+        conn.on(.closeAfter);
+        conn.off(.streaming);
     }
 
     // Writes the responses that wait in `wbuf` while the handler of the
@@ -4833,7 +4974,10 @@ WorkerServer :: struct {
             // no terminator is emitted (conn.has(.streaming) stays false).
             hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
             base := conn.waitingOut();
-            self.ensureWbuf(conn, base + hl, base);
+            if !self.ensureWbuf(conn, base + hl, base) {
+                WorkerServer.noWbuf(conn, base);
+                return;
+            }
             conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *conn.wbuf[base]);
             conn.outBuf = conn.wbuf;
             if base == 0 { conn.outSent = 0; }
@@ -4845,7 +4989,10 @@ WorkerServer :: struct {
         hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, noBody, false);
         bodyLen : i64 = if headOnly or noBody then 0 else resp.body.len;
         base := conn.waitingOut();
-        self.ensureWbuf(conn, base + hl + bodyLen, base);
+        if !self.ensureWbuf(conn, base + hl + bodyLen, base) {
+            WorkerServer.noWbuf(conn, base);
+            return;
+        }
         w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
         if bodyLen > 0 { c.memcpy(*conn.wbuf[w], resp.body.ptr, bodyLen); }
         conn.outBuf = conn.wbuf;
@@ -4861,7 +5008,10 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         date := self.dateNow();
         base := c.waitingOut();
-        self.ensureWbuf(c, base + switchHeadLen(resp, date, self.srv.cfg.serverName), base);
+        if !self.ensureWbuf(c, base + switchHeadLen(resp, date, self.srv.cfg.serverName), base) {
+            WorkerServer.noWbuf(c, base);
+            return;
+        }
         c.outLen = base + switchHeadWrite(resp, date, self.srv.cfg.serverName, *c.wbuf[base]);
         c.outBuf = c.wbuf;
         if base == 0 { c.outSent = 0; }
@@ -5071,6 +5221,8 @@ WorkerServer :: struct {
         } else {
             c.state = CONN_KEEPALIVE;
             self.setDeadline(slot, c, self.srv.cfg.timeoutKeepaliveMs);
+            if c.inlineFiber == null and !c.has(.fiberOn) { self.idleReadBuf(c); }
+            if !c.has(.writeInFlight) { self.idleWbuf(c); }
         }
         if c.gen == gen { self.redriveIfPending(slot, c); }
     }

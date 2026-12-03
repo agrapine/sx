@@ -101,8 +101,11 @@ once each returned.
   allocates from any thread** when its parent is thread-safe. Its `reset` and
   `deinit` are not thread-safe. **Every other context-flowing allocator is not
   thread-safe** — never share one across threads.
-- Connection read buffers of a worker loop live across requests and are
-  **reused** connection-to-connection; they're freed at `Server.close()`.
+- On a worker loop, a connection rents its read buffer and its write buffer
+  from a pool of its worker at the first read and the first response of a
+  request. It gives them back when it waits for its next request, so an idle
+  keep-alive connection holds neither. A buffer that grew past the pool size
+  stays with its connection. The pools are freed at `Server.close()`.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected
