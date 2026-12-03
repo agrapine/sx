@@ -82,7 +82,7 @@ Runtime reads go through `lowerExpr`'s identifier arm (`src/ir/lower/expr.zig`):
 | `OS`, `ARCH`, `POINTER_SIZE` | Compiler-injected bare identifiers; values in `comptime_constants` | Fold into `@host` |
 | `OperatingSystem`, `Architecture` | Ordinary enums in `std/target.sx` | Keep, as `@host` field types |
 | `@sizeOf`, `@typeOf`, `@typeInfo`, `@alignOf`, `@isComptime`, `@panic`, `@error`, `@volatileLoad`, `@vaStart`, `@envType`, `@callPtr`, `@len`, `@field`, … | Declared `@` functions; identity is `(module, name)` in `contracts.zig` **and** `src/ir/intrinsics.zig` | Snake_case `@` names camelCase (mapping below). Already-camelCase names stay. `@host` is **not** a function and does **not** join the intrinsic registry |
-| `@SourceSite`, `@BuildShape`, `@VaList`, `@Slice`, `@Closure`, `@Protocol`, `@Any` | Declared `@` struct types; compiler recognizes by `(module, name)` and, for structs, field shape | `@host` joins this class as a declared struct. Snake_case **fields** camelCase (`fnPtr`, `typeId`, `staticExpressions`, …) |
+| `@SourceSite`, `@BuildShape`, `@VaList`, `@Slice`, `@Closure`, `@Interface`, `@Any` | Declared `@` struct types; compiler recognizes by `(module, name)` and, for structs, field shape | `@host` joins this class as a declared struct. Snake_case **fields** camelCase (`fnPtr`, `typeId`, `staticExpressions`, …) |
 | `@Vector`, `@Array`, `@int`, `@Init`, `@BuildBlock` | `kind = .compiler_formed` — declaring the name is an error | `@host` is **not** this. `@host()` is wrong |
 | `@OpenSet`, `@OpenVariant`, `@JniClass`, `@ObjcClass`, `@SwiftClass`, `@ObjcCall`, … | Declaration forms / FFI heads (`contracts.zig` `*_head` constants) | Untouched (already PascalCase heads) |
 | Lexer directives (`@run`, `@import`, `@insert`, `@library`, `@context.extend`, …) | Dedicated token tags | `@context.extend` is the string the lexer matches. Other directive spellings stay |
@@ -461,7 +461,7 @@ Already camelCase, leave: `@sizeOf` `@alignOf` `@typeOf` `@typeName` `@typeInfo`
 |---|---|---|
 | `@BuildShape` | `static_expressions` `dynamic_regions` `known_bytes` `max_alignment` | `staticExpressions` `dynamicRegions` `knownBytes` `maxAlignment` |
 | `@Closure` | `fn_ptr` | `fnPtr` |
-| `@Protocol` / `@Any` | `type_id` | `typeId` |
+| `@Interface` / `@Any` | `type_id` | `typeId` |
 
 `checkContractShape` / `contracts.zig` `fields` rows must spell the new names. The `@SourceSite` shape test is the pattern.
 
@@ -536,7 +536,7 @@ Sx-authored snake_case identifiers camelCase (kernel mapping above). Completenes
 
 | Site | Change |
 |---|---|
-| `src/contracts.zig` | `@host` declared-struct entry + shape test; camelCase field names on `@BuildShape` / `@Closure` / `@Protocol` / `@Any` |
+| `src/contracts.zig` | `@host` declared-struct entry + shape test; camelCase field names on `@BuildShape` / `@Closure` / `@Interface` / `@Any` |
 | `src/ir/lower/decl.zig` `injectComptimeConstants` | Inject `"@host"` (arena-allocated 4-field slice). Stop putting `OS`/`ARCH`/`POINTER_SIZE` in the migrate+cut PR |
 | `src/ir/lower.zig` `ComptimeValue` | `bool_val`, `struct_val` |
 | `src/ir/lower/comptime.zig` | `evalComptimeValue`; condition/match consume it |

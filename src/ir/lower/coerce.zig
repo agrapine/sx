@@ -149,7 +149,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
             if (dst_ty == void_ptr_ty) return ctx_ref;
             return self.builder.emit(.{ .bitcast = .{ .operand = ctx_ref, .from = void_ptr_ty, .to = dst_ty } }, dst_ty);
         },
-        // Protocol → @Protocol: the modeled raw-view retrieval. Built
+        // Protocol → @Interface: the modeled raw-view retrieval. Built
         // FIELD-WISE — {ctx, typeId} is the prefix of BOTH protocol
         // layouts, so the view can never carry a wrong word and the result
         // is a real value that works in any position (a bit reinterpret

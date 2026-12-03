@@ -437,12 +437,12 @@ pub const CoercionResolver = struct {
         reerase_protocol, // both are interfaces → one row of the target's conformance table
         reerase_protocol_wrap, // dst is ?Q, both interfaces → the same row, answered as an optional
         protocol_to_pointer, // src is a protocol, dst is a pointer → recover ctx
-        protocol_to_raw, // src is a protocol, dst is @Protocol → build {ctx, typeId} field-wise
+        protocol_to_raw, // src is a protocol, dst is @Interface → build {ctx, typeId} field-wise
         protocol_to_any, // src is a protocol, dst is any → the {ctx, typeId} prefix view
         coerce, // built-in ladder + user `Into` fallback
     };
 
-    /// Is `dst_ty` the `@Protocol` view — the declared contract struct
+    /// Is `dst_ty` the `@Interface` view — the declared contract struct
     /// with a pointer field "ctx" and a `Type` field
     /// "typeId"? Name AND shape gate the modeled protocol→raw conversion
     /// together, so an unrelated same-named user struct with a different
@@ -453,7 +453,7 @@ pub const CoercionResolver = struct {
         const info = self.l.module.types.get(dst_ty);
         if (info != .@"struct") return false;
         const st = info.@"struct";
-        if (!std.mem.eql(u8, self.l.module.types.getString(st.name), "@Protocol")) return false;
+        if (!std.mem.eql(u8, self.l.module.types.getString(st.name), "@Interface")) return false;
         if (st.fields.len != 2) return false;
         if (!std.mem.eql(u8, self.l.module.types.getString(st.fields[0].name), "ctx")) return false;
         const fty = st.fields[0].ty;

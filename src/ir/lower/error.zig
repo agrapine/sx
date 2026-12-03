@@ -1790,7 +1790,7 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
     if (rt == .any) {
         // `.(@Any)` on an `any` is the raw-view retrieval — never
         // fails, so it is not claimable by try/catch. Name-based like
-        // the @Protocol exemption below (this predicate runs
+        // the @Interface exemption below (this predicate runs
         // speculatively and must not resolve or diagnose).
         const tname: []const u8 = switch (pc.type_expr.data) {
             .identifier => |id| id.name,
@@ -1801,7 +1801,7 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
     }
     // A PROTOCOL receiver is the downcast — failable exactly like the any
     // assertion — unless the target is a recovery/conversion (a pointer,
-    // @Protocol, `any`, or another protocol), which never fails. The
+    // @Interface, `any`, or another protocol), which never fails. The
     // gate is SHAPE-based (no resolveTypeArg here — this predicate runs
     // speculatively and must not emit diagnostics).
     if (self.getProtocolInfo(rt) != null) {
@@ -1812,7 +1812,7 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
                 .type_expr => |te| te.name,
                 else => return true, // composite targets: assertion by tag
             };
-            if (std.mem.eql(u8, tname, "@Protocol")) return false;
+            if (std.mem.eql(u8, tname, "@Interface")) return false;
             if (std.mem.eql(u8, tname, "any")) return false; // prefix view
             if (self.program_index.contains(.protocol, tname)) return false; // re-erasure
             return true;
