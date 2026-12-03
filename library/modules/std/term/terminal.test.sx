@@ -92,3 +92,188 @@ sameText :: (out: *StringBuilder, tracker: Allocator, rows: i64, cols: i64, fram
     defer mem.free(context.allocator, text);
     try test.expectEqual(text, "a redraw skips a cell:\n|sk-ant-oat01-abc|\n|link|\n||\nlink https://example.com/a\na CSI and an OSC 8 cut across two feeds:\n|ab  cd|\nlink https://example.com/c\nOSC 8 ended by BEL and by ESC \\, closed, and repeated:\n|aba|\nlink https://example.com/a\nlink https://example.com/b\nA from below the region and B from above it stop at its margins:\n||\n|a|\n||\n|b|\n||\n||\nCSI 1;99 r sets the region down to the last row:\n|two|\n|six|\n|ten|\n||\nH and G:\n|z|\n|   x  y|\nK 0, 1 and 2:\n|ab|\n|   def|\n||\nJ 0:\n|abc|\n|d|\n||\nJ 1:\n||\n|  f|\n|ghi|\nJ 2:\n||\n||\n||\nLF at the region's bottom scrolls only the region:\n|one|\n|six|\n|new|\n|ten|\nESC 7 and ESC 8:\n|abef|\n|cd|\nconsumed sequences:\n|abcdefg|\nfed whole and a byte at a time, the same text: true\n|xitle\n中link\n    end!|\noutstanding: 0\n");
 }
+
+// The text of bytes with ESC as \e, CR as \r, DEL as \x7f and another
+// control byte as its value in angle brackets.
+visible :: (out: *StringBuilder, bytes: []u8) {
+    for b, i in bytes, 0.. {
+        if b == 0x1b { out.write("\\e"); }
+        else if b == '\r' { out.write("\\r"); }
+        else if b == 0x7f { out.write("\\x7f"); }
+        else if b < 0x20 { test.printTo(out, "<{}>", b.(i64)); }
+        else { out.write(bytes[i .. i + 1]); }
+    }
+}
+
+// Prints the rows of t, the caret, and the lines of its scrollback.
+dump :: (out: *StringBuilder, title: string, t: *term.Terminal) {
+    test.printTo(out, "{}:\n", title);
+    for i in 0 .. t.historyCount() {
+        t.scrolledBack = t.historyCount() - i;
+        text := t.shown(0).text();
+        test.printTo(out, " ^{}\n", text);
+        mem.free(context.allocator, text);
+    }
+    t.scrolledBack = 0;
+    for r in 0 .. t.rows {
+        text := t.row(r);
+        test.printTo(out, " |{}|{}\n", text, if t.line(r).wrapped then " wraps" else "");
+        mem.free(context.allocator, text);
+    }
+    test.printTo(out, " caret {},{}\n", t.caret.row, t.caret.col);
+}
+
+// A fresh rows × cols terminal fed bytes, dumped and freed, and the bytes
+// it did not free, when there are any.
+run :: (out: *StringBuilder, title: string, rows: i64, cols: i64, bytes: string, scrollback: i64 = 1000) {
+    gpa := mem.GPA.init();
+    tracker := mem.TrackingAllocator.init(gpa);
+    push .{ allocator = tracker } {
+        t := term.Terminal.init(rows, cols, scrollback = scrollback);
+        t.feed(bytes);
+        dump(out, title, *t);
+        t.deinit();
+    }
+    if tracker.leakCount() != 0 { test.printTo(out, " outstanding {}\n", tracker.leakCount()); }
+}
+
+// `term.Parser` reads bytes into actions: a printed code point, a C0
+// control, and ESC, CSI and OSC sequences with their parts. A C0 control
+// acts inside a sequence, CAN ends one with no action, ESC starts one over,
+// and a DCS string has no action. A UTF-8 sequence that a byte cuts short,
+// or that is overlong, prints U+FFFD.
+@test("the parser reads bytes into actions") {
+    out := StringBuilder.init();
+    p := term.Parser.init();
+    defer p.deinit();
+    p.begin("a\xc3\xa9\r\x1b(0\x1b[?25;1h\x1b[38:2::1:2:3;4m\x1b[1\n2 q\x1b]8;;https://x\x07\x1b]0;t\x1b\\\x1bP1$r\x1b\\\x1b[5\x18x\x1b[3\x1b[2J\xe4\xb8z\xc0\xaf");
+    while a := p.next() {
+        match a {
+            case .print: |cp| test.printTo(*out, "print {}\n", cp.(i64));
+            case .execute: |b| test.printTo(*out, "execute {}\n", b.(i64));
+            case .esc: {
+                s := *p.seq;
+                test.printTo(*out, "esc {} intermediates {}\n", s.final, s.intermediateCount);
+            }
+            case .csi: {
+                s := *p.seq;
+                test.printTo(*out, "csi {} marker {}", s.final, s.marker != null);
+                for i in 0 .. s.count {
+                    test.printTo(*out, "{}{}", if s.isSub(i) then ":" else " ", s.params[i]);
+                }
+                test.printTo(*out, " intermediates {}\n", s.intermediateCount);
+            }
+            case .osc: test.printTo(*out, "osc {}\n", p.osc());
+        }
+    }
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "print 97\nprint 233\nexecute 13\nesc 48 intermediates 1\ncsi 104 marker true 25 1 intermediates 0\ncsi 109 marker false 38:2:0:1:2:3 4 intermediates 0\nexecute 10\ncsi 113 marker false 12 intermediates 1\nosc 8;;https://x\nosc 0;t\nesc 92 intermediates 0\nesc 92 intermediates 0\nprint 120\ncsi 74 marker false 2 intermediates 0\nprint 65533\nprint 122\nprint 65533\n");
+}
+
+// SGR sets the style of the cells written after it, its colon forms read as
+// its semicolon forms, and an erase fills cells with the background of the
+// style. A cell's style is shown as the sequence that sets it.
+@test("SGR styles the cells written after it") {
+    out := StringBuilder.init();
+    t := term.Terminal.init(2, 12);
+    defer t.deinit();
+    t.feed("\x1b[1;3;4;9ma\x1b[22;4:0mb\x1b[38;5;208;48;2;1;2;3mc\x1b[38:2::9:8:7;48:5:17md\x1b[0;7;2;8;91;104me\x1b[mf\x1b[44m\x1b[K");
+    for col in 0 .. 8 {
+        sb := StringBuilder.init();
+        term.writeStyle(*sb, t.line(0).cells[col].style);
+        style := sb.finish();
+        test.printTo(*out, "{}: ", t.line(0).cells[col].cp.(i64));
+        visible(*out, style);
+        out.write("\n");
+        mem.free(context.allocator, style);
+    }
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "97: \\e[0;1;3;4;9m\n98: \\e[0;3;9m\n99: \\e[0;3;9;38;5;208;48;2;1;2;3m\n100: \\e[0;3;9;38;2;9;8;7;48;5;17m\n101: \\e[0;2;7;8;91;104m\n102: \\e[0m\n32: \\e[0;44m\n32: \\e[0;44m\n");
+}
+
+// Characters and lines are inserted, deleted, erased and repeated at the
+// caret; tab stops are set and cleared; autowrap and insert mode change
+// where a character goes, and origin mode counts rows from the region.
+@test("a Terminal edits characters and lines") {
+    out := StringBuilder.init();
+    run(*out, "ICH, DCH and ECH", 3, 10, "abcdefgh\x1b[3G\x1b[2@\r\nabcdefgh\x1b[3G\x1b[2P\r\nabcdefgh\x1b[3G\x1b[2X");
+    run(*out, "insert mode pushes the row right, the wide character at the end goes", 1, 6, "abc\xe4\xb8\xad\x1b[1G\x1b[4hxy\x1b[4lz");
+    run(*out, "IL and DL inside the region", 5, 4, "1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[3;1H\x1b[L\x1b[1;1H\x1b[M\x1b[2;1H\x1b[2M");
+    run(*out, "REP, HTS and TBC", 3, 12, "x\x1b[3b\r\n\x1b[3g\x1b[3G\x1bH\x1b[1G\ty\r\n\x1b[3G\x1b[0g\x1b[1G\tz");
+    run(*out, "DECALN", 2, 3, "ab\x1b#8");
+    run(*out, "without autowrap the last column is written over", 2, 4, "\x1b[?7labcdef\x1b[?7h");
+    run(*out, "origin mode", 4, 6, "\x1b[2;3r\x1b[?6h\x1b[1;1Ha\x1b[9;1Hb\x1b[6n\x1b[?6l\x1b[1;1Hc");
+    run(*out, "line drawing in G0 and in G1 by SO", 1, 12, "\x1b(0lqk\x1b(B \x1b)0\x0etqu\x0fq");
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "ICH, DCH and ECH:\n |ab  cdefgh|\n |abefgh|\n |ab  efgh|\n caret 2,2\ninsert mode pushes the row right, the wide character at the end goes:\n |xyzbc|\n caret 0,3\nIL and DL inside the region:\n |1|\n |3|\n ||\n ||\n |5|\n caret 1,0\nREP, HTS and TBC:\n |xxxx|\n |  y|\n |           z|\n caret 2,11\nDECALN:\n |EEE|\n |EEE|\n caret 0,0\nwithout autowrap the last column is written over:\n |abcf|\n ||\n caret 0,3\norigin mode:\n |c|\n |a|\n |b|\n ||\n caret 0,1\nline drawing in G0 and in G1 by SO:\n |┌─┐ ├─┤q|\n caret 0,8\n");
+}
+
+// A line that leaves the top of the primary screen goes to the scrollback,
+// the oldest line leaving it when it is full. A scroll region below the top,
+// a deleted line and the alternate screen keep none; ED 3 clears it. The
+// alternate screen of 1049 comes with the caret saved and restored.
+@test("lines go to the scrollback") {
+    out := StringBuilder.init();
+    run(*out, "LF at the bottom, the scrollback full", 2, 6, "1\r\n2\r\n3\r\n4\r\n5", scrollback = 2);
+    run(*out, "a region below the top, and DL", 3, 6, "1\r\n2\r\n3\x1b[2;3r\x1b[3;1H\n\n\x1b[r\x1b[1;1H\x1b[M");
+    run(*out, "SU, then ED 3", 3, 6, "1\r\n2\r\n3\x1b[2S\x1b[3J");
+    run(*out, "the alternate screen", 2, 6, "ab\x1b[?1049hxy\r\n\r\n\r\nz\x1b[?1049lc");
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "LF at the bottom, the scrollback full:\n ^2\n ^3\n |4|\n |5|\n caret 1,1\na region below the top, and DL:\n ||\n ||\n ||\n caret 0,0\nSU, then ED 3:\n |3|\n ||\n ||\n caret 2,1\nthe alternate screen:\n |abc|\n ||\n caret 0,3\n");
+}
+
+// Keys are the bytes a terminal sends for them: the arrow, Home and End
+// keys by the cursor key mode, a control key as its C0 byte, a paste
+// between the bracketed paste marks with its line breaks as Enter and
+// without ESC. The terminal answers DSR, DA and DA2 queries the same way.
+@test("keys, pastes and answers are the bytes a program reads") {
+    out := StringBuilder.init();
+    t := term.Terminal.init(3, 10);
+    defer t.deinit();
+    for k in .[term.Key.up, .home, .end, .pageDown, .backTab, .delete, .backspace, .enter, .ctrl('c'), .ctrl('['), .ctrl(' '), .char(0x4e2d)] { t.key(k); }
+    t.key(.paste("a\r\nb\nc\x1b[201~"));
+    t.feed("\x1b[?1h\x1b[?2004h\x1b[2;5H\x1b[6n\x1b[c\x1b[>c\x1b[5n");
+    t.key(.up);
+    t.key(.paste("d\ne"));
+    t.typeText("ls\n");
+    visible(*out, t.output());
+    out.write("\n");
+    t.consume(4);
+    visible(*out, t.output());
+    out.write("\n");
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "\\e[A\\e[H\\e[F\\e[6~\\e[Z\\e[3~\\x7f\\r<3>\\e<0>中ab\\rc[201~\\e[2;5R\\e[?1;2c\\e[>0;0;0c\\e[0n\\eOA\\e[200~d\\re\\e[201~ls\\r\n[H\\e[F\\e[6~\\e[Z\\e[3~\\x7f\\r<3>\\e<0>中ab\\rc[201~\\e[2;5R\\e[?1;2c\\e[>0;0;0c\\e[0n\\eOA\\e[200~d\\re\\e[201~ls\\r\n");
+}
+
+// A screen that shrinks drops the blank rows under the caret first, then
+// puts the rows above it in the scrollback; one that grows takes them
+// back. A narrower screen cuts its rows, and a wide character the cut
+// halves goes. The alternate screen keeps its top rows.
+@test("a Terminal resizes") {
+    out := StringBuilder.init();
+    gpa := mem.GPA.init();
+    tracker := mem.TrackingAllocator.init(gpa);
+    push .{ allocator = tracker } {
+        t := term.Terminal.init(5, 8, scrollback = 1);
+        t.feed("0\r\n1\r\n2\r\n3\xe4\xb8\xad\x1b[4;1H");
+        t.resize(2, 8);
+        dump(*out, "shrunk to 2 rows", *t);
+        t.resize(4, 2);
+        dump(*out, "grown to 4 rows of 2", *t);
+        t.feed("\x1b[?1049h\x1b[Hab\r\ncd\r\nef");
+        t.resize(2, 3);
+        dump(*out, "the alternate screen shrunk", *t);
+        t.feed("\x1b[?1049l");
+        dump(*out, "and left", *t);
+        t.deinit();
+    }
+    test.printTo(*out, "outstanding: {}\n", tracker.leakCount());
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "shrunk to 2 rows:\n ^1\n |2|\n |3中|\n caret 1,0\ngrown to 4 rows of 2:\n |1|\n |2|\n |3|\n ||\n caret 2,0\nthe alternate screen shrunk:\n ^1\n |ab|\n |cd|\n caret 1,1\nand left:\n ^1\n |2|\n |3|\n caret 1,0\noutstanding: 0\n");
+}
