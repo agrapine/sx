@@ -89,8 +89,11 @@ once each returned.
   reclaimed. Don't hand the framework a pointer into memory that dies before the
   response is sent.
 - The handler runs under a **per-request arena**: everything it allocates
-  through the implicit context dies with the request. Response bytes survive
-  because serialization copies them into the server's allocator.
+  through the implicit context dies with the request. On a worker loop, a
+  plaintext response body of 4 KiB or more goes to the socket from its own
+  memory, after the head in the write buffer, and the request arena stays
+  until the send ends. A smaller body, a TLS body and a body that views the
+  request bytes are copied into the write buffer of the connection.
 
 ### Allocator and thread-safety rules
 
@@ -112,6 +115,12 @@ once each returned.
   buffer of the pool, and the ring buffer goes back to the kernel. A handler
   that parks keeps the ring buffer's memory until it returns: a spare buffer
   of the shard takes its place in the ring, so the ring keeps all its buffers.
+- On io_uring, a send of 8 KiB or more goes as a zero-copy send (SEND_ZC or
+  SENDMSG_ZC): the connection keeps the bytes until the kernel gives them
+  back. A connection whose zero-copy send the kernel copied (a send to a local
+  socket) or could not pin (the memlock limit of the process) sends with
+  copies from then on, and a shard whose socket refused one (a Unix socket)
+  sends each response with copies.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected
