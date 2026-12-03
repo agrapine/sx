@@ -512,6 +512,28 @@ shell.feed(fromProgram);
 fluent.terminalView(*shell, mem.closure(|size: term.Winsize| { resizePty(size); }));
 ```
 
+**Graph layout** — `graph.LayeredGraph` (`modules/ui/graph.sx`) lays out a directed graph in layers, as ELK Layered does. Each connected component goes through greedy cycle breaking, network simplex layering, dummy nodes on long edges, barycenter layer sweeps and Brandes-Köpf placement, and the components stack across the layers. Each edge end gets its own point on its node's side; a node's `outs` are ports in a fixed order, and an edge names the one it leaves by. `layout()` gives each node its frame and each edge its points, orthogonal or polyline, in one of four directions. An edge against the direction comes back reversed, and a self edge loops over its node. `graph.Simulation` is d3-force-3d's force simulation: the same start spiral, cooling, velocity decay and seeded random source, with link, many-body (a Barnes-Hut octree), center, axis, radial and collide forces and fixed nodes, so a graph comes to rest at the same points as there.
+
+```sx
+g : graph.LayeredGraph = .{ options = .{ direction = .down } };
+plan := g.addNode(80.0, 40.0, 2);
+g.addEdge(plan, g.addNode(80.0, 40.0), 0);
+g.layout();
+
+sim : graph.Simulation = .{ link = .{}, charge = .{}, center = .{} };
+for _ in 0..12 { sim.addNode(); }
+sim.addLink(0, 1);
+sim.run();
+```
+
+**3D graph scene** — `Scene` (`modules/gpu/scene.sx`) holds nodes as spheres and edges as tubes, and `SceneRenderer` draws it into the open frame or pass of a `GPU` with depth, one instanced draw for each, in MSL or GLSL ES. An `OrbitCamera` orbits, pans with the screen, zooms, fits the scene's bounds, projects a point to the screen and casts the ray under a screen point. `scene.pick(camera, x, y, width, height)` gives the nearest node under the point, else the nearest edge.
+
+```sx
+camera.fit(center, radius, w, h);
+renderer.draw(*scene, camera, w, h);
+if hit := scene.pick(camera, touch.x, touch.y, w, h, 6.0) { select(hit.kind, hit.index); }
+```
+
 **Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
 
 ```sx
