@@ -1,0 +1,1118 @@
+// A terminal emulator: the cells, the scrollback and the modes that the bytes
+// a program writes to its terminal set, the bytes the program reads back for
+// the keys typed and the queries it asks, and the size of the screen.
+//
+// It follows xterm: SGR styles, the cursor moves and placements, the
+// erases, the insert and delete of characters and lines, the scroll region,
+// tab stops, the saved cursor, the alternate screen, the DEC line-drawing
+// charset, OSC 0 and 2 titles and OSC 8 hyperlinks. Erased cells take the
+// background of the current style. Every other sequence has no effect.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/list.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/term/width.sx";
+@import "modules/std/term/style.sx";
+@import "modules/std/term/keys.sx";
+@import "modules/std/term/vt.sx";
+
+// How a cell holds a character: a narrow one whole, a wide one in its left
+// cell and the spacer after it.
+CellWidth :: enum {
+    narrow;
+    wide;
+    spacer;
+}
+
+Cell :: struct {
+    cp: u32 = ' ';
+    style: Style = .{};
+    // The index in Terminal.links of the OSC 8 target the cell links to.
+    link: ?u32 = null;
+    width: CellWidth = .narrow;
+}
+
+Line :: struct {
+    cells: []Cell;
+    // The line filled up and its text goes on in the line under it.
+    wrapped: bool = false;
+
+    // The line's text, owned, from context.allocator: a code point per
+    // cell, without the trailing blanks.
+    text :: (self: *Line) -> string {
+        sb := StringBuilder.init();
+        writeLine(*sb, self.*);
+        sb.finish()
+    }
+}
+
+Caret :: struct {
+    row: i64 = 0;
+    col: i64 = 0;
+    // The caret is at the last column, and the next character wraps first.
+    wrapPending: bool = false;
+}
+
+// The modes a program sets, each at its default.
+Modes :: struct {
+    // DECCKM: the arrow, Home and End keys send SS3 sequences.
+    appCursor: bool = false;
+    // DECOM: cursor placement counts from the scroll region's top row.
+    origin: bool = false;
+    // DECAWM: a character past the last column goes on the next row.
+    autowrap: bool = true;
+    // DECTCEM: the caret shows.
+    caretShown: bool = true;
+    // A paste is sent between ESC [200~ and ESC [201~.
+    bracketedPaste: bool = false;
+    // IRM: a character pushes the characters at and after the caret right.
+    insert: bool = false;
+}
+
+private Charset :: enum {
+    ascii;
+    // DEC special graphics: the box-drawing characters.
+    lines;
+}
+
+// What DECSC saves and DECRC restores.
+private Saved :: struct {
+    caret: Caret;
+    pen: Style;
+    link: ?u32;
+    g: [2]Charset;
+    shift: i64;
+    origin: bool;
+}
+
+// DEC special graphics for 0x5f to 0x7e.
+private LINE_DRAWING : [32]u32 : .[
+    0xa0, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0,
+    0xb1, 0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c,
+    0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534,
+    0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7,
+];
+
+private NAMED : [16]Color : .[
+    .black, .red, .green, .yellow, .blue, .magenta, .cyan, .white,
+    .brightBlack, .brightRed, .brightGreen, .brightYellow, .brightBlue, .brightMagenta, .brightCyan, .brightWhite,
+];
+
+// The lines that left the top of the primary screen, oldest first, in a ring
+// of at most limit lines.
+private History :: struct {
+    lines: List(Line);
+    start: i64 = 0;
+    limit: i64;
+
+    count :: (self: *History) -> i64 => self.lines.items.len;
+
+    at :: (self: *History, i: i64) -> *Line => *self.lines.items[(self.start + i) % self.lines.items.len];
+
+    // Adds line as the newest. The oldest line, when the ring is full, comes
+    // back for reuse: line itself when the limit is 0.
+    push :: (self: *History, line: Line) -> ?Line {
+        if self.limit == 0 { return line; }
+        if self.lines.items.len < self.limit {
+            self.lines.append(line);
+            return null;
+        }
+        old := self.lines.items[self.start];
+        self.lines.items[self.start] = line;
+        self.start = (self.start + 1) % self.limit;
+        old
+    }
+
+    popNewest :: (self: *History) -> ?Line {
+        n := self.lines.items.len;
+        if n == 0 { return null; }
+        if self.start != 0 {
+            reverse(self.lines.items[0 .. self.start]);
+            reverse(self.lines.items[self.start ..]);
+            reverse(self.lines.items);
+            self.start = 0;
+        }
+        self.lines.pop()
+    }
+}
+
+private reverse :: (lines: []Line) {
+    i := 0;
+    j := lines.len - 1;
+    while i < j {
+        t := lines[i];
+        lines[i] = lines[j];
+        lines[j] = t;
+        i += 1;
+        j -= 1;
+    }
+}
+
+Terminal :: struct {
+    rows: i64;
+    cols: i64;
+    caret: Caret = .{};
+    modes: Modes = .{};
+    // The alternate screen shows: it has no scrollback.
+    alternate: bool = false;
+    // How many lines of the scrollback the view shows above the screen.
+    scrolledBack: i64 = 0;
+    // How many times a program rang the bell.
+    bells: i64 = 0;
+    private lines: []Line;
+    // The rows of the screen that does not show.
+    private stash: []Line;
+    private saved: ?Saved = null;
+    private stashSaved: ?Saved = null;
+    private pen: Style = .{};
+    private link: ?u32 = null;
+    private g: [2]Charset = .[.ascii, .ascii];
+    private shift: i64 = 0;
+    // The scroll region's first and last rows.
+    private top: i64 = 0;
+    private bottom: i64;
+    private tabs: []bool;
+    private history: History;
+    private parser: Parser;
+    private out: List(u8);
+    private titleBytes: List(u8);
+    private targets: List(string);
+    // The character REP repeats.
+    private last: ?u32 = null;
+    private alloc: Allocator;
+
+    // rows >= 1, cols >= 2, and scrollback the most lines the scrollback
+    // keeps.
+    init :: (rows: i64, cols: i64, scrollback: i64 = 1000) -> Terminal {
+        t := Terminal{
+            rows = rows,
+            cols = cols,
+            lines = mem.alloc(context.allocator, Line, rows),
+            stash = mem.alloc(context.allocator, Line, rows),
+            bottom = rows - 1,
+            tabs = mem.alloc(context.allocator, bool, cols),
+            history = .{ lines = .{}, limit = scrollback },
+            parser = Parser.init(),
+            out = .{},
+            titleBytes = .{},
+            targets = .{},
+            alloc = context.allocator,
+        };
+        for *l in t.lines { l.* = t.newLine(); }
+        for *l in t.stash { l.* = t.newLine(); }
+        t.resetTabs(0);
+        t
+    }
+
+    deinit :: (self: *Terminal) {
+        for l in self.lines { mem.free(self.alloc, l.cells); }
+        for l in self.stash { mem.free(self.alloc, l.cells); }
+        for l in self.history.lines.items { mem.free(self.alloc, l.cells); }
+        mem.free(self.alloc, self.lines);
+        mem.free(self.alloc, self.stash);
+        mem.free(self.alloc, self.tabs);
+        self.history.lines.deinit();
+        self.parser.deinit();
+        self.out.deinit();
+        self.titleBytes.deinit();
+        for t in self.targets.items { mem.free(self.alloc, t); }
+        self.targets.deinit();
+    }
+
+    feed :: (self: *Terminal, bytes: []u8) {
+        p := *self.parser;
+        p.begin(bytes);
+        while a := p.next() {
+            match a {
+                case .print: |cp| self.put(cp);
+                case .execute: |b| self.execute(b);
+                case .esc: self.esc(*p.seq);
+                case .csi: self.csi(*p.seq);
+                case .osc: self.osc(p.osc());
+            }
+        }
+    }
+
+    // Row r of the screen, 0 <= r < rows.
+    line :: (self: *Terminal, r: i64) -> *Line => *self.lines[r];
+
+    // The lines the scrollback holds.
+    historyCount :: (self: *Terminal) -> i64 => self.history.count();
+
+    // Row r of the view, 0 <= r < rows: the screen moved down by
+    // scrolledBack lines of the scrollback. A line of the scrollback keeps
+    // the columns it had.
+    shown :: (self: *Terminal, r: i64) -> *Line {
+        i := self.history.count() - self.scrolledBack + r;
+        if i < self.history.count() { return self.history.at(i); }
+        *self.lines[i - self.history.count()]
+    }
+
+    // Moves the view n lines up the scrollback, or down for a negative n,
+    // and keeps it between the screen and the oldest line.
+    scrollView :: (self: *Terminal, n: i64) {
+        b := self.scrolledBack + n;
+        if b > self.history.count() { b = self.history.count(); }
+        if b < 0 { b = 0; }
+        self.scrolledBack = b;
+    }
+
+    // The text of row r of the screen, 0 <= r < rows, owned, from
+    // context.allocator: a code point per cell, without the trailing blanks.
+    row :: (self: *Terminal, r: i64) -> string => self.lines[r].text();
+
+    // Every row's text joined by "\n", without the blank rows at the bottom,
+    // owned, from context.allocator.
+    text :: (self: *Terminal) -> string {
+        last := self.rows - 1;
+        while last >= 0 and blankLine(self.lines[last]) { last -= 1; }
+        sb := StringBuilder.init();
+        r := 0;
+        while r <= last {
+            if r > 0 { sb.write("\n"); }
+            writeLine(*sb, self.lines[r]);
+            r += 1;
+        }
+        sb.finish()
+    }
+
+    // The distinct non-empty OSC 8 hyperlink targets, in the order first
+    // seen, borrowed from the terminal until the next feed or deinit. A
+    // cell's link indexes them.
+    links :: (self: *Terminal) -> []string => self.targets.items;
+
+    // The title the last OSC 0 or 2 set, borrowed until the next feed.
+    title :: (self: *Terminal) -> string => self.titleBytes.items;
+
+    // The bytes the program has to read, borrowed until the next call that
+    // changes the terminal: the keys and pastes sent, and the answers to its
+    // queries.
+    output :: (self: *Terminal) -> []u8 => self.out.items;
+
+    // Drops the first n bytes of output, once they reached the program.
+    consume :: (self: *Terminal, n: i64) {
+        rest := self.out.items.len - n;
+        if rest > 0 { c.memmove(self.out.items.ptr, *self.out.items.ptr[n], rest); }
+        self.out.items.len = rest;
+    }
+
+    // Sends the bytes of key k to the program, as its modes say, and moves
+    // the view to the screen.
+    key :: (self: *Terminal, k: Key) {
+        self.scrolledBack = 0;
+        match k {
+            case .char: |cp| self.sendChar(cp);
+            case .paste: |text| self.paste(text);
+            case .enter: self.send("\r");
+            case .tab: self.send("\t");
+            case .backTab: self.send("\x1b[Z");
+            case .backspace: self.out.append(0x7f);
+            case .delete: self.send("\x1b[3~");
+            case .escape: self.out.append(0x1b);
+            case .up: self.cursorKey('A');
+            case .down: self.cursorKey('B');
+            case .right: self.cursorKey('C');
+            case .left: self.cursorKey('D');
+            case .home: self.cursorKey('H');
+            case .end: self.cursorKey('F');
+            case .pageUp: self.send("\x1b[5~");
+            case .pageDown: self.send("\x1b[6~");
+            case .ctrl: |ch| {
+                if ch == ' ' or ch == '@' {
+                    self.out.append(0);
+                } else if ch == '?' {
+                    self.out.append(0x7f);
+                } else if 'a' <= ch <= 'z' {
+                    self.out.append(ch - 'a' + 1);
+                } else if 0x40 <= ch < 0x60 {
+                    self.out.append(ch & 0x1f);
+                }
+            }
+        }
+    }
+
+    // Sends text as typed, a line break as Enter, and moves the view to the
+    // screen.
+    typeText :: (self: *Terminal, text: string) {
+        self.scrolledBack = 0;
+        for b in text { self.out.append(if b == '\n' then '\r' else b); }
+    }
+
+    // Changes the screen to rows by cols, rows >= 1 and cols >= 2. The
+    // primary screen keeps the caret's row: rows above it go to the
+    // scrollback when the screen shrinks, after the blank rows under it,
+    // and come back when it grows. The alternate screen keeps its top row.
+    // A line is cut at the right or blanks the columns added. The scroll
+    // region is the whole screen after.
+    resize :: (self: *Terminal, rows: i64, cols: i64) {
+        if rows == self.rows and cols == self.cols { return; }
+        primary := if self.alternate then *self.stash else *self.lines;
+        other := if self.alternate then *self.lines else *self.stash;
+        primarySaved := if self.alternate then *self.stashSaved else *self.saved;
+        anchor := self.caret.row;
+        if self.alternate {
+            anchor = lastFilled(primary.*);
+            if s := self.stashSaved { anchor = s.caret.row; }
+        }
+        down := self.fitPrimary(primary, rows, anchor);
+        self.fitAlternate(other, rows);
+        if !self.alternate { self.caret.row += down; }
+        if s := primarySaved.* {
+            moved := s;
+            moved.caret.row += down;
+            primarySaved.* = moved;
+        }
+        self.rows = rows;
+        oldCols := self.cols;
+        self.cols = cols;
+        for *l in self.lines { self.fitWidth(l); }
+        for *l in self.stash { self.fitWidth(l); }
+        old := self.tabs;
+        self.tabs = mem.alloc(self.alloc, bool, cols);
+        for i in 0 .. (if oldCols < cols then oldCols else cols) { self.tabs[i] = old[i]; }
+        mem.free(self.alloc, old);
+        if cols > oldCols { self.resetTabs(oldCols); }
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.caret = clampCaret(self.caret, rows, cols);
+        if s := self.saved { moved := s; moved.caret = clampCaret(s.caret, rows, cols); self.saved = moved; }
+        if s := self.stashSaved { moved := s; moved.caret = clampCaret(s.caret, rows, cols); self.stashSaved = moved; }
+        self.scrollView(0);
+    }
+}
+
+private clampCaret :: (caret: Caret, rows: i64, cols: i64) -> Caret {
+    Caret{
+        row = if caret.row < 0 then 0 else if caret.row >= rows then rows - 1 else caret.row,
+        col = if caret.col >= cols then cols - 1 else caret.col,
+        wrapPending = false,
+    }
+}
+
+private blankLine :: (l: Line) -> bool {
+    for cell in l.cells {
+        if cell.cp != ' ' or cell.style.bg != null or cell.style.inverse { return false; }
+    }
+    true
+}
+
+// The last row of lines that is not blank; 0 when every row is.
+private lastFilled :: (lines: []Line) -> i64 {
+    r := lines.len - 1;
+    while r > 0 and blankLine(lines[r]) { r -= 1; }
+    r
+}
+
+private writeLine :: (sb: *StringBuilder, l: Line) {
+    end := l.cells.len;
+    while end > 0 and l.cells[end - 1].cp == ' ' { end -= 1; }
+    buf : [4]u8 = ---;
+    for cell in l.cells[0 .. end] {
+        if cell.width == .spacer { continue; }
+        if seq := encoding.encodeUtf8(cell.cp.(i64), buf[0 ..]) { sb.write(seq); }
+    }
+}
+
+private newLine :: ufcs (t: *Terminal) -> Line {
+    l := Line{ cells = mem.alloc(t.alloc, Cell, t.cols) };
+    for *cell in l.cells { cell.* = Cell{}; }
+    l
+}
+
+private blank :: ufcs (t: *Terminal) -> Cell => Cell{ style = Style{ bg = t.pen.bg } };
+
+// Fills line l with blanks, at the terminal's width.
+private clearLine :: ufcs (t: *Terminal, l: *Line) {
+    if l.cells.len != t.cols {
+        mem.free(t.alloc, l.cells);
+        l.cells = mem.alloc(t.alloc, Cell, t.cols);
+    }
+    b := t.blank();
+    for *cell in l.cells { cell.* = b; }
+    l.wrapped = false;
+}
+
+// Cuts line l at the terminal's width, or blanks the columns it adds.
+private fitWidth :: ufcs (t: *Terminal, l: *Line) {
+    if l.cells.len == t.cols { return; }
+    cells := mem.alloc(t.alloc, Cell, t.cols);
+    for i in 0 .. t.cols {
+        cells[i] = if i < l.cells.len then l.cells[i] else Cell{};
+    }
+    if cells[t.cols - 1].width == .wide { cells[t.cols - 1] = Cell{}; }
+    mem.free(t.alloc, l.cells);
+    l.cells = cells;
+}
+
+// Gives the primary screen rows rows, keeping row anchor on screen. Answers
+// how far its rows moved down.
+private fitPrimary :: ufcs (t: *Terminal, lines: *[]Line, rows: i64, anchor: i64) -> i64 {
+    old := lines.*;
+    fitted := mem.alloc(t.alloc, Line, rows);
+    moved := 0;
+    if rows < old.len {
+        cut := old.len - rows;
+        below := 0;
+        while below < cut and old.len - 1 - below > anchor and blankLine(old[old.len - 1 - below]) { below += 1; }
+        above := cut - below;
+        for l in old[0 .. above] {
+            if gone := t.history.push(l) { mem.free(t.alloc, gone.cells); }
+        }
+        for l in old[old.len - below ..] { mem.free(t.alloc, l.cells); }
+        for i in 0 .. rows { fitted[i] = old[above + i]; }
+        moved = -above;
+    } else {
+        back := rows - old.len;
+        if back > t.history.count() { back = t.history.count(); }
+        for i in 0 .. back {
+            if l := t.history.popNewest() { fitted[back - 1 - i] = l; }
+        }
+        for i in 0 .. old.len { fitted[back + i] = old[i]; }
+        for i in back + old.len .. rows { fitted[i] = t.newLine(); }
+        moved = back;
+    }
+    mem.free(t.alloc, old);
+    lines.* = fitted;
+    moved
+}
+
+private fitAlternate :: ufcs (t: *Terminal, lines: *[]Line, rows: i64) {
+    old := lines.*;
+    fitted := mem.alloc(t.alloc, Line, rows);
+    for i in 0 .. rows {
+        fitted[i] = if i < old.len then old[i] else t.newLine();
+    }
+    for l in old[(if rows < old.len then rows else old.len) ..] { mem.free(t.alloc, l.cells); }
+    mem.free(t.alloc, old);
+    lines.* = fitted;
+}
+
+// A tab stop every 8 columns from column from on.
+private resetTabs :: ufcs (t: *Terminal, from: i64) {
+    for i in from .. t.cols { t.tabs[i] = i % 8 == 0 and i > 0; }
+}
+
+private send :: ufcs (t: *Terminal, s: string) {
+    for b in s { t.out.append(b); }
+}
+
+private sendInt :: ufcs (t: *Terminal, n: i64) {
+    if n >= 10 { t.sendInt(n / 10); }
+    t.out.append((n % 10).(u8) + '0');
+}
+
+private sendChar :: ufcs (t: *Terminal, cp: u32) {
+    buf : [4]u8 = ---;
+    if seq := encoding.encodeUtf8(cp.(i64), buf[0 ..]) { t.send(seq); }
+}
+
+private cursorKey :: ufcs (t: *Terminal, final: u8) {
+    t.send(if t.modes.appCursor then "\x1bO" else "\x1b[");
+    t.out.append(final);
+}
+
+// A paste, its line breaks sent as Enter, and without ESC so its text
+// cannot end a bracketed paste early.
+private paste :: ufcs (t: *Terminal, text: string) {
+    if t.modes.bracketedPaste { t.send("\x1b[200~"); }
+    i := 0;
+    while i < text.len {
+        b := text[i];
+        if b == '\r' and i + 1 < text.len and text[i + 1] == '\n' {
+            i += 1;
+        } else if b == '\n' {
+            t.out.append('\r');
+        } else if b != 0x1b {
+            t.out.append(b);
+        }
+        i += 1;
+    }
+    if t.modes.bracketedPaste { t.send("\x1b[201~"); }
+}
+
+private put :: ufcs (t: *Terminal, code: u32) {
+    cp := code;
+    if t.g[t.shift] == .lines and 0x5f <= cp <= 0x7e { cp = LINE_DRAWING[(cp - 0x5f).(i64)]; }
+    w := charWidth(cp.(i64));
+    if w == 0 { return; }
+    t.last = cp;
+    if t.caret.wrapPending {
+        t.lines[t.caret.row].wrapped = true;
+        t.caret.col = 0;
+        t.lineFeed();
+    }
+    if t.caret.col + w > t.cols {
+        if t.modes.autowrap {
+            t.lines[t.caret.row].wrapped = true;
+            t.caret.col = 0;
+            t.lineFeed();
+        } else {
+            t.caret.col = t.cols - w;
+        }
+    }
+    r := t.caret.row;
+    col := t.caret.col;
+    if t.modes.insert { t.insertCells(r, col, w); }
+    t.splitWide(r, col, col + w);
+    cells := t.lines[r].cells;
+    cells[col] = Cell{ cp = cp, style = t.pen, link = t.link, width = if w == 2 then .wide else .narrow };
+    if w == 2 { cells[col + 1] = Cell{ style = t.pen, link = t.link, width = .spacer }; }
+    if col + w == t.cols {
+        t.caret.col = t.cols - 1;
+        t.caret.wrapPending = t.modes.autowrap;
+    } else {
+        t.caret.col = col + w;
+    }
+}
+
+// Blanks both halves of each wide character that column from or column to
+// of row r cuts in two.
+private splitWide :: ufcs (t: *Terminal, r: i64, from: i64, to: i64) {
+    cells := t.lines[r].cells;
+    if 0 < from < t.cols and cells[from].width == .spacer {
+        cells[from - 1] = Cell{};
+        cells[from] = Cell{};
+    }
+    if 0 < to < t.cols and cells[to].width == .spacer {
+        cells[to - 1] = Cell{};
+        cells[to] = Cell{};
+    }
+}
+
+// Moves the cells of row r from column col on n columns right, the cells
+// past the last column gone, and blanks the n cells at col.
+private insertCells :: ufcs (t: *Terminal, r: i64, col: i64, count: i64) {
+    n := if count > t.cols - col then t.cols - col else count;
+    t.splitWide(r, col, col);
+    cells := t.lines[r].cells;
+    i := t.cols - 1;
+    while i >= col + n {
+        cells[i] = cells[i - n];
+        i -= 1;
+    }
+    b := t.blank();
+    for k in col .. col + n { cells[k] = b; }
+    if cells[t.cols - 1].width == .wide { cells[t.cols - 1] = b; }
+}
+
+// Removes n cells of row r from column col on; the cells after them move
+// left and blanks fill the row's end.
+private deleteCells :: ufcs (t: *Terminal, r: i64, col: i64, count: i64) {
+    n := if count > t.cols - col then t.cols - col else count;
+    t.splitWide(r, col, col + n);
+    cells := t.lines[r].cells;
+    for i in col .. t.cols - n { cells[i] = cells[i + n]; }
+    b := t.blank();
+    for i in t.cols - n .. t.cols { cells[i] = b; }
+}
+
+// Blanks columns from ..< to of row r.
+private eraseCells :: ufcs (t: *Terminal, r: i64, from: i64, to: i64) {
+    t.splitWide(r, from, to);
+    b := t.blank();
+    for *cell in t.lines[r].cells[from .. to] { cell.* = b; }
+}
+
+private eraseRows :: ufcs (t: *Terminal, from: i64, to: i64) {
+    for r in from .. to { t.clearLine(*t.lines[r]); }
+}
+
+// Moves the caret down a row, scrolling the region at its bottom margin.
+private lineFeed :: ufcs (t: *Terminal) {
+    t.caret.wrapPending = false;
+    if t.caret.row == t.bottom {
+        t.scrollUp(t.top, 1, true);
+    } else if t.caret.row < t.rows - 1 {
+        t.caret.row += 1;
+    }
+}
+
+// Moves rows from ..= bottom up n rows, blank rows entering at the bottom.
+// A row leaving the top of the primary screen goes to the scrollback when
+// keep says so.
+private scrollUp :: ufcs (t: *Terminal, from: i64, count: i64, keep: bool) {
+    n := if count > t.bottom - from + 1 then t.bottom - from + 1 else count;
+    for k in 0 .. n {
+        gone := t.lines[from];
+        for i in from .. t.bottom { t.lines[i] = t.lines[i + 1]; }
+        fresh := gone;
+        if keep and from == 0 and !t.alternate {
+            if old := t.history.push(gone) {
+                fresh = old;
+            } else {
+                fresh = t.newLine();
+                if t.scrolledBack > 0 { t.scrolledBack += 1; }
+            }
+        }
+        t.clearLine(*fresh);
+        t.lines[t.bottom] = fresh;
+    }
+}
+
+// Moves rows from ..= bottom down n rows, blank rows entering at row from.
+private scrollDown :: ufcs (t: *Terminal, from: i64, count: i64) {
+    n := if count > t.bottom - from + 1 then t.bottom - from + 1 else count;
+    for k in 0 .. n {
+        gone := t.lines[t.bottom];
+        i := t.bottom;
+        while i > from {
+            t.lines[i] = t.lines[i - 1];
+            i -= 1;
+        }
+        t.clearLine(*gone);
+        t.lines[from] = gone;
+    }
+}
+
+// Puts the caret at row r and column col, each clamped to the screen.
+private moveTo :: ufcs (t: *Terminal, r: i64, col: i64) {
+    t.caret.row = if r < 0 then 0 else if r >= t.rows then t.rows - 1 else r;
+    t.caret.col = if col < 0 then 0 else if col >= t.cols then t.cols - 1 else col;
+    t.caret.wrapPending = false;
+}
+
+// Puts the caret at row r, counted from the region's top in origin mode
+// and kept inside it, and at column col.
+private place :: ufcs (t: *Terminal, r: i64, col: i64) {
+    if t.modes.origin {
+        row := r + t.top;
+        t.moveTo(if row > t.bottom then t.bottom else row, col);
+    } else {
+        t.moveTo(r, col);
+    }
+}
+
+private tab :: ufcs (t: *Terminal, count: i64) {
+    for k in 0 .. count {
+        col := t.caret.col + 1;
+        while col < t.cols - 1 and !t.tabs[col] { col += 1; }
+        t.caret.col = if col >= t.cols then t.cols - 1 else col;
+    }
+    t.caret.wrapPending = false;
+}
+
+private backTab :: ufcs (t: *Terminal, count: i64) {
+    for k in 0 .. count {
+        col := t.caret.col - 1;
+        while col > 0 and !t.tabs[col] { col -= 1; }
+        t.caret.col = if col < 0 then 0 else col;
+    }
+    t.caret.wrapPending = false;
+}
+
+private execute :: ufcs (t: *Terminal, b: u8) {
+    match b {
+        case 0x07: t.bells += 1;
+        case 0x08: {
+            if t.caret.col > 0 { t.caret.col -= 1; }
+            t.caret.wrapPending = false;
+        }
+        case '\t': t.tab(1);
+        case '\n': t.lineFeed();
+        case 0x0b: t.lineFeed();
+        case 0x0c: t.lineFeed();
+        case '\r': {
+            t.caret.col = 0;
+            t.caret.wrapPending = false;
+        }
+        case 0x0e: t.shift = 1;
+        case 0x0f: t.shift = 0;
+        else: {}
+    }
+}
+
+private save :: ufcs (t: *Terminal) {
+    t.saved = Saved{ caret = t.caret, pen = t.pen, link = t.link, g = t.g, shift = t.shift, origin = t.modes.origin };
+}
+
+private restore :: ufcs (t: *Terminal) {
+    if s := t.saved {
+        t.caret = clampCaret(s.caret, t.rows, t.cols);
+        t.caret.wrapPending = s.caret.wrapPending;
+        t.pen = s.pen;
+        t.link = s.link;
+        t.g = s.g;
+        t.shift = s.shift;
+        t.modes.origin = s.origin;
+    } else {
+        t.moveTo(0, 0);
+        t.pen = .{};
+        t.g = .[.ascii, .ascii];
+        t.shift = 0;
+        t.modes.origin = false;
+    }
+}
+
+// Shows the alternate screen, or the primary one, with the saved cursor of
+// that screen.
+private useAlternate :: ufcs (t: *Terminal, on: bool) {
+    if t.alternate == on { return; }
+    lines := t.lines;
+    t.lines = t.stash;
+    t.stash = lines;
+    saved := t.saved;
+    t.saved = t.stashSaved;
+    t.stashSaved = saved;
+    t.alternate = on;
+    t.scrolledBack = 0;
+}
+
+// Puts the terminal back as init made it, keeping its scrollback.
+private reset :: ufcs (t: *Terminal) {
+    t.useAlternate(false);
+    t.pen = .{};
+    t.link = null;
+    t.modes = .{};
+    t.g = .[.ascii, .ascii];
+    t.shift = 0;
+    t.top = 0;
+    t.bottom = t.rows - 1;
+    t.saved = null;
+    t.stashSaved = null;
+    t.eraseRows(0, t.rows);
+    for *l in t.stash { t.clearLine(l); }
+    t.caret = .{};
+    t.resetTabs(0);
+    t.titleBytes.items.len = 0;
+}
+
+private esc :: ufcs (t: *Terminal, s: *Sequence) {
+    if s.intermediateCount == 0 {
+        match s.final {
+            case '7': t.save();
+            case '8': t.restore();
+            case 'D': t.lineFeed();
+            case 'E': {
+                t.caret.col = 0;
+                t.lineFeed();
+            }
+            case 'M': {
+                t.caret.wrapPending = false;
+                if t.caret.row == t.top {
+                    t.scrollDown(t.top, 1);
+                } else if t.caret.row > 0 {
+                    t.caret.row -= 1;
+                }
+            }
+            case 'H': t.tabs[t.caret.col] = true;
+            case 'c': t.reset();
+            else: {}
+        }
+        return;
+    }
+    i := s.intermediate() ?? return;
+    if i == '(' or i == ')' {
+        t.g[if i == '(' then 0 else 1] = if s.final == '0' then .lines else .ascii;
+    } else if i == '#' and s.final == '8' {
+        for r in 0 .. t.rows {
+            for *cell in t.lines[r].cells { cell.* = Cell{ cp = 'E' }; }
+            t.lines[r].wrapped = false;
+        }
+        t.top = 0;
+        t.bottom = t.rows - 1;
+        t.moveTo(0, 0);
+    }
+}
+
+private csi :: ufcs (t: *Terminal, s: *Sequence) {
+    if marker := s.marker {
+        if marker == '?' and s.intermediateCount == 0 {
+            if s.final == 'h' or s.final == 'l' {
+                for i in 0 .. s.count { t.privateMode(s.params[i], s.final == 'h'); }
+            }
+        } else if marker == '>' and s.final == 'c' and s.param(0, 0) == 0 {
+            t.send("\x1b[>0;0;0c");
+        }
+        return;
+    }
+    if i := s.intermediate() {
+        if i == '!' and s.final == 'p' { t.softReset(); }
+        return;
+    }
+    if s.intermediateCount > 0 { return; }
+    n := s.param(0, 1);
+    caret := t.caret;
+    match s.final {
+        case '@': t.insertCells(caret.row, caret.col, n);
+        case 'A': {
+            stop := if caret.row >= t.top then t.top else 0;
+            t.moveTo(if caret.row - n < stop then stop else caret.row - n, caret.col);
+        }
+        case 'B': {
+            stop := if caret.row <= t.bottom then t.bottom else t.rows - 1;
+            t.moveTo(if caret.row + n > stop then stop else caret.row + n, caret.col);
+        }
+        case 'e': {
+            stop := if caret.row <= t.bottom then t.bottom else t.rows - 1;
+            t.moveTo(if caret.row + n > stop then stop else caret.row + n, caret.col);
+        }
+        case 'C': t.moveTo(caret.row, caret.col + n);
+        case 'a': t.moveTo(caret.row, caret.col + n);
+        case 'D': t.moveTo(caret.row, caret.col - n);
+        case 'E': {
+            stop := if caret.row <= t.bottom then t.bottom else t.rows - 1;
+            t.moveTo(if caret.row + n > stop then stop else caret.row + n, 0);
+        }
+        case 'F': {
+            stop := if caret.row >= t.top then t.top else 0;
+            t.moveTo(if caret.row - n < stop then stop else caret.row - n, 0);
+        }
+        case 'G': t.moveTo(caret.row, n - 1);
+        case '`': t.moveTo(caret.row, n - 1);
+        case 'H': t.place(n - 1, s.param(1, 1) - 1);
+        case 'f': t.place(n - 1, s.param(1, 1) - 1);
+        case 'd': t.place(n - 1, caret.col);
+        case 'I': t.tab(n);
+        case 'Z': t.backTab(n);
+        case 'J': {
+            mode := s.param(0, 0);
+            if mode == 0 {
+                t.eraseCells(caret.row, caret.col, t.cols);
+                t.eraseRows(caret.row + 1, t.rows);
+            } else if mode == 1 {
+                t.eraseCells(caret.row, 0, caret.col + 1);
+                t.eraseRows(0, caret.row);
+            } else if mode == 2 {
+                t.eraseRows(0, t.rows);
+            } else if mode == 3 {
+                for l in t.history.lines.items { mem.free(t.alloc, l.cells); }
+                t.history.lines.items.len = 0;
+                t.history.start = 0;
+                t.scrolledBack = 0;
+            }
+        }
+        case 'K': {
+            mode := s.param(0, 0);
+            if mode == 0 {
+                t.eraseCells(caret.row, caret.col, t.cols);
+            } else if mode == 1 {
+                t.eraseCells(caret.row, 0, caret.col + 1);
+            } else if mode == 2 {
+                t.eraseCells(caret.row, 0, t.cols);
+            }
+        }
+        case 'L': {
+            if t.top <= caret.row <= t.bottom {
+                t.scrollDown(caret.row, n);
+                t.moveTo(caret.row, 0);
+            }
+        }
+        case 'M': {
+            if t.top <= caret.row <= t.bottom {
+                t.scrollUp(caret.row, n, false);
+                t.moveTo(caret.row, 0);
+            }
+        }
+        case 'P': t.deleteCells(caret.row, caret.col, n);
+        case 'S': t.scrollUp(t.top, n, true);
+        case 'T': t.scrollDown(t.top, n);
+        case 'X': t.eraseCells(caret.row, caret.col, if caret.col + n > t.cols then t.cols else caret.col + n);
+        case 'b': {
+            if cp := t.last {
+                for k in 0 .. (if n > t.rows * t.cols then t.rows * t.cols else n) { t.put(cp); }
+            }
+        }
+        case 'c': {
+            if s.param(0, 0) == 0 { t.send("\x1b[?1;2c"); }
+        }
+        case 'g': {
+            mode := s.param(0, 0);
+            if mode == 0 {
+                t.tabs[caret.col] = false;
+            } else if mode == 3 {
+                for *stop in t.tabs { stop.* = false; }
+            }
+        }
+        case 'h': {
+            for i in 0 .. s.count { if s.params[i] == 4 { t.modes.insert = true; } }
+        }
+        case 'l': {
+            for i in 0 .. s.count { if s.params[i] == 4 { t.modes.insert = false; } }
+        }
+        case 'm': t.sgr(s);
+        case 'n': {
+            mode := s.param(0, 0);
+            if mode == 5 {
+                t.send("\x1b[0n");
+            } else if mode == 6 {
+                t.send("\x1b[");
+                t.sendInt(caret.row + 1 - (if t.modes.origin then t.top else 0));
+                t.send(";");
+                t.sendInt(caret.col + 1);
+                t.send("R");
+            }
+        }
+        case 'r': {
+            last := s.param(1, t.rows);
+            if last > t.rows { last = t.rows; }
+            if n >= last { return; }
+            t.top = n - 1;
+            t.bottom = last - 1;
+            t.place(0, 0);
+        }
+        case 's': {
+            if s.count == 0 { t.save(); }
+        }
+        case 'u': t.restore();
+        else: {}
+    }
+}
+
+private privateMode :: ufcs (t: *Terminal, mode: i64, on: bool) {
+    match mode {
+        case 1: t.modes.appCursor = on;
+        case 6: {
+            t.modes.origin = on;
+            t.place(0, 0);
+        }
+        case 7: {
+            t.modes.autowrap = on;
+            if !on { t.caret.wrapPending = false; }
+        }
+        case 25: t.modes.caretShown = on;
+        case 47: t.useAlternate(on);
+        case 1047: {
+            if !on and t.alternate { t.eraseRows(0, t.rows); }
+            t.useAlternate(on);
+        }
+        case 1048: {
+            if on { t.save(); } else { t.restore(); }
+        }
+        case 1049: {
+            if on {
+                t.save();
+                t.useAlternate(true);
+                t.eraseRows(0, t.rows);
+            } else {
+                t.useAlternate(false);
+                t.restore();
+            }
+        }
+        case 2004: t.modes.bracketedPaste = on;
+        else: {}
+    }
+}
+
+// DECSTR: the modes, the style, the region and the saved cursor at their
+// defaults, the screen and the caret kept.
+private softReset :: ufcs (t: *Terminal) {
+    t.modes = .{};
+    t.pen = .{};
+    t.link = null;
+    t.g = .[.ascii, .ascii];
+    t.shift = 0;
+    t.top = 0;
+    t.bottom = t.rows - 1;
+    t.saved = null;
+}
+
+private sgr :: ufcs (t: *Terminal, s: *Sequence) {
+    if s.count == 0 {
+        t.pen = .{};
+        return;
+    }
+    i := 0;
+    while i < s.count {
+        code := s.params[i];
+        // The sub-parameters of code are i + 1 ..< end.
+        end := i + 1;
+        while s.isSub(end) { end += 1; }
+        next := end;
+        match code {
+            case 0: t.pen = .{};
+            case 1: t.pen.bold = true;
+            case 2: t.pen.dim = true;
+            case 3: t.pen.italic = true;
+            case 4: t.pen.underline = end == i + 1 or s.params[i + 1] != 0;
+            case 7: t.pen.inverse = true;
+            case 8: t.pen.hidden = true;
+            case 9: t.pen.strike = true;
+            case 21: t.pen.underline = true;
+            case 22: {
+                t.pen.bold = false;
+                t.pen.dim = false;
+            }
+            case 23: t.pen.italic = false;
+            case 24: t.pen.underline = false;
+            case 27: t.pen.inverse = false;
+            case 28: t.pen.hidden = false;
+            case 29: t.pen.strike = false;
+            case 38: t.pen.fg = extendedColor(s, i, end, *next);
+            case 39: t.pen.fg = null;
+            case 48: t.pen.bg = extendedColor(s, i, end, *next);
+            case 49: t.pen.bg = null;
+            case 58: extendedColor(s, i, end, *next);
+            else: {
+                if 30 <= code <= 37 { t.pen.fg = NAMED[code - 30]; }
+                else if 40 <= code <= 47 { t.pen.bg = NAMED[code - 40]; }
+                else if 90 <= code <= 97 { t.pen.fg = NAMED[code - 90 + 8]; }
+                else if 100 <= code <= 107 { t.pen.bg = NAMED[code - 100 + 8]; }
+            }
+        }
+        i = next;
+    }
+}
+
+// The colour after SGR 38, 48 or 58 at parameter i: `5;N` or `2;R;G;B`, or
+// their colon forms, which may give a colour space before R. next moves past
+// the parameters it reads. Null for a form it does not know.
+private extendedColor :: (s: *Sequence, i: i64, end: i64, next: *i64) -> ?Color {
+    // The colon form's parameters are i + 1 ..< end, the semicolon form's
+    // run on to the parameters after.
+    colon := end > i + 1;
+    at := i + 1;
+    if at >= s.count { return null; }
+    mode := s.params[at];
+    if mode == 5 {
+        if !colon { next.* = at + 2; }
+        if at + 1 >= s.count { return null; }
+        n := s.params[at + 1];
+        if n > 255 { return null; }
+        if n < 16 { return NAMED[n]; }
+        indexed : Color = .index(n.(u8));
+        return indexed;
+    }
+    if mode != 2 { return null; }
+    first := at + 1;
+    if colon and end - at >= 5 { first = at + 2; }
+    if !colon { next.* = at + 4; }
+    if first + 2 >= s.count { return null; }
+    rgb : Color = .rgb(.{ r = clampByte(s.params[first]), g = clampByte(s.params[first + 1]), b = clampByte(s.params[first + 2]) });
+    rgb
+}
+
+private clampByte :: (v: i64) -> u8 => if v > 255 then 255 else v.(u8);
+
+// OSC 0 and 2 set the title, and OSC 8 starts a link to its target or ends
+// the link with an empty one.
+private osc :: ufcs (t: *Terminal, p: string) {
+    i := 0;
+    while i < p.len and p[i] != ';' { i += 1; }
+    if i >= p.len { return; }
+    kind := p[0 .. i];
+    rest := p[i + 1 ..];
+    if kind == "0" or kind == "2" {
+        t.titleBytes.items.len = 0;
+        for b in rest { t.titleBytes.append(b); }
+        return;
+    }
+    if kind != "8" { return; }
+    k := 0;
+    while k < rest.len and rest[k] != ';' { k += 1; }
+    if k >= rest.len { return; }
+    uri := rest[k + 1 ..];
+    if uri.len == 0 {
+        t.link = null;
+        return;
+    }
+    for target, n in t.targets.items, 0.. {
+        if target == uri {
+            t.link = n.(u32);
+            return;
+        }
+    }
+    t.link = t.targets.items.len.(u32);
+    t.targets.append(mem.clone(t.alloc, uri));
+}

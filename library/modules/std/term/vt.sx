@@ -1,0 +1,261 @@
+// The VT/xterm parser: the bytes a program writes to its terminal, read into
+// the actions a terminal takes. It follows the DEC state machine: C0 controls
+// act inside a sequence too, CAN and SUB end a sequence with no effect, and
+// ESC starts a sequence over. A DCS, SOS, PM or APC string ends at ST and has
+// no action. Text is UTF-8, and an ill-formed sequence reads as U+FFFD.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+
+// The most parameters a CSI holds; the parameters after them are dropped.
+MAX_PARAMS :: 16;
+
+// The longest OSC payload kept; its bytes after the first OSC_MAX are dropped.
+OSC_MAX :: 4096;
+
+// An ESC or CSI sequence: its final byte, its intermediates, and for a CSI
+// its private marker and its parameters. An empty parameter is 0.
+Sequence :: struct {
+    final: u8 = 0;
+    // One of `<`, `=`, `>` and `?`, before the parameters.
+    marker: ?u8 = null;
+    intermediates: [2]u8 = @default;
+    intermediateCount: i64 = 0;
+    params: [MAX_PARAMS]i64 = @default;
+    // Bit i is set when a colon is before parameter i: it is a
+    // sub-parameter of the parameter before it.
+    colons: u32 = 0;
+    count: i64 = 0;
+
+    // Parameter i, or dflt when it is missing or 0.
+    param :: (self: *Sequence, i: i64, dflt: i64) -> i64 {
+        if i >= self.count or self.params[i] == 0 { return dflt; }
+        self.params[i]
+    }
+
+    // Whether a colon joins parameter i to the parameter before it.
+    isSub :: (self: *Sequence, i: i64) -> bool => i < self.count and (self.colons & (1.(u32) << i.(u32))) != 0;
+
+    // The only intermediate, or null when there are none or more than one.
+    intermediate :: (self: *Sequence) -> ?u8 {
+        if self.intermediateCount != 1 { return null; }
+        self.intermediates[0]
+    }
+}
+
+Action :: enum {
+    // A character to show, by its code point.
+    print: u32;
+    // A C0 control, 0x00 to 0x1f, or DEL.
+    execute: u8;
+    // An ESC sequence; Parser.seq holds it.
+    esc;
+    // A CSI sequence; Parser.seq holds it.
+    csi;
+    // An OSC string; Parser.osc holds its payload.
+    osc;
+}
+
+private State :: enum {
+    ground;
+    escape;
+    escapeIntermediate;
+    csiEntry;
+    csiParam;
+    csiIntermediate;
+    csiIgnore;
+    oscString;
+    // A DCS, SOS, PM or APC string.
+    ignoredString;
+}
+
+Parser :: struct {
+    seq: Sequence = .{};
+    private payload: List(u8);
+    private state: State = .ground;
+    // The code point of a UTF-8 sequence so far, the continuation bytes it
+    // still needs, and the least code point of its length.
+    private cp: u32 = 0;
+    private need: i64 = 0;
+    private least: u32 = 0;
+    private input: []u8 = .[];
+
+    init :: () -> Parser {
+        .{ payload = .{} }
+    }
+
+    deinit :: (self: *Parser) {
+        self.payload.deinit();
+    }
+
+    // The payload of the last OSC string, borrowed until the next call to next.
+    osc :: (self: *Parser) -> string => self.payload.items;
+
+    // Makes bytes the input of next, borrowed until next returns null.
+    begin :: (self: *Parser, bytes: []u8) {
+        self.input = bytes;
+    }
+
+    // The next action of the input, or null when the input ends first. A
+    // sequence the input ends inside goes on at the next begin.
+    next :: (self: *Parser) -> ?Action {
+        while self.input.len > 0 {
+            b := self.input[0];
+            if self.need > 0 and (b & 0xc0) != 0x80 {
+                self.need = 0;
+                return .print(0xfffd);
+            }
+            self.input = self.input[1 ..];
+            if a := self.step(b) { return a; }
+        }
+        null
+    }
+}
+
+private step :: ufcs (self: *Parser, b: u8) -> ?Action {
+    if b == 0x18 or b == 0x1a {
+        self.state = .ground;
+        return null;
+    }
+    if b == 0x1b {
+        done := self.state == .oscString;
+        self.state = .escape;
+        self.clear();
+        if done { return .osc; }
+        return null;
+    }
+    match self.state {
+        case .ground: return self.ground(b);
+        case .escape: {
+            if b < 0x20 { return .execute(b); }
+            if b < 0x30 {
+                self.collect(b);
+                self.state = .escapeIntermediate;
+                return null;
+            }
+            if b == 0x7f { return null; }
+            match b {
+                case '[': { self.state = .csiEntry; return null; }
+                case ']': {
+                    self.payload.items.len = 0;
+                    self.state = .oscString;
+                    return null;
+                }
+                case 'P': { self.state = .ignoredString; return null; }
+                case 'X': { self.state = .ignoredString; return null; }
+                case '^': { self.state = .ignoredString; return null; }
+                case '_': { self.state = .ignoredString; return null; }
+                else: {}
+            }
+            return self.dispatch(b, .esc);
+        }
+        case .escapeIntermediate: {
+            if b < 0x20 { return .execute(b); }
+            if b < 0x30 { self.collect(b); return null; }
+            if b == 0x7f { return null; }
+            return self.dispatch(b, .esc);
+        }
+        case .csiEntry: {
+            if 0x3c <= b <= 0x3f {
+                self.seq.marker = b;
+                self.state = .csiParam;
+                return null;
+            }
+            return self.csi(b);
+        }
+        case .csiParam: return self.csi(b);
+        case .csiIntermediate: return self.csi(b);
+        case .csiIgnore: {
+            if b < 0x20 { return .execute(b); }
+            if 0x40 <= b < 0x7f { self.state = .ground; }
+            return null;
+        }
+        case .oscString: {
+            if b == 0x07 {
+                self.state = .ground;
+                return .osc;
+            }
+            if b >= 0x20 and self.payload.items.len < OSC_MAX { self.payload.append(b); }
+            return null;
+        }
+        case .ignoredString: return null;
+    }
+    null
+}
+
+private ground :: ufcs (self: *Parser, b: u8) -> ?Action {
+    if self.need > 0 {
+        self.cp = (self.cp << 6) | (b & 0x3f).(u32);
+        self.need -= 1;
+        if self.need > 0 { return null; }
+        cp := self.cp;
+        if cp < self.least or (0xd800 <= cp <= 0xdfff) or cp > 0x10ffff { return .print(0xfffd); }
+        return .print(cp);
+    }
+    if b < 0x20 or b == 0x7f { return .execute(b); }
+    if b < 0x80 { return .print(b.(u32)); }
+    if (b & 0xe0) == 0xc0 {
+        self.cp = (b & 0x1f).(u32);
+        self.need = 1;
+        self.least = 0x80;
+    } else if (b & 0xf0) == 0xe0 {
+        self.cp = (b & 0x0f).(u32);
+        self.need = 2;
+        self.least = 0x800;
+    } else if (b & 0xf8) == 0xf0 {
+        self.cp = (b & 0x07).(u32);
+        self.need = 3;
+        self.least = 0x10000;
+    } else {
+        return .print(0xfffd);
+    }
+    null
+}
+
+private csi :: ufcs (self: *Parser, b: u8) -> ?Action {
+    if b < 0x20 { return .execute(b); }
+    if b < 0x30 {
+        self.collect(b);
+        self.state = .csiIntermediate;
+        return null;
+    }
+    if b < 0x40 {
+        if self.state == .csiIntermediate or b >= 0x3c {
+            self.state = .csiIgnore;
+            return null;
+        }
+        self.state = .csiParam;
+        s := *self.seq;
+        if s.count == 0 { s.count = 1; }
+        if b == ';' or b == ':' {
+            if s.count < MAX_PARAMS {
+                if b == ':' { s.colons = s.colons | (1.(u32) << s.count.(u32)); }
+                s.params[s.count] = 0;
+            }
+            s.count += 1;
+            return null;
+        }
+        i := s.count - 1;
+        if i < MAX_PARAMS and s.params[i] < 0x10000000 { s.params[i] = s.params[i] * 10 + (b - '0').(i64); }
+        return null;
+    }
+    if b == 0x7f { return null; }
+    if self.seq.count > MAX_PARAMS { self.seq.count = MAX_PARAMS; }
+    self.dispatch(b, .csi)
+}
+
+private collect :: ufcs (self: *Parser, b: u8) {
+    s := *self.seq;
+    if s.intermediateCount < 2 { s.intermediates[s.intermediateCount] = b; }
+    s.intermediateCount += 1;
+}
+
+private dispatch :: ufcs (self: *Parser, b: u8, a: Action) -> ?Action {
+    self.seq.final = b;
+    self.state = .ground;
+    a
+}
+
+private clear :: ufcs (self: *Parser) {
+    self.seq = .{};
+    self.need = 0;
+}
