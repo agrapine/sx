@@ -1286,6 +1286,13 @@ pub const Lowering = struct {
     /// Namespace lists scanned, settled by the module front, and reserved by
     /// the layout and error-set passes that run ahead of each scan.
     scanned_namespaces: ast.DeclLists,
+    /// How many namespace scans the running scan is inside.
+    namespace_scan_depth: u32 = 0,
+    /// The globals of the namespace lists that the outermost running scan
+    /// entered, in scan order. That scan initializes them after it registered
+    /// its own globals: a module that loads while a module it imports back
+    /// still loads has a list without that module's declarations.
+    namespace_globals: std.ArrayListUnmanaged(*const Node) = .empty,
     settled_namespaces: ast.DeclLists,
     layout_reserved_namespaces: ast.DeclLists,
     error_set_reserved_namespaces: ast.DeclLists,
