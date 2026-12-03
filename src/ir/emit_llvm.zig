@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const llvm = @import("../llvm_api.zig");
 const c = llvm.c;
+const cpu_probe = @import("../backend/llvm/cpu_probe.zig");
+const cpu_features = @import("../cpu_features.zig");
 const target_mod = @import("../target.zig");
 const TargetConfig = target_mod.TargetConfig;
 const ir_types = @import("types.zig");
@@ -420,6 +422,9 @@ pub const LLVMEmitter = struct {
 
     // Target configuration (stored for ABI decisions during emission)
     target_config: TargetConfig,
+    /// On x86-64, the bytes of the widest vector register that the baseline
+    /// CPU has (16, 32 with AVX, 64 with AVX-512F). Null on other targets.
+    baseline_vector_bytes: ?u64,
 
     // The module's build config, which the comptime evaluations of emission
     // read and write `@BuildOptions` through.
@@ -567,6 +572,7 @@ pub const LLVMEmitter = struct {
             .objc_msg_send_value = null,
             .jni_slots = std.StringHashMap(JniSlotPair).init(alloc),
             .target_config = target_config,
+            .baseline_vector_bytes = target_config.baselineVectorBytes(),
             .build_config = &ir_mod.build_config,
             .di_files = std.StringHashMap(c.LLVMMetadataRef).init(alloc),
             .frame_str_cache = std.StringHashMap(c.LLVMValueRef).init(alloc),
@@ -1223,10 +1229,10 @@ pub const LLVMEmitter = struct {
         std.debug.print("help: handle it at the `@run` site — `@run <expr> catch |e| {{ ... }}`\n", .{});
     }
 
-    /// Report a bailed evaluation: located at its arithmetic fault when it
-    /// has one, a bare line otherwise.
+    /// Report a bailed evaluation: located at its fault when it has one, a
+    /// bare line otherwise.
     pub fn reportComptimeFailure(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, comptime fmt: []const u8, args: anytype) void {
-        const fault = evaluation.vm.arithmetic_fault orelse {
+        const fault = evaluation.vm.fault_loc orelse {
             std.debug.print("error: " ++ fmt ++ "\n", args);
             return;
         };
@@ -1916,6 +1922,9 @@ pub const LLVMEmitter = struct {
         // nothing in func_map: a call that reached here would be a lowering bug,
         // and an absent entry surfaces it instead of resolving to a dead symbol.
         if (func.intrinsic != null) return;
+        // An `@intrinsic` declaration has no symbol of its own: a call of it
+        // calls the LLVM intrinsic.
+        if (func.llvm_intrinsic != null) return;
 
         // Skip builtins that are declared via getOrDeclare* with correct C-compatible types.
         // The IR lowering creates extern stubs with IR types (e.g. memset → void return),
@@ -2046,6 +2055,12 @@ pub const LLVMEmitter = struct {
                 const nounwind_attr = c.LLVMCreateEnumAttribute(self.context, nounwind_id, 0);
                 c.LLVMAddAttributeAtIndex(llvm_func, func_idx_attr, nounwind_attr);
             }
+            if (func.cpu_features.len > 0) {
+                const value = self.enabledTargetFeatures(func.cpu_features);
+                defer self.alloc.free(value);
+                const key = "target-features";
+                c.LLVMAddAttributeAtIndex(llvm_func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, key.ptr, key.len, value.ptr, @intCast(value.len)));
+            }
         }
 
         // On AArch64 and Win64, an indirect C-ABI aggregate passes as a plain
@@ -2140,6 +2155,10 @@ pub const LLVMEmitter = struct {
                 if (param.ty == .void or self.isMemoryResident(param.ty)) continue;
                 const passed = self.ref_map.get(@intCast(pi)).?;
                 const own = self.toLLVMType(param.ty);
+                if (!needs_c_abi_sig and self.holdsWideVector(param.ty)) {
+                    self.ref_map.put(@intCast(pi), c.LLVMBuildLoad2(self.builder, own, passed, "wide")) catch unreachable;
+                    continue;
+                }
                 if (c.LLVMTypeOf(passed) != own) self.ref_map.put(@intCast(pi), self.coerceArg(passed, own)) catch unreachable;
             }
         }
@@ -2434,6 +2453,8 @@ pub const LLVMEmitter = struct {
             .inline_asm => |a| self.ops().emitInlineAsm(instruction, a),
             .call => |call_op| self.ops().emitCall(instruction, call_op),
             .call_indirect => |call_op| self.ops().emitCallIndirect(instruction, call_op),
+            .call_llvm_intrinsic => |call_op| self.ops().emitCallLlvmIntrinsic(call_op),
+            .cpu_has => |ch| self.mapRef(cpu_probe.emitCpuHas(self, ch.features)),
 
             // ── Terminators ────────────────────────────────────────
             .ret => |un| self.ops().emitRet(un),
@@ -2781,11 +2802,54 @@ pub const LLVMEmitter = struct {
     }
 
     /// Whether a `ret`-typed result returns through a hidden `sret` pointer at
-    /// parameter 0: a memory-resident result in either convention, and every
-    /// result the C ABI returns indirectly.
+    /// parameter 0: a memory-resident result in either convention, a result
+    /// that holds a wide vector in the default convention, and every result
+    /// the C ABI returns indirectly.
     pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: bool, is_extern: bool) bool {
         if (c_abi) return self.needsByval(ret, self.toLLVMType(ret), is_extern);
-        return self.isMemoryResident(ret);
+        return self.isMemoryResident(ret) or self.holdsWideVector(ret);
+    }
+
+    /// On x86-64, a type that holds a vector wider than `baseline_vector_bytes`.
+    /// The default SX ABI passes it by address and returns it through `sret`:
+    /// the registers that hold it by value depend on the CPU features of each
+    /// function, and a `@cpu.enable` function has more than its caller.
+    pub fn holdsWideVector(self: *LLVMEmitter, ty: TypeId) bool {
+        if (ty == .void or ty == .noreturn) return false;
+        return self.llvmHoldsWideVector(self.toLLVMType(ty));
+    }
+
+    /// `holdsWideVector` of an LLVM type.
+    pub fn llvmHoldsWideVector(self: *LLVMEmitter, ty: c.LLVMTypeRef) bool {
+        const limit = self.baseline_vector_bytes orelse return false;
+        return holdsVectorWiderThan(c.LLVMGetModuleDataLayout(self.llvm_module), ty, limit);
+    }
+
+    fn holdsVectorWiderThan(dl: c.LLVMTargetDataRef, ty: c.LLVMTypeRef, limit: u64) bool {
+        switch (c.LLVMGetTypeKind(ty)) {
+            c.LLVMVectorTypeKind => return c.LLVMABISizeOfType(dl, ty) > limit,
+            c.LLVMArrayTypeKind => return holdsVectorWiderThan(dl, c.LLVMGetElementType(ty), limit),
+            c.LLVMStructTypeKind => {
+                var i: c_uint = 0;
+                while (i < c.LLVMCountStructElementTypes(ty)) : (i += 1) {
+                    if (holdsVectorWiderThan(dl, c.LLVMStructGetTypeAtIndex(ty, i), limit)) return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// An argument `val` of IR type `ir_ty` for a default-ABI parameter of
+    /// LLVM type `param_ty`. A value that holds a wide vector goes to a stack
+    /// slot, and the callee gets the slot's address.
+    pub fn defaultArg(self: *LLVMEmitter, val: c.LLVMValueRef, ir_ty: TypeId, param_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        if (self.holdsWideVector(ir_ty) and !self.isMemoryResident(ir_ty)) {
+            const slot = self.residentSlot(ir_ty);
+            _ = c.LLVMBuildStore(self.builder, val, slot);
+            return slot;
+        }
+        return self.coerceArg(val, param_ty);
     }
 
     /// Mark the sret parameter of `call` with `sret(<ret_llvm>)`.
@@ -3550,6 +3614,20 @@ pub const LLVMEmitter = struct {
 
     pub fn ffiCtors(self: *LLVMEmitter) llvm_ffi_ctors.FfiCtors {
         return .{ .e = self };
+    }
+
+    /// The `"target-features"` of a `@cpu.enable` function: the target's
+    /// features, then `+<feature>` for each of `features`. The target machine
+    /// carries the CPU.
+    pub fn enabledTargetFeatures(self: *LLVMEmitter, features: []const u16) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(self.alloc, std.mem.span(self.target_config.getFeatures())) catch unreachable;
+        for (features) |index| {
+            if (out.items.len > 0) out.append(self.alloc, ',') catch unreachable;
+            out.append(self.alloc, '+') catch unreachable;
+            out.appendSlice(self.alloc, cpu_features.features[index].llvm_name) catch unreachable;
+        }
+        return out.toOwnedSlice(self.alloc) catch unreachable;
     }
 
     fn ops(self: *LLVMEmitter) llvm_ops.Ops {

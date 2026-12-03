@@ -97,3 +97,120 @@ test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the
     const plist = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ app, "Contents", "Info.plist" }), a, .unlimited);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>ITSAppUsesNonExemptEncryption</key>\n    <false/>") != null);
 }
+
+test "a call of an @intrinsic of another architecture than the target's is an error at the call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    // SSE2 is in every x86-64 CPU, so the declaration needs no `@cpu.require`.
+    try tmp.dir.createDirPath(io, "lib/modules/std/arch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/modules/std/arch/probe.sx",
+        .data = "probe :: scope {\n    madd :: (a: @Vector(8, i16), b: @Vector(8, i16)) -> @Vector(4, i32) @intrinsic(\"llvm.x86.sse2.pmadd.wd\");\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data = "@import \"modules/std.sx\";\n@import \"modules/std/arch/probe.sx\";\n\nmain :: () {\n    a : @Vector(8, i16) = .[1, 2, 3, 4, 5, 6, 7, 8];\n    print(\"{}\\n\", probe.madd(a, a)[0]);\n}\n",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("SX_STDLIB_PATH", try std.fs.path.join(a, &.{ abs_tmp, "lib" }));
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "build", "main.sx", "--target", "aarch64-linux-gnu", "-o", "main" },
+        .cwd = .{ .path = abs_tmp },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "'llvm.x86.sse2.pmadd.wd' is an intrinsic of 'x86', and the target is not") != null);
+}
+
+/// Runs `sx test` in `cwd` with stdout and stderr on pipes. The link of the
+/// test binary needs the host environment, which `testIo` does not pass.
+fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !std.process.RunResult {
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const host: std.process.Environ = .{ .block = .{ .slice = std.mem.span(raw) } };
+    var env = try host.createMap(a);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ corpus_paths.sx_exe, "test" });
+    try argv.appendSlice(a, args);
+    return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .environ_map = &env });
+}
+
+test "sx test with stderr on a pipe writes a progress line each interval while the compile runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "slow.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\
+        \\slowCompile :: () -> i64 {
+        \\    c.usleep(3_500_000);
+        \\    return 1;
+        \\}
+        \\
+        \\SLOW :: @run slowCompile();
+        \\
+        \\@test("a compile that sleeps passes") {
+        \\    try test.expectEqual(SLOW, 1);
+        \\}
+        \\
+        ,
+    });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{ "--progress-interval", "1", "slow.sx" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    const compiled = std.mem.indexOf(u8, r.stderr, "  ✓ Compiled slow.sx  (") orelse return error.TestUnexpectedResult;
+    var lines = std.mem.tokenizeScalar(u8, r.stderr[0..compiled], '\n');
+    var progress_lines: usize = 0;
+    while (lines.next()) |line| {
+        try std.testing.expect(std.mem.startsWith(u8, line, "  ⋯ Compiling slow.sx... ("));
+        try std.testing.expect(std.mem.endsWith(u8, line, "s)"));
+        progress_lines += 1;
+    }
+    try std.testing.expect(progress_lines >= 2);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr[compiled..], "Compiling") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "1 passed") != null);
+}
+
+test "sx test with stderr on a pipe writes no progress line when the compile ends within the interval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quick.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"a short compile passes\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const r = try runSxTest(a, io, abs_tmp, &.{ "--progress-interval", "120", "quick.sx" });
+    const secs = t0.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds();
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expect(std.mem.startsWith(u8, r.stderr, "  ✓ Compiled quick.sx  ("));
+    try std.testing.expect(secs < 120);
+}

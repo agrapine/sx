@@ -1,0 +1,204 @@
+// Generates the CPU feature catalog from an LLVM install:
+//
+//   src/cpu_features.zig                  the compiler's table
+//   library/modules/std/target/cpu.sx     the `@host.cpu` types
+//
+// Run from the repository root:
+//
+//   LLVM_PREFIX=/opt/homebrew/opt/llvm@22 sx run tools/import_cpu_features.sx
+//
+// The candidates are the x86 features of X86TargetParser.def (up to the
+// entries that are not CPU features) and the AArch64 extensions of
+// AArch64TargetParserDef.inc. LLVM 22 installs no WebAssembly target parser
+// file, so the WebAssembly candidates are the backend features themselves.
+// A candidate stays only when the backend lists it: `llc -mattr=help` prints
+// `MCSubtargetInfo::getAllProcessorFeatures()` of the triple.
+//
+// A feature is userspace when user code can use it and a process can probe
+// it: an x86 feature not in `X86_PRIVILEGED`, an AArch64 extension that has a
+// user-visible name or is in `AARCH64_EL0`, and every WebAssembly feature.
+
+@import "modules/std.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/slice.sx";
+
+// x86 features whose instructions run only at CPL 0.
+X86_PRIVILEGED : [5]string : .[ "hreset", "invpcid", "pconfig", "wbnoinvd", "xsaves" ];
+
+// AArch64 extensions with no user-visible name whose instructions run at EL0.
+AARCH64_EL0 : [2]string : .[ "fptoint", "lse2" ];
+
+Feature :: struct {
+    llvm: string;
+    userspace: bool;
+}
+
+fail :: (msg: string) -> noreturn {
+    print("import_cpu_features: {}\n", msg);
+    process.exit(1);
+}
+
+readOrFail :: (path: string) -> string {
+    return fs.readFile(path) catch fail(concat("cannot read ", path));
+}
+
+// The names in the `Available features` table of `llc -mattr=help`.
+backendFeatures :: (prefix: string, triple: string) -> List(string) {
+    cmd := concat("LD_LIBRARY_PATH=", prefix, "/lib ", prefix, "/bin/llc -mtriple=", triple, " -mattr=help 2>&1");
+    r := process.run(cmd) catch fail(concat("cannot run ", cmd));
+    out : List(string) = .{};
+    inTable := false;
+    it := ascii.lines(r.stdout);
+    while line := it.next() {
+        if slice.startsWith(line, "Available features") { inTable = true; continue; }
+        if !inTable { continue; }
+        if !slice.startsWith(line, "  ") { continue; }
+        rest := ascii.trimSpaceLeft(line);
+        name := rest;
+        if end := slice.indexOf(rest, ' '.(u8)) { name = rest[..end]; }
+        out.append(name);
+    }
+    if out.len == 0 { fail(concat("no feature table from ", cmd)); }
+    return out;
+}
+
+listed :: (names: *List(string), name: string) -> bool {
+    for n in names.items { if slice.equal(n, name) { return true; } }
+    return false;
+}
+
+// The second quoted string of `X86_FEATURE_COMPAT(ENUM, "name", …)`.
+quoted :: (line: string) -> ?string {
+    open := slice.indexOf(line, '"'.(u8)) ?? return null;
+    rest := line[open + 1..];
+    close := slice.indexOf(rest, '"'.(u8)) ?? return null;
+    return rest[..close];
+}
+
+x86Features :: (prefix: string) -> List(Feature) {
+    def := readOrFail(concat(prefix, "/include/llvm/TargetParser/X86TargetParser.def"));
+    backend := backendFeatures(prefix, "x86_64");
+    out : List(Feature) = .{};
+    it := ascii.lines(def);
+    while line := it.next() {
+        if slice.startsWith(line, "// These features aren't really CPU features") { break; }
+        if !slice.startsWith(line, "X86_FEATURE_COMPAT(") and !slice.startsWith(line, "X86_FEATURE ") and !slice.startsWith(line, "X86_FEATURE(") { continue; }
+        name := quoted(line) ?? continue;
+        if !listed(*backend, name) { continue; }
+        privileged := false;
+        for p in X86_PRIVILEGED { if slice.equal(p, name) { privileged = true; } }
+        out.append(.{ llvm = name, userspace = !privileged });
+    }
+    return out;
+}
+
+// `{"user name", {…}, AArch64::AEK_X, "FEAT_X", "description", "+feat", "-feat"},`
+aarch64Features :: (prefix: string) -> List(Feature) {
+    inc := readOrFail(concat(prefix, "/include/llvm/TargetParser/AArch64TargetParserDef.inc"));
+    backend := backendFeatures(prefix, "aarch64");
+    out : List(Feature) = .{};
+    inTable := false;
+    it := ascii.lines(inc);
+    while line := it.next() {
+        if slice.startsWith(line, "inline constexpr ExtensionInfo Extensions[]") { inTable = true; continue; }
+        if !inTable { continue; }
+        if slice.startsWith(line, "};") { break; }
+        if !slice.startsWith(line, "  {\"") { continue; }
+        user := quoted(line) ?? continue;
+        plus := slice.indexOfSlice(line, "\"+") ?? continue;
+        rest := line[plus + 2..];
+        close := slice.indexOf(rest, '"'.(u8)) ?? continue;
+        name := rest[..close];
+        if !listed(*backend, name) { continue; }
+        el0 := false;
+        for p in AARCH64_EL0 { if slice.equal(p, name) { el0 = true; } }
+        out.append(.{ llvm = name, userspace = user.len > 0 or el0 });
+    }
+    return out;
+}
+
+wasmFeatures :: (prefix: string) -> List(Feature) {
+    backend := backendFeatures(prefix, "wasm32");
+    out : List(Feature) = .{};
+    for name in backend.items { out.append(.{ llvm = name, userspace = true }); }
+    return out;
+}
+
+// The SX field name of an LLVM feature: `-x` becomes `X`, `.` becomes `_`,
+// and a leading digit takes the prefix `_`.
+sxName :: (llvm: string) -> string {
+    sb := StringBuilder.init();
+    if llvm.len > 0 and ascii.isDigit(llvm[0]) { sb.write("_"); }
+    upper := false;
+    for i in 0..llvm.len {
+        b := llvm[i];
+        if b == '-' { upper = true; continue; }
+        if b == '.' { sb.write("_"); continue; }
+        one : [1]u8 = .[ if upper then ascii.toUpperByte(b) else b ];
+        sb.write(one[0..1]);
+        upper = false;
+    }
+    return sb.finish();
+}
+
+llvmVersion :: (prefix: string) -> string {
+    r := process.run(concat(prefix, "/bin/llvm-config --version")) catch fail("cannot run llvm-config");
+    return ascii.trimSpace(r.stdout);
+}
+
+zigTable :: (sb: *StringBuilder, arch: string, fs_: *List(Feature)) {
+    for f in fs_.items {
+        sb.write(concat("    .{ .arch = .", arch, ", .sx_name = \"", sxName(f.llvm), "\", .llvm_name = \"", f.llvm, "\", .userspace = ", if f.userspace then "true" else "false", " },\n"));
+    }
+}
+
+sxStruct :: (sb: *StringBuilder, name: string, fs_: *List(Feature)) {
+    sb.write(concat(name, " :: struct {\n"));
+    for f in fs_.items { sb.write(concat("    ", sxName(f.llvm), ": bool;\n")); }
+    sb.write("}\n");
+}
+
+main :: () {
+    prefix := process.env("LLVM_PREFIX") ?? "/opt/homebrew/opt/llvm@22";
+    version := llvmVersion(prefix);
+    x86 := x86Features(prefix);
+    aarch64 := aarch64Features(prefix);
+    wasm := wasmFeatures(prefix);
+
+    z := StringBuilder.init();
+    z.write(concat("//! The CPU features of the LLVM ", version, " backends that SX names, by\n"));
+    z.write("//! architecture. Generated by tools/import_cpu_features.sx: do not edit.\n\n");
+    z.write("pub const Arch = enum { x86, aarch64, wasm };\n\n");
+    z.write("pub const Feature = struct {\n");
+    z.write("    arch: Arch,\n");
+    z.write("    /// The field of `@host.cpu.<arch>` and the name in `.<arch>.<name>`.\n");
+    z.write("    sx_name: []const u8,\n");
+    z.write("    /// The LLVM target feature, without `+`.\n");
+    z.write("    llvm_name: [:0]const u8,\n");
+    z.write("    /// User code can use the feature and a process can probe it.\n");
+    z.write("    userspace: bool,\n");
+    z.write("};\n\n");
+    z.write("pub const features = [_]Feature{\n");
+    zigTable(*z, "x86", *x86);
+    zigTable(*z, "aarch64", *aarch64);
+    zigTable(*z, "wasm", *wasm);
+    z.write("};\n");
+    fs.writeFile("src/cpu_features.zig", z.finish()) catch fail("cannot write src/cpu_features.zig");
+
+    s := StringBuilder.init();
+    s.write(concat("// The CPU features of the LLVM ", version, " backends, by architecture: the\n"));
+    s.write("// type of `@host.cpu`. A field of another architecture than the target's is\n");
+    s.write("// false. Generated by tools/import_cpu_features.sx: do not edit.\n");
+    s.write("CpuFeatures :: struct {\n");
+    s.write("    x86: X86Features;\n");
+    s.write("    aarch64: AArch64Features;\n");
+    s.write("    wasm: WasmFeatures;\n");
+    s.write("}\n\n");
+    sxStruct(*s, "X86Features", *x86);
+    s.write("\n");
+    sxStruct(*s, "AArch64Features", *aarch64);
+    s.write("\n");
+    sxStruct(*s, "WasmFeatures", *wasm);
+    fs.writeFile("library/modules/std/target/cpu.sx", s.finish()) catch fail("cannot write library/modules/std/target/cpu.sx");
+    print("import_cpu_features: {} x86, {} aarch64, {} wasm features from LLVM {}\n", x86.len, aarch64.len, wasm.len, version);
+}

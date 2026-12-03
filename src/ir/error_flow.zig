@@ -1,4 +1,5 @@
 const std = @import("std");
+const static_branch = @import("static_branch.zig");
 const ast = @import("../ast.zig");
 const lower = @import("lower.zig");
 
@@ -264,6 +265,10 @@ pub const ErrorFlow = struct {
     /// join the reachable fall-through states by intersection.
     fn flowIf(self: ErrorFlow, ie: *const ast.IfExpr, ctx: *FlowCtx, proven: *ProvenSet) bool {
         self.flowExpr(ie.condition, ctx, proven.*);
+        if (ie.binding_name == null) if (self.l.staticBranchOutcome(ie.condition)) |outcome| {
+            const taken = static_branch.takenBranch(ie.*, outcome) orelse return false;
+            return self.flowWalk(taken, ctx, proven);
+        };
         var then_proven = self.provenClone(proven.*);
         var else_proven = self.provenClone(proven.*);
         self.applyRefinement(ie.condition, true, ctx, &then_proven);

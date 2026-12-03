@@ -1193,6 +1193,7 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
     var func = inst_mod.Function.init(tramp_name_id, owned_params, closure_info.ret);
     func.has_implicit_ctx = wants_ctx;
+    func.cpu_features = bare_func.cpu_features;
     const func_id = self.module.addFunction(func);
     const saved_cursor = self.builder.enterFunction(func_id);
     const entry_name = self.module.types.internString("entry");

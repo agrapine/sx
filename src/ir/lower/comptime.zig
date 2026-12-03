@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
 const literal_fields = @import("../../literal_fields.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
@@ -891,28 +892,114 @@ fn staticInterfaceLeaf(self: *Lowering, expr: *const Node, expected_ty: TypeId) 
     return null;
 }
 
-/// Project a node to a comptime constant: a name in `comptime_constants`, or
-/// a named field of one that is a `.struct_val`. An unknown field is null —
-/// a comptime struct is not a namespace.
-pub fn evalComptimeValue(self: *Lowering, node: *const Node) ?Lowering.ComptimeValue {
+/// What a node projects to among the comptime constants.
+pub const ComptimeLookup = union(enum) {
+    /// A name in `comptime_constants`, or a named field of one that is a
+    /// `.struct_val`.
+    value: Lowering.ComptimeValue,
+    /// The node does not read a comptime constant.
+    not_comptime,
+    /// The field access names a field that its comptime struct does not have.
+    missing_field: *const ast.FieldAccess,
+
+    pub fn get(self: ComptimeLookup) ?Lowering.ComptimeValue {
+        return switch (self) {
+            .value => |v| v,
+            .not_comptime, .missing_field => null,
+        };
+    }
+};
+
+/// Project a node to a comptime constant. A comptime struct is not a
+/// namespace: a field it does not have is `.missing_field`.
+pub fn evalComptimeValue(self: *Lowering, node: *const Node) ComptimeLookup {
     switch (node.data) {
         .identifier => |id| {
-            if (self.rangeCursorValue(id.name)) |v| return .{ .int_val = v };
-            return self.comptime_constants.get(id.name);
+            if (self.rangeCursorValue(id.name)) |v| return .{ .value = .{ .int_val = v } };
+            return if (self.comptime_constants.get(id.name)) |v| .{ .value = v } else .not_comptime;
         },
         .call => {
-            const c = self.fieldCall(node) orelse return null;
-            const obj = evalComptimeValue(self, c.args[0]) orelse return null;
-            if (obj != .struct_val) return null;
-            const index = self.comptimeIndexOf(c.args[1]) orelse self.evalComptimeInt(c.args[1]) orelse return null;
-            if (index < 0 or index >= obj.struct_val.len) return null;
-            return obj.struct_val[@intCast(index)].value;
+            const c = self.fieldCall(node) orelse return .not_comptime;
+            const obj = evalComptimeValue(self, c.args[0]).get() orelse return .not_comptime;
+            if (obj != .struct_val) return .not_comptime;
+            const index = self.comptimeIndexOf(c.args[1]) orelse self.evalComptimeInt(c.args[1]) orelse return .not_comptime;
+            if (index < 0 or index >= obj.struct_val.len) return .not_comptime;
+            return .{ .value = obj.struct_val[@intCast(index)].value };
+        },
+        .field_access => |*fa| {
+            const obj = switch (evalComptimeValue(self, fa.object)) {
+                .value => |v| v,
+                .not_comptime => return .not_comptime,
+                .missing_field => |missing| return .{ .missing_field = missing },
+            };
+            if (obj != .struct_val) return .not_comptime;
+            for (obj.struct_val) |f| {
+                if (std.mem.eql(u8, f.name, fa.field)) return .{ .value = f.value };
+            }
+            return .{ .missing_field = fa };
+        },
+        else => return .not_comptime,
+    }
+}
+
+/// Report each read of a comptime struct field that does not exist in
+/// `node`, through `!`, `and`, `or` and comparisons. A short-circuited operand
+/// is checked too.
+pub fn reportMissingComptimeFields(self: *Lowering, node: *const Node) void {
+    switch (node.data) {
+        .field_access => switch (evalComptimeValue(self, node)) {
+            .missing_field => |fa| reportMissingComptimeField(self, fa, node.span),
+            .value, .not_comptime => {},
+        },
+        .unary_op => |uo| reportMissingComptimeFields(self, uo.operand),
+        .binary_op => |bo| {
+            reportMissingComptimeFields(self, bo.lhs);
+            reportMissingComptimeFields(self, bo.rhs);
+        },
+        else => {},
+    }
+}
+
+pub fn reportMissingComptimeField(self: *Lowering, fa: *const ast.FieldAccess, span: ast.Span) void {
+    const d = self.diagnostics orelse return;
+    const owner = self.qualifiedTypeName(fa.object);
+    defer if (owner) |o| self.alloc.free(o);
+    d.addFmt(.err, span, "'{s}' has no field '{s}'", .{ owner orelse "@host", fa.field });
+}
+
+/// The type of the comptime constant that `node` reads: the exact type of a
+/// scalar (`@host.safety` is `bool`), and for a struct value (`@host`,
+/// `@host.cpu.x86`) the struct that the contract module declares, reached
+/// through the declared fields. `.unresolved` for a struct value whose
+/// declaration is not in the program. Null when `node` reads no comptime
+/// constant.
+pub fn comptimeValueType(self: *Lowering, node: *const Node) ?TypeId {
+    const lookup = evalComptimeValue(self, node);
+    if (lookup == .missing_field) return .unresolved;
+    return switch (lookup.get() orelse return null) {
+        .bool_val => .bool,
+        .int_val => .i64,
+        .enum_tag => |et| et.ty,
+        .target_variant => null,
+        .struct_val => comptimeStructType(self, node) orelse .unresolved,
+    };
+}
+
+/// The declared struct type of the comptime struct value that `node` reads.
+pub fn comptimeStructType(self: *Lowering, node: *const Node) ?TypeId {
+    switch (node.data) {
+        .identifier => |id| {
+            const cv = self.comptime_constants.get(id.name) orelse return null;
+            if (cv != .struct_val) return null;
+            return self.module.types.findByName(self.module.types.internString(id.name));
         },
         .field_access => |fa| {
-            const obj = evalComptimeValue(self, fa.object) orelse return null;
-            if (obj != .struct_val) return null;
-            for (obj.struct_val) |f| {
-                if (std.mem.eql(u8, f.name, fa.field)) return f.value;
+            const parent = comptimeStructType(self, fa.object) orelse return null;
+            const info = self.module.types.get(parent);
+            if (info != .@"struct") return null;
+            const name = self.module.types.internString(fa.field);
+            for (info.@"struct".fields) |f| {
+                if (f.name == name) return f.ty;
             }
             return null;
         },
@@ -931,7 +1018,7 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
     // Const chains recurse through module_const_map; a (rejected-elsewhere
     // but representable) self-referential const must not loop here.
     if (depth > 16) return null;
-    if (evalComptimeValue(self, node)) |cv| {
+    if (evalComptimeValue(self, node).get()) |cv| {
         if (cv == .bool_val) return cv.bool_val;
     }
     switch (node.data) {
@@ -960,6 +1047,7 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         else => return null,
     }
     const bo = &node.data.binary_op;
+    if (bo.op == .and_op or bo.op == .or_op) reportMissingComptimeFields(self, bo.rhs);
     if (bo.op == .and_op) {
         const lhs = evalComptimeConditionDepth(self, bo.lhs, depth + 1) orelse return null;
         if (!lhs) return false;
@@ -971,7 +1059,7 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         return evalComptimeConditionDepth(self, bo.rhs, depth + 1);
     }
     if (bo.op != .eq and bo.op != .neq) return null;
-    return compareComptimeValue(self, evalComptimeValue(self, bo.lhs) orelse return null, bo);
+    return compareComptimeValue(self, evalComptimeValue(self, bo.lhs).get() orelse return null, bo);
 }
 
 /// `cv == rhs` (or `!=`, per `bo.op`) against the literal spelling `bo.rhs`.
@@ -1168,7 +1256,7 @@ fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []cons
 /// The arm body an `inline match` over a foldable subject selects; null when
 /// the subject does not fold or no arm matches.
 pub fn evalComptimeMatch(self: *Lowering, me: *const ast.MatchExpr) ?*const Node {
-    const sel = selectComptimeArm(self, me, evalComptimeValue(self, me.subject) orelse return null) orelse return null;
+    const sel = selectComptimeArm(self, me, evalComptimeValue(self, me.subject).get() orelse return null) orelse return null;
     return if (sel == .body) sel.body else null;
 }
 
@@ -1828,6 +1916,7 @@ fn lowerComptimeCallWithReceiver(
     order: ?[]const usize,
     first_arg_is_receiver: bool,
 ) Ref {
+    if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, call_node, order);
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))

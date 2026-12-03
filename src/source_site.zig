@@ -779,6 +779,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         .default_value,
         .inferred_type,
         .intrinsic_expr,
+        .cpu_has,
         => {},
     }
 }

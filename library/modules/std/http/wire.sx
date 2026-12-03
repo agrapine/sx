@@ -7,6 +7,7 @@
 @import "modules/std/c.sx";
 @import "modules/std/codecs/gzip.sx";
 @import "modules/std/codecs/zlib.sx";
+@import "modules/std/codecs/brotli.sx";
 
 ChunkStatus :: enum {
     NEED_MORE;
@@ -167,7 +168,16 @@ Encoding :: enum {
     identity;
     gzip;
     deflate;
+    br;
     unacceptable;
+}
+
+// The Content-Encoding token of a coding that compresses.
+codingName :: (encoding: Encoding) -> string {
+    if encoding == .gzip { return "gzip"; }
+    if encoding == .deflate { return "deflate"; }
+    if encoding == .br { return "br"; }
+    "identity"
 }
 
 // A policy that forbids transformation can serve identity only when identityQ > 0.
@@ -176,6 +186,7 @@ private AcceptEncoding :: struct {
     found: bool = false;
     gzipQ: i64 = 0;
     deflateQ: i64 = 0;
+    brQ: i64 = 0;
     identityQ: i64 = 1000;
     wildcardQ: i64 = -1;
 }
@@ -331,6 +342,7 @@ parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
     result: AcceptEncoding = .{ headers = headers };
     gzipQ:  i64 = -1;
     deflateQ : i64 = -1;
+    brQ : i64 = -1;
     identityQ: i64 = -1;
     wildcardQ: i64 = -1;
     found := false;
@@ -357,6 +369,8 @@ parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
                     if gzipQ < 0 or q < gzipQ { gzipQ = q; }
                 } else if ceAsciiIeq(token, "deflate") {
                     if deflateQ < 0 or q < deflateQ { deflateQ = q; }
+                } else if ceAsciiIeq(token, "br") {
+                    if brQ < 0 or q < brQ { brQ = q; }
                 } else if ceAsciiIeq(token, "identity") {
                     if identityQ < 0 or q < identityQ { identityQ = q; }
                 } else if ceAsciiIeq(token, "*") {
@@ -374,24 +388,33 @@ parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
     if !found { return result; }
     if gzipQ < 0 { gzipQ = wildcardQ; }
     if deflateQ < 0 { deflateQ = wildcardQ; }
+    if brQ < 0 { brQ = wildcardQ; }
     if gzipQ < 0 { gzipQ = 0; }
     if deflateQ < 0 { deflateQ = 0; }
+    if brQ < 0 { brQ = 0; }
     if identityQ < 0 { identityQ = if wildcardQ == 0 then 0 else 1000; }
     result.gzipQ = gzipQ;
     result.deflateQ = deflateQ;
+    result.brQ = brQ;
     result.identityQ = identityQ;
     result.wildcardQ = wildcardQ;
     result
 }
 
-// Equal positive weights prefer gzip; an absent field keeps identity.
+// Equal positive weights prefer br, then gzip, then deflate; an absent field
+// keeps identity.
 preferredEncoding :: (accept: *AcceptEncoding) -> Encoding {
     if !accept.found { return .identity; }
-    if accept.gzipQ > 0 and accept.gzipQ >= accept.deflateQ and accept.gzipQ >= accept.identityQ { return .gzip; }
-    if accept.deflateQ > 0 and accept.deflateQ >= accept.identityQ { return .deflate; }
+    gzipQ := accept.gzipQ;
+    brQ := accept.brQ;
+    deflateQ := accept.deflateQ;
+    if brQ > 0 and brQ >= gzipQ and brQ >= deflateQ and brQ >= accept.identityQ { return .br; }
+    if gzipQ > 0 and gzipQ >= deflateQ and gzipQ >= accept.identityQ { return .gzip; }
+    if deflateQ > 0 and deflateQ >= accept.identityQ { return .deflate; }
     if accept.identityQ > 0 { return .identity; }
-    if accept.gzipQ > 0 and accept.gzipQ >= accept.deflateQ { return .gzip; }
-    if accept.deflateQ > 0 { return .deflate; }
+    if brQ > 0 and brQ >= gzipQ and brQ >= deflateQ { return .br; }
+    if gzipQ > 0 and gzipQ >= deflateQ { return .gzip; }
+    if deflateQ > 0 { return .deflate; }
     .unacceptable
 }
 
@@ -433,6 +456,7 @@ private codingQuality :: (accept: *AcceptEncoding, coding: string) -> i64 {
     if ceAsciiIeq(coding, "identity") { return accept.identityQ; }
     if ceAsciiIeq(coding, "gzip") { return accept.gzipQ; }
     if ceAsciiIeq(coding, "deflate") { return accept.deflateQ; }
+    if ceAsciiIeq(coding, "br") { return accept.brQ; }
     q := explicitQuality(accept.headers, coding);
     if q >= 0 { return q; }
     if accept.wildcardQ >= 0 { return accept.wildcardQ; }
@@ -492,6 +516,7 @@ parseContentEncoding :: (value: string) -> Encoding {
     if ceAsciiIeq(v, "identity") { return .identity; }
     if ceAsciiIeq(v, "gzip") { return .gzip; }
     if ceAsciiIeq(v, "deflate") { return .deflate; }
+    if ceAsciiIeq(v, "br") { return .br; }
     .unacceptable
 }
 
@@ -508,18 +533,26 @@ compressibleContentType :: (value: string) -> bool {
 
 // `data` in `encoding`, owned, from `alloc`.
 encode :: (data: string, encoding: Encoding, level: i64, alloc: Allocator) -> (string, !compress.Error) {
-    if encoding == .gzip {
-        return gzip.encode(data, .{ level = level }, .{}, alloc);
-    }
-    if encoding == .deflate {
-        return zlib.encode(data, .{ level = level }, alloc);
+    push .{ allocator = alloc } {
+        if encoding == .gzip { return try gzip.encode(data, .{ level = level }); }
+        if encoding == .deflate { return try zlib.encode(data, .{ level = level }); }
+        if encoding == .br { return try brotli.encode(data, brotliOptions(level)); }
     }
     raise .Unsupported;
+}
+
+// The Brotli options of a level of the shared scale (0...10). The default
+// level 6 is quality 4, the fastest quality with lazy matching.
+private brotliOptions :: (level: i64) -> brotli.Options {
+    quality := if level <= 4 then level else if level <= 6 then 4 else level - 2;
+    if quality < 0 { quality = 0; }
+    .{ quality = quality }
 }
 
 private EncoderStorage :: union {
     gzip: gzip.Encoder;
     deflate: zlib.Encoder;
+    br: brotli.Encoder;
 }
 
 private Encoder :: struct {
@@ -529,13 +562,19 @@ private Encoder :: struct {
     init :: (encoding: Encoding, level: i64, alloc: Allocator) -> (Encoder, !compress.Error) {
         result : Encoder = ---;
         result.encoding = encoding;
-        if encoding == .gzip {
-            result.storage.gzip = try gzip.Encoder.init(.{ level = level }, .{}, alloc);
-            return result;
-        }
-        if encoding == .deflate {
-            result.storage.deflate = try zlib.Encoder.init(.{ level = level }, alloc);
-            return result;
+        push .{ allocator = alloc } {
+            if encoding == .gzip {
+                result.storage.gzip = try gzip.Encoder.init(.{ level = level });
+                return result;
+            }
+            if encoding == .deflate {
+                result.storage.deflate = try zlib.Encoder.init(.{ level = level });
+                return result;
+            }
+            if encoding == .br {
+                result.storage.br = try brotli.Encoder.init(brotliOptions(level));
+                return result;
+            }
         }
         raise .Unsupported;
     }
@@ -543,18 +582,21 @@ private Encoder :: struct {
     write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
         if self.encoding == .gzip { return self.storage.gzip.write(input, output); }
         if self.encoding == .deflate { return self.storage.deflate.write(input, output); }
+        if self.encoding == .br { return self.storage.br.write(input, output); }
         raise .Unsupported;
     }
 
     finish :: (self: *Encoder, output: string) -> (compress.Progress, !compress.Error) {
         if self.encoding == .gzip { return self.storage.gzip.finish(output); }
         if self.encoding == .deflate { return self.storage.deflate.finish(output); }
+        if self.encoding == .br { return self.storage.br.finish(output); }
         raise .Unsupported;
     }
 
     deinit :: (self: *Encoder) {
         if self.encoding == .gzip { self.storage.gzip.deinit(); }
         else if self.encoding == .deflate { self.storage.deflate.deinit(); }
+        else if self.encoding == .br { self.storage.br.deinit(); }
         self.encoding = .identity;
     }
 }
@@ -562,6 +604,7 @@ private Encoder :: struct {
 private DecoderStorage :: union {
     gzip: gzip.Decoder;
     deflate: zlib.Decoder;
+    br: brotli.Decoder;
 }
 
 Decoder :: struct {
@@ -571,13 +614,19 @@ Decoder :: struct {
     init :: (encoding: Encoding, maxOutput: i64, alloc: Allocator) -> (Decoder, !compress.Error) {
         result : Decoder = ---;
         result.encoding = encoding;
-        if encoding == .gzip {
-            result.storage.gzip = try gzip.Decoder.init(maxOutput, alloc);
-            return result;
-        }
-        if encoding == .deflate {
-            result.storage.deflate = try zlib.Decoder.init(maxOutput, alloc);
-            return result;
+        push .{ allocator = alloc } {
+            if encoding == .gzip {
+                result.storage.gzip = try gzip.Decoder.init(maxOutput);
+                return result;
+            }
+            if encoding == .deflate {
+                result.storage.deflate = try zlib.Decoder.init(maxOutput);
+                return result;
+            }
+            if encoding == .br {
+                result.storage.br = try brotli.Decoder.init(maxOutput);
+                return result;
+            }
         }
         raise .Unsupported;
     }
@@ -585,18 +634,21 @@ Decoder :: struct {
     read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
         if self.encoding == .gzip { return self.storage.gzip.read(input, output); }
         if self.encoding == .deflate { return self.storage.deflate.read(input, output); }
+        if self.encoding == .br { return self.storage.br.read(input, output); }
         raise .Unsupported;
     }
 
     finish :: (self: *Decoder, output: string) -> (compress.Progress, !compress.Error) {
         if self.encoding == .gzip { return self.storage.gzip.finish(output); }
         if self.encoding == .deflate { return self.storage.deflate.finish(output); }
+        if self.encoding == .br { return self.storage.br.finish(output); }
         raise .Unsupported;
     }
 
     deinit :: (self: *Decoder) {
         if self.encoding == .gzip { self.storage.gzip.deinit(); }
         else if self.encoding == .deflate { self.storage.deflate.deinit(); }
+        else if self.encoding == .br { self.storage.br.deinit(); }
         self.encoding = .identity;
     }
 }

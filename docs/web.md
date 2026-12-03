@@ -1,0 +1,118 @@
+# Web pages
+
+`ui/fluent` shows a web page in a web view that the host gives. On iOS and
+macOS, the web view is WebKit's WKWebView. The layout places each page as it
+places a view, and one screen can show several pages. A page lays out at a
+size of its own and shows scaled to the frame that the layout gives it, as a
+design canvas scales each board.
+
+## The page
+
+`ui/web.sx` declares `WebPage`, the interface that the app and the views work
+a page through:
+
+| Method | What it does |
+|---|---|
+| `loadHtml(html)` | shows `html`, a page with no URL |
+| `loadUrl(source)` | shows the page at an `http`, `https` or `file` URL, or at a file path; false for a source that is no URL |
+| `post(message)` | sends `message` to the page; a message sent while the page loads goes once it is ready |
+| `received()` | the messages that the page sent since the last call, oldest first, which hold until the next call |
+| `takeSnapshot()` | asks for the pixels of the page as the web view shows them |
+| `snapshot()` | the `Bitmap` of the latest snapshot, null until the first is done |
+| `webState()` | the phase, `.blank`, `.loading`, `.ready` or `.failed`, and whether a snapshot is not done |
+| `hostView()` | the host's view that shows the page |
+
+The phase is the phase of the latest load that the app asked for. A load
+that fails, and a page whose process stops, give `.failed`.
+
+## Messages
+
+Before the scripts of each page run, the host defines
+`window.sx.postMessage(message)`. It sends a string as it is, and another
+value as its JSON text. The page hears what the app posts as the `data` of a
+`message` event on `window`, as a frame hears what its parent posts:
+
+```js
+window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
+```
+
+## The page has no access to the data of the app
+
+- A page from a string has no URL. It reads no file and has no storage.
+- A file page reads the files of its own folder alone.
+- Each web view keeps its cookies, its storage and its cache in a store of
+  its own, in memory. No other web view and no data of the app reach it.
+
+## WebKit
+
+`platform/apple_web.sx` implements `WebPage` with WKWebView:
+
+```sx
+@import "modules/platform/apple_web.sx";
+
+board := AppleWebPage.open(.{ width = 390.0, height = 844.0 }, script);
+defer board.close();
+board.(fluent.WebPage).loadUrl("assets/board.html");
+```
+
+`open(size, script)` makes a web view of `size` points. WebKit runs `script`
+before the scripts of each page of the main frame, after the bridge that
+defines `window.sx`. On iOS a page lays out at a width of 980 CSS pixels
+unless its viewport meta tag sets `width=device-width`.
+
+A page belongs to the main thread. WebKit reports loads, messages and
+snapshots on the run loop of the main thread. In an app the run loop runs
+between frames. A program with no app loop runs it with
+`CFRunLoopRunInMode`.
+
+## The view
+
+`fluent.webView(page, pageSize, interactive)` places `page` in the frame that
+the layout gives it. With a `pageSize`, the page lays out at that size and
+shows scaled on each axis to fill the frame. With no `pageSize`, the page
+lays out at the size of the frame. With a proposal on one axis only, the view
+takes the other axis from the aspect of `pageSize`, and with no proposal it
+takes `pageSize`, or the size of an HTML iframe, 300 by 150 points. A page
+that is not `interactive` takes no pointer: the pointer reaches the views
+under it.
+
+The view draws nothing into the scene. It declares a `WebRegion` into
+`webList` of the committed snapshot: the page, the frame, the size of the
+page, the clip in force, and the opacity. An overlay that takes input drops
+the regions under it, because the web view lies over all that the scene
+draws.
+
+On UIKit, the app hands the regions of each frame to the platform after the
+frame commits:
+
+```sx
+gLoop.frame(time.monoNs());
+gPlat.placeWebPages(gRoot.snapshot.webList.items);
+```
+
+`placeWebPages` lays the WKWebView of each region over the Metal layer, in
+the order of the regions. The web view takes the size of its page and scales
+to the frame, in a view that clips it to the clip of the region. A web view
+of no region hides.
+
+## Snapshots
+
+A render into an offscreen Metal target holds no pixels of a web view.
+`fluent.composeWebPages(*scene, regions)` draws the snapshot of each page
+into the scene over all that it holds, at the frame and in the clip of its
+region, so the render shows what the screen shows. A page with no snapshot
+draws nothing. A pixel golden takes the snapshots, composes them and
+renders:
+
+```sx
+board.takeSnapshot();
+// ...the run loop runs until `webState().snapshotting` is false...
+fluent.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
+surface.render(*gRoot.snapshot.scene);
+```
+
+`examples/ui/web-pages-load-message-scale-and-snapshot-in-a-fluent-layout.sx`
+runs the pages, the messages, the layout and the golden on macOS.
+`tests/ios_web_pages.sh` runs
+`examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx` on an iPhone
+simulator.

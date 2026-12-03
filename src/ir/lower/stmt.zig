@@ -1,4 +1,6 @@
 const std = @import("std");
+const lower_cpu = @import("cpu.zig");
+const static_branch = @import("../static_branch.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
@@ -517,12 +519,13 @@ fn emitImplicitErrorReturn(self: *Lowering, ref: Ref, ret_ty: TypeId, span: ast.
 ///     return, so the slot need not be set on it).
 ///   - block → the FIRST statement that definitely assigns (or diverges) settles
 ///     it (sequential composition).
-///   - `if` → both branches must (an `if` with no `else` cannot).
+///   - `if` → both branches must (an `if` with no `else` cannot). An `if`
+///     that `static_branch` decides → its taken branch must.
 ///   - `push { … }` → always runs its body.
 ///   - `match` → all arms must AND there is an `else` arm (exhaustiveness).
 ///   - `while`/`for`/`defer`/`catch` and everything else → not guaranteed.
 /// Does not descend into nested function / lambda bodies (their `return`s own).
-fn definitelyAssigns(node: *const Node, name: []const u8) bool {
+fn definitelyAssigns(self: *Lowering, node: *const Node, name: []const u8) bool {
     return switch (node.data) {
         .assignment => |a| a.target.data == .identifier and std.mem.eql(u8, a.target.data.identifier.name, name),
         .multi_assign => |ma| blk: {
@@ -534,17 +537,19 @@ fn definitelyAssigns(node: *const Node, name: []const u8) bool {
         // Function-level divergence — this path never reaches the implicit return.
         .return_expr, .raise_expr => true,
         .block => |blk| {
-            for (blk.stmts) |s| if (definitelyAssigns(s, name)) return true;
+            for (blk.stmts) |s| if (definitelyAssigns(self, s, name)) return true;
             return false;
         },
-        .if_expr => |ie| ie.else_branch != null and
-            definitelyAssigns(ie.then_branch, name) and definitelyAssigns(ie.else_branch.?, name),
-        .push_stmt => |ps| definitelyAssigns(ps.body, name),
+        .if_expr => |ie| if (self.staticBranchOutcome(ie.condition)) |outcome|
+            (if (static_branch.takenBranch(ie, outcome)) |taken| definitelyAssigns(self, taken, name) else false)
+        else
+            ie.else_branch != null and definitelyAssigns(self, ie.then_branch, name) and definitelyAssigns(self, ie.else_branch.?, name),
+        .push_stmt => |ps| definitelyAssigns(self, ps.body, name),
         .match_expr => |me| blk: {
             var has_else = false;
             for (me.arms) |arm| {
                 if (arm.pattern == null) has_else = true;
-                if (!definitelyAssigns(arm.body, name)) break :blk false;
+                if (!definitelyAssigns(self, arm.body, name)) break :blk false;
             }
             break :blk has_else;
         },
@@ -632,7 +637,7 @@ pub fn synthesizeNamedReturn(self: *Lowering, body: *const Node, ret_ty: TypeId,
         // and with no default is an error. A defaulted slot is exempt — its
         // default seeds the local in `bindNamedReturnSlots`.
         const has_default = if (self.named_return_defaults) |ds| (i < ds.len and ds[i] != null) else false;
-        if (!has_default and !definitelyAssigns(body, nm)) {
+        if (!has_default and !definitelyAssigns(self, body, nm)) {
             if (self.diagnostics) |d| {
                 d.addFmt(.err, body.span, "named return '{s}' may be unset (not assigned on every path) and has no default — assign it on every path, give it a default, or end with an explicit `return`", .{nm});
             }
@@ -1399,6 +1404,7 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
 /// force, alike when its return is inferred and when it lowers. The function
 /// lowers in the local types in view at its latest declaration.
 pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
+    lower_cpu.validateCpuEnable(self, fd, name);
     recordBodyLocalFn(self, fd, self.captureLocalTypes());
     const scope = self.scope orelse {
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
@@ -2843,6 +2849,12 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             } else {
                 const fa = asgn.target.data.field_access;
                 const obj_ty_raw = self.inferExprType(fa.object);
+                // A field of an sx-defined Obj-C class lives in the state
+                // struct behind the class's ivar, which the lvalue resolver
+                // below does not see.
+                if (self.lookupObjcDefinedStateFieldOnPointer(obj_ty_raw, fa.field)) |info| {
+                    self.target_type = info.field_ty;
+                }
                 const obj_ty = if (!obj_ty_raw.isBuiltin()) blk: {
                     const pinfo = self.module.types.get(obj_ty_raw);
                     break :blk if (pinfo == .pointer) pinfo.pointer.pointee else obj_ty_raw;

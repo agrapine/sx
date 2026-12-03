@@ -101,15 +101,51 @@ test "expandTargetTriple expands shorthands and passes full triples through" {
     try std.testing.expectEqualStrings("riscv64-linux-gnu", raw);
 }
 
-test "resolveCpu: generic is the default CPU, and a named CPU stays" {
-    var generic: TargetConfig = .{ .cpu = "generic" };
+test "resolveCpu: an explicit generic stays apart from no --cpu" {
+    var generic: TargetConfig = .{ .cpu = "generic", .triple = "aarch64-apple-darwin" };
     try generic.resolveCpu(std.testing.allocator);
-    try std.testing.expect(generic.cpu == null);
+    try std.testing.expectEqualStrings("generic", std.mem.span(generic.getCpu()));
 
-    var named: TargetConfig = .{ .cpu = "x86-64-v3" };
+    var unspecified: TargetConfig = .{ .triple = "aarch64-apple-darwin" };
+    try unspecified.resolveCpu(std.testing.allocator);
+    try std.testing.expect(unspecified.cpu == null);
+    try std.testing.expectEqualStrings("apple-m1", std.mem.span(unspecified.getCpu()));
+}
+
+test "getCpu: apple-m1 only on macOS aarch64 without --cpu" {
+    const ios: TargetConfig = .{ .triple = "arm64-apple-ios17.0" };
+    try std.testing.expectEqualStrings("generic", std.mem.span(ios.getCpu()));
+    const linux: TargetConfig = .{ .triple = "aarch64-linux-gnu" };
+    try std.testing.expectEqualStrings("generic", std.mem.span(linux.getCpu()));
+    const mac_x86: TargetConfig = .{ .triple = "x86_64-apple-darwin" };
+    try std.testing.expectEqualStrings("generic", std.mem.span(mac_x86.getCpu()));
+}
+
+test "resolveCpu: a CPU of the target stays, and any other name is an error" {
+    var named: TargetConfig = .{ .cpu = "x86-64-v3", .triple = "x86_64-linux-gnu" };
     try named.resolveCpu(std.testing.allocator);
     try std.testing.expectEqualStrings("x86-64-v3", std.mem.span(named.cpu.?));
     try std.testing.expect(named.features == null);
+
+    var foreign: TargetConfig = .{ .cpu = "x86-64-v3", .triple = "aarch64-linux-gnu" };
+    try std.testing.expectError(error.UnknownCpu, foreign.resolveCpu(std.testing.allocator));
+    var unknown: TargetConfig = .{ .cpu = "bogus", .triple = "x86_64-linux-gnu" };
+    try std.testing.expectError(error.UnknownCpu, unknown.resolveCpu(std.testing.allocator));
+    var empty: TargetConfig = .{ .cpu = "", .triple = "x86_64-linux-gnu" };
+    try std.testing.expectError(error.EmptyCpu, empty.resolveCpu(std.testing.allocator));
+}
+
+test "baselineHasFeature: the subtarget of the CPU answers, and an unknown feature is null" {
+    const generic: TargetConfig = .{ .triple = "x86_64-linux-gnu" };
+    try std.testing.expectEqual(@as(?bool, true), generic.baselineHasFeature("sse2"));
+    try std.testing.expectEqual(@as(?bool, false), generic.baselineHasFeature("pclmul"));
+    try std.testing.expectEqual(@as(?bool, null), generic.baselineHasFeature("no-such-feature"));
+    const v3: TargetConfig = .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3" };
+    try std.testing.expectEqual(@as(?bool, true), v3.baselineHasFeature("avx2"));
+    const mac: TargetConfig = .{ .triple = "aarch64-apple-darwin" };
+    try std.testing.expectEqual(@as(?bool, true), mac.baselineHasFeature("crc"));
+    const linux_arm: TargetConfig = .{ .triple = "aarch64-linux-gnu" };
+    try std.testing.expectEqual(@as(?bool, false), linux_arm.baselineHasFeature("crc"));
 }
 
 test "resolveCpu: native is the host CPU, with features only where the host gives them" {

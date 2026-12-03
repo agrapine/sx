@@ -330,6 +330,16 @@ fn printInst(instruction: *const Inst, ref_idx: u32, tt: *const TypeTable, write
             try writeArgs(c.args, writer);
             try writer.writeAll(") : ");
         },
+        .call_llvm_intrinsic => |c| {
+            try writer.print("call_llvm_intrinsic @{d}(", .{c.callee.index()});
+            try writeArgs(c.args, writer);
+            try writer.writeAll(") : ");
+        },
+        .cpu_has => |ch| {
+            try writer.writeAll("cpu_has");
+            for (ch.features) |f| try writer.print(" {d}", .{f});
+            try writer.writeAll(" : ");
+        },
         .call_indirect => |c| {
             try writer.print("call_indirect %{d}(", .{c.callee.index()});
             try writeArgs(c.args, writer);
