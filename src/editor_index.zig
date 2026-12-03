@@ -149,8 +149,6 @@ pub const Selection = struct {
         expression: struct { selection: *const Selection, node: *const ast.Node },
     };
 
-    const query_scratch_capacity = 8192;
-
     const QueryBackend = struct {
         selection: *const Selection,
         scratch: std.mem.Allocator,
@@ -403,9 +401,7 @@ pub const Selection = struct {
     }
 
     pub fn spreadTarget(self: *const Selection, node: *const ast.Node) lookup.SpreadTarget {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        const scratch = fallback.get();
-        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = self.alloc }, self.alloc);
         defer query.deinit();
         return query.spreadTarget(self.context.?, node) catch @panic("out of memory");
     }
@@ -430,44 +426,34 @@ pub const Selection = struct {
     }
 
     pub fn isScope(self: *const Selection, name: []const u8) bool {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        const scratch = fallback.get();
         var visiting = std.ArrayList(Declaration).empty;
-        defer visiting.deinit(scratch);
-        const located = self.locate(name, &visiting, scratch) orelse return false;
-        const target = qualifier(located, &visiting, scratch) orelse return false;
+        defer visiting.deinit(self.alloc);
+        const located = self.locate(name, &visiting, self.alloc) orelse return false;
+        const target = qualifier(located, &visiting, self.alloc) orelse return false;
         return target == .scope;
     }
 
     pub fn selectPath(self: *const Selection, name: []const u8) lookup.Selection {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        const scratch = fallback.get();
-        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = self.alloc }, self.alloc);
         defer query.deinit();
         const context = self.context orelse return .missing;
         return query.select(name, context, context.source()) catch @panic("out of memory");
     }
 
     pub fn members(self: *const Selection, name: []const u8) !?[]const lookup.Selected {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        const scratch = fallback.get();
-        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = scratch }, scratch);
+        var query = lookup.Query(QueryBackend).init(.{ .selection = self, .scratch = self.alloc }, self.alloc);
         defer query.deinit();
         const context = self.context orelse return null;
         const selected = try query.select(name, context, context.source());
         if (selected != .selected) return null;
         const target = try query.qualifier(selected.selected) orelse return null;
-        const raw = try query.enumerateMembers(target, context.source());
-        defer scratch.free(raw);
-        return try self.alloc.dupe(lookup.Selected, raw);
+        return try query.enumerateMembers(target, context.source());
     }
 
     pub fn select(self: *const Selection, name: []const u8) ?Declaration {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        const scratch = fallback.get();
         var visiting = std.ArrayList(Declaration).empty;
-        defer visiting.deinit(scratch);
-        return (self.locate(name, &visiting, scratch) orelse return null).declaration;
+        defer visiting.deinit(self.alloc);
+        return (self.locate(name, &visiting, self.alloc) orelse return null).declaration;
     }
 };
 

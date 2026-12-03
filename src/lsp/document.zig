@@ -168,25 +168,21 @@ pub const DocumentStore = struct {
 
     /// Returns true when `path` is inside `prefix`, or when containment cannot be decided.
     fn isWithinPrefix(self: *const DocumentStore, prefix: []const u8, path: []const u8) bool {
-        var buffer = std.heap.stackFallback(key_capacity, self.backing);
-        const scratch = buffer.get();
-        const path_canon = sx.imports.canonicalizePath(scratch, path) catch return true;
-        defer scratch.free(path_canon);
-        const rel = (sx.imports.relativePath(scratch, prefix, path_canon) catch return true) orelse return true;
-        defer scratch.free(rel);
+        const path_canon = sx.imports.canonicalizePath(self.backing, path) catch return true;
+        defer self.backing.free(path_canon);
+        const rel = (sx.imports.relativePath(self.backing, prefix, path_canon) catch return true) orelse return true;
+        defer self.backing.free(rel);
         return !std.mem.eql(u8, rel, "..") and !std.mem.startsWith(u8, rel, "../");
     }
 
     /// Evicts every loaded document outside `keep_prefix`, or all documents when null.
     /// A non-null empty prefix is a no-op; pass null to evict all documents.
     pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: ?[]const u8) void {
-        var keep_buffer = std.heap.stackFallback(key_capacity, self.backing);
-        const keep_alloc = keep_buffer.get();
         const keep_canon: ?[]const u8 = if (keep_prefix) |prefix| blk: {
             if (prefix.len == 0) return;
-            break :blk sx.imports.canonicalizePath(keep_alloc, prefix) catch return;
+            break :blk sx.imports.canonicalizePath(self.backing, prefix) catch return;
         } else null;
-        defer if (keep_canon) |prefix| keep_alloc.free(prefix);
+        defer if (keep_canon) |prefix| self.backing.free(prefix);
 
         var it = self.by_path.iterator();
         while (it.next()) |entry| {

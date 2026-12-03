@@ -213,8 +213,7 @@ pub const Analyzer = struct {
                 selected: ?Declaration,
                 registered: bool = false,
             };
-            var checked_fallback = std.heap.stackFallback(8192, self.allocator);
-            var checked = std.StringHashMap(CandidateState).init(checked_fallback.get());
+            var checked = std.StringHashMap(CandidateState).init(self.allocator);
             defer checked.deinit();
             for (self.imported_candidates) |symbol| {
                 const entry = try checked.getOrPut(symbol.name);

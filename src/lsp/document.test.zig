@@ -1883,38 +1883,41 @@ test "evictExceptPrefix keeps loaded documents when prefix canonicalization fail
     _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
     _ = try store.openOrUpdate("outside.sx", "b :: 2;", 1);
 
-    const oversize = try std.testing.allocator.alloc(u8, 4 * std.Io.Dir.max_path_bytes + 64);
-    defer std.testing.allocator.free(oversize);
-    @memset(oversize, 'a');
-
     failing.fail_index = failing.alloc_index;
-    store.evictExceptPrefix(oversize);
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(failing.has_induced_failure);
     try std.testing.expect(store.get("keep/a.sx") != null);
     try std.testing.expect(store.get("outside.sx") != null);
 }
 
 test "evictExceptPrefix keeps a document when its prefix check runs out of memory" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+    var probe = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const probe_canon = try sx.imports.canonicalizePath(probe.allocator(), "keep");
+    probe.allocator().free(probe_canon);
+    const prefix_allocs = probe.alloc_index;
 
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, failing.allocator());
-    defer store.deinit();
+    var saw_partial_eviction = false;
+    var fail_offset = prefix_allocs;
+    while (true) : (fail_offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, failing.allocator());
+        defer store.deinit();
 
-    const oversize = try alloc.alloc(u8, 4 * std.Io.Dir.max_path_bytes + 64);
-    @memset(oversize, 'a');
+        _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+        _ = try store.openOrUpdate("outside_a.sx", "b :: 2;", 1);
+        _ = try store.openOrUpdate("outside_b.sx", "c :: 3;", 1);
 
-    _ = try store.openOrUpdate(oversize, "a :: 1;", 1);
-    _ = try store.openOrUpdate("keep/a.sx", "b :: 2;", 1);
-    _ = try store.openOrUpdate("outside.sx", "c :: 3;", 1);
-
-    failing.fail_index = failing.alloc_index;
-    store.evictExceptPrefix("keep");
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expect(store.get(oversize) != null);
-    try std.testing.expect(store.get("keep/a.sx") != null);
-    try std.testing.expect(store.get("outside.sx") == null);
+        failing.fail_index = failing.alloc_index + fail_offset;
+        store.evictExceptPrefix("keep");
+        try std.testing.expect(store.get("keep/a.sx") != null);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(@as(u32, 1), store.by_path.count());
+            break;
+        }
+        try std.testing.expect(store.by_path.count() >= 2);
+        if (store.by_path.count() == 2) saw_partial_eviction = true;
+    }
+    try std.testing.expect(saw_partial_eviction);
 }
 
 test "evicting a C-importing module leaves its namespace target path intact for importers" {
