@@ -39,6 +39,8 @@ pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHa
 
     key = Wyhash.hash(key, "\x01triple");
     if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));
+    key = Wyhash.hash(key, "\x01sox");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.sox));
     key = Wyhash.hash(key, "\x01cpu");
     key = Wyhash.hash(key, std.mem.span(target_config.getCpu()));
     key = Wyhash.hash(key, "\x01features");
@@ -78,6 +80,9 @@ pub const JniClassEmission = struct {
 pub const TargetConfig = struct {
     /// Target triple (e.g. "aarch64-apple-darwin"). Null = host default.
     triple: ?[*:0]const u8 = null,
+    /// The target is an EL0 program on sox. Its triple is the bare-metal
+    /// `<arch>-unknown-none-elf` of a `.none` target, which LLVM compiles for.
+    sox: bool = false,
     /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = no `--cpu`, which
     /// `getCpu` answers with the default CPU of the target. `--cpu native`
     /// becomes the host's name and features (`resolveCpu`).
@@ -264,6 +269,25 @@ pub const TargetConfig = struct {
     /// Check if target triple indicates Emscripten (contains "emscripten").
     pub fn isEmscripten(self: TargetConfig) bool {
         return self.tripleContains("emscripten");
+    }
+
+    /// True for a bare-metal target that is not sox: a triple that names no
+    /// hosted OS and has a `none` component (`aarch64-unknown-none-elf`,
+    /// `arm-none-eabi`). `aarch64-macos-none` is macOS.
+    pub fn isNone(self: TargetConfig) bool {
+        if (self.sox) return false;
+        if (self.isWasm() or self.isWindows() or self.isAndroid() or self.isLinux() or self.isIOS() or self.isMacOS()) return false;
+        var parts = std.mem.splitScalar(u8, self.effectiveTriple(), '-');
+        _ = parts.next();
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "none")) return true;
+        }
+        return false;
+    }
+
+    /// True for an EL0 program on sox.
+    pub fn isSox(self: TargetConfig) bool {
+        return self.sox;
     }
 
     /// How many pointer-sized words the target's C `va_list` occupies.
@@ -1280,6 +1304,13 @@ pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]c
     return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
 }
 
+/// Sets the target of `tc` from a `--target` value: a shorthand alias or a
+/// triple.
+pub fn setTarget(tc: *TargetConfig, allocator: std.mem.Allocator, raw: []const u8) !void {
+    tc.triple = (try expandTargetTriple(allocator, raw)).ptr;
+    tc.sox = std.mem.eql(u8, raw, "aarch64-sox") or std.mem.eql(u8, raw, "x86_64-sox");
+}
+
 /// Expand a `--target` shorthand alias into a null-terminated target triple,
 /// or return a copy of `raw` when it is already a triple.
 pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
@@ -1314,6 +1345,10 @@ pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]co
         "aarch64-linux-android21"
     else if (eql(u8, raw, "android-x86_64"))
         "x86_64-linux-android21"
+    else if (eql(u8, raw, "aarch64-none") or eql(u8, raw, "aarch64-sox"))
+        "aarch64-unknown-none-elf"
+    else if (eql(u8, raw, "x86_64-none") or eql(u8, raw, "x86_64-sox"))
+        "x86_64-unknown-none-elf"
     else
         raw;
     return allocator.dupeZ(u8, expanded);

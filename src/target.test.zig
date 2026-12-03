@@ -101,6 +101,27 @@ test "expandTargetTriple expands shorthands and passes full triples through" {
     try std.testing.expectEqualStrings("riscv64-linux-gnu", raw);
 }
 
+test "setTarget: a none and a sox shorthand give the bare-metal triple, and only sox is sox" {
+    const a = std.testing.allocator;
+
+    var none: TargetConfig = .{};
+    try target.setTarget(&none, a, "aarch64-none");
+    defer a.free(std.mem.span(none.triple.?));
+    try std.testing.expectEqualStrings("aarch64-unknown-none-elf", std.mem.span(none.triple.?));
+    try std.testing.expect(none.isNone() and !none.isSox());
+
+    var sox: TargetConfig = .{};
+    try target.setTarget(&sox, a, "x86_64-sox");
+    defer a.free(std.mem.span(sox.triple.?));
+    try std.testing.expectEqualStrings("x86_64-unknown-none-elf", std.mem.span(sox.triple.?));
+    try std.testing.expect(sox.isSox() and !sox.isNone());
+}
+
+test "isNone: the none ABI of a macOS triple is not bare metal" {
+    const mac: TargetConfig = .{ .triple = "aarch64-macos-none" };
+    try std.testing.expect(mac.isMacOS() and !mac.isNone());
+}
+
 test "resolveCpu: an explicit generic stays apart from no --cpu" {
     var generic: TargetConfig = .{ .cpu = "generic", .triple = "aarch64-apple-darwin" };
     try generic.resolveCpu(std.testing.allocator);
@@ -182,6 +203,15 @@ test "computeCacheKey: the resolved CPU and the features vary the key" {
     const linux_avx2 = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
     try std.testing.expectEqual(linux_default, linux_generic);
     try std.testing.expect(linux_default != linux_avx2);
+}
+
+test "computeCacheKey: a sox target and a none target of one triple vary the key" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const none = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-unknown-none-elf" }, 1);
+    const sox = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-unknown-none-elf", .sox = true }, 1);
+    try std.testing.expect(none != sox);
 }
 
 test "computeCacheKey: a field value does not stand for the next field" {

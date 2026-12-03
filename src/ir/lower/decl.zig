@@ -448,11 +448,12 @@ pub fn validateMainSignature(self: *Lowering) void {
     if (rt == .void or self.isIntEx(rt)) return;
     if (self.errorChannelOf(rt)) |chan| {
         if (rt == chan) {
-            // pure `-> !` / `-> !Named`. The emitted entry-point wrapper
-            // (emit_llvm `emitFailableMainRet`) calls `sx_trace_report_unhandled`
-            // on an escaping error, so the AOT path must auto-link the trace
-            // runtime even when the body emits no other push/clear.
-            self.needs_trace_runtime = true;
+            // pure `-> !` / `-> !Named`. On a hosted target the emitted
+            // entry-point wrapper (emit_llvm `emitFailableMainRet`) calls
+            // `sx_trace_report_unhandled` on an escaping error, so the AOT path
+            // must auto-link the trace runtime even when the body emits no
+            // other push/clear.
+            if (reportsUnhandledError(self)) self.needs_trace_runtime = true;
             return;
         }
         // `-> (T, !)` — value-carrying failable. Accepted only for a single
@@ -465,7 +466,7 @@ pub fn validateMainSignature(self: *Lowering) void {
         if (ti == .failable and self.module.types.failableValueSlotCount(ti.failable) == 1 and
             self.isIntEx(self.module.types.failableValueSlotType(ti.failable, 0)))
         {
-            self.needs_trace_runtime = true;
+            if (reportsUnhandledError(self)) self.needs_trace_runtime = true;
             return;
         }
         if (self.diagnostics) |diags| {
@@ -477,6 +478,13 @@ pub fn validateMainSignature(self: *Lowering) void {
     if (self.diagnostics) |diags| {
         diags.addFmt(.err, if (fd.return_type) |rtn| rtn.span else null, "main: return type must be void, an integer, or `!`; got '{s}'", .{self.formatTypeName(rt)});
     }
+}
+
+/// A failable `main` reports an escaping error through the trace runtime,
+/// except on a bare-metal target (`.none`, `.sox`), which has no such runtime.
+fn reportsUnhandledError(self: *Lowering) bool {
+    const tc = self.target_config orelse return true;
+    return !tc.isNone() and !tc.isSox();
 }
 
 /// The JVM calls `JNI_OnLoad(JavaVM*, void*) -> jint`, and the class binding
@@ -548,6 +556,10 @@ pub fn injectComptimeConstants(self: *Lowering) void {
         "ios"
     else if (tc.isMacOS())
         "macos"
+    else if (tc.isSox())
+        "sox"
+    else if (tc.isNone())
+        "none"
     else
         "unknown";
 

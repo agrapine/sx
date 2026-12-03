@@ -51,18 +51,22 @@ pub fn getTraceFids(self: *Lowering) struct { push: FuncId, clear: FuncId } {
 /// Error return-traces are emitted in debug-ish builds and skipped in
 /// release. `sx run` defaults to `-O0`
 /// (`.none`), the common dev path; `.default`/`.aggressive` are release.
-/// The opt level is the gate.
+/// The opt level is the gate. A bare-metal target (`.none`, `.sox`) has no
+/// trace runtime and records no trace at any opt level.
 pub fn tracesEnabled(self: *Lowering) bool {
     const tc = self.target_config orelse return true; // no target → treat as debug
+    if (tc.isNone() or tc.isSox()) return false;
     return tc.opt_level == .none or tc.opt_level == .less;
 }
 
-/// Emit a trace-buffer push of `frame` (an opaque u64) at a failure site.
-/// No-op when traces are disabled (release). `frame` is a placeholder; real
-/// return-address PCs require DWARF.
-pub fn emitTracePush(self: *Lowering, frame: Ref) void {
+/// Emit a trace-buffer push of the failure site's frame (an opaque u64,
+/// `placeholderTraceFrame`). No-op when traces are disabled (release, bare
+/// metal), which then emits no frame either. Real return-address PCs require
+/// DWARF.
+pub fn emitTracePush(self: *Lowering) void {
     if (!self.tracesEnabled()) return;
     const fids = self.getTraceFids();
+    const frame = self.placeholderTraceFrame();
     const coerced = self.coerceToType(frame, self.builder.getRefType(frame), .u64);
     const args = self.alloc.dupe(Ref, &.{coerced}) catch return;
     _ = self.builder.emit(.{ .call = .{ .callee = fids.push, .args = args } }, .void);
@@ -969,7 +973,7 @@ pub fn lowerRaise(self: *Lowering, rs: *const ast.RaiseExpr, span: ast.Span) voi
 
     // (3) Push a trace frame: `raise` always escapes the function.
     //     Before cleanup, so the frame records the raise site itself.
-    self.emitTracePush(self.placeholderTraceFrame());
+    self.emitTracePush();
 
     // (4) Take the failure exit. Step (2)'s subset rule owns the set
     //     relationship here, so the tag move into the channel bypasses the
@@ -1553,7 +1557,7 @@ pub fn lowerTry(self: *Lowering, operand_in: *const Node, span: ast.Span) Ref {
     // carrying this tag (pure caller → `ret(tag)`; value-carrying →
     // `ret {undef…, tag}`).
     self.builder.switchToBlock(prop_bb);
-    self.emitTracePush(self.placeholderTraceFrame());
+    self.emitTracePush();
     emitErrorExit(self, exit, err_val);
 
     // Success: a value-carrying callee yields its value part (the lone

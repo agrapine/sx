@@ -6333,11 +6333,11 @@ is an ordinary type reference to that declaration.
 
 | Field | Type | Value |
 |-------|------|-------|
-| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.unknown` |
+| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.unknown` |
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
-| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
+| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`, on a target other than `.none` and `.sox`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 | `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
@@ -6975,8 +6975,14 @@ The `--target` flag accepts shorthand aliases for common targets:
 | `linux`, `linux-x86` | `x86_64-unknown-linux-gnu` |
 | `linux-arm` | `aarch64-unknown-linux-gnu` |
 | `windows` | `x86_64-windows-msvc` |
+| `aarch64-none`, `aarch64-sox` | `aarch64-unknown-none-elf` |
+| `x86_64-none`, `x86_64-sox` | `x86_64-unknown-none-elf` |
 
 Full triples are also accepted and passed through as-is.
+
+A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
+target is an EL0 program on sox (`@host.os == .sox`). The two have the same
+LLVM triple, and neither has the error-trace runtime.
 
 ---
 
@@ -7205,6 +7211,7 @@ main :: () {
 The exit code is `0` for void / `-> !` success, the integer return
 truncated to `u8` otherwise. An error that escapes a failable `main`
 prints the unhandled-error header + return trace to stderr and exits `1`.
+On a `.none` or `.sox` target, `main` returns `1` and prints nothing.
 See [§12 Error Handling](#12-error-handling).
 
 ---
@@ -7753,8 +7760,8 @@ trace** — the chain of `raise` / `try` sites the error passed through.
   identical across OS/target, works under the JIT and a signed iOS `.app`). A
   comptime frame is `(func_id, ir_offset)` resolved via the interpreter's
   in-memory IR/source tables.
-- **Mode.** On by default in debug; release no-ops the push points.
-  **Comptime (`@run`) is always traced.**
+- **Mode.** Recorded where `@host.errorTraces` is true; elsewhere the push
+  points are no-ops. **Comptime (`@run`) is always traced.**
 - **Formatting** lives in `library/modules/std/trace.sx` (`trace.printCurrent()`),
   rendering `func at file:line:col` per frame plus the source line and a `^`
   caret. DWARF line-info is emitted (debug, strippable) so `lldb` / `gdb`
