@@ -119,8 +119,8 @@ once each returned.
   SENDMSG_ZC): the connection keeps the bytes until the kernel gives them
   back. A connection whose zero-copy send the kernel copied (a send to a local
   socket) or could not pin (the memlock limit of the process) sends with
-  copies from then on, and a shard whose socket refused one (a Unix socket)
-  sends each response with copies.
+  copies from then on. A shard whose socket or kernel refused one (a Unix
+  socket, or SENDMSG_ZC before Linux 6.1) sends each response with copies.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected

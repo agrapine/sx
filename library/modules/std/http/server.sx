@@ -500,7 +500,7 @@ private ConnExt :: struct {
     // ends, where the body is in it.
     vecBody: string = "";
     vecArena: ?*ReqArena = null;
-    // The two slices and the message of a ring send of `vecBody`.
+    // The two slices and the message of a send of `vecBody`.
     vecIov: [2]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
 }
@@ -810,7 +810,7 @@ private ReqArena :: struct {
 
     // True where `s` starts in a chunk of the arena.
     holds :: (self: *ReqArena, s: string) -> bool {
-        it := self.arena.head.value;
+        it := self.arena.head.load(.acquire);
         while chunk := it {
             vb : *void = chunk;
             lo : [*]u8 = vb.([*]u8);
@@ -2414,7 +2414,7 @@ WorkerServer :: struct {
                         // one where the view ends with bytes left, and a
                         // view is no buffer of the pool size.
                         if c.readBuf == null and (c.state == CONN_READING or c.state == CONN_KEEPALIVE) and !c.has(.readPaused)
-                            and c.inlineFiber == null and !c.has(.fiberOn) and self.readPoolSize > br.size and br.size >= 8 {
+                            and c.inlineFiber == null and !c.has(.fiberOn) and self.readPoolSize > br.size {
                             if self.ringSpare == null {
                                 self.ringAlloc = br.allocator;
                                 nb := br.allocator.allocBytes(br.size);
@@ -2586,10 +2586,9 @@ WorkerServer :: struct {
         return true;
     }
 
-    // Queues the unsent bytes of the response of `slot` as one ring send.
-    // The buffer stays as it is until the completion.
-    sendRing :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = self.slotAt(slot);
+    // Queues the unsent bytes of the response of `slot` (`c`) as one ring
+    // send. The buffer stays as it is until the completion.
+    sendRing :: (self: *WorkerServer, slot: i64, c: *Conn) {
         if c.has(.vecOut) or c.outLen - c.outSent >= ZC_MIN {
             self.sendRingLarge(slot);
             return;
@@ -2605,6 +2604,8 @@ WorkerServer :: struct {
                 self.connClose(slot);
                 return;
             }
+            // The ring send takes the place of a write watch.
+            c.off(.writeArmed);
             c.on(.writeInFlight);
         }
     }
@@ -2624,16 +2625,25 @@ WorkerServer :: struct {
             if c.has(.vecOut) and c.outSent < c.outLen {
                 x := c.ext?!;
                 x.vecIov[0] = .{ base = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
-                x.vecIov[1] = .{ base = x.vecBody.ptr, len = x.vecBody.len };
+                bodyLen := if x.vecBody.len > evm.evented.RING_LEN_MAX then evm.evented.RING_LEN_MAX else x.vecBody.len;
+                x.vecIov[1] = .{ base = x.vecBody.ptr, len = bodyLen };
                 x.vecMsg = sysio.msgOf(*x.vecIov[0], 2);
                 zc := x.vecBody.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff);
-                if zc { c.wop.handler = onConnSentZc; }
-                if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, zc) {
+                if zc {
+                    c.wop.handler = onConnSentZc;
+                    if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, true) {
+                        self.zcRefused = true;
+                        c.wop.handler = onConnSentLarge;
+                        zc = false;
+                    }
+                }
+                if !zc and !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false) {
                     self.emit(EventKind.WRITE_FAULT, slot, 0);
                     self.connClose(slot);
                     return;
                 }
                 c.put(.zcSend, zc);
+                c.off(.writeArmed);
                 c.on(.writeInFlight);
                 return;
             }
@@ -2642,6 +2652,7 @@ WorkerServer :: struct {
                 c.wop.handler = onConnSentZc;
                 if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop) {
                     c.on(.zcSend);
+                    c.off(.writeArmed);
                     c.on(.writeInFlight);
                     return;
                 }
@@ -2653,6 +2664,7 @@ WorkerServer :: struct {
                 self.connClose(slot);
                 return;
             }
+            c.off(.writeArmed);
             c.on(.writeInFlight);
         }
     }
@@ -2699,8 +2711,22 @@ WorkerServer :: struct {
         }
         countAdd(*self.stBytesOut, res.(i64));
         WorkerServer.sentBytes(c, res.(i64));
-        self.writeMore(slot, false);
+        self.largeSent(slot, c);
         self.redriveAll();
+    }
+
+    // The last completion of a ring send of `sendRingLarge` for `slot` (`c`)
+    // came. The rest of a `vecOut` response goes as the next ring send, and
+    // a `vecOut` body sent whole goes back.
+    largeSent :: (self: *WorkerServer, slot: i64, c: *Conn) {
+        if c.has(.vecOut) {
+            if c.outSent < c.outLen or c.ext?!.vecBody.len > 0 {
+                self.sendRingLarge(slot);
+                return;
+            }
+            self.vecEnd(c);
+        }
+        self.writeMore(slot, false);
     }
 
     // Counts `n` bytes of the response of `c` as sent: the head bytes of
@@ -2718,11 +2744,6 @@ WorkerServer :: struct {
         c.outSent = c.outLen;
         x := c.ext?!;
         x.vecBody = string{ ptr = *x.vecBody.ptr[n - head], len = x.vecBody.len - (n - head) };
-    }
-
-    // True where body bytes of the response of `c` wait for a send.
-    vecLeft :: (c: *Conn) -> bool {
-        return c.has(.vecOut) and c.ext?!.vecBody.len > 0;
     }
 
     // The send of the response of `conn` ended: the memory of its body
@@ -2788,7 +2809,7 @@ WorkerServer :: struct {
                 self.sendLater(slot);
                 return;
             }
-            self.writeMore(slot, false);
+            self.largeSent(slot, c);
             self.redriveAll();
         }
     }
@@ -3600,6 +3621,10 @@ WorkerServer :: struct {
                 c.wbufCap = 0;
             }
             if x := c.ext {
+                if ra := x.vecArena {
+                    ra.free();
+                    x.vecArena = null;
+                }
                 oa.deallocBytes(x);
                 c.ext = null;
             }
@@ -4573,7 +4598,6 @@ WorkerServer :: struct {
             c.off(.tlsWrWantRead);
             raise socket.Error.Closed;                      // Closed / Fatal → drop
         }
-        if c.has(.vecOut) { return WorkerServer.vecWrite(c, buf, len); }
         nq, we := socket.writeNb(c.fd, buf, len);
         if we == .WouldBlock { raise socket.Error.WouldBlock; }
         if we { raise socket.Error.Closed; }                // Closed / Fault → drop
@@ -4581,19 +4605,19 @@ WorkerServer :: struct {
     }
 
     // One write of the `len` head bytes at `buf` and the bytes of `vecBody`
-    // of `c`.
+    // of `c`, through `ConnExt.vecMsg`.
     vecWrite :: (c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         x := c.ext?!;
-        iov : [2]sysio.IoVec = ---;
         n : i32 = 1;
         if len > 0 {
-            iov[0] = .{ base = buf, len = len };
-            iov[1] = .{ base = x.vecBody.ptr, len = x.vecBody.len };
+            x.vecIov[0] = .{ base = buf, len = len };
+            x.vecIov[1] = .{ base = x.vecBody.ptr, len = x.vecBody.len };
             n = 2;
         } else {
-            iov[0] = .{ base = x.vecBody.ptr, len = x.vecBody.len };
+            x.vecIov[0] = .{ base = x.vecBody.ptr, len = x.vecBody.len };
         }
-        nq, we := socket.writeVecNb(c.fd, *iov[0], n);
+        x.vecMsg = sysio.msgOf(*x.vecIov[0], n);
+        nq, we := socket.writeMsgNb(c.fd, *x.vecMsg);
         if we == .WouldBlock { raise socket.Error.WouldBlock; }
         if we { raise socket.Error.Closed; }
         return nq;
@@ -5138,11 +5162,7 @@ WorkerServer :: struct {
                     encoding := prepareContentEncoding(req, *resp,
                         self.srv.cfg.compressResponses, self.srv.cfg.compressMinSize,
                         self.srv.cfg.compressLevel, context.allocator);
-                    // A body of `VEC_MIN` bytes or more goes from its own
-                    // memory.
-                    if resp.body.len < VEC_MIN or isHead or resp.streamed or resp.status == 204 or resp.status == 304 or !self.serializeVec(slot, *resp, kp, encoding) {
-                        self.serializeResponse(slot, *resp, kp, isHead, encoding);
-                    }
+                    self.serializeResponse(slot, *resp, kp, isHead, encoding);
                 }
             }
         }
@@ -5162,11 +5182,7 @@ WorkerServer :: struct {
             }
             self.dropHeld(Switch{ upgrade = up, arena = .reactor(ra) });
             live = live and conn.gen == gen;
-        } else if live and conn.has(.vecOut) and ra.holds(conn.ext?!.vecBody) {
-            // The send reads the body from the memory of `ra` until it ends.
-            if !detached { self.hotArena = null; }
-            conn.ext?!.vecArena = ra;
-        } else {
+        } else if !(live and conn.has(.vecOut) and self.pinVecArena(conn, ra, detached)) {
             self.giveArena(ra, detached);
         }
         // The slot of a detached handler stays draining until here: a
@@ -5449,6 +5465,8 @@ WorkerServer :: struct {
     // the inline paths serialize into the slot's persistent wbuf
     // (outOwned = false) — zero per-response allocations on the fast path.
     serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding) {
+        // A body of `VEC_MIN` bytes or more goes from its own memory.
+        if resp.body.len >= VEC_MIN and !headOnly and self.stageVec(slot, resp, keep) { return; }
         conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
         if resp.streamed and resp.producer != null and !headOnly and !noBody {
@@ -5493,20 +5511,40 @@ WorkerServer :: struct {
         conn.off(.streaming);
     }
 
-    // Stages the head of `resp`, whose body of `VEC_MIN` bytes or more goes
-    // to the socket from its own memory (`vecOut`): the head of a HEAD
-    // response has the length of the body. False where the body views the
-    // read buffer or the allocator has no memory for the sidecar:
-    // `serializeResponse` copies the body then.
-    serializeVec :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, encoding: Encoding) -> bool {
+    // The send of the `vecOut` body of `conn` reads it from the memory of
+    // the request arena `ra` until it ends: `ra` goes back at `vecEnd`.
+    // False where the body is not in `ra`.
+    pinVecArena :: (self: *WorkerServer, conn: *Conn, ra: *ReqArena, detached: bool) -> bool {
+        if !ra.holds(conn.ext?!.vecBody) { return false; }
+        if !detached { self.hotArena = null; }
+        conn.ext?!.vecArena = ra;
+        return true;
+    }
+
+    // Stages the head of `resp` after the bytes that wait in the write
+    // buffer of `slot`: its body goes to the socket from its own memory
+    // (`vecOut`). False where the connection runs TLS, the response streams
+    // or has no body, the body views the read buffer, or the allocator has
+    // no memory for the sidecar: the body is copied then.
+    stageVec :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool) -> bool {
         conn: *Conn = self.slotAt(slot);
-        if conn.has(.tls) or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
+        if conn.has(.tls) or resp.streamed or resp.status == 204 or resp.status == 304 or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
         x := self.ensureExt(conn) ?? { return false; };
+        date := self.dateNow();
         base := conn.waitingOut();
-        self.serializeResponse(slot, resp, keep, true, encoding);
+        hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, false);
         // No memory for the head: the responses before it go out, and the
         // connection closes.
-        if conn.outLen == base { return true; }
+        if !self.ensureWbuf(conn, base + hl, base) {
+            WorkerServer.noWbuf(conn, base);
+            return true;
+        }
+        conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, false, *conn.wbuf[base]);
+        conn.outBuf = conn.wbuf;
+        if base == 0 { conn.outSent = 0; }
+        conn.off(.outOwned);
+        conn.put(.closeAfter, !keep);
+        conn.off(.streaming);
         x.vecBody = resp.body;
         conn.on(.vecOut);
         return true;
@@ -5628,12 +5666,17 @@ WorkerServer :: struct {
             return;
         }
         while true {
-            // A write watch in flight holds `wop`: the write goes through it.
-            if c.has(.recvRing) and (c.outSent < c.outLen or WorkerServer.vecLeft(c)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
-                self.sendRing(slot);
+            // A write watch in flight holds `wop`: the write goes
+            // through it.
+            if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
+                self.sendRing(slot, c);
                 return;
             }
-            while c.outSent < c.outLen or WorkerServer.vecLeft(c) {
+            if c.has(.vecOut) {
+                if !self.writeVec(slot, c) { return; }
+                break;
+            }
+            while c.outSent < c.outLen {
                 nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
                 if we == .WouldBlock {
                     // a TLS write that wants READABILITY must not arm
@@ -5658,7 +5701,7 @@ WorkerServer :: struct {
                     return;
                 }
                 countAdd(*self.stBytesOut, nq);
-                WorkerServer.sentBytes(c, nq);
+                c.outSent += nq;
             }
             // current buffer fully sent. If streaming and not yet terminated,
             // refill with the next chunk and keep draining (bounded memory).
@@ -5689,7 +5732,6 @@ WorkerServer :: struct {
         }
         // fully sent (and, if streamed, the zero chunk is out)
         c.off(.outDrain);
-        if c.has(.vecOut) { self.vecEnd(c); }
         if c.has(.streaming) {
             x := c.ext?!;
             x.producer = null;
@@ -5746,6 +5788,40 @@ WorkerServer :: struct {
             if !c.has(.writeInFlight) { self.idleWbuf(c); }
         }
         if c.gen == gen { self.redriveIfPending(slot, c); }
+    }
+
+    // Writes the response of `slot` (`c`) whose body goes from its own
+    // memory (`vecOut`) to the socket. True where the response is sent
+    // whole: its body memory goes back. False where a write watch waits, or
+    // where the connection closed.
+    writeVec :: (self: *WorkerServer, slot: i64, c: *Conn) -> bool {
+        x := c.ext?!;
+        while c.outSent < c.outLen or x.vecBody.len > 0 {
+            nq, we := WorkerServer.vecWrite(c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            if we == .WouldBlock {
+                if !c.has(.writeArmed) {
+                    awe := false;
+                    self.writeOn(slot) catch { awe = true; };
+                    if awe {
+                        self.emit(EventKind.WRITE_FAULT, slot, 0);
+                        self.connClose(slot);
+                        return false;
+                    }
+                    c.on(.writeArmed);
+                }
+                c.state = CONN_WRITING;
+                return false;
+            }
+            if we {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+                return false;
+            }
+            countAdd(*self.stBytesOut, nq);
+            WorkerServer.sentBytes(c, nq);
+        }
+        self.vecEnd(c);
+        return true;
     }
 
     // Give a drained 101's connection to its Upgrade.take. Bytes the client
