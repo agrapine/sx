@@ -308,19 +308,26 @@ pub const Evaluation = struct {
         return e.vm.reached_recovery;
     }
 
+    fn activeTraceRing(self: *const Evaluation) *const SxTraceRing {
+        if (self.active_trace_ring) |ring| return @ptrCast(@alignCast(ring));
+        return &self.trace_ring;
+    }
+
     pub fn traceLen(e: *const Evaluation) u32 {
-        return e.trace_ring.count;
+        return @min(e.activeTraceRing().count, sx_trace_cap);
     }
 
     pub fn traceTruncated(e: *const Evaluation) bool {
-        return e.trace_ring.truncated != 0;
+        return e.activeTraceRing().truncated != 0;
     }
 
     /// Frame `idx` in oldest-to-newest order over surviving frames, or null when out of range.
     pub fn traceFrameAt(e: *const Evaluation, idx: u32) ?u64 {
-        if (idx >= e.trace_ring.count) return null;
-        const base: u32 = if (e.trace_ring.count == sx_trace_cap) e.trace_ring.head else 0;
-        return e.trace_ring.frames[(base + idx) % sx_trace_cap];
+        const ring = e.activeTraceRing();
+        const count = @min(ring.count, sx_trace_cap);
+        if (idx >= count) return null;
+        const base: u32 = if (count == sx_trace_cap) ring.head % sx_trace_cap else 0;
+        return ring.frames[(base + idx) % sx_trace_cap];
     }
 
     /// Hand the awaited fact's answer to the parked evaluation and run it on.
@@ -342,6 +349,7 @@ pub const Evaluation = struct {
     }
 
     fn launch(e: *Evaluation, extra: []const Reg) void {
+        e.vm.own_trace_ring = &e.trace_ring;
         e.active_trace_ring = &e.trace_ring;
         {
             const prev_trace = sx_trace_swap(e.active_trace_ring);
@@ -644,6 +652,8 @@ pub const Vm = struct {
     /// When set (comptime `@test` runs), intercepts `write(1|2, ...)` into this
     /// buffer and turns `exit`/`abort` into a clean VM failure.
     capture_output: ?*std.ArrayList(u8) = null,
+    /// Owning evaluation's default return-trace ring, restored by `sx_trace_swap(null)`.
+    own_trace_ring: ?*SxTraceRing = null,
     /// Current call-recursion depth, guarded against host stack overflow on deep /
     /// infinite comptime recursion.
     depth: u32 = 0,
@@ -2607,8 +2617,13 @@ pub const Vm = struct {
         }
         if (std.mem.eql(u8, name, "sx_trace_swap")) {
             const addr = if (args.len >= 1) frame.get(args[0].index()) else null_addr;
-            if (addr != null_addr) try self.touch(addr, @sizeOf(SxTraceRing), .write);
-            const ring: ?*anyopaque = if (addr == null_addr) null else @ptrFromInt(@as(usize, @intCast(addr)));
+            const ring: *SxTraceRing = if (addr == null_addr)
+                self.own_trace_ring orelse return self.failMsg("comptime sx_trace_swap: no active evaluation trace ring")
+            else blk: {
+                if (addr % @alignOf(SxTraceRing) != 0) return self.failMsg("comptime sx_trace_swap: ring pointer is misaligned");
+                try self.touch(addr, @sizeOf(SxTraceRing), .write);
+                break :blk @ptrFromInt(@as(usize, @intCast(addr)));
+            };
             const prev = sx_trace_swap(ring);
             return if (prev) |p| @intCast(@intFromPtr(p)) else null_addr;
         }

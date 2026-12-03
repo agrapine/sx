@@ -1853,6 +1853,28 @@ test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefi
     try std.testing.expectEqual(@as(u32, 0), store.by_path.count());
 }
 
+test "evictExceptPrefix is a no-op on an empty prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const abs_outside = try std.fs.path.join(alloc, &.{ parent, "evict-empty-outside", "x.sx" });
+    _ = try store.openOrUpdate("local.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate("../outside.sx", "b :: 2;", 1);
+    _ = try store.openOrUpdate(abs_outside, "c :: 3;", 1);
+
+    store.evictExceptPrefix("");
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("../outside.sx") != null);
+    try std.testing.expect(store.get(abs_outside) != null);
+    try std.testing.expectEqual(@as(u32, 3), store.by_path.count());
+}
+
 test "evictExceptPrefix keeps loaded documents when prefix canonicalization fails" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, failing.allocator());
@@ -1869,6 +1891,30 @@ test "evictExceptPrefix keeps loaded documents when prefix canonicalization fail
     store.evictExceptPrefix(oversize);
     try std.testing.expect(store.get("keep/a.sx") != null);
     try std.testing.expect(store.get("outside.sx") != null);
+}
+
+test "evictExceptPrefix keeps a document when its prefix check runs out of memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, failing.allocator());
+    defer store.deinit();
+
+    const oversize = try alloc.alloc(u8, 4 * std.Io.Dir.max_path_bytes + 64);
+    @memset(oversize, 'a');
+
+    _ = try store.openOrUpdate(oversize, "a :: 1;", 1);
+    _ = try store.openOrUpdate("keep/a.sx", "b :: 2;", 1);
+    _ = try store.openOrUpdate("outside.sx", "c :: 3;", 1);
+
+    failing.fail_index = failing.alloc_index;
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(store.get(oversize) != null);
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get("outside.sx") == null);
 }
 
 test "evicting a C-importing module leaves its namespace target path intact for importers" {

@@ -1183,6 +1183,10 @@ fn claimDecl(self: *Lowering, decl: *const Node) bool {
 
 /// Pass 1: Scan declarations — register ASTs and extern stubs, but don't lower bodies.
 pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
+    scanDeclsIn(self, all_decls, &.{});
+}
+
+fn scanDeclsIn(self: *Lowering, all_decls: []const *const Node, outer_unclaimed: []const *const Node) void {
     const scoped = ast.scopeDeclarations(self.alloc, all_decls) catch @panic("out of memory");
     defer self.alloc.free(scoped);
     const decls = freshDecls(self, scoped);
@@ -1293,18 +1297,52 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
 
                 var reachable = std.StringHashMap(void).init(self.alloc);
                 defer reachable.deinit();
-                const is_cyclic = self.in_cyclic_namespace or
-                    inspectNamespaceReachability(self, ns.target_module_path, owner_src, &reachable);
-                if (!is_cyclic) {
-                    flushReadyDependencies(self, &local_decls, decls[idx + 1 ..], &reachable);
+                const is_cyclic = inspectNamespaceReachability(self, ns.target_module_path, owner_src, &reachable);
+                const remaining = decls[idx + 1 ..];
+                const waits_on_remaining = namespaceWaitsOnRemaining(
+                    self,
+                    ns.decls,
+                    local_decls.items,
+                    remaining,
+                    outer_unclaimed,
+                    &reachable,
+                );
+                if (!waits_on_remaining) {
+                    flushReadyDependencies(self, &local_decls, remaining, outer_unclaimed, &reachable);
                 }
 
+                // Sources with unfinished declarations in this frame stay active
+                // across the recursive scan so nested namespaces cannot finish first.
+                var held_sources: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer {
+                    for (held_sources.items) |src| leaveActiveScanSource(self, src);
+                    held_sources.deinit(self.alloc);
+                }
+                if (local_decls.items.len > 0) {
+                    var seen_held = std.StringHashMap(void).init(self.alloc);
+                    defer seen_held.deinit();
+                    for (local_decls.items) |local_decl| {
+                        const src = canonicalScanSource(self, local_decl.source_file) orelse continue;
+                        if (self.active_scan_sources.contains(src)) continue;
+                        const gop = seen_held.getOrPut(src) catch @panic("out of memory");
+                        if (!gop.found_existing) {
+                            enterActiveScanSource(self, src);
+                            held_sources.append(self.alloc, src) catch @panic("out of memory");
+                        }
+                    }
+                }
+
+                var next_unclaimed: std.ArrayListUnmanaged(*const Node) = .empty;
+                defer next_unclaimed.deinit(self.alloc);
+                appendUnclaimedNodes(self, &next_unclaimed, outer_unclaimed);
+                appendUnclaimedNodes(self, &next_unclaimed, remaining);
+
                 const prev_cyclic = self.in_cyclic_namespace;
-                self.in_cyclic_namespace = is_cyclic;
+                self.in_cyclic_namespace = is_cyclic or waits_on_remaining;
                 defer self.in_cyclic_namespace = prev_cyclic;
                 self.namespace_scan_depth += 1;
                 defer self.namespace_scan_depth -= 1;
-                self.scanDecls(ns.decls);
+                scanDeclsIn(self, ns.decls, next_unclaimed.items);
             }
             continue;
         }
@@ -1429,7 +1467,9 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         }
                     }
                 }
-                if (!self.in_cyclic_namespace) {
+                if (self.program_index.forRef(.type_alias, .{ .const_decl = &decl.data.const_decl }) == null and
+                    (!self.in_cyclic_namespace or callOrParamTypeAliasReady(self, decl)))
+                {
                     registerCallOrParamTypeAlias(self, decl);
                 }
                 // comptime_expr handled in Pass 2
@@ -1522,6 +1562,9 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         defer self.alloc.free(deferred);
         self.deferred_namespace_decls.items.len = deferred_base;
         for (deferred) |decl| {
+            if (decl.data == .const_decl and
+                self.program_index.forRef(.type_alias, .{ .const_decl = &decl.data.const_decl }) != null)
+                continue;
             self.setDeclarationContext(decl);
             registerCallOrParamTypeAlias(self, decl);
         }
@@ -1574,24 +1617,23 @@ fn leaveActiveScanSource(self: *Lowering, src: []const u8) void {
     }
 }
 
-/// True when `target_module_path` reaches an active enclosing scan source
-/// through `import_graph` or `flat_import_graph`. When false, `reachable`
-/// holds every canonical module path reachable from `target_module_path`.
-fn inspectNamespaceReachability(
+/// Populate `reachable` with canonical module paths reachable from `start`
+/// through `import_graph` and `flat_import_graph` without expanding past
+/// active scan sources. True when an edge reaches an active source.
+fn collectReachableModules(
     self: *Lowering,
-    target_module_path: []const u8,
+    start: []const u8,
     owner_src: ?[]const u8,
     reachable: *std.StringHashMap(void),
 ) bool {
-    if (self.active_scan_sources.count() == 0) return false;
     const import_graph = self.program_index.import_graph;
     const flat_graph = self.program_index.flat_import_graph;
-    if (import_graph == null and flat_graph == null) return false;
-    const start = canonicalScanSource(self, target_module_path) orelse return false;
     if (owner_src == null or !std.mem.eql(u8, start, owner_src.?)) {
         if (self.active_scan_sources.contains(start)) return true;
     }
     reachable.put(start, {}) catch @panic("out of memory");
+    if (import_graph == null and flat_graph == null) return false;
+    var is_cyclic = false;
     var queue: std.ArrayListUnmanaged([]const u8) = .empty;
     defer queue.deinit(self.alloc);
     queue.append(self.alloc, start) catch @panic("out of memory");
@@ -1605,33 +1647,174 @@ fn inspectNamespaceReachability(
             var it = edges.keyIterator();
             while (it.next()) |edge_ptr| {
                 const next = canonicalScanSource(self, edge_ptr.*) orelse continue;
-                if (self.active_scan_sources.contains(next)) return true;
+                if (self.active_scan_sources.contains(next)) {
+                    is_cyclic = true;
+                    continue;
+                }
                 const gop = reachable.getOrPut(next) catch @panic("out of memory");
                 if (!gop.found_existing) queue.append(self.alloc, next) catch @panic("out of memory");
             }
         }
     }
-    return false;
+    return is_cyclic;
 }
 
-fn hasUnclaimedDeclForSource(self: *Lowering, remaining: []const *const Node, target_src: []const u8) bool {
-    for (remaining) |decl| {
+/// True when `target_module_path` reaches an active enclosing scan source
+/// through `import_graph` or `flat_import_graph`. Populates `reachable` with
+/// every non-active canonical module path reachable from `target_module_path`.
+fn inspectNamespaceReachability(
+    self: *Lowering,
+    target_module_path: []const u8,
+    owner_src: ?[]const u8,
+    reachable: *std.StringHashMap(void),
+) bool {
+    const start = canonicalScanSource(self, target_module_path) orelse return false;
+    return collectReachableModules(self, start, owner_src, reachable);
+}
+
+fn appendUnclaimedNodes(
+    self: *Lowering,
+    out: *std.ArrayListUnmanaged(*const Node),
+    nodes: []const *const Node,
+) void {
+    for (nodes) |decl| {
         if (decl.data != .namespace_decl and self.scanned_decls.contains(decl)) continue;
+        out.append(self.alloc, decl) catch @panic("out of memory");
+    }
+}
+
+fn collectUnclaimedSources(
+    self: *Lowering,
+    remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
+) std.StringHashMap(void) {
+    var sources = std.StringHashMap(void).init(self.alloc);
+    for ([_][]const *const Node{ outer_unclaimed, remaining }) |list| {
+        for (list) |decl| {
+            if (decl.data != .namespace_decl and self.scanned_decls.contains(decl)) continue;
+            const src = canonicalScanSource(self, decl.source_file orelse self.main_file) orelse continue;
+            sources.put(src, {}) catch @panic("out of memory");
+        }
+    }
+    return sources;
+}
+
+fn collectDeferredSources(self: *Lowering) std.StringHashMap(void) {
+    var sources = std.StringHashMap(void).init(self.alloc);
+    for (self.deferred_namespace_decls.items) |decl| {
+        const src = canonicalScanSource(self, decl.source_file orelse self.main_file) orelse continue;
+        sources.put(src, {}) catch @panic("out of memory");
+    }
+    return sources;
+}
+
+fn collectNamespaceDeclNodes(
+    alloc: Allocator,
+    decls: []const *Node,
+    nodes: *std.AutoHashMap(*const Node, void),
+    visited: *ast.DeclLists,
+) void {
+    if (!visited.enter(decls)) return;
+    const scoped = ast.scopeDeclarations(alloc, decls) catch @panic("out of memory");
+    defer alloc.free(scoped);
+    for (scoped) |decl| {
+        nodes.put(decl, {}) catch @panic("out of memory");
+        if (decl.data == .namespace_decl) {
+            collectNamespaceDeclNodes(alloc, decl.data.namespace_decl.decls, nodes, visited);
+        }
+    }
+}
+
+fn sourceReadyToFlush(
+    self: *Lowering,
+    src: []const u8,
+    unclaimed_sources: *const std.StringHashMap(void),
+    deferred_sources: *const std.StringHashMap(void),
+) bool {
+    if (self.active_scan_sources.contains(src)) return false;
+    var deps = std.StringHashMap(void).init(self.alloc);
+    defer deps.deinit();
+    if (collectReachableModules(self, src, null, &deps)) return false;
+    var it = deps.keyIterator();
+    while (it.next()) |dep_ptr| {
+        const dep = dep_ptr.*;
+        if (unclaimed_sources.contains(dep) or deferred_sources.contains(dep)) return false;
+    }
+    return true;
+}
+
+/// True when `ns_decls` cannot finish ahead of `remaining` or `outer_unclaimed`
+/// because a reachable dependency still has unclaimed declarations outside
+/// `ns_decls`, already-deferred declarations, or unfinished declarations in
+/// `local_decls` that cannot flush yet.
+fn namespaceWaitsOnRemaining(
+    self: *Lowering,
+    ns_decls: []const *Node,
+    local_decls: []const *const Node,
+    remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
+    reachable: *const std.StringHashMap(void),
+) bool {
+    if (reachable.count() == 0) return false;
+    var deferred_sources = collectDeferredSources(self);
+    defer deferred_sources.deinit();
+    if (deferred_sources.count() > 0) {
+        var it = reachable.keyIterator();
+        while (it.next()) |mod_ptr| {
+            if (deferred_sources.contains(mod_ptr.*)) return true;
+        }
+    }
+
+    var ns_nodes: ?std.AutoHashMap(*const Node, void) = null;
+    defer if (ns_nodes) |*map| map.deinit();
+    for ([_][]const *const Node{ outer_unclaimed, remaining }) |list| {
+        for (list) |rem_decl| {
+            if (rem_decl.data != .namespace_decl and self.scanned_decls.contains(rem_decl)) continue;
+            const src = canonicalScanSource(self, rem_decl.source_file orelse self.main_file) orelse continue;
+            if (!reachable.contains(src)) continue;
+            if (ns_nodes == null) {
+                var map = std.AutoHashMap(*const Node, void).init(self.alloc);
+                var visited = ast.DeclLists.init(self.alloc);
+                defer visited.deinit();
+                collectNamespaceDeclNodes(self.alloc, ns_decls, &map, &visited);
+                ns_nodes = map;
+            }
+            if (!ns_nodes.?.contains(rem_decl)) return true;
+        }
+    }
+
+    if (local_decls.len == 0) return false;
+    var unclaimed_sources = collectUnclaimedSources(self, remaining, outer_unclaimed);
+    defer unclaimed_sources.deinit();
+    if (unclaimed_sources.count() == 0) return false;
+
+    var checked = std.StringHashMap(void).init(self.alloc);
+    defer checked.deinit();
+    for (local_decls) |decl| {
         const src = canonicalScanSource(self, decl.source_file) orelse continue;
-        if (std.mem.eql(u8, src, target_src)) return true;
+        if (!reachable.contains(src) or self.active_scan_sources.contains(src)) continue;
+        const gop = checked.getOrPut(src) catch @panic("out of memory");
+        if (gop.found_existing) continue;
+        if (!sourceReadyToFlush(self, src, &unclaimed_sources, &deferred_sources)) return true;
     }
     return false;
 }
 
 /// Finish already-claimed declarations from acyclic dependencies reachable by
-/// the upcoming namespace so it reads their constants and aliases on its pass.
+/// the upcoming namespace once neither they nor any transitive dependency still
+/// has unclaimed or deferred declarations.
 fn flushReadyDependencies(
     self: *Lowering,
     local_decls: *std.ArrayListUnmanaged(*const Node),
     remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
     reachable: *const std.StringHashMap(void),
 ) void {
     if (local_decls.items.len == 0 or reachable.count() == 0) return;
+    var unclaimed_sources = collectUnclaimedSources(self, remaining, outer_unclaimed);
+    defer unclaimed_sources.deinit();
+    var deferred_sources = collectDeferredSources(self);
+    defer deferred_sources.deinit();
     var flushable = std.StringHashMap(bool).init(self.alloc);
     defer flushable.deinit();
     var ready: std.ArrayListUnmanaged(*const Node) = .empty;
@@ -1643,7 +1826,7 @@ fn flushReadyDependencies(
             if (!reachable.contains(src) or self.active_scan_sources.contains(src)) break :blk false;
             const gop = flushable.getOrPut(src) catch @panic("out of memory");
             if (!gop.found_existing) {
-                gop.value_ptr.* = !hasUnclaimedDeclForSource(self, remaining, src);
+                gop.value_ptr.* = sourceReadyToFlush(self, src, &unclaimed_sources, &deferred_sources);
             }
             break :blk gop.value_ptr.*;
         };
@@ -1656,6 +1839,538 @@ fn flushReadyDependencies(
     }
     local_decls.items.len = keep;
     if (ready.items.len > 0) finishScannedDecls(self, ready.items);
+}
+
+fn isTemplateParamName(type_params: []const program_index_mod.TemplateParam, name: []const u8) bool {
+    for (type_params) |tp| {
+        if (std.mem.eql(u8, tp.name, name)) return true;
+    }
+    return false;
+}
+
+fn isFnParamName(fd: *const ast.FnDecl, name: []const u8) bool {
+    for (fd.type_params) |tp| {
+        if (std.mem.eql(u8, tp.name, name)) return true;
+    }
+    for (fd.params) |p| {
+        if (std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
+}
+
+fn exprUsesTemplateParam(node: *const Node, type_params: []const program_index_mod.TemplateParam) bool {
+    if (type_params.len == 0) return false;
+    return switch (node.data) {
+        .identifier => |id| isTemplateParamName(type_params, id.name),
+        .type_expr => |te| isTemplateParamName(type_params, te.name),
+        .binary_op => |b| exprUsesTemplateParam(b.lhs, type_params) or exprUsesTemplateParam(b.rhs, type_params),
+        .unary_op => |u| exprUsesTemplateParam(u.operand, type_params),
+        .field_access => |fa| exprUsesTemplateParam(fa.object, type_params),
+        .index_expr => |ie| exprUsesTemplateParam(ie.object, type_params) or exprUsesTemplateParam(ie.index, type_params),
+        .call => |cl| blk: {
+            if (exprUsesTemplateParam(cl.callee, type_params)) break :blk true;
+            for (cl.args) |arg| if (exprUsesTemplateParam(arg, type_params)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn qualifiedTypeLeafReady(self: *Lowering, path: []const u8, src: []const u8, raw: bool) bool {
+    return switch (self.qualifiedMemberVerdictFrom(path, src)) {
+        .selected => |sel| blk: {
+            const env = self.program_index.declaration(sel.author.id).environment orelse break :blk false;
+            break :blk switch (self.selectNominalLeaf(sel.member, env, raw)) {
+                .resolved => true,
+                .pending, .forward, .undeclared, .not_visible, .private_elsewhere, .not_a_type, .ambiguous => false,
+            };
+        },
+        .missing, .ambiguous, .not_qualified => false,
+    };
+}
+
+fn qualifiedOrBareTypeLeafReady(self: *Lowering, name: []const u8, src: []const u8, raw: bool) bool {
+    if (std.mem.indexOfScalar(u8, name, '.') != null) {
+        return qualifiedTypeLeafReady(self, name, src, raw);
+    }
+    return bareTypeLeafReady(self, name, src, raw);
+}
+
+fn followAliasedStructDeclPure(
+    self: *Lowering,
+    author: resolver_mod.RawAuthor,
+    depth: u8,
+) ?*const ast.StructDecl {
+    if (depth > 32) return null;
+    if (structDeclOfRaw(author.raw)) |sd| return sd;
+    if (author.raw != .const_decl) return null;
+    const cd = author.raw.const_decl;
+    const next: resolver_mod.RawAuthor = switch (cd.value.data) {
+        .identifier => |id| blk: {
+            const env = self.program_index.declaration(author.id).environment orelse return null;
+            var res = self.resolver();
+            const set = res.collectVisibleAuthors(id.name, env, .user_bare_flat);
+            defer if (set.flat.len > 0) self.alloc.free(set.flat);
+            break :blk set.own orelse (if (set.flat.len == 1) set.flat[0] else return null);
+        },
+        .field_access => blk: {
+            const path = self.qualifiedTypeName(cd.value) orelse return null;
+            defer self.alloc.free(path);
+            break :blk switch (self.qualifiedMemberVerdictFrom(path, author.source)) {
+                .selected => |sel| sel.author,
+                .missing, .ambiguous, .not_qualified => return null,
+            };
+        },
+        else => return null,
+    };
+    return followAliasedStructDeclPure(self, next, depth + 1);
+}
+
+fn registeredStructTemplateForHead(
+    self: *Lowering,
+    name: []const u8,
+    qualified_path: ?[]const u8,
+    is_qualified: bool,
+) ?program_index_mod.StructTemplate {
+    if (is_qualified) {
+        const path = qualified_path orelse return null;
+        const sel = switch (self.qualifiedMemberVerdict(path)) {
+            .selected => |s| s,
+            .missing, .ambiguous, .not_qualified => return null,
+        };
+        const sd = structDeclOfRaw(sel.author.raw) orelse return null;
+        if (!std.mem.eql(u8, sd.name, name) or sd.type_params.len == 0) return null;
+        return self.program_index.forRef(.struct_template, .{ .struct_decl = sd });
+    }
+    if (self.current_source_file) |from| {
+        if (self.program_index.decl_table != null and self.program_index.flat_import_graph != null) {
+            if (self.environmentForSource(from)) |env| {
+                var res_walk = self.resolver();
+                const set = res_walk.collectVisibleAuthors(name, env, .user_bare_flat);
+                defer if (set.flat.len > 0) self.alloc.free(set.flat);
+                const author = set.own orelse (if (set.flat.len == 1) set.flat[0] else null);
+                if (author) |a| {
+                    if (a.raw == .const_decl and
+                        (a.raw.const_decl.value.data == .identifier or a.raw.const_decl.value.data == .field_access))
+                    {
+                        const sd = followAliasedStructDeclPure(self, a, 0) orelse return null;
+                        if (sd.type_params.len == 0) return null;
+                        return self.program_index.forRef(.struct_template, .{ .struct_decl = sd });
+                    }
+                }
+            }
+        }
+    }
+    const tmpl = self.program_index.lookup(.struct_template, name) orelse return null;
+    switch (self.selectHeadType(name, false)) {
+        .proceed, .resolved => {},
+        .ambiguous, .not_visible, .not_a_type => return null,
+    }
+    if (self.bareVisibleStructDecl(name)) |v| {
+        return self.program_index.forRef(.struct_template, .{ .struct_decl = v.sd });
+    }
+    return tmpl;
+}
+
+fn valueParamArgReady(self: *Lowering, arg_node: *const Node, type_name: ?[]const u8) bool {
+    const tn_canon: ?[]const u8 = if (type_name) |tn| self.canonicalIntConstraintName(tn) else null;
+    if (tn_canon) |tn| {
+        if (std.mem.eql(u8, tn, "u32")) {
+            return program_index_mod.foldDimU32(arg_node, self, 0) == .ok;
+        }
+    }
+    const v = switch (program_index_mod.foldCount(arg_node, self)) {
+        .int => |iv| iv,
+        .non_integral, .not_const => return false,
+    };
+    if (tn_canon) |tn| {
+        if (program_index_mod.intTypeRange(tn)) |r| {
+            if (v < r.min or v > r.max) return false;
+        }
+    }
+    return std.math.cast(i64, v) != null;
+}
+
+fn typeConstructorArgsReady(
+    self: *Lowering,
+    head: []const u8,
+    args: []const *const Node,
+    source: ?[]const u8,
+    type_params: []const program_index_mod.TemplateParam,
+) bool {
+    if (args.len != contracts.constructor_arity) return false;
+    if (std.mem.eql(u8, head, contracts.vector_head)) {
+        const lane_ready = exprUsesTemplateParam(args[0], type_params) or
+            program_index_mod.foldDimU32(args[0], self, 1) == .ok;
+        return lane_ready and callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.array_head)) {
+        const len_ready = exprUsesTemplateParam(args[0], type_params) or
+            program_index_mod.foldDimU32(args[0], self, 0) == .ok;
+        return len_ready and callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.slice_head)) {
+        return callAliasTypeArgReady(self, args[0], source, type_params) and
+            callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.int_head)) {
+        const width_ready = exprUsesTemplateParam(args[0], type_params) or
+            switch (program_index_mod.foldDimU32(args[0], self, 1)) {
+                .ok => |n| n <= types.max_int_width,
+                else => false,
+            };
+        const sign_ready = args[1].data == .enum_literal and
+            (std.mem.eql(u8, args[1].data.enum_literal.name, "signed") or
+                std.mem.eql(u8, args[1].data.enum_literal.name, "unsigned"));
+        return width_ready and sign_ready;
+    }
+    return false;
+}
+
+fn genericStructArgListReady(
+    self: *Lowering,
+    tmpl: *const program_index_mod.StructTemplate,
+    args: []const *const Node,
+    source: ?[]const u8,
+    outer_type_params: []const program_index_mod.TemplateParam,
+) bool {
+    for (tmpl.type_params, 0..) |tp, i| {
+        if (i >= args.len) break;
+        if (tp.is_variadic) {
+            for (args[i..]) |a| {
+                if (!callAliasTypeArgReady(self, a, source, outer_type_params)) return false;
+            }
+            break;
+        }
+        if (tp.is_type_param) {
+            if (!callAliasTypeArgReady(self, args[i], source, outer_type_params)) return false;
+        } else if (!exprUsesTemplateParam(args[i], outer_type_params) and
+            !valueParamArgReady(self, args[i], tp.value_type))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn genericStructReady(
+    self: *Lowering,
+    tmpl: *const program_index_mod.StructTemplate,
+    args: []const *const Node,
+    source: ?[]const u8,
+) bool {
+    if (!genericStructArgListReady(self, tmpl, args, source, &.{})) return false;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    self.setCurrentSourceFile(tmpl.source_file);
+    for (tmpl.field_type_nodes) |maybe_ft| {
+        const ft = maybe_ft orelse continue;
+        if (!callAliasTypeArgReady(self, ft, tmpl.source_file, tmpl.type_params)) return false;
+    }
+    return true;
+}
+
+fn callAliasTypeArgReady(
+    self: *Lowering,
+    node: *const Node,
+    source: ?[]const u8,
+    type_params: []const program_index_mod.TemplateParam,
+) bool {
+    const src = source orelse self.main_file orelse return true;
+    switch (node.data) {
+        .spread_expr => return false,
+        .unary_op => |uop| {
+            if (uop.op != .address_of) return true;
+            return callAliasTypeArgReady(self, uop.operand, source, type_params);
+        },
+        .type_expr => |te| {
+            if (te.is_generic or te.is_this or isTemplateParamName(type_params, te.name)) return true;
+            return qualifiedOrBareTypeLeafReady(self, te.name, src, te.is_raw);
+        },
+        .identifier => |id| {
+            if (isTemplateParamName(type_params, id.name)) return true;
+            return qualifiedOrBareTypeLeafReady(self, id.name, src, id.is_raw);
+        },
+        .field_access => |fa| {
+            const path = self.qualifiedTypeName(node) orelse return false;
+            defer self.alloc.free(path);
+            return qualifiedTypeLeafReady(self, path, src, fa.field_is_raw);
+        },
+        .pointer_type_expr => |p| return callAliasTypeArgReady(self, p.pointee_type, source, type_params),
+        .many_pointer_type_expr => |m| return callAliasTypeArgReady(self, m.element_type, source, type_params),
+        .slice_type_expr => |s| return callAliasTypeArgReady(self, s.element_type, source, type_params),
+        .optional_type_expr => |o| return callAliasTypeArgReady(self, o.inner_type, source, type_params),
+        .array_type_expr => |a| {
+            const len_ready = exprUsesTemplateParam(a.length, type_params) or
+                program_index_mod.foldDimU32(a.length, self, 0) == .ok;
+            return len_ready and callAliasTypeArgReady(self, a.element_type, source, type_params);
+        },
+        .tuple_type_expr => |tt| {
+            for (tt.field_types) |ft| if (!callAliasTypeArgReady(self, ft, source, type_params)) return false;
+            return true;
+        },
+        .return_type_expr => |rt| {
+            for (rt.field_types) |ft| if (!callAliasTypeArgReady(self, ft, source, type_params)) return false;
+            return true;
+        },
+        .closure_type_expr => |ct| {
+            if (ct.pack_name != null) return false;
+            for (ct.param_types) |pt| if (!callAliasTypeArgReady(self, pt, source, type_params)) return false;
+            if (ct.return_type) |r| return callAliasTypeArgReady(self, r, source, type_params);
+            return true;
+        },
+        .function_type_expr => |ft| {
+            for (ft.param_types) |pt| if (!callAliasTypeArgReady(self, pt, source, type_params)) return false;
+            if (ft.return_type) |r| return callAliasTypeArgReady(self, r, source, type_params);
+            return true;
+        },
+        .parameterized_type_expr => |*pt| {
+            const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+            const base = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+            if (!pt_qualified and !pt.is_raw and contracts.isTypeConstructor(base)) {
+                return typeConstructorArgsReady(self, base, pt.args, source, type_params);
+            }
+            const tmpl = registeredStructTemplateForHead(self, base, if (pt_qualified) pt.name else null, pt_qualified) orelse return false;
+            return genericStructArgListReady(self, &tmpl, pt.args, source, type_params);
+        },
+        .call => |*cl| {
+            const head_qualified = cl.callee.data == .field_access;
+            const name: []const u8 = switch (cl.callee.data) {
+                .identifier => |id| id.name,
+                .field_access => |fa| fa.field,
+                else => return false,
+            };
+            if (!head_qualified and contracts.isTypeConstructor(name)) {
+                return typeConstructorArgsReady(self, name, cl.args, source, type_params);
+            }
+            const qpath: ?[]const u8 = if (head_qualified) self.qualifiedTypeName(cl.callee) else null;
+            defer if (qpath) |p| self.alloc.free(p);
+            const tmpl = registeredStructTemplateForHead(self, name, qpath, head_qualified) orelse return false;
+            return genericStructArgListReady(self, &tmpl, cl.args, source, type_params);
+        },
+        else => return typeNodeLeavesReady(self, node, source),
+    }
+}
+
+fn registeredFunctionDecl(self: *Lowering, fd: *const ast.FnDecl) bool {
+    if (self.declFuncId(fd) != null) return true;
+    if (self.program_index.forRef(.function, .{ .fn_decl = fd }) != null) return true;
+    if (self.declIdOf(.{ .fn_decl = fd })) |id| {
+        if (self.program_index.declaration(id).node) |node| {
+            if (self.scanned_decls.contains(node)) return true;
+        }
+    }
+    return false;
+}
+
+fn headFnVisiblePure(self: *Lowering, name: []const u8) bool {
+    const from = self.current_source_file orelse return true;
+    if (self.scope) |s| if (s.lookupFn(name) != null) return true;
+    if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return true;
+    if (self.flatFnAuthorAmbiguous(name, from)) return false;
+    return self.flatFnAuthorVisible(name, from);
+}
+
+fn comptimeValueArgReady(self: *Lowering, arg: *const Node) bool {
+    return switch (arg.data) {
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .enum_literal, .null_literal => true,
+        else => program_index_mod.foldCount(arg, self) == .int,
+    };
+}
+
+fn qualifiedTypeLeafPending(self: *Lowering, path: []const u8, src: []const u8, raw: bool) bool {
+    const sel = switch (self.qualifiedMemberVerdictFrom(path, src)) {
+        .selected => |s| s,
+        .missing, .ambiguous, .not_qualified => return false,
+    };
+    if (structDeclOfRaw(sel.author.raw)) |sd| {
+        if (sd.type_params.len > 0) {
+            return self.program_index.forRef(.struct_template, .{ .struct_decl = sd }) == null;
+        }
+    }
+    const env = self.program_index.declaration(sel.author.id).environment orelse return false;
+    return switch (self.selectNominalLeaf(sel.member, env, raw)) {
+        .forward, .pending => true,
+        else => false,
+    };
+}
+
+fn bodyHasUnregisteredTypeLeaf(self: *Lowering, node: *const Node, env: imports.EnvironmentId, fd: *const ast.FnDecl) bool {
+    const src = self.program_index.declarations().environment(env).source;
+    switch (node.data) {
+        .type_expr => |te| {
+            if (!te.is_generic and !te.is_this and !isFnParamName(fd, te.name)) {
+                if (std.mem.indexOfScalar(u8, te.name, '.') != null) {
+                    if (qualifiedTypeLeafPending(self, te.name, src, te.is_raw)) return true;
+                } else if (registeredStructTemplateForHead(self, te.name, null, false) == null) {
+                    switch (self.selectNominalLeaf(te.name, env, te.is_raw)) {
+                        .forward, .pending => return true,
+                        else => {},
+                    }
+                }
+            }
+            for (te.protocol_constraints) |c| if (bodyHasUnregisteredTypeLeaf(self, c, env, fd)) return true;
+            return false;
+        },
+        .identifier => |id| {
+            if (isFnParamName(fd, id.name) or registeredStructTemplateForHead(self, id.name, null, false) != null) return false;
+            return switch (self.selectNominalLeaf(id.name, env, id.is_raw)) {
+                .forward, .pending => true,
+                else => false,
+            };
+        },
+        .field_access => |fa| {
+            if (self.qualifiedTypeName(node)) |path| {
+                defer self.alloc.free(path);
+                if (qualifiedTypeLeafPending(self, path, src, fa.field_is_raw)) return true;
+            }
+            return bodyHasUnregisteredTypeLeaf(self, fa.object, env, fd);
+        },
+        .namespace_decl => return false,
+        inline else => |payload| return bodyValueHasUnregisteredTypeLeaf(self, @TypeOf(payload), payload, env, fd),
+    }
+}
+
+fn bodyValueHasUnregisteredTypeLeaf(self: *Lowering, comptime T: type, v: T, env: imports.EnvironmentId, fd: *const ast.FnDecl) bool {
+    if (comptime !ast.holdsNode(T)) return false;
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => bodyHasUnregisteredTypeLeaf(self, v, env, fd),
+            .slice => blk: {
+                for (v) |elem| if (bodyValueHasUnregisteredTypeLeaf(self, p.child, elem, env, fd)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        },
+        .optional => |o| if (v) |inner| bodyValueHasUnregisteredTypeLeaf(self, o.child, inner, env, fd) else false,
+        .@"struct" => |s| blk: {
+            inline for (s.fields) |f| {
+                if (comptime ast.holdsNode(f.type)) {
+                    if (bodyValueHasUnregisteredTypeLeaf(self, f.type, @field(v, f.name), env, fd)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .@"union" => switch (v) {
+            inline else => |payload| bodyValueHasUnregisteredTypeLeaf(self, @TypeOf(payload), payload, env, fd),
+        },
+        else => false,
+    };
+}
+
+fn typeFnReady(
+    self: *Lowering,
+    fd: *const ast.FnDecl,
+    args: []const *const Node,
+    source: ?[]const u8,
+) bool {
+    if (fd.type_params.len > 0) {
+        for (fd.type_params, 0..) |tp, i| {
+            if (i >= args.len) break;
+            const is_type_param = if (tp.constraint.data == .type_expr)
+                tp.constraint.data.type_expr.namesKind()
+            else
+                true;
+            if (is_type_param) {
+                if (!callAliasTypeArgReady(self, args[i], source, &.{})) return false;
+            } else {
+                const vp_type: ?[]const u8 = if (tp.constraint.data == .type_expr) tp.constraint.data.type_expr.name else null;
+                if (!valueParamArgReady(self, args[i], vp_type)) return false;
+            }
+        }
+    } else {
+        for (args, 0..) |arg, i| {
+            if (i < fd.params.len and
+                fd.params[i].type_expr.data == .type_expr and
+                fd.params[i].type_expr.data.type_expr.namesKind())
+            {
+                if (!callAliasTypeArgReady(self, arg, source, &.{})) return false;
+            } else if (!comptimeValueArgReady(self, arg)) {
+                return false;
+            }
+        }
+    }
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    self.setFunctionContext(fd);
+    const fn_env = self.current_environment orelse return true;
+    return !bodyHasUnregisteredTypeLeaf(self, fd.body, fn_env, fd);
+}
+
+/// True when a call- or parameterized-type const alias can bind during a
+/// cyclic namespace's primary loop without hitting unregistered outer types
+/// or diagnosing deferred declarations.
+fn callOrParamTypeAliasReady(self: *Lowering, decl: *const Node) bool {
+    if (decl.data != .const_decl) return false;
+    const cd = decl.data.const_decl;
+    const source = decl.source_file orelse self.current_source_file orelse self.main_file;
+    switch (cd.value.data) {
+        .call => |*call_data| {
+            const head_qualified = call_data.callee.data == .field_access;
+            const name: []const u8 = switch (call_data.callee.data) {
+                .identifier => |id| id.name,
+                .field_access => |fa| fa.field,
+                else => return false,
+            };
+            if (!head_qualified and contracts.isTypeConstructor(name)) {
+                return typeConstructorArgsReady(self, name, call_data.args, source, &.{});
+            }
+            const qualified_path: ?[]const u8 = if (head_qualified)
+                self.qualifiedTypeName(call_data.callee)
+            else
+                null;
+            defer if (qualified_path) |path| self.alloc.free(path);
+            if (registeredStructTemplateForHead(self, name, qualified_path, head_qualified)) |tmpl| {
+                return genericStructReady(self, &tmpl, call_data.args, source);
+            }
+            if (qualified_path) |path| {
+                const sel = switch (self.qualifiedMemberVerdict(path)) {
+                    .selected => |s| s,
+                    .missing, .ambiguous, .not_qualified => return false,
+                };
+                const fd = self.selectedFunction(sel) orelse return false;
+                if (!fnReturnsTypeValue(fd)) return false;
+                const scanned = registeredFunctionDecl(self, fd) or
+                    (if (self.program_index.declaration(sel.author.id).node) |n| self.scanned_decls.contains(n) else false);
+                if (!scanned) return false;
+                return typeFnReady(self, fd, call_data.args, source);
+            }
+            const fd = self.program_index.lookup(.function, name) orelse return false;
+            if (!fnReturnsTypeValue(fd)) return false;
+            if (fd.type_params.len > 0 and !headFnVisiblePure(self, name)) return false;
+            return typeFnReady(self, fd, call_data.args, source);
+        },
+        .parameterized_type_expr => |*pt| {
+            const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+            const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+            if (!pt_qualified and !pt.is_raw and contracts.isTypeConstructor(base_name)) {
+                return typeConstructorArgsReady(self, base_name, pt.args, source, &.{});
+            }
+            if (registeredStructTemplateForHead(self, base_name, if (pt_qualified) pt.name else null, pt_qualified)) |tmpl| {
+                return genericStructReady(self, &tmpl, pt.args, source);
+            }
+            if (!pt_qualified and !pt.is_raw and (std.mem.eql(u8, base_name, "@pointeeType") or std.mem.eql(u8, base_name, "@envType"))) {
+                return pt.args.len == 1 and callAliasTypeArgReady(self, pt.args[0], source, &.{});
+            }
+            if (pt_qualified) {
+                const sel = switch (self.qualifiedMemberVerdict(pt.name)) {
+                    .selected => |s| s,
+                    .missing, .ambiguous, .not_qualified => return false,
+                };
+                const fd = self.selectedFunction(sel) orelse return false;
+                if (fd.type_params.len == 0 or !fnReturnsTypeValue(fd)) return false;
+                const scanned = registeredFunctionDecl(self, fd) or
+                    (if (self.program_index.declaration(sel.author.id).node) |n| self.scanned_decls.contains(n) else false);
+                if (!scanned) return false;
+                return typeFnReady(self, fd, pt.args, source);
+            }
+            const fd = self.visibleTypeFnHead(base_name) orelse return false;
+            if (fd.type_params.len == 0 or !fnReturnsTypeValue(fd)) return false;
+            if (!registeredFunctionDecl(self, fd) or !headFnVisiblePure(self, base_name)) return false;
+            return typeFnReady(self, fd, pt.args, source);
+        },
+        else => return false,
+    }
 }
 
 fn registerCallOrParamTypeAlias(self: *Lowering, decl: *const Node) void {
@@ -1701,21 +2416,30 @@ fn registerCallOrParamTypeAlias(self: *Lowering, decl: *const Node) void {
         // A namespaced callee is an explicit qualified reach, exempt from the
         // bare-head visibility gate.
         if (callee_name) |name| {
+            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
             switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
-                .template => |t| self.registerGenericStructAlias(&decl.data.const_decl, &t, call_data.args),
-                .poisoned => self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved),
+                .template => |t| {
+                    const errors_before = errorCount(self);
+                    self.registerGenericStructAlias(&decl.data.const_decl, &t, call_data.args);
+                    if (self.program_index.forRef(.type_alias, ref) == null and
+                        !self.expansion.awaiting() and errorCount(self) > errors_before)
+                    {
+                        self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                    }
+                },
+                .poisoned => self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved),
                 .not_generic => {
                     if (contracts.isTypeConstructor(name)) {
                         const result_ty = self.resolveTypeCallWithBindings(call_data);
                         if (result_ty != .void) {
-                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
                         }
                     } else if (selected_fd) |fd| {
                         if (fd.type_params.len > 0 and fnReturnsTypeValue(fd)) {
                             if (!head_qualified and self.headFnLeak(name, call_data.callee.span)) {
-                                self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved);
+                                self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
                             } else if (self.instantiateTypeFunction(cd.name, name, fd, call_data.args)) |result_ty| {
-                                self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
+                                self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
                             }
                         }
                     }
@@ -1726,15 +2450,27 @@ fn registerCallOrParamTypeAlias(self: *Lowering, decl: *const Node) void {
         const pt = &cd.value.data.parameterized_type_expr;
         const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
         const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+        const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
         switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
-            .template => |t| self.registerGenericStructAlias(&decl.data.const_decl, &t, pt.args),
-            .poisoned => self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved),
+            .template => |t| {
+                const errors_before = errorCount(self);
+                self.registerGenericStructAlias(&decl.data.const_decl, &t, pt.args);
+                if (self.program_index.forRef(.type_alias, ref) == null and
+                    !self.expansion.awaiting() and errorCount(self) > errors_before)
+                {
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                }
+            },
+            .poisoned => self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved),
             .not_generic => {
                 // Builtin parameterized type (`@Vector(N, T)` etc.) resolves
                 // via type_bridge so expression position can `const_type`.
+                const errors_before = errorCount(self);
                 const result_ty = self.resolveParameterizedWithBindings(pt, cd.value.span);
                 if (result_ty != .void and result_ty != .unresolved) {
-                    self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
+                } else if (result_ty == .unresolved and !self.expansion.awaiting() and errorCount(self) > errors_before) {
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
                 }
             },
         }
@@ -3673,17 +4409,33 @@ fn resolveBuiltinAliasChain(
 }
 
 fn resolvePendingGenericAlias(self: *Lowering, cd: *const ast.ConstDecl, source: []const u8) ?TypeId {
+    const id = self.declId(.{ .const_decl = cd }, source);
+    const errors_before = errorCount(self);
     const tmpl, const args = switch (cd.value.data) {
         .call => |*call_data| switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
             .template => |t| .{ t, call_data.args },
-            .poisoned, .not_generic => return null,
+            .poisoned => {
+                if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+                    self.putTypeAlias(id, cd.name, .unresolved);
+                    return .unresolved;
+                }
+                return null;
+            },
+            .not_generic => return null,
         },
         .parameterized_type_expr => |*pt| blk: {
             const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
             const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
             break :blk switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
                 .template => |t| .{ t, pt.args },
-                .poisoned, .not_generic => return null,
+                .poisoned => {
+                    if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+                        self.putTypeAlias(id, cd.name, .unresolved);
+                        return .unresolved;
+                    }
+                    return null;
+                },
+                .not_generic => return null,
             };
         },
         else => return null,
@@ -3693,7 +4445,12 @@ fn resolvePendingGenericAlias(self: *Lowering, cd: *const ast.ConstDecl, source:
         if (!typeNodeLeavesReady(self, arg, source)) return null;
     }
     self.registerGenericStructAlias(cd, &tmpl, args);
-    return self.program_index.get(.type_alias, self.declId(.{ .const_decl = cd }, source));
+    if (self.program_index.get(.type_alias, id)) |ty| return ty;
+    if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+        self.putTypeAlias(id, cd.name, .unresolved);
+        return .unresolved;
+    }
+    return null;
 }
 
 fn resolvePendingAliasType(self: *Lowering, author: resolver_mod.RawAuthor, alias_name: []const u8) ?TypeId {

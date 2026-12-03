@@ -378,7 +378,7 @@ pub fn build(b: *std.Build) void {
         []const u8,
         "name",
         "Run only the named example(s): comma-separated repo-relative .sx paths (e.g. examples/0213-foo.sx)",
-    ) orelse "";
+    );
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -414,7 +414,7 @@ pub fn build(b: *std.Build) void {
     corpus.root_module.addOptions("corpus_paths", corpus_opts);
     const run_corpus = b.addRunArtifact(corpus);
     if (update_goldens) run_corpus.addArg("--update-goldens");
-    if (name_filter.len > 0) run_corpus.addArgs(&.{ "--name", name_filter });
+    if (name_filter) |filter| run_corpus.addArgs(&.{ "--name", filter });
     run_corpus.stdio = .inherit;
     run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_corpus.step.dependOn(b.getInstallStep());

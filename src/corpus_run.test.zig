@@ -20,16 +20,18 @@ const corpus_paths = @import("corpus_paths");
 // sequential directory walk), then runs them on a worker-thread pool
 // (default `cores - 2`, override with `SX_CORPUS_JOBS=<n>`), ordering heavy
 // categories (`http`, `vendor`, `ui`, `platform`) and AOT/APK builds first so
-// long compiles start immediately. Each item writes into its own preassigned
-// result slot, and slots are reported in collection order after the pool drains
-// so failure output is deterministic regardless of completion order. An example
-// whose `.build` sets `"serial": true` runs sequentially after the pool drains
-// — for wall-clock-sensitive tests (socket deadlines) and AOT exec timing (a
-// freshly linked binary pays a one-time macOS code-signature/XProtect scan on
-// first exec that inflates `run_ns` under load). For `"aot"` + `"serial"`
-// examples, the compile, link, symbol/bundle checks, and `sx ir` capture run in
-// the parallel pool, and only executing the linked binary waits for the serial
-// tail.
+// long compiles start immediately. Socket-heavy `http` examples run inside the
+// parallel pool under a 4-slot concurrency cap so workers stay busy on other
+// categories without loopback or socket burst contention. Each item writes into
+// its own preassigned result slot, and slots are reported in collection order
+// after the pool drains so failure output is deterministic regardless of
+// completion order. An example whose `.build` sets `"serial": true` runs
+// sequentially after the pool drains — for wall-clock-sensitive tests (socket
+// deadlines) and AOT exec timing (a freshly linked binary pays a one-time macOS
+// code-signature/XProtect scan on first exec that inflates `run_ns` under load).
+// For `"aot"` + `"serial"` examples, the compile, link, symbol/bundle checks,
+// and `sx ir` capture run in the parallel pool, and only executing the linked
+// binary waits for the serial tail.
 //
 // Timing: every run is measured. JIT examples additionally pass `--time` to
 // `sx run`, whose stage table (a well-delimited stderr suffix, stripped before
@@ -146,6 +148,44 @@ fn declaredOutputs(cfg: BuildConfig) DeclaredOutputs {
 fn currentEnviron() std.process.Environ {
     const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
     return .{ .block = .{ .slice = std.mem.span(raw) } };
+}
+
+/// Bounded concurrency gate for socket-heavy categories. `Io.Mutex` and
+/// `Io.Condition` futex on shared addresses, so this synchronizes across the
+/// workers' separate `Io.Threaded` instances.
+const RunSlots = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    permits: usize,
+
+    fn tryAcquire(self: *RunSlots, io: std.Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.permits == 0) return false;
+        self.permits -= 1;
+        return true;
+    }
+
+    fn acquire(self: *RunSlots, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.permits == 0) self.cond.waitUncancelable(io, &self.mutex);
+        self.permits -= 1;
+        if (self.permits > 0) self.cond.signal(io);
+    }
+
+    fn release(self: *RunSlots, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.permits += 1;
+        self.cond.signal(io);
+    }
+};
+
+const HTTP_RUN_SLOTS: usize = 4;
+
+fn isCappedCategory(rel_prefix: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(rel_prefix), "http");
 }
 
 var g_test_threaded: ?std.Io.Threaded = null;
@@ -1375,20 +1415,25 @@ fn scheduleTier(item: *const Item) ScheduleTier {
 
 const Queues = struct {
     parallel: []usize,
+    capped: []usize,
     serial: []usize,
 };
 
-/// Partition items into parallel and serial queues. Serial AOT items enter both
-/// so compilation, linking, and static checks run in the pool while binary
-/// execution waits for the serial tail. Heavy builds and categories lead the
-/// parallel queue so long compiles start immediately.
+/// Partition items into parallel, slot-capped, and serial queues. Serial AOT
+/// items enter both `parallel` and `serial` so compilation, linking, and static
+/// checks run in the pool while binary execution waits for the serial tail.
+/// Non-serial `http` items enter `capped` so at most `HTTP_RUN_SLOTS` run at
+/// once while other workers keep draining `parallel`.
 fn partitionQueues(a: std.mem.Allocator, items: []const Item) !Queues {
     var parallel: std.ArrayList(usize) = .empty;
+    var capped: std.ArrayList(usize) = .empty;
     var serial: std.ArrayList(usize) = .empty;
     for (items, 0..) |*item, i| {
         if (item.cfg.serial) {
             try serial.append(a, i);
             if (item.cfg.aot) try parallel.append(a, i);
+        } else if (isCappedCategory(item.rel_prefix)) {
+            try capped.append(a, i);
         } else {
             try parallel.append(a, i);
         }
@@ -1403,7 +1448,8 @@ fn partitionQueues(a: std.mem.Allocator, items: []const Item) !Queues {
         }
     };
     std.mem.sort(usize, parallel.items, Sorter{ .items = items }, Sorter.lt);
-    return .{ .parallel = parallel.items, .serial = serial.items };
+    std.mem.sort(usize, capped.items, Sorter{ .items = items }, Sorter.lt);
+    return .{ .parallel = parallel.items, .capped = capped.items, .serial = serial.items };
 }
 
 /// Whether a sweep prints progress lines while it runs. Only `main`, whose
@@ -1452,6 +1498,9 @@ const WorkerCtx = struct {
     aot_builds: []AotBuild,
     queue: []const usize, // indices into items/outcomes/aot_builds
     next: *std.atomic.Value(usize),
+    capped: []const usize,
+    capped_next: *std.atomic.Value(usize),
+    capped_slots: *RunSlots,
     progress: ?*Progress,
 };
 
@@ -1462,14 +1511,42 @@ fn workerMain(ctx: *const WorkerCtx) void {
     defer threaded.deinit();
     const io = threaded.io();
     while (true) {
+        if (ctx.capped_next.load(.monotonic) < ctx.capped.len and ctx.capped_slots.tryAcquire(io)) {
+            const ci = ctx.capped_next.fetchAdd(1, .monotonic);
+            if (ci < ctx.capped.len) {
+                defer ctx.capped_slots.release(io);
+                const i = ctx.capped[ci];
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null);
+                if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
+                continue;
+            }
+            ctx.capped_slots.release(io);
+        }
+
         const qi = ctx.next.fetchAdd(1, .monotonic);
-        if (qi >= ctx.queue.len) return;
-        const i = ctx.queue[qi];
-        const item = &ctx.items[i];
-        if (item.cfg.serial) {
-            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], &ctx.aot_builds[i]);
-        } else {
-            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], null);
+        if (qi < ctx.queue.len) {
+            const i = ctx.queue[qi];
+            const item = &ctx.items[i];
+            if (item.cfg.serial) {
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], &ctx.aot_builds[i]);
+            } else {
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], null);
+                if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
+            }
+            continue;
+        }
+
+        if (ctx.capped_next.load(.monotonic) >= ctx.capped.len) return;
+        ctx.capped_slots.acquire(io);
+        const ci = ctx.capped_next.fetchAdd(1, .monotonic);
+        if (ci >= ctx.capped.len) {
+            ctx.capped_slots.release(io);
+            return;
+        }
+        {
+            defer ctx.capped_slots.release(io);
+            const i = ctx.capped[ci];
+            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null);
             if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
         }
     }
@@ -1604,6 +1681,8 @@ fn sweepRoot(
 
     var progress: Progress = .{ .label = root_base, .total = items.items.len };
     var next = std.atomic.Value(usize).init(0);
+    var capped_next = std.atomic.Value(usize).init(0);
+    var capped_slots: RunSlots = .{ .permits = HTTP_RUN_SLOTS };
     var ctx = WorkerCtx{
         .results_gpa = fail_gpa,
         .repo_root = repo_root,
@@ -1613,13 +1692,17 @@ fn sweepRoot(
         .aot_builds = aot_builds,
         .queue = queues.parallel,
         .next = &next,
+        .capped = queues.capped,
+        .capped_next = &capped_next,
+        .capped_slots = &capped_slots,
         .progress = switch (report) {
             .quiet => null,
             .progress => &progress,
         },
     };
-    if (queues.parallel.len > 0) {
-        const jobs = @min(workerCount(), queues.parallel.len);
+    const pool_items = queues.parallel.len + queues.capped.len;
+    if (pool_items > 0) {
+        const jobs = @min(workerCount(), pool_items);
         var threads: std.ArrayList(std.Thread) = .empty;
         for (0..jobs) |_| {
             const t = std.Thread.spawn(.{}, workerMain, .{&ctx}) catch break;
@@ -2391,22 +2474,33 @@ test "splitTimedStderr: table stripped, jit stage parsed, body preserved" {
     try std.testing.expect(j.jit_ns == null);
 }
 
-test "parallel queue orders heavy AOT, AOT, and heavy categories first and splits serial AOT across both queues" {
+test "partitionQueues orders heavy AOT, AOT, and heavy tiers first, caps http, and splits serial AOT" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const items = [_]Item{
         .{ .source_dir = "", .rel_prefix = "examples/basic", .exp_dir = "", .name = "norm", .named = false, .cfg = .{}, .cfg_error = null },
-        .{ .source_dir = "", .rel_prefix = "examples/http", .exp_dir = "", .name = "heavy", .named = false, .cfg = .{}, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/ui", .exp_dir = "", .name = "heavy", .named = false, .cfg = .{}, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/http", .exp_dir = "", .name = "http_jit", .named = false, .cfg = .{}, .cfg_error = null },
         .{ .source_dir = "", .rel_prefix = "examples/std", .exp_dir = "", .name = "ser_jit", .named = false, .cfg = .{ .serial = true }, .cfg_error = null },
         .{ .source_dir = "", .rel_prefix = "examples/types", .exp_dir = "", .name = "ser_aot", .named = false, .cfg = .{ .aot = true, .serial = true }, .cfg_error = null },
-        .{ .source_dir = "", .rel_prefix = "examples/vendor", .exp_dir = "", .name = "heavy_aot", .named = false, .cfg = .{ .aot = true, .serial = true }, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/http", .exp_dir = "", .name = "http_aot", .named = false, .cfg = .{ .aot = true, .serial = true }, .cfg_error = null },
     };
 
     const q = try partitionQueues(a, &items);
-    try std.testing.expectEqualSlices(usize, &.{ 4, 3, 1, 0 }, q.parallel);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4 }, q.serial);
+    try std.testing.expectEqualSlices(usize, &.{ 5, 4, 1, 0 }, q.parallel);
+    try std.testing.expectEqualSlices(usize, &.{2}, q.capped);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4, 5 }, q.serial);
+
+    const io = test_io();
+    var slots: RunSlots = .{ .permits = HTTP_RUN_SLOTS };
+    for (0..HTTP_RUN_SLOTS) |_| try std.testing.expect(slots.tryAcquire(io));
+    try std.testing.expect(!slots.tryAcquire(io));
+    slots.release(io);
+    try std.testing.expect(slots.tryAcquire(io));
+    for (0..HTTP_RUN_SLOTS) |_| slots.release(io);
+    try std.testing.expectEqual(HTTP_RUN_SLOTS, slots.permits);
 }
 
 test "serial AOT examples build in the parallel pool and execute in the serial tail" {
