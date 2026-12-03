@@ -1,13 +1,196 @@
 // RFC 1952 gzip framing over DEFLATE.
 //
-// Allocating operations return allocator-owned bytes. `_into` operations
-// return the initialized prefix borrowed from the caller's output buffer.
+// Allocating operations return bytes owned by context.allocator. `Into`
+// operations return the initialized prefix borrowed from the caller's
+// output buffer.
 
 gzip :: scope {
     @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
     @import "modules/std/compress.sx";
     @import "modules/std/internal/compress.sx";
     @import "modules/std/codecs/deflate.sx";
+    private flate :: @import "modules/std/codecs/internal/flate.sx";
+    Options :: deflate.Options;
+    Strategy :: deflate.Strategy;
+    Flush :: deflate.Flush;
+
+    // A reusable encoding context of gzip members at `options.level`, with
+    // the default header. A warm call allocates nothing.
+    Compressor :: struct {
+        state: *flate.Deflater;
+
+        init :: (options: Options = .{}) -> (Compressor, !compress.Error) {
+            try options.validate();
+            state := try flate.Deflater.make(options.level);
+            Compressor{ state = state }
+        }
+
+        reset :: (self: *Compressor, options: Options = .{}) -> !compress.Error {
+            try options.validate();
+            self.state.configure(options.level);
+        }
+
+        // The gzip member holding `src`: the written prefix of `dst`,
+        // borrowed from it.
+        compressInto :: (self: *Compressor, src: string, dst: string) -> (string, !compress.Error) {
+            member(self.state, src, dst, .{})
+        }
+
+        deinit :: (self: *Compressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
+        }
+    }
+
+    // The gzip member of `src` with `header`: the written prefix of `dst`.
+    private member :: (state: *flate.Deflater, src: string, dst: string, header: Header) -> (string, !compress.Error) {
+        overhead := try gzipHeaderOverhead(gzipOptions(header));
+        if dst.len < overhead { raise .OutputLimit; }
+        level := state.level;
+        flags := 0;
+        if header.text { flags = flags | 1; }
+        if header.headerChecksum { flags = flags | 2; }
+        if header.extra.len > 0 { flags = flags | 4; }
+        if header.filename.len > 0 { flags = flags | 8; }
+        if header.comment.len > 0 { flags = flags | 16; }
+        dst[0] = 31; dst[1] = 139; dst[2] = 8; dst[3] = flags.(u8);
+        i := 0;
+        while i < 4 { dst[4 + i] = ((header.modifiedSeconds >> (8 * i)) & 255).(u8); i += 1; }
+        dst[8] = if level >= 9 then 2 else if level <= 1 then 4 else 0;
+        dst[9] = header.operatingSystem;
+        at := 10;
+        if header.extra.len > 0 {
+            dst[at] = (header.extra.len & 255).(u8);
+            dst[at + 1] = (header.extra.len >> 8).(u8);
+            c.memcpy(*(dst.ptr[at + 2]), header.extra.ptr, header.extra.len);
+            at += 2 + header.extra.len;
+        }
+        if header.filename.len > 0 {
+            c.memcpy(*(dst.ptr[at]), header.filename.ptr, header.filename.len);
+            dst[at + header.filename.len] = 0;
+            at += header.filename.len + 1;
+        }
+        if header.comment.len > 0 {
+            c.memcpy(*(dst.ptr[at]), header.comment.ptr, header.comment.len);
+            dst[at + header.comment.len] = 0;
+            at += header.comment.len + 1;
+        }
+        if header.headerChecksum {
+            check := crc32(dst[..at]);
+            dst[at] = (check & 255).(u8);
+            dst[at + 1] = ((check >> 8) & 255).(u8);
+            at += 2;
+        }
+        written := try state.run(src, dst[at .. dst.len - 8]);
+        at += written;
+        crc := crc32(src);
+        i = 0;
+        while i < 4 {
+            dst[at + i] = ((crc >> (8 * i)) & 255).(u8);
+            dst[at + 4 + i] = ((src.len >> (8 * i)) & 255).(u8);
+            i += 1;
+        }
+        dst[..at + 8]
+    }
+
+    private gzipOptions :: (header: Header) -> GzipOptions {
+        GzipOptions{
+            mtime = header.modifiedSeconds,
+            filename = header.filename,
+            comment = header.comment,
+            extra = header.extra,
+            os = header.operatingSystem,
+            text = header.text,
+            headerCrc = header.headerChecksum,
+        }
+    }
+
+    // A reusable decoding context of gzip streams: one member or several
+    // in a row. A call allocates nothing.
+    Decompressor :: struct {
+        state: *flate.Inflater;
+
+        init :: (maxOutput: i64 = 1073741824) -> (Decompressor, !compress.Error) {
+            state := try flate.Inflater.make(maxOutput);
+            Decompressor{ state = state }
+        }
+
+        reset :: (self: *Decompressor, maxOutput: i64 = 1073741824) -> !compress.Error {
+            try validateOutputLimit(maxOutput);
+            self.state.maxOutput = maxOutput;
+        }
+
+        // The bytes the gzip stream `src` holds: the written prefix of
+        // `dst`, borrowed from it.
+        decompressInto :: (self: *Decompressor, src: string, dst: string) -> (string, !compress.Error) {
+            result := try self.decompressPrefix(src, dst);
+            result.bytes
+        }
+
+        // The bytes the gzip members in a row that fill `src` hold, the
+        // written prefix of `dst`, and the count of bytes they take: all
+        // of `src`.
+        decompressPrefix :: (self: *Decompressor, src: string, dst: string) -> (compress.DecodeResult, !compress.Error) {
+            limit := if dst.len < self.state.maxOutput then dst.len else self.state.maxOutput;
+            at := 0;
+            out := 0;
+            while true {
+                body := try memberBody(src, at);
+                result := try self.state.run(src, body, dst[out .. limit]);
+                trailer := body + result.consumed;
+                if trailer + 8 > src.len { raise .UnexpectedEnd; }
+                crc := 0;
+                size := 0;
+                i := 0;
+                while i < 4 {
+                    crc = crc | (src[trailer + i].(i64) << (8 * i));
+                    size = size | (src[trailer + 4 + i].(i64) << (8 * i));
+                    i += 1;
+                }
+                if crc32(dst[out .. out + result.written]) != crc { raise .ChecksumMismatch; }
+                if (result.written & 4294967295) != size { raise .ChecksumMismatch; }
+                out += result.written;
+                at = trailer + 8;
+                if at == src.len { break; }
+            }
+            compress.DecodeResult{ bytes = dst[..out], consumed = at }
+        }
+
+        deinit :: (self: *Decompressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
+        }
+    }
+
+    // The offset of the DEFLATE data of the gzip member at `src[at..]`.
+    private memberBody :: (src: string, at: i64) -> (i64, !compress.Error) {
+        if at + 10 > src.len { raise .UnexpectedEnd; }
+        if src[at] != 31 or src[at + 1] != 139 or src[at + 2] != 8 { raise .InvalidData; }
+        flags := src[at + 3].(i64);
+        if (flags & 224) != 0 { raise .InvalidData; }
+        p := at + 10;
+        if (flags & 4) != 0 {
+            if p + 2 > src.len { raise .UnexpectedEnd; }
+            p += 2 + (src[p].(i64) | (src[p + 1].(i64) << 8));
+        }
+        if (flags & 8) != 0 {
+            while p < src.len and src[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flags & 16) != 0 {
+            while p < src.len and src[p] != 0 { p += 1; }
+            p += 1;
+        }
+        if (flags & 2) != 0 {
+            if p + 2 > src.len { raise .UnexpectedEnd; }
+            check := src[p].(i64) | (src[p + 1].(i64) << 8);
+            if (crc32(src[at .. p]) & 65535) != check { raise .ChecksumMismatch; }
+            p += 2;
+        }
+        if p > src.len { raise .UnexpectedEnd; }
+        p
+    }
 
     Header :: struct {
         modifiedSeconds: i64 = 0;
@@ -21,15 +204,7 @@ gzip :: scope {
 
     bound :: (sourceLen: i64, header: Header = .{}) -> (i64, !compress.Error) {
         value := try compressBound(sourceLen);
-        overhead := try gzipHeaderOverhead(GzipOptions{
-            mtime = header.modifiedSeconds,
-            filename = header.filename,
-            comment = header.comment,
-            extra = header.extra,
-            os = header.operatingSystem,
-            text = header.text,
-            headerCrc = header.headerChecksum,
-        });
+        overhead := try gzipHeaderOverhead(gzipOptions(header));
         if value > i64.max - overhead { raise .TooLarge; }
         value + overhead
     }
@@ -39,31 +214,15 @@ gzip :: scope {
     Encoder :: struct {
         state: GzipDeflater;
 
-        init :: (options: deflate.contracts.Options = .{}, header: Header = .{}, alloc: Allocator = context.allocator) -> (Encoder, !compress.Error) {
+        init :: (options: Options = .{}, header: Header = .{}) -> (Encoder, !compress.Error) {
             try options.validate();
-            state := try GzipDeflater.initOptions(options.level, options.strategy, GzipOptions{
-                mtime = header.modifiedSeconds,
-                filename = header.filename,
-                comment = header.comment,
-                extra = header.extra,
-                os = header.operatingSystem,
-                text = header.text,
-                headerCrc = header.headerChecksum,
-            }, alloc);
+            state := try GzipDeflater.initOptions(options.level, options.strategy, gzipOptions(header), context.allocator);
             Encoder{ state = state }
         }
 
-        reset :: (self: *Encoder, options: deflate.contracts.Options = .{}, header: Header = .{}) -> !compress.Error {
+        reset :: (self: *Encoder, options: Options = .{}, header: Header = .{}) -> !compress.Error {
             try options.validate();
-            try self.state.resetOptions(options.level, options.strategy, GzipOptions{
-                mtime = header.modifiedSeconds,
-                filename = header.filename,
-                comment = header.comment,
-                extra = header.extra,
-                os = header.operatingSystem,
-                text = header.text,
-                headerCrc = header.headerChecksum,
-            });
+            try self.state.resetOptions(options.level, options.strategy, gzipOptions(header));
         }
 
         write :: (self: *Encoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
@@ -92,9 +251,9 @@ gzip :: scope {
     Decoder :: struct {
         state: GzipInflater;
 
-        init :: (maxOutput: i64 = 1073741824, alloc: Allocator = context.allocator) -> (Decoder, !compress.Error) {
+        init :: (maxOutput: i64 = 1073741824) -> (Decoder, !compress.Error) {
             try validateOutputLimit(maxOutput);
-            state := GzipInflater.init(maxOutput, alloc);
+            state := GzipInflater.init(maxOutput, context.allocator);
             if state.raw.window.ptr == null { state.deinit(); raise .AllocationFailed; }
             Decoder{ state = state }
         }
@@ -130,33 +289,35 @@ gzip :: scope {
         deinit :: (self: *Decoder) { self.deinit(); }
     }
 
-    // The gzip member holding `data`, owned, from `alloc`.
-    encode :: (data: string, options: deflate.contracts.Options = .{}, header: Header = .{}, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
+    // The gzip member holding `data`, owned, from context.allocator.
+    encode :: (data: string, options: Options = .{}, header: Header = .{}) -> (string, !compress.Error) {
         try options.validate();
-        gzipCompressOptionsStrategy(data, GzipOptions{
-            mtime = header.modifiedSeconds,
-            filename = header.filename,
-            comment = header.comment,
-            extra = header.extra,
-            os = header.operatingSystem,
-            text = header.text,
-            headerCrc = header.headerChecksum,
-        }, options.level, options.strategy, alloc)
+        size := try bound(data.len, header);
+        raw := context.allocator.allocBytes(size);
+        if raw == null { raise .AllocationFailed; }
+        written := encodeInto(data, string{ ptr = raw.([*]u8), len = size }, options, header) catch |e| {
+            context.allocator.deallocBytes(raw);
+            raise e;
+        };
+        written
     }
 
-    // The gzip member holding `data`: the written prefix of `output`, borrowed
-    // from it.
-    encodeInto :: (data: string, output: string, options: deflate.contracts.Options = .{}, header: Header = .{}, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        encoder := try Encoder.init(options, header, alloc);
+    // The gzip member holding `data`: the written prefix of `output`,
+    // borrowed from it. The default strategy runs on a `Compressor`, the
+    // others on an `Encoder`.
+    encodeInto :: (data: string, output: string, options: Options = .{}, header: Header = .{}) -> (string, !compress.Error) {
+        try options.validate();
+        if options.strategy == .default {
+            compressor := try Compressor.init(options);
+            defer compressor.deinit();
+            return try member(compressor.state, data, output, header);
+        }
+        encoder := try Encoder.init(options, header);
         defer encoder.deinit();
         inputAt := 0;
         outputAt := 0;
         while true {
-            input := "";
-            if inputAt < data.len { input = data[inputAt..]; }
-            destination := "";
-            if outputAt < output.len { destination = output[outputAt..]; }
-            progress := try encoder.state.step(input, destination, true);
+            progress := try encoder.state.step(data[inputAt..], output[outputAt..], true);
             inputAt += progress.consumed;
             outputAt += progress.produced;
             if progress.status == .done { return output[..outputAt]; }
@@ -165,31 +326,19 @@ gzip :: scope {
         raise .InvalidData;
     }
 
-    // The bytes the gzip stream `data` inflates to, owned, from `alloc`.
-    decode :: (data: string, maxOutput: i64 = 1073741824, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        try validateOutputLimit(maxOutput);
-        gzipDecompress(data, maxOutput, alloc)
+    // The bytes the gzip stream `data` inflates to, owned, from context.allocator.
+    decode :: (data: string, maxOutput: i64 = 1073741824) -> (string, !compress.Error) {
+        decompressor := try Decompressor.init(maxOutput);
+        defer decompressor.deinit();
+        result := try flate.decodeOwned(*decompressor, data, maxOutput);
+        result.bytes
     }
 
     // The bytes the gzip stream `data` inflates to: the written prefix of
     // `output`, borrowed from it.
-    decodeInto :: (data: string, output: string, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        decoder := try Decoder.init(output.len, alloc);
-        defer decoder.deinit();
-        inputAt := 0;
-        outputAt := 0;
-        while true {
-            input := "";
-            if inputAt < data.len { input = data[inputAt..]; }
-            destination := "";
-            if outputAt < output.len { destination = output[outputAt..]; }
-            progress := try decoder.state.step(input, destination, true);
-            inputAt += progress.consumed;
-            outputAt += progress.produced;
-            if progress.status == .done { return output[..outputAt]; }
-            if progress.status == .needOutput and outputAt >= output.len { raise .OutputLimit; }
-            if progress.status == .needInput and inputAt >= data.len { raise .UnexpectedEnd; }
-        }
-        raise .InvalidData;
+    decodeInto :: (data: string, output: string) -> (string, !compress.Error) {
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressInto(data, output)
     }
 }

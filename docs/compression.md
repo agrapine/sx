@@ -1,9 +1,9 @@
 # Compression, PNG, and ZIP
 
-SX ships dependency-free implementations of raw DEFLATE, zlib, gzip, PNG
-encoding, and ZIP32/ZIP64 archives. Import `modules/std.sx` and use the
-separate `deflate`, `zlib`, `gzip`, `png`, and `zip` scopes. `compress` is
-only their shared contract layer; it is not another codec.
+SX ships dependency-free implementations of raw DEFLATE, zlib, gzip, Brotli,
+PNG encoding, and ZIP32/ZIP64 archives. Import `modules/std.sx` and use the
+separate `deflate`, `zlib`, `gzip`, `brotli`, `png`, and `zip` scopes.
+`compress` is only their shared contract layer; it is not another codec.
 
 ```sx
 @import "modules/std.sx";
@@ -16,12 +16,14 @@ defer context.allocator.deallocBytes(plain.ptr);
 ```
 
 The implementation does not import a C codec or use a system compression
-library. Its deterministic output is pinned to miniz 3.1.2 commit
-`77d0dce8627735138c51770d1799a1ef48f2117d`.
+library. The one-shot calls and the `Compressor` and `Decompressor` of
+DEFLATE, zlib, and gzip run on one whole-buffer engine. The streaming
+`Encoder` and `Decoder` of these formats, ZIP, and `encode` with a strategy
+other than `.default` run on a bounded-window engine.
 
 ## Shared contracts
 
-DEFLATE, zlib, gzip, and ZIP reuse `compress.Error` directly:
+DEFLATE, zlib, gzip, Brotli, and ZIP reuse `compress.Error` directly:
 
 - `InvalidArgument` and `InvalidOptions` reject caller mistakes (a negative
   limit or size, a null sink function, an out-of-range or contradictory
@@ -42,10 +44,13 @@ state.
 
 ## Ownership and limits
 
-Allocating codec operations return storage owned by the allocator passed to
-the call, defaulting to `context.allocator`. Release `result.ptr` through that
-same allocator. An allocating operation never uses a null string as its public
-failure result; allocation failure uses the error channel.
+`deflate`, `zlib`, `gzip`, and `brotli` take no allocator parameter: every
+operation and state allocates from `context.allocator`, and a state keeps the allocator of its
+`init`. Select another allocator with `push .{ allocator = a } { ... }`.
+Allocating codec operations return storage owned by `context.allocator`.
+Release `result.ptr` through that same allocator. An allocating operation
+never uses a null string as its public failure result; allocation failure
+uses the error channel.
 
 Functions whose names end in `Into` initialize a prefix of caller-owned
 storage and return a borrowed slice into that storage. Do not deallocate
@@ -68,8 +73,8 @@ bytes; the corresponding `decodePrefix` and `decodeIntoPrefix` operations
 return both the decoded bytes and the compressed byte count when a stream is
 embedded in a larger input.
 
-`deflate.contracts.Options` selects a compression `level` from 0 through 10
-and a `deflate.contracts.Strategy`; zlib and gzip take the same options. The
+`deflate.Options` selects a compression `level` from 0 through 10 and a
+`deflate.Strategy`. `zlib.Options` and `gzip.Options` are the same type. The
 default is level 6 with the default strategy. Invalid levels raise
 `compress.Error.InvalidOptions`; there is no C-style `-1` default or numeric
 flag word.
@@ -108,6 +113,56 @@ compressed := destination[..outputAt];
 Use `.none` while more independent input windows are expected. Raw DEFLATE
 and zlib also accept `.sync` and `.full`; `.finish` ends the stream. A state
 that has reached `done` is terminal until `reset`.
+
+## Reusable contexts
+
+`deflate`, `zlib`, `gzip`, and `brotli` each expose a `Compressor` and a
+`Decompressor` for a hot path that encodes or decodes whole buffers, such as
+an HTTP response. Each holds one state from `context.allocator`. The tables
+of a `Compressor` grow to the largest input it took, so a warm
+`compressInto` or `decompressInto` call allocates nothing and clears no
+table: a hash table entry from an earlier call reads as empty.
+
+```sx
+compressor := try gzip.Compressor.init(.{ level = 6 });
+defer compressor.deinit();
+decompressor := try gzip.Decompressor.init(1 << 20);
+defer decompressor.deinit();
+
+packed := try compressor.compressInto(body, wbuf);
+plain := try decompressor.decompressInto(packed, rbuf);
+```
+
+`compressInto` raises `OutputLimit` when `dst` is too small; `bound` gives a
+size that is always large enough. `decompressInto` raises `OutputLimit` past
+`dst` or the `maxOutput` of `init`, and `InvalidData` for bytes after the
+stream. The gzip `Decompressor` decodes a stream of one member or of several
+in a row. `reset` changes the level or the limit and keeps the tables.
+
+## Brotli
+
+`brotli` is RFC 7932. `brotli.Options` takes a `quality` from 0 through 11
+(default 4) and a window `lgwin` from 10 through 24 (default 22). It has
+the same `encode`, `encodeInto`, `decode`, `decodeInto`, `bound`,
+`Compressor`, `Decompressor`, `Encoder`, and `Decoder` as the DEFLATE
+formats. The decoder supports the
+static dictionary and its transforms. The encoder uses the last-distance
+ring of the format, and from quality 5 it models literals by the class of
+the previous byte. A Brotli `Compressor` searches the part of its hash table
+that the input of the call fills, so a small input after a large one keeps
+a table that fits the cache. A warm `compressInto` or `decompressInto` call
+allocates nothing.
+
+The Brotli `Encoder` writes a meta-block for each 64 KiB of input (at most
+the window), whose matches reach back into the 64 KiB before it, and ends
+the stream in `finish`. Its memory is fixed by `init`. The `Decoder` decodes
+its input as it comes, in steps as small as one literal, and gives out the
+bytes of a meta-block before the meta-block ends. It stages at most 64 KiB
+of input, and keeps the window that the stream declares and the bytes of
+one meta-block; it does not keep the stream. It raises `OutputLimit` past its
+`maxOutput`, `InvalidData` for bytes after the stream, and `UnexpectedEnd`
+in `finish` for a stream cut short. `reset` on either starts a new stream
+and keeps the buffers.
 
 ## PNG
 

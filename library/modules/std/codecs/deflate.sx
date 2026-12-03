@@ -1,13 +1,84 @@
 // RFC 1951 raw DEFLATE.
 //
-// Allocating operations return allocator-owned bytes. `_into` operations
-// return the initialized prefix borrowed from the caller's output buffer.
+// Allocating operations return bytes owned by context.allocator. `Into`
+// operations return the initialized prefix borrowed from the caller's
+// output buffer.
 
 deflate :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/compress.sx";
     @import "modules/std/internal/compress.sx";
-    contracts :: @import "modules/std/codecs/deflate_contracts.sx";
+    private contracts :: @import "modules/std/codecs/deflate_contracts.sx";
+    Options :: contracts.Options;
+    Strategy :: contracts.Strategy;
+    Flush :: contracts.Flush;
+    private flate :: @import "modules/std/codecs/internal/flate.sx";
+
+    // A reusable encoding context of raw DEFLATE at `options.level`. Its
+    // tables grow to the largest input, so a warm call allocates nothing.
+    Compressor :: struct {
+        state: *flate.Deflater;
+
+        init :: (options: Options = .{}) -> (Compressor, !compress.Error) {
+            try options.validate();
+            state := try flate.Deflater.make(options.level);
+            Compressor{ state = state }
+        }
+
+        reset :: (self: *Compressor, options: Options = .{}) -> !compress.Error {
+            try options.validate();
+            self.state.configure(options.level);
+        }
+
+        // The raw DEFLATE stream of `src`: the written prefix of `dst`,
+        // borrowed from it.
+        compressInto :: (self: *Compressor, src: string, dst: string) -> (string, !compress.Error) {
+            written := try self.state.run(src, dst);
+            dst[..written]
+        }
+
+        deinit :: (self: *Compressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
+        }
+    }
+
+    // A reusable decoding context of raw DEFLATE. A call allocates nothing.
+    Decompressor :: struct {
+        state: *flate.Inflater;
+
+        init :: (maxOutput: i64 = 1073741824) -> (Decompressor, !compress.Error) {
+            state := try flate.Inflater.make(maxOutput);
+            Decompressor{ state = state }
+        }
+
+        reset :: (self: *Decompressor, maxOutput: i64 = 1073741824) -> !compress.Error {
+            try validateOutputLimit(maxOutput);
+            self.state.maxOutput = maxOutput;
+        }
+
+        // The bytes the raw DEFLATE stream `src` inflates to: the written
+        // prefix of `dst`, borrowed from it. Bytes after the last block
+        // are invalid.
+        decompressInto :: (self: *Decompressor, src: string, dst: string) -> (string, !compress.Error) {
+            result := try self.decompressPrefix(src, dst);
+            if result.consumed != src.len { raise .InvalidData; }
+            result.bytes
+        }
+
+        // The bytes the raw DEFLATE stream at the front of `src` inflates
+        // to, the written prefix of `dst`, and the count of bytes of `src`
+        // up to the byte that ends its last block.
+        decompressPrefix :: (self: *Decompressor, src: string, dst: string) -> (compress.DecodeResult, !compress.Error) {
+            result := try self.state.run(src, 0, dst);
+            compress.DecodeResult{ bytes = dst[..result.written], consumed = result.consumed }
+        }
+
+        deinit :: (self: *Decompressor) {
+            if self.state != null { self.state.free(); }
+            self.state = null;
+        }
+    }
 
     bound :: (sourceLen: i64) -> (i64, !compress.Error) {
         compressBound(sourceLen)
@@ -16,14 +87,14 @@ deflate :: scope {
     Encoder :: struct {
         state: Deflater;
 
-        init :: (options: contracts.Options = .{}, alloc: Allocator = context.allocator) -> (Encoder, !compress.Error) {
+        init :: (options: Options = .{}) -> (Encoder, !compress.Error) {
             try options.validate();
-            state := Deflater.initStrategy(options.level, options.strategy, alloc);
+            state := Deflater.initStrategy(options.level, options.strategy, context.allocator);
             if state.allocationFailed { state.deinit(); raise .AllocationFailed; }
             Encoder{ state = state }
         }
 
-        reset :: (self: *Encoder, options: contracts.Options = .{}) -> !compress.Error {
+        reset :: (self: *Encoder, options: Options = .{}) -> !compress.Error {
             try options.validate();
             alloc := self.state.alloc;
             self.state.deinit();
@@ -31,7 +102,7 @@ deflate :: scope {
             if self.state.allocationFailed { raise .AllocationFailed; }
         }
 
-        flush :: (self: *Encoder, input: string, output: string, mode: contracts.Flush = .none) -> (compress.Progress, !compress.Error) {
+        flush :: (self: *Encoder, input: string, output: string, mode: Flush = .none) -> (compress.Progress, !compress.Error) {
             self.state.stepFlush(input, output, mode)
         }
 
@@ -61,9 +132,9 @@ deflate :: scope {
     Decoder :: struct {
         state: Inflater;
 
-        init :: (maxOutput: i64 = 1073741824, alloc: Allocator = context.allocator) -> (Decoder, !compress.Error) {
+        init :: (maxOutput: i64 = 1073741824) -> (Decoder, !compress.Error) {
             try validateOutputLimit(maxOutput);
-            state := Inflater.init(maxOutput, alloc);
+            state := Inflater.init(maxOutput, context.allocator);
             if state.window.ptr == null { state.deinit(); raise .AllocationFailed; }
             Decoder{ state = state }
         }
@@ -99,27 +170,35 @@ deflate :: scope {
         deinit :: (self: *Decoder) { self.deinit(); }
     }
 
-    // The raw DEFLATE stream of `data`, owned, from `alloc`.
-    encode :: (data: string, options: contracts.Options = .{}, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
+    // The raw DEFLATE stream of `data`, owned, from context.allocator.
+    encode :: (data: string, options: Options = .{}) -> (string, !compress.Error) {
         try options.validate();
-        result := deflateStrategy(data, options.level, options.strategy, alloc);
-        if result.ptr == null { raise .AllocationFailed; }
-        result
+        size := try bound(data.len);
+        raw := context.allocator.allocBytes(size);
+        if raw == null { raise .AllocationFailed; }
+        written := encodeInto(data, string{ ptr = raw.([*]u8), len = size }, options) catch |e| {
+            context.allocator.deallocBytes(raw);
+            raise e;
+        };
+        written
     }
 
     // The raw DEFLATE stream of `data`: the written prefix of `output`,
-    // borrowed from it.
-    encodeInto :: (data: string, output: string, options: contracts.Options = .{}, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        encoder := try Encoder.init(options, alloc);
+    // borrowed from it. The default strategy runs on a `Compressor`, the
+    // others on an `Encoder`.
+    encodeInto :: (data: string, output: string, options: Options = .{}) -> (string, !compress.Error) {
+        try options.validate();
+        if options.strategy == .default {
+            compressor := try Compressor.init(options);
+            defer compressor.deinit();
+            return try compressor.compressInto(data, output);
+        }
+        encoder := try Encoder.init(options);
         defer encoder.deinit();
         inputAt := 0;
         outputAt := 0;
         while true {
-            input := "";
-            if inputAt < data.len { input = data[inputAt..]; }
-            destination := "";
-            if outputAt < output.len { destination = output[outputAt..]; }
-            progress := try encoder.flush(input, destination, .finish);
+            progress := try encoder.flush(data[inputAt..], output[outputAt..], .finish);
             inputAt += progress.consumed;
             outputAt += progress.produced;
             if progress.status == .done { return output[..outputAt]; }
@@ -128,34 +207,39 @@ deflate :: scope {
         raise .InvalidData;
     }
 
-    decodePrefix :: (data: string, maxOutput: i64 = 1073741824, alloc: Allocator = context.allocator) -> (compress.DecodeResult, !compress.Error) {
-        try validateOutputLimit(maxOutput);
-        bytes, consumed := try inflateWithConsumed(data, maxOutput, alloc);
-        result : compress.DecodeResult = .{ bytes = bytes, consumed = consumed };
-        result
+    // The bytes the raw DEFLATE stream at the front of `data` inflates to,
+    // owned, from context.allocator, and the count of bytes of `data` the
+    // stream takes.
+    decodePrefix :: (data: string, maxOutput: i64 = 1073741824) -> (compress.DecodeResult, !compress.Error) {
+        decompressor := try Decompressor.init(maxOutput);
+        defer decompressor.deinit();
+        flate.decodeOwned(*decompressor, data, maxOutput)
     }
 
-    // The bytes the raw DEFLATE stream `data` inflates to, owned, from `alloc`.
-    decode :: (data: string, maxOutput: i64 = 1073741824, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        result := try decodePrefix(data, maxOutput, alloc);
+    // The bytes the raw DEFLATE stream `data` inflates to, owned, from context.allocator.
+    decode :: (data: string, maxOutput: i64 = 1073741824) -> (string, !compress.Error) {
+        result := try decodePrefix(data, maxOutput);
         if result.consumed != data.len {
-            alloc.deallocBytes(result.bytes.ptr);
+            context.allocator.deallocBytes(result.bytes.ptr);
             raise .InvalidData;
         }
         result.bytes
     }
 
-    decodeIntoPrefix :: (data: string, output: string, alloc: Allocator = context.allocator) -> (compress.DecodeResult, !compress.Error) {
-        written, consumed := try inflateInto(data, output, false, alloc);
-        result : compress.DecodeResult = .{ bytes = output[..written], consumed = consumed };
-        result
+    // The bytes the raw DEFLATE stream at the front of `data` inflates to:
+    // the written prefix of `output`, borrowed from it, and the count of
+    // bytes of `data` the stream takes.
+    decodeIntoPrefix :: (data: string, output: string) -> (compress.DecodeResult, !compress.Error) {
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressPrefix(data, output)
     }
 
     // The bytes the raw DEFLATE stream `data` inflates to: the written prefix
     // of `output`, borrowed from it.
-    decodeInto :: (data: string, output: string, alloc: Allocator = context.allocator) -> (string, !compress.Error) {
-        result := try decodeIntoPrefix(data, output, alloc);
-        if result.consumed != data.len { raise .InvalidData; }
-        result.bytes
+    decodeInto :: (data: string, output: string) -> (string, !compress.Error) {
+        decompressor := try Decompressor.init(output.len);
+        defer decompressor.deinit();
+        decompressor.decompressInto(data, output)
     }
 }

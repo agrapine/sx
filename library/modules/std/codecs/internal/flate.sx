@@ -1,0 +1,1430 @@
+// RFC 1951 DEFLATE over whole buffers: the engine of the one-shot calls
+// and of the reusable Compressor and Decompressor of std deflate, zlib and
+// gzip. A state is one block from context.allocator; a call on it
+// allocates nothing.
+
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/bits.sx";
+@import "modules/std/simd.sx";
+@import "modules/std/compress.sx";
+private huffman :: @import "modules/std/codecs/internal/huffman.sx";
+
+private LEN_BASE : [29]i64 = .[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+private LEN_EXTRA : [29]i64 = .[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+private DIST_BASE : [30]i64 = .[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+private DIST_EXTRA : [30]i64 = .[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+private PATTERN_STEP : [8]i64 = .[8, 8, 8, 9, 8, 10, 12, 14];
+private CL_ORDER : [19]i64 = .[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// A decoding table entry: the bits it consumes with the extra bits of a
+// length or distance (bits 0..7), the bits of its codeword (8..11), a flag
+// (12..15), and a value (16..31): the literal byte, the length or distance
+// base, or the offset of a subtable whose index width is in bits 8..11 and
+// whose root bits are in bits 0..7. One shift consumes a length or a
+// distance, whose extra bits are the bits consumed past the codeword.
+private LITERAL : u32 : 8192;
+private END : u32 : 16384;
+private SUBTABLE : u32 : 32768;
+private BAD : u32 : 4096;
+
+private LITLEN_ROOT :: 11;
+private DIST_ROOT :: 9;
+private CL_ROOT :: 7;
+private LITLEN_TABLE :: 4096;
+private DIST_TABLE :: 1024;
+
+private WINDOW :: 32768;
+private BLOCK :: 65536;
+private MAX_MATCH :: 258;
+
+private load32 :: (p: [*]u8, at: i64) -> u32 {
+    v : u32 = ---;
+    c.memcpy(*v, *(p[at]), 4);
+    v
+}
+
+private load64 :: (p: [*]u8, at: i64) -> u64 {
+    v : u64 = ---;
+    c.memcpy(*v, *(p[at]), 8);
+    v
+}
+
+private store64 :: (p: [*]u8, at: i64, v: u64) {
+    w := v;
+    c.memcpy(*(p[at]), *w, 8);
+}
+
+private reverse :: (code: i64, len: i64) -> i64 {
+    (bits.reverse(code.(u16)).(i64) >> (16 - len)) & ((1 << len) - 1)
+}
+
+// The bytes and bit position of a decode. Past the input it reads zero
+// bytes and counts them in `overrun`.
+private BitIn :: struct {
+    p: [*]u8;
+    at: i64;
+    end: i64;
+    acc: u64;
+    count: i64;
+    overrun: i64;
+
+    refill :: (self: *BitIn) {
+        if self.at + 8 <= self.end {
+            self.acc = self.acc | (load64(self.p, self.at) << self.count.(u64));
+            self.at += (63 - self.count) >> 3;
+            self.count = self.count | 56;
+            return;
+        }
+        while self.count <= 56 {
+            if self.at < self.end {
+                self.acc = self.acc | (self.p[self.at].(u64) << self.count.(u64));
+            } else {
+                self.overrun += 1;
+            }
+            self.at += 1;
+            self.count += 8;
+        }
+    }
+
+    take :: (self: *BitIn, n: i64) -> i64 {
+        v := (self.acc & ((1.(u64) << n.(u64)) - 1)).(i64);
+        self.acc = self.acc >> n.(u64);
+        self.count -= n;
+        v
+    }
+
+    read :: (self: *BitIn, n: i64) -> (i64, !compress.Error) {
+        if self.count < n { self.refill(); }
+        if self.overrun > 8 { raise .UnexpectedEnd; }
+        self.take(n)
+    }
+
+    // The index of the first byte not consumed.
+    position :: (self: *BitIn) -> i64 { self.at - (self.count >> 3) }
+}
+
+// The result of an inflate: input bytes consumed and output bytes written.
+Inflated :: struct { consumed: i64; written: i64; }
+
+Inflater :: struct {
+    alloc: Allocator;
+    maxOutput: i64;
+    litlen: [LITLEN_TABLE]u32;
+    dist: [DIST_TABLE]u32;
+    codelens: [128]u32;
+    fixedLitlen: [2048]u32;
+    fixedDist: [512]u32;
+    litlenValues: [288]u32;
+    distValues: [32]u32;
+    clValues: [19]u32;
+    lengths: [320]u8;
+
+    make :: (maxOutput: i64) -> (*Inflater, !compress.Error) {
+        if maxOutput < 0 { raise .InvalidArgument; }
+        alloc := context.allocator;
+        raw := alloc.allocBytes(@sizeOf(Inflater));
+        if raw == null { raise .AllocationFailed; }
+        state := raw.(*Inflater);
+        state.alloc = alloc;
+        state.maxOutput = maxOutput;
+        s := 0;
+        while s < 288 {
+            v : u32 = BAD;
+            if s < 256 { v = LITERAL | (s << 16).(u32); }
+            else if s == 256 { v = END; }
+            else if s < 286 { v = ((LEN_BASE[s - 257] << 16) | LEN_EXTRA[s - 257]).(u32); }
+            state.litlenValues[s] = v;
+            s += 1;
+        }
+        s = 0;
+        while s < 32 {
+            state.distValues[s] = if s < 30 then ((DIST_BASE[s] << 16) | DIST_EXTRA[s]).(u32) else BAD;
+            s += 1;
+        }
+        s = 0;
+        while s < 19 { state.clValues[s] = (s << 16).(u32); s += 1; }
+        lens := state.lengths[..].ptr;
+        s = 0;
+        while s < 288 {
+            lens[s] = if s < 144 then 8 else if s < 256 then 9 else if s < 280 then 7 else 8;
+            s += 1;
+        }
+        unused1 := state.build(state.fixedLitlen[..].ptr, LITLEN_ROOT, lens, 288, state.litlenValues[..].ptr) catch { 0 };
+        s = 0;
+        while s < 32 { lens[s] = 5; s += 1; }
+        unused2 := state.build(state.fixedDist[..].ptr, DIST_ROOT, lens, 32, state.distValues[..].ptr) catch { 0 };
+        state
+    }
+
+    free :: (self: *Inflater) { self.alloc.deallocBytes(self); }
+
+    // Fills `table` for the prefix code of `lengths[..n]` with `root` root
+    // bits and the symbol payloads `values`. Unused codes decode as BAD.
+    // The count of entries used.
+    //
+    // The codes of a complete code come in canonical order, sorted by
+    // length, as bit-reversed codewords that a carry from the top bit
+    // advances. The root table starts at the shortest length, takes one
+    // entry for each codeword, and doubles at each next length, so that a
+    // codeword of `len` bits fills every entry that ends in it.
+    build :: (self: *Inflater, table: [*]u32, root: i64, lengths: [*]u8, n: i64, values: [*]u32) -> (i64, !compress.Error) {
+        counts : [16]i64 = ---;
+        odd : [16]i64 = ---;
+        offsets : [16]i64 = ---;
+        sorted : [288]u16 = ---;
+        i := 0;
+        while i < 16 { counts[i] = 0; odd[i] = 0; i += 1; }
+        // Two tables of counts halve the chains of increments of one length.
+        s := 0;
+        while s + 1 < n { counts[lengths[s]] += 1; odd[lengths[s + 1]] += 1; s += 2; }
+        if s < n { counts[lengths[s]] += 1; }
+        i = 0;
+        while i < 16 { counts[i] += odd[i]; i += 1; }
+        counts[0] = 0;
+        left := 1;
+        maxLen := 0;
+        len := 1;
+        while len < 16 {
+            left = (left << 1) - counts[len];
+            if left < 0 { raise .InvalidData; }
+            if counts[len] > 0 { maxLen = len; }
+            len += 1;
+        }
+        size := 1 << root;
+        if left > 0 {
+            // An incomplete code is a single code of one bit, or none.
+            if maxLen > 1 { raise .InvalidData; }
+            i = 0;
+            while i < size { table[i] = BAD; i += 1; }
+            s = 0;
+            while s < n {
+                if lengths[s] == 1 {
+                    at := 0;
+                    while at < size { table[at] = values[s] + 257; at += 2; }
+                }
+                s += 1;
+            }
+            return size;
+        }
+        offsets[1] = 0;
+        len = 1;
+        while len < 15 { offsets[len + 1] = offsets[len] + counts[len]; len += 1; }
+        s = 0;
+        while s < n {
+            l := lengths[s].(i64);
+            if l != 0 {
+                sorted[offsets[l]] = s.(u16);
+                offsets[l] += 1;
+            }
+            s += 1;
+        }
+        k := 0;
+        codeword := 0;
+        len = 1;
+        while counts[len] == 0 { len += 1; }
+        count := counts[len];
+        end := 1 << len;
+        while len <= root {
+            while count > 0 {
+                table[codeword] = values[sorted[k]] + (len | (len << 8)).(u32);
+                k += 1;
+                if codeword == end - 1 {
+                    while len < root {
+                        c.memcpy(*table[end], table, end * 4);
+                        end = end << 1;
+                        len += 1;
+                    }
+                    return size;
+                }
+                bit := 1 << (63 - bits.leadingZeros((codeword ^ (end - 1)).(u64)));
+                codeword = (codeword & (bit - 1)) | bit;
+                count -= 1;
+            }
+            while true {
+                len += 1;
+                if len <= root {
+                    c.memcpy(*table[end], table, end * 4);
+                    end = end << 1;
+                }
+                count = counts[len];
+                if count != 0 { break; }
+            }
+        }
+        // The codewords longer than `root` bits, in subtables. A subtable is
+        // as wide as the codewords left that share its root bits need.
+        end = size;
+        prefix := -1;
+        start := 0;
+        while true {
+            if (codeword & (size - 1)) != prefix {
+                prefix = codeword & (size - 1);
+                start = end;
+                width := len - root;
+                used := count;
+                while used < (1 << width) {
+                    width += 1;
+                    used = (used << 1) + counts[root + width];
+                }
+                end = start + (1 << width);
+                table[prefix] = SUBTABLE | (start << 16).(u32) | (width << 8).(u32) | root.(u32);
+            }
+            entry := values[sorted[k]] + ((len - root) | ((len - root) << 8)).(u32);
+            k += 1;
+            at := start + (codeword >> root);
+            stride := 1 << (len - root);
+            while at < end { table[at] = entry; at += stride; }
+            full := (1 << len) - 1;
+            if codeword == full { return end; }
+            bit := 1 << (63 - bits.leadingZeros((codeword ^ full).(u64)));
+            codeword = (codeword & (bit - 1)) | bit;
+            count -= 1;
+            while count == 0 {
+                len += 1;
+                count = counts[len];
+            }
+        }
+        end
+    }
+
+    // Reads the code lengths of a dynamic block and builds its tables.
+    dynamic :: (self: *Inflater, br: *BitIn) -> !compress.Error {
+        hlit := (try br.read(5)) + 257;
+        hdist := (try br.read(5)) + 1;
+        hclen := (try br.read(4)) + 4;
+        if hlit > 286 or hdist > 30 { raise .InvalidData; }
+        lens := self.lengths[..].ptr;
+        i := 0;
+        while i < 19 { lens[i] = 0; i += 1; }
+        i = 0;
+        while i < hclen { lens[CL_ORDER[i]] = (try br.read(3)).(u8); i += 1; }
+        cl := self.codelens[..].ptr;
+        unused := try self.build(cl, CL_ROOT, lens, 19, self.clValues[..].ptr);
+        total := hlit + hdist;
+        // The reader works in locals: a symbol with its repeat takes at
+        // most 14 bits, and 4 of them fit a refill. An error gives the
+        // locals back to `br`, so `run` sees the bits consumed past the input.
+        acc := br.acc;
+        count := br.count;
+        i = 0;
+        while i < total {
+            if count < 14 {
+                br.acc = acc;
+                br.count = count;
+                br.refill();
+                if br.overrun > 8 { raise .UnexpectedEnd; }
+                acc = br.acc;
+                count = br.count;
+            }
+            e := cl[(acc & 127).(i64)];
+            if (e & BAD) != 0 {
+                br.acc = acc;
+                br.count = count;
+                raise .InvalidData;
+            }
+            acc = acc >> (e & 255).(u64);
+            count -= (e & 255).(i64);
+            symbol := (e >> 16).(i64);
+            if symbol < 16 {
+                lens[i] = symbol.(u8);
+                i += 1;
+                continue;
+            }
+            value : u8 = 0;
+            repeat := 0;
+            if symbol == 16 {
+                if i == 0 {
+                    br.acc = acc;
+                    br.count = count;
+                    raise .InvalidData;
+                }
+                value = lens[i - 1];
+                repeat = 3 + (acc & 3).(i64);
+                acc = acc >> 2;
+                count -= 2;
+            } else if symbol == 17 {
+                repeat = 3 + (acc & 7).(i64);
+                acc = acc >> 3;
+                count -= 3;
+            } else {
+                repeat = 11 + (acc & 127).(i64);
+                acc = acc >> 7;
+                count -= 7;
+            }
+            if i + repeat > total {
+                br.acc = acc;
+                br.count = count;
+                raise .InvalidData;
+            }
+            c.memset(*lens[i], value.(i32), repeat);
+            i += repeat;
+        }
+        br.acc = acc;
+        br.count = count;
+        if lens[256] == 0 { raise .InvalidData; }
+        unused3 := try self.build(self.litlen[..].ptr, LITLEN_ROOT, lens, hlit, self.litlenValues[..].ptr);
+        unused4 := try self.build(self.dist[..].ptr, DIST_ROOT, (*(lens[hlit])).([*]u8), hdist, self.distValues[..].ptr);
+    }
+
+    // Inflates the raw DEFLATE stream at `src[at..]` into `dst`, up to the
+    // last block. A failure after the decode consumed bits past the input
+    // comes from those zero bits, so the stream is truncated. The refill
+    // reads ahead of the bits consumed, which is no truncation.
+    run :: (self: *Inflater, src: string, at: i64, dst: string) -> (Inflated, !compress.Error) {
+        br := BitIn{ p = src.ptr, at = at, end = src.len, acc = 0, count = 0, overrun = 0 };
+        self.decode(*br, src, at, dst) catch |e| {
+            if br.position() > src.len { raise .UnexpectedEnd; }
+            raise e;
+        }
+    }
+
+    decode :: (self: *Inflater, br: *BitIn, src: string, at: i64, dst: string) -> (Inflated, !compress.Error) {
+        out := dst.ptr;
+        limit := if dst.len < self.maxOutput then dst.len else self.maxOutput;
+        pos := 0;
+        final := false;
+        while !final {
+            final = (try br.read(1)) == 1;
+            kind := try br.read(2);
+            if kind == 0 {
+                unused := br.take(br.count & 7);
+                start := br.position();
+                if start + 4 > src.len { raise .UnexpectedEnd; }
+                len := src.ptr[start].(i64) | (src.ptr[start + 1].(i64) << 8);
+                nlen := src.ptr[start + 2].(i64) | (src.ptr[start + 3].(i64) << 8);
+                if (len ^ nlen) != 65535 { raise .InvalidData; }
+                if start + 4 + len > src.len { raise .UnexpectedEnd; }
+                if pos + len > limit { raise .OutputLimit; }
+                if len > 0 { c.memcpy(*(out[pos]), *(src.ptr[start + 4]), len); }
+                pos += len;
+                br.at = start + 4 + len;
+                br.acc = 0;
+                br.count = 0;
+                br.overrun = 0;
+                continue;
+            }
+            litlen : [*]u32 = ---;
+            dist : [*]u32 = ---;
+            if kind == 1 {
+                litlen = self.fixedLitlen[..].ptr;
+                dist = self.fixedDist[..].ptr;
+            } else if kind == 2 {
+                try self.dynamic(br);
+                litlen = self.litlen[..].ptr;
+                dist = self.dist[..].ptr;
+            } else {
+                raise .InvalidData;
+            }
+            litRoot := LITLEN_ROOT;
+            distRoot := DIST_ROOT;
+            litMask := ((1 << LITLEN_ROOT) - 1).(u64);
+            distMask := ((1 << DIST_ROOT) - 1).(u64);
+            // The fast loop runs while 16 input bytes remain and the output
+            // has room for two literals and the longest match with a 16-byte
+            // overshoot, so a step checks no bound. A refill gives 56 bits:
+            // three literals, or a length and a distance with their extra
+            // bits. Literals that end in a match keep the entry they read
+            // and refill once more.
+            p := src.ptr;
+            acc := br.acc;
+            count := br.count;
+            ip := br.at;
+            inEnd := src.len - 16;
+            room := if limit < dst.len - 16 then limit else dst.len - 16;
+            outEnd := room - 260;
+            ended := false;
+            while ip < inEnd and pos < outEnd {
+                acc = acc | (load64(p, ip) << count.(u64));
+                ip += (63 - count) >> 3;
+                count = count | 56;
+                e := litlen[(acc & litMask).(i64)];
+                if (e & LITERAL) != 0 {
+                    acc = acc >> (e & 255).(u64);
+                    count -= (e & 255).(i64);
+                    out[pos] = (e >> 16).(u8);
+                    e = litlen[(acc & litMask).(i64)];
+                    if (e & LITERAL) != 0 {
+                        acc = acc >> (e & 255).(u64);
+                        count -= (e & 255).(i64);
+                        out[pos + 1] = (e >> 16).(u8);
+                        e = litlen[(acc & litMask).(i64)];
+                        if (e & LITERAL) != 0 {
+                            acc = acc >> (e & 255).(u64);
+                            count -= (e & 255).(i64);
+                            out[pos + 2] = (e >> 16).(u8);
+                            pos += 3;
+                            continue;
+                        }
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                    acc = acc | (load64(p, ip) << count.(u64));
+                    ip += (63 - count) >> 3;
+                    count = count | 56;
+                }
+                if (e & SUBTABLE) != 0 {
+                    acc = acc >> litRoot.(u64);
+                    count -= litRoot;
+                    e = litlen[(e >> 16).(i64) + (acc & ((1.(u64) << ((e >> 8) & 15).(u64)) - 1)).(i64)];
+                    if (e & LITERAL) != 0 {
+                        acc = acc >> (e & 255).(u64);
+                        count -= (e & 255).(i64);
+                        out[pos] = (e >> 16).(u8);
+                        pos += 1;
+                        continue;
+                    }
+                }
+                if (e & (END | BAD)) != 0 {
+                    acc = acc >> (e & 255).(u64);
+                    count -= (e & 255).(i64);
+                    if (e & BAD) != 0 { raise .InvalidData; }
+                    ended = true;
+                    break;
+                }
+                saved := acc;
+                acc = acc >> (e & 255).(u64);
+                count -= (e & 255).(i64);
+                length := (e >> 16).(i64) + ((saved & ((1.(u64) << (e & 255).(u64)) - 1)) >> ((e >> 8) & 15).(u64)).(i64);
+                d := dist[(acc & distMask).(i64)];
+                if (d & SUBTABLE) != 0 {
+                    acc = acc >> distRoot.(u64);
+                    count -= distRoot;
+                    d = dist[(d >> 16).(i64) + (acc & ((1.(u64) << ((d >> 8) & 15).(u64)) - 1)).(i64)];
+                }
+                if (d & BAD) != 0 { raise .InvalidData; }
+                saved = acc;
+                acc = acc >> (d & 255).(u64);
+                count -= (d & 255).(i64);
+                distance := (d >> 16).(i64) + ((saved & ((1.(u64) << (d & 255).(u64)) - 1)) >> ((d >> 8) & 15).(u64)).(i64);
+                if distance > pos { raise .InvalidData; }
+                from := pos - distance;
+                // A copy writes whole words past `length`, which the room
+                // past `outEnd` holds.
+                if distance >= 16 {
+                    simd.store(*out[pos], simd.load(@Vector(16, u8), *out[from]));
+                    simd.store(*out[pos + 16], simd.load(@Vector(16, u8), *out[from + 16]));
+                    k := 32;
+                    while k < length {
+                        simd.store(*out[pos + k], simd.load(@Vector(16, u8), *out[from + k]));
+                        k += 16;
+                    }
+                } else if distance >= 8 {
+                    store64(out, pos, load64(out, from));
+                    store64(out, pos + 8, load64(out, from + 8));
+                    store64(out, pos + 16, load64(out, from + 16));
+                    store64(out, pos + 24, load64(out, from + 24));
+                    k := 32;
+                    while k < length {
+                        store64(out, pos + k, load64(out, from + k));
+                        k += 8;
+                    }
+                } else if distance == 1 {
+                    v := simd.splat(@Vector(16, u8), out[from]);
+                    simd.store(*out[pos], v);
+                    simd.store(*out[pos + 16], v);
+                    k := 32;
+                    while k < length { simd.store(*out[pos + k], v); k += 16; }
+                } else {
+                    // The first 8 bytes repeat the pattern, and from then on
+                    // a word read back by the least multiple of `distance`
+                    // not below 8 repeats it.
+                    out[pos] = out[from];
+                    out[pos + 1] = out[from + 1];
+                    out[pos + 2] = out[from + 2];
+                    out[pos + 3] = out[from + 3];
+                    out[pos + 4] = out[from + 4];
+                    out[pos + 5] = out[from + 5];
+                    out[pos + 6] = out[from + 6];
+                    out[pos + 7] = out[from + 7];
+                    step := PATTERN_STEP[distance];
+                    k := 8;
+                    while k < length {
+                        store64(out, pos + k, load64(out, pos + k - step));
+                        k += 8;
+                    }
+                }
+                pos += length;
+            }
+            br.acc = acc;
+            br.count = count;
+            br.at = ip;
+            while !ended {
+                br.refill();
+                e := litlen[(br.acc & litMask).(i64)];
+                if (e & SUBTABLE) != 0 {
+                    unused := br.take(litRoot);
+                    e = litlen[(e >> 16).(i64) + (br.acc & ((1.(u64) << ((e >> 8) & 15).(u64)) - 1)).(i64)];
+                }
+                taken := br.take((e & 255).(i64));
+                if (e & LITERAL) != 0 {
+                    if pos >= limit { raise .OutputLimit; }
+                    out[pos] = (e >> 16).(u8);
+                    pos += 1;
+                    continue;
+                }
+                if (e & (END | BAD)) != 0 {
+                    if (e & BAD) != 0 { raise .InvalidData; }
+                    break;
+                }
+                length := (e >> 16).(i64) + (taken >> ((e >> 8) & 15).(i64));
+                d := dist[(br.acc & distMask).(i64)];
+                if (d & SUBTABLE) != 0 {
+                    unused2 := br.take(distRoot);
+                    d = dist[(d >> 16).(i64) + (br.acc & ((1.(u64) << ((d >> 8) & 15).(u64)) - 1)).(i64)];
+                }
+                if (d & BAD) != 0 { raise .InvalidData; }
+                distance := (d >> 16).(i64) + (br.take((d & 255).(i64)) >> ((d >> 8) & 15).(i64));
+                if distance > pos { raise .InvalidData; }
+                if br.overrun > 8 { raise .UnexpectedEnd; }
+                if pos + length > limit { raise .OutputLimit; }
+                from := pos - distance;
+                if pos + length + 8 <= dst.len {
+                    if distance >= 8 {
+                        k := 0;
+                        while k < length {
+                            store64(out, pos + k, load64(out, from + k));
+                            k += 8;
+                        }
+                    } else if distance == 1 {
+                        v := out[from].(u64) * 0x0101010101010101;
+                        k := 0;
+                        while k < length { store64(out, pos + k, v); k += 8; }
+                    } else {
+                        k := 0;
+                        while k < length { out[pos + k] = out[from + k]; k += 1; }
+                    }
+                } else {
+                    k := 0;
+                    while k < length { out[pos + k] = out[from + k]; k += 1; }
+                }
+                pos += length;
+            }
+            if br.overrun > 8 { raise .UnexpectedEnd; }
+        }
+        end := br.position();
+        if end > src.len { raise .UnexpectedEnd; }
+        Inflated{ consumed = end - at, written = pos }
+    }
+}
+
+// The bytes written by an encode, with overflow kept as a flag so the
+// caller raises once.
+private BitOut :: struct {
+    p: [*]u8;
+    cap: i64;
+    pos: i64;
+    acc: u64;
+    count: i64;
+    overflow: bool;
+
+    // Adds `n` bits. The bits pending stay at most 64.
+    put :: (self: *BitOut, value: i64, n: i64) {
+        self.acc = self.acc | (value.(u64) << self.count.(u64));
+        self.count += n;
+    }
+
+    // Writes the whole pending bytes, leaving at most 7 bits.
+    flush :: (self: *BitOut) {
+        k := self.count >> 3;
+        if self.pos + 8 <= self.cap {
+            store64(self.p, self.pos, self.acc);
+        } else {
+            j := 0;
+            while j < k {
+                if self.pos + j < self.cap { self.p[self.pos + j] = (self.acc >> (8 * j).(u64)).(u8); } else { self.overflow = true; }
+                j += 1;
+            }
+        }
+        self.pos += k;
+        self.acc = if k == 8 then 0 else self.acc >> (8 * k).(u64);
+        self.count -= 8 * k;
+    }
+
+    write :: (self: *BitOut, value: i64, n: i64) {
+        self.put(value, n);
+        self.flush();
+    }
+
+    // Pads to a byte boundary and writes every pending byte.
+    align :: (self: *BitOut) {
+        self.flush();
+        if self.count > 0 {
+            if self.pos < self.cap { self.p[self.pos] = self.acc.(u8); } else { self.overflow = true; }
+            self.pos += 1;
+        }
+        self.acc = 0;
+        self.count = 0;
+    }
+}
+
+// The bit-reversed canonical codes of `depth[..n]`. Unused symbols come
+// in runs, which the loops pass 8 at a time.
+private assignCodes :: (depth: [*]u8, codes: [*]u16, n: i64) {
+    counts : [16]i64 = ---;
+    next : [16]i64 = ---;
+    i := 0;
+    while i < 16 { counts[i] = 0; i += 1; }
+    c.memset(codes, 0, n * 2);
+    i = 0;
+    while i < n {
+        if i + 8 <= n and load64(depth, i) == 0 { i += 8; continue; }
+        counts[depth[i]] += 1;
+        i += 1;
+    }
+    counts[0] = 0;
+    value := 0;
+    len := 1;
+    while len < 16 {
+        value = (value + counts[len - 1]) << 1;
+        next[len] = value;
+        len += 1;
+    }
+    i = 0;
+    while i < n {
+        if i + 8 <= n and load64(depth, i) == 0 { i += 8; continue; }
+        len = depth[i].(i64);
+        if len > 0 {
+            codes[i] = reverse(next[len], len).(u16);
+            next[len] += 1;
+        }
+        i += 1;
+    }
+}
+
+private Match :: struct { len: i64; dist: i64; }
+
+private hashWord :: (word: u32, shift: u64) -> i64 {
+    (((word.(u64) * 2654435761) & 4294967295) >> shift).(i64)
+}
+
+private matchLength :: (p: [*]u8, a: i64, b: i64, limit: i64) -> i64 {
+    len := 0;
+    while b + len + 8 <= limit {
+        diff := load64(p, a + len) ^ load64(p, b + len);
+        if diff != 0 { return len + (bits.trailingZeros(diff) >> 3); }
+        len += 8;
+    }
+    while b + len < limit and p[a + len] == p[b + len] { len += 1; }
+    len
+}
+
+// The longest match at `i` longer than `atLeast` among the newest `depth`
+// positions of its hash in `heads` and `chain`, which then take `i`; a
+// distance of 0 when there is none. A 4-byte match counts only up to the
+// distance `farFour`. The tables and parameters come as
+// arguments, so that the stores to the tables reload none of them.
+private findMatch :: (p: [*]u8, i: i64, end: i64, heads: [*]u32, chain: [*]u32, mask: i64, base: i64, shift: u64, depth: i64, nice: i64, atLeast: i64, farFour: i64) -> Match {
+    best := Match{ len = atLeast, dist = 0 };
+    word := load32(p, i);
+    // Past a restart in the middle of a call `base` is below 1, and an
+    // empty bucket holds 0.
+    low := if base > 1 then base else 1;
+    h := hashWord(word, shift);
+    entry := heads[h].(i64);
+    chain[i & mask] = entry.(u32);
+    heads[h] = (i + base).(u32);
+    limit := if end - i > MAX_MATCH then i + MAX_MATCH else end;
+    if i + atLeast >= limit { return best; }
+    left := depth;
+    previous := i;
+    while left > 0 and entry >= low {
+        cand := entry - base;
+        // A chain runs to older positions. A link past the window or to a
+        // newer position was written over.
+        if cand >= previous or i - cand > WINDOW or i - cand > mask { break; }
+        // A longer match also holds the 4 bytes that end at `best.len`.
+        if (best.len == 0 or load32(p, cand + best.len - 3) == load32(p, i + best.len - 3)) and load32(p, cand) == word {
+            len := 4 + matchLength(p, cand + 4, i + 4, limit);
+            if len > best.len {
+                best = .{ len = len, dist = i - cand };
+                if len >= nice or i + len >= limit { break; }
+            }
+        }
+        previous = cand;
+        entry = chain[cand & mask].(i64);
+        left -= 1;
+    }
+    // The search runs newest first, so no nearer 4-byte match exists.
+    if best.len == 4 and best.dist > farFour { return Match{ len = 0, dist = 0 }; }
+    best
+}
+
+Deflater :: struct {
+    alloc: Allocator;
+    level: i64;
+    // The candidates a search reads at most, the match length that ends a
+    // search, and the positions after a match that may give a longer one.
+    depth: i64;
+    nice: i64;
+    lazy: i64;
+    // The newest position of each hash, and for each position of the
+    // window the position before it with the same hash. An entry is a
+    // position plus `base`: entries below `base` belong to an earlier call
+    // and end a chain, so a call starts without clearing the tables.
+    heads: []u32;
+    tableBits: i64;
+    chain: []u32;
+    base: i64;
+    seqs: []u32;
+    // The extra bits of the matches of the block that `seqs` holds.
+    extraBits: i64;
+    scratch: [6 * 288]i64;
+    litCounts: [288]u32;
+    distCounts: [32]u32;
+    clCounts: [19]u32;
+    litDepth: [288]u8;
+    distDepth: [32]u8;
+    clDepth: [19]u8;
+    litCodes: [288]u16;
+    litPacked: [288]u32;
+    distCodes: [32]u16;
+    clCodes: [19]u16;
+    lengthSymbol: [259]u16;
+    distSymbol: [512]u8;
+    runs: [320]u8;
+    runExtra: [320]u8;
+
+    make :: (level: i64) -> (*Deflater, !compress.Error) {
+        alloc := context.allocator;
+        raw := alloc.allocBytes(@sizeOf(Deflater));
+        if raw == null { raise .AllocationFailed; }
+        state := raw.(*Deflater);
+        state.alloc = alloc;
+        state.heads = .{ ptr = null, len = 0 };
+        state.tableBits = 0;
+        state.chain = .{ ptr = null, len = 0 };
+        state.base = 1;
+        state.seqs = .{ ptr = null, len = 0 };
+        s := 0;
+        while s < 29 {
+            l := LEN_BASE[s];
+            top := if s == 28 then 259 else LEN_BASE[s] + (1 << LEN_EXTRA[s]);
+            while l < top { state.lengthSymbol[l] = (257 + s).(u16); l += 1; }
+            s += 1;
+        }
+        s = 0;
+        while s < 30 {
+            d := DIST_BASE[s];
+            top := d + (1 << DIST_EXTRA[s]);
+            while d < top {
+                if d <= 256 { state.distSymbol[d - 1] = s.(u8); }
+                else if ((d - 1) & 127) == 0 { state.distSymbol[256 + ((d - 1) >> 7)] = s.(u8); }
+                d += 1;
+            }
+            s += 1;
+        }
+        state.configure(level);
+        state
+    }
+
+    configure :: (self: *Deflater, level: i64) {
+        self.level = level;
+        DEPTH : [11]i64 = .[0, 4, 4, 6, 8, 16, 32, 64, 128, 256, 1024];
+        NICE : [11]i64 = .[0, 16, 16, 32, 32, 64, 128, 258, 258, 258, 258];
+        self.depth = DEPTH[level];
+        self.nice = NICE[level];
+        self.lazy = if level >= 4 then 1 else 0;
+    }
+
+    free :: (self: *Deflater) {
+        if self.heads.ptr != null { self.alloc.deallocBytes(self.heads.ptr); }
+        if self.chain.ptr != null { self.alloc.deallocBytes(self.chain.ptr); }
+        if self.seqs.ptr != null { self.alloc.deallocBytes(self.seqs.ptr); }
+        self.alloc.deallocBytes(self);
+    }
+
+    prepare :: (self: *Deflater, len: i64) -> !compress.Error {
+        // About one head a position, up to 2^15.
+        wanted := bits.bitLength(len);
+        if wanted < 8 { wanted = 8; }
+        if wanted > 15 { wanted = 15; }
+        if wanted > self.tableBits {
+            size := 1 << wanted;
+            raw := self.alloc.allocBytes(size * 4);
+            if raw == null { raise .AllocationFailed; }
+            if self.heads.ptr != null { self.alloc.deallocBytes(self.heads.ptr); }
+            c.memset(raw, 0, size * 4);
+            self.heads = .{ ptr = raw.([*]u32), len = size };
+            self.tableBits = wanted;
+            self.base = 1;
+        }
+        // The chain is as long as the window or the input, whichever is
+        // shorter.
+        links := if len < WINDOW then 1 << bits.bitLength(len) else WINDOW;
+        if links > self.chain.len {
+            raw := self.alloc.allocBytes(links * 4);
+            if raw == null { raise .AllocationFailed; }
+            if self.chain.ptr != null { self.alloc.deallocBytes(self.chain.ptr); }
+            self.chain = .{ ptr = raw.([*]u32), len = links };
+        }
+        block := if len < BLOCK then len else BLOCK;
+        needed := 3 * (block / 4 + 2);
+        if needed > self.seqs.len {
+            raw := self.alloc.allocBytes(needed * 4);
+            if raw == null { raise .AllocationFailed; }
+            if self.seqs.ptr != null { self.alloc.deallocBytes(self.seqs.ptr); }
+            self.seqs = .{ ptr = raw.([*]u32), len = needed };
+        }
+    }
+
+    // The longest match at `i` among the newest `depth` positions of its
+    // hash, which then takes `i`.
+    search :: (self: *Deflater, p: [*]u8, i: i64, end: i64) -> Match {
+        findMatch(p, i, end, self.heads.ptr, self.chain.ptr, self.chain.len - 1, self.base, (32 - self.tableBits).(u64), self.depth, self.nice, 0, WINDOW)
+    }
+
+    // Writes the raw DEFLATE stream of `src` to `dst`; the bytes written.
+    run :: (self: *Deflater, src: string, dst: string) -> (i64, !compress.Error) {
+        try self.prepare(src.len);
+        w := BitOut{ p = dst.ptr, cap = dst.len, pos = 0, acc = 0, count = 0, overflow = false };
+        if src.len == 0 {
+            // A final fixed block holding only the end of block.
+            w.put(3, 3);
+            w.put(0, 7);
+            w.align();
+            if w.overflow { raise .OutputLimit; }
+            return w.pos;
+        }
+        at := 0;
+        while at < src.len {
+            end := if src.len - at > BLOCK then at + BLOCK else src.len;
+            if self.base + end + 1 >= 4294967295 {
+                c.memset(self.heads.ptr, 0, self.heads.len * 4);
+                self.base = 1 - at;
+            }
+            if self.level == 0 {
+                self.stored(*w, src, at, end, end == src.len);
+            } else {
+                count := 0;
+                if self.lazy == 0 and self.depth <= 4 {
+                    count = self.parseFast(src, at, end);
+                } else {
+                    count = self.parse(src, at, end);
+                    self.symbols(src, at, count);
+                }
+                self.block(*w, src, at, end, count, end == src.len);
+            }
+            at = end;
+        }
+        w.align();
+        self.base += src.len + 1;
+        if w.overflow { raise .OutputLimit; }
+        w.pos
+    }
+
+    stored :: (self: *Deflater, w: *BitOut, src: string, start: i64, end: i64, final: bool) {
+        at := start;
+        while true {
+            n := if end - at > 65535 then 65535 else end - at;
+            last := final and at + n == end;
+            w.put(if last then 1 else 0, 3);
+            w.align();
+            if w.pos + 4 + n <= w.cap {
+                w.p[w.pos] = (n & 255).(u8);
+                w.p[w.pos + 1] = (n >> 8).(u8);
+                w.p[w.pos + 2] = ((n ^ 65535) & 255).(u8);
+                w.p[w.pos + 3] = ((n ^ 65535) >> 8).(u8);
+                if n > 0 { c.memcpy(*(w.p[w.pos + 4]), *(src.ptr[at]), n); }
+            } else {
+                w.overflow = true;
+            }
+            w.pos += 4 + n;
+            at += n;
+            if at >= end { break; }
+        }
+    }
+
+    // Finds the matches of `src[start..end]`: triples of literal count,
+    // match length and distance in `seqs`. The count of words used.
+    parse :: (self: *Deflater, src: string, start: i64, end: i64) -> i64 {
+        p := src.ptr;
+        seqs := self.seqs.ptr;
+        heads := self.heads.ptr;
+        chain := self.chain.ptr;
+        mask := self.chain.len - 1;
+        base := self.base;
+        shift := (32 - self.tableBits).(u64);
+        depth := self.depth;
+        lazy := self.lazy;
+        nice := self.nice;
+        // Without lazy matching a 4-byte match past 4096 bytes costs about
+        // as many bits as its literals. With it, refusing one costs more
+        // searches than it saves bits.
+        farFour := if lazy == 0 then 4096 else WINDOW;
+        count := 0;
+        i := start;
+        literalStart := start;
+        last := end - 4;
+        // The match that waits for the lazy search after it, at `pendAt`.
+        // The one search below takes both roles, so that it inlines. `i`
+        // is the next position that no search inserted.
+        pendLen := 0;
+        pendDist := 0;
+        pendAt := 0;
+        steps := 0;
+        // The hash reads 4 bytes, and a match reaches no further than the
+        // end of the input.
+        while true {
+            if pendLen > 0 and (steps >= lazy or pendLen >= nice or i > last) {
+                seqs[count] = (pendAt - literalStart).(u32);
+                seqs[count + 1] = pendLen.(u32);
+                seqs[count + 2] = pendDist.(u32);
+                count += 3;
+                matchEnd := pendAt + pendLen;
+                stop := if matchEnd <= last then matchEnd else last + 1;
+                j := i;
+                while j < stop {
+                    h := hashWord(load32(p, j), shift);
+                    chain[j & mask] = heads[h];
+                    heads[h] = (j + base).(u32);
+                    j += 1;
+                    // A match of 64 bytes or more inserts 2 positions at each end.
+                    if pendLen >= 64 and j == i + 2 and matchEnd - 2 > j { j = matchEnd - 2; }
+                }
+                i = matchEnd;
+                literalStart = i;
+                pendLen = 0;
+                continue;
+            }
+            if i > last { break; }
+            // The search after a match reads half the depth, for a longer
+            // one.
+            m := findMatch(p, i, end, heads, chain, mask, base, shift, if pendLen > 0 then depth >> 1 else depth, nice, if pendLen > 0 then pendLen - 1 else 0, farFour);
+            i += 1;
+            if pendLen > 0 {
+                // A byte of length is worth about 4 bits of distance: the
+                // later match wins when it saves more than 2 bits.
+                if m.dist == 0 or 4 * (m.len - pendLen) + bits.bitLength(pendDist.(u64)) - bits.bitLength(m.dist.(u64)) <= 2 {
+                    steps = lazy;
+                } else {
+                    pendLen = m.len;
+                    pendDist = m.dist;
+                    pendAt = i - 1;
+                    steps = 0;
+                }
+                continue;
+            }
+            if m.len == 0 { continue; }
+            pendLen = m.len;
+            pendDist = m.dist;
+            pendAt = i - 1;
+            steps = 0;
+        }
+        seqs[count] = (end - literalStart).(u32);
+        seqs[count + 1] = 0;
+        seqs[count + 2] = 0;
+        count + 3
+    }
+
+    // Counts the symbols of the `count` words of `seqs` from `start`, and
+    // puts the symbol of each length and distance in its bits 16 and up.
+    symbols :: (self: *Deflater, src: string, start: i64, count: i64) {
+        p := src.ptr;
+        seqs := self.seqs.ptr;
+        lit := self.litCounts[..].ptr;
+        dc := self.distCounts[..].ptr;
+        lengthSymbol := self.lengthSymbol[..].ptr;
+        distSymbol := self.distSymbol[..].ptr;
+        c.memset(lit, 0, 288 * 4);
+        c.memset(dc, 0, 32 * 4);
+        extraBits := 0;
+        pos := start;
+        k := 0;
+        while k < count {
+            e := pos + seqs[k].(i64);
+            while pos < e { lit[p[pos]] += 1; pos += 1; }
+            len := seqs[k + 1].(i64);
+            if len != 0 {
+                dist := seqs[k + 2].(i64);
+                ls := lengthSymbol[len].(i64);
+                ds := (if dist <= 256 then distSymbol[dist - 1] else distSymbol[256 + ((dist - 1) >> 7)]).(i64);
+                lit[ls] += 1;
+                dc[ds] += 1;
+                extraBits += LEN_EXTRA[ls - 257] + DIST_EXTRA[ds];
+                seqs[k + 1] = (len | (ls << 16)).(u32);
+                seqs[k + 2] = (dist | (ds << 16)).(u32);
+                pos += len;
+            }
+            k += 3;
+        }
+        self.extraBits = extraBits;
+    }
+
+    // `parse` and `symbols` without lazy matching, from the newest 4
+    // positions of each hash, which a bucket of 4 entries holds newest
+    // first.
+    parseFast :: (self: *Deflater, src: string, start: i64, end: i64) -> i64 {
+        p := src.ptr;
+        seqs := self.seqs.ptr;
+        lit := self.litCounts[..].ptr;
+        dc := self.distCounts[..].ptr;
+        lengthSymbol := self.lengthSymbol[..].ptr;
+        distSymbol := self.distSymbol[..].ptr;
+        c.memset(lit, 0, 288 * 4);
+        c.memset(dc, 0, 32 * 4);
+        extraBits := 0;
+        heads := self.heads.ptr;
+        base := self.base;
+        low := if base > 1 then base else 1;
+        shift := (34 - self.tableBits).(u64);
+        count := 0;
+        i := start;
+        literalStart := start;
+        last := end - 4;
+        while i <= last {
+            word := load32(p, i);
+            h := hashWord(word, shift) << 2;
+            e0 := heads[h].(i64);
+            e1 := heads[h + 1].(i64);
+            e2 := heads[h + 2].(i64);
+            e3 := heads[h + 3].(i64);
+            heads[h + 3] = e2.(u32);
+            heads[h + 2] = e1.(u32);
+            heads[h + 1] = e0.(u32);
+            heads[h] = (i + base).(u32);
+            limit := if end - i > MAX_MATCH then i + MAX_MATCH else end;
+            len := 0;
+            dist := 0;
+            if e0 >= low {
+                cand := e0 - base;
+                if i - cand <= WINDOW and load32(p, cand) == word {
+                    len = 4 + matchLength(p, cand + 4, i + 4, limit);
+                    dist = i - cand;
+                }
+                // A longer match also holds the 4 bytes that end at `len`.
+                if e1 >= low and i + len < limit {
+                    cand = e1 - base;
+                    if i - cand <= WINDOW and (len == 0 or load32(p, cand + len - 3) == load32(p, i + len - 3)) and load32(p, cand) == word {
+                        l := 4 + matchLength(p, cand + 4, i + 4, limit);
+                        if l > len { len = l; dist = i - cand; }
+                    }
+                    if e2 >= low and i + len < limit {
+                        cand = e2 - base;
+                        if i - cand <= WINDOW and (len == 0 or load32(p, cand + len - 3) == load32(p, i + len - 3)) and load32(p, cand) == word {
+                            l := 4 + matchLength(p, cand + 4, i + 4, limit);
+                            if l > len { len = l; dist = i - cand; }
+                        }
+                        if e3 >= low and i + len < limit {
+                            cand = e3 - base;
+                            if i - cand <= WINDOW and (len == 0 or load32(p, cand + len - 3) == load32(p, i + len - 3)) and load32(p, cand) == word {
+                                l := 4 + matchLength(p, cand + 4, i + 4, limit);
+                                if l > len { len = l; dist = i - cand; }
+                            }
+                        }
+                    }
+                }
+            }
+            // Without lazy matching a 4-byte match past 4096 bytes costs
+            // about as many bits as its literals.
+            if len == 0 or (len == 4 and dist > 4096) {
+                i += 1 + ((i - literalStart) >> 5);
+                continue;
+            }
+            j := literalStart;
+            while j < i { lit[p[j]] += 1; j += 1; }
+            ls := lengthSymbol[len].(i64);
+            ds := (if dist <= 256 then distSymbol[dist - 1] else distSymbol[256 + ((dist - 1) >> 7)]).(i64);
+            lit[ls] += 1;
+            dc[ds] += 1;
+            extraBits += LEN_EXTRA[ls - 257] + DIST_EXTRA[ds];
+            seqs[count] = (i - literalStart).(u32);
+            seqs[count + 1] = (len | (ls << 16)).(u32);
+            seqs[count + 2] = (dist | (ds << 16)).(u32);
+            count += 3;
+            matchEnd := i + len;
+            stop := if matchEnd <= last then matchEnd else last + 1;
+            j = i + 1;
+            while j < stop {
+                g := hashWord(load32(p, j), shift) << 2;
+                heads[g + 3] = heads[g + 2];
+                heads[g + 2] = heads[g + 1];
+                heads[g + 1] = heads[g];
+                heads[g] = (j + base).(u32);
+                j += 1;
+                if j == i + 2 and len > 8 { j = matchEnd - 2; }
+            }
+            i = matchEnd;
+            literalStart = i;
+        }
+        j := literalStart;
+        while j < end { lit[p[j]] += 1; j += 1; }
+        seqs[count] = (end - literalStart).(u32);
+        seqs[count + 1] = 0;
+        seqs[count + 2] = 0;
+        self.extraBits = extraBits;
+        count + 3
+    }
+
+    // Writes one block of the sequences: dynamic, fixed or stored, the
+    // smallest.
+    block :: (self: *Deflater, w: *BitOut, src: string, start: i64, end: i64, count: i64, final: bool) {
+        p := src.ptr;
+        seqs := self.seqs.ptr;
+        lit := self.litCounts[..].ptr;
+        dc := self.distCounts[..].ptr;
+        extraBits := self.extraBits;
+        lit[256] = 1;
+        i := 0;
+        scratch := self.scratch[..].ptr;
+        litDepth := self.litDepth[..].ptr;
+        distDepth := self.distDepth[..].ptr;
+        huffman.buildDepths(lit, 286, 15, litDepth, scratch);
+        huffman.buildDepths(dc, 30, 15, distDepth, scratch);
+        // One used symbol still needs a 1-bit code.
+        usedLit := 0;
+        onlyLit := 0;
+        i = 0;
+        while i < 286 { if lit[i] != 0 { usedLit += 1; onlyLit = i; } i += 1; }
+        if usedLit == 1 { litDepth[onlyLit] = 1; }
+        usedDist := 0;
+        onlyDist := 0;
+        i = 0;
+        while i < 30 { if dc[i] != 0 { usedDist += 1; onlyDist = i; } i += 1; }
+        if usedDist <= 1 { distDepth[onlyDist] = 1; }
+        hlit := 286;
+        while hlit > 257 and litDepth[hlit - 1] == 0 { hlit -= 1; }
+        hdist := 30;
+        while hdist > 1 and distDepth[hdist - 1] == 0 { hdist -= 1; }
+        runCount := self.runLengths(hlit, hdist);
+        cl := self.clCounts[..].ptr;
+        clDepth := self.clDepth[..].ptr;
+        huffman.buildDepths(cl, 19, 7, clDepth, scratch);
+        usedCl := 0;
+        onlyCl := 0;
+        i = 0;
+        while i < 19 { if cl[i] != 0 { usedCl += 1; onlyCl = i; } i += 1; }
+        if usedCl == 1 { clDepth[onlyCl] = 1; }
+        hclen := 19;
+        while hclen > 4 and clDepth[CL_ORDER[hclen - 1]] == 0 { hclen -= 1; }
+
+        dynamicBits := 17 + 3 * hclen + extraBits;
+        fixedBits := 3 + extraBits;
+        i = 0;
+        while i < 19 {
+            dynamicBits += cl[i].(i64) * clDepth[i].(i64);
+            i += 1;
+        }
+        i = 0;
+        while i < runCount {
+            r := self.runs[i].(i64);
+            dynamicBits += if r == 16 then 2 else if r == 17 then 3 else if r == 18 then 7 else 0;
+            i += 1;
+        }
+        i = 0;
+        while i < 286 {
+            n := lit[i].(i64);
+            if n != 0 {
+                dynamicBits += n * litDepth[i].(i64);
+                fixedBits += n * (if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else 8);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < 30 {
+            n := dc[i].(i64);
+            dynamicBits += n * distDepth[i].(i64);
+            fixedBits += n * 5;
+            i += 1;
+        }
+        storedBits := (end - start) * 8 + 40 * ((end - start) / 65535 + 1) + 7;
+        if storedBits < dynamicBits and storedBits < fixedBits {
+            self.stored(w, src, start, end, final);
+            return;
+        }
+        litCodes := self.litCodes[..].ptr;
+        distCodes := self.distCodes[..].ptr;
+        if fixedBits <= dynamicBits {
+            w.write(if final then 3 else 2, 3);
+            i = 0;
+            while i < 288 { litDepth[i] = if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else 8; i += 1; }
+            i = 0;
+            while i < 30 { distDepth[i] = 5; i += 1; }
+            assignCodes(litDepth, litCodes, 288);
+            assignCodes(distDepth, distCodes, 30);
+        } else {
+            w.put(if final then 5 else 4, 3);
+            w.put(hlit - 257, 5);
+            w.put(hdist - 1, 5);
+            w.write(hclen - 4, 4);
+            i = 0;
+            while i < hclen { w.write(clDepth[CL_ORDER[i]].(i64), 3); i += 1; }
+            clCodes := self.clCodes[..].ptr;
+            assignCodes(clDepth, clCodes, 19);
+            i = 0;
+            while i < runCount {
+                r := self.runs[i].(i64);
+                w.put(clCodes[r].(i64), clDepth[r].(i64));
+                if r == 16 { w.put(self.runExtra[i].(i64), 2); }
+                else if r == 17 { w.put(self.runExtra[i].(i64), 3); }
+                else if r == 18 { w.put(self.runExtra[i].(i64), 7); }
+                w.flush();
+                i += 1;
+            }
+            assignCodes(litDepth, litCodes, 286);
+            assignCodes(distDepth, distCodes, 30);
+        }
+        // A literal code in bits 0..15 and its length in bits 16 and up.
+        packed := self.litPacked[..].ptr;
+        i = 0;
+        while i < 286 { packed[i] = litCodes[i].(u32) | (litDepth[i].(u32) << 16); i += 1; }
+        out := w.p;
+        cap := w.cap;
+        wp := w.pos;
+        acc := w.acc;
+        bitCount := w.count;
+        pos := start;
+        k := 0;
+        while k < count {
+            n := seqs[k].(i64);
+            e := pos + n;
+            // 3 literals take at most 45 bits.
+            while pos + 3 <= e {
+                c0 := packed[p[pos]];
+                c1 := packed[p[pos + 1]];
+                c2 := packed[p[pos + 2]];
+                acc = acc | ((c0 & 65535).(u64) << bitCount.(u64));
+                bitCount += (c0 >> 16).(i64);
+                acc = acc | ((c1 & 65535).(u64) << bitCount.(u64));
+                bitCount += (c1 >> 16).(i64);
+                acc = acc | ((c2 & 65535).(u64) << bitCount.(u64));
+                bitCount += (c2 >> 16).(i64);
+                if wp + 8 <= cap {
+                    store64(out, wp, acc);
+                    wp += bitCount >> 3;
+                    acc = acc >> (bitCount & ~7).(u64);
+                    bitCount = bitCount & 7;
+                } else {
+                    w.pos = wp; w.acc = acc; w.count = bitCount;
+                    w.flush();
+                    wp = w.pos; acc = w.acc; bitCount = w.count;
+                }
+                pos += 3;
+            }
+            while pos < e {
+                c0 := packed[p[pos]];
+                acc = acc | ((c0 & 65535).(u64) << bitCount.(u64));
+                bitCount += (c0 >> 16).(i64);
+                pos += 1;
+            }
+            lv := seqs[k + 1].(i64);
+            if lv != 0 {
+                // 7 pending bits, 2 literals and a length take at most 57
+                // bits, and the distance writes after them.
+                ls := lv >> 16;
+                len := lv & 65535;
+                cl := packed[ls];
+                acc = acc | ((cl & 65535).(u64) << bitCount.(u64));
+                bitCount += (cl >> 16).(i64);
+                acc = acc | ((len - LEN_BASE[ls - 257]).(u64) << bitCount.(u64));
+                bitCount += LEN_EXTRA[ls - 257];
+                if wp + 8 <= cap {
+                    store64(out, wp, acc);
+                    wp += bitCount >> 3;
+                    acc = acc >> (bitCount & ~7).(u64);
+                    bitCount = bitCount & 7;
+                } else {
+                    w.pos = wp; w.acc = acc; w.count = bitCount;
+                    w.flush();
+                    wp = w.pos; acc = w.acc; bitCount = w.count;
+                }
+                dv := seqs[k + 2].(i64);
+                ds := dv >> 16;
+                d := dv & 65535;
+                acc = acc | (distCodes[ds].(u64) << bitCount.(u64));
+                bitCount += distDepth[ds].(i64);
+                acc = acc | ((d - DIST_BASE[ds]).(u64) << bitCount.(u64));
+                bitCount += DIST_EXTRA[ds];
+                pos += len;
+            }
+            if wp + 8 <= cap {
+                store64(out, wp, acc);
+                wp += bitCount >> 3;
+                acc = acc >> (bitCount & ~7).(u64);
+                bitCount = bitCount & 7;
+            } else {
+                w.pos = wp; w.acc = acc; w.count = bitCount;
+                w.flush();
+                wp = w.pos; acc = w.acc; bitCount = w.count;
+            }
+            k += 3;
+        }
+        w.pos = wp;
+        w.acc = acc;
+        w.count = bitCount;
+        w.write(litCodes[256].(i64), litDepth[256].(i64));
+    }
+
+    // The run-length symbols of the code lengths of the literal and
+    // distance codes, RFC 1951 section 3.2.7, into `runs`, and their
+    // counts into `clCounts`. The count of symbols.
+    runLengths :: (self: *Deflater, hlit: i64, hdist: i64) -> i64 {
+        all : [320]u8 = ---;
+        i := 0;
+        while i < hlit { all[i] = self.litDepth[i]; i += 1; }
+        i = 0;
+        while i < hdist { all[hlit + i] = self.distDepth[i]; i += 1; }
+        total := hlit + hdist;
+        i = 0;
+        while i < 19 { self.clCounts[i] = 0; i += 1; }
+        n := 0;
+        i = 0;
+        while i < total {
+            value := all[i];
+            reps := 1;
+            while i + reps < total and all[i + reps] == value { reps += 1; }
+            i += reps;
+            if value == 0 {
+                while reps >= 11 {
+                    r := if reps > 138 then 138 else reps;
+                    self.runs[n] = 18; self.runExtra[n] = (r - 11).(u8); n += 1;
+                    self.clCounts[18] += 1;
+                    reps -= r;
+                }
+                if reps >= 3 {
+                    self.runs[n] = 17; self.runExtra[n] = (reps - 3).(u8); n += 1;
+                    self.clCounts[17] += 1;
+                    reps = 0;
+                }
+            } else {
+                self.runs[n] = value; self.runExtra[n] = 0; n += 1;
+                self.clCounts[value] += 1;
+                reps -= 1;
+                while reps >= 3 {
+                    r := if reps > 6 then 6 else reps;
+                    self.runs[n] = 16; self.runExtra[n] = (r - 3).(u8); n += 1;
+                    self.clCounts[16] += 1;
+                    reps -= r;
+                }
+            }
+            while reps > 0 {
+                self.runs[n] = value; self.runExtra[n] = 0; n += 1;
+                self.clCounts[value] += 1;
+                reps -= 1;
+            }
+        }
+        n
+    }
+}
+
+// The stream at the front of `data` that `decompressor.decompressPrefix`
+// decodes, owned, from context.allocator. The output doubles from 4 times
+// the input up to `maxOutput`, and each size decodes the stream again.
+decodeOwned :: (decompressor: *$D, data: string, maxOutput: i64) -> (compress.DecodeResult, !compress.Error) {
+    if maxOutput < 0 { raise .InvalidArgument; }
+    size := if data.len > (maxOutput - 1024) / 4 then maxOutput else data.len * 4 + 1024;
+    while true {
+        raw := context.allocator.allocBytes(if size == 0 then 1 else size);
+        if raw == null { raise .AllocationFailed; }
+        failure : ?compress.Error = null;
+        result := decompressor.decompressPrefix(data, string{ ptr = raw.([*]u8), len = size }) catch |e| {
+            failure = e;
+            compress.DecodeResult{ bytes = "", consumed = 0 }
+        };
+        if failure == null { return result; }
+        context.allocator.deallocBytes(raw);
+        if failure != .OutputLimit or size >= maxOutput { raise failure; }
+        size = if size > maxOutput / 2 then maxOutput else size * 2;
+    }
+    raise .InvalidData;
+}

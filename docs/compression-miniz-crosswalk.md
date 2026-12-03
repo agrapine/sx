@@ -2,9 +2,10 @@
 
 Where each entry point of the Miniz 3.1.2 C API lands in the SX standard
 library. The pinned upstream is commit
-`77d0dce8627735138c51770d1799a1ef48f2117d`; the SX codecs reimplement it in SX
-and produce byte-identical output, so this is a porting map, not a
-compatibility layer. The library-level guide is
+`77d0dce8627735138c51770d1799a1ef48f2117d`. The streaming `Encoder` of each
+SX codec reimplements it in SX and writes byte-identical output; the one-shot
+calls and the `Compressor` write other bytes of the same format. This is a
+porting map, not a compatibility layer. The library-level guide is
 [Compression, PNG, and ZIP](compression.md).
 
 A row states one of three things: the idiomatic SX operation that does the same
@@ -120,9 +121,9 @@ word is involved, in which case it names the replacement or says there is none.
 | `tdefl_compress_mem_to_heap` | allocator-owned `deflate.encode` |
 | `tdefl_compress_mem_to_mem` | caller-buffer `deflate.encodeInto` |
 | `tdefl_compress_mem_to_output` | `deflate.Encoder` through `compress.StreamingEncoder` produces into caller-provided output windows; it is not a callback sink adapter, so callers explicitly forward produced windows and sink errors |
-| `tdefl_compressor_alloc` | by-value `deflate.Encoder.init(options, alloc)` replaces opaque compressor heap allocation |
+| `tdefl_compressor_alloc` | by-value `deflate.Encoder.init(options)` replaces opaque compressor heap allocation |
 | `tdefl_compressor_free` | `deflate.Encoder.deinit()` releases engine allocations; encoder storage itself is caller-owned by value |
-| `tdefl_create_comp_flags_from_zip_params` | typed `deflate.contracts.Options`, `Strategy`, and ZIP `EntryOptions` replace packed numeric flags |
+| `tdefl_create_comp_flags_from_zip_params` | typed `deflate.Options`, `deflate.Strategy`, and ZIP `EntryOptions` replace packed numeric flags |
 | `tdefl_get_adler32` | running-compressor checksum state is private; callers needing a checksum use `zlib.checksum` |
 | `tdefl_get_prev_return_status` | Each streaming operation returns a typed `compress.Progress.status`; there is no mutable numeric-status query |
 | `tdefl_init` | Internal. `std.internal.compress.Deflater.initStrategy` under public `deflate.Encoder.init` |
@@ -132,7 +133,7 @@ word is involved, in which case it names the replacement or says there is none.
 | `tinfl_decompress_mem_to_callback` | bounded `deflate.Decoder` via `compress.StreamingDecoder` produces caller-owned windows; callers drive any sink callback themselves, while ZIP `Reader.extractTo` is archive-specific |
 | `tinfl_decompress_mem_to_heap` | allocator-owned `deflate.decode`/`zlib.decode` |
 | `tinfl_decompress_mem_to_mem` | caller-buffer `deflate.decodeInto`/`zlib.decodeInto` |
-| `tinfl_decompressor_alloc` | by-value `deflate.Decoder.init(maxOutput, alloc)` replaces opaque decompressor allocation |
+| `tinfl_decompressor_alloc` | by-value `deflate.Decoder.init(maxOutput)` replaces opaque decompressor allocation |
 | `tinfl_decompressor_free` | `deflate.Decoder.deinit()` releases engine storage; the decoder value is caller-owned |
 
 ## Compile-time configuration
