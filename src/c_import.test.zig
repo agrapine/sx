@@ -385,3 +385,61 @@ test "an assembly source with --noexecstack marks the stack not executable" {
     defer llvm.c.LLVMDisposeMemoryBuffer(no_exec_stack);
     try std.testing.expect(try hasSection(no_exec_stack, ".note.GNU-stack"));
 }
+
+test "collectIncludeDepBytes tracks a parent header reached through a symlinked directory" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const real_shared = "#define SHARED_VAL 42\n";
+    const decoy_shared = "#define SHARED_VAL 999\n";
+    const a_header = "#include \"../shared.h\"\n";
+    const unit_src = "#include \"link/a.h\"\n#include \"missing.h\"\nint f(void) { return SHARED_VAL; }\n";
+
+    try tmp.dir.createDirPath(io, "real_root/sub");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_root/shared.h", .data = real_shared });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_root/sub/a.h", .data = a_header });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/shared.h", .data = decoy_shared });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/unit.c", .data = unit_src });
+    try tmp.dir.symLink(io, "../real_root/sub", "work/link", .{ .is_directory = true });
+
+    const unit_path = try tmp.dir.realPathFileAlloc(io, "work/unit.c", alloc);
+    defer alloc.free(unit_path);
+    var dep_cache = c_import.IncludeDepCache.init(alloc, io);
+    defer dep_cache.deinit();
+
+    const deps = try c_import.collectIncludeDepBytes(alloc, &dep_cache, unit_path, unit_src, &.{});
+    defer alloc.free(deps);
+    try std.testing.expectEqual(@as(usize, 2), deps.len);
+    try std.testing.expectEqualStrings(a_header, deps[0]);
+    try std.testing.expectEqualStrings(real_shared, deps[1]);
+}
+
+test "runCompileWorker writes a valid cached object and reuses it on repeat invocation" {
+    const alloc = std.testing.allocator;
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "unit.c", .data = "int sx_worker_fn(void) { return 7; }\n" });
+    const src_path = try tmp.dir.realPathFileAlloc(io, "unit.c", alloc);
+    defer alloc.free(src_path);
+    const cache_path = try std.fmt.allocPrint(alloc, "{s}/cached.o", .{std.fs.path.dirname(src_path).?});
+    defer alloc.free(cache_path);
+
+    try std.testing.expectError(error.InvalidArguments, c_import.runCompileWorker(alloc, io, &.{ cache_path, src_path, "--cpu" }));
+
+    const args: []const []const u8 = &.{ cache_path, src_path, "--", "-target", "x86_64-linux-gnu" };
+    try c_import.runCompileWorker(alloc, io, args);
+    const obj_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, cache_path, alloc, .limited(1024 * 1024));
+    defer alloc.free(obj_bytes);
+    try std.testing.expect(c_import.objectMagicOk(obj_bytes));
+
+    try c_import.runCompileWorker(alloc, io, args);
+}

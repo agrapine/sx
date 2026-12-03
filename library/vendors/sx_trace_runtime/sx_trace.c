@@ -35,7 +35,8 @@
 // `count` is the logical length (saturating at CAP); `head` is the index of
 // the next write. When count == CAP the ring has wrapped and `frame_at(0)` is
 // the oldest *surviving* frame (at `head`), not slot 0. The layout MUST match
-// `Ring` in library/modules/std/trace.sx.
+// `Ring` in library/modules/std/trace.sx and `SxTraceRing` in
+// src/ir/comptime_vm.zig.
 typedef struct {
     uint64_t frames[SX_TRACE_CAP];
     uint32_t count;
@@ -44,8 +45,7 @@ typedef struct {
 } SxTraceRing;
 
 static _Thread_local SxTraceRing sx_trace_own;
-// Null until the thread's first `sx_trace_swap`: the thread's own ring is the
-// active one.
+// Null selects the thread's own ring (`sx_trace_own`).
 static _Thread_local SxTraceRing *sx_trace_active;
 
 // The thread's active ring. A fiber that parks can resume on another OS thread,
@@ -58,8 +58,9 @@ __attribute__((noinline)) static SxTraceRing *sx_trace_ring(void) {
     return r ? r : &sx_trace_own;
 }
 
-// Make `ring` (non-null) the calling thread's active ring, and return the ring
-// that was active, for the caller to make active again.
+// Make `ring` the calling thread's active ring, or restore the thread's own
+// ring (`sx_trace_own`) when `ring` is NULL, and return the ring that was
+// active.
 SxTraceRing *sx_trace_swap(SxTraceRing *ring) {
     SxTraceRing *prev = sx_trace_ring();
     sx_trace_active = ring;

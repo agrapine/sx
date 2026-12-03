@@ -1,58 +1,28 @@
 const std = @import("std");
 const corpus_paths = @import("corpus_paths");
 const doc_mod = @import("document.zig");
+const imports = @import("../imports.zig");
 
-// The LSP corpus sweep drives the editor analyzer
-// (`DocumentStore.analyzeDocument` — the exact path `server.zig`'s
-// `textDocument/didOpen` handler uses) over EVERY `.sx` file in the example
-// corpus, in process. The contract is simply: analysis must complete without a
-// panic/abort for any file. A panic aborts the whole test binary — that is the
-// loud CI signal that some AST node shape crashes the analyzer. Files
-// that merely fail to parse or sema cleanly are fine: `analyzeDocument` records
-// a null index and returns, which counts as a clean (non-crashing) outcome.
-//
-// The corpus directory is injected as an absolute path at configure time (see
-// build.zig `corpus_paths`) so the sweep is CWD-independent. The FILE LIST is
-// still read from disk at test time, so new examples are covered automatically
-// with no edit to this file.
+// Drives `DocumentStore.analyzeDocument` over every `.sx` file in the example
+// corpus in process. Analysis must complete without panicking; clean parse or
+// sema errors record a null index and return.
 
-var g_test_threaded: ?std.Io.Threaded = null;
-fn test_io() std.Io {
-    if (g_test_threaded == null) {
-        g_test_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
-    }
-    return g_test_threaded.?.io();
-}
-
-/// Stderr output from a *passing* test makes `zig build test` print
-/// `failed command:` despite exiting 0, which automated verifiers read as a
-/// build failure. Every print in this file must stay behind this gate.
+/// Stderr output from a passing test causes `zig build test` to emit
+/// `failed command:` even on exit 0; every print stays behind this gate.
 fn sweepVerbose() bool {
     return std.c.getenv("SX_LSP_SWEEP_VERBOSE") != null;
 }
 
-/// Analyze every `.sx` file in `dir`'s category subdirs through the didOpen
-/// pipeline. Returns the number of files swept. Imports resolve against the
-/// shipped `library/` so the analyzer runs over real, fully-resolved code
-/// (maximum crash surface), exactly like an editor session opened on the repo.
-/// Set `SX_LSP_SWEEP_VERBOSE` to print each file before it is analyzed (plus
-/// the corpus total) — on a crash the last printed line names the offending file.
-fn sweepDirectory(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) !usize {
-    const verbose = sweepVerbose();
+fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
 
-    const lib_paths = [_][]const u8{corpus_paths.library_dir};
-    var store = doc_mod.DocumentStore.init(alloc, io, &lib_paths, alloc);
-    store.root_path = std.fs.path.dirname(corpus_paths.examples_dir) orelse "";
-
-    // `examples/` is organized into category subdirs (`examples/<cat>/*.sx`):
-    // sweep the files one level down in each of them (skipping the `expected/`
-    // snapshot dirs). Companion fixture dirs nested deeper
-    // (`<cat>/<NNNN-...>/lib.sx`) are intentionally not swept: an imported
-    // companion is reached through its importer, never analyzed directly.
-    var total: usize = 0;
-
-    var d = std.Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true }) catch return total;
+/// Collects every `.sx` directly under each category subdir of `dir`, skipping
+/// `expected/` and nested companion fixture directories.
+fn collectCorpusFiles(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const []const u8 {
+    var d = std.Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true }) catch return &.{};
     defer d.close(io);
+
     var sub_names: std.ArrayList([]const u8) = .empty;
     var it = d.iterate();
     while (try it.next(io)) |entry| {
@@ -60,30 +30,107 @@ fn sweepDirectory(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) !usize 
         if (std.mem.eql(u8, entry.name, "expected")) continue;
         try sub_names.append(alloc, try alloc.dupe(u8, entry.name));
     }
+    std.mem.sort([]const u8, sub_names.items, {}, lessThanPath);
+
+    var files: std.ArrayList([]const u8) = .empty;
     for (sub_names.items) |name| {
         const sub = try std.fs.path.join(alloc, &.{ dir, name });
-        total += sweepFilesIn(alloc, io, &store, sub, verbose) catch 0;
+        var sd = std.Io.Dir.openDirAbsolute(io, sub, .{ .iterate = true }) catch continue;
+        defer sd.close(io);
+        var sit = sd.iterate();
+        while (sit.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".sx")) continue;
+            try files.append(alloc, try std.fs.path.join(alloc, &.{ sub, entry.name }));
+        }
     }
-    return total;
+    std.mem.sort([]const u8, files.items, {}, lessThanPath);
+    return files.toOwnedSlice(alloc);
 }
 
-/// Analyze every `.sx` directly under `dir` (non-recursive). Returns the count.
-fn sweepFilesIn(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    store: *doc_mod.DocumentStore,
-    dir: []const u8,
+const max_workers: usize = 4;
+const batch_size: usize = 32;
+
+const SweepWorkerCtx = struct {
+    files: []const []const u8,
+    next: *std.atomic.Value(usize),
+    root_path: []const u8,
     verbose: bool,
-) !usize {
-    const files = store.listDirectoryFiles(dir) orelse return error.CorpusDirNotFound;
-    for (files) |path| {
-        if (verbose) std.debug.print("[lsp-sweep] {s}\n", .{path});
-        const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, path, alloc, .limited(10 * 1024 * 1024));
-        const source = try alloc.dupeZ(u8, bytes);
-        const doc = try store.openOrUpdate(path, source, 1);
-        // didOpen swallows analyze errors (clean failures); a genuine crash
-        // panics and aborts here.
-        store.analyzeDocument(doc) catch {};
+    errors: *[max_workers]?anyerror,
+};
+
+fn sweepWorker(ctx: *const SweepWorkerCtx, slot: usize) void {
+    sweepWorkerRun(ctx) catch |err| {
+        ctx.errors[slot] = err;
+    };
+}
+
+fn sweepWorkerRun(ctx: *const SweepWorkerCtx) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var store_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer store_arena.deinit();
+
+    var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer file_arena.deinit();
+
+    const lib_paths = [_][]const u8{corpus_paths.library_dir};
+    var store = doc_mod.DocumentStore.init(store_arena.allocator(), io, &lib_paths, std.heap.page_allocator);
+    defer store.deinit();
+    store.root_path = ctx.root_path;
+
+    while (true) {
+        const start = ctx.next.fetchAdd(batch_size, .monotonic);
+        if (start >= ctx.files.len) return;
+        const end = @min(start + batch_size, ctx.files.len);
+        for (ctx.files[start..end]) |path| {
+            if (ctx.verbose) std.debug.print("[lsp-sweep] {s}\n", .{path});
+            defer _ = file_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+            const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, path, file_arena.allocator(), .limited(10 * 1024 * 1024));
+            const doc = try store.openOrUpdate(path, bytes, 1);
+            store.analyzeDocument(doc) catch {};
+            store.evictExceptPrefix(corpus_paths.library_dir);
+        }
+    }
+}
+
+/// Analyzes every `.sx` file in `dir`'s category subdirs across worker threads
+/// while keeping `library/` documents cached per worker.
+fn sweepDirectory(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) !usize {
+    const files = try collectCorpusFiles(alloc, io, dir);
+    if (files.len == 0) return 0;
+
+    // `imports.canonicalizePath` caches the process cwd using the single-threaded
+    // `heap.allocator`; initialize it on the main thread before spawning workers.
+    _ = imports.canonicalizePath(alloc, ".") catch {};
+
+    const cores = std.Thread.getCpuCount() catch 4;
+    const desired = @max(@as(usize, 1), @min(max_workers, cores -| 2));
+    const worker_count = @min(desired, files.len);
+
+    var worker_errors: [max_workers]?anyerror = @splat(null);
+    var next = std.atomic.Value(usize).init(0);
+    const ctx = SweepWorkerCtx{
+        .files = files,
+        .next = &next,
+        .root_path = std.fs.path.dirname(corpus_paths.examples_dir) orelse "",
+        .verbose = sweepVerbose(),
+        .errors = &worker_errors,
+    };
+
+    var threads: [max_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..worker_count) |slot| {
+        threads[spawned] = std.Thread.spawn(.{}, sweepWorker, .{ &ctx, slot }) catch break;
+        spawned += 1;
+    }
+    sweepWorker(&ctx, 0);
+    for (threads[0..spawned]) |t| t.join();
+
+    for (worker_errors[0..worker_count]) |maybe_err| {
+        if (maybe_err) |err| return err;
     }
     return files.len;
 }
@@ -91,10 +138,10 @@ fn sweepFilesIn(
 test "lsp corpus sweep: every examples/*.sx analyzes without panicking" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const alloc = arena.allocator();
-    const io = test_io();
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
 
-    const n = try sweepDirectory(alloc, io, corpus_paths.examples_dir);
+    const n = try sweepDirectory(arena.allocator(), threaded.io(), corpus_paths.examples_dir);
     if (sweepVerbose()) std.debug.print("[lsp-sweep] examples: analyzed {d} files without a crash\n", .{n});
     try std.testing.expect(n > 0);
 }

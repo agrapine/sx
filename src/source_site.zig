@@ -181,13 +181,46 @@ pub const SiteIndex = struct {
     sites: std.AutoHashMapUnmanaged(*const Node, Site) = .empty,
     /// One entry per named declaration that contained at least one site.
     prefixes: std.StringHashMapUnmanaged(u64) = .empty,
+    pending_roots: ?[]const *const Node = null,
+    pending_opts: Options = .{},
+    pending_adoptions: std.ArrayListUnmanaged(Adoption) = .empty,
+    unsettled: std.AutoHashMapUnmanaged(*const Node, ast.Juxtaposition) = .empty,
+
+    const Adoption = struct {
+        node: *const Node,
+        written: *const Node,
+    };
 
     pub fn deinit(self: *SiteIndex) void {
         self.sites.deinit(self.alloc);
         self.prefixes.deinit(self.alloc);
+        self.pending_adoptions.deinit(self.alloc);
+        self.unsettled.deinit(self.alloc);
     }
 
-    pub fn get(self: *const SiteIndex, node: *const Node) ?Site {
+    pub fn ensureBuilt(self: *SiteIndex) void {
+        const roots = self.pending_roots orelse return;
+        self.pending_roots = null;
+        buildInto(self, roots, self.pending_opts) catch {};
+        for (self.pending_adoptions.items) |ad| {
+            const site = self.sites.get(ad.written) orelse continue;
+            self.sites.put(self.alloc, ad.node, site) catch {};
+        }
+        self.pending_adoptions.deinit(self.alloc);
+        self.pending_adoptions = .empty;
+        self.unsettled.deinit(self.alloc);
+        self.unsettled = .empty;
+    }
+
+    /// Retain a juxtaposition's pre-settlement shape when indexing is deferred.
+    pub fn saveUnsettled(self: *SiteIndex, node: *const Node, jx: ast.Juxtaposition) void {
+        if (self.pending_roots == null) return;
+        const gop = self.unsettled.getOrPut(self.alloc, node) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = jx;
+    }
+
+    pub fn get(self: *SiteIndex, node: *const Node) ?Site {
+        self.ensureBuilt();
         return self.sites.get(node);
     }
 
@@ -195,20 +228,34 @@ pub const SiteIndex = struct {
     /// block becomes is minted during lowering, after this pass — it is the
     /// same written block, so it is the same site.
     pub fn adopt(self: *SiteIndex, node: *const Node, written: *const Node) void {
+        if (self.pending_roots != null) {
+            self.pending_adoptions.append(self.alloc, .{ .node = node, .written = written }) catch {};
+            return;
+        }
         const site = self.sites.get(written) orelse return;
         self.sites.put(self.alloc, node, site) catch {};
     }
 
     /// The cached prefix for a declaration, for extending a site's ordinal
     /// under an `inline` expansion without re-hashing the source strings.
-    pub fn prefixFor(self: *const SiteIndex, declaration: []const u8) ?u64 {
+    pub fn prefixFor(self: *SiteIndex, declaration: []const u8) ?u64 {
+        self.ensureBuilt();
         return self.prefixes.get(declaration);
     }
 
-    pub fn count(self: *const SiteIndex) usize {
+    pub fn count(self: *SiteIndex) usize {
+        self.ensureBuilt();
         return self.sites.count();
     }
 };
+
+pub fn initDeferred(alloc: std.mem.Allocator, decls: []const *const Node, opts: Options) SiteIndex {
+    return .{
+        .alloc = alloc,
+        .pending_roots = decls,
+        .pending_opts = opts,
+    };
+}
 
 pub const Options = struct {
     /// Library roots import resolution searched, canonicalized.
@@ -219,6 +266,12 @@ pub const Options = struct {
     main_file: ?[]const u8 = null,
 };
 
+const ModuleHeader = struct {
+    file: []const u8,
+    declaration: []const u8,
+    prefix: u64,
+};
+
 const Builder = struct {
     alloc: std.mem.Allocator,
     opts: Options,
@@ -226,6 +279,10 @@ const Builder = struct {
     /// Module-scope declarations already indexed. Shared by every builder in
     /// one `build`.
     seen: *std.AutoHashMapUnmanaged(*const Node, void),
+    /// Namespace lists already entered. Shared by every builder in one `build`.
+    lists: *ast.DeclLists,
+    /// Normalized module path, prefix, and FNV state per raw file path.
+    module_headers: *std.StringHashMapUnmanaged(ModuleHeader),
     /// The next module-scope ordinal of each module, keyed by module path and
     /// shared by every builder in one `build`. A module's top-level scope is
     /// entered once per top-level declaration, so the count that spans them
@@ -237,6 +294,7 @@ const Builder = struct {
     next_ordinal: u32 = 0,
     /// Sites number in `file`'s module scope rather than in `next_ordinal`.
     module_scope: bool = false,
+    prefix_recorded: bool = false,
 
     /// Enter a named declaration: numbering restarts and the prefix is folded
     /// once for every site the declaration holds.
@@ -250,6 +308,8 @@ const Builder = struct {
             .opts = self.opts,
             .index = self.index,
             .seen = self.seen,
+            .lists = self.lists,
+            .module_headers = self.module_headers,
             .module_ordinals = self.module_ordinals,
             .file = self.file,
             .declaration = qualified,
@@ -280,7 +340,10 @@ const Builder = struct {
             .ordinal = ordinal,
             .id = idFromPrefix(self.prefix, ordinal),
         });
-        try self.index.prefixes.put(self.alloc, self.declaration, self.prefix);
+        if (!self.prefix_recorded) {
+            try self.index.prefixes.put(self.alloc, self.declaration, self.prefix);
+            self.prefix_recorded = true;
+        }
     }
 };
 
@@ -288,19 +351,30 @@ const Builder = struct {
 /// each named declaration numbers its own sites from zero.
 pub fn build(alloc: std.mem.Allocator, decls: []const *const Node, opts: Options) !SiteIndex {
     var index = SiteIndex{ .alloc = alloc };
+    try buildInto(&index, decls, opts);
+    return index;
+}
+
+fn buildInto(index: *SiteIndex, decls: []const *const Node, opts: Options) !void {
+    const alloc = index.alloc;
     var seen: std.AutoHashMapUnmanaged(*const Node, void) = .empty;
     defer seen.deinit(alloc);
+    var lists = ast.DeclLists.init(alloc);
+    defer lists.deinit();
+    var module_headers: std.StringHashMapUnmanaged(ModuleHeader) = .empty;
+    defer module_headers.deinit(alloc);
     var module_ordinals: std.StringHashMapUnmanaged(u32) = .empty;
     defer module_ordinals.deinit(alloc);
     var root = Builder{
         .alloc = alloc,
         .opts = opts,
-        .index = &index,
+        .index = index,
         .seen = &seen,
+        .lists = &lists,
+        .module_headers = &module_headers,
         .module_ordinals = &module_ordinals,
     };
     for (decls) |decl| try walkModuleDecl(&root, decl);
-    return index;
 }
 
 /// A declaration at MODULE scope: its file and root declaration path are read
@@ -314,17 +388,28 @@ pub fn build(alloc: std.mem.Allocator, decls: []const *const Node, opts: Options
 fn walkModuleDecl(b: *Builder, node: *const Node) anyerror!void {
     if ((try b.seen.getOrPut(b.alloc, node)).found_existing) return;
     const raw_file = node.source_file orelse b.opts.main_file orelse "";
-    const module_path = try normalizeModulePath(b.alloc, raw_file, b.opts.stdlib_roots, b.opts.main_dir);
-    const declaration = try modulePrefix(b.alloc, module_path);
+    const header = b.module_headers.get(raw_file) orelse blk: {
+        const module_path = try normalizeModulePath(b.alloc, raw_file, b.opts.stdlib_roots, b.opts.main_dir);
+        const declaration = try modulePrefix(b.alloc, module_path);
+        const h = ModuleHeader{
+            .file = module_path,
+            .declaration = declaration,
+            .prefix = declarationPrefix(module_path, declaration),
+        };
+        try b.module_headers.put(b.alloc, raw_file, h);
+        break :blk h;
+    };
     var module = Builder{
         .alloc = b.alloc,
         .opts = b.opts,
         .index = b.index,
         .seen = b.seen,
+        .lists = b.lists,
+        .module_headers = b.module_headers,
         .module_ordinals = b.module_ordinals,
-        .file = module_path,
-        .declaration = declaration,
-        .prefix = declarationPrefix(module_path, declaration),
+        .file = header.file,
+        .declaration = header.declaration,
+        .prefix = header.prefix,
         .module_scope = true,
     };
     try walkDecl(&module, node);
@@ -424,8 +509,8 @@ fn walkDecl(b: *Builder, node: *const Node) anyerror!void {
         // targets. `own_decls` is not always inside `decls`: a name a flat
         // import already claimed keeps the author out of the global list.
         .namespace_decl => |nd| {
-            for (nd.decls) |d| try walkModuleDecl(b, d);
-            for (nd.own_decls) |d| try walkModuleDecl(b, d);
+            if (b.lists.enter(nd.decls)) for (nd.decls) |d| try walkModuleDecl(b, d);
+            if (b.lists.enter(nd.own_decls)) for (nd.own_decls) |d| try walkModuleDecl(b, d);
         },
         .scope_decl => |scope| {
             var inner = try b.enter(scope.name);
@@ -564,6 +649,16 @@ fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
 /// The switch is exhaustive on purpose: a new node kind must be classified
 /// here rather than silently dropping the sites beneath it.
 fn walk(b: *Builder, node: *const Node) anyerror!void {
+    if (b.index.unsettled.count() != 0) {
+        if (b.index.unsettled.get(node)) |jx| {
+            try b.record(node);
+            try walk(b, jx.expr);
+            for (jx.env) |f| try walk(b, f.value);
+            try walk(b, jx.block);
+            if (jx.init_block) |ib| try walk(b, ib);
+            return;
+        }
+    }
     switch (node.data) {
         // A nested named declaration is a scope, not a site in this one.
         .fn_decl, .test_decl, .struct_decl, .protocol_decl, .open_set_decl, .impl_block, .runtime_class_decl, .namespace_decl, .scope_decl => return walkDecl(b, node),

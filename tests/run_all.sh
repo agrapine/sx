@@ -35,7 +35,7 @@ run_check() {
     fi
 }
 
-printf '=== build (Debug) ===\n'
+printf '=== build ===\n'
 if ! zig build; then
     echo "FATAL: zig build failed"
     exit 1

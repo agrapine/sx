@@ -2236,3 +2236,155 @@ test "any constant globals materialize one exact aligned referent and retain its
     try std.testing.expectEqual(@as(u64, 0), data % module.types.typeAlignBytes(integer));
     try std.testing.expectEqual(@as(u64, 0xfffffa), (try v.machine.readWord(data, 4)) & 0xffffff);
 }
+
+test "evaluation trace accessors read active_trace_ring and clamp count to sx_trace_cap" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const u8ptr = module.types.intern(.{ .many_pointer = .{ .element = .u8 } });
+
+    const malloc_params = [_]Function.Param{.{ .name = module.types.internString("size"), .ty = .usize }};
+    var mfb = Fb.init(alloc, &malloc_params, u8ptr);
+    mfb.func.is_extern = true;
+    mfb.func.name = module.types.internString("malloc");
+    const malloc_id = module.addFunction(mfb.func);
+
+    const swap_params = [_]Function.Param{.{ .name = module.types.internString("ring"), .ty = u8ptr }};
+    var sfb = Fb.init(alloc, &swap_params, u8ptr);
+    sfb.func.is_extern = true;
+    sfb.func.name = module.types.internString("sx_trace_swap");
+    const swap_id = module.addFunction(sfb.func);
+
+    const push_params = [_]Function.Param{.{ .name = module.types.internString("frame"), .ty = .u64 }};
+    var pfb = Fb.init(alloc, &push_params, .void);
+    pfb.func.is_extern = true;
+    pfb.func.name = module.types.internString("sx_trace_push");
+    const push_id = module.addFunction(pfb.func);
+
+    var fb = Fb.init(alloc, &.{}, .i64);
+    const b0 = fb.block(&.{});
+    const sz = fb.add(b0, inst(.{ .const_int = @sizeOf(vm.SxTraceRing) }, .usize));
+    const margs = [_]Ref{ref(sz)};
+    const ring = fb.add(b0, inst(.{ .call = .{ .callee = malloc_id, .args = &margs } }, u8ptr));
+    const sargs = [_]Ref{ref(ring)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = swap_id, .args = &sargs } }, u8ptr));
+    const f1 = fb.add(b0, inst(.{ .const_int = 0x111 }, .u64));
+    const p1args = [_]Ref{ref(f1)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = push_id, .args = &p1args } }, .void));
+    const f2 = fb.add(b0, inst(.{ .const_int = 0x222 }, .u64));
+    const p2args = [_]Ref{ref(f2)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = push_id, .args = &p2args } }, .void));
+    const zero = fb.add(b0, inst(.{ .const_int = 0 }, .i64));
+    _ = fb.add(b0, inst(.{ .ret = .{ .operand = ref(zero) } }, .void));
+    const entry_id = module.addFunction(fb.func);
+
+    const eval = vm.tryEval(alloc, &module, entry_id, null, null, null, .{});
+    defer eval.destroy();
+    const out = eval.completed() orelse return error.VmShouldHaveHandledIt;
+    try std.testing.expectEqual(@as(i64, 0), out.int);
+    try std.testing.expectEqual(@as(u32, 0), eval.trace_ring.count);
+    try std.testing.expectEqual(@as(u32, 2), eval.traceLen());
+    try std.testing.expect(!eval.traceTruncated());
+    try std.testing.expectEqual(@as(?u64, 0x111), eval.traceFrameAt(0));
+    try std.testing.expectEqual(@as(?u64, 0x222), eval.traceFrameAt(1));
+    try std.testing.expectEqual(@as(?u64, null), eval.traceFrameAt(2));
+
+    var oversized: vm.SxTraceRing = .{
+        .count = vm.sx_trace_cap + 10,
+        .head = 3,
+        .truncated = 1,
+    };
+    oversized.frames[3] = 0xAAA;
+    oversized.frames[2] = 0xBBB;
+    eval.active_trace_ring = &oversized;
+    try std.testing.expectEqual(vm.sx_trace_cap, eval.traceLen());
+    try std.testing.expect(eval.traceTruncated());
+    try std.testing.expectEqual(@as(?u64, 0xAAA), eval.traceFrameAt(0));
+    try std.testing.expectEqual(@as(?u64, 0xBBB), eval.traceFrameAt(vm.sx_trace_cap - 1));
+    try std.testing.expectEqual(@as(?u64, null), eval.traceFrameAt(vm.sx_trace_cap));
+}
+
+test "comptime sx_trace_swap(null) restores evaluation trace ring without touching host trace" {
+    const host_trace = struct {
+        extern fn sx_trace_clear() void;
+        extern fn sx_trace_push(frame: u64) void;
+        extern fn sx_trace_len() u32;
+        extern fn sx_trace_frame_at(i: u32) u64;
+    };
+    host_trace.sx_trace_clear();
+    defer host_trace.sx_trace_clear();
+    host_trace.sx_trace_push(0xDEAD);
+
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const u8ptr = module.types.intern(.{ .many_pointer = .{ .element = .u8 } });
+
+    const malloc_params = [_]Function.Param{.{ .name = module.types.internString("size"), .ty = .usize }};
+    var mfb = Fb.init(alloc, &malloc_params, u8ptr);
+    mfb.func.is_extern = true;
+    mfb.func.name = module.types.internString("malloc");
+    const malloc_id = module.addFunction(mfb.func);
+
+    const swap_params = [_]Function.Param{.{ .name = module.types.internString("ring"), .ty = u8ptr }};
+    var sfb = Fb.init(alloc, &swap_params, u8ptr);
+    sfb.func.is_extern = true;
+    sfb.func.name = module.types.internString("sx_trace_swap");
+    const swap_id = module.addFunction(sfb.func);
+
+    const push_params = [_]Function.Param{.{ .name = module.types.internString("frame"), .ty = .u64 }};
+    var pfb = Fb.init(alloc, &push_params, .void);
+    pfb.func.is_extern = true;
+    pfb.func.name = module.types.internString("sx_trace_push");
+    const push_id = module.addFunction(pfb.func);
+
+    var fb = Fb.init(alloc, &.{}, .bool);
+    const b0 = fb.block(&.{});
+    const sz = fb.add(b0, inst(.{ .const_int = @sizeOf(vm.SxTraceRing) }, .usize));
+    const margs = [_]Ref{ref(sz)};
+    const ring = fb.add(b0, inst(.{ .call = .{ .callee = malloc_id, .args = &margs } }, u8ptr));
+    const s1args = [_]Ref{ref(ring)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = swap_id, .args = &s1args } }, u8ptr));
+    const f1 = fb.add(b0, inst(.{ .const_int = 0x1111 }, .u64));
+    const p1args = [_]Ref{ref(f1)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = push_id, .args = &p1args } }, .void));
+    const nil = fb.add(b0, inst(.{ .const_int = 0 }, u8ptr));
+    const s2args = [_]Ref{ref(nil)};
+    const prev = fb.add(b0, inst(.{ .call = .{ .callee = swap_id, .args = &s2args } }, u8ptr));
+    const f2 = fb.add(b0, inst(.{ .const_int = 0x2222 }, .u64));
+    const p2args = [_]Ref{ref(f2)};
+    _ = fb.add(b0, inst(.{ .call = .{ .callee = push_id, .args = &p2args } }, .void));
+    const same = fb.add(b0, inst(.{ .cmp_eq = .{ .lhs = ref(prev), .rhs = ref(ring) } }, .bool));
+    _ = fb.add(b0, inst(.{ .ret = .{ .operand = ref(same) } }, .void));
+    const entry_id = module.addFunction(fb.func);
+
+    var bad_fb = Fb.init(alloc, &.{}, .i64);
+    const bad_b0 = bad_fb.block(&.{});
+    const unaligned = bad_fb.add(bad_b0, inst(.{ .const_int = 1 }, u8ptr));
+    const bad_args = [_]Ref{ref(unaligned)};
+    _ = bad_fb.add(bad_b0, inst(.{ .call = .{ .callee = swap_id, .args = &bad_args } }, u8ptr));
+    const zero = bad_fb.add(bad_b0, inst(.{ .const_int = 0 }, .i64));
+    _ = bad_fb.add(bad_b0, inst(.{ .ret = .{ .operand = ref(zero) } }, .void));
+    const bad_id = module.addFunction(bad_fb.func);
+
+    const eval = vm.tryEval(alloc, &module, entry_id, null, null, null, .{});
+    defer eval.destroy();
+    const out = eval.completed() orelse return error.VmShouldHaveHandledIt;
+    try std.testing.expect(out.boolean);
+    try std.testing.expectEqual(@as(u32, 1), eval.trace_ring.count);
+    try std.testing.expectEqual(@as(u64, 0x2222), eval.trace_ring.frames[0]);
+    try std.testing.expectEqual(@as(u32, 1), eval.traceLen());
+    try std.testing.expectEqual(@as(?u64, 0x2222), eval.traceFrameAt(0));
+    try std.testing.expectEqual(@as(u32, 1), host_trace.sx_trace_len());
+    try std.testing.expectEqual(@as(u64, 0xDEAD), host_trace.sx_trace_frame_at(0));
+
+    const bad_eval = vm.tryEval(alloc, &module, bad_id, null, null, null, .{});
+    defer bad_eval.destroy();
+    try std.testing.expect(bad_eval.completed() == null);
+    try std.testing.expectEqualStrings(
+        "comptime sx_trace_swap: ring pointer is misaligned",
+        vm.last_bail_reason orelse "",
+    );
+    try std.testing.expectEqual(@as(u32, 1), host_trace.sx_trace_len());
+    try std.testing.expectEqual(@as(u64, 0xDEAD), host_trace.sx_trace_frame_at(0));
+}

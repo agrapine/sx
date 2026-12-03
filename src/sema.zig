@@ -208,14 +208,24 @@ pub const Analyzer = struct {
         if (root.data != .root) return error.InvalidRoot;
         self.selection.context = self.declarations;
         try self.selection.register(root.data.root.decls);
-        var imported_names = std.StringHashMap(void).init(self.allocator);
-        defer imported_names.deinit();
-        for (self.imported_candidates) |symbol| {
-            const selected = self.selection.select(symbol.name) orelse continue;
-            if (!std.meta.eql(@as(?Declaration, selected), symbol.declaration)) continue;
-            const entry = try imported_names.getOrPut(symbol.name);
-            if (entry.found_existing) continue;
-            try self.preRegisterSymbol(symbol);
+        if (self.imported_candidates.len > 0) {
+            const CandidateState = struct {
+                selected: ?Declaration,
+                registered: bool = false,
+            };
+            var checked = std.StringHashMap(CandidateState).init(self.allocator);
+            defer checked.deinit();
+            for (self.imported_candidates) |symbol| {
+                const entry = try checked.getOrPut(symbol.name);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = .{ .selected = self.selection.select(symbol.name) };
+                }
+                if (entry.value_ptr.registered) continue;
+                const selected = entry.value_ptr.selected orelse continue;
+                if (!std.meta.eql(@as(?Declaration, selected), symbol.declaration)) continue;
+                entry.value_ptr.registered = true;
+                try self.preRegisterSymbol(symbol);
+            }
         }
 
         // Pass 1: Register all top-level declarations so forward references work.
@@ -257,8 +267,9 @@ pub const Analyzer = struct {
         try self.struct_types.merge(other.struct_types);
         try self.enum_types.merge(other.enum_types);
         try self.type_aliases.merge(other.type_aliases);
+        try self.context_members.ensureUnusedCapacity(other.context_members.count());
         var context = other.context_members.iterator();
-        while (context.next()) |entry| try self.context_members.put(entry.key_ptr.*, entry.value_ptr.*);
+        while (context.next()) |entry| self.context_members.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
     }
 
     fn setSelection(self: *Analyzer, selection: *Selection) void {

@@ -75,9 +75,6 @@ pub fn expandModuleDrivers(self: *Lowering, decls: []const *Node) []const *Node 
     ex.drainParked();
     ex.flushLists();
     self.expansion.reportDeadlock(self.diagnostics);
-    // The member surface publishes last, per module, and only where no driver
-    // that could still declare into that scope remains.
-    ex.publishNamespaceMembers();
     lower_decl.settleSpeculativeSignatures(self);
     return expanded;
 }
@@ -238,33 +235,40 @@ const Expansion = struct {
     fn registerDrivers(ex: *Expansion, decls: []const *Node) void {
         var seen = std.AutoHashMap(*const Node, void).init(ex.self.alloc);
         defer seen.deinit();
-        ex.registerDriversIn(decls, &seen);
+        var lists = ast.DeclLists.init(ex.self.alloc);
+        defer lists.deinit();
+        ex.registerDriversIn(decls, &seen, &lists);
     }
 
-    fn registerDriversIn(ex: *Expansion, decls: []const *Node, seen: *std.AutoHashMap(*const Node, void)) void {
+    fn registerDriversIn(ex: *Expansion, decls: []const *Node, seen: *std.AutoHashMap(*const Node, void), lists: *ast.DeclLists) void {
         for (decls) |decl| {
-            const saved = ex.self.lexicalContext();
-            defer ex.self.restoreLexicalContext(saved);
-            ex.self.setDeclarationContext(decl);
             if (imports.isModuleDriver(decl)) {
+                const saved = ex.self.lexicalContext();
+                defer ex.self.restoreLexicalContext(saved);
+                ex.self.setDeclarationContext(decl);
                 ex.self.expansion.registerDriver(decl, ex.self.current_environment, ex.self.program_index.declarations(), ex.self.program_index.module_cache);
                 continue;
             }
             if (decl.data == .scope_decl) {
-                ex.registerDriversIn(decl.data.scope_decl.decls, seen);
+                if (seen.contains(decl)) continue;
+                seen.put(decl, {}) catch {};
+                ex.registerDriversIn(decl.data.scope_decl.decls, seen, lists);
                 continue;
             }
             if (decl.data != .namespace_decl) continue;
             if (seen.contains(decl)) continue;
             seen.put(decl, {}) catch {};
+            const saved = ex.self.lexicalContext();
+            defer ex.self.restoreLexicalContext(saved);
+            ex.self.setDeclarationContext(decl);
             const ns = &decl.data.namespace_decl;
             const target = if (ex.self.current_environment) |env|
                 ex.self.program_index.declarations().environment(env).namespaces.get(ns.name)
             else
                 null;
             ex.self.setCurrentEnvironment(if (target) |t| t.environment else null);
-            ex.registerDriversIn(ns.own_decls, seen);
-            ex.registerDriversIn(ns.decls, seen);
+            if (lists.enter(ns.own_decls)) ex.registerDriversIn(ns.own_decls, seen, lists);
+            if (lists.enter(ns.decls)) ex.registerDriversIn(ns.decls, seen, lists);
         }
     }
 
@@ -277,6 +281,7 @@ const Expansion = struct {
         defer ex.self.restoreLexicalContext(context);
         ex.self.injectComptimeConstants();
         const authored = ast.scopeDeclarations(ex.self.alloc, decls) catch @panic("out of memory");
+        defer ex.self.alloc.free(authored);
         ex.self.registerLiteralModuleConsts(authored);
         ex.self.registerConstAliases(authored);
     }
@@ -326,23 +331,11 @@ const Expansion = struct {
         return target.own_decls;
     }
 
-    fn publishNamespaceMembers(ex: *Expansion) void {
-        const table = ex.self.program_index.decl_table orelse return;
-        var i: usize = 0;
-        while (i < table.environments.items.len) : (i += 1) {
-            const env: imports.EnvironmentId = @enumFromInt(@as(u32, @intCast(i)));
-            var aliases = table.environment(env).namespaces.valueIterator();
-            while (aliases.next()) |target| {
-                if (!ex.self.expansion.environmentFinal(target.environment)) continue;
-                const ids = table.memberIds(target.environment, target.own_decls) catch @panic("out of memory");
-                target.member_ids = ids;
-            }
-        }
-    }
-
     fn expandNamespaceNodes(ex: *Expansion, list: []const *Node, seen: *std.AutoHashMap(*const Node, void)) void {
         for (list) |decl| {
             if (decl.data == .scope_decl) {
+                if (seen.contains(decl)) continue;
+                seen.put(decl, {}) catch {};
                 ex.scope_walk.append(ex.self.alloc, decl) catch @panic("out of memory");
                 defer _ = ex.scope_walk.pop();
                 const scope = &decl.data.scope_decl;
@@ -581,9 +574,9 @@ const Expansion = struct {
     fn registerDecided(ex: *Expansion) void {
         const self = ex.self;
         const space = ex.decidedList();
+        defer self.alloc.free(space);
         self.adoptContextMode(space);
         const saved_src = self.lexicalContext();
-        self.incremental_scan = true;
         defer self.restoreLexicalContext(saved_src);
         const mute = Lowering.Mute.enter(self);
         self.collectContextExtensions(space);
@@ -594,6 +587,7 @@ const Expansion = struct {
 
     fn decidedList(ex: *Expansion) []const *const Node {
         var out = std.ArrayList(*const Node).empty;
+        defer out.deinit(ex.self.alloc);
         for (ex.scope) |decl| out.append(ex.self.alloc, decl) catch {};
         for (ex.spliced.items) |decl| out.append(ex.self.alloc, decl) catch {};
         return ast.scopeDeclarations(ex.self.alloc, out.items) catch @panic("out of memory");

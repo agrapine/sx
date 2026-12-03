@@ -183,8 +183,14 @@ pub const Worklist = struct {
             .table = table,
             .impls = std.ArrayList([]const u8).empty,
             .names = .empty,
+            .seen_impls = .init(w.alloc),
+            .seen_names = .init(w.alloc),
+            .visited_nodes = .init(w.alloc),
             .counted = .init(w.alloc),
         };
+        defer scan.seen_impls.deinit();
+        defer scan.seen_names.deinit();
+        defer scan.visited_nodes.deinit();
         defer scan.counted.deinit();
         scan.driver(node, 0, environment);
         const item = scan.item(environment);
@@ -388,8 +394,14 @@ pub const Worklist = struct {
             .table = table,
             .impls = std.ArrayList([]const u8).empty,
             .names = .empty,
+            .seen_impls = .init(w.alloc),
+            .seen_names = .init(w.alloc),
+            .visited_nodes = .init(w.alloc),
             .counted = .init(w.alloc),
         };
+        defer scan.seen_impls.deinit();
+        defer scan.seen_names.deinit();
+        defer scan.visited_nodes.deinit();
         defer scan.counted.deinit();
         scan.body(untaken.branch, 0, untaken.environment);
         var gathered = Gathered{ .alloc = w.alloc, .table = table };
@@ -451,6 +463,9 @@ const Scan = struct {
     cache: ?*const imports.ModuleCache,
     impls: std.ArrayList([]const u8),
     names: std.ArrayList(NameKey),
+    seen_impls: std.StringHashMap(void),
+    seen_names: std.HashMap(NameKey, void, NameKeyContext, std.hash_map.default_max_load_percentage),
+    visited_nodes: std.AutoHashMap(*const Node, void),
     pending_imports: std.ArrayList(PendingImport) = .empty,
     table: *imports.DeclTable,
     declarations: std.ArrayList(imports.DeclId) = .empty,
@@ -492,6 +507,10 @@ const Scan = struct {
     }
 
     fn declaration(s: *Scan, node: *const Node, depth: u8, fallback: ?imports.EnvironmentId) void {
+        if (node.lexical_block != null and depth < 16) {
+            const gop = s.visited_nodes.getOrPut(node) catch @panic("out of memory");
+            if (gop.found_existing) return;
+        }
         const environment = if (node.lexical_block) |block| s.table.block(block).environment else fallback;
         if (node.data.declName() orelse (if (node.data == .import_decl) node.data.import_decl.name else null)) |name| {
             s.addName(environment, name);
@@ -544,17 +563,15 @@ const Scan = struct {
     }
 
     fn addImplWord(s: *Scan, name: []const u8) void {
-        for (s.impls.items) |seen| {
-            if (std.mem.eql(u8, seen, name)) return;
-        }
+        const gop = s.seen_impls.getOrPut(name) catch @panic("out of memory");
+        if (gop.found_existing) return;
         s.impls.append(s.alloc, name) catch {};
     }
 
     fn addName(s: *Scan, environment: ?imports.EnvironmentId, name: []const u8) void {
         const key = NameKey{ .environment = environment orelse return, .name = name };
-        for (s.names.items) |seen| {
-            if (NameKeyContext.eql(.{}, seen, key)) return;
-        }
+        const gop = s.seen_names.getOrPut(key) catch @panic("out of memory");
+        if (gop.found_existing) return;
         s.names.append(s.alloc, key) catch @panic("out of memory");
     }
 };

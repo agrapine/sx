@@ -235,9 +235,9 @@ fn absoluteFrom(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8)
     return lexicalNormalize(allocator, joined);
 }
 
-/// `relativePath` over the segments alone: null when `dir` keeps a `..`
-/// segment past the prefix the two share, which only the names of the
-/// directories above could climb back.
+/// `relativePath` over the segments alone: null when `dir` or `path` keeps a
+/// `..` segment past the prefix the two share, which only the working
+/// directory can resolve.
 fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
     var dir_it = std.mem.tokenizeScalar(u8, dir, '/');
     var path_it = std.mem.tokenizeScalar(u8, path, '/');
@@ -256,6 +256,7 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
         hops += 1;
     }
     const tail = std.mem.trimStart(u8, rest orelse path[path_it.index..], "/");
+    if (std.mem.eql(u8, tail, "..") or std.mem.startsWith(u8, tail, "../")) return null;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (0..hops) |_| try out.appendSlice(allocator, "../");
@@ -806,6 +807,8 @@ pub const Environment = struct {
     /// The published spreads of the environment's blocks, ordered by block,
     /// then by publication.
     spreads: std.ArrayList(*const Node) = .empty,
+    /// True on a file's root environment once any spread (published or deferred) is recorded in that file.
+    file_has_spreads: bool = false,
 };
 
 /// One environment's declaration of a name.
@@ -1207,8 +1210,11 @@ pub const DeclTable = struct {
             else => .{ .path = spread.source },
         };
         try self.spread_sources.put(node, source);
+        const env_id = self.block(owner).environment;
+        const env = self.environment(env_id);
+        self.environment(env.file).file_has_spreads = true;
         if (publication == .published) {
-            const published = &self.environment(self.block(owner).environment).spreads;
+            const published = &env.spreads;
             var at = published.items.len;
             while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
             try published.insert(self.alloc, at, node);
@@ -1562,9 +1568,11 @@ fn resolveBlockImports(
     var decl_list = std.ArrayList(*Node).empty;
     var own_decl_list = std.ArrayList(*Node).empty;
     var seen_in_list = std.StringHashMap(void).init(allocator);
+    defer seen_in_list.deinit();
     // Node-identity set for the same purpose, covering anonymous decls
     // (impl blocks) that carry no name to dedupe on.
     var seen_nodes = std.AutoHashMap(*Node, void).init(allocator);
+    defer seen_nodes.deinit();
 
     for (nodes.*) |decl| {
         try ast.stampLexicalBlock(decl, block_id, &cache.declarations.signature_writers);
@@ -1776,8 +1784,11 @@ fn loadFileModule(
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!?ResolvedModule {
-    const imp_bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024)) catch return null;
-    const imp_source = try allocator.dupeZ(u8, imp_bytes);
+    const imp_source = blk: {
+        const imp_bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024)) catch return null;
+        defer allocator.free(imp_bytes);
+        break :blk try allocator.dupeZ(u8, imp_bytes);
+    };
 
     if (source_map) |sm| {
         sm.put(resolved_path, imp_source) catch {};
@@ -1823,7 +1834,9 @@ pub fn loadCoreModule(
 
     var list = std.ArrayList(*Node).empty;
     var seen_in_list = std.StringHashMap(void).init(allocator);
+    defer seen_in_list.deinit();
     var seen_nodes = std.AutoHashMap(*Node, void).init(allocator);
+    defer seen_nodes.deinit();
     try mod.mergeFlat(allocator, &list, &seen_in_list, &seen_nodes, core);
     for (mod.decls) |decl| {
         if (seen_nodes.contains(decl)) continue;

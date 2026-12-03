@@ -723,7 +723,7 @@ fn computeTestCacheKey(
     compiler_hash: u64,
 ) u64 {
     const Wyhash = std.hash.Wyhash;
-    var key = main.computeCacheKey(source, import_sources, target_config, compiler_hash);
+    var key = sx.target.computeCacheKey(source, import_sources, target_config, compiler_hash);
     key = Wyhash.hash(key, "sx-test-v2");
     key = Wyhash.hash(key, "\x01linker");
     if (target_config.linker) |l| key = Wyhash.hash(key, l);

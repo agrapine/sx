@@ -313,52 +313,46 @@ pub const Compilation = struct {
         if (self.diagnostics.hasErrors()) return error.CompileError;
         lowering.assertNoPoisonBeforeError(&self.diagnostics);
 
-        // Auto-link the JNI env TL runtime when lowering used it. The .c file
-        // ships with the sx library; we resolve it through stdlib_paths so
-        // consumers don't need to vendor a copy.
-        if (lowering.needs_jni_env_tl_runtime) {
-            if (try self.resolveStdlibPath("vendors/sx_jni_runtime/sx_jni_env_tl.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
+        // AOT outputs compile and link the C runtime shims; the JIT resolves
+        // their symbols directly from the host `sx` executable via dlsym.
+        if (self.target_config.is_aot) {
+            if (lowering.needs_jni_env_tl_runtime) {
+                if (try self.resolveStdlibPath("vendors/sx_jni_runtime/sx_jni_env_tl.c")) |abs_path| {
+                    var sources = std.ArrayList([]const u8).empty;
+                    try sources.append(self.allocator, abs_path);
+                    try self.lowering_extra_c_sources.append(self.allocator, .{
+                        .sources = try sources.toOwnedSlice(self.allocator),
+                        .includes = &.{},
+                        .defines = &.{},
+                        .flags = &.{},
+                    });
+                }
             }
-        }
 
-        // Same pattern for the error return-trace runtime: link sx_trace.c
-        // whenever lowering emitted push/clear OR any runtime-reachable call
-        // reaches an extern `sx_trace_*` symbol (e.g. `trace.swap` via `io.sx`
-        // under `--opt 0`/`--opt 1` where `@host.errorTraces` is true, or
-        // `trace.printCurrent()`). Release builds (`@host.errorTraces == false`)
-        // prune those calls so they keep linking no trace runtime.
-        if (lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_")) {
-            if (try self.resolveStdlibPath("vendors/sx_trace_runtime/sx_trace.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
+            if (lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_")) {
+                if (try self.resolveStdlibPath("vendors/sx_trace_runtime/sx_trace.c")) |abs_path| {
+                    var sources = std.ArrayList([]const u8).empty;
+                    try sources.append(self.allocator, abs_path);
+                    try self.lowering_extra_c_sources.append(self.allocator, .{
+                        .sources = try sources.toOwnedSlice(self.allocator),
+                        .includes = &.{},
+                        .defines = &.{},
+                        .flags = &.{},
+                    });
+                }
             }
-        }
 
-        // The worker slot of the fiber scheduler of std/evented.sx.
-        if (moduleReachesExtern(self.allocator, &module, "sx_fiber_")) {
-            if (try self.resolveStdlibPath("vendors/sx_fiber_runtime/sx_fiber.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
+            if (moduleReachesExtern(self.allocator, &module, "sx_fiber_")) {
+                if (try self.resolveStdlibPath("vendors/sx_fiber_runtime/sx_fiber.c")) |abs_path| {
+                    var sources = std.ArrayList([]const u8).empty;
+                    try sources.append(self.allocator, abs_path);
+                    try self.lowering_extra_c_sources.append(self.allocator, .{
+                        .sources = try sources.toOwnedSlice(self.allocator),
+                        .includes = &.{},
+                        .defines = &.{},
+                        .flags = &.{},
+                    });
+                }
             }
         }
 

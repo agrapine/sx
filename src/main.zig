@@ -7,6 +7,15 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "__compile-c-object")) {
+        sx.c_import.runCompileWorker(allocator, io, args[2..]) catch std.process.exit(1);
+        return;
+    }
+
+    if (std.process.executablePathAlloc(io, allocator)) |exe_path| {
+        sx.c_import.setWorkerExe(exe_path);
+    } else |_| {}
+
     // Stdlib discovered from binary location (or $SX_STDLIB_PATH override).
     // Empty slice on hosts where discovery fails — imports fall back to CWD.
     const stdlib_paths = sx.imports.discoverStdlibPaths(allocator) catch &[_][]const u8{};
@@ -311,7 +320,7 @@ pub fn main(init: std.process.Init) !void {
         // non-zero value), which then gets called and segfaults. Reject
         // programs with no `main` here, before any codegen/JIT, with a clean
         // diagnostic + non-zero exit.
-        if (!hasMainEntry(root)) {
+        if (!hasMainEntry(allocator, root)) {
             std.debug.print("error: no 'main' function found — 'sx run' requires a top-level 'main' entry point\n", .{});
             std.process.exit(1);
         }
@@ -321,7 +330,7 @@ pub fn main(init: std.process.Init) !void {
         // identity.
         const self_hash: ?u64 = if (enable_cache) compilerSelfHash(allocator, io) else null;
         const use_cache = self_hash != null;
-        const key = computeCacheKey(source, &comp.import_sources, target_config, self_hash orelse 0);
+        const key = sx.target.computeCacheKey(source, &comp.import_sources, target_config, self_hash orelse 0);
         const cache_obj = cachePath(allocator, key, "o") catch std.process.exit(1);
 
         timer.mark();
@@ -353,7 +362,7 @@ pub fn main(init: std.process.Init) !void {
             // A later hit skips lowering, so a compile whose warnings or
             // compile-time host effects would vanish is never cached.
             if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_module.?.comptime_host_effects) {
-                saveObjectToCache(buf, io, cache_obj);
+                saveObjectToCache(allocator, buf, io, cache_obj);
             }
 
             break :blk buf;
@@ -902,13 +911,8 @@ pub fn emitAndLinkCompilation(
         // embedding. A host build (no `--target`) exposes the HOST triple so the
         // bundler's `isMacos()`/`isIos()`/… predicates resolve; left empty, a
         // host macOS `.app` would get the flat iOS-style layout.
-        if (merged_config.triple) |t| {
-            try bc.setString(allocator, table, "targetTriple", std.mem.span(t));
-        } else {
-            const host = sx.llvm_api.c.LLVMGetDefaultTargetTriple();
-            defer sx.llvm_api.c.LLVMDisposeMessage(host);
-            try bc.setString(allocator, table, "targetTriple", std.mem.span(host));
-        }
+        const triple_str = if (merged_config.triple) |t| std.mem.span(t) else sx.target.defaultTargetTriple();
+        try bc.setString(allocator, table, "targetTriple", triple_str);
         try bc.setStrings(allocator, table, "targetFrameworks", fws);
         try bc.setStrings(allocator, table, "targetFrameworkPaths", merged_config.framework_paths);
         // C companion objects / link libraries for the sx driver's
@@ -1004,7 +1008,9 @@ pub fn emitAndLinkCompilation(
 
 fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !void {
     const tmp_bin = if (comptime @import("builtin").os.tag == .windows) "sx_run_tmp.exe" else "/tmp/sx_run_tmp";
-    try compileWithTimer(allocator, io, input_path, tmp_bin, target_config, timer, enable_cache, stdlib_paths);
+    var aot_cfg = target_config;
+    aot_cfg.is_aot = true;
+    try compileWithTimer(allocator, io, input_path, tmp_bin, aot_cfg, timer, enable_cache, stdlib_paths);
     defer {
         std.Io.Dir.deleteFile(.cwd(), io, tmp_bin) catch {};
     }
@@ -1029,14 +1035,108 @@ fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, targ
     }
 }
 
-// --- Cache helpers ---
+const compiler_hash_seed: u64 = 0x5158_0336;
 
-/// Content hash of the RUNNING compiler executable, computed once per
-/// process (~11MB wyhash, a few ms). Mixed into the object-cache key so a
-/// rebuilt compiler can never satisfy a key an older build produced
-/// (the cache silently replayed stale codegen). Null when the
-/// executable cannot be located or read: the caller must treat that as
-/// cache-off — slower but never stale.
+/// Returns the `NT_GNU_BUILD_ID` descriptor bytes inside an ELF `PT_NOTE` segment.
+fn parseElfNoteBuildId(note_bytes: []const u8, note_align: usize, endian: std.builtin.Endian) ?[]const u8 {
+    var off: usize = 0;
+    while (off + 12 <= note_bytes.len) {
+        const namesz = std.mem.readInt(u32, note_bytes[off..][0..4], endian);
+        const descsz = std.mem.readInt(u32, note_bytes[off + 4 ..][0..4], endian);
+        const ntype = std.mem.readInt(u32, note_bytes[off + 8 ..][0..4], endian);
+        const name_start = off + 12;
+        if (namesz > note_bytes.len - name_start) break;
+        const desc_start = std.mem.alignForward(usize, name_start + namesz, note_align);
+        if (desc_start > note_bytes.len) break;
+        if (descsz > note_bytes.len - desc_start) break;
+        if (ntype == std.elf.NT_GNU_BUILD_ID and namesz == 4 and
+            std.mem.eql(u8, note_bytes[name_start..][0..4], "GNU\x00") and descsz > 0)
+        {
+            return note_bytes[desc_start..][0..descsz];
+        }
+        const next_off = std.mem.alignForward(usize, desc_start + descsz, note_align);
+        if (next_off > note_bytes.len) break;
+        off = next_off;
+    }
+    return null;
+}
+
+/// Hashes the Mach-O `LC_UUID` or ELF `NT_GNU_BUILD_ID` from the binary header.
+/// Returns null when neither note is present.
+fn readBinaryUuidHash(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) ?u64 {
+    const file_len = file.length(io) catch return null;
+    var hdr_buf: [@max(@sizeOf(std.macho.mach_header_64), @sizeOf(std.elf.Elf64.Ehdr))]u8 = undefined;
+    const hdr_len = file.readPositionalAll(io, &hdr_buf, 0) catch return null;
+    const header = hdr_buf[0..hdr_len];
+
+    if (header.len >= @sizeOf(std.macho.mach_header_64)) {
+        const mh = std.mem.bytesToValue(std.macho.mach_header_64, header[0..@sizeOf(std.macho.mach_header_64)]);
+        if (mh.magic == std.macho.MH_MAGIC_64) {
+            const cmds_start: u64 = @sizeOf(std.macho.mach_header_64);
+            if (mh.sizeofcmds == 0 or cmds_start > file_len) return null;
+            const cmds_len = std.math.cast(usize, @min(@as(u64, mh.sizeofcmds), file_len - cmds_start)) orelse return null;
+            const cmds = allocator.alloc(u8, cmds_len) catch return null;
+            defer allocator.free(cmds);
+            const got = file.readPositionalAll(io, cmds, cmds_start) catch return null;
+            const cmd_bytes = cmds[0..got];
+            var off: usize = 0;
+            var idx: u32 = 0;
+            while (idx < mh.ncmds and off + @sizeOf(std.macho.load_command) <= cmd_bytes.len) : (idx += 1) {
+                const lc = std.mem.bytesToValue(std.macho.load_command, cmd_bytes[off..][0..@sizeOf(std.macho.load_command)]);
+                if (lc.cmdsize < @sizeOf(std.macho.load_command) or lc.cmdsize > cmd_bytes.len - off) break;
+                if (lc.cmd == .UUID and lc.cmdsize >= @sizeOf(std.macho.uuid_command)) {
+                    const uuid_cmd = std.mem.bytesToValue(std.macho.uuid_command, cmd_bytes[off..][0..@sizeOf(std.macho.uuid_command)]);
+                    return std.hash.Wyhash.hash(compiler_hash_seed, &uuid_cmd.uuid);
+                }
+                off += lc.cmdsize;
+            }
+            return null;
+        }
+    }
+
+    if (header.len >= @sizeOf(std.elf.Elf64.Ehdr) and
+        std.mem.eql(u8, header[0..4], std.elf.MAGIC) and
+        header[std.elf.EI.CLASS] == std.elf.ELFCLASS64)
+    {
+        const native_endian = @import("builtin").cpu.arch.endian();
+        const expected_data: u8 = if (native_endian == .little) std.elf.ELFDATA2LSB else std.elf.ELFDATA2MSB;
+        if (header[std.elf.EI.DATA] != expected_data) return null;
+
+        const ehdr = std.mem.bytesToValue(std.elf.Elf64.Ehdr, header[0..@sizeOf(std.elf.Elf64.Ehdr)]);
+        if (ehdr.phentsize < @sizeOf(std.elf.Elf64.Phdr) or ehdr.phnum == 0) return null;
+
+        const ph_table_size = @as(u64, ehdr.phnum) * @as(u64, ehdr.phentsize);
+        if (ehdr.phoff > file_len or ph_table_size > file_len - ehdr.phoff) return null;
+        const ph_table_len = std.math.cast(usize, ph_table_size) orelse return null;
+        const ph_table = allocator.alloc(u8, ph_table_len) catch return null;
+        defer allocator.free(ph_table);
+        const ph_got = file.readPositionalAll(io, ph_table, ehdr.phoff) catch return null;
+
+        for (0..ehdr.phnum) |p_idx| {
+            const ph_off = p_idx * @as(usize, ehdr.phentsize);
+            if (ph_off + @sizeOf(std.elf.Elf64.Phdr) > ph_got) break;
+            const phdr = std.mem.bytesToValue(std.elf.Elf64.Phdr, ph_table[ph_off..][0..@sizeOf(std.elf.Elf64.Phdr)]);
+            if (phdr.type != .NOTE or phdr.filesz == 0) continue;
+            if (phdr.offset > file_len or phdr.filesz > file_len - phdr.offset) continue;
+
+            const note_len = std.math.cast(usize, phdr.filesz) orelse continue;
+            const note_buf = allocator.alloc(u8, note_len) catch continue;
+            defer allocator.free(note_buf);
+            const got = file.readPositionalAll(io, note_buf, phdr.offset) catch continue;
+            const note_align: usize = if (phdr.@"align" == 8) 8 else 4;
+            if (parseElfNoteBuildId(note_buf[0..got], note_align, native_endian)) |build_id| {
+                return std.hash.Wyhash.hash(compiler_hash_seed, build_id);
+            }
+        }
+    }
+
+    return null;
+}
+
+/// Identity hash of the running compiler executable, computed once per process
+/// from its Mach-O `LC_UUID` or ELF build-id, falling back to full-file Wyhash.
+/// Null when the executable cannot be located or read: the caller treats that
+/// as cache-off.
 var g_compiler_hash: ?u64 = null;
 var g_compiler_hash_computed: bool = false;
 pub fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
@@ -1044,66 +1144,36 @@ pub fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
     g_compiler_hash_computed = true;
     const exe_path = sx.imports.selfExePath(allocator) catch return null;
     defer allocator.free(exe_path);
+    if (std.Io.Dir.openFile(.cwd(), io, exe_path, .{})) |file| {
+        defer file.close(io);
+        if (readBinaryUuidHash(allocator, io, file)) |uuid_hash| {
+            g_compiler_hash = uuid_hash;
+            return uuid_hash;
+        }
+    } else |_| return null;
     const data = std.Io.Dir.readFileAlloc(.cwd(), io, exe_path, allocator, .limited(512 * 1024 * 1024)) catch return null;
     defer allocator.free(data);
-    g_compiler_hash = std.hash.Wyhash.hash(0x5158_0336, data);
+    g_compiler_hash = std.hash.Wyhash.hash(compiler_hash_seed, data);
     return g_compiler_hash;
-}
-
-pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: sx.target.TargetConfig, compiler_hash: u64) u64 {
-    const Wyhash = std.hash.Wyhash;
-    var key = Wyhash.hash(compiler_hash, source);
-
-    // XOR import hashes for order independence (HashMap iteration is non-deterministic)
-    var import_hash: u64 = 0;
-    var it = import_sources.iterator();
-    while (it.next()) |entry| {
-        var h = Wyhash.hash(0, entry.key_ptr.*);
-        h = Wyhash.hash(h, entry.value_ptr.*);
-        import_hash ^= h;
-    }
-    key = Wyhash.hash(key, std.mem.asBytes(&import_hash));
-
-    // Hash target config fields that affect codegen
-    key = Wyhash.hash(key, "\x01triple");
-    if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));
-    key = Wyhash.hash(key, "\x01cpu");
-    key = Wyhash.hash(key, std.mem.span(target_config.getCpu()));
-    key = Wyhash.hash(key, "\x01features");
-    key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
-    key = Wyhash.hash(key, "\x01opt");
-    key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
-    key = Wyhash.hash(key, "\x01llvm");
-    var llvm_major: c_uint = 0;
-    var llvm_minor: c_uint = 0;
-    var llvm_patch: c_uint = 0;
-    sx.llvm_api.c.LLVMGetVersion(&llvm_major, &llvm_minor, &llvm_patch);
-    const llvm_version = [3]c_uint{ llvm_major, llvm_minor, llvm_patch };
-    key = Wyhash.hash(key, std.mem.asBytes(&llvm_version));
-
-    return key;
 }
 
 fn cachePath(allocator: std.mem.Allocator, key: u64, ext: []const u8) ![:0]const u8 {
     return try std.fmt.allocPrintSentinel(allocator, ".sx-cache/{x:0>16}.{s}", .{ key, ext }, 0);
 }
 
-fn saveObjectToCache(obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
+fn saveObjectToCache(allocator: std.mem.Allocator, obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
     const c_api = sx.llvm_api.c;
     const start = c_api.LLVMGetBufferStart(obj_buf);
     const size = c_api.LLVMGetBufferSize(obj_buf);
     if (start == null or size == 0) return;
     const data = @as([*]const u8, @ptrCast(start))[0..size];
-    // Stage through a PID-UNIQUE temp inside the cache dir, then rename —
-    // atomic on POSIX (same directory), so concurrent `--cache` processes
-    // (the parallel corpus runner) never observe or clobber a half-written
-    // object.
-    var tmp_buf: [64]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tmp_buf, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
+    const tmp = std.fmt.allocPrint(allocator, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
+    defer allocator.free(tmp);
     std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch return;
     std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch return;
-    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {};
-    std.Io.Dir.deleteFile(.cwd(), io, ".sx-cache-tmp") catch {};
+    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+    };
 }
 
 fn hasTopLevelRun(root: *const sx.ast.Node) bool {
@@ -1120,19 +1190,22 @@ fn hasTopLevelRun(root: *const sx.ast.Node) bool {
 /// Used as a pre-JIT guard: the ORC `main` lookup does not
 /// reliably surface "no main", so we reject the no-main program here with
 /// a clean diagnostic instead of calling a garbage function pointer.
-fn hasMainEntry(root: *const sx.ast.Node) bool {
+fn hasMainEntry(allocator: std.mem.Allocator, root: *const sx.ast.Node) bool {
+    var visited = sx.ast.DeclLists.init(allocator);
+    defer visited.deinit();
     const walker = struct {
-        fn walk(decls: []const *sx.ast.Node) bool {
+        fn walk(v: *sx.ast.DeclLists, decls: []const *sx.ast.Node) bool {
+            if (!v.enter(decls)) return false;
             for (decls) |d| {
                 switch (d.data) {
                     .fn_decl => |fd| {
                         if (std.mem.eql(u8, fd.name, "main")) return true;
                     },
                     .namespace_decl => |ns| {
-                        if (walk(ns.decls)) return true;
+                        if (walk(v, ns.decls)) return true;
                     },
                     .scope_decl => |scope| {
-                        if (walk(scope.decls)) return true;
+                        if (walk(v, scope.decls)) return true;
                     },
                     else => {},
                 }
@@ -1140,18 +1213,22 @@ fn hasMainEntry(root: *const sx.ast.Node) bool {
             return false;
         }
     };
-    return walker.walk(root.data.root.decls);
+    return walker.walk(&visited, root.data.root.decls);
 }
 
 fn extractLibraries(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]const []const u8 {
     var libs = std.ArrayList([]const u8).empty;
     var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var visited = sx.ast.DeclLists.init(allocator);
+    defer visited.deinit();
     // Aliased imports lower to namespace_decl nodes and NEST when a
     // namespaced module aliases its own imports, so the walk must recurse —
     // a `@library` at any namespace depth belongs on the link line / in the
     // JIT dlopen list.
     const walker = struct {
-        fn walk(l: *std.ArrayList([]const u8), s: *std.StringHashMap(void), a: std.mem.Allocator, decls: []const *sx.ast.Node) !void {
+        fn walk(l: *std.ArrayList([]const u8), s: *std.StringHashMap(void), v: *sx.ast.DeclLists, a: std.mem.Allocator, decls: []const *sx.ast.Node) !void {
+            if (!v.enter(decls)) return;
             for (decls) |d| {
                 switch (d.data) {
                     .library_decl => |ld| {
@@ -1163,14 +1240,14 @@ fn extractLibraries(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]c
                         try s.put(ld.lib_name, {});
                         try l.append(a, ld.lib_name);
                     },
-                    .namespace_decl => |ns| try walk(l, s, a, ns.decls),
-                    .scope_decl => |scope| try walk(l, s, a, scope.decls),
+                    .namespace_decl => |ns| try walk(l, s, v, a, ns.decls),
+                    .scope_decl => |scope| try walk(l, s, v, a, scope.decls),
                     else => {},
                 }
             }
         }
     };
-    try walker.walk(&libs, &seen, allocator, root.data.root.decls);
+    try walker.walk(&libs, &seen, &visited, allocator, root.data.root.decls);
     return try libs.toOwnedSlice(allocator);
 }
 
@@ -1188,10 +1265,14 @@ fn linkLibraries(allocator: std.mem.Allocator, libs: []const []const u8, module:
 fn extractFrameworks(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]const []const u8 {
     var fws = std.ArrayList([]const u8).empty;
     var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var visited = sx.ast.DeclLists.init(allocator);
+    defer visited.deinit();
     // Same nested-namespace recursion as extractLibraries: `@framework`
     // declarations behind multiple aliased imports must still be linked.
     const walker = struct {
-        fn walk(l: *std.ArrayList([]const u8), s: *std.StringHashMap(void), a: std.mem.Allocator, decls: []const *sx.ast.Node) !void {
+        fn walk(l: *std.ArrayList([]const u8), s: *std.StringHashMap(void), v: *sx.ast.DeclLists, a: std.mem.Allocator, decls: []const *sx.ast.Node) !void {
+            if (!v.enter(decls)) return;
             for (decls) |d| {
                 switch (d.data) {
                     .framework_decl => |fd| {
@@ -1199,14 +1280,14 @@ fn extractFrameworks(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]
                         try s.put(fd.name, {});
                         try l.append(a, fd.name);
                     },
-                    .namespace_decl => |ns| try walk(l, s, a, ns.decls),
-                    .scope_decl => |scope| try walk(l, s, a, scope.decls),
+                    .namespace_decl => |ns| try walk(l, s, v, a, ns.decls),
+                    .scope_decl => |scope| try walk(l, s, v, a, scope.decls),
                     else => {},
                 }
             }
         }
     };
-    try walker.walk(&fws, &seen, allocator, root.data.root.decls);
+    try walker.walk(&fws, &seen, &visited, allocator, root.data.root.decls);
     return try fws.toOwnedSlice(allocator);
 }
 
@@ -1342,29 +1423,3 @@ pub const Timing = struct {
         std.debug.print("  {s:<10} {d:>7.1} ms\n", .{ "total", total_ms });
     }
 };
-
-test "computeCacheKey: the resolved CPU and the features vary the key" {
-    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
-    defer imports.deinit();
-    const src: [:0]const u8 = "main :: () { }";
-    const mac_default = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin" }, 1);
-    const mac_m1 = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "apple-m1" }, 1);
-    const mac_generic = computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "generic" }, 1);
-    try std.testing.expectEqual(mac_default, mac_m1);
-    try std.testing.expect(mac_default != mac_generic);
-
-    const linux_default = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu" }, 1);
-    const linux_generic = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, 1);
-    const linux_avx2 = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
-    try std.testing.expectEqual(linux_default, linux_generic);
-    try std.testing.expect(linux_default != linux_avx2);
-}
-
-test "computeCacheKey: a field value does not stand for the next field" {
-    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
-    defer imports.deinit();
-    const src: [:0]const u8 = "main :: () { }";
-    const cpu_x = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3", .features = "" }, 1);
-    const features_x = computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
-    try std.testing.expect(cpu_x != features_x);
-}

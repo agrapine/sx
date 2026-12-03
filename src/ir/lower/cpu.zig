@@ -95,16 +95,39 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
 /// `@OpenVariant`: a call through a protocol value or an open set dispatches
 /// through a table, where no caller proves the features.
 pub fn refuseCpuEnableMethods(self: *Lowering, decls: []const *const Node) void {
+    if (self.diagnostics == null) return;
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    var seen = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer seen.deinit();
+    refuseCpuEnableMethodsIn(self, decls, &namespaces, &seen);
+}
+
+fn refuseCpuEnableMethodsIn(
+    self: *Lowering,
+    decls: []const *const Node,
+    namespaces: *ast.DeclLists,
+    seen: *std.AutoHashMap(*const Node, void),
+) void {
     for (decls) |decl| {
         switch (decl.data) {
-            .impl_block => |ib| refuseCpuEnableIn(self, decl, ib.methods, "an 'impl' method"),
-            .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+            .impl_block => |ib| {
+                const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                if (!gop.found_existing) refuseCpuEnableIn(self, decl, ib.methods, "an 'impl' method");
+            },
+            .struct_decl => |sd| if (sd.open_variant_of != null) {
+                const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                if (!gop.found_existing) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'");
+            },
             .const_decl => |cd| switch (cd.value.data) {
-                .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+                .struct_decl => |sd| if (sd.open_variant_of != null) {
+                    const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                    if (!gop.found_existing) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'");
+                },
                 else => {},
             },
-            .namespace_decl => |ns| refuseCpuEnableMethods(self, ns.decls),
-            .scope_decl => |scope| refuseCpuEnableMethods(self, scope.decls),
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) refuseCpuEnableMethodsIn(self, ns.decls, namespaces, seen),
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) refuseCpuEnableMethodsIn(self, scope.decls, namespaces, seen),
             else => {},
         }
     }

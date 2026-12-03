@@ -23,20 +23,14 @@ fn buildReport(a: std.mem.Allocator, io: std.Io, repo_root: []const u8, out_bin:
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
 }
 
-test "bench/report.sx exits 1 when codec.jsonl has no lines for a shape" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testIo();
-    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
-    const dir = try std.fs.path.join(a, &.{ repo_root, ".sx-tmp", "bench-report-missing-shape" });
+fn expectMissingShape(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    dir: []const u8,
+    bin: []const u8,
+) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir);
-    defer cwd.deleteTree(io, dir) catch {};
-
-    const bin = try std.fs.path.join(a, &.{ dir, "report" });
-    try buildReport(a, io, repo_root, bin);
-
     const codec_src = try cwd.readFileAlloc(
         io,
         try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "codec.jsonl" }),
@@ -51,7 +45,7 @@ test "bench/report.sx exits 1 when codec.jsonl has no lines for a shape" {
         try filtered.appendSlice(a, line);
         try filtered.append(a, '\n');
     }
-    const codec_path = try std.fs.path.join(a, &.{ dir, "codec.jsonl" });
+    const codec_path = try std.fs.path.join(a, &.{ dir, "missing-shape-codec.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = codec_path, .data = filtered.items });
 
     const board_run = try std.process.run(a, io, .{ .argv = &.{ bin, "--board", "codec", codec_path } });
@@ -94,20 +88,14 @@ fn stripKeyFromMatchingLines(
     return out.items;
 }
 
-test "bench/report.sx exits 1 when call.jsonl has a non-integer cores value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testIo();
-    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
-    const dir = try std.fs.path.join(a, &.{ repo_root, ".sx-tmp", "bench-report-invalid-cores" });
+fn expectInvalidCores(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    dir: []const u8,
+    bin: []const u8,
+) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir);
-    defer cwd.deleteTree(io, dir) catch {};
-
-    const bin = try std.fs.path.join(a, &.{ dir, "report" });
-    try buildReport(a, io, repo_root, bin);
-
     const call_src = try cwd.readFileAlloc(
         io,
         try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "call.jsonl" }),
@@ -115,7 +103,7 @@ test "bench/report.sx exits 1 when call.jsonl has a non-integer cores value" {
         .unlimited,
     );
     const bad_call = try std.mem.replaceOwned(u8, a, call_src, "\"cores\":\"4\"", "\"cores\":\"four\"");
-    const call_path = try std.fs.path.join(a, &.{ dir, "call.jsonl" });
+    const call_path = try std.fs.path.join(a, &.{ dir, "invalid-cores-call.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = call_path, .data = bad_call });
     const codec_path = try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "codec.jsonl" });
 
@@ -124,26 +112,20 @@ test "bench/report.sx exits 1 when call.jsonl has a non-integer cores value" {
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "invalid cores 'four'") != null);
 }
 
-test "bench/report.sx exits 1 when a required JSONL key is absent" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testIo();
-    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
-    const dir = try std.fs.path.join(a, &.{ repo_root, ".sx-tmp", "bench-report-missing-key" });
+fn expectMissingKeys(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    dir: []const u8,
+    bin: []const u8,
+) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir);
-    defer cwd.deleteTree(io, dir) catch {};
-
-    const bin = try std.fs.path.join(a, &.{ dir, "report" });
-    try buildReport(a, io, repo_root, bin);
-
     const codec_orig = try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "codec.jsonl" });
     const call_orig = try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "call.jsonl" });
 
     const codec_src = try cwd.readFileAlloc(io, codec_orig, a, .unlimited);
     const bad_codec = try stripKeyFromMatchingLines(a, codec_src, "\"impl\":\"sx\",\"shape\":\"small\",\"op\":\"decode\"", "\"ns\":");
-    const codec_path = try std.fs.path.join(a, &.{ dir, "codec.jsonl" });
+    const codec_path = try std.fs.path.join(a, &.{ dir, "missing-key-codec.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = codec_path, .data = bad_codec });
 
     const codec_table = try std.process.run(a, io, .{ .argv = &.{ bin, codec_path, call_orig } });
@@ -158,7 +140,7 @@ test "bench/report.sx exits 1 when a required JSONL key is absent" {
         .unlimited,
     );
     const bad_clients = try stripKeyFromMatchingLines(a, clients_src, "\"client\":\"sx\"", "\"client_hwm_kb\":");
-    const clients_path = try std.fs.path.join(a, &.{ dir, "call-clients.jsonl" });
+    const clients_path = try std.fs.path.join(a, &.{ dir, "missing-key-clients.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = clients_path, .data = bad_clients });
 
     const clients_run = try std.process.run(a, io, .{ .argv = &.{ bin, "--clients", clients_path } });
@@ -167,20 +149,13 @@ test "bench/report.sx exits 1 when a required JSONL key is absent" {
     try std.testing.expect(std.mem.indexOf(u8, clients_run.stderr, "missing client_hwm_kb") != null);
 }
 
-test "bench/report.sx counts blank lines in JSONL error line numbers" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testIo();
-    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
-    const dir = try std.fs.path.join(a, &.{ repo_root, ".sx-tmp", "bench-report-blank-lines" });
+fn expectBlankLineNumbers(
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    bin: []const u8,
+) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir);
-    defer cwd.deleteTree(io, dir) catch {};
-
-    const bin = try std.fs.path.join(a, &.{ dir, "report" });
-    try buildReport(a, io, repo_root, bin);
-
     const http_path = try std.fs.path.join(a, &.{ dir, "blank2.jsonl" });
     try cwd.writeFile(io, .{
         .sub_path = http_path,
@@ -191,4 +166,23 @@ test "bench/report.sx counts blank lines in JSONL error line numbers" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
     try std.testing.expectEqualStrings("", r.stdout);
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, ":3: missing requests_per_s") != null);
+}
+
+test "bench/report.sx rejects missing shapes, invalid cores, missing keys, and counts blank lines in error line numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const bin = try std.fs.path.join(a, &.{ dir, "report" });
+    try buildReport(a, io, repo_root, bin);
+
+    try expectMissingShape(a, io, repo_root, dir, bin);
+    try expectInvalidCores(a, io, repo_root, dir, bin);
+    try expectMissingKeys(a, io, repo_root, dir, bin);
+    try expectBlankLineNumbers(a, io, dir, bin);
 }

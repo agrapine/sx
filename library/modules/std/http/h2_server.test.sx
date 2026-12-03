@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/test.sx";
 ..io;
 
@@ -25,10 +26,12 @@ inline if @host.os == .macos {
         State :: struct {
             srv: *http.Server = null;
             canceled: bool = false;
+            entered: i64 = 0;
         }
 
         route :: (st: *State, req: *http.Request, resp: *http.Response) {
             if req.path == "/slow" {
+                @atomicStore(i64, *st.entered, 1, .release);
                 io.sleep(io.ms(10000)) catch {
                     st.canceled = true;
                     return;
@@ -57,16 +60,21 @@ inline if @host.os == .macos {
                     st : State = .{};
                     cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, shutdownTimeoutMs = 5000 };
                     srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
+                    defer srv.close();
                     st.srv = *srv;
                     t := try thread.Thread.spawn(serverMain, *st);
+                    joined := false;
+                    defer { if !joined { srv.stop(); t.join(); } }
                     conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 });
+                    defer conn.close();
                     res := try conn.request(.{ authority = "t", path = "/one" });
+                    defer res.deinit();
                     try test.expectEqual(res.body, "/one");
-                    res.deinit();
 
                     start := time.monoMs();
                     srv.stop();
                     t.join();
+                    joined = true;
                     try test.expect(time.monoMs() - start < 1000, "run returned within 1s of stop");
 
                     start = time.monoMs();
@@ -74,9 +82,6 @@ inline if @host.os == .macos {
                     if !e2 { r2.deinit(); }
                     try test.expect(if e2 then true else false, "request after stop fails");
                     try test.expect(time.monoMs() - start < 1000, "request after stop fails within 1s");
-
-                    conn.close();
-                    srv.close();
                 }
             }
 
@@ -87,31 +92,41 @@ inline if @host.os == .macos {
                 defer ev.deinit();
                 push .{ io = *ev } {
                     st : State = .{};
-                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, shutdownTimeoutMs = 300 };
+                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, shutdownTimeoutMs = 200 };
                     srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
+                    defer srv.close();
                     st.srv = *srv;
                     t := try thread.Thread.spawn(serverMain, *st);
+                    joined := false;
+                    defer { if !joined { srv.stop(); t.join(); } }
                     conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 });
+                    defer conn.close();
                     s := try conn.start(.{ authority = "t", path = "/slow" });
-                    c.usleep(50000);
+                    defer s.close();
+                    waited := 0;
+                    while @atomicLoad(i64, *st.entered, .acquire) == 0 and waited < 3000 {
+                        c.usleep(1000);
+                        waited += 1;
+                    }
                     srv.stop();
                     t.join();
+                    joined = true;
                     try test.expect(st.canceled, "canceled when run returned");
-                    srv.close();
                     start := time.monoMs();
                     _, e := s.next();
                     try test.expect(if e then true else false, "open stream fails");
                     try test.expect(time.monoMs() - start < 1000, "open stream fails within 1s");
-                    s.close();
-                    conn.close();
                 }
             }
         }
     }
 
     h2StopDrains :: scope {
-        route :: (req: *http.Request, resp: *http.Response) {
-            if req.path == "/slow" { io.sleep(io.ms(300)) catch { resp.body = "canceled"; return; }; }
+        route :: (entered: *i64, req: *http.Request, resp: *http.Response) {
+            if req.path == "/slow" {
+                @atomicStore(i64, entered, 1, .release);
+                io.sleep(io.ms(150)) catch { resp.body = "canceled"; return; };
+            }
             resp.body = req.path;
         }
 
@@ -120,20 +135,27 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
+                slowEntered : i64 = 0;
                 cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 };
-                srv := try http.Server.init(cfg, route);
-                t := try thread.Thread.spawn(srvEntry, *srv);
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ entered = *slowEntered } route(entered, req, resp));
                 defer srv.close();
+                t := try thread.Thread.spawn(srvEntry, *srv);
+                joined := false;
+                defer { if !joined { srv.stop(); t.join(); } }
 
                 conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 5000 });
                 defer conn.close();
                 res := try conn.request(.{ authority = "t", path = "/one" });
+                defer res.deinit();
                 try test.expectEqual(res.body, "/one");
-                res.deinit();
 
                 s := try conn.start(.{ authority = "t", path = "/slow" });
                 defer s.close();
-                c.usleep(50000);
+                waited := 0;
+                while @atomicLoad(i64, *slowEntered, .acquire) == 0 and waited < 3000 {
+                    c.usleep(1000);
+                    waited += 1;
+                }
                 start := time.monoMs();
                 srv.stop();
                 out : List(u8) = .{};
@@ -148,6 +170,7 @@ inline if @host.os == .macos {
                 }
                 try test.expectEqual(string{ ptr = out.items.ptr, len = out.len }, "/slow");
                 t.join();
+                joined = true;
                 try test.expect(time.monoMs() - start < 2000, "run returned within 2s of stop");
                 r2, e2 := conn.request(.{ authority = "t", path = "/after" });
                 if !e2 { r2.deinit(); }
@@ -490,7 +513,7 @@ inline if @host.os == .macos {
                 st : State = .{ r = fds[0], w = fds[1] };
                 cfg : http.Config = .{
                     port = 0, bindAddr = "127.0.0.1", maxConn = 8,
-                    timeoutKeepaliveMs = 100, requestCount = 2, h2IdleTimeoutMs = 1500,
+                    timeoutKeepaliveMs = 30, requestCount = 2, h2IdleTimeoutMs = 500,
                 };
                 srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
                 t := try thread.Thread.spawn(srvEntry, *srv);
@@ -517,34 +540,34 @@ inline if @host.os == .macos {
 
                 sleepy := try conn.start(.{ authority = "t", path = "/sleepy" });
                 sawSleeping := false;
-                for _ in 0..200 {
+                for _ in 0..1000 {
                     res := try conn.request(.{ authority = "t", path = "/stats" });
                     if res.body == "sleeping 1 canceled 0" { sawSleeping = true; }
                     res.deinit();
                     if sawSleeping { break; }
-                    c.usleep(10000);
+                    c.usleep(2000);
                 }
                 try test.expect(sawSleeping, "sleepy handler parked");
                 sleepy.cancel();
                 sleepy.close();
 
                 sawCanceled := false;
-                for _ in 0..200 {
+                for _ in 0..1000 {
                     res := try conn.request(.{ authority = "t", path = "/stats" });
                     if res.body == "sleeping 0 canceled 1" { sawCanceled = true; }
                     res.deinit();
                     if sawCanceled { break; }
-                    c.usleep(10000);
+                    c.usleep(2000);
                 }
                 try test.expect(sawCanceled, "reset canceled handler sleep");
 
                 for _ in 0..4 {
-                    c.usleep(250000);
+                    c.usleep(50000);
                     res := try conn.request(.{ authority = "t", path = "/fast" });
                     try test.expectEqual(res.body, "fast");
                     res.deinit();
                 }
-                c.usleep(3000000);
+                c.usleep(700000);
                 rAfter, eAfter := conn.request(.{ authority = "t", path = "/fast" });
                 if !eAfter { rAfter.deinit(); }
                 try test.expect(if eAfter then true else false, "request after h2IdleTimeoutMs fails");

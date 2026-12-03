@@ -53,6 +53,8 @@ pub const UnknownTypeChecker = struct {
     main_file: ?[]const u8,
     /// Namespace lists the binding-name walk has entered.
     binding_namespaces: *ast.DeclLists,
+    /// Declarations the binding-name walk has already checked.
+    checked_binding_decls: *std.AutoHashMap(*const Node, void),
     /// Source that authors the declaration currently being checked. This is
     /// semantic lookup authority, kept separate from the diagnostic renderer's
     /// mutable current file so an already-visited facade cannot reclassify a
@@ -84,8 +86,11 @@ pub const UnknownTypeChecker = struct {
         // tracks each module's source file (via the diagnostic list's
         // `current_source_file`, saved/restored per node) so an imported-module
         // diagnostic renders against that module's text.
-        for (authored) |decl| self.checkBindingNames(decl);
+        for (authored) |decl| {
+            if (self.claimBindingDecl(decl)) self.checkBindingNames(decl);
+        }
         const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+        defer self.alloc.free(decls);
 
         // `@` contract identity: an `@`-named declaration is legal only in the
         // module the registry says owns it, so a lookalike cannot stand in for
@@ -126,7 +131,7 @@ pub const UnknownTypeChecker = struct {
         // unfiltered (imported sets count: `g :: () -> i64 !LibErr` is valid).
         var error_sets = std.StringHashMap(void).init(self.alloc);
         defer error_sets.deinit();
-        for (decls) |decl| self.collectErrorSetNames(decl, &error_sets);
+        for (decls) |decl| self.collectTopLevelErrorSetNames(decl, &error_sets);
         var checker = self;
         checker.error_sets = &error_sets;
         const saved_file = self.diagnostics.current_source_file;
@@ -167,6 +172,30 @@ pub const UnknownTypeChecker = struct {
                 .var_decl, .union_decl, .enum_decl => decl_checker.checkValueTypes(decl, &declared, &.{}, &.{}),
                 else => {},
             }
+        }
+    }
+
+    fn claimBindingDecl(self: UnknownTypeChecker, node: *const Node) bool {
+        const gop = self.checked_binding_decls.getOrPut(node) catch @panic("out of memory");
+        return !gop.found_existing;
+    }
+
+    fn isMainFileDecl(self: UnknownTypeChecker, decl: *const Node) bool {
+        const mf = self.main_file orelse return true;
+        const sf = decl.source_file orelse return true;
+        return std.mem.eql(u8, sf, mf);
+    }
+
+    fn collectTopLevelErrorSetNames(self: UnknownTypeChecker, decl: *const Node, out: *std.StringHashMap(void)) void {
+        switch (decl.data) {
+            .error_set_decl => |esd| out.put(esd.name, {}) catch {},
+            .const_decl => |cd| {
+                if (cd.value.data == .error_set_decl)
+                    out.put(cd.value.data.error_set_decl.name, {}) catch {};
+                if (self.isMainFileDecl(decl)) self.collectErrorSetNames(cd.value, out);
+            },
+            .fn_decl => |fd| if (self.isMainFileDecl(decl)) self.collectErrorSetNames(fd.body, out),
+            else => if (self.isMainFileDecl(decl)) self.collectErrorSetNames(decl, out),
         }
     }
 
@@ -344,7 +373,9 @@ pub const UnknownTypeChecker = struct {
             // reserved-name binding is rejected too.
             .namespace_decl => |nd| {
                 self.checkDeclName(node, nd.name, nd.is_raw);
-                if (self.binding_namespaces.enter(nd.decls)) for (nd.decls) |d| self.checkBindingNames(d);
+                if (self.binding_namespaces.enter(nd.decls)) for (nd.decls) |d| {
+                    if (self.claimBindingDecl(d)) self.checkBindingNames(d);
+                };
             },
             .const_decl => |cd| {
                 // A const BINDS `cd.name`. Reject a bare reserved spelling
@@ -457,7 +488,9 @@ pub const UnknownTypeChecker = struct {
             .c_import_decl => |cid| if (cid.name) |n| self.checkDeclName(node, n, cid.is_raw),
             .scope_decl => |scope| {
                 self.checkDeclName(node, scope.name, scope.is_raw);
-                for (scope.decls) |decl| self.checkBindingNames(decl);
+                for (scope.decls) |decl| {
+                    if (self.claimBindingDecl(decl)) self.checkBindingNames(decl);
+                }
             },
             .spread_decl => {},
             // ── Leaves & pure type-expression nodes: no binding sites below. ──
@@ -529,11 +562,11 @@ pub const UnknownTypeChecker = struct {
                     // like `NotAType :: 123` must NOT satisfy the unknown-type
                     // check.
                     if (constValueIntroducesType(cd.value)) out.put(cd.name, {}) catch {};
-                    if (cd.value.data == .fn_decl) self.harvestScopeDecls(cd.value.data.fn_decl.body, out);
+                    if (cd.value.data == .fn_decl and self.isMainFileDecl(decl)) self.harvestScopeDecls(cd.value.data.fn_decl.body, out);
                 },
                 .struct_decl => |sd| out.put(sd.name, {}) catch {},
                 .error_set_decl => |esd| out.put(esd.name, {}) catch {},
-                .fn_decl => |fd| self.harvestScopeDecls(fd.body, out),
+                .fn_decl => |fd| if (self.isMainFileDecl(decl)) self.harvestScopeDecls(fd.body, out),
                 else => {},
             }
         }

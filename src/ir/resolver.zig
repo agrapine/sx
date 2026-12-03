@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const ast = @import("../ast.zig");
 const imports = @import("../imports.zig");
 const program_index = @import("program_index.zig");
@@ -7,6 +8,18 @@ const lookup = @import("../name_lookup.zig");
 
 pub const LookupContext = lookup.Context;
 pub const ScopeView = lookup.ScopeView;
+
+/// Drop declaration order when lookup is at file root in a file with no recorded spreads.
+pub fn normalizeContext(context: LookupContext) LookupContext {
+    const order = context.order orelse return context;
+    if (lookup.parent(context) != null) return context;
+    const file = context.table.environment(context.table.environment(context.environment).file);
+    if (file.file_has_spreads) return context;
+    if (!std.mem.eql(u8, order.source, file.source)) return context;
+    var normalized = context;
+    normalized.order = null;
+    return normalized;
+}
 
 pub const RawDeclRef = imports.RawDeclRef;
 pub const RawAuthor = imports.RawAuthor;
@@ -510,12 +523,13 @@ pub const Resolver = struct {
         return self.collectInContext(name, context);
     }
 
-    pub fn collectInContext(self: *Resolver, name: []const u8, context: LookupContext) AuthorSet {
+    pub fn collectInContext(self: *Resolver, name: []const u8, raw_context: LookupContext) AuthorSet {
+        const context = normalizeContext(raw_context);
         const memo = &self.index.lookup_memo;
         memo.refresh(context.table);
         if (memo.authorsOf(name, context)) |kept| {
             const set = self.authorSet(context.table, kept);
-            if (std.debug.runtime_safety) {
+            if (build_options.verify_lookup_memo) {
                 const walked = self.walkAuthors(name, context);
                 defer self.alloc.free(walked.flat);
                 std.debug.assert(std.meta.eql(walked.own, set.own));
@@ -651,11 +665,13 @@ pub const Resolver = struct {
         };
     }
 
-    pub fn qualifier(self: *Resolver, selected: Selected) ?Qualifier {
+    pub fn qualifier(self: *Resolver, raw_selected: Selected) ?Qualifier {
+        var selected = raw_selected;
+        selected.view = normalizeContext(selected.view);
         const memo = &self.index.lookup_memo;
         memo.refresh(selected.view.table);
         if (memo.qualifierOf(selected)) |kept| {
-            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(self.walkQualifier(selected), kept));
+            if (build_options.verify_lookup_memo) std.debug.assert(std.meta.eql(self.walkQualifier(selected), kept));
             return kept;
         }
         const walked = self.walkQualifier(selected);
@@ -669,11 +685,12 @@ pub const Resolver = struct {
         return query.qualifier(.{ .declaration = .{ .table = self.index.declarations(), .id = selected.declaration }, .view = selected.view, .pinned_view = selected.pinned_view }) catch @panic("out of memory");
     }
 
-    pub fn selectPath(self: *Resolver, path: []const u8, context: LookupContext) Selection {
+    pub fn selectPath(self: *Resolver, path: []const u8, raw_context: LookupContext) Selection {
+        const context = normalizeContext(raw_context);
         const memo = &self.index.lookup_memo;
         memo.refresh(context.table);
         if (memo.selectionOf(path, context)) |kept| {
-            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(self.walkPath(path, context), kept));
+            if (build_options.verify_lookup_memo) std.debug.assert(std.meta.eql(self.walkPath(path, context), kept));
             return kept;
         }
         const walked = self.walkPath(path, context);

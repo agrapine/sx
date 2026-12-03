@@ -692,6 +692,15 @@ pub const TypeTable = struct {
     slice_arena: std.heap.ArenaAllocator,
     /// Target pointer size in bytes (4 for wasm32, 8 for 64-bit targets).
     pointer_size: u8 = 8,
+    /// Interned StringId of `@VaList`, once interned.
+    va_list_name: ?StringId = null,
+    /// Incremented whenever an existing TypeInfo entry is replaced in place.
+    layout_revision: u64 = 0,
+    /// Memoized C-variadic cursor reach per TypeId (direct and crossed states).
+    cursor_reach: std.ArrayList(CursorReachEntry) = .empty,
+    /// Per-walk generation markers for `(TypeId, crossed)` during reachability walks.
+    cursor_seen: std.ArrayList(u32) = .empty,
+    cursor_gen: u32 = 0,
 
     pub fn init(alloc: Allocator) TypeTable {
         var table = TypeTable{
@@ -765,6 +774,8 @@ pub const TypeTable = struct {
         self.instance_shapes.deinit();
         self.canonical_types.deinit();
         self.name_index.deinit();
+        self.cursor_reach.deinit(self.alloc);
+        self.cursor_seen.deinit(self.alloc);
         self.slice_arena.deinit();
     }
 
@@ -1110,6 +1121,8 @@ pub const TypeTable = struct {
         std.debug.assert((TypeKeyContext{}).eql(.{ .info = old }, .{ .info = info }));
         std.debug.assert(std.meta.eql(indexedName(old), indexedName(info)));
         self.infos.items[idx] = info;
+        self.layout_revision += 1;
+        self.cursor_reach.clearRetainingCapacity();
     }
 
     /// Replace the TypeInfo for an existing TypeId AND re-key `intern_map` to
@@ -1122,6 +1135,8 @@ pub const TypeTable = struct {
         const old = self.infos.items[idx];
         _ = self.intern_map.remove(.{ .info = old });
         self.infos.items[idx] = info;
+        self.layout_revision += 1;
+        self.cursor_reach.clearRetainingCapacity();
         self.intern_map.put(.{ .info = info }, id) catch unreachable;
         const old_name = indexedName(old);
         const new_name = indexedName(info);
@@ -1182,9 +1197,10 @@ pub const TypeTable = struct {
     /// the whole test — the layout says nothing about the type.
     pub fn isCVariadicCursor(self: *const TypeTable, ty: TypeId) bool {
         if (ty.isBuiltin()) return false;
+        const va_name = self.va_list_name orelse return false;
         const info = self.get(ty);
         if (info != .@"struct") return false;
-        return std.mem.eql(u8, self.getString(info.@"struct".name), cvariadic_cursor);
+        return info.@"struct".name == va_name;
     }
 
     /// True when `ty` is `*@VaList` — the borrow an sx helper reads through.
@@ -1205,30 +1221,62 @@ pub const TypeTable = struct {
         borrowed,
     };
 
+    const CursorReachEntry = packed struct(u8) {
+        direct: u2 = 0,
+        crossed: u2 = 0,
+        _pad: u4 = 0,
+
+        fn get(self: CursorReachEntry, crossed: bool) ?CursorReach {
+            const bits: u2 = if (crossed) self.crossed else self.direct;
+            return switch (bits) {
+                0 => null,
+                1 => .none,
+                2 => .owned,
+                3 => .borrowed,
+            };
+        }
+
+        fn set(self: *CursorReachEntry, crossed: bool, reach: CursorReach) void {
+            const bits: u2 = switch (reach) {
+                .none => 1,
+                .owned => 2,
+                .borrowed => 3,
+            };
+            if (crossed) self.crossed = bits else self.direct = bits;
+        }
+    };
+
     /// How `ty` reaches a `@VaList`. The cursor's rules govern every type that
     /// carries one, not the two bare spellings alone: `[1]@VaList` is cursor
     /// storage the same way `@VaList` is, and a struct of `*@VaList` dangles the
     /// same way the borrow does.
-    pub fn cvariadicCursorReach(self: *const TypeTable, ty: TypeId) CursorReach {
-        return self.cursorReachOf(ty, false, null);
-    }
-
-    /// A type the walk is inside, paired with whether an indirection was crossed
-    /// to reach it. The chain of them is the cycle test: a pair that repeats
-    /// reaches exactly what its earlier visit reaches.
-    const CursorEdge = struct {
-        ty: TypeId,
-        crossed: bool,
-        from: ?*const CursorEdge,
-
-        fn walked(path: ?*const CursorEdge, ty: TypeId, crossed: bool) bool {
-            var it = path;
-            while (it) |e| : (it = e.from) {
-                if (e.ty == ty and e.crossed == crossed) return true;
-            }
-            return false;
+    pub fn cvariadicCursorReach(self: *TypeTable, ty: TypeId) CursorReach {
+        if (ty.isBuiltin() or self.va_list_name == null) return .none;
+        const idx = ty.index();
+        if (idx < self.cursor_reach.items.len) {
+            if (self.cursor_reach.items[idx].get(false)) |cached| return cached;
         }
-    };
+        const needed = self.infos.items.len;
+        if (self.cursor_reach.items.len < needed) {
+            const old_len = self.cursor_reach.items.len;
+            self.cursor_reach.resize(self.alloc, needed) catch unreachable;
+            @memset(self.cursor_reach.items[old_len..], .{});
+        }
+        if (self.cursor_seen.items.len < needed * 2) {
+            const old_len = self.cursor_seen.items.len;
+            self.cursor_seen.resize(self.alloc, needed * 2) catch unreachable;
+            @memset(self.cursor_seen.items[old_len..], 0);
+        }
+        self.cursor_gen +%= 1;
+        if (self.cursor_gen == 0) {
+            @memset(self.cursor_seen.items, 0);
+            self.cursor_gen = 1;
+        }
+        var hit_seen = false;
+        const reach = self.cursorReachOf(ty, false, &hit_seen);
+        self.cursor_reach.items[idx].set(false, reach);
+        return reach;
+    }
 
     /// The reach of `ty` read `crossed` indirections deep. Every by-value edge
     /// carries that state along and every pointer, many-pointer, and slice edge
@@ -1236,38 +1284,61 @@ pub const TypeTable = struct {
     /// value holds and one found after it is storage the value addresses. A
     /// function type is a code address: its parameters are the callee's storage,
     /// not the value's.
-    fn cursorReachOf(self: *const TypeTable, ty: TypeId, crossed: bool, path: ?*const CursorEdge) CursorReach {
+    fn cursorReachOf(self: *TypeTable, ty: TypeId, crossed: bool, hit_seen: *bool) CursorReach {
         if (ty.isBuiltin()) return .none;
-        if (CursorEdge.walked(path, ty, crossed)) return .none;
-        if (self.isCVariadicCursor(ty)) return if (crossed) .borrowed else .owned;
-        const here = CursorEdge{ .ty = ty, .crossed = crossed, .from = path };
-        return switch (self.get(ty)) {
-            .@"struct" => |s| self.fieldsCursorReach(s.fields, crossed, &here),
-            .@"union" => |u| self.fieldsCursorReach(u.fields, crossed, &here),
+        const idx = ty.index();
+        if (self.cursor_reach.items[idx].get(crossed)) |cached| return cached;
+        const seen_slot = idx * 2 + @as(usize, @intFromBool(crossed));
+        if (self.cursor_seen.items[seen_slot] == self.cursor_gen) {
+            hit_seen.* = true;
+            return .none;
+        }
+        if (self.isCVariadicCursor(ty)) {
+            const reach: CursorReach = if (crossed) .borrowed else .owned;
+            self.cursor_reach.items[idx].set(crossed, reach);
+            return reach;
+        }
+        self.cursor_seen.items[seen_slot] = self.cursor_gen;
+        var sub_hit = false;
+        const best: CursorReach = if (crossed) .borrowed else .owned;
+        const reach: CursorReach = switch (self.get(ty)) {
+            .@"struct" => |s| self.fieldsCursorReach(s.fields, crossed, &sub_hit),
+            .@"union" => |u| self.fieldsCursorReach(u.fields, crossed, &sub_hit),
             .@"enum" => |e| blk: {
-                var reach: CursorReach = .none;
-                for (e.variants) |v| reach = strongerReach(reach, self.cursorReachOf(v.payload, crossed, &here));
-                break :blk reach;
+                var found: CursorReach = .none;
+                for (e.variants) |v| {
+                    found = strongerReach(found, self.cursorReachOf(v.payload, crossed, &sub_hit));
+                    if (found == best) break;
+                }
+                break :blk found;
             },
-            .failable => |f| strongerReach(
-                self.cursorReachOf(f.value, crossed, &here),
-                self.cursorReachOf(f.err, crossed, &here),
-            ),
-            .array => |a| self.cursorReachOf(a.element, crossed, &here),
-            .vector => |v| self.cursorReachOf(v.element, crossed, &here),
-            .optional => |o| self.cursorReachOf(o.child, crossed, &here),
-            .pointer => |p| self.cursorReachOf(p.pointee, true, &here),
-            .many_pointer => |p| self.cursorReachOf(p.element, true, &here),
-            .slice => |s| self.cursorReachOf(s.element, true, &here),
+            .failable => |f| blk: {
+                const v = self.cursorReachOf(f.value, crossed, &sub_hit);
+                if (v == best) break :blk v;
+                break :blk strongerReach(v, self.cursorReachOf(f.err, crossed, &sub_hit));
+            },
+            .array => |a| self.cursorReachOf(a.element, crossed, &sub_hit),
+            .vector => |v| self.cursorReachOf(v.element, crossed, &sub_hit),
+            .optional => |o| self.cursorReachOf(o.child, crossed, &sub_hit),
+            .pointer => |p| self.cursorReachOf(p.pointee, true, &sub_hit),
+            .many_pointer => |p| self.cursorReachOf(p.element, true, &sub_hit),
+            .slice => |s| self.cursorReachOf(s.element, true, &sub_hit),
             else => .none,
         };
+        if (!sub_hit or reach == best) {
+            self.cursor_reach.items[idx].set(crossed, reach);
+        } else {
+            hit_seen.* = true;
+        }
+        return reach;
     }
 
-    fn fieldsCursorReach(self: *const TypeTable, fields: []const TypeInfo.StructInfo.Field, crossed: bool, path: ?*const CursorEdge) CursorReach {
+    fn fieldsCursorReach(self: *TypeTable, fields: []const TypeInfo.StructInfo.Field, crossed: bool, hit_seen: *bool) CursorReach {
         var found: CursorReach = .none;
+        const best: CursorReach = if (crossed) .borrowed else .owned;
         for (fields) |f| {
-            found = strongerReach(found, self.cursorReachOf(f.ty, crossed, path));
-            if (found == .owned) break;
+            found = strongerReach(found, self.cursorReachOf(f.ty, crossed, hit_seen));
+            if (found == best) break;
         }
         return found;
     }
@@ -2377,7 +2448,9 @@ pub const TypeTable = struct {
 
     /// Intern a string into the pool.
     pub fn internString(self: *TypeTable, str: []const u8) StringId {
-        return self.strings.intern(self.alloc, str);
+        const id = self.strings.intern(self.alloc, str);
+        if (self.va_list_name == null and std.mem.eql(u8, str, cvariadic_cursor)) self.va_list_name = id;
+        return id;
     }
 
     /// Look up a string from its id.

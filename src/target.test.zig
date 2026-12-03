@@ -166,3 +166,37 @@ test "resolveCpu: native for a target of another architecture is an error" {
     };
     try std.testing.expectError(error.NativeCpuForeignArch, foreign.resolveCpu(std.testing.allocator));
 }
+
+test "computeCacheKey: the resolved CPU and the features vary the key" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const mac_default = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin" }, 1);
+    const mac_m1 = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "apple-m1" }, 1);
+    const mac_generic = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "generic" }, 1);
+    try std.testing.expectEqual(mac_default, mac_m1);
+    try std.testing.expect(mac_default != mac_generic);
+
+    const linux_default = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu" }, 1);
+    const linux_generic = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, 1);
+    const linux_avx2 = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
+    try std.testing.expectEqual(linux_default, linux_generic);
+    try std.testing.expect(linux_default != linux_avx2);
+}
+
+test "computeCacheKey: a field value does not stand for the next field" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const cpu_x = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3", .features = "" }, 1);
+    const features_x = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
+    try std.testing.expect(cpu_x != features_x);
+}
+
+test "defaultTargetTriple returns the same process-lifetime slice across calls" {
+    const first = target.defaultTargetTriple();
+    try std.testing.expect(first.len > 0);
+    const second = target.defaultTargetTriple();
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expectEqual(first.len, second.len);
+}

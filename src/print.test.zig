@@ -62,6 +62,79 @@ fn sameValue(comptime T: type, a: T, b: T) bool {
     }
 }
 
+const max_print_workers: usize = 6;
+
+const PrintWorkerResult = struct {
+    count: usize = 0,
+    failures: usize = 0,
+    err: ?anyerror = null,
+    log: std.Io.Writer.Allocating,
+};
+
+const PrintWorkerCtx = struct {
+    paths: []const []const u8,
+    next: *std.atomic.Value(usize),
+    results: []PrintWorkerResult,
+};
+
+fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn roundTripWorker(ctx: *const PrintWorkerCtx, slot: usize) void {
+    roundTripWorkerRun(ctx, &ctx.results[slot]) catch |err| {
+        ctx.results[slot].err = err;
+    };
+}
+
+fn roundTripWorkerRun(ctx: *const PrintWorkerCtx, result: *PrintWorkerResult) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer file_arena.deinit();
+
+    while (true) {
+        const idx = ctx.next.fetchAdd(1, .monotonic);
+        if (idx >= ctx.paths.len) return;
+        const path = ctx.paths[idx];
+        defer _ = file_arena.reset(.retain_capacity);
+        const file_alloc = file_arena.allocator();
+
+        const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, path, file_alloc, .limited(10 * 1024 * 1024));
+        const source = try file_alloc.dupeZ(u8, bytes);
+        const tree = parse(file_alloc, source) catch |err| switch (err) {
+            error.ParseError => continue,
+            else => return err,
+        };
+        result.count += 1;
+        const text = try printed(file_alloc, tree);
+        var reparser = try Parser.init(file_alloc, text);
+        const reparsed = reparser.parse() catch |err| {
+            const at = reparser.err_offset orelse 0;
+            try result.log.writer.print(
+                "{s}: the print does not parse ({s}): {s} at:\n{s}\n",
+                .{ path, @errorName(err), reparser.err_msg orelse "", text[at -| 60..@min(text.len, at + 20)] },
+            );
+            result.failures += 1;
+            continue;
+        };
+        if (!sameTree(tree, reparsed)) {
+            const n = @min(tree.data.root.decls.len, reparsed.data.root.decls.len);
+            for (tree.data.root.decls[0..n], reparsed.data.root.decls[0..n]) |x, y| {
+                if (sameTree(x, y)) continue;
+                try result.log.writer.print(
+                    "{s}: the print parses to another tree:\n{s}\n---\n{s}\n",
+                    .{ path, source[x.span.start..x.span.end], try printed(file_alloc, x) },
+                );
+                break;
+            }
+            result.failures += 1;
+        }
+    }
+}
+
 /// Print every `.sx` under `dir` that parses and parse the print back: the
 /// two trees are the same.
 fn roundTripTree(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, failures: *usize) !usize {
@@ -69,35 +142,50 @@ fn roundTripTree(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, failures
     defer d.close(io);
     var walker = try d.walk(alloc);
     defer walker.deinit();
-    var count: usize = 0;
+    var paths: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".sx")) continue;
-        const path = try std.fs.path.join(alloc, &.{ dir, entry.path });
-        const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, path, alloc, .limited(10 * 1024 * 1024));
-        const source = try alloc.dupeZ(u8, bytes);
-        const tree = parse(alloc, source) catch |err| switch (err) {
-            error.ParseError => continue,
-            else => return err,
-        };
-        count += 1;
-        const text = try printed(alloc, tree);
-        var reparser = try Parser.init(alloc, text);
-        const reparsed = reparser.parse() catch |err| {
-            const at = reparser.err_offset orelse 0;
-            std.debug.print("{s}: the print does not parse ({s}): {s} at:\n{s}\n", .{ path, @errorName(err), reparser.err_msg orelse "", text[at -| 60..@min(text.len, at + 20)] });
-            failures.* += 1;
-            continue;
-        };
-        if (!sameTree(tree, reparsed)) {
-            const n = @min(tree.data.root.decls.len, reparsed.data.root.decls.len);
-            for (tree.data.root.decls[0..n], reparsed.data.root.decls[0..n]) |x, y| {
-                if (sameTree(x, y)) continue;
-                std.debug.print("{s}: the print parses to another tree:\n{s}\n---\n{s}\n", .{ path, source[x.span.start..x.span.end], try printed(alloc, x) });
-                break;
-            }
-            failures.* += 1;
-        }
+        try paths.append(alloc, try std.fs.path.join(alloc, &.{ dir, entry.path }));
     }
+    if (paths.items.len == 0) return 0;
+    std.mem.sort([]const u8, paths.items, {}, lessThanPath);
+
+    const cores = std.Thread.getCpuCount() catch 4;
+    const desired = @max(@as(usize, 1), @min(max_print_workers, cores -| 2));
+    const worker_count = @min(desired, paths.items.len);
+
+    var results: [max_print_workers]PrintWorkerResult = undefined;
+    for (results[0..worker_count]) |*r| {
+        r.* = .{ .log = std.Io.Writer.Allocating.init(std.heap.page_allocator) };
+    }
+    defer for (results[0..worker_count]) |*r| r.log.deinit();
+
+    var next = std.atomic.Value(usize).init(0);
+    const ctx = PrintWorkerCtx{
+        .paths = paths.items,
+        .next = &next,
+        .results = results[0..worker_count],
+    };
+
+    var threads: [max_print_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..worker_count) |slot| {
+        threads[spawned] = std.Thread.spawn(.{}, roundTripWorker, .{ &ctx, slot }) catch break;
+        spawned += 1;
+    }
+    roundTripWorker(&ctx, 0);
+    for (threads[0..spawned]) |t| t.join();
+
+    var count: usize = 0;
+    var first_err: ?anyerror = null;
+    for (results[0..worker_count]) |*r| {
+        const written = r.log.writer.buffered();
+        if (written.len > 0) std.debug.print("{s}", .{written});
+        count += r.count;
+        failures.* += r.failures;
+        if (first_err == null and r.err != null) first_err = r.err;
+    }
+    if (first_err) |err| return err;
     return count;
 }
 

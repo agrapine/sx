@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const Node = ast.Node;
@@ -1274,28 +1275,37 @@ pub const Lowering = struct {
     /// (possibly EARLY, from a scan-time type-fn eval; the assembly is
     /// reconciling, so this only gates default-context emission).
     context_assembled: bool = false,
-    /// Declarations already registered by a scan. Only consulted once
-    /// `incremental_scan` is armed — a driver's comptime evaluation registers
-    /// the DECIDED declaration space before it runs, and the whole-program pass
-    /// then adds exactly what the taken groups contributed since.
+    /// Declarations already registered by a scan.
     scanned_decls: std.AutoHashMap(*const Node, void),
     /// Declarations a driver-time scan left to a later scan, each with the name
     /// it waits on that an undecided group can still declare.
     held_decls: std.AutoHashMap(imports_mod.DeclId, []const u8),
-    incremental_scan: bool = false,
     /// Namespace lists scanned, settled by the module front, and reserved by
     /// the layout and error-set passes that run ahead of each scan.
     scanned_namespaces: ast.DeclLists,
     /// How many namespace scans the running scan is inside.
     namespace_scan_depth: u32 = 0,
-    /// The globals of the namespace lists that the outermost running scan
-    /// entered, in scan order. That scan initializes them after it registered
-    /// its own globals: a module that loads while a module it imports back
-    /// still loads has a list without that module's declarations.
+    /// Canonical paths of enclosing namespace-owner sources currently being
+    /// scanned, refcounted per frame.
+    active_scan_sources: std.StringHashMap(u32),
+    /// True while scanning a namespace whose target module reaches an active
+    /// enclosing scan.
+    in_cyclic_namespace: bool = false,
+    /// Declarations from nested namespace scans whose globals initialize once
+    /// the outermost scan registers its own globals.
     namespace_globals: std.ArrayListUnmanaged(*const Node) = .empty,
+    /// Declarations from cyclic namespace scans finished once their enclosing
+    /// non-cyclic scan completes primary registration.
+    deferred_namespace_decls: std.ArrayListUnmanaged(*const Node) = .empty,
     settled_namespaces: ast.DeclLists,
+    settled_decls: std.AutoHashMap(*const Node, void),
     layout_reserved_namespaces: ast.DeclLists,
+    layout_reserved_decls: std.AutoHashMap(*const Node, void),
     error_set_reserved_namespaces: ast.DeclLists,
+    error_set_reserved_decls: std.AutoHashMap(*const Node, void),
+    /// Types already verified to carry no invalid C-variadic cursor signatures.
+    clean_cursor_signatures: std.AutoHashMap(TypeId, void),
+    clean_cursor_signatures_rev: u64 = 0,
     /// Namespace nodes whose runtime classes are registered.
     runtime_class_namespaces: std.AutoHashMap(*const ast.NamespaceDecl, void),
     /// Runtime-class sx name → the opaque type it denotes, shared by every
@@ -2291,9 +2301,14 @@ pub const Lowering = struct {
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .held_decls = std.AutoHashMap(imports_mod.DeclId, []const u8).init(module.alloc),
             .scanned_namespaces = .init(module.alloc),
+            .active_scan_sources = std.StringHashMap(u32).init(module.alloc),
             .settled_namespaces = .init(module.alloc),
+            .settled_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .layout_reserved_namespaces = .init(module.alloc),
+            .layout_reserved_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .error_set_reserved_namespaces = .init(module.alloc),
+            .error_set_reserved_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
+            .clean_cursor_signatures = std.AutoHashMap(TypeId, void).init(module.alloc),
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .runtime_class_type_by_name = std.StringHashMap(TypeId).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
@@ -3622,15 +3637,17 @@ pub const Lowering = struct {
     }
 
     pub fn lookupContext(self: *Lowering, environment: imports_mod.EnvironmentId) resolver_mod.LookupContext {
-        return .{ .table = self.program_index.declarations(), .environment = environment, .block = if (environment == self.current_environment) self.current_lexical_block else null, .order = if (environment == self.current_environment) self.current_lookup_order else null };
+        return resolver_mod.normalizeContext(.{ .table = self.program_index.declarations(), .environment = environment, .block = if (environment == self.current_environment) self.current_lexical_block else null, .order = if (environment == self.current_environment) self.current_lookup_order else null });
     }
 
     pub fn setAuthorContext(self: *Lowering, id: imports_mod.DeclId) void {
         const info = self.program_index.declaration(id);
         self.setCurrentEnvironment(info.environment);
         self.current_lexical_block = info.lexical_block;
-        if (info.node) |node| if (self.program_index.declarations().written_targets.get(node)) |target| {
-            self.current_lookup_order = .{ .source = target.source, .position = target.position };
+        if (info.node) |node| if (node.data == .const_decl or node.data == .spread_decl) {
+            if (self.program_index.declarations().written_targets.get(node)) |target| {
+                self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            }
         };
     }
 
@@ -3718,7 +3735,9 @@ pub const Lowering = struct {
         if (node.lexical_block) |block| {
             self.setCurrentEnvironment(self.program_index.declarations().block(block).environment);
             self.current_lexical_block = block;
-            if (self.program_index.declarations().written_targets.get(node)) |target| self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            if (node.data == .const_decl or node.data == .spread_decl) {
+                if (self.program_index.declarations().written_targets.get(node)) |target| self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            }
             return;
         }
         if (self.program_index.declarations().by_node.get(@intFromPtr(node))) |id| {
@@ -4541,7 +4560,7 @@ pub const Lowering = struct {
             const end = if (std.mem.indexOfScalarPos(u8, path, start, '.')) |dot| dot else path.len;
             const name = path[start..end];
             const member = if (from_context) resolver_.selectPath(path[0..end], context) else resolver_.selectMember(qualifier, name, from);
-            if (std.debug.runtime_safety and from_context) std.debug.assert(std.meta.eql(member, resolver_.selectMember(qualifier, name, from)));
+            if (build_options.verify_lookup_memo and from_context) std.debug.assert(std.meta.eql(member, resolver_.selectMember(qualifier, name, from)));
             selected = switch (member) {
                 .selected => |value| value,
                 .ambiguous => return .{ .ambiguous = .{ .name = path[0..end], .scope_member = qualifier == .scope } },
@@ -5089,7 +5108,7 @@ pub const Lowering = struct {
 
     /// The unselected branch `name` would have read, and the declaration it
     /// would have read there. Null when anything published answers the name.
-    fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
+    pub fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -5714,7 +5733,6 @@ pub const Lowering = struct {
     pub const findVariantIndex = lower_decl.findVariantIndex;
     pub const lowerDeferredTypeFns = lower_decl.lowerDeferredTypeFns;
     pub const lowerDecls = lower_decl.lowerDecls;
-    pub const detectContextDecl = lower_decl.detectContextDecl;
     pub const adoptContextMode = lower_decl.adoptContextMode;
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;
