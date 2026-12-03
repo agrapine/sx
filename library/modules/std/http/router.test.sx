@@ -33,11 +33,43 @@ private countOccurrences :: (hay: string, needle: string) -> i64 {
     n
 }
 
-private dialPort :: (port: i64) -> i32 {
-    addr := socket.sockaddrIn(port, 0x0100007F);
-    fd := socket.connect(*addr) catch { return -1; };
-    if !socket.setNonblocking(fd) { c.close(fd); return -1; }
-    fd
+private dialPort :: (port: i64) -> ?i64 {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    s := context.io.netConnectIp(*to, .{}) catch { return null; };
+    s.handle
+}
+
+private sendAll :: (h: i64, text: string) -> bool {
+    sent : i64 = 0;
+    while sent < text.len {
+        n := context.io.operate(.netSend(.{ handle = h, data = text[sent .. text.len] })) catch { return false; };
+        sent += n;
+    }
+    true
+}
+
+// One read of at most `cap` bytes into `dst`: the count, 0 at the end of
+// the stream, or null on an error or after 2 s with no byte.
+private readSome :: (h: i64, dst: [*]u8, cap: i64) -> ?i64 {
+    parts : [1][]u8 = .[dst[0 .. cap]];
+    n := io.operateTimeout(.netRead(.{ handle = h, data = parts[0 .. 1] }), .duration(.{ ns = 2000000000 })) catch { return null; };
+    n
+}
+
+// Runs `srv` as a task of `context.io` until `stop`.
+private Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
 }
 
 private respComplete :: (buf: [*]u8, len: i64) -> bool {
@@ -72,40 +104,30 @@ private respComplete :: (buf: [*]u8, len: i64) -> bool {
     len >= he + 4 + cl
 }
 
-private roundtripKeepalive :: (srv: *http.Server, fd: i32, reqtext: string, scratch: [*]u8, cap: i64) -> string {
-    c.write(fd, reqtext.ptr, reqtext.len);
+private roundtripKeepalive :: (h: i64, reqtext: string, scratch: [*]u8, cap: i64) -> string {
+    if !sendAll(h, reqtext) { return ""; }
     total : i64 = 0;
-    tries := 0;
-    while tries < 800 {
-        srv.tick(5) catch {};
-        n, re := socket.readNb(fd, *scratch[total], cap - total);
-        if !re { total += n; }
-        else if re == .Closed { return string{ ptr = scratch, len = total }; }
+    while total < cap {
+        n := readSome(h, *scratch[total], cap - total) ?? { return ""; };
+        if n == 0 { return string{ ptr = scratch, len = total }; }
+        total += n;
         if respComplete(scratch, total) { return string{ ptr = scratch, len = total }; }
-        tries += 1;
     }
     ""
 }
 
 private roundtripClose :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64) -> string {
-    fd := dialPort(srv.cfg.port);
-    if fd < 0 { return ""; }
-    c.write(fd, req.ptr, req.len);
+    h := dialPort(srv.cfg.port) ?? { return ""; };
     total : i64 = 0;
-    stall : i64 = 0;
-    done := false;
-    while !done and stall < 400 {
-        srv.tick(1) catch {};
-        got : i64 = 0;
-        while true {
-            n, re := socket.readNb(fd, *buf[total], cap - total);
-            if !re { total += n; got += n; continue; }
-            if re == .Closed { done = true; }
-            break;
+    if sendAll(h, req) {
+        while total < cap {
+            n := readSome(h, *buf[total], cap - total) ?? { break; };
+            if n == 0 { break; }
+            total += n;
         }
-        if got > 0 { stall = 0; } else { stall += 1; }
     }
-    c.close(fd);
+    socks : [1]i64 = .[h];
+    context.io.netClose(socks[0 .. 1]);
     string{ ptr = buf, len = total }
 }
 
@@ -169,41 +191,54 @@ routingSuite :: scope {
             requestCount = 100,
             maxConn = 8,
         };
-        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
-        defer srv.close();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            srv := try http.Server.init(cfg, *router);
+            defer srv.close();
 
-        fd := dialPort(srv.cfg.port);
-        try test.expect(fd >= 0, "dial failed");
-        defer c.close(fd);
+            sv : Served = .{ srv = *srv };
+            sv.start();
+            defer sv.stop();
 
-        r := roundtripKeepalive(*srv, fd, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "root"), "GET /");
+            dialed := dialPort(srv.cfg.port);
+            try test.expect(dialed != null, "dial failed");
+            h := dialed?!;
+            defer {
+                socks : [1]i64 = .[h];
+                context.io.netClose(socks[0 .. 1]);
+            }
 
-        r = roundtripKeepalive(*srv, fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello"), "GET /hello");
+            r := roundtripKeepalive(h, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "root"), "GET /");
 
-        r = roundtripKeepalive(*srv, fd, "GET /users/42 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "user:42"), "path param");
+            r = roundtripKeepalive(h, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello"), "GET /hello");
 
-        r = roundtripKeepalive(*srv, fd, "GET /search?q=hello+world&n=3 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "q=[hello world]") and contains(r, "n=[3]"), "query decode");
+            r = roundtripKeepalive(h, "GET /users/42 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "user:42"), "path param");
 
-        r = roundtripKeepalive(*srv, fd, "POST /form HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16\r\n\r\na=1&b=hi%20there", scratch, cap);
-        try test.expect(contains(r, "a=[1]") and contains(r, "b=[hi there]"), "form decode");
+            r = roundtripKeepalive(h, "GET /search?q=hello+world&n=3 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "q=[hello world]") and contains(r, "n=[3]"), "query decode");
 
-        r = roundtripKeepalive(*srv, fd, "GET /j HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "Content-Type: application/json"), "json content-type");
-        try test.expect(contains(r, "\"name\":\"sx\"") and contains(r, "\"n\":7"), "json body");
+            r = roundtripKeepalive(h, "POST /form HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16\r\n\r\na=1&b=hi%20there", scratch, cap);
+            try test.expect(contains(r, "a=[1]") and contains(r, "b=[hi there]"), "form decode");
 
-        r = roundtripKeepalive(*srv, fd, "POST /echojson HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"name\":\"alex\"}", scratch, cap);
-        try test.expect(contains(r, "name=alex"), "json request");
+            r = roundtripKeepalive(h, "GET /j HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "Content-Type: application/json"), "json content-type");
+            try test.expect(contains(r, "\"name\":\"sx\"") and contains(r, "\"n\":7"), "json body");
 
-        r = roundtripKeepalive(*srv, fd, "GET /nope HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "HTTP/1.1 404 Not Found"), "404");
+            r = roundtripKeepalive(h, "POST /echojson HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"name\":\"alex\"}", scratch, cap);
+            try test.expect(contains(r, "name=alex"), "json request");
 
-        r = roundtripKeepalive(*srv, fd, "PUT /hello HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n", scratch, cap);
-        try test.expect(contains(r, "HTTP/1.1 405 Method Not Allowed"), "405 status");
-        try test.expect(contains(r, "Allow: GET"), "405 Allow");
+            r = roundtripKeepalive(h, "GET /nope HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 404 Not Found"), "404");
+
+            r = roundtripKeepalive(h, "PUT /hello HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 405 Method Not Allowed"), "405 status");
+            try test.expect(contains(r, "Allow: GET"), "405 Allow");
+        }
     }
 }
 
@@ -237,34 +272,42 @@ headFallback :: scope {
         router.setNotFound(nf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
-        defer srv.close();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            srv := try http.Server.init(cfg, *router);
+            defer srv.close();
+            sv : Served = .{ srv = *srv };
+            sv.start();
+            defer sv.stop();
 
-        r := roundtripClose(*srv, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello world"), "GET control");
+            r := roundtripClose(*srv, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello world"), "GET control");
 
-        r = roundtripClose(*srv,
-            "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
-            rbuf, cap);
-        try test.expectEqual(countOccurrences(r, "HTTP/1.1 200 OK"), 2);
-        try test.expectEqual(countOccurrences(r, "Content-Length: 11"), 2);
-        try test.expect(contains(r, "\r\n\r\nHTTP/1.1 200 OK"), "HEAD fallback framing");
-        try test.expectEqual(countOccurrences(r, "hello world"), 1);
+            r = roundtripClose(*srv,
+                "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+                rbuf, cap);
+            try test.expectEqual(countOccurrences(r, "HTTP/1.1 200 OK"), 2);
+            try test.expectEqual(countOccurrences(r, "Content-Length: 11"), 2);
+            try test.expect(contains(r, "\r\n\r\nHTTP/1.1 200 OK"), "HEAD fallback framing");
+            try test.expectEqual(countOccurrences(r, "hello world"), 1);
 
-        r = roundtripClose(*srv, "HEAD /submit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: POST"), "HEAD 405");
+            r = roundtripClose(*srv, "HEAD /submit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: POST"), "HEAD 405");
 
-        r = roundtripClose(*srv, "HEAD /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 404") and contains(r, "X-NF: 1"), "HEAD custom 404");
+            r = roundtripClose(*srv, "HEAD /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 404") and contains(r, "X-NF: 1"), "HEAD custom 404");
 
-        r = roundtripClose(*srv, "HEAD /users/42 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "X-Id: 42") and contains(r, "Content-Length: 6"), "HEAD param");
+            r = roundtripClose(*srv, "HEAD /users/42 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "X-Id: 42") and contains(r, "Content-Length: 6"), "HEAD param");
 
-        r = roundtripClose(*srv, "HEAD /hd HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "X-Via: head-route") and contains(r, "Content-Length: 0"), "explicit HEAD wins");
+            r = roundtripClose(*srv, "HEAD /hd HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "X-Via: head-route") and contains(r, "Content-Length: 0"), "explicit HEAD wins");
 
-        r = roundtripClose(*srv, "DELETE /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: GET, HEAD"), "implicit HEAD in Allow");
+            r = roundtripClose(*srv, "DELETE /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: GET, HEAD"), "implicit HEAD in Allow");
+        }
     }
 }
 
@@ -330,7 +373,7 @@ routerAlloc :: scope {
         req : http.Request = .{ method = "GET", path = pathStr };
         resp : http.Response = .{};
         push .{ allocator = requestTracker } {
-            http.dispatch(*req, *resp, @reinterpret(usize, *router));
+            router(*req, *resp);
         }
         router.deinit();
 

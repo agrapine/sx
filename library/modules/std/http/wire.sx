@@ -5,8 +5,6 @@
 ..@import "modules/std/http/types.sx";
 ..@import "modules/std/http/tls.sx";
 @import "modules/std/c.sx";
-@import "modules/std/thread.sx";
-@import "modules/std/event.sx";
 @import "modules/std/codecs/gzip.sx";
 @import "modules/std/codecs/zlib.sx";
 @import "modules/std/codecs/brotli.sx";
@@ -759,146 +757,6 @@ destroyEncodedProducer :: (state: *EncodedProducer, alloc: Allocator) {
     alloc.deallocBytes(state);
 }
 
-private OUT_CHAN_CAP :: 65536;
-
-private OutChanTake :: enum {
-    data;
-    pending;
-    eof;
-    producerFault;
-}
-
-// A full channel blocks the worker; an empty channel makes the next feed wake
-// the loop. Server.close aborts feeders before joining the pool.
-OutChan :: struct {
-    mu: thread.Mutex = .{};
-    cv: thread.Cond = .{};
-    buf: [*]u8 = null;
-    cap: i64 = 0;
-    len: i64 = 0;
-    eof: bool = false;
-    fault: bool = false;
-    producerFault: bool = false;
-    hungry: bool = false;
-    // The worker owns the initial reference; a queued completion retains one.
-    refs: i64 = 1;
-    alloc: Allocator;
-    lp: event.Loop = .{};
-
-    feedAll :: (self: *OutChan, src: [*]u8, n: i64) -> bool {
-        off : i64 = 0;
-        while off < n {
-            self.mu.lock();
-            while self.cap - self.len == 0 and !self.fault {
-                self.cv.wait(*self.mu);
-            }
-            if self.fault { self.mu.unlock(); return false; }
-            space := self.cap - self.len;
-            rem := n - off;
-            take := if rem < space then rem else space;
-            c.memcpy(*self.buf[self.len], *src[off], take);
-            self.len += take;
-            off += take;
-            w := self.hungry;
-            if w { self.hungry = false; }
-            self.mu.unlock();
-            if w { self.lp.wake(); }
-        }
-        return true;
-    }
-
-    finishEof :: (self: *OutChan) {
-        self.mu.lock();
-        self.eof = true;
-        w := self.hungry;
-        if w { self.hungry = false; }
-        self.mu.unlock();
-        if w { self.lp.wake(); }
-    }
-
-    finishFault :: (self: *OutChan) {
-        self.mu.lock();
-        self.producerFault = true;
-        w := self.hungry;
-        if w { self.hungry = false; }
-        self.mu.unlock();
-        if w { self.lp.wake(); }
-    }
-
-    take :: (self: *OutChan, dst: [*]u8, want: i64) -> (i64, OutChanTake) {
-        self.mu.lock();
-        n := if want < self.len then want else self.len;
-        if n > 0 {
-            c.memcpy(dst, self.buf, n);
-            rest := self.len - n;
-            if rest > 0 { c.memmove(self.buf, *self.buf[n], rest); }
-            self.len = rest;
-            self.cv.signal();
-        }
-        status := OutChanTake.data;
-        if n == 0 {
-            if self.producerFault { status = .producerFault; }
-            else if self.eof { status = .eof; }
-            else { status = .pending; self.hungry = true; }
-        }
-        self.mu.unlock();
-        return n, status;
-    }
-
-    abort :: (self: *OutChan) {
-        self.mu.lock();
-        self.fault = true;
-        self.cv.broadcast();
-        self.mu.unlock();
-    }
-
-    retain :: (self: *OutChan) {
-        self.mu.lock();
-        self.refs += 1;
-        self.mu.unlock();
-    }
-
-    release :: (self: *OutChan) {
-        self.mu.lock();
-        self.refs -= 1;
-        last := self.refs == 0;
-        self.mu.unlock();
-        if last {
-            self.mu.deinit();
-            self.cv.deinit();
-            a := self.alloc;
-            if self.buf != null { a.deallocBytes(self.buf); }
-            a.deallocBytes(self);
-        }
-    }
-}
-
-createOutChan :: (alloc: Allocator, lp: event.Loop) -> *OutChan {
-    result := mem.make(alloc, OutChan{ alloc = alloc, lp = lp });
-    if result == null { return null; }
-    result.mu.setup() catch { alloc.deallocBytes(result); return null; };
-    result.cv.setup() catch {
-        result.mu.deinit();
-        alloc.deallocBytes(result);
-        return null;
-    };
-    bytes := mem.alloc(alloc, u8, OUT_CHAN_CAP);
-    if bytes.ptr == null {
-        result.cv.deinit();
-        result.mu.deinit();
-        alloc.deallocBytes(result);
-        return null;
-    }
-    result.buf = bytes.ptr;
-    result.cap = OUT_CHAN_CAP;
-    result
-}
-
-OutBytes :: struct {
-    buf: [*]u8 = null;
-    len: i64 = 0;
-}
-
 private HDR_CL    : string : "\r\nContent-Length: ";
 private HDR_TE    : string : "\r\nTransfer-Encoding: chunked";
 private HDR_CT    : string : "\r\nContent-Type: ";
@@ -958,19 +816,6 @@ respHeadWrite :: (resp: *Response, keep: bool, date: string, serverName: string,
     return off + 2;
 }
 
-// HEAD retains the GET Content-Length but omits the body; 204/304 omit both.
-serializeBytes :: (resp: *Response, keep: bool, alloc: Allocator, headOnly: bool, date: string, serverName: string) -> OutBytes {
-    noBodyStatus := resp.status == 204 or resp.status == 304;
-    hl := respHeadLen(resp, keep, date, serverName, noBodyStatus, false);
-    bodyLen : i64 = if headOnly or noBodyStatus then 0 else resp.body.len;
-    raw := alloc.allocBytes(hl + bodyLen);
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    w := respHeadWrite(resp, keep, date, serverName, noBodyStatus, false, buf);
-    if bodyLen > 0 { c.memcpy(*buf[w], resp.body.ptr, bodyLen); }
-    return OutBytes{ buf = buf, len = w + bodyLen };
-}
-
 private HDR_SWITCH : string : "HTTP/1.1 101 Switching Protocols";
 
 // The head of an upgrading response: no framing, no Connection field of the
@@ -994,20 +839,4 @@ switchHeadWrite :: (resp: *Response, date: string, serverName: string, dst: [*]u
     dst[off] = '\r';
     dst[off + 1] = '\n';
     return off + 2;
-}
-
-serializeSwitch :: (resp: *Response, alloc: Allocator, date: string, serverName: string) -> OutBytes {
-    raw := alloc.allocBytes(switchHeadLen(resp, date, serverName));
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    return OutBytes{ buf = buf, len = switchHeadWrite(resp, date, serverName, buf) };
-}
-
-serializeChunkedHead :: (resp: *Response, keep: bool, alloc: Allocator, date: string, serverName: string) -> OutBytes {
-    hl := respHeadLen(resp, keep, date, serverName, false, true);
-    raw := alloc.allocBytes(hl);
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    w := respHeadWrite(resp, keep, date, serverName, false, true, buf);
-    return OutBytes{ buf = buf, len = w };
 }

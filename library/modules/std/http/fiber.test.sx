@@ -16,6 +16,28 @@ inline if @host.os == .macos {
         return fd;
     }
 
+    // Runs the server of a test as a task of `context.io`.
+    Served :: struct {
+        srv: *http.Server;
+        g: io.Group = .{};
+
+        start :: (self: *Served) {
+            srv := self.srv;
+            self.g.async(||_{ srv } { srv.run(); });
+        }
+
+        // Stops the server and waits for its `run`.
+        stop :: (self: *Served) {
+            self.srv.stop();
+            self.g.await() catch {};
+        }
+    }
+
+    // Gives the server task `ms` milliseconds.
+    pump :: (ms: i64) {
+        context.io.sleep(io.ms(ms)) catch {};
+    }
+
     contains :: (hay: string, needle: string) -> bool {
         if needle.len > hay.len { return false; }
         i := 0;
@@ -52,20 +74,20 @@ inline if @host.os == .macos {
         return -1;
     }
 
-    sendAll :: (srv: *http.Server, fd: i32, s: string) {
+    sendAll :: (fd: i32, s: string) {
         sent : i64 = 0;
         while sent < s.len {
             n, we := socket.writeNb(fd, *s.ptr[sent], (s.len - sent));
             if !we { sent += n; }
-            srv.tick(1) catch {};
+            pump(1);
         }
     }
 
-    readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+    readResponse :: (fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
         total : i64 = 0;
         t : i64 = 0;
         while t < 20000 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *rbuf[total], (cap - total));
             if !re { total += n; }
             else if re == .Closed { return total; }
@@ -94,8 +116,7 @@ inline if @host.os == .macos {
             stallGot: i64 = 0;
         }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            obs : *Obs = @reinterpret(*Obs, ctx);
+        route :: (obs: *Obs, req: *http.Request, resp: *http.Response) {
             if req.path == "/sum" {
                 if obs.handlerTid == 0 { obs.handlerTid = pthread_self(); }
                 scratch : [8192]u8 = ---;
@@ -148,73 +169,46 @@ inline if @host.os == .macos {
                     maxConn = 4,
                     maxBody = 4096,
                     streamRequestBody = true,
-                    fibers = true,
                 };
-                srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ obs = *obs } route(obs, req, resp));
                 defer srv.close();
+                srvTask : Served = .{ srv = *srv };
+                srvTask.start();
+                defer srvTask.stop();
 
                 // 1. bodyless fiber dispatch
                 c1 := dialPort(srv.cfg.port);
                 try test.expect(c1 >= 0, "dial c1");
                 defer c.close(c1);
-                sendAll(*srv, c1, "GET /ping HTTP/1.1\r\nHost: t\r\n\r\n");
-                r1 := readResponse(*srv, c1, rbuf, cap);
+                sendAll(c1, "GET /ping HTTP/1.1\r\nHost: t\r\n\r\n");
+                r1 := readResponse(c1, rbuf, cap);
                 resp1 := string{ ptr = rbuf, len = r1 };
                 try test.expect(contains(resp1, "HTTP/1.1 200 OK") and contains(resp1, "pong"), "case1 pong");
 
-                // 1b. pipelined requests complete in one tick
+                // 1b. a pipeline of two requests in one write
                 preq := "GET /ping HTTP/1.1\r\nHost: t\r\n\r\nGET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
-                ptrials : i64 = 0;
-                while ptrials < 10 {
-                    cp := dialPort(srv.cfg.port);
-                    try test.expect(cp >= 0, "dial cp");
-                    srv.tick(1) catch {};
-                    srv.tick(1) catch {};
-                    bytesInBefore := srv.stats().bytesIn;
-                    servedBefore := srv.stats().requestsServed;
-                    psent : i64 = 0;
-                    while psent < preq.len {
-                        n, we := socket.writeNb(cp, *preq.ptr[psent], (preq.len - psent));
-                        if !we { psent += n; }
+                cp := dialPort(srv.cfg.port);
+                try test.expect(cp >= 0, "dial cp");
+                sendAll(cp, preq);
+                ptotal : i64 = 0;
+                pongs : i64 = 0;
+                pr : i64 = 0;
+                while pr < 2000 and pongs < 2 {
+                    pump(1);
+                    n, re := socket.readNb(cp, *rbuf[ptotal], (cap - ptotal));
+                    if !re { ptotal += n; }
+                    else if re == .Closed { break; }
+                    presp := string{ ptr = rbuf, len = ptotal };
+                    pongs = 0;
+                    pi_ : i64 = 0;
+                    while pi_ + 4 <= presp.len {
+                        if presp[pi_] == 112 and presp[pi_+1] == 111 and presp[pi_+2] == 110 and presp[pi_+3] == 103 { pongs += 1; }
+                        pi_ += 1;
                     }
-                    srv.tick(50) catch {};
-                    tickBytes := srv.stats().bytesIn - bytesInBefore;
-                    tickServed := srv.stats().requestsServed - servedBefore;
-                    if tickBytes < preq.len and tickServed < 2 {
-                        c.close(cp);
-                        srv.tick(1) catch {};
-                        srv.tick(1) catch {};
-                        ptrials += 1;
-                        continue;
-                    }
-                    if tickServed != 2 {
-                        c.close(cp);
-                        try test.expectEqual(tickServed, 2);
-                    }
-                    ptotal : i64 = 0;
-                    pongs : i64 = 0;
-                    pr : i64 = 0;
-                    while pr < 200 and pongs < 2 {
-                        n, re := socket.readNb(cp, *rbuf[ptotal], (cap - ptotal));
-                        if !re { ptotal += n; }
-                        else if re == .Closed { break; }
-                        presp := string{ ptr = rbuf, len = ptotal };
-                        pongs = 0;
-                        pi_ : i64 = 0;
-                        while pi_ + 4 <= presp.len {
-                            if presp[pi_] == 112 and presp[pi_+1] == 111 and presp[pi_+2] == 110 and presp[pi_+3] == 103 { pongs += 1; }
-                            pi_ += 1;
-                        }
-                        srv.tick(1) catch {};
-                        pr += 1;
-                    }
-                    c.close(cp);
-                    srv.tick(1) catch {};
-                    srv.tick(1) catch {};
-                    try test.expectEqual(pongs, 2);
-                    break;
+                    pr += 1;
                 }
-                try test.expect(ptrials < 10, "co-buffered pipeline trial");
+                c.close(cp);
+                try test.expectEqual(pongs, 2);
 
                 // 2. streamed body into suspending fiber on same conn
                 body : [*]u8 = context.allocator.allocBytes(SUM_LEN);
@@ -226,11 +220,11 @@ inline if @host.os == .macos {
                     sum = (sum * 31 + body[i]) % 1000000007;
                     i += 1;
                 }
-                sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
-                sendAll(*srv, c1, string{ ptr = body, len = 70001 });
-                sendAll(*srv, c1, string{ ptr = *body[70001], len = 59999 });
-                sendAll(*srv, c1, string{ ptr = *body[130000], len = SUM_LEN - 130000 });
-                r2 := readResponse(*srv, c1, rbuf, cap);
+                sendAll(c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
+                sendAll(c1, string{ ptr = body, len = 70001 });
+                sendAll(c1, string{ ptr = *body[70001], len = 59999 });
+                sendAll(c1, string{ ptr = *body[130000], len = SUM_LEN - 130000 });
+                r2 := readResponse(c1, rbuf, cap);
                 resp2 := string{ ptr = rbuf, len = r2 };
                 try test.expect(contains(resp2, "HTTP/1.1 200 OK"), "case2 200");
                 try test.expectEqual(numAfter(resp2, "len="), SUM_LEN);
@@ -239,19 +233,19 @@ inline if @host.os == .macos {
                 try test.expectEqual(obs.handlerTid, mainTid);
 
                 // 3. keep-alive after fiber-served stream
-                sendAll(*srv, c1, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-                r3 := readResponse(*srv, c1, rbuf, cap);
+                sendAll(c1, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+                r3 := readResponse(c1, rbuf, cap);
                 resp3 := string{ ptr = rbuf, len = r3 };
                 try test.expect(contains(resp3, "pong"), "case3 pong");
 
                 // 4. stalled body wakes parked fiber on eviction
                 c4 := dialPort(srv.cfg.port);
                 try test.expect(c4 >= 0, "dial c4");
-                sendAll(*srv, c4, "POST /stall HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
-                sendAll(*srv, c4, string{ ptr = body, len = 1024 });
+                sendAll(c4, "POST /stall HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+                sendAll(c4, string{ ptr = body, len = 1024 });
                 t : i64 = 0;
                 while t < 20000 and obs.stallRc == -99 {
-                    srv.tick(1) catch {};
+                    pump(1);
                     t += 1;
                 }
                 c.close(c4);
@@ -261,8 +255,8 @@ inline if @host.os == .macos {
                 // 5. server healthy after eviction
                 c5 := dialPort(srv.cfg.port);
                 try test.expect(c5 >= 0, "dial c5");
-                sendAll(*srv, c5, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-                r5 := readResponse(*srv, c5, rbuf, cap);
+                sendAll(c5, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+                r5 := readResponse(c5, rbuf, cap);
                 resp5 := string{ ptr = rbuf, len = r5 };
                 c.close(c5);
                 try test.expect(contains(resp5, "pong"), "case5 pong");
@@ -271,10 +265,10 @@ inline if @host.os == .macos {
                 c6 := dialPort(srv.cfg.port);
                 try test.expect(c6 >= 0, "dial c6");
                 defer c.close(c6);
-                sendAll(*srv, c6, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
-                sendAll(*srv, c6, string{ ptr = body, len = 2048 });
+                sendAll(c6, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+                sendAll(c6, string{ ptr = body, len = 2048 });
                 t = 0;
-                while t < 5 { srv.tick(1) catch {}; t += 1; }
+                while t < 5 { pump(1); t += 1; }
             }
         }
     }
@@ -301,7 +295,7 @@ inline if @host.os == .macos {
             return n;
         }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        route :: (st: *ChunkyState, req: *http.Request, resp: *http.Response) {
             if req.path == "/sum" {
                 scratch : [8192]u8 = ---;
                 total : i64 = 0;
@@ -317,18 +311,17 @@ inline if @host.os == .macos {
                 return;
             }
             if req.path == "/chunky" {
-                st : *ChunkyState = @reinterpret(*ChunkyState, ctx);
                 resp.stream(producer, @reinterpret(usize, st));
                 return;
             }
             resp.body = "hello";
         }
 
-        readChunked :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+        readChunked :: (fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
             total : i64 = 0;
             t : i64 = 0;
             while t < 200000 {
-                srv.tick(1) catch {};
+                pump(1);
                 n, re := socket.readNb(fd, *rbuf[total], (cap - total));
                 if !re { total += n; }
                 else if re == .Closed { return total; }
@@ -395,10 +388,12 @@ inline if @host.os == .macos {
                     timeoutKeepaliveMs = 5000,
                     requestCount = 50,
                     maxConn = 4,
-                    fibers = true,
                 };
-                srv := try http.Server.init(cfg, route, @reinterpret(usize, *chunky));
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *chunky } route(st, req, resp));
                 defer srv.close();
+                srvTask : Served = .{ srv = *srv };
+                srvTask.start();
+                defer srvTask.stop();
 
                 body : [*]u8 = context.allocator.allocBytes(SUM_LEN);
                 defer context.allocator.deallocBytes(body);
@@ -414,21 +409,21 @@ inline if @host.os == .macos {
                 defer c.close(c1);
 
                 // 1. accumulate-fiber body + readBody cursor
-                sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 50000\r\n\r\n");
-                sendAll(*srv, c1, string{ ptr = body, len = SUM_LEN });
-                r1 := readResponse(*srv, c1, rbuf, cap);
+                sendAll(c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 50000\r\n\r\n");
+                sendAll(c1, string{ ptr = body, len = SUM_LEN });
+                r1 := readResponse(c1, rbuf, cap);
                 resp1 := string{ ptr = rbuf, len = r1 };
                 try test.expect(contains(resp1, "HTTP/1.1 200 OK"), "case1 200");
                 try test.expectEqual(numAfter(resp1, "len="), SUM_LEN);
                 try test.expectEqual(numAfter(resp1, "sum="), sum);
 
                 // 2. HEAD through fiber path sends headers only
-                sendAll(*srv, c1, "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\n");
+                sendAll(c1, "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\n");
                 hTotal : i64 = 0;
                 he : i64 = -1;
                 t : i64 = 0;
                 while t < 20000 and he < 0 {
-                    srv.tick(1) catch {};
+                    pump(1);
                     n, re := socket.readNb(c1, *rbuf[hTotal], (cap - hTotal));
                     if !re { hTotal += n; }
                     k : i64 = 0;
@@ -440,7 +435,7 @@ inline if @host.os == .macos {
                 }
                 t = 0;
                 while t < 50 {
-                    srv.tick(1) catch {};
+                    pump(1);
                     n, re := socket.readNb(c1, *rbuf[hTotal], (cap - hTotal));
                     if !re { hTotal += n; }
                     t += 1;
@@ -451,8 +446,8 @@ inline if @host.os == .macos {
                 try test.expect(he >= 0 and hTotal == he, "HEAD sent no body bytes");
 
                 // 3. resp.stream from fiber
-                sendAll(*srv, c1, "GET /chunky HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-                r3 := readChunked(*srv, c1, rbuf, cap);
+                sendAll(c1, "GET /chunky HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+                r3 := readChunked(c1, rbuf, cap);
                 resp3 := string{ ptr = rbuf, len = r3 };
                 try test.expect(contains(resp3, "HTTP/1.1 200 OK"), "case3 200");
                 try test.expect(contains(resp3, "Transfer-Encoding: chunked"), "case3 chunked");
@@ -527,12 +522,9 @@ inline if @host.os == .macos {
     }
 
     fiberLoopWake :: scope {
-        TICK_MS :: 10000;
-
         Pair :: struct { r: i32; w: i32; parked: bool; }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            p : *Pair = @reinterpret(*Pair, ctx);
+        route :: (p: *Pair, req: *http.Request, resp: *http.Response) {
             if req.path == "/wait" {
                 p.parked = true;
                 ready := socket.awaitReady(p.r, .read, time.monoNs() + 8000 * 1000000) catch { resp.body = "canceled"; return; };
@@ -552,10 +544,10 @@ inline if @host.os == .macos {
             fd
         }
 
-        answer :: (srv: *http.Server, fd: i32, buf: *[256]u8) -> string {
+        answer :: (fd: i32, buf: *[256]u8) -> string {
             got := 0;
             while true {
-                srv.tick(TICK_MS) catch {};
+                pump(1);
                 ready := socket.awaitReady(fd, .read, time.monoNs() + 50 * 1000000) catch { return "canceled"; };
                 if !ready { continue; }
                 n, e := socket.readNb(fd, *buf[got], 256 - got);
@@ -583,67 +575,60 @@ inline if @host.os == .macos {
             defer ev.deinit();
             push .{ io = *ev } {
 
-                cfg : http.Config = .{ port = 0, maxConn = 8, fibers = true };
-                srv := try http.Server.init(cfg, route, @reinterpret(usize, *pair));
+                cfg : http.Config = .{ port = 0, maxConn = 8 };
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ p = *pair } route(p, req, resp));
                 defer srv.close();
+                srvTask : Served = .{ srv = *srv };
+                srvTask.start();
+                defer srvTask.stop();
 
                 waiter := request(srv.cfg.port, "GET /wait HTTP/1.1\r\nHost: t\r\n\r\n") ?? { return test.expect(false, "dial waiter"); };
                 defer c.close(waiter);
-                while !pair.parked { srv.tick(TICK_MS) catch {}; }
+                while !pair.parked { pump(1); }
                 b : [1]u8 = .[1];
                 start := time.monoMs();
                 c.write(pair.w, *b[0], 1);
                 buf : [256]u8 = ---;
-                try test.expectEqual(answer(*srv, waiter, *buf), "woke");
+                try test.expectEqual(answer(waiter, *buf), "woke");
                 try test.expect(time.monoMs() - start < 2000, "/wait answered within 2s");
 
                 sleeper := request(srv.cfg.port, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n") ?? { return test.expect(false, "dial sleeper"); };
                 defer c.close(sleeper);
                 start = time.monoMs();
-                try test.expectEqual(answer(*srv, sleeper, *buf), "slept");
+                try test.expectEqual(answer(sleeper, *buf), "slept");
                 try test.expect(time.monoMs() - start < 2000, "/slow answered within 2s");
             }
         }
     }
 
     fiberDrain :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "ok"; }
+        route :: (req: *http.Request, resp: *http.Response) { resp.body = "ok"; }
 
-        @test("a server in fiber mode parks while it drains an open connection") {
+        @test("a server on a worker loop parks while it drains an open connection") {
             ev : io.Evented = .{ threadLimit = 0 };
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, maxConn = 8, fibers = true, shutdownTimeoutMs = 200 };
-                srv := try http.Server.init(cfg, route, 0);
+                cfg : http.Config = .{ port = 0, maxConn = 8, shutdownTimeoutMs = 200 };
+                srv := try http.Server.init(cfg, route);
                 defer srv.close();
+                srvTask : Served = .{ srv = *srv };
+                srvTask.start();
+                defer srvTask.stop();
                 fd := dialPort(srv.cfg.port);
                 try test.expect(fd >= 0, "dial");
                 defer c.close(fd);
                 part := "GET / HTTP/1.1\r\n";
                 c.write(fd, part.ptr, part.len);
-                while srv.inFlight() == 0 { srv.tick(50) catch {}; }
-                srv.stop();
+                while srv.stats().acceptedTotal == 0 { pump(50); }
+                pump(50);
                 cpu := io.now(.cpuThread).ns;
                 start := time.monoMs();
-                srv.run();
+                srvTask.stop();
                 spent := (io.now(.cpuThread).ns - cpu) / 1000000;
                 try test.expect(time.monoMs() - start >= 150, "the drain waits for the open connection");
-                try test.expect(spent < 10, "the drain parks between its ticks");
+                try test.expect(spent < 10, "the drain parks while it waits");
             }
-        }
-
-        @test("a tick with a negative bound does not wait") {
-            cfg : http.Config = .{ port = 0, maxConn = 8 };
-            srv := try http.Server.init(cfg, route, 0);
-            defer srv.close();
-            fd := dialPort(srv.cfg.port);
-            try test.expect(fd >= 0, "dial");
-            defer c.close(fd);
-            while srv.stAccepted == 0 { srv.tick(50) catch {}; }
-            start := time.monoMs();
-            try srv.tick(-1);
-            try test.expect(time.monoMs() - start < 1000, "the tick returns at once");
         }
     }
 

@@ -20,6 +20,7 @@ socket :: scope {
     @import "modules/std/posix.sx";
     @import "modules/std/time.sx";
     @import "modules/std/io.sx";
+    @import "modules/std/sysio.sx";
     @import "modules/std/list.sx";
     // errno constants live in std/posix.sx — consumers reference `posix.EAGAIN` etc.
     // directly (a cross-module value-const can't be re-aliased at module scope).
@@ -376,6 +377,12 @@ socket :: scope {
             return send(fd, buf, len, MSG_NOSIGNAL);
         }
 
+        // sendmsg(2) of `msg` on a socket, failing with EPIPE where the
+        // peer has gone.
+        sendMsgNoSigpipe :: (fd: i32, msg: *sysio.MsgHdr) -> isize {
+            return sysio.sendmsg(fd, msg, MSG_NOSIGNAL);
+        }
+
         // accept one pending connection with O_NONBLOCK + FD_CLOEXEC
         // already applied — accept4 does both ATOMICALLY (no fd ever exists
         // without CLOEXEC, so a concurrent fork/exec on another thread can't
@@ -386,7 +393,7 @@ socket :: scope {
                 conn := accept4(fd, null, null, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if conn >= 0 { return conn; }
                 e := errno();
-                if e == posix.EINTR or e == posix.ECONNABORTED { continue; }
+                if acceptGoesOn(e) { continue; }
                 if isWouldblock(e) { raise .WouldBlock; }
                 raise .Fault;
             }
@@ -486,6 +493,11 @@ socket :: scope {
             return c.write(fd, buf, len);
         }
 
+        // sendmsg(2) of `msg` on a socket, as `sendNoSigpipe` writes.
+        sendMsgNoSigpipe :: (fd: i32, msg: *sysio.MsgHdr) -> isize {
+            return sysio.sendmsg(fd, msg, 0);
+        }
+
         // accept one pending connection with O_NONBLOCK, FD_CLOEXEC and
         // SO_NOSIGPIPE applied. darwin has NO accept4, so this is accept +
         // two fcntls + a setsockopt — NOT atomic w.r.t. a concurrent
@@ -493,14 +505,17 @@ socket :: scope {
         // CLOEXEC); the best darwin offers. A failure of any of the three
         // closes the fd and reports Fault — never returns a half-configured
         // socket. Same error contract as acceptNb.
+        // A connection whose setup fails (the peer can reset it before the
+        // setup) is closed, and the accept goes on with the next one.
         acceptConnNb :: (fd: i32) -> (i32, !Error) {
-            conn, ae := acceptNb(fd);
-            if ae == .WouldBlock { raise .WouldBlock; }
-            if ae { raise .Fault; }
-            if c.fcntl(conn, F_SETFD, FD_CLOEXEC) < 0 { c.close(conn); raise .Fault; }
-            if !setNonblocking(conn) { c.close(conn); raise .Fault; }
-            if !setNoSigpipe(conn) { c.close(conn); raise .Fault; }
-            return conn;
+            while true {
+                conn, ae := acceptNb(fd);
+                if ae == .WouldBlock { raise .WouldBlock; }
+                if ae { raise .Fault; }
+                if c.fcntl(conn, F_SETFD, FD_CLOEXEC) >= 0 and setNonblocking(conn) and setNoSigpipe(conn) { return conn; }
+                c.close(conn);
+            }
+            raise .Fault;
         }
     }
 
@@ -567,12 +582,18 @@ socket :: scope {
     // Accept one pending connection on a nonblocking listener. A connection
     // that died between queueing and accept (ECONNABORTED) is skipped, not
     // surfaced — the listener is fine.
+    // An accept that fails with `e` goes on with the next connection: the
+    // call was interrupted, or the peer ended the connection it took.
+    acceptGoesOn :: (e: i32) -> bool {
+        return e == posix.EINTR or e == posix.ECONNABORTED or e == posix.ECONNRESET or e == posix.ENOTCONN;
+    }
+
     acceptNb :: (fd: i32) -> (i32, !Error) {
         while true {
             conn := acceptNow(fd, null, null);
             if conn >= 0 { return conn; }
             e := errno();
-            if e == posix.EINTR or e == posix.ECONNABORTED { continue; }
+            if acceptGoesOn(e) { continue; }
             if isWouldblock(e) { raise .WouldBlock; }
             raise .Fault;
         }
@@ -601,6 +622,20 @@ socket :: scope {
         while true {
             n := sendNoSigpipe(fd, buf, len);
             if n >= 0 { return n; }
+            e := errno();
+            if e == posix.EINTR { continue; }
+            if isWouldblock(e) { raise .WouldBlock; }
+            if e == posix.EPIPE or e == posix.ECONNRESET { raise .Closed; }
+            raise .Fault;
+        }
+        raise .Fault;
+    }
+
+    // `writeNb` of the slices of `msg`, in order, as one write.
+    writeMsgNb :: (fd: i32, msg: *sysio.MsgHdr) -> (i64, !Error) {
+        while true {
+            k := sendMsgNoSigpipe(fd, msg);
+            if k >= 0 { return k; }
             e := errno();
             if e == posix.EINTR { continue; }
             if isWouldblock(e) { raise .WouldBlock; }

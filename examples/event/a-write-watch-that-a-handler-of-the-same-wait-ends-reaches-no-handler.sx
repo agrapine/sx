@@ -1,0 +1,113 @@
+// One wait of the loop gives a read event of socket A and then the write
+// event of socket B. The handler of A ends the write watch of B and keeps
+// its read watch. Where `unwatchWriteOnce` says that no event of the write
+// op follows (epoll, kqueue), the write event of that wait reaches no
+// handler. The read watch of B still reports the bytes that arrive later.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+
+State :: struct {
+    core: *evm.evented.Core = null;
+    bFd: i32 = -1;
+    bWrite: *Watch = null;
+    unwatched: bool = false;
+    writeFollows: bool = false;
+    staleWrites: i64 = 0;
+}
+
+Watch :: struct {
+    op: event.RingOp = .{};
+    fd: i32 = -1;
+    s: *State = null;
+    reads: i64 = 0;
+    ended: bool = false;
+}
+
+drain :: (fd: i32) {
+    b : [8]u8 = ---;
+    while c.read(fd, *b[0], 8) > 0 {}
+}
+
+onA :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Watch);
+    if (flags & event.READY_MORE) == 0 {
+        w.ended = true;
+        return;
+    }
+    drain(w.fd);
+    s := w.s;
+    if s.unwatched { return; }
+    s.unwatched = true;
+    s.writeFollows = evm.evented.unwatchWriteOnce(s.core, s.bFd, *s.bWrite.op);
+}
+
+onBRead :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Watch);
+    if (flags & event.READY_MORE) == 0 {
+        w.ended = true;
+        return;
+    }
+    w.reads += 1;
+    drain(w.fd);
+}
+
+onBWrite :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Watch);
+    s := w.s;
+    w.ended = true;
+    if s.unwatched and !s.writeFollows { s.staleWrites += 1; }
+}
+
+settle :: () {
+    io.sleep(io.ms(20)) catch {};
+}
+
+waitFor :: (flag: *bool) {
+    tries := 0;
+    while !flag.* and tries < 2000 {
+        io.sleep(io.ms(1)) catch {};
+        tries += 1;
+    }
+}
+
+main :: () -> i64 {
+    a : [2]i32 = ---;
+    b : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *a[0]) != 0 { return 1; }
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *b[0]) != 0 { return 1; }
+    socket.setNonblocking(a[1]);
+    socket.setNonblocking(b[1]);
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        core := evm.evented.activeCore() ?? { print("no pinned core\n"); return 1; };
+        s : State = .{ core = core, bFd = b[1] };
+        wa : Watch = .{ fd = a[1], s = *s };
+        wb : Watch = .{ fd = b[1], s = *s };
+        ww : Watch = .{ fd = b[1], s = *s };
+        s.bWrite = *ww;
+        wa.op.handler = onA;
+        wb.op.handler = onBRead;
+        ww.op.handler = onBWrite;
+        if !evm.evented.watchReady(core, a[1], *wa.op) { print("not watched\n"); return 1; }
+        if !evm.evented.watchReady(core, b[1], *wb.op) { print("not watched\n"); return 1; }
+        settle();
+        c.write(a[0], "a".ptr, 1);
+        if !evm.evented.watchWriteOnce(core, b[1], *ww.op) { print("no write watch\n"); return 1; }
+        settle();
+        print("the handler of A ended the write watch of B: {}\n", s.unwatched);
+        print("write events after an unwatch that said none follows: {}\n", s.staleWrites);
+        c.write(b[0], "b".ptr, 1);
+        settle();
+        print("the read watch of B reports its byte: {}\n", wb.reads > 0);
+        if s.writeFollows { waitFor(*ww.ended); }
+        if evm.evented.unwatchReady(core, a[1], *wa.op) { waitFor(*wa.ended); }
+        if evm.evented.unwatchReady(core, b[1], *wb.op) { waitFor(*wb.ended); }
+    }
+    ev.deinit();
+    c.close(a[0]);
+    c.close(a[1]);
+    c.close(b[0]);
+    c.close(b[1]);
+    0
+}

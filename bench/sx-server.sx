@@ -1,18 +1,25 @@
 // Standalone std/http server for the stress (tests/stress-http.sh) and
-// benchmark (bench/run.sh) harnesses — NOT a corpus test (it calls run(),
-// which loops forever). Build it to a binary and load-test it with ab/curl:
+// benchmark (bench/run.sh) harnesses — NOT a corpus test (it serves until a
+// SIGTERM or SIGINT). Build it to a binary and load-test it with ab/curl:
 //
 //   ./zig-out/bin/sx build bench/sx-server.sx -o .sx-tmp/sx-server
 //   .sx-tmp/sx-server &            # listens on PORT (default 8080)
 //   ab -n 10000 -c 50 http://127.0.0.1:8080/
 //
-// Routes: GET / and /healthz → "ok"; POST /echo → the request body. Pool
-// mode is enabled when SX_HTTP_POOL is set (e.g. SX_HTTP_POOL=4); otherwise
-// the handler runs inline. PORT overrides the listen port.
+// Routes: GET / and /healthz → "ok"; POST /echo → the request body.
+// Environment:
+//   PORT          the listen port.
+//   SX_IO         the Io of the server: `uring`, `epoll` or `kqueue` serve on
+//                 the loops of an `io.Evented` with that backend, `threaded`
+//                 serves a task for each connection under `io.Threaded`.
+//                 Unset: an `io.Evented` that picks its backend.
+//   SX_WORKERS    the workers of the `io.Evented` (default 1). With more than
+//                 one, each worker serves its own listener of the port
+//                 (`reusePort`).
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 
-handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+handler :: (req: *http.Request, resp: *http.Response) {
     if req.path == "/echo" { resp.body = req.body; return; }
     if req.path == "/" or req.path == "/healthz" { resp.body = "ok"; return; }
     resp.status = 404;
@@ -27,7 +34,7 @@ envInt :: (name: [:0]u8, dflt: i64) -> i64 {
         while i < v.len {
             d := v.ptr[i];
             if d < 48 or d > 57 { return dflt; }
-            n = n * 10 + xx (d - 48);
+            n = n * 10 + (d - 48);
             i += 1;
         }
         return n;
@@ -35,14 +42,49 @@ envInt :: (name: [:0]u8, dflt: i64) -> i64 {
     return dflt;
 }
 
-main :: () -> i32 {
-    port := envInt("PORT", 8080);
-    pool := envInt("SX_HTTP_POOL", 0);
-    cfg := http.Config{ port = port, threadPoolCount = pool };
-    s, e := http.Server.init(cfg, handler, 0);
-    if e { print("server init failed (port {})\n", port); return 1; }
-    print("sx-server listening on :{} (pool={})\n", port, pool);
-    s.run();        // serve until killed
+// Serves until a SIGTERM or a SIGINT, under `context.io`.
+serve :: (cfg: http.Config) -> i32 {
+    s, e := http.Server.init(cfg, handler);
+    if e { print("server init failed (port {})\n", cfg.port); return 1; }
+    print("sx-server listening on :{}\n", cfg.port);
+    ps := *s;
+    g : io.Group = .{};
+    g.async(||_{ ps } { ps.run(); });
+    _ = process.waitSignal(.[process.SIGTERM, process.SIGINT]) catch 0;
+    s.stop();
+    g.await() catch {};
     s.close();
     return 0;
+}
+
+// Serves under an `Io` of type `E` with `workers` workers.
+serveOn :: ($E: Type, workers: i64, cfg: http.Config) -> i32 {
+    ev : E = .{ threadLimit = workers - 1 };
+    ev.setup() catch {
+        print("sx-server: no setup of the Io of SX_IO\n");
+        return 1;
+    };
+    code : i32 = 0;
+    push .{ io = *ev } { code = serve(cfg); }
+    ev.deinit();
+    return code;
+}
+
+main :: () -> i32 {
+    workers := envInt("SX_WORKERS", 1);
+    if workers < 1 { workers = 1; }
+    cfg := http.Config{ port = envInt("PORT", 8080), reusePort = workers > 1 };
+    name := process.env("SX_IO") ?? "";
+    if name == "threaded" {
+        cfg.reusePort = false;
+        return serve(cfg);
+    }
+    if name == "uring" { return serveOn(io.Uring, workers, cfg); }
+    if name == "epoll" { return serveOn(io.Epoll, workers, cfg); }
+    if name == "kqueue" { return serveOn(io.Kqueue, workers, cfg); }
+    if name.len > 0 {
+        print("SX_IO: uring, epoll, kqueue or threaded\n");
+        return 2;
+    }
+    return serveOn(io.Evented, workers, cfg);
 }

@@ -23,9 +23,9 @@ sx-lang.org.
 ## The server
 
 The server reads `/data/dataset.json` once at startup. It reads each static file
-from `/data/static` when a request asks for it. It runs `--loops` threads on each
-port (the Dockerfile passes `nproc`), and each thread runs one `http.Server` with
-`reusePort`.
+from `/data/static` when a request asks for it. It runs one `io.Evented` of
+`--loops` workers (the Dockerfile passes `nproc`) and one `http.Server` with
+`reusePort` on each port. Each worker serves its own listener of each port.
 
 | Port | Protocol | Routes |
 |---|---|---|
