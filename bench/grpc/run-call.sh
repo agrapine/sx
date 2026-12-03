@@ -11,7 +11,9 @@
 # processor time and memory. The alloc pass runs again with each allocation
 # counted. CLIENTS names the clients that make the calls: loadgen, the load
 # generator, and sx, the client of std/grpc.sx, which keeps the calls of the
-# saturated load in flight on the fibers of one thread.
+# saturated load in flight on the fibers of one thread. SX_IO names the loop
+# of the sx server: uring or epoll (`--io` of server-sx). With no SX_IO the
+# server picks io_uring, and epoll where the kernel refuses io_uring.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -78,7 +80,7 @@ run_one() {
         cpp-callback) cmd=("$BIN/server-cpp" --api callback "${args[@]}") ;;
         tonic) cmd=("$BIN/server-tonic" "${args[@]}") ;;
         go) cmd=("$BIN/server-go" "${args[@]}") ;;
-        sx) cmd=("$BIN/server-sx" --loops "$ncores" "${args[@]}") ;;
+        sx) cmd=("$BIN/server-sx" --loops "$ncores" ${SX_IO:+--io "$SX_IO"} "${args[@]}") ;;
         *) echo "unknown implementation $impl" >&2; exit 2 ;;
     esac
     if [ "$pass" = alloc ]; then

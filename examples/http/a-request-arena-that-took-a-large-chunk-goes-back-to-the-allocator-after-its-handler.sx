@@ -1,0 +1,84 @@
+// A handler on the reactor fiber of a worker that takes a large chunk from
+// its request arena gives that chunk back to the allocator of the server once
+// it returns. The next request takes a new arena.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+// The bytes that the server holds: each block carries its size in a header
+// of 16 bytes.
+Live :: struct {
+    inner: Allocator;
+    bytes: i64 = 0;
+}
+impl Allocator for Live {
+    allocBytes :: (self: *Live, size: i64) -> *void {
+        raw : [*]i64 = self.inner.allocBytes(size + 16).([*]i64);
+        if raw == null { return null; }
+        raw[0] = size;
+        self.bytes += size;
+        return *raw[2];
+    }
+    deallocBytes :: (self: *Live, ptr: *void) {
+        if ptr == null { return; }
+        raw : [*]i64 = ptr.([*]i64);
+        head : [*]i64 = *raw[-2];
+        self.bytes -= head[0];
+        self.inner.deallocBytes(head.(*void));
+    }
+}
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/big" {
+        big := mem.alloc(context.allocator, u8, 1048576);
+        big[0] = 1;
+    }
+    resp.body = "ok";
+}
+
+// Sends one request on `fd` and reads at least `want` bytes of its response.
+ask :: (fd: i64, text: string, want: i64) -> bool {
+    _ = context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] })) catch { return false; };
+    buf : [512]u8 = ---;
+    got : i64 = 0;
+    while got < want {
+        parts : [1][]u8 = .[buf[got .. 512]];
+        n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { return false; };
+        if n <= 0 { return false; }
+        got += n;
+    }
+    return true;
+}
+
+main :: () -> i64 {
+    live : Live = .{ inner = context.allocator };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv : http.Server = ---;
+        push .{ allocator = *live } {
+            s, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, route);
+            if e { return 1; }
+            srv = s;
+        }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        conn := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        small := "GET /small HTTP/1.1\r\nHost: t\r\n\r\n";
+        big := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+        one : i64 = 0;
+        if ask(conn.handle, small, 1) { one = live.bytes; }
+        print("the first response arrives: {}\n", one > 0);
+        ok2 := ask(conn.handle, big, 1);
+        print("the response to the large request arrives: {}\n", ok2);
+        print("the server holds the bytes it held before it: {}\n", live.bytes - one < 65536);
+        socks : [1]i64 = .[conn.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

@@ -81,10 +81,6 @@ threaded :: scope {
         own: CancelState = .{};
         rng: [4]u64 = ---;
         seeded: bool = false;
-        // The pipe that a wake of the word of a `pollWake` writes to,
-        // made at the first such wait of the thread: the read end, then the
-        // write end.
-        wakePipe: ?[2]c.Fd = null;
     }
 
     Threaded :: struct {
@@ -1091,103 +1087,6 @@ threaded :: scope {
         return end;
     }
 
-    // The calling thread polls `fd` for `wants` and the read end of its wake
-    // pipe, in a cancel region where it runs a task: `park` holds a record
-    // of kind `.poll` on `word`, whose wake writes to the pipe. A `.woken`
-    // can come with no wake: the caller checks its condition again. A thread
-    // that runs no task has a cancel state that no other thread requests.
-    pollWake :: (fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-        st := threadState();
-        tasked := st.task != null;
-        cs := if tasked then *st.task.cancel else *st.own;
-        if takeRequest(cs) { raise .Canceled; }
-        if fd < 0 { return .ready; }
-        pfds : [2]sysio.PollFd = ---;
-        events : i16 = 0;
-        if wants.read { events |= sysio.POLLIN; }
-        if wants.write { events |= sysio.POLLOUT; }
-        pfds[0] = .{ fd = fd, events = events };
-        rfd := wakePipe(st) ?? { raise .Canceled; };
-        pfds[1] = .{ fd = rfd, events = sysio.POLLIN };
-        rec : park.Waiter = .{ kind = .poll, fiber = st, claim = pollClaim, ready = pollReady, addr = word };
-        if !park.enqueue(*rec, expected) { return .woken; }
-        if tasked {
-            cs.waitAddr.store(word, .seqCst);
-            enterRegion(cs) catch {
-                cs.waitAddr.store(null, .release);
-                finishPoll(st, *rec, false);
-                raise .Canceled;
-            };
-        }
-        end : FdWake = .timedOut;
-        piped := false;
-        while true {
-            ms : i32 = -1;
-            if d := deadlineNs { ms = msUntil(d) ?? { break; }; }
-            pfds[0].revents = 0;
-            pfds[1].revents = 0;
-            r := sysio.poll(*pfds[0], 2, ms);
-            if tasked and takeRequest(cs) {
-                leaveRegion(cs);
-                cs.waitAddr.store(null, .release);
-                finishPoll(st, *rec, pfds[1].revents != 0);
-                raise .Canceled;
-            }
-            if r > 0 {
-                piped = pfds[1].revents != 0;
-                end = if pfds[0].revents != 0 then .ready else .woken;
-                break;
-            }
-            if r < 0 and socket.errno() != posix.EINTR { end = .ready; break; }
-        }
-        if tasked {
-            leaveRegion(cs);
-            cs.waitAddr.store(null, .release);
-        }
-        if finishPoll(st, *rec, piped) and end == .timedOut { end = .woken; }
-        return end;
-    }
-
-    // Takes `rec` out of the wait table, and empties the wake pipe where a
-    // byte can be in it: a wake that releases `rec` writes one before the
-    // release. Gives true where a wake released `rec`.
-    finishPoll :: (st: *ThreadState, rec: *park.Waiter, piped: bool) -> bool {
-        released := park.leave(rec) == .released;
-        if released or piped {
-            buf : [64]u8 = ---;
-            fds := st.wakePipe ?? { return released; };
-            while c.read(fds[0], *buf[0], 64) > 0 {}
-        }
-        return released;
-    }
-
-    // The read end of the wake pipe of the thread of `st`, both ends
-    // non-blocking and closed at exec.
-    wakePipe :: (st: *ThreadState) -> ?i32 {
-        if p := st.wakePipe { return p[0]; }
-        fds : [2]c.Fd = ---;
-        if c.pipe(*fds) != 0 { return null; }
-        for i in 0..2 {
-            socket.setNonblocking(fds[i]);
-            c.fcntl(fds[i], F_SETFD_, FD_CLOEXEC_);
-        }
-        st.wakePipe = fds;
-        return fds[0];
-    }
-
-    F_SETFD_    :i32: 2;
-    FD_CLOEXEC_ :i32: 1;
-
-    pollClaim :: (waiter: *void, owner: *void) -> bool { return true; }
-
-    // A byte that comes after the thread left its wait ends its next
-    // `pollWake` with `.woken`.
-    pollReady :: (waiter: *void, owner: *void, waker: ?*void) {
-        st := waiter.(*ThreadState);
-        fds := st.wakePipe ?? { return; };
-        c.write(fds[1], "w".ptr, 1);
-    }
-
     // --- cancel -----------------------------------------------------------------
 
     leaveOp :: (cs: ?*CancelState) {
@@ -1292,11 +1191,6 @@ threaded :: scope {
     }
 
     freeThreadState :: (p: *void) abi(.c) {
-        st := p.(*ThreadState);
-        if fds := st.wakePipe {
-            c.close(fds[0]);
-            c.close(fds[1]);
-        }
         mem.cAllocator.deallocBytes(p);
     }
 

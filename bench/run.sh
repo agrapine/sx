@@ -1,6 +1,7 @@
 #!/bin/bash
 # Honest benchmark of the std/http server (bench/sx-server.sx).
-# Measures plaintext GET, keep-alive, and pool-mode throughput/latency with ab,
+# Measures plaintext GET and keep-alive throughput/latency with ab, on one
+# worker and on 4 workers,
 # and (if they build) compares against zig, Go, and Rust baselines.
 # Records the host/OS/flags so numbers are reproducible. NOT part of the corpus.
 #
@@ -19,7 +20,7 @@ BENCH_DATE=$(date -u '+%Y-%m-%d')
 BENCH_LABEL=${BENCH_LABEL:-$(git rev-parse --short HEAD 2>/dev/null || echo run)}
 HTTPZ_RESULTS=${HTTPZ_RESULTS:-bench/results/httpz.jsonl}
 SX_PORT=8080
-SXP_PORT=8082          # sx, pool mode
+SXW_PORT=8082          # sx, 4 workers
 ZIG_PORT=8081
 GO_PORT=8083
 RUST_PORT=8084
@@ -28,7 +29,7 @@ BOLD='\033[1m'; CYAN='\033[0;36m'; GREEN='\033[0;32m'; RESET='\033[0m'
 
 cleanup() {
     [ -n "$RSS_MONITOR_PID" ] && kill "$RSS_MONITOR_PID" 2>/dev/null || true
-    for p in "$SX_PID" "$SXP_PID" "$ZIG_PID" "$GO_PID" "$RUST_PID"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+    for p in "$SX_PID" "$SXW_PID" "$ZIG_PID" "$GO_PID" "$RUST_PID"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
     wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -131,16 +132,16 @@ run_bench() {
     echo ""
 }
 
-# sx, inline mode, plain (Connection: close per ab default)
+# sx, one worker, plain (Connection: close per ab default)
 PORT=$SX_PORT .sx-tmp/sx-server >/dev/null 2>&1 & SX_PID=$!; wait_for_port $SX_PORT
-run_bench "sx inline — plain"      $SX_PORT "$GREEN" ""   "$SX_PID" "inline plain"
-run_bench "sx inline — keep-alive" $SX_PORT "$GREEN" "-k" "$SX_PID" "inline keep-alive"
+run_bench "sx 1 worker — plain"      $SX_PORT "$GREEN" ""   "$SX_PID" "1 worker plain"
+run_bench "sx 1 worker — keep-alive" $SX_PORT "$GREEN" "-k" "$SX_PID" "1 worker keep-alive"
 kill "$SX_PID" 2>/dev/null; wait "$SX_PID" 2>/dev/null || true; SX_PID=""; sleep 0.3
 
-# sx, pool mode (4 workers)
-PORT=$SXP_PORT SX_HTTP_POOL=4 .sx-tmp/sx-server >/dev/null 2>&1 & SXP_PID=$!; wait_for_port $SXP_PORT
-run_bench "sx pool(4) — keep-alive" $SXP_PORT "$GREEN" "-k" "$SXP_PID" "pool(4) keep-alive"
-kill "$SXP_PID" 2>/dev/null; wait "$SXP_PID" 2>/dev/null || true; SXP_PID=""; sleep 0.3
+# sx, 4 workers, each with its own listener of the port (reusePort)
+PORT=$SXW_PORT SX_WORKERS=4 .sx-tmp/sx-server >/dev/null 2>&1 & SXW_PID=$!; wait_for_port $SXW_PORT
+run_bench "sx 4 workers — keep-alive" $SXW_PORT "$GREEN" "-k" "$SXW_PID" "4 workers keep-alive"
+kill "$SXW_PID" 2>/dev/null; wait "$SXW_PID" 2>/dev/null || true; SXW_PID=""; sleep 0.3
 
 if [ "$HAVE_ZIG" = 1 ]; then
     .sx-tmp/zig-server >/dev/null 2>&1 & ZIG_PID=$!; wait_for_port $ZIG_PORT

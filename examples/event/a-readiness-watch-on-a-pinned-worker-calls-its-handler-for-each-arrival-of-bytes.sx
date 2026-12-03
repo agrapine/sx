@@ -1,0 +1,111 @@
+// A fiber of a `.pinned` worker watches a socket on the loop of its worker
+// (`watchReady`), on io_uring, epoll and kqueue alike, after a wait of `Io`
+// on the socket. The worker calls the handler of the watch on its reactor
+// fiber when bytes arrive, and the handler of a `watchWriteOnce` once when
+// the socket can take bytes. The handler reads until EAGAIN. Bytes that
+// arrive after `unwatchReady` (and, on io_uring, after the last event of
+// the watch) reach no handler.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+
+Writable :: struct {
+    op: event.RingOp = .{};
+    events: i64 = 0;
+    out: bool = false;
+}
+
+onWritable :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Writable);
+    w.events += 1;
+    w.out = (res & event.READY_OUT) != 0;
+}
+
+Watcher :: struct {
+    op: event.RingOp = .{};
+    fd: i32 = -1;
+    arrivals: i64 = 0;
+    ended: bool = false;
+    text: [16]u8 = ---;
+    total: i64 = 0;
+}
+
+onReady :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Watcher);
+    if (flags & event.READY_MORE) == 0 {
+        w.ended = true;
+        return;
+    }
+    if (res & event.READY_IN) == 0 { return; }
+    took := 0;
+    while w.total < 16 {
+        n := c.read(w.fd, *w.text[w.total], 16 - w.total);
+        if n <= 0 { break; }
+        w.total += n;
+        took += n;
+    }
+    if took > 0 { w.arrivals += 1; }
+}
+
+// Lets the loop of the worker take its events until `w` holds `total` bytes.
+settle :: (w: *Watcher, total: i64) {
+    tries := 0;
+    while w.total < total and tries < 1000 {
+        io.sleep(io.ms(1)) catch {};
+        tries += 1;
+    }
+}
+
+main :: () -> i64 {
+    fds : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]) != 0 { return 1; }
+    socket.setNonblocking(fds[1]);
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        core := evm.evented.activeCore() ?? { print("no pinned core\n"); return 1; };
+        // A read of `Io` that waits on the socket first: the watch takes the
+        // socket after the registration of that wait.
+        sender := io.concurrent(||_{ fds } {
+            io.sleep(io.ms(5)) catch {};
+            _ = c.write(fds[0], "z".ptr, 1);
+        }) catch { print("no task\n"); return 1; };
+        z : [1]u8 = ---;
+        parts : [1][]u8 = .[z[0 .. 1]];
+        got := io.operate(.netRead(.{ handle = fds[1].(i64), data = parts[0 .. 1] })) catch { print("no read\n"); return 1; };
+        sender.await() catch {};
+        print("a wait of Io read {} byte\n", got);
+        w : Watcher = .{ fd = fds[1] };
+        w.op.handler = onReady;
+        if !evm.evented.watchReady(core, fds[1], *w.op) { print("not watched\n"); return 1; }
+        wr : Writable = .{};
+        wr.op.handler = onWritable;
+        if !evm.evented.watchWriteOnce(core, fds[1], *wr.op) { print("no write watch\n"); return 1; }
+        tries := 0;
+        while wr.events == 0 and tries < 1000 {
+            io.sleep(io.ms(1)) catch {};
+            tries += 1;
+        }
+        io.sleep(io.ms(5)) catch {};
+        print("the socket can take bytes: {} ({} event)\n", wr.out, wr.events);
+        c.write(fds[0], "ab".ptr, 2);
+        settle(*w, 2);
+        c.write(fds[0], "cd".ptr, 2);
+        settle(*w, 4);
+        print("{} arrivals gave {}\n", w.arrivals, string{ ptr = *w.text[0], len = w.total });
+        if evm.evented.unwatchReady(core, fds[1], *w.op) {
+            tries = 0;
+            while !w.ended and tries < 1000 {
+                io.sleep(io.ms(1)) catch {};
+                tries += 1;
+            }
+        }
+        c.write(fds[0], "ef".ptr, 2);
+        io.sleep(io.ms(20)) catch {};
+        print("after the unwatch: {} arrivals, {} bytes\n", w.arrivals, w.total);
+    }
+    print("outside the core: {}\n", evm.evented.activeCore() == null);
+    ev.deinit();
+    c.close(fds[0]);
+    c.close(fds[1]);
+    0
+}

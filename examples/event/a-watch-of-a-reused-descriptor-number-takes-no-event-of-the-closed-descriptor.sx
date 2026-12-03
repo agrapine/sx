@@ -1,0 +1,119 @@
+// Two sockets are ready in one wait of the loop. The handler that runs first
+// ends the watch of the other socket, closes it, and watches a new socket
+// that takes its descriptor number, with the same op where the old watch
+// ended at once (epoll, kqueue). The event of the closed socket in the same
+// wait reaches no handler of the new watch.
+@import "modules/std.sx";
+evm :: @import "modules/std/evented.sx";
+
+Watcher :: struct {
+    op: event.RingOp = .{};
+    fd: i32 = -1;
+    events: i64 = 0;
+    ended: bool = false;
+    other: *Watcher = null;
+    swap: *Swap = null;
+}
+
+Swap :: struct {
+    done: bool = false;
+    core: *evm.evented.Core = null;
+    // The watch of the new socket, and the end of its pair that writes.
+    fresh: ?*Watcher = null;
+    spare: *Watcher = null;
+    writer: i32 = -1;
+    sameNumber: bool = false;
+    first: *Watcher = null;
+    old: *Watcher = null;
+}
+
+onReady :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := op.(*void).(*Watcher);
+    if (flags & event.READY_MORE) == 0 {
+        w.ended = true;
+        return;
+    }
+    w.events += 1;
+    b : [8]u8 = ---;
+    while c.read(w.fd, *b[0], 8) > 0 {}
+    s := w.swap;
+    if s == null or s.done { return; }
+    s.done = true;
+    old := w.other;
+    s.first = w;
+    s.old = old;
+    number := old.fd;
+    // On io_uring the old watch has a last event to come: the new watch
+    // takes the spare op.
+    next := if evm.evented.unwatchReady(s.core, old.fd, *old.op) then s.spare else old;
+    c.close(old.fd);
+    old.fd = -1;
+    pair : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]) != 0 { return; }
+    socket.setNonblocking(pair[0]);
+    s.sameNumber = pair[0] == number;
+    s.writer = pair[1];
+    next.fd = pair[0];
+    next.events = 0;
+    next.ended = false;
+    next.swap = null;
+    if !evm.evented.watchReady(s.core, pair[0], *next.op) { return; }
+    s.fresh = next;
+}
+
+settle :: () {
+    io.sleep(io.ms(20)) catch {};
+}
+
+waitEnded :: (w: *Watcher) {
+    tries := 0;
+    while !w.ended and tries < 2000 {
+        io.sleep(io.ms(1)) catch {};
+        tries += 1;
+    }
+}
+
+main :: () -> i64 {
+    a : [2]i32 = ---;
+    b : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *a[0]) != 0 { return 1; }
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *b[0]) != 0 { return 1; }
+    socket.setNonblocking(a[1]);
+    socket.setNonblocking(b[1]);
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { print("no setup\n"); return 1; };
+    push .{ io = *ev } {
+        core := evm.evented.activeCore() ?? { print("no pinned core\n"); return 1; };
+        s : Swap = .{ core = core };
+        x : Watcher = .{ fd = a[1], swap = *s };
+        y : Watcher = .{ fd = b[1], swap = *s };
+        spare : Watcher = .{};
+        x.other = *y;
+        y.other = *x;
+        s.spare = *spare;
+        x.op.handler = onReady;
+        y.op.handler = onReady;
+        spare.op.handler = onReady;
+        if !evm.evented.watchReady(core, a[1], *x.op) { print("not watched\n"); return 1; }
+        if !evm.evented.watchReady(core, b[1], *y.op) { print("not watched\n"); return 1; }
+        c.write(a[0], "a".ptr, 1);
+        c.write(b[0], "b".ptr, 1);
+        settle();
+        f := s.fresh ?? { print("no new watch\n"); return 1; };
+        print("the new socket has the number of the closed one: {}\n", s.sameNumber);
+        print("events of the new watch before its first byte: {}\n", f.events);
+        c.write(s.writer, "c".ptr, 1);
+        settle();
+        print("events of the new watch after its first byte: {}\n", f.events);
+        if s.old != f { waitEnded(s.old); }
+        if evm.evented.unwatchReady(core, f.fd, *f.op) { waitEnded(f); }
+        if evm.evented.unwatchReady(core, s.first.fd, *s.first.op) { waitEnded(s.first); }
+        c.close(f.fd);
+        c.close(s.writer);
+        c.close(s.first.fd);
+    }
+    ev.deinit();
+    c.close(a[0]);
+    c.close(b[0]);
+    0
+}

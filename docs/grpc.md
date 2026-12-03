@@ -185,8 +185,8 @@ the call that each frame belongs to. While it waits for the socket, it also
 writes the queued frames that no call writes. One fiber at a time writes the
 frames that the calls queued, and another fiber reads frames while it writes.
 A call whose frames wait behind them parks until that fiber stops, and then
-writes the rest itself. A handler of `http.Server` with `Config.fibers` runs
-as a task of the `context.io` of the server, so its calls park it.
+writes the rest itself. A handler of `http.Server` runs under the
+`context.io` of the server, so its calls park it.
 
 ## Servers
 

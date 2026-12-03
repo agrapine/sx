@@ -1,8 +1,8 @@
 # `std/http` — running an HTTP server in production
 
-`std/http` is a low-level HTTP/1.1 server: an event-loop core that multiplexes
-the listener and every connection on one thread, with an optional handler thread
-pool. It aims to survive malformed clients, slow clients, overload, and restarts
+`std/http` is a low-level HTTP/1.1 and HTTP/2 server on `context.io`: on the
+loop of each worker of an `io.Evented`, or with a task for each connection on
+any other `Io`. It aims to survive malformed clients, slow clients, overload, and restarts
 without each application rediscovering the same failure modes. It is **not** a
 web framework. See [SECURITY.md](../SECURITY.md) for the security posture.
 
@@ -10,13 +10,13 @@ web framework. See [SECURITY.md](../SECURITY.md) for the security posture.
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 
-handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+handler :: (req: *http.Request, resp: *http.Response) {
     if req.path == "/healthz" { resp.body = "ok"; return; }
     resp.status = 404; resp.body = "not found";
 }
 
 main :: () -> i32 {
-    s, e := http.Server.init(http.Config{ port = 8080 }, handler, 0);
+    s, e := http.Server.init(http.Config{ port = 8080 }, handler);
     if e { return 1; }
     s.run();          // serve until s.stop()
     s.close();
@@ -24,10 +24,29 @@ main :: () -> i32 {
 }
 ```
 
-`Server.run()` loops until `Server.stop()` is requested, then drains and returns;
-`Server.close()` frees everything. `Server.tick(maxWaitMs)` runs one bounded
-loop iteration — useful for driving the server and its clients in one thread
-(see `library/modules/std/http/server.test.sx`).
+The handler of `Server.init` is one of these:
+
+- A function or a lambda with no captures: `http.Server.init(cfg, handler)`.
+- A pointer to an `http.Router` (`*router`), to a struct with
+  `impl (*http.Request, *http.Response) -> void`, or to a lambda that
+  captures. The server borrows it: the referent must outlive the server.
+- A lambda that captures, or a struct value with that `impl`. `init` copies
+  it into memory of `context.allocator`, and `close` frees that copy. Where
+  no memory is left, `init` raises `HttpErr.Memory`.
+  The handlers of all workers share that one copy: a handler that changes
+  its state synchronizes the change.
+- An `http.Handler` (`Closure(*Request, *Response) -> void`). The server
+  does not free its env.
+
+```sx
+app : App = .{ … };
+srv, e := http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ app = *app } serve(app, req, resp));
+```
+
+`Server.run()` serves until `Server.stop()` is requested, then drains and
+returns; `Server.close()` frees everything. A program that serves and runs
+clients on one thread runs `Server.run()` as a task of `context.io` (see
+`library/modules/std/http/server.test.sx`).
 
 ---
 
@@ -36,72 +55,48 @@ loop iteration — useful for driving the server and its clients in one thread
 This is the contract you are programming against. Get it wrong and you get data
 races or use-after-free; get it right and the server is simple to reason about.
 
-### One loop thread
+### Two tiers
 
-The event loop — accept, read, request parsing, response writing, timeout
-eviction, the `Stats` counters, and the `onEvent` hook — all run on a **single
-thread**. Nothing in that path needs locking because nothing else touches it.
+`Server.run()` looks for the scheduler core of `context.io` once:
 
-### Handler execution: inline, pool, or fibers
+- **On a worker loop** (`io.Evented`, `io.Uring`, `io.Epoll` or `io.Kqueue`
+  in `.pinned` mode, the default): the server watches its listener and its
+  connections on the loop of the worker that calls `run`. Accept, read,
+  parse, response writing, timeout eviction, the `Stats` counters and the
+  `onEvent` hook run on that worker. A handler runs on the reactor fiber of
+  the worker, under a request arena. A handler that parks (`io.sleep`, a
+  client call, `req.readBody` with no bytes, any wait through
+  `context.io`) goes on as a fiber of its own, and the worker serves the
+  other connections meanwhile. Past `handlerTimeoutMs` such a handler's
+  connection gets a 504 (an HTTP/2 stream gets a 504, or RST_STREAM CANCEL
+  after its head), and its parked wait returns `Canceled`. A handler
+  that computes without parking stalls its worker: there is no preemption.
+  Each other worker of the core serves a shard of its own. With `reusePort`
+  on TCP, each shard has its own listener of the port. Else the worker of
+  `run` accepts each connection and gives it to the shards in turn, and the
+  connection stays on the worker of its shard.
+- **On a task of each connection** (`io.Threaded`, `io.Dispatch`, a
+  `.stealing` `io.Evented`, any other `Io`): the server accepts with
+  `netAccept` and serves each connection as a `concurrent` task with
+  blocking-style code. `handlerTimeoutMs` is advisory there
+  (`Request.deadlineMs`).
 
-Three dispatch models, chosen by `Config`:
+```sx
+ev : io.Evented = .{};
+ev.setup() catch { … };
+push .{ io = *ev } {
+    cfg : http.Config = .{ port = 8080, reusePort = true, streamRequestBody = true };
+    srv, e := http.Server.init(cfg, handler);
+    … srv.run(); srv.close();
+}
+ev.deinit();
+```
 
-- **Inline** (default): handlers run on the loop thread, run-to-completion.
-- **Pool** (`threadPoolCount > 0`): handlers run on worker threads; slow
-  handlers stop stalling the loop; hard `handlerTimeoutMs` enforcement.
-- **Fibers** (`Config.fibers`): handlers run as tasks of `context.io` ON
-  the loop thread. A fiber handler may block-style `req.readBody` — the fiber
-  suspends and the loop wakes it when body bytes arrive — so
-  `streamRequestBody` works WITHOUT a pool, while everything stays
-  single-threaded (no locks in handler code, no thread-safe-allocator
-  requirement). COOPERATIVE: a compute-bound handler stalls the whole
-  server exactly like inline mode (no preemption; `handlerTimeoutMs`
-  stays advisory). Setup:
-
-  ```sx
-  ev : io.Evented = .{ threadLimit = 0 };
-  ev.setup() catch { … };
-  push .{ io = *ev } {
-      cfg : http.Config = .{ …, streamRequestBody = true, fibers = true };
-      srv, e := http.Server.init(cfg, handler, ctx);
-      … srv.run(); srv.close();
-  }
-  ev.deinit();
-  ```
-
-  Each handler runs as a task of `context.io`, which runs `async` tasks on
-  the thread that starts them (`io.Evented` in `.pinned`, its default). The
-  loop of the server parks on its own descriptor while it waits, so the
-  handler tasks run. `run` and `close` run under the same `context.io`.
-  Fibers and a pool together are rejected (`HttpErr.Config`). A wait of a
-  handler through `context.io` (`io.operate`, `io.sleep`, a client call)
-  parks its task. `run` cancels the handler tasks that remain and
-  returns once each returned. `resp.stream` producers follow
-  the INLINE lifetime contract (the fiber's stack is gone when the producer is
-  pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
-  guard-paged stack** — keep large buffers on the heap or the per-request
-  arena, not in locals (an overflow faults loudly, it never corrupts).
-  There is no 503 shed in fiber mode: concurrency is bounded by
-  `maxConn` (one fiber per occupied slot).
-
-### Handler execution details: inline vs pool
-
-- **Inline** (`threadPoolCount == 0`, the default): the handler runs **on the
-  loop thread**, synchronously, during request dispatch. Fastest for quick
-  handlers (no hand-off), but a slow handler stalls every other connection, and
-  a hung handler hangs the whole server. There is **no hard handler timeout** in
-  inline mode — the loop can't preempt itself. Use inline only for handlers you
-  trust to return quickly.
-- **Pool** (`threadPoolCount = N > 0`): each parsed request is dispatched to a
-  worker thread. The loop keeps serving other connections while a handler runs;
-  a per-request `handlerTimeoutMs` is enforced (a worker that overruns loses
-  its connection — 504 to the client — while the server stays responsive). A
-  full backlog sheds with **503** (backpressure) rather than growing unbounded.
-  **Use pool mode for any handler that can be slow or is untrusted.**
-
-A worker is a C-ABI thread entry that fabricates its own `Context` with its own
-`GPA` (malloc-backed). So a handler in pool mode allocates through a per-worker
-allocator and **never shares allocator state across threads**.
+`run` and `close` run under the same `context.io`. A handler that went on as
+a fiber runs on a **guard-paged stack** of the `Io` — keep large buffers on
+the heap or the per-request arena, not in locals (an overflow faults loudly,
+it never corrupts). `run` cancels the handler tasks that remain and returns
+once each returned.
 
 ### Per-request lifetime — what is valid, what you may keep
 
@@ -112,39 +107,51 @@ allocator and **never shares allocator state across threads**.
   returns (or streamed — see below). After that the per-request scratch is
   reclaimed. Don't hand the framework a pointer into memory that dies before the
   response is sent.
-- In inline mode the handler runs under a **per-request arena**: everything it
-  allocates through the implicit context dies with the request. Response bytes
-  survive because serialization copies them into the server's allocator.
+- The handler runs under a **per-request arena**: everything it allocates
+  through the implicit context dies with the request. On a worker loop, a
+  plaintext response body of 4 KiB or more that the write buffer of the
+  connection cannot hold goes to the socket from its own memory, after the
+  head in the write buffer. A body in the request arena keeps the arena until
+  the send ends. Another body, a TLS body and a body that views the request
+  bytes are copied into the write buffer of the connection.
 
 ### Allocator and thread-safety rules
 
-- **The Server's constructing allocator must be thread-safe in pool mode**
-  (`GPA`/malloc — never an `Arena`). The pool worker hand-off and the
-  completion path touch it from multiple threads.
+- **The Server's constructing allocator must be thread-safe** where more
+  than one thread serves (`reusePort` shards, a task of each connection
+  under `io.Threaded`): `GPA`/malloc — never an `Arena`.
 - **`GPA` is thread-safe** (malloc/free). **`Arena`
   allocates from any thread** when its parent is thread-safe. Its `reset` and
   `deinit` are not thread-safe. **Every other context-flowing allocator is not
   thread-safe** — never share one across threads.
-- Connection read buffers live across ticks and are **reused** connection-to-
-  connection (a buffer pool); they're freed at `Server.close()`.
+- On a worker loop, a connection rents its read buffer and its write buffer
+  from a pool of its worker at the first read and the first response of a
+  request. It gives them back when it waits for its next request, so an idle
+  keep-alive connection holds neither. A buffer that grew past the pool size
+  stays with its connection. The pools are freed at `Server.close()`.
+- On io_uring, a plaintext request that one receive gives whole is parsed and
+  served from the buffer of the worker's buffer ring that the kernel filled:
+  no read buffer and no copy. Bytes left after the dispatch move to a read
+  buffer of the pool, and the ring buffer goes back to the kernel. A handler
+  that parks keeps the ring buffer's memory until it returns: a spare buffer
+  of the shard takes its place in the ring, so the ring keeps all its buffers.
+- On io_uring, a send of 8 KiB or more goes as a zero-copy send (SEND_ZC or
+  SENDMSG_ZC): the connection keeps the bytes until the kernel gives them
+  back. A connection whose zero-copy send the kernel copied (a send to a local
+  socket) or could not pin (the memlock limit of the process) sends with
+  copies from then on. A shard whose socket or kernel refused one (a Unix
+  socket, or SENDMSG_ZC before Linux 6.1) sends each response with copies.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected
   gzip/zlib codec state. Its memory does not grow with the representation.
 
-### Scaling across cores: the SO_REUSEPORT multi-loop pattern
+### Scaling across cores
 
-One event loop is one core. To use more, do NOT try to share a `Server`
-across threads — run **one complete `Server` per thread**, all bound to the
-same port with `Config.reusePort = true`:
-
-```sx
-// per worker thread:
-cfg : http.Config = .{ port = 8080, reusePort = true };
-srv, err := http.Server.init(cfg, handler, ctx);
-if err { /* a refused SO_REUSEPORT or bind is a hard Bind fault */ return; }
-srv.run();   // each instance owns its loop, slots, buffers, stats
-```
+Run the server under an `io.Evented` with one worker per core and set
+`Config.reusePort = true`: each worker binds its own `SO_REUSEPORT` listener of
+the port and serves a shard of its own (its slots, buffers, deadline wheel and
+counters). `stats()` sums the shards.
 
 - The **kernel** distributes incoming connections across the listeners —
   no shared accept lock, no cross-thread hand-off. On **linux** the
@@ -152,27 +159,20 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
   makes no distribution promise for TCP (it tends to favor recently-bound
   sockets) — fine for development, measure before relying on it in
   production there.
-- Each instance is fully independent: its own event loop, connection
-  slots, read/write buffers, Date cache, and `Stats`. Aggregate stats by
-  summing `stats()` across instances; `stop()`/`close()` each instance
-  from its own controller.
 - Sharing is **opt-in and all-or-nothing**: every listener on the port
   must set `reusePort`; a plain bind against a shared port still fails
   with `Bind` (no accidental sharing), and a refused `SO_REUSEPORT`
   setsockopt is a hard `Bind` fault, never a silent solo bind.
-- Handlers follow the same rules as always, per instance. If handlers
-  share app state ACROSS instances, that state needs its own
-  synchronization — the server gives you none across loops.
+- Handlers of different shards run at the same time. App state that they
+  share needs its own synchronization.
 
 ### Misuse cases to avoid
 
 - Returning a pointer into the `Request`/read-buffer from a handler and using it
   later — the buffer is reused by the next request.
-- Sharing an `Arena` (or any non-GPA allocator) across pool workers.
-- Running a slow/untrusted handler inline — use pool mode.
-- Assuming a hung pooled handler is reclaimed — it 504s the client but
-  permanently consumes its one worker (no thread cancellation). Size the pool
-  for your worst-case handler latency.
+- Sharing an `Arena` (or any non-GPA allocator) across the shards.
+- A handler that computes for long on a worker loop — it stalls the
+  connections of its worker. Split the work, or wait through `context.io`.
 
 ---
 
@@ -183,36 +183,24 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
   resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
   pulls one bounded piece at a time, backpressure-aware. See
   `library/modules/std/http/server_streaming.test.sx`.
-  - **Pool mode**: the producer is pumped **by the worker that ran the
-    handler**, inside the request's scope — `ctx` may reference `req.*` views
-    and per-request-arena allocations (they outlive every pull), and a slow
-    producer never stalls the loop. The worker is **pinned for the stream's
-    lifetime**, and that lifetime is controlled by the **client's read
-    pace**: a client that keeps draining slowly keeps refreshing the
-    stall-based delivery deadline and holds the worker for as long as it
-    reads (a client that stops reading entirely is evicted at the fixed
-    deadline). Size `threadPoolCount` for the number of concurrent
-    streamed responses you are willing to serve; N slow readers pin N
-    workers. A total-stream-duration bound is a possible future knob.
-  - **Inline mode**: the producer runs on the loop thread after the handler
-    returned — `ctx` must be caller-owned memory that outlives the response
-    (never `req.*` views or arena allocations), and a slow producer stalls
-    the loop (the inline contract).
+  The producer runs after the handler returned — `ctx` must be caller-owned
+  memory that outlives the response (never `req.*` views or arena
+  allocations).
 - **Request bodies (accumulated, the default)**: a `Content-Length` or
   `Transfer-Encoding: chunked` body is decoded into `Request.body`, bounded by
   `Config.maxBody` with early **413** rejection. See
   `library/modules/std/http/wire.test.sx`.
-- **Request-body streaming** (`Config.streamRequestBody`, **pool mode
-  only**): every body-carrying request is dispatched at HEADERS-COMPLETE with
+- **Request-body streaming** (`Config.streamRequestBody`): every
+  body-carrying request is dispatched at HEADERS-COMPLETE with
   `Request.body == ""`; the handler pulls the decoded body incrementally —
 
   ```sx
   n := req.readBody(@scratch[0], scratchCap);   // > 0 bytes; 0 end; -1 fault
   ```
 
-  `readBody` BLOCKS the pool worker until the loop thread feeds more bytes
-  through a bounded per-request channel (64 KB), so a body of any size streams
-  through bounded memory. It also works on accumulated requests (serves
+  `readBody` decodes the body from the read buffer of the connection, and a
+  read with no bytes parks the handler until bytes arrive, so a body of any
+  size streams through bounded memory. It also works on accumulated requests (serves
   `Request.body` through a cursor), so handler code can be mode-agnostic.
   Semantics to know:
   - **`maxBody` does not apply** to streamed requests — the reading handler
@@ -227,9 +215,6 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
   - The delivery deadline (`timeoutRequestMs`) becomes a **stall** bound,
     refreshed on every piece of body progress; `handlerTimeoutMs` starts
     once the body completes.
-  - Inline mode (`threadPoolCount == 0`) cannot stream (the reader would
-    block the loop thread that feeds it) — `Server.init` raises
-    `HttpErr.Config`.
 
   See `library/modules/std/http/server_streaming.test.sx`.
 
@@ -253,7 +238,7 @@ hWs :: (rc: *http.RouteCtx) {
 ```
 
 - Once the 101 is written the connection leaves the server and runs on a
-  thread of its own: it holds no pool worker, and no handler, request or
+  thread of its own: it holds no worker, and no handler, request or
   keep-alive deadline applies to it. `Server.stop` and `close` leave it
   alone, and a wss connection's TLS session keeps borrowing `Config.tls`:
   the acceptor outlives every upgraded connection until its `onClose`
@@ -424,24 +409,29 @@ See `library/modules/std/http/client.test.sx` and
 
 ## HTTP/2
 
-With `Config.fibers` set, `http.Server` serves HTTP/2 (RFC 9113) on a
-connection that agrees on `h2` through ALPN, or that opens with the cleartext
+`http.Server` serves HTTP/2 (RFC 9113) on a connection that agrees on `h2` through ALPN, or that opens with the cleartext
 preface of HTTP/2 (prior knowledge). Every other connection is HTTP/1.x.
 Over TLS, offer both protocols:
 
 ```sx
 ts.setAlpn(.["h2", "http/1.1"]);
-cfg : http.Config = .{ …, tls = *ts, fibers = true, streamRequestBody = true };
+cfg : http.Config = .{ …, tls = *ts, streamRequestBody = true };
 ```
 
-An HTTP/2 connection leaves the loop's own read and write watches. A task of
-its own is the one writer of the connection: it reads and writes the socket
-through `context.io`, encodes HPACK and keeps the flow control. The handler
-of each stream runs as a task of its own, on the thread of the connection. A
-handler that returns hands its response to the task of the connection, which
-writes the responses of the handlers that returned in one batch. The frames,
-HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
-`(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
+On a worker loop, the loop drives an HTTP/2 connection on the read and write
+watches of its slot. One fiber at a time reads and writes the socket, encodes
+HPACK and keeps the flow control. A stream whose request ended in the frames
+of a read runs its handler inline on the reactor fiber, and its response
+leaves in the same write as the other frames of that read. A handler that
+parks goes on off the reactor fiber, and the loop goes on with the other
+streams. A stream whose body still comes runs its handler as a task on the
+worker of the connection. Without a worker loop, a task of the connection
+does this work through `context.io`, and the handler of each stream runs as
+a task of its own. A handler that returns off the fiber that drives the
+connection hands its response to that fiber, which writes the responses of
+the handlers that returned in one batch. The frames, HPACK and flow control
+are those of the client in `std/http/h2.sx`. The handler is the same
+handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
 
@@ -449,7 +439,7 @@ A handler reads the body in parts and writes the response in parts while it
 runs:
 
 ```sx
-handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+handler :: (req: *http.Request, resp: *http.Response) {
     buf : [8192]u8 = ---;
     while true {
         n := req.read(buf[..]) catch { return; };   // parks until bytes come
@@ -500,9 +490,9 @@ that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,
-with GOAWAY, after `h2IdleTimeoutMs` (default 300000; 0 keeps it). A
+with GOAWAY, after `h2IdleTimeoutMs` (default 300000; null keeps it). A
 connection whose queued frames make no progress for `h2WriteTimeoutMs`
-(default 30000) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
+(default 30000; null waits without a bound) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
 which ends once its last stream ends, within `shutdownTimeoutMs`.
 
 `tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
@@ -532,8 +522,8 @@ duplicate entries, qvalues, and an explicit identity refusal are handled
 independently. A policy or size-floor exit may use identity only when identity
 is acceptable; otherwise the response is 406. Streams are encoded
 incrementally because their final size is not known when the head is sent.
-Inline, pool, and fiber modes retain bounded codec state and yield between
-cooperative encoder steps.
+Each tier retains bounded codec state and yields between cooperative encoder
+steps.
 
 Eligible responses carry `Vary: Accept-Encoding` even when this request chose
 identity. A handler-provided `Content-Encoding` stack is preserved byte for
@@ -687,7 +677,7 @@ main :: () -> i32 {
     };
     cfg : http.Config = .{ port = 443 };
     cfg.tls = xx @server;                       // null (the default) = plaintext
-    srv, e := http.Server.init(cfg, handler, 0);
+    srv, e := http.Server.init(cfg, handler);
     if e { return 1; }
     srv.run();
     server.deinit();
@@ -842,10 +832,10 @@ ENTRYPOINT ["/sx-app"]
 
 ### Observability
 
-Install `Config.onEvent` to log faults (it's called from the loop thread with
-the event kind + slot + a status/detail; no format is forced) and poll
-`Server.stats()` for counters — accepted/closed/active connections, requests
-served, 4xx/5xx, timeouts, 503 sheds, bytes in/out, pool queue depth. Watch the
+Install `Config.onEvent` to log faults (it's called on the worker or the task
+of the connection with the event kind + slot + a status/detail; no format is
+forced) and poll `Server.stats()` for counters — accepted/closed/active
+connections, requests served, 4xx/5xx, timeouts, 503 sheds, bytes in/out. Watch the
 rejected/timeout/5xx counters for abuse or saturation.
 
 ### Tuning knobs (`Config`)
@@ -857,12 +847,22 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `maxHeaders`, `maxHeaderLine` | header-count / line-size caps (→ 431) |
 | `timeoutRequestMs`, `timeoutKeepaliveMs` | slow-client eviction |
 | `requestCount` | requests per connection, then close |
-| `threadPoolCount`, `threadPoolBacklog` | pool size / queue (full → 503) |
-| `handlerTimeoutMs` | per-request deadline (hard in pool mode) |
+| `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
 | `shutdownTimeoutMs` | graceful-drain bound |
 | `onEvent`, `onEventCtx` | observability hook |
 | `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
-| `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts (needs `fibers`) |
+| `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |
+
+`maxConn`, `maxBody`, `requestCount`, `timeoutRequestMs`,
+`timeoutKeepaliveMs`, `handlerTimeoutMs`, `h2IdleTimeoutMs` and
+`h2WriteTimeoutMs` are `?i64`. Null gives no limit. `maxConn`, `maxBody` and
+`requestCount` default to null, and the timeouts to 5000
+(`timeoutRequestMs`, `timeoutKeepaliveMs`), 30000 (`handlerTimeoutMs`,
+`h2WriteTimeoutMs`) and 300000 (`h2IdleTimeoutMs`). `init` raises
+`HttpErr.Config` for a value below 1, and takes a timeout above 2^40 ms
+(about 34 years) as 2^40 ms. With no `maxConn`, a shard makes slots
+as connections come, up to 2147483647, and a connection that gets no memory
+for its slot is closed.
 
 ---
 
@@ -873,17 +873,19 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Supported (stable API):**
 
-- `Server.init` / `run` / `tick` / `stop` / `close`; `Config`; the
-  `(*Request, *Response, usize)` handler convention.
+- `Server.init` / `run` / `stop` / `close`; `Config`; `http.Handler`
+  (`Closure(*Request, *Response) -> void`).
 - HTTP/1.1 request parsing with the hardening guards (smuggling, overflow,
-  resource caps), keep-alive + pipelining, inline and pooled handlers.
+  resource caps), keep-alive + pipelining, handlers on a worker loop and on a
+  task of each connection.
 - Response: fixed body (`Content-Length`) and chunked streaming
   (`resp.stream`); bounded negotiated gzip/deflate; the `setStatus` /
   `setContentType` / `addHeader` / `disableCompression` helpers.
 - Request bodies: `Content-Length` and inbound chunked decode, bounded by
   `maxBody`.
 - Graceful shutdown (`stop`), the `Stats` counters + `onEvent` hook, and the
-  per-request handler timeout (hard in pool mode).
+  per-request handler timeout (hard for a handler that parked on a worker
+  loop).
 - `http.Router`: method+path routing, path params, query/urlencoded-form
   parsing, JSON request/response helpers (over `std/json`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
@@ -938,8 +940,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Not covered:**
 
-- **Inline handler timeout** — cooperative only; no hard preemption (use pool
-  mode).
+- **Timeout of a handler that does not park** — cooperative only; no hard
+  preemption.
 - **multipart/form-data** — out of scope in `http.Router` (urlencoded only).
 - **Long-running fuzz / load / stress harnesses** — a bounded fuzz *smoke* runs
   in the corpus; exhaustive fuzzing and load testing belong in CI (see

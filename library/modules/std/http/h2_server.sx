@@ -1,14 +1,19 @@
 // HTTP/2 (RFC 9113) for http.Server: an H2ServerConn serves one connection
-// that agreed on HTTP/2. Its own task is the one writer of the connection:
-// it reads and writes the socket, encodes HPACK and keeps the flow control.
-// It runs the handler of each stream as the task of a group of the stream,
-// through `context.io`. A handler that returns puts its stream on a
-// lock-free list of the connection and wakes its task, which writes the
-// responses of the list in one batch. A handler that reads its body or
-// writes its body while it runs hands the bytes over through a wait-free
-// ring of its stream, and puts its stream on a lock-free list of the
-// connection for the task to see. A RST_STREAM from the peer cancels the
-// group of the stream.
+// that agreed on HTTP/2. One fiber at a time drives it: its own task in
+// `serve`, or the loop of a worker of the server in `react` (Tier 1). That
+// fiber reads and writes the socket, encodes HPACK and keeps the flow
+// control. Under `serve` the handler of each stream runs as the task of a
+// group of the stream, through `context.io`, on the worker of the
+// connection where that is a worker of a `.pinned` core. Under `react` a
+// stream whose request ended runs its handler inline on the reactor fiber,
+// and a handler that parks goes on off the reactor. Another stream runs its
+// handler as a task of the worker. A handler that returns off the fiber that
+// drives the connection puts its stream on a lock-free list of the
+// connection and wakes that fiber, which writes the responses of the list in
+// one batch. A handler that reads its body or writes its body while it
+// runs hands the bytes over through a wait-free ring of its stream, and
+// puts its stream on a lock-free list of the connection for that fiber to
+// see. A RST_STREAM from the peer cancels the handler of the stream.
 // The frames, HPACK and flow control are those of h2.sx.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
@@ -22,24 +27,30 @@
 @import "modules/std/http/types.sx";
 @import "modules/std/http/tls.sx";
 @import "modules/std/http/h2.sx";
+private evm :: @import "modules/std/evented.sx";
+private hw :: @import "modules/std/http/h2_wake.sx";
 
 // What http.Server gives an HTTP/2 connection.
 H2ServeOpts :: struct {
-    handler: (*Request, *Response, usize) -> void;
-    appCtx: usize;
+    handler: Closure(*Request, *Response) -> void;
     // The streams that can be open at one time, which SETTINGS announces.
     maxStreams: i64;
-    // A connection with no open stream ends after this much time. 0 keeps it.
-    idleTimeoutMs: i64;
+    // A connection with no open stream ends after this much time. Null keeps
+    // it open.
+    idleTimeoutMs: ?i64;
     // A connection whose queued frames make no progress for this much time
-    // ends.
-    writeTimeoutMs: i64;
+    // ends. Null waits without a bound.
+    writeTimeoutMs: ?i64;
     // Send a PING after this many milliseconds with no inbound traffic. Null
     // disables keepalive PINGs.
     keepaliveIntervalMs: ?i64 = null;
     // Close the connection when a keepalive PING gets no ACK within this
     // many milliseconds.
     keepaliveTimeoutMs: i64 = 20000;
+    // Tier 1: a handler that runs off the reactor for longer gets a cancel,
+    // and its stream a 504 or, after its head, RST_STREAM CANCEL. Null
+    // gives it no limit.
+    handlerTimeoutMs: ?i64 = null;
     // The handler reads the body in parts. Otherwise the server reads the
     // whole body, to `maxBody` bytes, before the handler runs.
     streamBody: bool;
@@ -47,12 +58,27 @@ H2ServeOpts :: struct {
     // The largest header block a request can have.
     maxHeaderBlock: i64;
     serverName: string;
-    // Called on the connection's fiber when the connection ends by itself.
+    // Called on the fiber that drives the connection when the connection
+    // ends by itself.
     // The fd is the server's to close then.
     ended: (ctx: usize, slot: i64, gen: i64) -> void;
     endedCtx: usize;
     slot: i64;
     gen: i64;
+    // Tier 1: the loop of a worker of an `http.Server` drives the
+    // connection through `react`, and `kick` gives it the connection again.
+    // The handlers that run off the reactor fiber are tasks of `tasks` on
+    // `worker` of `core`, or detached inline handlers. `live` counts them for
+    // each connection of the loop, which wakes `liveWord` at 0. Without
+    // `kick`, `serve` runs the connection on its own task and waits through
+    // an `H2Wake`.
+    kick: ?((usize, *H2ServerConn) -> void) = null;
+    kickCtx: usize = 0;
+    tasks: *io.Group = null;
+    core: *evm.evented.Core = null;
+    worker: i64 = 0;
+    live: *i64 = null;
+    liveWord: *u32 = null;
 }
 
 // Queued bytes above which the connection queues no more DATA until the
@@ -79,6 +105,10 @@ private H2S_ARENA_KEEP :: 16384;
 private H2S_BUF_KEEP :: 65536;
 // The size of the first segment of a ring: a power of two.
 private H2S_RING_FIRST :: 512;
+
+// Tier 1: the reads of one turn of a connection. A connection whose socket
+// can hold more after them goes on in a later turn of the loop.
+private H2S_TURN_READS :: 8;
 
 // The head of a response that a handler gave with its first bytes: views of
 // its Response, which stay valid until the stream ends.
@@ -353,6 +383,16 @@ H2ServerStream :: struct {
     // The fields that the start and the end of the stream use.
     // The handler is the one task of the group.
     group: io.Group = .{};
+    // Tier 1: the fiber of a handler that runs off the reactor fiber, until
+    // it returns.
+    fiber: ?*evm.evented.Fiber = null;
+    // Tier 1: the time of `handlerTimeoutMs` on the clock of `time.monoNs`,
+    // from the start of a handler off the reactor until it returned.
+    handlerDeadline: ?i64 = null;
+    // Tier 1: a reset took the stream out of the open streams while its
+    // handler runs. `takeWork` gives it back to `spare` once the handler
+    // posted it.
+    gone: bool = false;
     // Backing bytes for `method`, `path` and `authority`.
     meta: List(u8);
     // Decoded regular request headers.
@@ -393,8 +433,24 @@ H2ServerConn :: struct {
     // The streams whose handler gave bytes or read bytes, newest first.
     attention: atomic.Atomic(?*H2ServerStream) = .{ value = null };
     // The connection's: the streams whose handler starts after the frames
-    // of the last read.
+    // of the last read. Tier 1 started those before `toStartAt`.
     toStart: List(*H2ServerStream);
+    toStartAt: i64 = 0;
+    // Tier 1: the streams that a reset took out of the open streams and
+    // that `takeWork` did not give back yet.
+    goneLive: i64 = 0;
+    // Tier 1: the handlers of the connection that run off the reactor.
+    // Only they put streams on `attention` and `done`.
+    offReactor: i64 = 0;
+    // Tier 1: at or before the earliest `handlerDeadline` of the open
+    // streams.
+    handlerDue: ?i64 = null;
+    // Tier 1: the socket can hold bytes that no read took.
+    readMore: bool = false;
+    // Tier 1: the kick list of the loop, and 1 while the connection is on
+    // it.
+    kickNext: ?*H2ServerConn = null;
+    kickQueued: atomic.Atomic(u32) = .{ value = 0 };
     // The streams whose output waits for a window or for room in `out`.
     blockedStreams: List(*H2ServerStream);
     pumping: List(*H2ServerStream);
@@ -409,15 +465,23 @@ H2ServerConn :: struct {
     prefaceSeen: bool = false;
     // The task of the connection waits on it for a wake.
     wakeWord: u32 = 0;
-    // 1 while the task waits for a wake. A handler that gives it work wakes
-    // it only then: else the task sees `attention` and `done` before it
-    // waits.
+    // The wait of `serve` where the connection is not on a worker loop. Its
+    // pipe opens in `open`, before another task can see the connection.
+    waker: hw.H2Wake = .{};
+    // 1 while the task waits for a wake, or between turns of the loop. A
+    // handler that gives it work kicks the connection only then: else the
+    // connection sees `attention` and `done` before it waits.
     waiting: atomic.Atomic(u32) = .{ value = 0 };
-    // The server and the connection's task each hold one. The last that
-    // lets go frees the connection.
+    // The server and the connection's task, or the loop that drives it,
+    // each hold one. On Tier 1 a kick and each handler off the reactor hold
+    // one more. The last that lets go frees the connection.
     refs: atomic.Atomic(u32) = .{ value = 2 };
     // The last write waits for the socket to take bytes.
     writeBlocked: bool = false;
+    // The TLS session needs the socket to take bytes before a read goes on.
+    tlsRdWantWrite: bool = false;
+    // The TLS session needs bytes from the socket before a write goes on.
+    tlsWrWantRead: bool = false;
     // The server closed the slot: the task closes the fd and ends.
     stopping: atomic.Atomic(bool);
     // The server stops: GOAWAY goes out, and the connection ends once its
@@ -427,7 +491,10 @@ H2ServerConn :: struct {
     // The connection ended: no read or write goes to the socket.
     dead: atomic.Atomic(bool);
     lastActiveNs: i64 = 0;
+    // The last write that took bytes, or the first write of `out` after
+    // `out` was empty.
     lastWriteNs: i64 = 0;
+    outIdle: bool = true;
     pingDeadlineNs: ?i64 = null;
     pingSeq: u64 = 0;
     pingPayload: [8]u8 = .[0, 0, 0, 0, 0, 0, 0, 0];
@@ -457,6 +524,7 @@ H2ServerConn :: struct {
         };
         h.inbuf.ensureCapacity(H2S_READ + initial.len);
         h2Put(*h.inbuf, initial);
+        if opts.kick == null { h.waker.open(); }
         h
     }
 
@@ -478,14 +546,31 @@ H2ServerConn :: struct {
     // Lets go of the connection, and frees it where it is the last hold.
     release :: (self: *H2ServerConn) {
         if self.refs.fetchSub(1, .acqRel) != 1 { return; }
+        self.waker.close();
         a := self.a;
         mem.free(a, self.table);
         a.deallocBytes(self);
     }
 
-    // Wakes the connection's task to see the work of a handler.
+    // Wakes the connection's task, or gives the connection to its loop, to
+    // see the work of a handler.
     kick :: (self: *H2ServerConn) {
+        if k := self.opts.kick {
+            k(self.opts.kickCtx, self);
+            return;
+        }
         io.wakeWord(*self.wakeWord);
+        self.waker.wake();
+    }
+
+    // Tier 1: the server closes the slot of the connection. The connection
+    // ends at once, and the server keeps the descriptor.
+    shut :: (self: *H2ServerConn) {
+        if !self.dead.load(.relaxed) {
+            self.stopping.store(true, .release);
+            self.end();
+        }
+        self.release();
     }
 
     // Wakes the task where it waits. The `.seqCst` pair with `serve`: either
@@ -496,19 +581,270 @@ H2ServerConn :: struct {
 
     pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
 
-    // The body of the connection's task.
-    serve :: (self: *H2ServerConn) {
+    // Tier 1: the start of the connection on the reactor of its worker.
+    begin :: (self: *H2ServerConn) {
+        self.queueSettings();
+        self.lastActiveNs = time.monoNs();
+        self.lastWriteNs = self.lastActiveNs;
+        self.readMore = true;
+    }
+
+    // Tier 1: one turn of the connection on the reactor fiber of its worker.
+    // It reads where `readable` or where the socket can hold more, takes the
+    // frames, starts the handlers, takes their work and writes. False where
+    // the connection ended, or where a handler parked: the calling fiber is
+    // then off the reactor and touches the connection no more.
+    react :: (self: *H2ServerConn, readable: bool) -> bool {
+        self.waiting.store(0, .relaxed);
+        if readable { self.readMore = true; }
+        reads := 0;
+        while true {
+            if self.stopping.load(.acquire) {
+                self.end();
+                return false;
+            }
+            if self.readMore and reads < H2S_TURN_READS and self.inbuf.len - self.inAt < H2S_IN_MAX {
+                got := self.read() ?? {
+                    self.end();
+                    return false;
+                };
+                self.readMore = got;
+                reads += 1;
+            }
+            self.process() catch {
+                if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
+                self.goaway(self.errorCode);
+                self.write();
+                self.end();
+                return false;
+            };
+            if !self.dispatch() { return false; }
+            self.takeWork();
+            if self.draining.load(.acquire) and !self.goawaySent { self.goaway(H2_NO_ERROR); }
+            if !self.write() {
+                self.end();
+                return false;
+            }
+            if self.goawaySent and self.streams.len == 0 and self.pending() == 0 {
+                self.end();
+                return false;
+            }
+            if self.readMore and reads < H2S_TURN_READS and self.inbuf.len - self.inAt < H2S_IN_MAX { continue; }
+            if self.offReactor == 0 and self.attention.load(.relaxed) == null and self.done.load(.relaxed) == null { break; }
+            // A handler that gives work after the load below kicks the
+            // connection. The `.seqCst` pair with `rouse`.
+            self.waiting.store(1, .seqCst);
+            if self.attention.load(.seqCst) == null and self.done.load(.seqCst) == null { break; }
+            self.waiting.store(0, .relaxed);
+        }
+        true
+    }
+
+    // Tier 1: starts the handler of each stream of `toStart`. A stream
+    // whose request ended runs its handler inline on the reactor fiber, and
+    // its response leaves in the write of the turn. Another stream runs its handler
+    // as a task on the worker, and so does each stream where the calling
+    // fiber is not the reactor fiber. False where a handler parked: the
+    // calling fiber is then off the reactor.
+    dispatch :: (self: *H2ServerConn) -> bool {
+        w := evm.evented.currentWorker();
+        onReactor := w.reactorFiber != null and w.current == w.reactorFiber;
+        while self.toStartAt < self.toStart.len {
+            s := self.toStart.items[self.toStartAt];
+            self.toStartAt += 1;
+            s.started = true;
+            if onReactor and s.recvEnded.load(.relaxed) {
+                if self.opts.streamBody { s.complete = true; }
+                il : H2Inline = .{ conn = self, s = s };
+                w.inlineDetachFn = h2OnInlineDetach;
+                w.inlineDetachCtx = *il;
+                h2Handle(s);
+                if il.detached {
+                    self.offReactorDone(s);
+                    return false;
+                }
+                w.inlineDetachFn = null;
+                w.inlineDetachCtx = null;
+                // A stream on `attention` waits for `takeWork` of the turn,
+                // which takes that work first.
+                if s.attnQueued.load(.relaxed) == 0 {
+                    self.respond(s);
+                } else {
+                    self.post(s);
+                }
+                continue;
+            }
+            _ = self.refs.fetchAdd(1, .relaxed);
+            self.opts.live.* += 1;
+            self.offReactor += 1;
+            self.timeHandler(s);
+            refused := false;
+            push .{ allocator = self.a } {
+                self.opts.tasks.concurrentOnWorker(self.opts.core, self.opts.worker, ||_{ s } { h2RunTask(s); }) catch { refused = true; };
+            }
+            if refused {
+                self.opts.live.* -= 1;
+                self.offReactor -= 1;
+                _ = self.refs.fetchSub(1, .relaxed);
+                s.started = false;
+                self.resetStream(s.id, H2_REFUSED_STREAM);
+                s.reset = true;
+                self.finish(s);
+            }
+        }
+        self.toStart.clear();
+        self.toStartAt = 0;
+        true
+    }
+
+    // Tier 1: the handler of `s` returned off the reactor fiber, on the
+    // worker of the connection.
+    offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
+        s.fiber = null;
+        s.handlerDeadline = null;
+        self.offReactor -= 1;
+        if self.dead.load(.acquire) {
+            freeStream(s);
+        } else {
+            self.post(s);
+        }
+        live := self.opts.live;
+        live.* -= 1;
+        if live.* == 0 { io.wakeWord(self.opts.liveWord); }
+        self.release();
+    }
+
+    // Tier 1: the next deadline of the connection on the clock of
+    // `time.monoNs`: of a write that makes no progress, of an idle
+    // connection, or of a keepalive PING.
+    nextDeadline :: (self: *H2ServerConn) -> ?i64 {
+        at : ?i64 = null;
+        if self.pending() > 0 and self.opts.writeTimeoutMs != null {
+            at = self.lastWriteNs + self.opts.writeTimeoutMs?! * 1000000;
+        } else if self.streams.len == 0 and self.opts.idleTimeoutMs != null {
+            at = self.lastActiveNs + self.opts.idleTimeoutMs?! * 1000000;
+        }
+        if kaInterval := self.opts.keepaliveIntervalMs {
+            if kaInterval > 0 { at = h2Earliest(at, self.pingDeadlineNs ?? self.lastActiveNs + kaInterval * 1000000); }
+        }
+        h2Earliest(at, self.handlerDue)
+    }
+
+    // Tier 1: the handler of `s` starts off the reactor, or parked inline.
+    timeHandler :: (self: *H2ServerConn, s: *H2ServerStream) {
+        ms := self.opts.handlerTimeoutMs ?? { return; };
+        at := time.monoNs() + ms * 1000000;
+        s.handlerDeadline = at;
+        self.handlerDue = h2Earliest(self.handlerDue, at);
+    }
+
+    // Tier 1: each handler past its `handlerDeadline` gets a cancel, and its
+    // stream leaves the open streams. The stream gets a 504 where no head
+    // went out, else RST_STREAM CANCEL. The handler owns `resp` and the
+    // arena of the stream until it returns: neither is read here.
+    expireHandlers :: (self: *H2ServerConn, now: i64) {
+        self.handlerDue = null;
+        i := 0;
+        while i < self.streams.len {
+            s := self.streams.items[i];
+            i += 1;
+            at := s.handlerDeadline ?? { continue; };
+            if now < at {
+                self.handlerDue = h2Earliest(self.handlerDue, at);
+                continue;
+            }
+            s.handlerDeadline = null;
+            if !s.headSent and !s.headGiven.load(.acquire) {
+                self.sendHead(s, 504, "", .[], "", 0, true);
+                if !s.recvEnded.load(.relaxed) {
+                    self.resetStream(s.id, H2_NO_ERROR);
+                    s.reset = true;
+                }
+            } else {
+                self.resetStream(s.id, H2_CANCEL);
+                s.reset = true;
+            }
+            self.cancel(s);
+            self.lastActiveNs = now;
+            // `cancel` moved the last open stream to the place of `s`.
+            i -= 1;
+        }
+    }
+
+    // Tier 1: the deadlines of the connection at `now`. False where one of
+    // them ended the connection.
+    timer :: (self: *H2ServerConn, now: i64) -> bool {
+        if due := self.handlerDue {
+            if now >= due {
+                self.expireHandlers(now);
+                if !self.write() {
+                    self.end();
+                    return false;
+                }
+                if self.goawaySent and self.streams.len == 0 and self.pending() == 0 {
+                    self.end();
+                    return false;
+                }
+            }
+        }
+        if self.pending() > 0 and self.opts.writeTimeoutMs != null {
+            if now >= self.lastWriteNs + self.opts.writeTimeoutMs?! * 1000000 {
+                self.end();
+                return false;
+            }
+        } else if self.streams.len == 0 and self.opts.idleTimeoutMs != null {
+            if now >= self.lastActiveNs + self.opts.idleTimeoutMs?! * 1000000 {
+                self.goaway(H2_NO_ERROR);
+                self.write();
+                self.end();
+                return false;
+            }
+        }
+        if kaInterval := self.opts.keepaliveIntervalMs {
+            if kaInterval > 0 {
+                if pd := self.pingDeadlineNs {
+                    if now >= pd {
+                        self.goaway(H2_NO_ERROR);
+                        self.write();
+                        self.end();
+                        return false;
+                    }
+                } else if now >= self.lastActiveNs + kaInterval * 1000000 {
+                    self.sendKeepalivePing(now);
+                    if !self.write() {
+                        self.end();
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    queueSettings :: (self: *H2ServerConn) {
         settings : [12]u8 = ---;
         put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
         put32(settings[..], 2, self.opts.maxStreams);
         put16(settings[..], 6, H2_SETTINGS_INITIAL_WINDOW_SIZE);
         put32(settings[..], 8, H2_DEFAULT_WINDOW);
         self.queueFrame(H2_SETTINGS, 0, 0, settings[..]);
+    }
+
+    // The body of the connection's task.
+    serve :: (self: *H2ServerConn) {
+        if self.waker.rd < 0 {
+            self.end();
+            return;
+        }
+        self.queueSettings();
         self.lastActiveNs = time.monoNs();
         self.lastWriteNs = self.lastActiveNs;
         // The bytes after those the server read can wait in the TLS session.
         moreToRead := true;
         wokenRun := 0;
+        // On a worker of a `.pinned` core the handlers run on that worker.
+        core := evm.evented.activeCore();
+        worker := evm.evented.currentWorkerIndex();
         while !self.stopping.load(.acquire) {
             self.process() catch {
                 if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
@@ -523,12 +859,18 @@ H2ServerConn :: struct {
             // for bytes or for room. A stream that gets no task is refused.
             for s in self.toStart.items {
                 if self.opts.streamBody and s.recvEnded.load(.relaxed) { s.complete = true; }
-                s.group.concurrent(||_{ s } { h2RunStream(s); }) catch {
+                refused := false;
+                if pc := core {
+                    s.group.concurrentOnWorker(pc, worker?!, ||_{ s } { h2RunStream(s); }) catch { refused = true; };
+                } else {
+                    s.group.concurrent(||_{ s } { h2RunStream(s); }) catch { refused = true; };
+                }
+                if refused {
                     self.resetStream(s.id, H2_REFUSED_STREAM);
                     s.reset = true;
                     self.finish(s);
                     continue;
-                };
+                }
                 s.started = true;
             }
             self.toStart.clear();
@@ -541,14 +883,15 @@ H2ServerConn :: struct {
             if self.goawaySent and self.streams.len == 0 and self.pending() == 0 { break; }
             // Input that waits to be taken bounds what the next read takes.
             room := self.inbuf.len - self.inAt < H2S_IN_MAX;
-            wants : FdWants = .{ read = room, write = self.writeBlocked };
+            wantRead := room or self.tlsWrWantRead;
+            wantWrite := self.writeBlocked or self.tlsRdWantWrite;
             writeDeadline : ?i64 = null;
             idleDeadline : ?i64 = null;
             kaDeadline : ?i64 = null;
-            if self.pending() > 0 and self.opts.writeTimeoutMs > 0 {
-                writeDeadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
-            } else if self.streams.len == 0 and self.opts.idleTimeoutMs > 0 {
-                idleDeadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
+            if self.pending() > 0 and self.opts.writeTimeoutMs != null {
+                writeDeadline = self.lastWriteNs + self.opts.writeTimeoutMs?! * 1000000;
+            } else if self.streams.len == 0 and self.opts.idleTimeoutMs != null {
+                idleDeadline = self.lastActiveNs + self.opts.idleTimeoutMs?! * 1000000;
             }
             if kaInterval := self.opts.keepaliveIntervalMs {
                 if kaInterval > 0 {
@@ -565,7 +908,8 @@ H2ServerConn :: struct {
                         if now >= nextPing {
                             self.sendKeepalivePing(now);
                             if !self.write() { break; }
-                            wants.write = self.writeBlocked;
+                            wantRead = room or self.tlsWrWantRead;
+                            wantWrite = self.writeBlocked or self.tlsRdWantWrite;
                             kaDeadline = self.pingDeadlineNs;
                         } else {
                             kaDeadline = nextPing;
@@ -590,7 +934,7 @@ H2ServerConn :: struct {
                     continue;
                 }
                 waited := true;
-                r := io.awaitReadyOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch {
+                r := self.waker.wait(self.fd, wantRead, wantWrite, *self.wakeWord, seen, deadline) catch {
                     waited = false;
                     .timedOut
                 };
@@ -650,16 +994,32 @@ H2ServerConn :: struct {
         self.inbuf.ensureCapacity(self.inbuf.len + H2S_READ);
         dst := *self.inbuf.items.ptr[self.inbuf.len];
         if tls := self.tls {
-            got, step := tls.read(dst, H2S_READ);
-            if step == TlsStep.WantRead { return false; }
-            if step == TlsStep.WantWrite {
-                self.writeBlocked = true;
-                return false;
+            // Records until the session holds no more bytes: a burst of
+            // small records takes one read of the turn.
+            total := 0;
+            more := true;
+            while total < H2S_READ {
+                got, step := tls.read(*dst[total], H2S_READ - total);
+                self.tlsRdWantWrite = step == TlsStep.WantWrite;
+                if step == TlsStep.WantRead or step == TlsStep.WantWrite {
+                    more = false;
+                    break;
+                }
+                if step != TlsStep.Done {
+                    // The next read gives the end again, after these bytes.
+                    if total > 0 { break; }
+                    return null;
+                }
+                if got == 0 {
+                    more = false;
+                    break;
+                }
+                total += got;
             }
-            if step != TlsStep.Done { return null; }
-            self.inbuf.items.len += got;
+            if total == 0 { return more; }
+            self.inbuf.items.len += total;
             self.lastActiveNs = time.monoNs();
-            return true;
+            return more;
         }
         n, e := socket.readNb(self.fd, dst, H2S_READ);
         if e == .WouldBlock { return false; }
@@ -675,7 +1035,7 @@ H2ServerConn :: struct {
     write :: (self: *H2ServerConn) -> bool {
         while true {
             if !self.flush() { return false; }
-            if self.writeBlocked or self.blockedStreams.len == 0 or self.pending() >= H2S_OUT_HIGH { break; }
+            if self.writeBlocked or self.tlsWrWantRead or self.blockedStreams.len == 0 or self.pending() >= H2S_OUT_HIGH { break; }
             before := self.pending();
             self.pumpBlocked();
             if self.pending() == before { break; }
@@ -685,8 +1045,10 @@ H2ServerConn :: struct {
 
     flush :: (self: *H2ServerConn) -> bool {
         self.writeBlocked = false;
+        self.tlsWrWantRead = false;
         if self.dead.load(.relaxed) { return false; }
         wrote := false;
+        fresh := self.outIdle and self.pending() > 0;
         while self.pending() > 0 {
             len := self.tlsPending ?? self.pending();
             src := *self.out.items.ptr[self.outAt];
@@ -696,6 +1058,7 @@ H2ServerConn :: struct {
                 if step == TlsStep.WantWrite or step == TlsStep.WantRead {
                     self.tlsPending = len;
                     self.writeBlocked = step == TlsStep.WantWrite;
+                    self.tlsWrWantRead = step == TlsStep.WantRead;
                     break;
                 }
                 if step != TlsStep.Done { return false; }
@@ -722,7 +1085,8 @@ H2ServerConn :: struct {
             self.out.items.len = rest;
             self.outAt = 0;
         }
-        if wrote { self.lastWriteNs = time.monoNs(); }
+        if wrote or fresh { self.lastWriteNs = time.monoNs(); }
+        self.outIdle = self.pending() == 0;
         true
     }
 
@@ -893,6 +1257,12 @@ H2ServerConn :: struct {
             self.resetStream(id, H2_REFUSED_STREAM);
             return;
         }
+        // A reset stream counts here until its handler returned: a peer
+        // that resets each stream it opens starts no handlers without bound.
+        if self.streams.len + self.goneLive >= self.opts.maxStreams * 2 {
+            self.resetStream(id, H2_ENHANCE_YOUR_CALM);
+            return;
+        }
         s := self.takeStream(id, end);
         valid := true;
         regular := false;
@@ -975,6 +1345,9 @@ H2ServerConn :: struct {
         s.started = false;
         s.complete = false;
         s.group = .{};
+        s.fiber = null;
+        s.handlerDeadline = null;
+        s.gone = false;
         s.doneNext = null;
         s.method = "";
         s.path = "";
@@ -1031,6 +1404,10 @@ H2ServerConn :: struct {
         } else {
             s.meta.clear();
         }
+        if self.spare.len >= self.opts.maxStreams {
+            freeStream(s);
+            return;
+        }
         self.spare.append(s);
     }
 
@@ -1066,7 +1443,7 @@ H2ServerConn :: struct {
             }
             j = (j + 1) & mask;
         }
-        if s.blocked { dropFrom(*self.blockedStreams, s); }
+        if s.blocked { dropFrom(*self.blockedStreams, 0, s); }
         s.blocked = false;
     }
 
@@ -1149,8 +1526,19 @@ H2ServerConn :: struct {
             return;
         }
         if !s.started {
-            dropFrom(*self.toStart, s);
+            dropFrom(*self.toStart, self.toStartAt, s);
             self.finish(s);
+            return;
+        }
+        // Tier 1: the handler runs off the reactor, or it returned and its
+        // stream waits on `done`. The stream leaves the open streams at
+        // once, the cancel ends the waits of its handler, and `takeWork`
+        // gives the stream back once the handler posted it.
+        if self.opts.kick != null {
+            self.unlink(s);
+            s.gone = true;
+            self.goneLive += 1;
+            if f := s.fiber { self.opts.core.requestCancel(f); }
             return;
         }
         s.group.cancel();
@@ -1207,8 +1595,13 @@ H2ServerConn :: struct {
         while t := oldest {
             oldest = t.doneNext;
             t.doneNext = null;
+            if t.gone {
+                self.goneLive -= 1;
+                self.recycleStream(t);
+                continue;
+            }
             // The task has put the stream on the list. It returns at once.
-            t.group.cancel();
+            if self.opts.kick == null { t.group.cancel(); }
             self.respond(t);
         }
     }
@@ -1432,20 +1825,35 @@ H2ServerConn :: struct {
 
     // The end of the connection's task: each handler is canceled and
     // returns, and the session, the buffers and the connection go.
+    // Tier 1: a handler that runs off the reactor gets a cancel, and its
+    // stream leaves the connection: the handler frees it once it returns.
     end :: (self: *H2ServerConn) {
         self.dead.store(true, .release);
+        tier1 := self.opts.kick != null;
         for s in self.streams.items { self.flag(s); }
         for s in self.streams.items {
-            if s.started { s.group.cancel(); }
+            if !s.started { continue; }
+            if !tier1 {
+                s.group.cancel();
+            } else if f := s.fiber {
+                if f != evm.evented.currentFiber(self.opts.core) { self.opts.core.requestCancel(f); }
+            }
         }
         self.takeWork();
-        while self.streams.len > 0 { self.finish(self.streams.items[0]); }
+        while self.streams.len > 0 {
+            s := self.streams.items[0];
+            if tier1 and s.started and !s.final {
+                self.unlink(s);
+            } else {
+                self.finish(s);
+            }
+        }
         for s in self.spare.items { freeStream(s); }
         self.spare.deinit();
         if tls := self.tls { tls.close(); }
         self.tls = null;
         if self.stopping.load(.acquire) {
-            c.close(self.fd);
+            if !tier1 { c.close(self.fd); }
         } else {
             done := self.opts.ended;
             done(self.opts.endedCtx, self.opts.slot, self.opts.gen);
@@ -1506,10 +1914,10 @@ private keepBuf :: (buf: *List(u8), a: Allocator) {
     }
 }
 
-// Takes `s` out of `list`, which holds it.
-private dropFrom :: (list: *List(*H2ServerStream), s: *H2ServerStream) {
-    for t, i in list.items, 0.. {
-        if t != s { continue; }
+// Takes `s` out of `list`, which holds it at `from` or after.
+private dropFrom :: (list: *List(*H2ServerStream), from: i64, s: *H2ServerStream) {
+    for i in from..list.len {
+        if list.items[i] != s { continue; }
         list.items[i] = list.items[list.len - 1];
         list.items.len -= 1;
         return;
@@ -1875,6 +2283,41 @@ private decimal :: (n: i64, dst: []u8) -> string {
 private H2_INTERNAL_ERROR :: 0x2;
 
 private h2RunStream :: (s: *H2ServerStream) {
+    h2Handle(s);
+    s.conn.post(s);
+}
+
+// Tier 1: the task of a handler on the worker of the connection.
+private h2RunTask :: (s: *H2ServerStream) {
+    conn := s.conn;
+    s.fiber = evm.evented.currentFiber(conn.opts.core);
+    if !s.canceled.load(.acquire) { h2Handle(s); }
+    conn.offReactorDone(s);
+}
+
+// Tier 1: a handler that runs inline on the reactor fiber.
+private H2Inline :: struct {
+    conn: *H2ServerConn;
+    s: *H2ServerStream;
+    detached: bool = false;
+}
+
+// Tier 1: the inline handler of `ctx` parks. It goes on off the reactor,
+// and the loop runs the rest of the turn of its connection.
+private h2OnInlineDetach :: (ctx: *void) {
+    il : *H2Inline = ctx;
+    conn := il.conn;
+    il.detached = true;
+    il.s.fiber = evm.evented.currentFiber(conn.opts.core);
+    conn.opts.live.* += 1;
+    conn.offReactor += 1;
+    conn.timeHandler(il.s);
+    _ = conn.refs.fetchAdd(1, .relaxed);
+    conn.kick();
+}
+
+// Runs the handler of `s`, and the producer of a streamed response.
+private h2Handle :: (s: *H2ServerStream) {
     conn := s.conn;
     push .{ allocator = s.arena } {
         req : Request = .{
@@ -1889,7 +2332,7 @@ private h2RunStream :: (s: *H2ServerStream) {
             req.stream = null;
         }
         h := conn.opts.handler;
-        h(*req, *s.resp, conn.opts.appCtx);
+        h(*req, *s.resp);
         if up := s.resp.upgrade {
             drop := up.drop;
             drop(up.state);
@@ -1897,7 +2340,6 @@ private h2RunStream :: (s: *H2ServerStream) {
         }
         if s.resp.streamed and s.resp.producer != null { s.pull(); }
     }
-    conn.post(s);
 }
 
 // Gives the body of a streamed response, from its producer, to the

@@ -81,7 +81,7 @@ evented :: scope {
     Backend :: enum { uring; epoll; kqueue; }
 
     // What the thread does once it switched off the stack of a fiber.
-    Pending :: enum { none; park; fd; fdWake; done; home; yield; }
+    Pending :: enum { none; park; fd; done; home; yield; }
 
     Stack :: struct {
         block: []u8;
@@ -108,7 +108,7 @@ evented :: scope {
         // Set where the fiber went on a list of a descriptor: `rd` or `wr`
         // can be linked.
         hasFd: bool = false;
-        // The descriptor of a pending `.fd` or `.fdWake` park.
+        // The descriptor of a pending `.fd` park.
         fd: i32 = 0;
         // Ready-queue and free-list link.
         next: *Fiber = null;
@@ -163,8 +163,8 @@ evented :: scope {
         rec: Task = .{};
         ring: trace.Ring = .{};
         body: Closure() -> void = ---;
-        // The waits of a pending `.fd` or `.fdWake` park for `fd`: `rd` for
-        // `wantRead`, `wr` for `wantWrite`.
+        // The waits of a pending `.fd` park for `fd`: `rd` for `wantRead`,
+        // `wr` for `wantWrite`.
         rd: FdLink = .{};
         wr: FdLink = .{};
         // The waits of a pending batch park: the first `linkCount` links of
@@ -260,6 +260,9 @@ evented :: scope {
         // The local fibers that a thread of another worker asked to cancel,
         // newest first.
         cancels: atomic.Atomic(?*Fiber) = .{ value = null };
+        // The held watches of this worker that their owners on other
+        // threads asked to end, newest first.
+        ends: atomic.Atomic(?*WatchHold) = .{ value = null };
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
@@ -295,12 +298,18 @@ evented :: scope {
         inlineDetachFn: ?((*void) -> void) = null;
         inlineDetachCtx: *void = null;
         activeReqArena: ?*mem.LocalArena = null;
+        // On io_uring: the `BufRing` of `workerBufRing`, and whether the
+        // kernel refused it.
+        bufRing: *void = null;
+        bufRingRefused: bool = false;
+        // The watches held on the loop of this worker (`holdWatch`). Only
+        // its thread touches the list while the core runs.
+        holds: *WatchHold = null;
         // The registers of the thread of a worker past 0 while its reactor
         // fiber runs.
         exitCtx: fib.fiber.FiberCtx = ---;
-        // The events of the last wait of the loop, and the index of the
-        // next event to take.
-        evs: [MAXEV]event.Event = ---;
+        // The index of the next event of `evs` to take, and the count of the
+        // events of the last wait of the loop.
         evAt: i64 = 0;
         evCount: i64 = 0;
         // The tick: the clock of `time.monoNs` at its first read after the
@@ -347,6 +356,8 @@ evented :: scope {
         // The fibers run since the last poll of the loop.
         turns: i64 = 0;
         loop: event.Loop = ---;
+        // The events of the last wait of the loop.
+        evs: [MAXEV]event.Event = ---;
         // The timer wheel: the head of the list of each slot, a bit for each
         // slot that holds a timer, the tick that the wheel reached, and the
         // count of its timers.
@@ -459,14 +470,14 @@ evented :: scope {
         outerRing: *trace.Ring = null;
         // The next core of the list of the watchdog.
         watchNext: *Core = null;
-        // The referent of the `Io` handle of the core: the core, or the
-        // `io.Backed` that holds it.
-        front: *void = null;
+        // The `Io` handle of the core: the core, or the `io.Backed` that
+        // holds it. The reactor fibers run under it.
+        front: Io = ---;
         gap4: [park.LINE]u8 = ---;
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
-            self.front = self.(*void);
+            self.front = self;
             if l := self.threadLimit { if l < 0 { raise .Failed; } }
             if l := self.stallLimitMs { if l <= 0 or l > MAX_STALL_MS { raise .Failed; } }
             if limit := self.syncLimit {
@@ -495,12 +506,16 @@ evented :: scope {
                 w.inlineDetachFn = null;
                 w.inlineDetachCtx = null;
                 w.activeReqArena = null;
+                w.bufRing = null;
+                w.bufRingRefused = false;
                 w.evAt = 0;
                 w.evCount = 0;
                 w.tickStale = true;
                 w.dateNextNs = 0;
                 w.current = null;
                 w.cancels = .{ value = null };
+                w.ends = .{ value = null };
+                w.holds = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -782,6 +797,23 @@ evented :: scope {
             }
             t.groupStart = start;
             t.fiber.owner = self.pick(w);
+            self.join(g, t);
+            self.launch(w, t.fiber);
+        }
+
+        // Starts `start` as a task of `g` on a new fiber of worker `index`,
+        // never inline. ConcurrencyUnavailable: the core is in `.stealing`,
+        // it has no worker `index`, or no fiber can be made.
+        groupOnWorker :: (self: *Core, g: *TaskGroup, index: i64, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
+            if self.mode != .pinned or index < 0 or index >= self.workerCount { raise .ConcurrencyUnavailable; }
+            while self.active.load(.acquire) <= index {
+                if !spawnWorker(self, null, null) and self.active.load(.acquire) <= index { raise .ConcurrencyUnavailable; }
+            }
+            w := currentWorker();
+            t := self.newTask(w, ctx, 0, 1);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.groupStart = start;
+            t.fiber.owner = workerAt(self, index);
             self.join(g, t);
             self.launch(w, t.fiber);
         }
@@ -1854,59 +1886,6 @@ evented :: scope {
             return .timedOut;
         }
 
-        // Parks the current fiber like `parkFd` until `fd` is ready for one of
-        // `wants`, and a `futexWake` of `word` ends the park too, with
-        // `.woken`. Where `word` does not hold `expected`, it gives `.woken`
-        // at once. A `.woken` can come with no wake: the caller checks its
-        // condition again. A thread that is no worker of the core polls.
-        parkFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-            f := currentFiber(self) ?? {
-                r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
-                return r;
-            };
-            if takeRequest(f) { raise .Canceled; }
-            if fd < 0 { return .ready; }
-            if self.mode == .pinned and f.owner.local {
-                w := f.owner;
-                i := watchLocal(w, word, expected) ?? { return .woken; };
-                linkLocal(w, f, word, i);
-                f.fd = fd;
-                f.wantRead = wants.read;
-                f.wantWrite = wants.write;
-                f.fdReady = false;
-                addFdWaiter(w, f);
-                holdLocal(w, f, deadlineNs, f.protection == .unblocked);
-                switchOutLocal(w, f);
-                if takeRequest(f) { raise .Canceled; }
-                if f.fdReady { return .ready; }
-                if f.woken { return .woken; }
-                if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
-                return .woken;
-            }
-            if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
-            rec := *f.pw;
-            rec.addr = word;
-            rec.state.store(park.IDLE, .relaxed);
-            f.fd = fd;
-            f.wantRead = wants.read;
-            f.wantWrite = wants.write;
-            f.fdReady = false;
-            f.waiter = rec;
-            f.expected = expected;
-            f.deadlineNs = deadlineNs;
-            f.pending = .fdWake;
-            cancelable := f.protection == .unblocked;
-            f.parkCancelable = cancelable;
-            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
-            switchOut(f);
-            released := park.leave(rec) == .released;
-            if takeRequest(f) { raise .Canceled; }
-            if f.fdReady { return .ready; }
-            if released { return .woken; }
-            if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
-            return .woken;
-        }
-
         // The cancellation point of a CPU loop.
         checkCancel :: (self: *Core) -> !IoErr.Canceled {
             f := currentFiber(self) ?? { return; };
@@ -2003,9 +1982,13 @@ evented :: scope {
                     park.returnInbox(inb);
                 }
                 inline if @host.os == .linux {
-                    if i == 0 { w.loop.stop(); }
+                    if i == 0 {
+                        dropBufRing(w);
+                        w.loop.stop();
+                    }
                 }
                 w.loop.close();
+                endHolds(w);
                 if sh := w.shard {
                     w.shard = null;
                     park.returnShard(sh);
@@ -2376,7 +2359,7 @@ evented :: scope {
         // until its last completion: one with no IORING_CQE_F_MORE. Each
         // function gives false where the calling thread is no `.pinned`
         // worker of `core` on io_uring. A handler can submit: it runs on
-        // the thread of its worker, outside a fiber.
+        // the reactor fiber of its worker.
 
         tierWorker :: (core: *Core) -> ?*Worker {
             if core.mode != .pinned { return null; }
@@ -2390,7 +2373,9 @@ evented :: scope {
         // Linux 5.19). Only the worker that set it up uses it.
         BufRing :: struct {
             entries: [*]ur.BufEntry = null;
-            bytes: [*]u8 = null;
+            // The memory of each buffer id: an allocation of `size` bytes
+            // from `allocator`.
+            addrs: [*][*]u8 = null;
             count: i64 = 0;
             size: i64 = 0;
             group: u16 = 0;
@@ -2400,7 +2385,17 @@ evented :: scope {
             allocator: Allocator = context.allocator;
 
             buffer :: (br: *BufRing, bid: u16) -> [*]u8 {
-                return *br.bytes[bid.(i64) * br.size];
+                return br.addrs[bid];
+            }
+
+            // Gives buffer id `bid` the memory `b` (`size` bytes from
+            // `allocator`) in place of its own, which the caller takes and
+            // frees with `allocator`. Only for a buffer that the kernel does
+            // not hold: its completion came, and no `recycle` of it followed.
+            replace :: (br: *BufRing, bid: u16, b: [*]u8) -> [*]u8 {
+                old := br.addrs[bid];
+                br.addrs[bid] = b;
+                return old;
             }
 
             // Gives the buffer `bid` back to the kernel at the next `publish`.
@@ -2423,35 +2418,107 @@ evented :: scope {
                 if br.entries == null { return; }
                 ur.unregisterBufRing(br.ringFd, br.group);
                 mem.pageAllocator.deallocBytes(br.entries);
-                br.allocator.deallocBytes(br.bytes);
+                freeBufs(br.allocator, br.addrs, br.count);
                 br.entries = null;
+                br.addrs = null;
             }
         }
 
+        // Frees the first `n` buffers of `addrs`, then `addrs`.
+        freeBufs :: (a: Allocator, addrs: [*][*]u8, n: i64) {
+            i : i64 = 0;
+            while i < n {
+                a.deallocBytes(addrs[i]);
+                i += 1;
+            }
+            a.deallocBytes(addrs);
+        }
+
         // Sets up `br` on the ring of the worker of the calling fiber, with
-        // each of its `count` buffers (a power of 2, at most 32768) given to
-        // the kernel. False also where the kernel refuses the buffer ring.
+        // each of its `count` buffers (a power of 2, at most 32768) of `size`
+        // bytes (at least 8, the size of a pointer) given to the kernel.
+        // False also where the kernel refuses the buffer ring.
         setupBufRing :: (core: *Core, br: *BufRing, count: i64, size: i64, group: u16) -> bool {
             w := tierWorker(core) ?? { return false; };
-            if count <= 0 or count > 32768 or (count & (count - 1)) != 0 or size <= 0 or size > 0xffffffff { return false; }
+            if count <= 0 or count > 32768 or (count & (count - 1)) != 0 or size < 8 or size > 0xffffffff { return false; }
             ents := mem.pageAllocator.allocBytes(count * @sizeOf(ur.BufEntry));
             if ents == null { return false; }
-            bytes := context.allocator.allocBytes(count * size);
-            if bytes == null {
+            addrs : [*][*]u8 = mem.alloc(context.allocator, [*]u8, count).ptr;
+            if addrs == null {
                 mem.pageAllocator.deallocBytes(ents);
                 return false;
+            }
+            made : i64 = 0;
+            while made < count {
+                b := context.allocator.allocBytes(size);
+                if b == null { break; }
+                addrs[made] = b.([*]u8);
+                made += 1;
             }
             fd := w.loop.ring?!.fd;
-            if !ur.registerBufRing(fd, ents, count.(u32), group) {
-                context.allocator.deallocBytes(bytes);
+            if made < count or !ur.registerBufRing(fd, ents, count.(u32), group) {
+                freeBufs(context.allocator, addrs, made);
                 mem.pageAllocator.deallocBytes(ents);
                 return false;
             }
-            br.* = .{ entries = ents.([*]ur.BufEntry), bytes = bytes.([*]u8), count = count, size = size, group = group, ringFd = fd, allocator = context.allocator };
+            br.* = .{ entries = ents.([*]ur.BufEntry), addrs = addrs, count = count, size = size, group = group, ringFd = fd, allocator = context.allocator };
             for i in 0..count { br.recycle(i.(u16)); }
             br.publish();
             return true;
         }
+
+        // The receive buffers of the worker of the calling fiber, which each
+        // server on that worker shares: buffer group 0 of its ring, with
+        // `count` buffers of `size` bytes, made at the first call. Null where
+        // the worker is not on io_uring, or where the kernel or the allocator
+        // refuses the ring.
+        workerBufRing :: (core: *Core, count: i64, size: i64) -> ?*BufRing {
+            w := tierWorker(core) ?? { return null; };
+            if w.bufRing != null { return w.bufRing.(*BufRing); }
+            if w.bufRingRefused { return null; }
+            push .{ allocator = core.allocator } {
+                br := mem.create(context.allocator, BufRing);
+                if br == null {
+                    w.bufRingRefused = true;
+                    return null;
+                }
+                if !setupBufRing(core, br, if count < WORKER_BUF_RING_MIN then WORKER_BUF_RING_MIN else count, size, 0) {
+                    context.allocator.deallocBytes(br);
+                    w.bufRingRefused = true;
+                    return null;
+                }
+                w.bufRing = br;
+                return br;
+            }
+        }
+
+        // The fewest buffers of the ring of a worker: the first server on a
+        // worker sets the ring up for each server after it.
+        WORKER_BUF_RING_MIN :: 512;
+
+        // Frees the ring of `workerBufRing` of `w`, on the thread of `w`: a
+        // SINGLE_ISSUER ring takes the unregister only from that thread.
+        dropBufRing :: (w: *Worker) {
+            if w.bufRing == null { return; }
+            br : *BufRing = w.bufRing.(*BufRing);
+            a := br.allocator;
+            br.deinit();
+            a.deallocBytes(br);
+            w.bufRing = null;
+        }
+
+        // The buffer id of a completion of `recvMulti`, where it has a buffer.
+        recvBufferId :: (flags: u32) -> ?u16 {
+            if (flags & ur.IORING_CQE_F_BUFFER) == 0 { return null; }
+            return (flags >> ur.IORING_CQE_BUFFER_SHIFT).(u16);
+        }
+
+        // True where the multishot operation of the completion stays armed.
+        ringMore :: (flags: u32) -> bool { return (flags & ur.IORING_CQE_F_MORE) != 0; }
+
+        // The `res` of the last completion of a `recvMulti` whose buffer ring
+        // had no free buffer.
+        RECV_NO_BUFFER :i32: -105;
 
         // A multishot receive of `fd` into the buffers of `br`. Each
         // completion gives the count of bytes (0 at the end of the stream, a
@@ -2538,15 +2605,39 @@ evented :: scope {
         }
 
         // A send of `data` on `fd` from the pages of `data`, with no copy
-        // (SEND_ZC, Linux 6.0), for a send of 8 KiB or more. The first
+        // (SEND_ZC, Linux 6.2), for a send of 8 KiB or more. The first
         // completion gives the count of bytes sent, with IORING_CQE_F_MORE
         // where a second completion follows. The second has
-        // IORING_CQE_F_NOTIF: the kernel holds `data` until it. False also
-        // where the kernel does not run SEND_ZC.
+        // IORING_CQE_F_NOTIF (`ringNotif`): the kernel holds `data` until
+        // it, and `zcCopied` of its `res` tells whether the kernel copied
+        // the bytes. False also where the kernel does not run SEND_ZC. A
+        // kernel that does not know the usage report gives -EINVAL, a socket
+        // with no zero-copy send -EOPNOTSUPP, and a send whose pages pass
+        // the memlock limit of the process -ENOMEM or -ENOBUFS, at the first
+        // completion.
         sendZc :: (core: *Core, fd: i32, data: []u8, op: *event.RingOp, direct: bool = false) -> bool {
             w := tierWorker(core) ?? { return false; };
-            return w.loop.pushOp(.{ opcode = ur.IORING_OP_SEND_ZC, flags = fixedOf(direct), fd = fd, addr = @reinterpret(usize, data.ptr).(u64), len = ringLen(data.len), opFlags = MSG_NOSIGNAL_UR }, op);
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_SEND_ZC, flags = fixedOf(direct), ioprio = ur.IORING_SEND_ZC_REPORT_USAGE, fd = fd, addr = @reinterpret(usize, data.ptr).(u64), len = ringLen(data.len), opFlags = MSG_NOSIGNAL_UR }, op);
         }
+
+        // A send of the message `msg` on `fd`, queued as `sendQueued` is:
+        // SENDMSG, or with `zc` SENDMSG_ZC (Linux 6.1), whose completions
+        // are those of `sendZc`. The kernel reads `msg` and its slices until
+        // the last completion. False where the kernel does not run the
+        // opcode.
+        sendMsg :: (core: *Core, fd: i32, msg: *sysio.MsgHdr, op: *event.RingOp, zc: bool, direct: bool = false) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            opcode := if zc then ur.IORING_OP_SENDMSG_ZC else ur.IORING_OP_SENDMSG;
+            prio : u16 = if zc then ur.IORING_SEND_ZC_REPORT_USAGE else 0;
+            return w.loop.pushOp(.{ opcode = opcode, flags = fixedOf(direct), ioprio = prio, fd = fd, addr = @reinterpret(usize, msg).(u64), len = 1, opFlags = MSG_NOSIGNAL_UR }, op);
+        }
+
+        // True for the second completion of a `sendZc`.
+        ringNotif :: (flags: u32) -> bool { return (flags & ur.IORING_CQE_F_NOTIF) != 0; }
+
+        // True where the second completion of a `sendZc` with `res` tells
+        // that the kernel copied the bytes.
+        zcCopied :: (res: i32) -> bool { return (res.(u32) & ur.IORING_NOTIF_USAGE_ZC_COPIED) != 0; }
 
         // Asks the kernel to end the operation of `op`. Its last completion
         // follows, with -ECANCELED where the cancel ended it.
@@ -2554,6 +2645,164 @@ evented :: scope {
             w := tierWorker(core) ?? { return false; };
             w.loop.cancelOp(op);
             return true;
+        }
+    }
+
+    // --- Tier-1 readiness primitives ---------------------------------------------
+    // A std protocol server on a fiber of a `.pinned` worker watches its
+    // descriptors on the loop of that worker, on each backend. The worker
+    // calls `op.handler` on its reactor fiber at each arrival of bytes on
+    // the descriptor, with the READY bits of `event` in `res` and
+    // `event.READY_MORE` in `flags` while the watch stays. A write that gives
+    // EAGAIN arms `watchWriteOnce` with a second op. A handler that parks
+    // goes on as a fiber, and a standby reactor takes the loop. A descriptor
+    // under a watch takes no wait of `Io` on the same worker: the owner reads
+    // and writes it with non-blocking calls until EAGAIN.
+
+    // The core of `context.io` where it runs in `.pinned` and the calling
+    // thread is one of its workers, or null.
+    activeCore :: () -> ?*Core {
+        w := currentWorker();
+        if w == null or w.core.front.(*void) != context.io.(*void) or w.core.mode != .pinned { return null; }
+        return w.core;
+    }
+
+    readyWorker :: (core: *Core) -> ?*Worker {
+        if core.mode != .pinned { return null; }
+        w := currentWorker();
+        if w == null or w.core != core { return null; }
+        return w;
+    }
+
+    // Watches `fd` for reading on the loop of the calling worker of `core`
+    // until `unwatchReady`. False where the calling thread is no `.pinned`
+    // worker of `core`, or where the loop refuses `fd`. On io_uring the
+    // watch holds the file of `fd` open until its last event.
+    watchReady :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.watchReady(fd, op);
+    }
+
+    // Sends one event to `op`, an op that is not the op of the watch, once
+    // `fd` can take bytes. `fd` is under a `watchReady` of the calling
+    // worker of `core`.
+    watchWriteOnce :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.watchWriteOnce(fd, op);
+    }
+
+    // Ends the watch of `fd` on the loop of the calling worker of `core`,
+    // before its last event. True where a last event of `op` follows: on
+    // io_uring, one with no READY_MORE, until which `op` stays in place. On
+    // epoll and kqueue the watch and its `watchWriteOnce` end at once, and
+    // no event of either op follows.
+    unwatchReady :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.unwatchReady(fd, op);
+    }
+
+    // Ends the `watchWriteOnce` of `fd` with `op`, before its event. True
+    // where the event of `op` follows: on io_uring.
+    unwatchWriteOnce :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        return w.loop.unwatchWriteOnce(fd, op);
+    }
+
+    // A watch that its owner keeps on the loop of one worker of a `.pinned`
+    // core across its calls, and ends from any thread: `holdWatch` on the
+    // worker, `endHeldWatch` by the owner. The end of the core ends each
+    // watch that a worker holds: its ops get no event after `Core.deinit`.
+    WatchHold :: struct {
+        // The worker whose loop holds the ops of the watch while `ended` is
+        // 0, and null once it is 1: the core frees its workers at its end.
+        worker: *Worker = null;
+        // 1 once no event of the ops of the watch follows.
+        ended: atomic.Atomic(u32) = .{ value = 0 };
+        // Ends the ops of the watch on the thread of `worker`, with no park.
+        // It calls `heldWatchEnded` once no event of them follows: at once,
+        // or from the handler of the last event.
+        endFn: ?((*WatchHold) -> void) = null;
+        prev: *WatchHold = null;
+        next: *WatchHold = null;
+        endNext: *WatchHold = null;
+    }
+
+    // Holds `h` on the calling worker of `core`: the owner arms the ops of
+    // the watch on the loop of that worker. False where the calling thread
+    // is no `.pinned` worker of `core`.
+    holdWatch :: (core: *Core, h: *WatchHold, endFn: (*WatchHold) -> void) -> bool {
+        w := readyWorker(core) ?? { return false; };
+        h.worker = w;
+        h.endFn = endFn;
+        h.prev = null;
+        h.next = w.holds;
+        if w.holds != null { w.holds.prev = h; }
+        w.holds = h;
+        return true;
+    }
+
+    // Ends `h` and returns once no event of its ops follows. On the worker
+    // of `h` it calls `endFn`. From another thread it asks the worker, which
+    // calls `endFn` at the next turn of its loop. The wait is through the
+    // core of `h`, whatever `context.io` is, and takes no cancel. After the
+    // end of the core it returns at once. The core must not end during the
+    // call.
+    endHeldWatch :: (h: *WatchHold) {
+        if h.ended.load(.acquire) != 0 { return; }
+        w := h.worker;
+        core := w.core;
+        if currentWorker() == w {
+            h.endFn?!(h);
+        } else {
+            while true {
+                cur := w.ends.load(.acquire);
+                h.endNext = cur ?? null;
+                if w.ends.compareExchange(cur, h, .seqCst, .relaxed) == null { break; }
+            }
+            if idleOf(w).load(.seqCst) == 1 { w.loop.wake(); }
+        }
+        while h.ended.load(.acquire) == 0 { _ = core.wait(*h.ended.value, 0, null); }
+    }
+
+    // The thread of the worker of `h`: no event of the ops of `h` follows.
+    // `h` leaves the list of the worker, and its owner can free it once
+    // `ended` is 1.
+    heldWatchEnded :: (h: *WatchHold) {
+        w := h.worker;
+        if h.prev != null { h.prev.next = h.next; } else { w.holds = h.next; }
+        if h.next != null { h.next.prev = h.prev; }
+        h.prev = null;
+        h.next = null;
+        h.worker = null;
+        h.ended.store(1, .release);
+        wakeOn(w, *h.ended.value, 1);
+    }
+
+    // Calls `endFn` of each watch that its owner asked `w` to end. `endNext`
+    // is read first: once `ended` is 1, the owner can free the watch.
+    takeEnds :: (w: *Worker) {
+        if w.ends.load(.relaxed) == null { return; }
+        h := w.ends.swap(null, .acqRel) ?? { return; };
+        while h != null {
+            nxt := h.endNext;
+            h.endNext = null;
+            h.endFn?!(h);
+            h = nxt;
+        }
+    }
+
+    // At the end of the core, after the loop of `w` closed: each watch that
+    // `w` holds ends. Its owner frees it.
+    endHolds :: (w: *Worker) {
+        h := w.holds;
+        w.holds = null;
+        while h != null {
+            nxt := h.next;
+            h.prev = null;
+            h.next = null;
+            h.worker = null;
+            h.ended.store(1, .release);
+            h = nxt;
         }
     }
 
@@ -2710,8 +2959,8 @@ evented :: scope {
     }
 
     // Runs the loop of `w` on its reactor fiber, the context of the loop
-    // since `idleCtx` was booted, under the default context with the core
-    // as its `io`. The first switch of the first fiber starts the loop of
+    // since `idleCtx` was booted, under the default context with the front
+    // `Io` of the core as its `io`. The first switch of the first fiber starts the loop of
     // thread 0, and the switch after a detach starts the standby reactor:
     // the loop does first what the fiber before it left pending. A reactor
     // fiber that a handler detached goes on as a fiber, and returns here
@@ -2722,7 +2971,7 @@ evented :: scope {
         setCurrent(w, null);
         settlePrev(w);
         ctx := context;
-        ctx.io = w.core;
+        ctx.io = w.core.front;
         push ctx { idleLoop(w, me); }
         if w.reactorFiber != me {
             me.pending = .done;
@@ -2887,20 +3136,6 @@ evented :: scope {
                 if d := f.deadlineNs { addTimer(w, f, d); }
                 publishPark(core, w, f);
             }
-            // The record goes in the wait table before the fd waiter and the
-            // timer: a wake, the descriptor or the timer claims `f`, and the
-            // first claim wins.
-            case .fdWake: {
-                f.pending = .none;
-                core := f.core;
-                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
-                    resume(core, w, f);
-                    return;
-                }
-                addFdWaiter(w, f);
-                if d := f.deadlineNs { addTimer(w, f, d); }
-                publishPark(core, w, f);
-            }
             case .yield: {
                 f.pending = .none;
                 f.state.store(READY, .relaxed);
@@ -3003,6 +3238,7 @@ evented :: scope {
             fireTimers(w);
             beat(w);
             takeWakes(w);
+            takeEnds(w);
             drainInbox(w);
             while w.turns < POLL_EVERY {
                 f := findReady(w);
@@ -3051,11 +3287,15 @@ evented :: scope {
             ev := w.evs[w.evAt];
             w.evAt += 1;
             if op := ev.op {
+                if ev.ready and w.loop.readyGen(ev.fd, ev.readyWrite) != ev.readyGen { continue; }
                 if h := op.handler {
                     if w.standbyReactor != null { setCurrent(w, me); }
                     beat(w);
                     h(op, ev.res, ev.flags);
                     if w.reactorFiber != me { return false; }
+                    w.inlineDetachFn = null;
+                    w.inlineDetachCtx = null;
+                    w.activeReqArena = null;
                     setCurrent(w, null);
                     continue;
                 }
@@ -3083,6 +3323,7 @@ evented :: scope {
         if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
         if w.core.mode == .pinned {
             if inb := w.inbox { if inb.flags.load(.seqCst) != 0 { return true; } }
+            if w.ends.load(.seqCst) != null { return true; }
             return w.wakes.load(.seqCst) != null;
         }
         if w.ready.load(.acquire) != null { return true; }
@@ -3557,7 +3798,10 @@ evented :: scope {
         trace.swap(*w.idleRing);
         bootContext(*w.idleCtx, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
-        inline if @host.os == .linux { w.loop.stop(); }
+        inline if @host.os == .linux {
+            dropBufRing(w);
+            w.loop.stop();
+        }
         return null;
     }
 

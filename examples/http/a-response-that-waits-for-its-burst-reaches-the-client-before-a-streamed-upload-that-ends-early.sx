@@ -1,0 +1,77 @@
+// An `http.Server` on the loop of an `io.Evented` worker keeps the response
+// to a pipelined request in its write buffer until it served the burst. A
+// streamed upload behind it goes out of that burst: the waiting response
+// goes to the client first. Here the client ends its stream before the end
+// of the upload body: the upload gets no response, and the client gets the
+// response to the request before it.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.method == "POST" {
+        buf : [64]u8 = ---;
+        while req.readBody(*buf[0], 64) > 0 {}
+        resp.body = "upload";
+        return;
+    }
+    resp.body = "first";
+}
+
+// Sends `text`, ends the send side, and reads until the end of the stream.
+exchange :: (port: i64, text: string) -> (string, bool) {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    client := context.io.netConnectIp(*to, .{}) catch { return "", false; };
+    h := client.handle;
+    sent : i64 = 0;
+    while sent < text.len {
+        n := context.io.operate(.netSend(.{ handle = h, data = text[sent .. text.len] })) catch { break; };
+        sent += n;
+    }
+    context.io.netShutdown(h, .send) catch {};
+    got := mem.alloc(context.allocator, u8, 4096);
+    have := 0;
+    ended := false;
+    while have < 4096 {
+        parts : [1][]u8 = .[got[have .. 4096]];
+        n := io.operateTimeout(.netRead(.{ handle = h, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { break; };
+        if n <= 0 {
+            ended = n == 0;
+            break;
+        }
+        have += n;
+    }
+    socks : [1]i64 = .[h];
+    context.io.netClose(socks[0 .. 1]);
+    return string{ ptr = got.ptr, len = have }, ended;
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true }, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        burst := "GET /first HTTP/1.1\r\nHost: t\r\n\r\nPOST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n0123456789";
+        got, ended := exchange(srv.cfg.port, burst);
+        first := 0;
+        upload := 0;
+        i := 0;
+        while i + 5 <= got.len {
+            if got[i .. i + 5] == "first" { first += 1; }
+            if i + 6 <= got.len and got[i .. i + 6] == "upload" { upload += 1; }
+            i += 1;
+        }
+        print("responses to the first request: {}\n", first);
+        print("responses to the upload: {}\n", upload);
+        print("end of the stream: {}\n", ended);
+        mem.free(context.allocator, got.ptr);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

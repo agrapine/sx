@@ -6,7 +6,8 @@
 # server + a load tool and runs longer than the corpus timeout).
 #
 # Usage: bash tests/stress-http.sh
-# Requires: ab (ApacheBench) or curl. Honors SX_HTTP_POOL to test pool mode.
+# Requires: ab (ApacheBench) or curl. Honors SX_IO and SX_WORKERS (see
+# bench/sx-server.sx).
 
 set -e
 cd "$(dirname "$0")/.."
@@ -53,7 +54,7 @@ run_round() {
 }
 
 echo ""
-echo "std/http stress — initial RSS: ${initial_rss} KB  (pool=${SX_HTTP_POOL:-0})"
+echo "std/http stress — initial RSS: ${initial_rss} KB  (io=${SX_IO:-default}, workers=${SX_WORKERS:-1})"
 echo ""
 run_round 2000
 run_round 5000

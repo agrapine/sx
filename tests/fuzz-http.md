@@ -11,11 +11,11 @@ cleanly close the connection.
 `fuzzSmoke` in `library/modules/std/http/wire.test.sx` is a **bounded,
 deterministic, in-process** fuzz smoke. A seeded xorshift PRNG mutates a set of
 valid + known-nasty request templates and feeds each (in random-sized split
-sends) to one live server driven single-thread via `Server.tick`. It asserts,
+sends) to one live server that runs as a task of the test. It asserts,
 per iteration:
 
 - **no crash / panic / hang** — a hang is caught by a bounded wall-clock
-  tick budget per request,
+  budget per request,
 - **plausible-response-or-clean-close** — any reply must start
   `HTTP/1.1 ` + a 3-digit status; otherwise the connection must close,
 - **liveness** — a clean GET is interleaved through the noise and must

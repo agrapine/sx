@@ -15,6 +15,28 @@ ECDSA_CERT     :: "library/modules/std/http/testdata/tls-ecdsa/cert.pem";
 ECDSA_KEY      :: "library/modules/std/http/testdata/tls-ecdsa/key.pem";
 ALPN_DIR       :: "library/modules/std/http/testdata/tls-alpn-sni-mtls/";
 
+// Runs the server of a test as a task of `context.io`.
+Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    // Stops the server and waits for its `run`.
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// Gives the server task `ms` milliseconds.
+pump :: (ms: i64) {
+    context.io.sleep(io.ms(ms)) catch {};
+}
+
 dialNb :: (port: i64) -> i32 {
     addr := socket.sockaddrIn(port, 0x0100007F);
     fd := socket.connect(*addr) catch { return -1; };
@@ -55,8 +77,8 @@ cliRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
 }
 
 tlsHttps :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := req; _ := ctx;
+    handler :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
         resp.body = "secure-ok";
     }
 
@@ -101,18 +123,21 @@ tlsHttps :: scope {
 
         cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
         cfg.tls = *ts;
-        srv := try http.Server.init(cfg, handler, 0);
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         // Plaintext garbage on TLS port drops the slot cleanly.
         badFd := dialNb(srv.cfg.port);
         try test.expect(badFd >= 0, "dial badFd");
         c.write(badFd, "GET / HTTP/1.1\r\n\r\n".ptr, 18);
         t : i64 = 0;
-        while t < 50 { srv.tick(5) catch {}; t += 1; }
+        while t < 50 { pump(5); t += 1; }
         c.close(badFd);
         t = 0;
-        while t < 20 { srv.tick(5) catch {}; t += 1; }
+        while t < 20 { pump(5); t += 1; }
 
         // Good HTTPS round-trip.
         fd := dialNb(srv.cfg.port);
@@ -128,7 +153,7 @@ tlsHttps :: scope {
         done := false;
         i : i64 = 0;
         while i < 1000 and !done {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
             if r == 0 { done = true; }
             else if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
@@ -141,7 +166,7 @@ tlsHttps :: scope {
         req := "GET /vault HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         sent := false; j : i64 = 0;
         while j < 200 and !sent {
-            srv.tick(5) catch {};
+            pump(5);
             w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len.(usize));
             if w > 0 { sent = true; }
             else if w != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and w != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
@@ -154,12 +179,12 @@ tlsHttps :: scope {
         rbuf : [4096]u8 = ---;
         total : i64 = 0; k : i64 = 0; got := false;
         while k < 1000 and !got {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total).(usize));
             if r > 0 {
                 total += r;
                 s := string{ ptr = *rbuf[0], len = total };
-                if contains(s, "\r\n\r\n") { got = true; }
+                if contains(s, "secure-ok") { got = true; }
             } else if r == mbedtls.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY or r == 0 {
                 got = true;
             } else if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
@@ -307,8 +332,7 @@ tlsCrossWant :: scope {
         }
     }
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := ctx;
+    route :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/c" {
             scratch : [64]u8 = ---;
             total : i64 = 0;
@@ -330,11 +354,11 @@ tlsCrossWant :: scope {
         resp.body = "pong";
     }
 
-    readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64, needle: string) -> bool {
+    readResponse :: (fd: i32, rbuf: [*]u8, cap: i64, needle: string) -> bool {
         total : i64 = 0;
         t : i64 = 0;
         while t < 2500 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *rbuf[total], (cap - total));
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -346,80 +370,87 @@ tlsCrossWant :: scope {
     }
 
     @test("TLS cross-direction WantWrite/WantRead drives opposite readiness without spin") {
-        acc : FakeAcceptor = .{ a = context.allocator };
-        cfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 800,
-            timeoutKeepaliveMs = 3000,
-            maxConn = 8,
-            threadPoolCount = 1,
-            threadPoolBacklog = 8,
-            streamRequestBody = true,
-        };
-        cfg.tls = *acc;
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
+        // The server runs on the loop of a worker.
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : FakeAcceptor = .{ a = context.allocator };
+            cfg : http.Config = .{
+                port = 0,
+                timeoutRequestMs = 800,
+                timeoutKeepaliveMs = 3000,
+                maxConn = 8,
+                streamRequestBody = true,
+            };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
 
-        rbuf : [4096]u8 = ---;
+            rbuf : [4096]u8 = ---;
 
-        // R: read-want-write
-        c1 := dialNb(srv.cfg.port);
-        try test.expect(c1 >= 0, "dial c1");
-        reqA := "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c1, reqA.ptr, reqA.len);
-        okA := readResponse(*srv, c1, *rbuf[0], 4096, "ok-a");
-        c.close(c1);
-        try test.expect(okA, "mode R served");
+            // R: read-want-write
+            c1 := dialNb(srv.cfg.port);
+            try test.expect(c1 >= 0, "dial c1");
+            reqA := "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c1, reqA.ptr, reqA.len);
+            okA := readResponse(c1, *rbuf[0], 4096, "ok-a");
+            c.close(c1);
+            try test.expect(okA, "mode R served");
 
-        // W: write-want-read
-        c2 := dialNb(srv.cfg.port);
-        try test.expect(c2 >= 0, "dial c2");
-        defer c.close(c2);
-        reqB := "GET /b HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c2, reqB.ptr, reqB.len);
-        t : i64 = 0;
-        while acc.wrDeclared == 0 and t < 2500 { srv.tick(1) catch {}; t += 1; }
-        try test.expectEqual(acc.wrDeclared, 1);
-        t = 0;
-        while t < 20 { srv.tick(1) catch {}; t += 1; }
-        tickle := "\n";
-        c.write(c2, tickle.ptr, 1);
-        try test.expect(readResponse(*srv, c2, *rbuf[0], 4096, "ok-b"), "mode W served");
-        try test.expectEqual(acc.wrExtraRetries, 0);
-        reqB2 := "GET /b2 HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c2, reqB2.ptr, reqB2.len);
-        try test.expect(readResponse(*srv, c2, *rbuf[0], 4096, "pong"), "mode W keep-alive healed");
+            // W: write-want-read
+            c2 := dialNb(srv.cfg.port);
+            try test.expect(c2 >= 0, "dial c2");
+            defer c.close(c2);
+            reqB := "GET /b HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c2, reqB.ptr, reqB.len);
+            t : i64 = 0;
+            while acc.wrDeclared == 0 and t < 2500 { pump(1); t += 1; }
+            try test.expectEqual(acc.wrDeclared, 1);
+            t = 0;
+            while t < 20 { pump(1); t += 1; }
+            tickle := "\n";
+            c.write(c2, tickle.ptr, 1);
+            try test.expect(readResponse(c2, *rbuf[0], 4096, "ok-b"), "mode W served");
+            try test.expectEqual(acc.wrExtraRetries, 0);
+            reqB2 := "GET /b2 HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c2, reqB2.ptr, reqB2.len);
+            try test.expect(readResponse(c2, *rbuf[0], 4096, "pong"), "mode W keep-alive healed");
 
-        // B: body-cross on CONN_BODY pump
-        c3 := dialNb(srv.cfg.port);
-        try test.expect(c3 >= 0, "dial c3");
-        reqC := "POST /c HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nabcd";
-        c.write(c3, reqC.ptr, reqC.len);
-        t = 0;
-        while t < 30 { srv.tick(1) catch {}; t += 1; }
-        tail := "efghijkl";
-        c.write(c3, tail.ptr, tail.len);
-        okC := readResponse(*srv, c3, *rbuf[0], 4096, "got-12");
-        c.close(c3);
-        try test.expect(okC, "mode B streamed");
+            // B: body-cross on CONN_BODY pump
+            c3 := dialNb(srv.cfg.port);
+            try test.expect(c3 >= 0, "dial c3");
+            reqC := "POST /c HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nabcd";
+            c.write(c3, reqC.ptr, reqC.len);
+            t = 0;
+            while t < 30 { pump(1); t += 1; }
+            tail := "efghijkl";
+            c.write(c3, tail.ptr, tail.len);
+            okC := readResponse(c3, *rbuf[0], 4096, "got-12");
+            c.close(c3);
+            try test.expect(okC, "mode B streamed");
 
-        // H: unresolved want dropped at dispatch
-        c4 := dialNb(srv.cfg.port);
-        try test.expect(c4 >= 0, "dial c4");
-        reqH := "GET /h HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c4, reqH.ptr, reqH.len);
-        okH := readResponse(*srv, c4, *rbuf[0], 4096, "ok-h");
-        c.close(c4);
-        try test.expect(okH, "mode H served");
+            // H: unresolved want dropped at dispatch
+            c4 := dialNb(srv.cfg.port);
+            try test.expect(c4 >= 0, "dial c4");
+            reqH := "GET /h HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c4, reqH.ptr, reqH.len);
+            okH := readResponse(c4, *rbuf[0], 4096, "ok-h");
+            c.close(c4);
+            try test.expect(okH, "mode H served");
 
-        try test.expectEqual(acc.rdInjections, 2);
-        try test.expectEqual(acc.hInjections, 1);
+            try test.expectEqual(acc.rdInjections, 2);
+            try test.expectEqual(acc.hInjections, 1);
+        }
     }
 }
 
 tlsAlpnSniMtls :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := req; _ := ctx;
+    handler :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
         resp.body = "secure-ok";
     }
 
@@ -533,10 +564,10 @@ tlsAlpnSniMtls :: scope {
         mbedtls.mbedtls_pk_free(*cl.pk);
     }
 
-    driveHandshake :: (srv: *http.Server, cl: *TlsClient) -> i64 {
+    driveHandshake :: (cl: *TlsClient) -> i64 {
         i : i64 = 0;
         while i < 1000 {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
             if r == 0 { return 1; }
             if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0; }
@@ -545,11 +576,11 @@ tlsAlpnSniMtls :: scope {
         return -1;
     }
 
-    oneGet :: (srv: *http.Server, cl: *TlsClient) -> i32 {
+    oneGet :: (cl: *TlsClient) -> i32 {
         req := "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         sent := false; j : i64 = 0;
         while j < 200 and !sent {
-            srv.tick(5) catch {};
+            pump(5);
             w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len.(usize));
             if w > 0 { sent = true; }
             else if w != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and w != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 1; }
@@ -559,7 +590,7 @@ tlsAlpnSniMtls :: scope {
         rbuf : [4096]u8 = ---;
         total : i64 = 0; k : i64 = 0; got := false;
         while k < 1000 and !got {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total).(usize));
             if r > 0 {
                 total += r;
@@ -593,8 +624,11 @@ tlsAlpnSniMtls :: scope {
 
         cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
         cfg.tls = *ts;
-        srv := try http.Server.init(cfg, handler, 0);
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         // C. ALPN mismatch
         {
@@ -605,7 +639,7 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clC, fdC, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", alpn = 2 }), "init C");
             defer clientFree(*clC);
-            try test.expectEqual(driveHandshake(*srv, *clC), 0);
+            try test.expectEqual(driveHandshake(*clC), 0);
         }
 
         // D. mTLS refuses cert-less client
@@ -617,9 +651,9 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clD, fdD, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", sendCert = false }), "init D");
             defer clientFree(*clD);
-            hd := driveHandshake(*srv, *clD);
+            hd := driveHandshake(*clD);
             refused := hd == 0;
-            if hd == 1 { refused = oneGet(*srv, *clD) != 0; }
+            if hd == 1 { refused = oneGet(*clD) != 0; }
             try test.expect(refused, "cert-less client refused");
         }
 
@@ -632,10 +666,10 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clA, fdA, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", alpn = 1 }), "init A");
             defer clientFree(*clA);
-            try test.expectEqual(driveHandshake(*srv, *clA), 1);
+            try test.expectEqual(driveHandshake(*clA), 1);
             neg := mbedtls.mbedtls_ssl_get_alpn_protocol(*clA.ssl);
             try test.expect(cstrEq(neg, "http/1.1"), "ALPN http/1.1 negotiated");
-            ga := oneGet(*srv, *clA);
+            ga := oneGet(*clA);
             mbedtls.mbedtls_ssl_close_notify(*clA.ssl);
             try test.expectEqual(ga, 0);
         }
@@ -649,8 +683,8 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clB, fdB, .{ hostname = "alt.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-cert.pem" }), "init B");
             defer clientFree(*clB);
-            try test.expectEqual(driveHandshake(*srv, *clB), 1);
-            gb := oneGet(*srv, *clB);
+            try test.expectEqual(driveHandshake(*clB), 1);
+            gb := oneGet(*clB);
             mbedtls.mbedtls_ssl_close_notify(*clB.ssl);
             try test.expectEqual(gb, 0);
         }
@@ -894,9 +928,9 @@ tlsMultiThread :: scope {
         defer router.deinit();
         router.get("/body", hBody);
         router.get("/ws", hWs);
-        cfg : http.Config = .{ port = 0, threadPoolCount = 2, streamRequestBody = true };
+        cfg : http.Config = .{ port = 0, streamRequestBody = true };
         cfg.tls = *ts;
-        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
+        srv := try http.Server.init(cfg, *router);
         st := try thread.Thread.spawn(srvEntry, *srv);
         defer {
             srv.stop();
@@ -945,8 +979,8 @@ mbedtlsThreading :: scope {
 
 inline if @host.os == .macos {
     tlsSystemTrust :: scope {
-        handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := req; _ := ctx;
+        handler :: (req: *http.Request, resp: *http.Response) {
+            _ := req;
             resp.body = "pong";
         }
 
@@ -963,7 +997,7 @@ inline if @host.os == .macos {
             defer ts.deinit();
             cfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
             cfg.tls = *ts;
-            server := try http.Server.init(cfg, handler, 0);
+            server := try http.Server.init(cfg, handler);
             worker := try thread.Thread.spawn(serve, *server);
             defer {
                 server.stop();
@@ -1067,8 +1101,11 @@ tlsHeldKey :: scope {
         defer ts.deinit();
         cfg : http.Config = .{ port = 0, maxConn = 8 };
         cfg.tls = *ts;
-        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         held : Held = .{ key = *ts.pkey, drbg = *ts.drbg };
         holder := try thread.Thread.spawn(holdKey, *held);
@@ -1083,7 +1120,7 @@ tlsHeldKey :: scope {
             caPath = TRANSPORT_CERT, sendCert = false }), "client init");
         defer tlsAlpnSniMtls.clientFree(*cl);
 
-        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
         try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
     }
 
@@ -1096,8 +1133,11 @@ tlsHeldKey :: scope {
         mbedtls.mbedtls_ssl_conf_groups(*ts.conf, *serverGroups[0]);
         cfg : http.Config = .{ port = 0, maxConn = 8 };
         cfg.tls = *ts;
-        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         fd := dialNb(srv.cfg.port);
         try test.expect(fd >= 0, "dial");
@@ -1118,7 +1158,7 @@ tlsHeldKey :: scope {
         while ts.spare.len == 0 and i < 1000 {
             r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
             try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step");
-            srv.tick(5) catch {};
+            pump(5);
             i += 1;
         }
         first := try test.expectNonNull(ts.spare.pop());
@@ -1128,7 +1168,7 @@ tlsHeldKey :: scope {
         defer { @atomicStore(i64, *letGo, 1, .release); holder.join(); }
         try awaitHolding();
 
-        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
         try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
         // The spare copy is that of the second ClientHello: the test holds
         // the first.
@@ -1142,8 +1182,11 @@ tlsHeldKey :: scope {
     defer ts.deinit();
     cfg : http.Config = .{ port = 0, maxConn = 8 };
     cfg.tls = *ts;
-    srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+    srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
     defer srv.close();
+    srvTask : Served = .{ srv = *srv };
+    srvTask.start();
+    defer srvTask.stop();
 
     fd := dialNb(srv.cfg.port);
     try test.expect(fd >= 0, "dial");
@@ -1152,5 +1195,5 @@ tlsHeldKey :: scope {
     try test.expect(tlsAlpnSniMtls.clientInit(*cl, fd, .{ hostname = "ecdsa.test",
         caPath = ECDSA_CERT, sendCert = false }), "client init");
     defer tlsAlpnSniMtls.clientFree(*cl);
-    try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+    try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
 }

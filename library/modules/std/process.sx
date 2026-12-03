@@ -9,6 +9,8 @@ process :: scope {
     @import "modules/std/trace.sx";
     @import "modules/std/io.sx";
     @import "modules/std/fs.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/socket.sx";
     @import "modules/std/process/comptime.sx";
 
     getenv :: (name: [*:0]u8) -> ?[*:0]u8 extern c.libc;
@@ -354,6 +356,84 @@ process :: scope {
             case .pipe: return .pipe;
             case .null: return .null;
         }
+    }
+
+    SignalErr :: error { Failed; Canceled; }
+
+    // The pipe that the handler of `waitSignal` writes the number of each
+    // signal to. 0: no pipe. 1: a thread makes it. 2: made.
+    private signalPipe : [2]c.Fd = ---;
+    private signalPipeState : atomic.Atomic(u32) = .{ value = 0 };
+
+    private relaySignal :: (sig: i32) abi(.c) {
+        e := c.errnoLocation().*;
+        b : [1]u8 = .[sig.(u8)];
+        c.write(signalPipe[1], b[0 ..].ptr, 1);
+        c.errnoLocation().* = e;
+    }
+
+    private openSignalPipe :: () -> bool {
+        if signalPipeState.load(.acquire) == 2 { return true; }
+        if signalPipeState.compareExchange(0, 1, .acquire, .acquire) != null {
+            while signalPipeState.load(.acquire) == 1 {}
+            return signalPipeState.load(.acquire) == 2;
+        }
+        fds : [2]c.Fd = ---;
+        if c.pipe(*fds) != 0 {
+            signalPipeState.store(0, .release);
+            return false;
+        }
+        // The handler never blocks on a full pipe. The read end blocks: a
+        // fiber core polls it before it reads.
+        if !socket.setNonblocking(fds[1].(i32)) or !setCloexec(fds[0].(i32)) or !setCloexec(fds[1].(i32)) {
+            c.close(fds[0]);
+            c.close(fds[1]);
+            signalPipeState.store(0, .release);
+            return false;
+        }
+        signalPipe = fds;
+        signalPipeState.store(2, .release);
+        return true;
+    }
+
+    // Waits through `context.io` until the process receives one of
+    // `signals`, and gives its number. From the first call on, each of
+    // `signals` goes to a handler of std in place of its default action: a
+    // SIGTERM no longer ends the process. A signal that arrives while no
+    // call waits stays for the next call. A signal that is not in `signals`
+    // and that an earlier call took a handler for is dropped. One caller
+    // waits at a time: two calls at the same time share one pipe, and each
+    // signal goes to one of them. Failed: `signals` is empty, holds a
+    // number outside 1 to 255, or the handler or the pipe fails.
+    waitSignal :: (signals: []i32) -> (i32, !SignalErr) {
+        if signals.len == 0 { raise .Failed; }
+        for sig in signals { if sig <= 0 or sig > 255 { raise .Failed; } }
+        if !openSignalPipe() { raise .Failed; }
+        for sig in signals {
+            if c.signal(sig, @reinterpret(usize, relaySignal)) == ~0.(usize) { raise .Failed; }
+        }
+        got := try readSignal();
+        while !names(signals, got) { got = try readSignal(); }
+        return got;
+    }
+
+    private names :: (signals: []i32, sig: i32) -> bool {
+        for s in signals { if s == sig { return true; } }
+        return false;
+    }
+
+    // The number of the next signal that the pipe of `waitSignal` holds.
+    private readSignal :: () -> (i32, !SignalErr) {
+        b : [1]u8 = ---;
+        parts : [1][]u8 = .[b[0 .. 1]];
+        n := context.io.operate(.fileReadStreaming(.{ handle = signalPipe[0].(i32).(i64), data = parts[0 .. 1] })) catch |e| {
+            match e {
+                case .Canceled: raise .Canceled;
+                else: raise .Failed;
+            }
+        };
+        if n != 1 { raise .Failed; }
+        return b[0].(i32);
     }
 
     // SIGPIPE disposition is process-wide.
