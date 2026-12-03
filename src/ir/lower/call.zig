@@ -4757,12 +4757,16 @@ fn boxedTagView(self: *Lowering, av: Ref) Ref {
 
 /// `@convert(T, v, alloc = context.allocator)` — the `impl Into(T) for S`
 /// conversion, funded from `alloc` and run with `context.allocator` bound to
-/// it. The call's default fills `alloc`, so three arguments arrive. An
-/// interface or open-set target has no allocating conversion; a pair with no
-/// impl is a diagnostic.
+/// it. The call's default fills `alloc`, so a well-formed call arrives with
+/// three arguments, the third possibly spliced. An interface or open-set
+/// target has no allocating conversion; a pair with no impl is a diagnostic.
 fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
-    if (c.args.len != 3) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{c.args.len});
+    var written: usize = 0;
+    for (c.args) |a| {
+        if (!self.authored_call_defaults.contains(a)) written += 1;
+    }
+    if (written < 2 or c.args.len != 3) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{written});
         return self.poison(.unresolved);
     }
     const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
