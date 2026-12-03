@@ -2345,7 +2345,9 @@ WorkerServer :: struct {
 
     // The read watch stays on from the first `readOn` until `readDrop`. `readOff` pauses the read events, and `readOn` runs
     // the read step again where bytes arrived during the pause: an
-    // edge-triggered watch reports no bytes that arrived before.
+    // edge-triggered watch reports no bytes that arrived before. Raises
+    // Register where the loop refuses the watch or the restart of the
+    // receive. A refused restart closed the connection.
     readOn :: (self: *WorkerServer, slot: i64) -> !event.Error {
         c: *Conn = self.slotAt(slot);
         core := self.core?!;
@@ -2372,8 +2374,16 @@ WorkerServer :: struct {
             return;
         }
         c.off(.readPaused);
-        if c.has(.recvRing) { self.recvRestart(slot); }
+        if c.has(.recvRing) and !self.recvRestart(slot) { raise .Register; }
         if c.has(.readPending) { self.scheduleRedrive(slot); }
+    }
+
+    // Closes `slot` after `readOn` failed. A refused restart of the receive
+    // closed it already.
+    readOnFault :: (self: *WorkerServer, slot: i64, c: *Conn) {
+        if c.state == CONN_FREE { return; }
+        self.emit(EventKind.READ_FAULT, slot, 0);
+        self.connClose(slot);
     }
 
     readOff :: (self: *WorkerServer, slot: i64) {
@@ -2634,12 +2644,14 @@ WorkerServer :: struct {
     }
 
     // A step of `slot` wants bytes: the receive that `recvStop` canceled
-    // goes on.
-    recvRestart :: (self: *WorkerServer, slot: i64) {
+    // goes on. False where the loop refuses the receive: `recvArm` closed
+    // the connection.
+    recvRestart :: (self: *WorkerServer, slot: i64) -> bool {
         c: *Conn = self.slotAt(slot);
-        if !c.has(.recvStopped) or !c.has(.watching) or c.has(.recvEof) { return; }
+        if !c.has(.recvStopped) or !c.has(.watching) or c.has(.recvEof) { return true; }
         c.on(.recvWanted);
-        if !c.has(.recvLive) { _ = self.recvArm(slot); }
+        if c.has(.recvLive) { return true; }
+        return self.recvArm(slot);
     }
 
     // Appends `n` received bytes to the read buffer of `slot`. A request in
@@ -3428,8 +3440,7 @@ WorkerServer :: struct {
                 rae := false;
                 self.readOn(i) catch { rae = true; };
                 if rae {
-                    self.emit(EventKind.READ_FAULT, i, 0);
-                    self.connClose(i);
+                    self.readOnFault(i, c);
                     continue;
                 }
             }
@@ -4653,7 +4664,9 @@ WorkerServer :: struct {
         if c.has(.recvRing) {
             c.off(.readPending);
             if c.has(.recvEof) { raise socket.Error.Closed; }
-            self.recvRestart(slot);
+            // A refused receive closes the connection, and the caller finds
+            // the close by the generation of the slot.
+            _ = self.recvRestart(slot);
             raise socket.Error.WouldBlock;
         }
         nq, re := socket.readNb(c.fd, buf, cap);
@@ -5341,8 +5354,7 @@ WorkerServer :: struct {
             rae := false;
             if !early { self.readOn(slot) catch { rae = true; }; }
             if rae {
-                self.emit(EventKind.READ_FAULT, slot, 0);
-                self.connClose(slot);
+                self.readOnFault(slot, conn);
                 return false;
             }
         }
@@ -5877,7 +5889,7 @@ WorkerServer :: struct {
         }
         // Bytes that came while the response went out stopped the receive
         // (`recvAppend`): the connection reads again.
-        if c.has(.recvStopped) { self.recvRestart(slot); }
+        if c.has(.recvStopped) and !self.recvRestart(slot) { return; }
         if c.has(.recvEof) {
             // In a serve, the `serveToEnd` that runs it serves the requests
             // in the buffer and closes the connection.
@@ -6010,8 +6022,8 @@ WorkerServer :: struct {
         context.io.netShutdown(c.fd, .send) catch {};
         are := false;
         self.readOn(slot) catch { are = true; };
-        if are {   // can't watch the fd: fall back to the abrupt close
-            self.connClose(slot);
+        if are {   // can't watch the fd: the abrupt close, where readOn did not close it
+            if c.state != CONN_FREE { self.connClose(slot); }
             return;
         }
         c.state = CONN_LINGER;
