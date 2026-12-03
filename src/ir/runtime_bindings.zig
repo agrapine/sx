@@ -14,12 +14,7 @@ pub const Binding = struct {
     name: []const u8,
 };
 
-const core = "modules/std/core.sx";
-
-pub const entries = [_]Binding{
-    // A boxed `@as` whose pairing has no conversion.
-    .{ .module = core, .name = "asRefused" },
-};
+pub const entries = [_]Binding{};
 
 pub fn find(name: []const u8) ?Binding {
     for (entries) |e| {

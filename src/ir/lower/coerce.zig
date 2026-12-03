@@ -17,7 +17,7 @@ const ParamImplEntry = Lowering.ParamImplEntry;
 
 /// Lower the `xx` operator (type coercion).
 /// Uses self.target_type for context when available. Handles:
-/// - Any → concrete type: compile error naming `@as` / `av.(T)` / `@unbox`
+/// - Any → concrete type: compile error naming `av.(T)` / `@unbox`
 /// - int → int: widen/narrow
 /// - int ↔ float: int_to_float/float_to_int
 pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
@@ -70,11 +70,11 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // PLANNING: the `xx`-head decision (conversions.zig). `.coerce` falls
     // through to the built-in ladder below.
     switch (self.coercionResolver().classifyXX(src_ty, dst_ty)) {
-        // A boxed value has three spelled readings; `xx` is none of them.
+        // A boxed value has two spelled readings; `xx` is neither of them.
         .unbox_any => {
             if (self.diagnostics) |d| {
                 const cs = self.builder.current_span;
-                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: '@as({s}, av)' converts it, 'av.({s})' asserts it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: 'av.({s})' asserts it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
             }
             return self.builder.constUndef(dst_ty);
         },
