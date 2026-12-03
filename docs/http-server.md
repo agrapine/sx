@@ -490,9 +490,9 @@ that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,
-with GOAWAY, after `h2IdleTimeoutMs` (default 300000; 0 keeps it). A
+with GOAWAY, after `h2IdleTimeoutMs` (default 300000; null keeps it). A
 connection whose queued frames make no progress for `h2WriteTimeoutMs`
-(default 30000) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
+(default 30000; null waits without a bound) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
 which ends once its last stream ends, within `shutdownTimeoutMs`.
 
 `tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
@@ -849,6 +849,16 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `requestCount` | requests per connection, then close |
 | `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
 | `shutdownTimeoutMs` | graceful-drain bound |
+
+`maxConn`, `maxBody`, `requestCount`, `timeoutRequestMs`,
+`timeoutKeepaliveMs`, `handlerTimeoutMs`, `h2IdleTimeoutMs` and
+`h2WriteTimeoutMs` are `?i64`. Null gives no limit. `maxConn`, `maxBody` and
+`requestCount` default to null, and the timeouts to 5000
+(`timeoutRequestMs`, `timeoutKeepaliveMs`), 30000 (`handlerTimeoutMs`,
+`h2WriteTimeoutMs`) and 300000 (`h2IdleTimeoutMs`). `init` raises
+`HttpErr.Config` for a value below 1. With no `maxConn`, a shard makes slots
+as connections come, up to 2147483647, and a connection that gets no memory
+for its slot is closed.
 | `onEvent`, `onEventCtx` | observability hook |
 | `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
 | `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |

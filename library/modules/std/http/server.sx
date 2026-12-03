@@ -172,8 +172,10 @@ Config :: struct {
     port: i64 = 8080;
     backlog: i32 = 128;
     // The connections of each shard, 1 to 2147483647: `run` on a worker of
-    // a `.pinned` core runs a shard on each worker of the core.
-    maxConn: i64 = 256;
+    // a `.pinned` core runs a shard on each worker of the core. Null: up to
+    // 2147483647, and a connection that gets no memory for its slot is
+    // closed.
+    maxConn: ?i64 = null;
     // MAXIMUM bytes one request (headers + body) may occupy. The
     // per-connection buffer starts at READ_BUF_INITIAL and grows on
     // demand toward this limit (a declared Content-Length sizes it in
@@ -184,16 +186,21 @@ Config :: struct {
     // declared Content-Length over this → 413 before any body is buffered;
     // a chunked body whose accumulated decoded length crosses this → 413 as
     // soon as a chunk-size header pushes the running total over (the data
-    // bytes for that chunk are never read into the slot). Defaults to
-    // readBufCap so it is always ≤ the buffer the raw request must fit in;
-    // set it smaller to reject big bodies without growing the read buffer.
-    // 0 means "use readBufCap" (the buffer cap is the hard ceiling either
-    // way — the raw request, framing included, can never exceed readBufCap).
-    maxBody: i64 = 0;
-    timeoutRequestMs: i64 = 5000;  // deliver a full request, or evicted
-    timeoutKeepaliveMs: i64 = 5000;// idle between requests, or evicted
-    requestCount: i64 = 100;        // requests per connection, then close
-    // Per-request handler deadline (ms; 0 = disabled). Bounds the time a
+    // bytes for that chunk are never read into the slot). Set it smaller
+    // than readBufCap to reject big bodies without growing the read buffer.
+    // Null, or a value past readBufCap, gives readBufCap: the raw request,
+    // framing included, can never exceed readBufCap.
+    maxBody: ?i64 = null;
+    // The time to deliver a whole request. A connection that takes longer
+    // closes. Null gives no limit.
+    timeoutRequestMs: ?i64 = 5000;
+    // The time a keep-alive connection waits between requests. A
+    // connection that waits longer closes. Null gives no limit.
+    timeoutKeepaliveMs: ?i64 = 5000;
+    // The requests of one connection. The connection closes after the
+    // last. Null gives no limit.
+    requestCount: ?i64 = null;
+    // Per-request handler deadline (ms; null = no limit). Bounds the time a
     // request may spend in CONN_HANDLING so one slow/hung handler can't
     // permanently consume capacity. ENFORCEMENT DIFFERS BY TIER:
     //   • ON A WORKER LOOP (under a `.pinned` core): a handler runs on the
@@ -206,7 +213,7 @@ Config :: struct {
     //   • ON A TASK OF EACH CONNECTION (no worker loop): the deadline is
     //     exposed to the handler (Request.deadlineMs) so a COOPERATIVE
     //     handler can self-limit; that is the only enforcement.
-    handlerTimeoutMs: i64 = 30000;
+    handlerTimeoutMs: ?i64 = 30000;
     // Header-block bounds (request-smuggling / resource-exhaustion guard):
     // too many header lines, or any single line too long, → 431.
     maxHeaders: i64 = 100;          // max header lines in one request
@@ -309,12 +316,12 @@ Config :: struct {
     // announces. A stream past it is refused, so it bounds the fibers that
     // one peer can cause.
     h2MaxStreams: i64 = 100;
-    // A connection with no open stream ends after this much time; 0 keeps
-    // it open.
-    h2IdleTimeoutMs: i64 = 300000;
+    // A connection with no open stream ends after this much time. Null
+    // keeps it open.
+    h2IdleTimeoutMs: ?i64 = 300000;
     // A connection whose queued frames make no progress for this much time
-    // ends; 0 waits without a bound.
-    h2WriteTimeoutMs: i64 = 30000;
+    // ends. Null waits without a bound.
+    h2WriteTimeoutMs: ?i64 = 30000;
     // Send an HTTP/2 PING after this many milliseconds with no inbound
     // traffic. Null disables keepalive PINGs.
     h2KeepaliveIntervalMs: ?i64 = null;
@@ -1190,7 +1197,11 @@ private newShard :: (srv: *Server, cfg: *Config, oa: Allocator, lfd: i32) -> ?*W
     dh : [*]?SlotIx = mem.alloc(oa, ?SlotIx, WHEEL_DUE + 1).ptr;
     if dh == null { return null; }
     rps : i64 = if cfg.readBufCap < READ_BUF_INITIAL then cfg.readBufCap else READ_BUF_INITIAL;
-    sh := mem.make(oa, WorkerServer{ srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps });
+    sh := mem.make(oa, WorkerServer{
+        srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps,
+        slotCap = cfg.maxConn ?? SLOT_LIMIT, requestCap = cfg.requestCount ?? i64.max, bodyCap = bodyCapOf(cfg),
+        requestMs = narrowMs(cfg.timeoutRequestMs), keepaliveMs = narrowMs(cfg.timeoutKeepaliveMs), handlerMs = narrowMs(cfg.handlerTimeoutMs),
+    });
     if sh == null {
         oa.deallocBytes(dh);
         return null;
@@ -1575,6 +1586,32 @@ private canonTarget :: (buf: [*]u8, req: *Request, pathOff: i64, pathStaticRoot:
 // The handler of each request of a server.
 Handler :: Closure(*Request, *Response) -> void;
 
+// A limit of `Config` holds a value of 1 or more, or null.
+private limitBad :: (v: ?i64) -> bool {
+    if n := v { return n < 1; }
+    return false;
+}
+
+// The time `ms` from now on the clock of `time.monoNs`, or none.
+private deadlineAfter :: (ms: ?i64) -> ?i64 {
+    n := ms ?? { return null; };
+    return time.monoNs() + n * 1000000;
+}
+
+// The body limit of a request: `maxBody`, at most `readBufCap`.
+private bodyCapOf :: (cfg: *Config) -> i64 {
+    if n := cfg.maxBody { if n < cfg.readBufCap { return n; } }
+    return cfg.readBufCap;
+}
+
+// A timeout of `Config` in one register: `init` refuses a value below 1,
+// and a value past 2^62 ms holds no deadline of the clock.
+private narrowMs :: (v: ?i64) -> ?@int(63, .signed) {
+    n := v ?? { return null; };
+    if n > (1 << 62) - 1 { return null; }
+    return n.(@int(63, .signed));
+}
+
 // A `Handler` that calls the callable that `p` points to.
 private borrowHandler :: (p: *$T) -> Handler {
     return .{ fnPtr = @callPtr(T), env = p };
@@ -1639,7 +1676,10 @@ Server :: struct {
         if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
             raise .Config;
         }
-        if cfg.maxConn < 1 or cfg.maxConn > SLOT_LIMIT { raise .Config; }
+        if limitBad(cfg.maxConn) or limitBad(cfg.requestCount) or limitBad(cfg.maxBody) or limitBad(cfg.timeoutRequestMs) or limitBad(cfg.timeoutKeepaliveMs) or limitBad(cfg.handlerTimeoutMs) or limitBad(cfg.h2IdleTimeoutMs) or limitBad(cfg.h2WriteTimeoutMs) {
+            raise .Config;
+        }
+        if n := cfg.maxConn { if n > SLOT_LIMIT { raise .Config; } }
         // A receive that no step reads grows a read buffer past
         // `readBufCap`, up to `READ_BUF_LIMIT`.
         if cfg.readBufCap < 1 or cfg.readBufCap > (1 << 30) { raise .Config; }
@@ -1908,7 +1948,7 @@ Server :: struct {
                 return;
             }
             fd := s.handle.(i32);
-            if self.taskLive.load(.seqCst) >= self.cfg.maxConn {
+            if self.taskLive.load(.seqCst) >= (self.cfg.maxConn ?? i64.max) {
                 fds : [1]i64 = .[ s.handle ];
                 context.io.netClose(fds[0 .. 1]);
                 sh.emit(EventKind.ACCEPT_FAULT, -1, 0);
@@ -2016,6 +2056,15 @@ WorkerServer :: struct {
     readPool: ?*PoolBuf = null;
     readPoolN: i64 = 0;
     readPoolSize: i64 = 0;
+    // The limits of `Config` that a request reads, set by `newShard`. Where
+    // `maxConn` or `requestCount` is null, `slotCap` or `requestCap` holds
+    // its largest value. `bodyCap` is at most `readBufCap`.
+    slotCap: i64 = 0;
+    requestCap: i64 = 0;
+    bodyCap: i64 = 0;
+    requestMs: ?@int(63, .signed) = null;
+    keepaliveMs: ?@int(63, .signed) = null;
+    handlerMs: ?@int(63, .signed) = null;
     wbufPool: ?*PoolBuf = null;
     wbufPoolN: i64 = 0;
     // `stopBegun` guards the one-time quiesce (listener removed, idles
@@ -2208,11 +2257,22 @@ WorkerServer :: struct {
     }
 
     // Sets the deadline of the slot `ms` from now and files it in the
-    // wheel.
-    setDeadline :: (self: *WorkerServer, slot: i64, c: *Conn, ms: i64) {
-        dl := self.deadlineIn(ms);
+    // wheel. With no `ms`, the slot has no deadline: the sweep takes it out
+    // of the wheel at its bucket and does not close it.
+    setDeadline :: (self: *WorkerServer, slot: i64, c: *Conn, ms: ?@int(63, .signed)) {
+        n := ms ?? {
+            c.deadline = null;
+            return;
+        };
+        dl := self.deadlineIn(n);
         c.deadline = dl.(@int(63, .signed));
         self.armSlot(slot, c, dl);
+    }
+
+    // The slot has no deadline, and leaves the wheel.
+    dropDeadline :: (self: *WorkerServer, slot: i64, c: *Conn) {
+        c.deadline = null;
+        self.wheelUnlink(slot);
     }
 
     // `event.deadlineIn(ms)`, from the tick of the worker of the shard.
@@ -2966,7 +3026,7 @@ WorkerServer :: struct {
     // index order. False at `maxConn` slots, or where the allocator has no
     // memory.
     addChunk :: (self: *WorkerServer) -> bool {
-        n := self.srv.cfg.maxConn - self.slotHigh;
+        n := self.slotCap - self.slotHigh;
         if n <= 0 { return false; }
         if n > CHUNK_SLOTS { n = CHUNK_SLOTS; }
         oa := self.srv.ownAlloc;
@@ -3215,8 +3275,7 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         c.off(.writeArmed);
         c.state = CONN_H2;
-        c.deadline = null;
-        self.wheelUnlink(slot);
+        self.dropDeadline(slot, c);
         if c.has(.recvRing) {
             self.readDrop(slot);
             if c.has(.rdLive) {
@@ -3252,7 +3311,7 @@ WorkerServer :: struct {
         }
         c.off(.readPaused);
         c.off(.readPending);
-        maxBody := if self.srv.cfg.maxBody > 0 then self.srv.cfg.maxBody else self.srv.cfg.readBufCap;
+        maxBody := self.srv.cfg.maxBody ?? self.srv.cfg.readBufCap;
         opts := H2ServeOpts{
             handler = self.srv.handler,
             maxStreams = self.srv.cfg.h2MaxStreams,
@@ -3260,7 +3319,7 @@ WorkerServer :: struct {
             writeTimeoutMs = self.srv.cfg.h2WriteTimeoutMs,
             keepaliveIntervalMs = self.srv.cfg.h2KeepaliveIntervalMs,
             keepaliveTimeoutMs = self.srv.cfg.h2KeepaliveTimeoutMs,
-            handlerTimeoutMs = if self.srv.cfg.handlerTimeoutMs > 0 then self.srv.cfg.handlerTimeoutMs else null,
+            handlerTimeoutMs = self.srv.cfg.handlerTimeoutMs,
             streamBody = self.srv.cfg.streamRequestBody, maxBody = maxBody,
             maxHeaderBlock = self.srv.cfg.readBufCap,
             serverName = self.srv.cfg.serverName,
@@ -3362,7 +3421,7 @@ WorkerServer :: struct {
             }
             countAdd(*self.stRequests, 1);
             c.state = CONN_READING;
-            self.setDeadline(i, c, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(i, c, self.requestMs);
             self.writeMore(i, false);
         }
     }
@@ -3436,7 +3495,7 @@ WorkerServer :: struct {
                 // request deadline is typically long expired by now and the
                 // next sweep would kill the 504 before it drains.
                 c.state = CONN_WRITING;
-                self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+                self.setDeadline(slot, c, self.requestMs);
                 self.writeMore(slot, false);
             }
             // a lingering conn expiring is NORMAL linger completion
@@ -3888,7 +3947,7 @@ WorkerServer :: struct {
         c.served = 0;
         c.off(.closeAfter);
         c.off(.zcOff);
-        self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+        self.setDeadline(slot, c, self.requestMs);
         // The accept counts before the read watch: the close of a slot whose
         // watch fails has its accept.
         countAdd(*self.stAccepted, 1);
@@ -3962,7 +4021,7 @@ WorkerServer :: struct {
             }
             c.state = CONN_READING;
             c.readLen = 0;
-            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.requestMs);
             self.readMore(slot);   // serve any request bytes already decrypted
             return;
         }
@@ -3987,13 +4046,10 @@ WorkerServer :: struct {
         self.tlsWantDrop(slot);
         // A handler that parked on the reactor path, or a `FiberJob`, gets a
         // handler deadline.
-        if self.srv.cfg.handlerTimeoutMs > 0 and (c.inlineFiber != null or c.has(.fiberOn)) {
-            dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
-            c.deadline = dl.(@int(63, .signed));
-            self.armSlot(slot, c, dl);
+        if c.inlineFiber != null or c.has(.fiberOn) {
+            self.setDeadline(slot, c, self.handlerMs);
         } else {
-            c.deadline = null;
-            self.wheelUnlink(slot);
+            self.dropDeadline(slot, c);
         }
     }
 
@@ -4019,7 +4075,7 @@ WorkerServer :: struct {
         self.emit(EventKind.PARSE_ERROR, slot, 400);
         // Give the handler's response time to materialize — the delivery
         // deadline may be mid-refresh-cycle from the aborted upload.
-        self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+        self.setDeadline(slot, c, self.requestMs);
     }
 
     // Decode the body framing buffered at the front of readBuf and copy
@@ -4174,7 +4230,7 @@ WorkerServer :: struct {
             progressed = true;
         }
         if progressed and self.slotAt(slot).state == CONN_BODY {
-            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, conn, self.requestMs);
         }
         return got;
     }
@@ -4237,17 +4293,9 @@ WorkerServer :: struct {
     }
 
     // The handler deadline of the slot from now, or none where
-    // `handlerTimeoutMs` is 0.
+    // `handlerTimeoutMs` is null.
     armHandlerDeadline :: (self: *WorkerServer, slot: i64) {
-        c: *Conn = self.slotAt(slot);
-        if self.srv.cfg.handlerTimeoutMs > 0 {
-            dl := self.deadlineIn(self.srv.cfg.handlerTimeoutMs);
-            c.deadline = dl.(@int(63, .signed));
-            self.armSlot(slot, c, dl);
-        } else {
-            c.deadline = null;
-            self.wheelUnlink(slot);
-        }
+        self.setDeadline(slot, self.slotAt(slot), self.handlerMs);
     }
 
     // Resume every stream that waits for the next turn of the loop.
@@ -4690,7 +4738,7 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         if c.state == CONN_KEEPALIVE {
             c.state = CONN_READING;
-            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.requestMs);
         }
         if c.has(.recvRing) {
             c.off(.readPending);
@@ -4882,9 +4930,9 @@ WorkerServer :: struct {
             if tokenListHas(cnv, "close") { req.keepAlive = false; }
             else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
             conn.served += 1;
-            keep := req.keepAlive and conn.served < self.srv.cfg.requestCount;
+            keep := req.keepAlive and conn.served < self.requestCap;
             isHead := asciiIeq(req.method, "head");
-            req.deadlineMs = self.srv.cfg.handlerTimeoutMs;
+            req.deadlineMs = self.handlerMs;
 
             // The framing state and the wait word of the body are in the
             // sidecar of the slot.
@@ -4933,7 +4981,7 @@ WorkerServer :: struct {
                 if rest > 0 { c.memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
                 conn.readLen = rest.(u32);
                 conn.resetParse();
-                self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
+                self.setDeadline(slot, conn, self.requestMs);
                 return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
             }
 
@@ -4964,19 +5012,13 @@ WorkerServer :: struct {
             conn.resetParse();
             // The request deadline bounds body progress: pumpBody refreshes
             // it on each piece.
-            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, conn, self.requestMs);
             conn.on(.fiberOn);
             self.fiberTasks.async(||_{ job } { runFiberJob(job); });
             return false;
         }
 
-        // The effective body-size ceiling. maxBody == 0 means "use the
-        // read-buffer cap" (the raw request, framing included, can never
-        // exceed readBufCap anyway). Otherwise clamp to readBufCap — a
-        // configured maxBody larger than the buffer is meaningless since the
-        // request can't be buffered past the cap.
-        maxBody := self.srv.cfg.maxBody;
-        if maxBody <= 0 or maxBody > self.srv.cfg.readBufCap { maxBody = self.srv.cfg.readBufCap; }
+        maxBody := self.bodyCap;
 
         // total = raw request bytes (request line + headers + CRLFCRLF + body
         // framing) to consume from the read buffer once dispatched.
@@ -5070,7 +5112,7 @@ WorkerServer :: struct {
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
 
         conn.served += 1;
-        keep := req.keepAlive and conn.served < self.srv.cfg.requestCount;
+        keep := req.keepAlive and conn.served < self.requestCap;
 
         // HEAD is decided by the PARSED method, before the handler
         // runs — a handler mutating req.method must not flip body
@@ -5079,7 +5121,7 @@ WorkerServer :: struct {
 
         // Expose the per-request budget to the handler (advisory; a
         // handler that parks on the reactor fiber is also loop-enforced).
-        req.deadlineMs = self.srv.cfg.handlerTimeoutMs;
+        req.deadlineMs = self.handlerMs;
 
         if reactor { return self.serveOnReactor(slot, *req, keep, isHead, total, false); }
 
@@ -5281,7 +5323,7 @@ WorkerServer :: struct {
                 conn.off(.ringHeld);
             }
             conn.state = CONN_READING;
-            self.setDeadline(slot, conn, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, conn, self.requestMs);
             rae := false;
             if !early { self.readOn(slot) catch { rae = true; }; }
             if rae {
@@ -5711,7 +5753,7 @@ WorkerServer :: struct {
         // `WBUF_RETAIN_CAP`: `serveBuffered` sends the burst at once.
         if inServe and c.readLen > 0 and !c.has(.outOwned) and !c.has(.closeAfter) and !c.has(.vecOut) and !c.switching() and c.outLen < WBUF_RETAIN_CAP {
             c.state = CONN_READING;
-            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.requestMs);
             return;
         }
         while true {
@@ -5824,15 +5866,15 @@ WorkerServer :: struct {
             // in the buffer and closes the connection.
             c.state = CONN_READING;
             if !inServe { self.serveToEnd(slot); }
-            else if c.readLen > 0 { self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs); }
+            else if c.readLen > 0 { self.setDeadline(slot, c, self.requestMs); }
         } else if c.readLen > 0 {
             // pipelined bytes already buffered: keep serving
             c.state = CONN_READING;
-            self.setDeadline(slot, c, self.srv.cfg.timeoutRequestMs);
+            self.setDeadline(slot, c, self.requestMs);
             if !inServe { self.serveBuffered(slot); }
         } else {
             c.state = CONN_KEEPALIVE;
-            self.setDeadline(slot, c, self.srv.cfg.timeoutKeepaliveMs);
+            self.setDeadline(slot, c, self.keepaliveMs);
             if c.inlineFiber == null and !c.has(.fiberOn) { self.idleReadBuf(c); }
             if !c.has(.writeInFlight) { self.idleWbuf(c); }
         }
@@ -5958,7 +6000,7 @@ WorkerServer :: struct {
         c.state = CONN_LINGER;
         c.readLen = 0;
         c.resetParse();
-        self.setDeadline(slot, c, self.srv.cfg.lingerTimeoutMs);
+        self.setDeadline(slot, c, self.srv.cfg.lingerTimeoutMs.(@int(63, .signed)));
         // Level-triggered: bytes that arrived before the re-arm are
         // reported on the next wait; drain what is already queued now.
         self.lingerDrain(slot);
@@ -6021,7 +6063,7 @@ WorkerServer :: struct {
         self.slotAt(slot).resetParse();
         // error closes linger so the response above actually lands.
         self.slotAt(slot).on(.lingerClose);
-        self.setDeadline(slot, self.slotAt(slot), self.srv.cfg.timeoutRequestMs);
+        self.setDeadline(slot, self.slotAt(slot), self.requestMs);
         errArena := mem.Arena.init(self.srv.ownAlloc, 4096);
         push .{ allocator = errArena } {
             // headOnly=false: an error reply may not know the method (the
@@ -6102,7 +6144,7 @@ private TaskConn :: struct {
     dateSecs: i64 = 0;
 
     // Reads bytes of the connection into `dst` before `deadlineNs`.
-    readSome :: (self: *TaskConn, dst: [*]u8, cap: i64, deadlineNs: i64) -> (i64, !TaskErr) {
+    readSome :: (self: *TaskConn, dst: [*]u8, cap: i64, deadlineNs: ?i64) -> (i64, !TaskErr) {
         if tls := self.tls {
             while true {
                 n, step := tls.read(dst, cap);
@@ -6140,7 +6182,7 @@ private TaskConn :: struct {
         b := body;
         while h.len + b.len > 0 {
             parts : [1][]u8 = .[ b ];
-            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.ms(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
+            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.untilNs(deadlineAfter(srv.cfg.timeoutRequestMs))) catch { raise .Closed; };
             if n <= 0 { raise .Closed; }
             taskCount(*srv.shard.stBytesOut, n);
             if n < h.len {
@@ -6164,7 +6206,7 @@ private TaskConn :: struct {
             }
             if step == TlsStep.Done or step == TlsStep.WantRead or step == TlsStep.WantWrite {
                 want : FdWant = if step == TlsStep.WantRead then .read else .write;
-                ready := socket.awaitReady(self.fd, want, time.monoNs() + srv.cfg.timeoutRequestMs * 1000000) catch { raise .Closed; };
+                ready := socket.awaitReady(self.fd, want, deadlineAfter(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
                 if !ready { raise .Closed; }
                 continue;
             }
@@ -6182,7 +6224,7 @@ private TaskConn :: struct {
     }
 
     handshakeSteps :: (self: *TaskConn, tls: TlsConn) -> bool {
-        deadline := time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000;
+        deadline := deadlineAfter(self.srv.cfg.timeoutRequestMs);
         while true {
             step := tls.handshake();
             if step == TlsStep.Done { return true; }
@@ -6425,7 +6467,7 @@ private TaskConn :: struct {
             self.bodyAt += n;
             return n;
         }
-        n := self.readSome(dst, want, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch |e| {
+        n := self.readSome(dst, want, deadlineAfter(self.srv.cfg.timeoutRequestMs)) catch |e| {
             self.bodyFault = if e == .Timeout then .Timeout else .Read;
             return null;
         };
@@ -6478,7 +6520,7 @@ private TaskConn :: struct {
                 return false;
             }
         }
-        n := self.readSome(*self.buf[self.len], self.cap - self.len, time.monoNs() + self.srv.cfg.timeoutRequestMs * 1000000) catch |e| {
+        n := self.readSome(*self.buf[self.len], self.cap - self.len, deadlineAfter(self.srv.cfg.timeoutRequestMs)) catch |e| {
             self.bodyFault = if e == .Timeout then .Timeout else .Read;
             return false;
         };
@@ -6530,7 +6572,7 @@ private TaskConn :: struct {
         srv := self.srv;
         sh := srv.shard;
         cfg := *srv.cfg;
-        deadline := time.monoNs() + cfg.timeoutRequestMs * 1000000;
+        deadline := deadlineAfter(cfg.timeoutRequestMs);
         scan : i64 = 0;
         contSent := false;
         resume : ChunkScan = .{};
@@ -6549,7 +6591,7 @@ private TaskConn :: struct {
                     return false;
                 }
                 wait := if self.served == 0 then cfg.timeoutRequestMs else cfg.timeoutKeepaliveMs;
-                n, re := self.readSome(self.buf, self.cap, time.monoNs() + wait * 1000000);
+                n, re := self.readSome(self.buf, self.cap, deadlineAfter(wait));
                 @atomicStore(u32, *self.idle, 0, .seqCst);
                 if re {
                     if re == .Timeout {
@@ -6560,7 +6602,7 @@ private TaskConn :: struct {
                 }
                 taskCount(*sh.stBytesIn, n);
                 self.len = n;
-                deadline = time.monoNs() + cfg.timeoutRequestMs * 1000000;
+                deadline = deadlineAfter(cfg.timeoutRequestMs);
             }
             // the cleartext preface of HTTP/2, on the first request.
             if self.tls == null and self.served == 0 {
@@ -6594,8 +6636,7 @@ private TaskConn :: struct {
                 streamed = true;
                 break;
             }
-            maxBody := cfg.maxBody;
-            if maxBody <= 0 or maxBody > cfg.readBufCap { maxBody = cfg.readBufCap; }
+            maxBody := bodyCapOf(cfg);
             bodyStart := he + 4;
             if hd.teCount > 0 {
                 cr := decodeChunked(*self.buf[bodyStart], self.len - bodyStart, maxBody, resume);
@@ -6637,9 +6678,9 @@ private TaskConn :: struct {
         if tokenListHas(cnv, "close") { req.keepAlive = false; }
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
         self.served += 1;
-        keep := req.keepAlive and self.served < cfg.requestCount;
+        keep := req.keepAlive and self.served < (cfg.requestCount ?? i64.max);
         isHead := asciiIeq(req.method, "head");
-        req.deadlineMs = cfg.handlerTimeoutMs;
+        req.deadlineMs = narrowMs(cfg.handlerTimeoutMs);
         if streamed {
             if hd.expectContinue {
                 self.writeAll("HTTP/1.1 100 Continue\r\n\r\n", "") catch { return false; };
@@ -6742,7 +6783,7 @@ private TaskConn :: struct {
 
     // Reads more bytes of the request before `deadlineNs`. False where the
     // connection ended: a timeout answers 408.
-    readMore :: (self: *TaskConn, deadlineNs: i64) -> bool {
+    readMore :: (self: *TaskConn, deadlineNs: ?i64) -> bool {
         n := self.readSome(*self.buf[self.len], self.cap - self.len, deadlineNs) catch |e| {
             if e == .Timeout { self.errorClose(408, true); }
             return false;
@@ -6774,7 +6815,7 @@ private TaskConn :: struct {
     serveH2 :: (self: *TaskConn) {
         srv := self.srv;
         cfg := *srv.cfg;
-        maxBody := if cfg.maxBody > 0 then cfg.maxBody else cfg.readBufCap;
+        maxBody := cfg.maxBody ?? cfg.readBufCap;
         opts := H2ServeOpts{
             handler = srv.handler,
             maxStreams = cfg.h2MaxStreams,
