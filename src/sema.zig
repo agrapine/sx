@@ -915,13 +915,6 @@ pub const Analyzer = struct {
                     }
                 }
                 const callee_name = self.resolveCalleeName(call_node) orelse return Type.unresolved;
-                if (std.mem.eql(u8, callee_name, "@intCast") and call_node.args.len == 2) {
-                    const fields = self.allocator.dupe(Type, &.{
-                        self.resolveTypeNode(call_node.args[0]),
-                        .{ .error_type = "IntCastError" },
-                    }) catch return .unresolved;
-                    return .{ .tuple_type = .{ .field_types = fields, .field_names = null } };
-                }
                 if (std.mem.eql(u8, callee_name, "@field") and call_node.args.len == 2) {
                     const obj_ty = self.inferExprType(call_node.args[0]);
                     const index = self.constIndexValue(call_node.args[1]) orelse return .any_type;
