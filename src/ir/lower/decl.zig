@@ -1524,7 +1524,11 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             },
             .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) self.scanDecls(ns.decls);
+                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) {
+                    self.namespace_scan_depth += 1;
+                    defer self.namespace_scan_depth -= 1;
+                    self.scanDecls(ns.decls);
+                }
             },
             .ufcs_alias => |ua| {
                 if (decl.visibility == .private) {
@@ -1629,11 +1633,14 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     }
     // Every mutable-global symbol now exists, so relocatable initializers can
     // refer forward as well as backward (`p : *T = @later`). Fill payloads in
-    // a separate pass without changing declaration/global ordering.
-    for (decls) |decl| {
-        if (decl.data != .var_decl) continue;
-        self.setDeclarationContext(decl);
-        initializeTopLevelGlobal(self, &decl.data.var_decl);
+    // a separate pass without changing declaration/global ordering. A
+    // namespace's globals wait for the outermost scan's pass, which comes after
+    // every list it entered registered its globals.
+    if (self.namespace_scan_depth > 0) {
+        for (decls) |decl| if (decl.data == .var_decl) self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory");
+    } else {
+        initializeTopLevelGlobals(self, self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory"));
+        initializeTopLevelGlobals(self, decls);
     }
     // Pass 2b: untyped consts whose RHS is a CONST-AGGREGATE leaf
     // (`L :: K.len`, `E :: K[1]`, `R :: LIT.r`) register with the count
@@ -2141,6 +2148,14 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     const info = program_index_mod.GlobalInfo{ .id = gid, .ty = var_ty };
     self.global_decl_infos.put(vd, info) catch @panic("out of memory while indexing global declaration identity");
     self.putGlobal(self.declId(.{ .var_decl = vd }, self.current_source_file), vd.name, info);
+}
+
+fn initializeTopLevelGlobals(self: *Lowering, decls: []const *const Node) void {
+    for (decls) |decl| {
+        if (decl.data != .var_decl) continue;
+        self.setDeclarationContext(decl);
+        initializeTopLevelGlobal(self, &decl.data.var_decl);
+    }
 }
 
 /// Register and initialize the global `node` declares before its scan's
