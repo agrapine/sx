@@ -849,6 +849,9 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `requestCount` | requests per connection, then close |
 | `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
 | `shutdownTimeoutMs` | graceful-drain bound |
+| `onEvent`, `onEventCtx` | observability hook |
+| `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
+| `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |
 
 `maxConn`, `maxBody`, `requestCount`, `timeoutRequestMs`,
 `timeoutKeepaliveMs`, `handlerTimeoutMs`, `h2IdleTimeoutMs` and
@@ -856,12 +859,10 @@ rejected/timeout/5xx counters for abuse or saturation.
 `requestCount` default to null, and the timeouts to 5000
 (`timeoutRequestMs`, `timeoutKeepaliveMs`), 30000 (`handlerTimeoutMs`,
 `h2WriteTimeoutMs`) and 300000 (`h2IdleTimeoutMs`). `init` raises
-`HttpErr.Config` for a value below 1. With no `maxConn`, a shard makes slots
+`HttpErr.Config` for a value below 1, and takes a timeout above 2^40 ms
+(about 34 years) as 2^40 ms. With no `maxConn`, a shard makes slots
 as connections come, up to 2147483647, and a connection that gets no memory
 for its slot is closed.
-| `onEvent`, `onEventCtx` | observability hook |
-| `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
-| `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |
 
 ---
 
