@@ -166,30 +166,32 @@ pub const DocumentStore = struct {
         self.allocator.destroy(doc);
     }
 
-    pub fn evict(self: *DocumentStore, path: []const u8) void {
-        const removed = self.by_path.fetchRemove(path) orelse blk: {
-            var buffer: KeyBuffer = undefined;
-            const key = self.canonKey(&buffer, path);
-            if (std.mem.eql(u8, key, path)) break :blk null;
-            break :blk self.by_path.fetchRemove(key);
-        };
-        if (removed) |entry| self.destroyDocument(entry.value);
-        self.reclaim();
+    fn isWithinPrefix(self: *const DocumentStore, prefix: []const u8, path: []const u8) bool {
+        var buffer = std.heap.stackFallback(key_capacity, self.backing);
+        const scratch = buffer.get();
+        const path_canon = sx.imports.canonicalizePath(scratch, path) catch return false;
+        defer scratch.free(path_canon);
+        const rel = (sx.imports.relativePath(scratch, prefix, path_canon) catch return false) orelse return false;
+        defer scratch.free(rel);
+        return !std.mem.eql(u8, rel, "..") and !std.mem.startsWith(u8, rel, "../");
     }
 
-    fn hasPathPrefix(path: []const u8, prefix: []const u8) bool {
-        if (prefix.len == 0 or !std.mem.startsWith(u8, path, prefix)) return false;
-        return path.len == prefix.len or prefix[prefix.len - 1] == '/' or path[prefix.len] == '/';
-    }
-
-    /// Evicts every loaded document whose canonical path is outside `keep_prefix`.
+    /// Evicts every loaded document outside `keep_prefix`.
     pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: []const u8) void {
-        var buffer: KeyBuffer = undefined;
-        const keep_key = self.canonKey(&buffer, keep_prefix);
+        var keep_buffer = std.heap.stackFallback(key_capacity, self.backing);
+        const keep_alloc = keep_buffer.get();
+        const keep_canon: ?[]const u8 = if (keep_prefix.len == 0)
+            null
+        else
+            sx.imports.canonicalizePath(keep_alloc, keep_prefix) catch null;
+        defer if (keep_canon) |prefix| keep_alloc.free(prefix);
+
         var it = self.by_path.iterator();
         while (it.next()) |entry| {
             const path = entry.key_ptr.*;
-            if (hasPathPrefix(path, keep_key) or hasPathPrefix(path, keep_prefix)) continue;
+            if (keep_canon) |prefix| {
+                if (self.isWithinPrefix(prefix, path)) continue;
+            }
             const doc = entry.value_ptr.*;
             self.by_path.removeByPtr(entry.key_ptr);
             self.destroyDocument(doc);
@@ -433,9 +435,10 @@ pub const DocumentStore = struct {
             if (decl.data == .c_import_decl and publication == .published) {
                 if (sx.imports.processCImport(allocator, decl, sx.imports.dirName(doc.path), paths, null)) |result| {
                     const ci = decl.data.c_import_decl;
+                    const doc_path = try allocator.dupe(u8, doc.path);
                     for (result.fn_decls, result.locations) |fd, loc| {
                         if (ci.name == null) {
-                            fd.source_file = doc.path;
+                            fd.source_file = doc_path;
                             try expanded.append(allocator, fd);
                         }
                         if (fd.data == .fn_decl) {
@@ -446,13 +449,13 @@ pub const DocumentStore = struct {
                         const ns = try allocator.create(sx.ast.Node);
                         ns.* = .{
                             .span = decl.span,
-                            .source_file = doc.path,
+                            .source_file = doc_path,
                             .visibility = decl.visibility,
                             .data = .{ .namespace_decl = .{
                                 .name = name,
                                 .decls = result.fn_decls,
                                 .own_decls = result.fn_decls,
-                                .target_module_path = doc.path,
+                                .target_module_path = doc_path,
                                 .is_raw = ci.is_raw,
                             } },
                         };

@@ -793,11 +793,7 @@ fn admitOpenVariantsIn(
 /// `std.sx` is in the dep graph, `Context` is declared and every sx
 /// function gets the implicit param. Otherwise the program runs with a
 /// bare C ABI (no global Context, no implicit param, no FFI wrappers).
-pub fn detectContextDecl(decls: []const *const Node) bool {
-    return detectContextDeclWithAlloc(std.heap.page_allocator, decls);
-}
-
-fn detectContextDeclWithAlloc(alloc: std.mem.Allocator, decls: []const *const Node) bool {
+pub fn detectContextDecl(alloc: std.mem.Allocator, decls: []const *const Node) bool {
     var namespaces = ast.DeclLists.init(alloc);
     defer namespaces.deinit();
     return detectContextDeclIn(decls, &namespaces);
@@ -825,7 +821,7 @@ pub fn isContextDecl(decl: *const Node) bool {
 
 /// Implicit-context mode is on exactly when `decls` declare `Context`.
 pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
-    self.implicit_ctx_enabled = detectContextDeclWithAlloc(self.alloc, decls);
+    self.implicit_ctx_enabled = detectContextDecl(self.alloc, decls);
     self.module.has_implicit_ctx = self.implicit_ctx_enabled;
 }
 
@@ -1276,28 +1272,11 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     reserveErrorSetSlots(self, decls);
     self.resolveForwardIdentifierAliases(decls);
     resolveErrorCompositionAliases(self, decls);
-    var pending = std.ArrayList(*const Node).empty;
-    defer pending.deinit(self.alloc);
-    var all_vars = std.ArrayList(*const Node).empty;
-    defer all_vars.deinit(self.alloc);
+    var local_decls: std.ArrayListUnmanaged(*const Node) = .empty;
+    defer local_decls.deinit(self.alloc);
     for (decls) |decl| {
         if (!claimDecl(self, decl)) continue;
         if (decl.data == .namespace_decl) {
-            if (pending.items.len > 0) {
-                var foreign = std.ArrayList(*const Node).empty;
-                defer foreign.deinit(self.alloc);
-                var keep: usize = 0;
-                for (pending.items) |p| {
-                    if (differentSource(self, p.source_file, decl.source_file)) {
-                        foreign.append(self.alloc, p) catch @panic("out of memory");
-                    } else {
-                        pending.items[keep] = p;
-                        keep += 1;
-                    }
-                }
-                pending.items.len = keep;
-                if (foreign.items.len > 0) finishScannedDecls(self, foreign.items);
-            }
             self.setDeclarationContext(decl);
             const ns = &decl.data.namespace_decl;
             self.registerNamespacedRuntimeClasses(ns);
@@ -1306,11 +1285,9 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                 defer self.namespace_scan_depth -= 1;
                 self.scanDecls(ns.decls);
             }
-            pending.append(self.alloc, decl) catch @panic("out of memory");
             continue;
         }
-        pending.append(self.alloc, decl) catch @panic("out of memory");
-        if (decl.data == .var_decl) all_vars.append(self.alloc, decl) catch @panic("out of memory");
+        local_decls.append(self.alloc, decl) catch @panic("out of memory");
         self.setDeclarationContext(decl);
         switch (decl.data) {
             .fn_decl => |fd| {
@@ -1615,26 +1592,40 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             else => {},
         }
     }
-    if (pending.items.len > 0) finishScannedDecls(self, pending.items);
-    // Every mutable-global symbol now exists, so relocatable initializers can
-    // refer forward as well as backward (`p : *T = @later`). Fill payloads in
-    // a separate pass without changing declaration/global ordering. A
-    // namespace's globals wait for the outermost scan's pass, which comes after
-    // every list it entered registered its globals.
+    finishScannedDecls(self, local_decls.items);
     if (self.namespace_scan_depth > 0) {
-        for (all_vars.items) |decl| self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory");
-    } else {
-        const ns_globals = self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory");
-        defer self.alloc.free(ns_globals);
-        initializeTopLevelGlobals(self, ns_globals);
-        initializeTopLevelGlobals(self, all_vars.items);
+        for (local_decls.items) |decl| {
+            switch (decl.data) {
+                .var_decl => self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory"),
+                .impl_block => |*ib| if (!self.registered_protocol_impls.contains(ib)) {
+                    self.deferred_namespace_decls.append(self.alloc, decl) catch @panic("out of memory");
+                },
+                .const_decl => |*cd| {
+                    const ref: imports.RawDeclRef = .{ .const_decl = cd };
+                    if (self.program_index.forRef(.module_const, ref) == null and
+                        self.program_index.forRef(.type_alias, ref) == null)
+                    {
+                        self.deferred_namespace_decls.append(self.alloc, decl) catch @panic("out of memory");
+                    }
+                },
+                else => {},
+            }
+        }
+        return;
     }
-}
-
-fn differentSource(self: *const Lowering, a: ?[]const u8, b: ?[]const u8) bool {
-    const sa = a orelse self.main_file orelse return false;
-    const sb = b orelse self.main_file orelse return false;
-    return !std.mem.eql(u8, sa, sb);
+    if (self.deferred_namespace_decls.items.len > 0) {
+        const deferred = self.deferred_namespace_decls.toOwnedSlice(self.alloc) catch @panic("out of memory");
+        defer self.alloc.free(deferred);
+        finishScannedDecls(self, deferred);
+    }
+    // Every mutable-global symbol exists, so relocatable initializers can
+    // refer forward as well as backward (`p : *T = @later`).
+    if (self.namespace_globals.items.len > 0) {
+        const globals = self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory");
+        defer self.alloc.free(globals);
+        initializeTopLevelGlobals(self, globals);
+    }
+    initializeTopLevelGlobals(self, local_decls.items);
 }
 
 fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {

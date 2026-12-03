@@ -174,12 +174,18 @@ inline if @host.os == .macos {
                         stream := pc.routeChat() catch { return; };
                         defer stream.close();
                         pstr := *stream;
-                        reader := io.async(||_{ pstr, pa, pe } -> (i64, !grpc.Error) {
+                        recvCount : i64 = 0;
+                        readerDone : i64 = 0;
+                        prc := *recvCount;
+                        prd := *readerDone;
+                        reader := io.async(||_{ pstr, pa, pe, prc, prd } -> (i64, !grpc.Error) {
+                            defer { @atomicStore(i64, prd, 1, .release); }
                             n := 0;
                             push .{ allocator = pa.* } {
                                 while point := try pstr.recv() {
                                     pe.write(format("received {}\n", point.latitude));
                                     n += 1;
+                                    @atomicStore(i64, prc, n, .release);
                                 }
                             }
                             n
@@ -187,7 +193,9 @@ inline if @host.os == .macos {
                         for i in 1..4 {
                             push .{ allocator = pa.* } { pe.write(format("send {}\n", i)); }
                             stream.send(.{ latitude = i.(i32) }) catch { return; };
-                            io.sleep(io.ms(50)) catch {};
+                            while @atomicLoad(i64, prc, .acquire) < i and @atomicLoad(i64, prd, .acquire) == 0 {
+                                io.sleep(io.ms(1)) catch {};
+                            }
                         }
                         stream.closeSend() catch { return; };
                         received := reader.await() catch { return; };
@@ -337,9 +345,13 @@ inline if @host.os == .macos {
     }
 
     grpcWriteDeadlineLeavesConn :: scope {
+        unaryArrived : i64 = 0;
+        streamDone : i64 = 0;
+
         serve :: (arg: *void) -> *void abi(.c) {
             p : *Peer = arg;
             push .{ allocator = p.arena } {
+                defer { @atomicStore(i64, *unaryArrived, 1, .release); }
                 if !p.accept() { return null; }
                 window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
                 p.write(0x4, 0, 0, window[..]);
@@ -347,7 +359,8 @@ inline if @host.os == .macos {
                 p.write(0x8, 0, 0, increment[..]);
                 r := p.request() ?? { return null; };
                 if !p.body(*r) { return null; }
-                io.sleep(io.ms(450)) catch {};
+                @atomicStore(i64, *unaryArrived, 1, .release);
+                while @atomicLoad(i64, *streamDone, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
                 p.head(r.stream);
                 feature := guide.Feature{ name = "answered at 450 ms" };
                 p.write(0x0, 0, r.stream, grpcFrame(*feature));
@@ -361,6 +374,8 @@ inline if @host.os == .macos {
         }
 
         @test("client stream write waiting past deadline leaves connection usable for unary call") {
+            @atomicStore(i64, *unaryArrived, 0, .release);
+            @atomicStore(i64, *streamDone, 0, .release);
             peer := Peer.open();
             defer peer.deinit();
             t := try thread.Thread.spawn(serve, *peer);
@@ -393,13 +408,15 @@ inline if @host.os == .macos {
                     }
                 });
                 pg.async(||_{ pch, payload, pa, pe } {
-                    io.sleep(io.ms(40)) catch {};
-                    push .{ grpcDeadline = grpc.within(120) } {
+                    defer { @atomicStore(i64, *streamDone, 1, .release); }
+                    while @atomicLoad(i64, *unaryArrived, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
+                    push .{ grpcDeadline = grpc.within(200) } {
                         route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
                         defer route.close();
                         while true {
                             route.send(.{ name = payload }) catch |e| {
                                 push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                                @atomicStore(i64, *streamDone, 1, .release);
                                 break;
                             };
                         }
@@ -419,16 +436,22 @@ inline if @host.os == .macos {
     }
 
     grpcCancelWaitingWrite :: scope {
+        stream1Arrived : i64 = 0;
+        unaryStarted : i64 = 0;
+        streamCanceled : i64 = 0;
+
         serve :: (arg: *void) -> *void abi(.c) {
             p : *Peer = arg;
             push .{ allocator = p.arena } {
+                defer { @atomicStore(i64, *stream1Arrived, 1, .release); }
                 if !p.accept() { return null; }
                 window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
                 p.write(0x4, 0, 0, window[..]);
                 increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
                 p.write(0x8, 0, 0, increment[..]);
                 if p.request() == null { return null; }
-                io.sleep(io.ms(450)) catch {};
+                @atomicStore(i64, *stream1Arrived, 1, .release);
+                while @atomicLoad(i64, *streamCanceled, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
                 r := p.request() ?? { return null; };
                 if !p.body(*r) { return null; }
                 p.head(r.stream);
@@ -441,6 +464,9 @@ inline if @host.os == .macos {
         }
 
         @test("cancelling a client stream waiting to write lets queued unary call flush and finish") {
+            @atomicStore(i64, *stream1Arrived, 0, .release);
+            @atomicStore(i64, *unaryStarted, 0, .release);
+            @atomicStore(i64, *streamCanceled, 0, .release);
             peer := Peer.open();
             defer peer.deinit();
             t := try thread.Thread.spawn(serve, *peer);
@@ -467,6 +493,7 @@ inline if @host.os == .macos {
                 g : io.Group = .{};
                 pg := *g;
                 pg.async(||_{ pch, payload, pa, pe } {
+                    defer { @atomicStore(i64, *streamCanceled, 1, .release); }
                     task := io.async(||_{ pch, payload, pa } -> (i64, !grpc.Error) {
                         route := try pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute");
                         defer route.close();
@@ -477,12 +504,17 @@ inline if @host.os == .macos {
                         }
                         sent
                     });
-                    io.sleep(io.ms(180)) catch {};
+                    while @atomicLoad(i64, *unaryStarted, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
+                    io.sleep(io.ms(50)) catch {};
                     _, e := task.cancel();
                     push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                    @atomicStore(i64, *streamCanceled, 1, .release);
                 });
                 pg.async(||_{ pc, pa, pe } {
-                    io.sleep(io.ms(100)) catch {};
+                    defer { @atomicStore(i64, *unaryStarted, 1, .release); }
+                    while @atomicLoad(i64, *stream1Arrived, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
+                    io.sleep(io.ms(50)) catch {};
+                    @atomicStore(i64, *unaryStarted, 1, .release);
                     push .{ allocator = pa.*, grpcDeadline = grpc.within(4000) } {
                         feature, e := pc.getFeature(.{ latitude = 2 });
                         if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
@@ -502,12 +534,16 @@ inline if @host.os == .macos {
     }
 
     grpcCancelResetsStream :: scope {
+        firstArrived : i64 = 0;
+
         serve :: (arg: *void) -> *void abi(.c) {
             p : *Peer = arg;
             push .{ allocator = p.arena } {
+                defer { @atomicStore(i64, *firstArrived, 1, .release); }
                 if !p.accept() { return null; }
                 first := p.request() ?? { return null; };
                 if !p.body(*first) { return null; }
+                @atomicStore(i64, *firstArrived, 1, .release);
                 r := p.request() ?? { return null; };
                 if !p.body(*r) { return null; }
                 p.head(r.stream);
@@ -520,6 +556,7 @@ inline if @host.os == .macos {
         }
 
         @test("cancelling a call task resets its stream and keeps connection usable") {
+            @atomicStore(i64, *firstArrived, 0, .release);
             peer := Peer.open();
             defer peer.deinit();
             t := try thread.Thread.spawn(serve, *peer);
@@ -546,7 +583,7 @@ inline if @host.os == .macos {
                     task := io.async(||_{ pc, pa } -> (guide.Feature, !grpc.Error) {
                         push .{ allocator = pa.* } { return pc.getFeature(.{ latitude = 1 }); }
                     });
-                    io.sleep(io.ms(40)) catch {};
+                    while @atomicLoad(i64, *firstArrived, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
                     _, e := task.cancel();
                     pCancelled.* = e == .Cancelled;
                     push .{ allocator = pa.* } {
@@ -567,11 +604,13 @@ inline if @host.os == .macos {
     }
 
     grpcBreakWhileWriteWaits :: scope {
+        unaryArrived : i64 = 0;
         unaryEnded : i64 = 0;
 
         serve :: (arg: *void) -> *void abi(.c) {
             p : *Peer = arg;
             push .{ allocator = p.arena } {
+                defer { @atomicStore(i64, *unaryArrived, 1, .release); }
                 if !p.accept() { return null; }
                 window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
                 p.write(0x4, 0, 0, window[..]);
@@ -579,6 +618,7 @@ inline if @host.os == .macos {
                 p.write(0x8, 0, 0, increment[..]);
                 r := p.request() ?? { return null; };
                 if !p.body(*r) { return null; }
+                @atomicStore(i64, *unaryArrived, 1, .release);
                 if p.request() == null { return null; }
                 io.sleep(io.ms(120)) catch {};
                 socket.shutdown(p.fd, socket.SHUT_WR);
@@ -591,6 +631,7 @@ inline if @host.os == .macos {
         }
 
         @test("connection break while client stream waits to write ends both calls with Unavailable") {
+            @atomicStore(i64, *unaryArrived, 0, .release);
             @atomicStore(i64, *unaryEnded, 0, .release);
 
             peer := Peer.open();
@@ -626,7 +667,7 @@ inline if @host.os == .macos {
                     @atomicStore(i64, *unaryEnded, 1, .release);
                 });
                 pg.async(||_{ pch, payload, pa, pe } {
-                    io.sleep(io.ms(40)) catch {};
+                    while @atomicLoad(i64, *unaryArrived, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
                     push .{ grpcDeadline = grpc.within(5000) } {
                         route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
                         defer route.close();
@@ -707,9 +748,13 @@ inline if @host.os == .macos {
     }
 
     grpcUnaryWhileClientStreamWaits :: scope {
+        unaryArrived : i64 = 0;
+        unaryDone : i64 = 0;
+
         serve :: (arg: *void) -> *void abi(.c) {
             p : *Peer = arg;
             push .{ allocator = p.arena } {
+                defer { @atomicStore(i64, *unaryArrived, 1, .release); }
                 if !p.accept() { return null; }
                 window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
                 p.write(0x4, 0, 0, window[..]);
@@ -717,13 +762,18 @@ inline if @host.os == .macos {
                 p.write(0x8, 0, 0, increment[..]);
                 unary := p.request() ?? { return null; };
                 if !p.body(*unary) { return null; }
+                @atomicStore(i64, *unaryArrived, 1, .release);
                 route := p.request() ?? { return null; };
-                io.sleep(io.ms(80)) catch {};
+                io.sleep(io.ms(100)) catch {};
                 p.head(unary.stream);
                 feature := guide.Feature{ name = "answered while the client stream waits to write" };
                 p.write(0x0, 0, unary.stream, grpcFrame(*feature));
                 p.trailers(unary.stream, "0", "");
-                io.sleep(io.ms(400)) catch {};
+                waited := 0;
+                while @atomicLoad(i64, *unaryDone, .acquire) == 0 and waited < 1200 {
+                    io.sleep(io.ms(1)) catch {};
+                    waited += 1;
+                }
                 while true {
                     f := p.next() ?? { return null; };
                     if f.stream == route.stream and (f.flags & 0x1) != 0 { break; }
@@ -739,6 +789,8 @@ inline if @host.os == .macos {
         }
 
         @test("unary call receives its answer while a client stream on the same connection waits to write") {
+            @atomicStore(i64, *unaryArrived, 0, .release);
+            @atomicStore(i64, *unaryDone, 0, .release);
             peer := Peer.open();
             defer peer.deinit();
             t := try thread.Thread.spawn(serve, *peer);
@@ -767,14 +819,15 @@ inline if @host.os == .macos {
                 g : io.Group = .{};
                 pg := *g;
                 pg.async(||_{ pc, pd, pa, pe } {
-                    push .{ allocator = pa.*, grpcDeadline = grpc.within(350) } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(1000) } {
                         feature, e := pc.getFeature(.{ latitude = 1 });
                         if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
                     }
                     pd.* = true;
+                    @atomicStore(i64, *unaryDone, 1, .release);
                 });
                 pg.async(||_{ pch, payload, pd, pa, pe } {
-                    io.sleep(io.ms(30)) catch {};
+                    while @atomicLoad(i64, *unaryArrived, .acquire) == 0 { io.sleep(io.ms(1)) catch {}; }
                     route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
                     defer route.close();
                     while !pd.* {
@@ -807,7 +860,7 @@ inline if @host.os == .macos {
                 p.write(0x4, 0, 0, window[..]);
                 increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
                 p.write(0x8, 0, 0, increment[..]);
-                io.sleep(io.ms(220)) catch {};
+                io.sleep(io.ms(450)) catch {};
                 if p.request() == null { return null; }
                 r := p.request() ?? { return null; };
                 if !p.body(*r) { return null; }
@@ -834,7 +887,7 @@ inline if @host.os == .macos {
             callArena := mem.Arena.init(context.allocator, 8192);
             defer callArena.deinit();
             push .{ allocator = callArena } {
-                push .{ grpcDeadline = grpc.within(120) } {
+                push .{ grpcDeadline = grpc.within(300) } {
                     _, late := ch.unary(guide.Feature, "/guide.Guide/GetFeature", *big);
                     try test.expect(late == .DeadlineExceeded, "8 MB call raised DeadlineExceeded");
                 }
@@ -871,9 +924,9 @@ inline if @host.os == .macos {
                     if !p.body(*r) { return null; }
                     streams[i] = r.stream;
                 }
-                io.sleep(io.ms(220)) catch {};
+                io.sleep(io.ms(500)) catch {};
                 answer(p, streams[1], "second");
-                io.sleep(io.ms(50)) catch {};
+                io.sleep(io.ms(100)) catch {};
                 answer(p, streams[0], "first");
                 p.close();
             }
@@ -913,7 +966,7 @@ inline if @host.os == .macos {
                     }
                 });
                 pg.async(||_{ pc, pa, pe } {
-                    push .{ allocator = pa.*, grpcDeadline = grpc.within(100) } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(300) } {
                         feature, e := pc.getFeature(.{ latitude = 3 });
                         if e { pe.write(format("call 3: {}\n", e)); } else { pe.write(format("call 3: {}\n", feature.name)); }
                     }

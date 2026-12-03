@@ -806,7 +806,7 @@ pub const Environment = struct {
     /// The published spreads of the environment's blocks, ordered by block,
     /// then by publication.
     spreads: std.ArrayList(*const Node) = .empty,
-    /// True on a file's root environment once any environment in that file publishes a spread.
+    /// True on a file's root environment once any spread (published or deferred) is recorded in that file.
     file_has_spreads: bool = false,
 };
 
@@ -1209,14 +1209,14 @@ pub const DeclTable = struct {
             else => .{ .path = spread.source },
         };
         try self.spread_sources.put(node, source);
+        const env_id = self.block(owner).environment;
+        const env = self.environment(env_id);
+        self.environment(env.file).file_has_spreads = true;
         if (publication == .published) {
-            const env_id = self.block(owner).environment;
-            const env = self.environment(env_id);
             const published = &env.spreads;
             var at = published.items.len;
             while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
             try published.insert(self.alloc, at, node);
-            self.environment(env.file).file_has_spreads = true;
         }
         self.revision += 1;
     }

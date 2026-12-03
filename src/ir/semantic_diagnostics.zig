@@ -54,7 +54,7 @@ pub const UnknownTypeChecker = struct {
     /// Namespace lists the binding-name walk has entered.
     binding_namespaces: *ast.DeclLists,
     /// Declarations the binding-name walk has already checked.
-    checked_binding_decls: ?*std.AutoHashMap(*const Node, void) = null,
+    checked_binding_decls: *std.AutoHashMap(*const Node, void),
     /// Source that authors the declaration currently being checked. This is
     /// semantic lookup authority, kept separate from the diagnostic renderer's
     /// mutable current file so an already-visited facade cannot reclassify a
@@ -86,12 +86,8 @@ pub const UnknownTypeChecker = struct {
         // tracks each module's source file (via the diagnostic list's
         // `current_source_file`, saved/restored per node) so an imported-module
         // diagnostic renders against that module's text.
-        var local_checked = std.AutoHashMap(*const Node, void).init(self.alloc);
-        defer local_checked.deinit();
-        var binding_checker = self;
-        if (binding_checker.checked_binding_decls == null) binding_checker.checked_binding_decls = &local_checked;
         for (authored) |decl| {
-            if (binding_checker.claimBindingDecl(decl)) binding_checker.checkBindingNames(decl);
+            if (self.claimBindingDecl(decl)) self.checkBindingNames(decl);
         }
         const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
         defer self.alloc.free(decls);
@@ -180,8 +176,7 @@ pub const UnknownTypeChecker = struct {
     }
 
     fn claimBindingDecl(self: UnknownTypeChecker, node: *const Node) bool {
-        const checked = self.checked_binding_decls orelse return true;
-        const gop = checked.getOrPut(node) catch @panic("out of memory");
+        const gop = self.checked_binding_decls.getOrPut(node) catch @panic("out of memory");
         return !gop.found_existing;
     }
 

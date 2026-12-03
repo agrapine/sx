@@ -354,17 +354,6 @@ pub const Selection = struct {
             file;
     }
 
-    pub fn plainImports(self: *const Selection, context: DeclarationContext, files: *std.ArrayList(DeclarationContext)) !void {
-        const file = self.findFile(context.table).?;
-        const selection = if (context.table.environment(context.environment).scope_path.len == 0)
-            file
-        else if (context.block) |block|
-            try @constCast(file).inBlock(block)
-        else
-            return;
-        for (selection.flat.items) |imported| try files.append(self.alloc, imported.context.?.root());
-    }
-
     pub fn moduleContext(self: *const Selection, context: DeclarationContext, path: []const u8) ?DeclarationContext {
         const file = self.findFile(context.table).?;
         return (file.spread_modules.get(path) orelse return null).context;
@@ -396,11 +385,6 @@ pub const Selection = struct {
         var visiting = std.ArrayList(Declaration).empty;
         defer visiting.deinit(scratch);
         return equivalent(.{ .selection = self.owner(a), .declaration = a }, .{ .selection = self.owner(b), .declaration = b }, &visiting, scratch);
-    }
-
-    pub fn equivalentDeclarations(self: *const Selection, a: Declaration, b: Declaration) bool {
-        var fallback = std.heap.stackFallback(query_scratch_capacity, self.alloc);
-        return self.equivalentDeclarationsWith(a, b, fallback.get());
     }
 
     pub const Qualifier = lookup.Qualifier;

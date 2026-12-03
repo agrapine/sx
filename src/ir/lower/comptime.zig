@@ -37,6 +37,8 @@ const SourceConstCtx = lower.SourceConstCtx;
 const resolveBuiltin = Lowering.resolveBuiltin;
 const isFloat = Lowering.isFloat;
 
+extern fn sx_trace_clear() void;
+
 /// Try to convert an array literal's elements into a compile-time
 /// ConstantValue.aggregate, a `[N:X]T`'s terminator included. `array_ty` is the
 /// array's resolved TypeId; its element type drives type-aware serialization of
@@ -196,7 +198,9 @@ pub fn recordInstanceDefaults(self: *Lowering) void {
 /// Begin an evaluation of `func_id` that reads and writes `@BuildOptions`
 /// through the program's build config.
 pub fn evaluate(self: *Lowering, func_id: FuncId) *comptime_vm.Evaluation {
-    return comptime_vm.tryEval(self.alloc, self.module, func_id, buildConfig(self), null, self.factScheduler(), self.allowedRecovery());
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, buildConfig(self), null, self.factScheduler(), self.allowedRecovery());
+    if (evaluation.state != .parked) sx_trace_clear();
+    return evaluation;
 }
 
 /// The program's build config. Once `@BuildOptions` has registered, the
@@ -2495,7 +2499,10 @@ fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
     if (self.muted_errors != muted) return null;
     const evaluation = evaluate(self, func_id);
     defer evaluation.destroy();
-    if (evaluation.state == .parked) return null;
+    if (evaluation.state == .parked) {
+        sx_trace_clear();
+        return null;
+    }
     return valueLiteral(self, evaluation.completed() orelse return null, ty, node);
 }
 

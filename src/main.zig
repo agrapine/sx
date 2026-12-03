@@ -7,6 +7,15 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "__compile-c-object")) {
+        sx.c_import.runCompileWorker(allocator, io, args[2..]) catch std.process.exit(1);
+        return;
+    }
+
+    if (std.process.executablePathAlloc(io, allocator)) |exe_path| {
+        sx.c_import.setWorkerExe(exe_path);
+    } else |_| {}
+
     // Stdlib discovered from binary location (or $SX_STDLIB_PATH override).
     // Empty slice on hosts where discovery fails — imports fall back to CWD.
     const stdlib_paths = sx.imports.discoverStdlibPaths(allocator) catch &[_][]const u8{};
@@ -353,7 +362,7 @@ pub fn main(init: std.process.Init) !void {
             // A later hit skips lowering, so a compile whose warnings or
             // compile-time host effects would vanish is never cached.
             if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_module.?.comptime_host_effects) {
-                saveObjectToCache(buf, io, cache_obj);
+                saveObjectToCache(allocator, buf, io, cache_obj);
             }
 
             break :blk buf;
@@ -1028,25 +1037,55 @@ fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, targ
 
 const compiler_hash_seed: u64 = 0x5158_0336;
 
+/// Returns the `NT_GNU_BUILD_ID` descriptor bytes inside an ELF `PT_NOTE` segment.
+fn parseElfNoteBuildId(note_bytes: []const u8, note_align: usize, endian: std.builtin.Endian) ?[]const u8 {
+    var off: usize = 0;
+    while (off + 12 <= note_bytes.len) {
+        const namesz = std.mem.readInt(u32, note_bytes[off..][0..4], endian);
+        const descsz = std.mem.readInt(u32, note_bytes[off + 4 ..][0..4], endian);
+        const ntype = std.mem.readInt(u32, note_bytes[off + 8 ..][0..4], endian);
+        const name_start = off + 12;
+        if (namesz > note_bytes.len - name_start) break;
+        const desc_start = std.mem.alignForward(usize, name_start + namesz, note_align);
+        if (desc_start > note_bytes.len) break;
+        if (descsz > note_bytes.len - desc_start) break;
+        if (ntype == std.elf.NT_GNU_BUILD_ID and namesz == 4 and
+            std.mem.eql(u8, note_bytes[name_start..][0..4], "GNU\x00") and descsz > 0)
+        {
+            return note_bytes[desc_start..][0..descsz];
+        }
+        const next_off = std.mem.alignForward(usize, desc_start + descsz, note_align);
+        if (next_off > note_bytes.len) break;
+        off = next_off;
+    }
+    return null;
+}
+
 /// Hashes the Mach-O `LC_UUID` or ELF `NT_GNU_BUILD_ID` from the binary header.
 /// Returns null when neither note is present.
-fn readBinaryUuidHash(io: std.Io, file: std.Io.File) ?u64 {
-    var hdr_buf: [64 * 1024]u8 = undefined;
+fn readBinaryUuidHash(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) ?u64 {
+    const file_len = file.length(io) catch return null;
+    var hdr_buf: [@max(@sizeOf(std.macho.mach_header_64), @sizeOf(std.elf.Elf64.Ehdr))]u8 = undefined;
     const hdr_len = file.readPositionalAll(io, &hdr_buf, 0) catch return null;
     const header = hdr_buf[0..hdr_len];
 
     if (header.len >= @sizeOf(std.macho.mach_header_64)) {
         const mh = std.mem.bytesToValue(std.macho.mach_header_64, header[0..@sizeOf(std.macho.mach_header_64)]);
         if (mh.magic == std.macho.MH_MAGIC_64) {
-            const cmds_start: usize = @sizeOf(std.macho.mach_header_64);
-            const cmds_end = @min(header.len, cmds_start +| @as(usize, mh.sizeofcmds));
-            var off = cmds_start;
+            const cmds_start: u64 = @sizeOf(std.macho.mach_header_64);
+            if (mh.sizeofcmds == 0 or cmds_start > file_len) return null;
+            const cmds_len = std.math.cast(usize, @min(@as(u64, mh.sizeofcmds), file_len - cmds_start)) orelse return null;
+            const cmds = allocator.alloc(u8, cmds_len) catch return null;
+            defer allocator.free(cmds);
+            const got = file.readPositionalAll(io, cmds, cmds_start) catch return null;
+            const cmd_bytes = cmds[0..got];
+            var off: usize = 0;
             var idx: u32 = 0;
-            while (idx < mh.ncmds and off + @sizeOf(std.macho.load_command) <= cmds_end) : (idx += 1) {
-                const lc = std.mem.bytesToValue(std.macho.load_command, header[off..][0..@sizeOf(std.macho.load_command)]);
-                if (lc.cmdsize < @sizeOf(std.macho.load_command) or lc.cmdsize > cmds_end - off) break;
+            while (idx < mh.ncmds and off + @sizeOf(std.macho.load_command) <= cmd_bytes.len) : (idx += 1) {
+                const lc = std.mem.bytesToValue(std.macho.load_command, cmd_bytes[off..][0..@sizeOf(std.macho.load_command)]);
+                if (lc.cmdsize < @sizeOf(std.macho.load_command) or lc.cmdsize > cmd_bytes.len - off) break;
                 if (lc.cmd == .UUID and lc.cmdsize >= @sizeOf(std.macho.uuid_command)) {
-                    const uuid_cmd = std.mem.bytesToValue(std.macho.uuid_command, header[off..][0..@sizeOf(std.macho.uuid_command)]);
+                    const uuid_cmd = std.mem.bytesToValue(std.macho.uuid_command, cmd_bytes[off..][0..@sizeOf(std.macho.uuid_command)]);
                     return std.hash.Wyhash.hash(compiler_hash_seed, &uuid_cmd.uuid);
                 }
                 off += lc.cmdsize;
@@ -1064,50 +1103,29 @@ fn readBinaryUuidHash(io: std.Io, file: std.Io.File) ?u64 {
         if (header[std.elf.EI.DATA] != expected_data) return null;
 
         const ehdr = std.mem.bytesToValue(std.elf.Elf64.Ehdr, header[0..@sizeOf(std.elf.Elf64.Ehdr)]);
-        if (ehdr.phentsize < @sizeOf(std.elf.Elf64.Phdr)) return null;
+        if (ehdr.phentsize < @sizeOf(std.elf.Elf64.Phdr) or ehdr.phnum == 0) return null;
 
-        var note_buf: [4096]u8 = undefined;
+        const ph_table_size = @as(u64, ehdr.phnum) * @as(u64, ehdr.phentsize);
+        if (ehdr.phoff > file_len or ph_table_size > file_len - ehdr.phoff) return null;
+        const ph_table_len = std.math.cast(usize, ph_table_size) orelse return null;
+        const ph_table = allocator.alloc(u8, ph_table_len) catch return null;
+        defer allocator.free(ph_table);
+        const ph_got = file.readPositionalAll(io, ph_table, ehdr.phoff) catch return null;
+
         for (0..ehdr.phnum) |p_idx| {
-            const ph_off = ehdr.phoff + @as(u64, p_idx) * @as(u64, ehdr.phentsize);
-            var ph_raw: [@sizeOf(std.elf.Elf64.Phdr)]u8 = undefined;
-            if (ph_off <= header.len and @sizeOf(std.elf.Elf64.Phdr) <= header.len - @as(usize, @intCast(ph_off))) {
-                @memcpy(&ph_raw, header[@intCast(ph_off)..][0..@sizeOf(std.elf.Elf64.Phdr)]);
-            } else {
-                const got = file.readPositionalAll(io, &ph_raw, ph_off) catch continue;
-                if (got < ph_raw.len) continue;
-            }
-            const phdr = std.mem.bytesToValue(std.elf.Elf64.Phdr, &ph_raw);
+            const ph_off = p_idx * @as(usize, ehdr.phentsize);
+            if (ph_off + @sizeOf(std.elf.Elf64.Phdr) > ph_got) break;
+            const phdr = std.mem.bytesToValue(std.elf.Elf64.Phdr, ph_table[ph_off..][0..@sizeOf(std.elf.Elf64.Phdr)]);
             if (phdr.type != .NOTE or phdr.filesz == 0) continue;
+            if (phdr.offset > file_len or phdr.filesz > file_len - phdr.offset) continue;
 
-            const note_bytes: []const u8 = if (phdr.offset <= header.len and phdr.filesz <= header.len - @as(usize, @intCast(phdr.offset)))
-                header[@intCast(phdr.offset)..][0..@intCast(phdr.filesz)]
-            else blk: {
-                if (phdr.filesz > note_buf.len) continue;
-                const want: usize = @intCast(phdr.filesz);
-                const got = file.readPositionalAll(io, note_buf[0..want], phdr.offset) catch continue;
-                break :blk note_buf[0..got];
-            };
-
+            const note_len = std.math.cast(usize, phdr.filesz) orelse continue;
+            const note_buf = allocator.alloc(u8, note_len) catch continue;
+            defer allocator.free(note_buf);
+            const got = file.readPositionalAll(io, note_buf, phdr.offset) catch continue;
             const note_align: usize = if (phdr.@"align" == 8) 8 else 4;
-            var off: usize = 0;
-            while (off + 12 <= note_bytes.len) {
-                const namesz = std.mem.readInt(u32, note_bytes[off..][0..4], native_endian);
-                const descsz = std.mem.readInt(u32, note_bytes[off + 4 ..][0..4], native_endian);
-                const ntype = std.mem.readInt(u32, note_bytes[off + 8 ..][0..4], native_endian);
-                const name_start = off + 12;
-                if (namesz > note_bytes.len - name_start) break;
-                const name_aligned = std.mem.alignForward(usize, namesz, note_align);
-                if (name_aligned > note_bytes.len - name_start) break;
-                const desc_start = name_start + name_aligned;
-                if (descsz > note_bytes.len - desc_start) break;
-                if (ntype == std.elf.NT_GNU_BUILD_ID and namesz == 4 and
-                    std.mem.eql(u8, note_bytes[name_start..][0..4], "GNU\x00") and descsz > 0)
-                {
-                    return std.hash.Wyhash.hash(compiler_hash_seed, note_bytes[desc_start..][0..descsz]);
-                }
-                const desc_aligned = std.mem.alignForward(usize, descsz, note_align);
-                if (desc_aligned > note_bytes.len - desc_start) break;
-                off = desc_start + desc_aligned;
+            if (parseElfNoteBuildId(note_buf[0..got], note_align, native_endian)) |build_id| {
+                return std.hash.Wyhash.hash(compiler_hash_seed, build_id);
             }
         }
     }
@@ -1128,7 +1146,7 @@ pub fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
     defer allocator.free(exe_path);
     if (std.Io.Dir.openFile(.cwd(), io, exe_path, .{})) |file| {
         defer file.close(io);
-        if (readBinaryUuidHash(io, file)) |uuid_hash| {
+        if (readBinaryUuidHash(allocator, io, file)) |uuid_hash| {
             g_compiler_hash = uuid_hash;
             return uuid_hash;
         }
@@ -1143,22 +1161,19 @@ fn cachePath(allocator: std.mem.Allocator, key: u64, ext: []const u8) ![:0]const
     return try std.fmt.allocPrintSentinel(allocator, ".sx-cache/{x:0>16}.{s}", .{ key, ext }, 0);
 }
 
-fn saveObjectToCache(obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
+fn saveObjectToCache(allocator: std.mem.Allocator, obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
     const c_api = sx.llvm_api.c;
     const start = c_api.LLVMGetBufferStart(obj_buf);
     const size = c_api.LLVMGetBufferSize(obj_buf);
     if (start == null or size == 0) return;
     const data = @as([*]const u8, @ptrCast(start))[0..size];
-    // Stage through a PID-UNIQUE temp inside the cache dir, then rename —
-    // atomic on POSIX (same directory), so concurrent `--cache` processes
-    // (the parallel corpus runner) never observe or clobber a half-written
-    // object.
-    var tmp_buf: [64]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tmp_buf, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
+    const tmp = std.fmt.allocPrint(allocator, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
+    defer allocator.free(tmp);
     std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch return;
     std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch return;
-    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {};
-    std.Io.Dir.deleteFile(.cwd(), io, ".sx-cache-tmp") catch {};
+    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+    };
 }
 
 fn hasTopLevelRun(root: *const sx.ast.Node) bool {

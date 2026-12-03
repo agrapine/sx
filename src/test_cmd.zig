@@ -247,10 +247,10 @@ pub fn run(
     timer.mark();
 
     // 1. Discover .sx files and pre-scan for `@test`.
-    const discovered = try discoverTestFiles(allocator, io, input_paths.items, opts.shallow);
+    const discovered_files = try discoverTestFiles(allocator, io, input_paths.items, opts.shallow);
     timer.record("discover");
 
-    if (discovered.files.len == 0) {
+    if (discovered_files.len == 0) {
         if (!opts.list_only) {
             writeStderr("0 passed (0.0ms)\n");
         }
@@ -261,13 +261,13 @@ pub fn run(
     // 2. Synthesize bundled root importing `test_runner.sx`, `build.sx`, and
     //    every targeted file behind a private alias so shared stdlib compiles
     //    once and top-level declarations / `main`s stay isolated.
-    const synth_src = try synthesizeTestRoot(allocator, discovered.files);
+    const synth_src = try synthesizeTestRoot(allocator, discovered_files);
     const root_path = ".sx-test-root.sx";
 
     var comp = sx.core.Compilation.init(allocator, io, root_path, synth_src, target_config, stdlib_paths);
     defer comp.deinit();
     comp.drives_build = true;
-    comp.test_target_files = discovered.files;
+    comp.test_target_files = discovered_files;
 
     timer.mark();
     comp.parse() catch {
@@ -290,16 +290,21 @@ pub fn run(
     const cache_ready = use_cache and self_hash != null;
     const cache_key = computeTestCacheKey(synth_src, &comp.import_sources, target_config, self_hash orelse 0);
     const cache_bin = try std.fmt.allocPrint(allocator, ".sx-cache/test-{x:0>16}", .{cache_key});
-    const binary_cached = cache_ready and fileExists(io, cache_bin);
+    var binary_cached = cache_ready and fileExists(io, cache_bin);
 
-    const has_comptime_stage = discovered.comptime_files.len > 0;
-    const use_subset_comptime = binary_cached and has_comptime_stage and discovered.comptime_files.len < discovered.files.len and !opts.list_only and !opts.no_run;
+    const comptime_info = try collectComptimeInfo(allocator, comp.resolved_root.?, discovered_files);
+    const has_comptime_stage = comptime_info.files.len > 0;
+    var use_subset_comptime = binary_cached and has_comptime_stage and
+        !comptime_info.disables_subset and
+        comptime_info.files.len < discovered_files.len and
+        !opts.list_only and !opts.no_run;
 
-    const target_summary = try formatTargetSummary(allocator, discovered.files);
+    const target_summary = try formatTargetSummary(allocator, discovered_files);
     const is_tty = std.c.isatty(2) == 1;
     const show_status = !opts.list_only and !opts.no_run;
     const compile_start = std.Io.Timestamp.now(io, .awake);
     var compile_line_live = false;
+    defer clearTransientLine(compile_line_live);
     var compile_progress: ?CompileProgress = null;
     defer stopCompileProgress(allocator, io, &compile_progress);
 
@@ -319,7 +324,7 @@ pub fn run(
     //    the user immediately sees `Compiled ...` followed by `Testing ...`.
     var ct_comp_opt: ?sx.core.Compilation = null;
     defer if (ct_comp_opt) |*c| c.deinit();
-    var cached_list_lines: ?[]const []const u8 = null;
+    var cached_records: ?[]const CachedTestRecord = null;
     var ir_mod_opt: ?*sx.ir.Module = null;
     var comptime_selected: usize = 0;
     var runtime_selected: usize = 0;
@@ -327,25 +332,42 @@ pub fn run(
     if (has_comptime_stage and !opts.list_only and !opts.no_run) {
         timer.mark();
         if (use_subset_comptime) {
-            const ct_synth_src = try synthesizeComptimeRoot(allocator, discovered.comptime_files);
+            cached_records = listCachedBinaryTests(allocator, io, cache_bin, &opts) catch |err| {
+                clearTransientLine(compile_line_live);
+                compile_line_live = false;
+                stopCompileProgress(allocator, io, &compile_progress);
+                return err;
+            };
+            if (cached_records == null) {
+                binary_cached = false;
+                use_subset_comptime = false;
+                std.Io.Dir.deleteFile(.cwd(), io, cache_bin) catch {};
+            }
+        }
+
+        if (use_subset_comptime) {
+            const ct_synth_src = try synthesizeComptimeRoot(allocator, comptime_info.files);
             ct_comp_opt = sx.core.Compilation.init(allocator, io, ".sx-test-comptime.sx", ct_synth_src, target_config, stdlib_paths);
             const ct_comp = &ct_comp_opt.?;
-            ct_comp.test_target_files = discovered.comptime_files;
+            ct_comp.test_target_files = comptime_info.files;
 
             ct_comp.parse() catch {
                 clearTransientLine(compile_line_live);
+                compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
                 ct_comp.renderDiagnostics();
                 return error.CompileError;
             };
             ct_comp.resolveImports() catch {
                 clearTransientLine(compile_line_live);
+                compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
                 ct_comp.renderDiagnostics();
                 return error.CompileError;
             };
             const ir_mod = ct_comp.lowerOnly() catch {
                 clearTransientLine(compile_line_live);
+                compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
                 ct_comp.renderDiagnostics();
                 return error.CompileError;
@@ -353,18 +375,21 @@ pub fn run(
             timer.record("lower");
             ir_mod_opt = ir_mod;
 
-            var comptime_only_selected: usize = 0;
             for (ir_mod.compiled_tests.items) |ct| {
                 if (!compiledTestSelected(allocator, &ct, &opts)) continue;
                 if (ct.stage != .runtime) comptime_selected += 1;
-                if (ct.stage == .comptime_) comptime_only_selected += 1;
             }
-            const listed = try listCachedBinaryTests(allocator, io, cache_bin, &opts);
-            cached_list_lines = listed;
-            runtime_selected = listed.len -| comptime_only_selected;
+            for (cached_records.?) |rec| {
+                if (rec.stage == @intFromEnum(sx.ast.TestStage.runtime) or
+                    rec.stage == @intFromEnum(sx.ast.TestStage.both))
+                {
+                    runtime_selected += 1;
+                }
+            }
         } else {
             const ir_mod = comp.lowerOnly() catch {
                 clearTransientLine(compile_line_live);
+                compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
                 comp.renderDiagnostics();
                 return error.CompileError;
@@ -405,6 +430,7 @@ pub fn run(
             timer.mark();
             comp.generateCode() catch {
                 clearTransientLine(compile_line_live);
+                compile_line_live = false;
                 stopCompileProgress(allocator, io, &compile_progress);
                 comp.renderDiagnostics();
                 return error.CompileError;
@@ -482,7 +508,7 @@ pub fn run(
 
     if (ir_mod_opt) |ir_mod| {
         if (show_status) {
-            printTestingHeader(allocator, comptime_selected, runtime_selected, discovered.files.len);
+            printTestingHeader(allocator, comptime_selected, runtime_selected, discovered_files.len);
             header_printed = true;
         }
         timer.mark();
@@ -596,14 +622,14 @@ pub fn run(
     }
     if (comptime_failed_indices.items.len > 0) {
         if (use_subset_comptime) {
-            const all_lines = if (opts.filters.items.len == 0 and opts.excludes.items.len == 0)
-                cached_list_lines.?
-            else
-                try listCachedBinaryTests(allocator, io, cache_bin, null);
+            const records = cached_records.?;
+            const matched = try allocator.alloc(bool, records.len);
+            defer allocator.free(matched);
+            @memset(matched, false);
             const ir_mod = ir_mod_opt.?;
             for (comptime_failed_indices.items) |ct_idx| {
-                const expected = try formatListLine(allocator, &ir_mod.compiled_tests.items[ct_idx]);
-                if (findBinaryTestIndex(all_lines, expected)) |bin_idx| {
+                const ct = &ir_mod.compiled_tests.items[ct_idx];
+                if (findCachedRecordIndex(records, matched, ct)) |bin_idx| {
                     try argv.append(allocator, "--comptime-failed");
                     try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{bin_idx}));
                 }
@@ -641,17 +667,12 @@ pub fn run(
     }
 }
 
-const DiscoveryResult = struct {
-    files: []const []const u8,
-    comptime_files: []const []const u8,
-};
-
 fn discoverTestFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
     targets: []const []const u8,
     shallow: bool,
-) !DiscoveryResult {
+) ![]const []const u8 {
     var candidates = std.ArrayList([]const u8).empty;
     defer candidates.deinit(allocator);
 
@@ -674,7 +695,6 @@ fn discoverTestFiles(
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
     var matched = std.ArrayList([]const u8).empty;
-    var comptime_matched = std.ArrayList([]const u8).empty;
 
     for (candidates.items) |cand| {
         const canon = sx.imports.canonicalizeEntryPath(allocator, cand);
@@ -685,9 +705,6 @@ fn discoverTestFiles(
         defer allocator.free(bytes);
 
         if (!hasTestDeclHint(bytes)) continue;
-        if (std.mem.indexOf(u8, bytes, ".comptime") != null or std.mem.indexOf(u8, bytes, ".both") != null) {
-            try comptime_matched.append(allocator, canon);
-        }
         try matched.append(allocator, canon);
     }
 
@@ -697,11 +714,314 @@ fn discoverTestFiles(
         }
     }.cmp;
     std.mem.sort([]const u8, matched.items, {}, lessThan);
-    std.mem.sort([]const u8, comptime_matched.items, {}, lessThan);
+
+    return try matched.toOwnedSlice(allocator);
+}
+
+const ComptimeInfo = struct {
+    files: []const []const u8,
+    disables_subset: bool,
+};
+
+fn matchTargetFile(
+    allocator: std.mem.Allocator,
+    target_files: []const []const u8,
+    target_map: *const std.StringHashMap([]const u8),
+    resolved_cache: *std.StringHashMap(?[]const u8),
+    file: []const u8,
+) !?[]const u8 {
+    if (target_map.get(file)) |canonical| return canonical;
+    if (resolved_cache.get(file)) |cached| return cached;
+    for (target_files) |target| {
+        if (sx.imports.sameFileIdentity(allocator, file, target)) {
+            try resolved_cache.put(file, target);
+            return target;
+        }
+    }
+    try resolved_cache.put(file, null);
+    return null;
+}
+
+fn isContextReflectionIntrinsic(name: []const u8) bool {
+    return std.mem.eql(u8, name, "@sizeOf") or
+        std.mem.eql(u8, name, "@alignOf") or
+        std.mem.eql(u8, name, "@offsetOf") or
+        std.mem.eql(u8, name, "@fields") or
+        std.mem.eql(u8, name, "@typeInfo");
+}
+
+fn nodeMentionsContext(node: *const sx.ast.Node) bool {
+    switch (node.data) {
+        .namespace_decl => return false,
+        .identifier => |id| if (std.mem.eql(u8, id.name, "Context") or std.mem.eql(u8, id.name, "context")) return true,
+        .type_expr => |te| if (std.mem.eql(u8, te.name, "Context") or std.mem.endsWith(u8, te.name, ".Context")) return true,
+        .field_access => |fa| if (std.mem.eql(u8, fa.field, "Context")) return true,
+        else => {},
+    }
+    return switch (node.data) {
+        .namespace_decl => false,
+        inline else => |payload| valueMentionsContext(@TypeOf(payload), payload),
+    };
+}
+
+fn valueMentionsContext(comptime T: type, value: T) bool {
+    if (comptime !sx.ast.holdsNode(T)) return false;
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => nodeMentionsContext(value),
+            .slice => blk: {
+                for (value) |elem| {
+                    if (valueMentionsContext(p.child, elem)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        },
+        .optional => |o| if (value) |inner| valueMentionsContext(o.child, inner) else false,
+        .@"struct" => |s| blk: {
+            inline for (s.fields) |f| {
+                if (valueMentionsContext(f.type, @field(value, f.name))) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => switch (value) {
+            inline else => |payload| valueMentionsContext(@TypeOf(payload), payload),
+        },
+        else => false,
+    };
+}
+
+/// True when `node` reflects on whole-program state (`@tests` or `Context`
+/// layout/fields) that differs between a subset compilation and the full suite.
+fn nodeUsesWholeProgramReflection(node: *const sx.ast.Node) bool {
+    switch (node.data) {
+        .namespace_decl => return false,
+        .identifier => |id| if (std.mem.eql(u8, id.name, "@tests")) return true,
+        .call => |call| {
+            if (call.callee.data == .identifier) {
+                const name = call.callee.data.identifier.name;
+                if (std.mem.eql(u8, name, "@tests")) return true;
+                if (isContextReflectionIntrinsic(name)) {
+                    for (call.args) |arg| {
+                        if (nodeMentionsContext(arg)) return true;
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+    return switch (node.data) {
+        .namespace_decl => false,
+        inline else => |payload| valueUsesWholeProgramReflection(@TypeOf(payload), payload),
+    };
+}
+
+fn valueUsesWholeProgramReflection(comptime T: type, value: T) bool {
+    if (comptime !sx.ast.holdsNode(T)) return false;
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => nodeUsesWholeProgramReflection(value),
+            .slice => blk: {
+                for (value) |elem| {
+                    if (valueUsesWholeProgramReflection(p.child, elem)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        },
+        .optional => |o| if (value) |inner| valueUsesWholeProgramReflection(o.child, inner) else false,
+        .@"struct" => |s| blk: {
+            inline for (s.fields) |f| {
+                if (valueUsesWholeProgramReflection(f.type, @field(value, f.name))) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => switch (value) {
+            inline else => |payload| valueUsesWholeProgramReflection(@TypeOf(payload), payload),
+        },
+        else => false,
+    };
+}
+
+/// Walks the resolved AST to find targeted files containing comptime/both
+/// `@test` declarations and detect whole-program reflection inside them.
+fn collectComptimeInfo(
+    allocator: std.mem.Allocator,
+    root: *const sx.ast.Node,
+    target_files: []const []const u8,
+) !ComptimeInfo {
+    if (root.data != .root) return .{ .files = &.{}, .disables_subset = false };
+
+    var target_map = std.StringHashMap([]const u8).init(allocator);
+    defer target_map.deinit();
+    for (target_files) |f| try target_map.put(f, f);
+
+    var resolved_cache = std.StringHashMap(?[]const u8).init(allocator);
+    defer resolved_cache.deinit();
+
+    var comptime_set = std.StringHashMap(void).init(allocator);
+    defer comptime_set.deinit();
+    var comptime_files = std.ArrayList([]const u8).empty;
+    var disables_subset = false;
+
+    const Walker = struct {
+        allocator: std.mem.Allocator,
+        target_files: []const []const u8,
+        target_map: *const std.StringHashMap([]const u8),
+        resolved_cache: *std.StringHashMap(?[]const u8),
+        comptime_set: *std.StringHashMap(void),
+        comptime_files: *std.ArrayList([]const u8),
+        decl_lists: sx.ast.DeclLists,
+        seen_tests: std.AutoHashMap(*const sx.ast.Node, void),
+        disables_subset: *bool,
+
+        fn walkDecls(self: *@This(), decls: []const *sx.ast.Node) std.mem.Allocator.Error!void {
+            if (!self.decl_lists.enter(decls)) return;
+            for (decls) |decl| try self.walkNode(decl);
+        }
+
+        fn walkNode(self: *@This(), node: *const sx.ast.Node) std.mem.Allocator.Error!void {
+            switch (node.data) {
+                .namespace_decl => |ns| try self.walkDecls(ns.decls),
+                .scope_decl => |sc| try self.walkDecls(sc.decls),
+                .block => |b| try self.walkDecls(b.stmts),
+                .if_expr => |ie| if (ie.is_comptime) {
+                    try self.walkNode(ie.then_branch);
+                    if (ie.else_branch) |eb| try self.walkNode(eb);
+                },
+                .match_expr => |me| if (me.is_comptime) {
+                    for (me.arms) |arm| try self.walkNode(arm.body);
+                },
+                .for_expr => |fe| if (fe.is_inline) {
+                    try self.walkNode(fe.body);
+                },
+                .test_decl => |td| {
+                    if ((try self.seen_tests.getOrPut(node)).found_existing) return;
+                    if (td.stage == .runtime) return;
+                    const file = node.source_file orelse return;
+                    const target = (try matchTargetFile(
+                        self.allocator,
+                        self.target_files,
+                        self.target_map,
+                        self.resolved_cache,
+                        file,
+                    )) orelse return;
+                    if (!self.comptime_set.contains(target)) {
+                        try self.comptime_set.put(target, {});
+                        try self.comptime_files.append(self.allocator, target);
+                    }
+                    if (!self.disables_subset.* and nodeUsesWholeProgramReflection(td.body)) {
+                        self.disables_subset.* = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+
+    var walker: Walker = .{
+        .allocator = allocator,
+        .target_files = target_files,
+        .target_map = &target_map,
+        .resolved_cache = &resolved_cache,
+        .comptime_set = &comptime_set,
+        .comptime_files = &comptime_files,
+        .decl_lists = .init(allocator),
+        .seen_tests = .init(allocator),
+        .disables_subset = &disables_subset,
+    };
+    defer walker.decl_lists.deinit();
+    defer walker.seen_tests.deinit();
+    try walker.walkDecls(root.data.root.decls);
+
+    if (comptime_files.items.len > 0 and !disables_subset) {
+        const HelperScanner = struct {
+            allocator: std.mem.Allocator,
+            target_files: []const []const u8,
+            target_map: *const std.StringHashMap([]const u8),
+            resolved_cache: *std.StringHashMap(?[]const u8),
+            comptime_set: *const std.StringHashMap(void),
+            decl_lists: sx.ast.DeclLists,
+            found: bool = false,
+
+            fn scanDecls(self: *@This(), decls: []const *sx.ast.Node) std.mem.Allocator.Error!void {
+                if (self.found or !self.decl_lists.enter(decls)) return;
+                for (decls) |decl| {
+                    if (self.found) return;
+                    try self.scanNode(decl);
+                }
+            }
+
+            fn scanNode(self: *@This(), node: *const sx.ast.Node) std.mem.Allocator.Error!void {
+                if (self.found) return;
+                switch (node.data) {
+                    .namespace_decl => |ns| try self.scanDecls(ns.decls),
+                    .scope_decl => |sc| try self.scanDecls(sc.decls),
+                    .block => |b| try self.scanDecls(b.stmts),
+                    .if_expr => |ie| if (ie.is_comptime) {
+                        try self.scanNode(ie.then_branch);
+                        if (ie.else_branch) |eb| try self.scanNode(eb);
+                    },
+                    .match_expr => |me| if (me.is_comptime) {
+                        for (me.arms) |arm| try self.scanNode(arm.body);
+                    },
+                    .for_expr => |fe| if (fe.is_inline) {
+                        try self.scanNode(fe.body);
+                    },
+                    .fn_decl => |fd| {
+                        const file = node.source_file orelse return;
+                        const target = (try matchTargetFile(
+                            self.allocator,
+                            self.target_files,
+                            self.target_map,
+                            self.resolved_cache,
+                            file,
+                        )) orelse return;
+                        if (self.comptime_set.contains(target) and nodeUsesWholeProgramReflection(fd.body)) {
+                            self.found = true;
+                        }
+                    },
+                    .const_decl => |cd| {
+                        const file = node.source_file orelse return;
+                        const target = (try matchTargetFile(
+                            self.allocator,
+                            self.target_files,
+                            self.target_map,
+                            self.resolved_cache,
+                            file,
+                        )) orelse return;
+                        if (self.comptime_set.contains(target) and nodeUsesWholeProgramReflection(cd.value)) {
+                            self.found = true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        };
+
+        var scanner: HelperScanner = .{
+            .allocator = allocator,
+            .target_files = target_files,
+            .target_map = &target_map,
+            .resolved_cache = &resolved_cache,
+            .comptime_set = &comptime_set,
+            .decl_lists = .init(allocator),
+        };
+        defer scanner.decl_lists.deinit();
+        try scanner.scanDecls(root.data.root.decls);
+        if (scanner.found) disables_subset = true;
+    }
+
+    const lessThan = struct {
+        fn cmp(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.cmp;
+    std.mem.sort([]const u8, comptime_files.items, {}, lessThan);
 
     return .{
-        .files = try matched.toOwnedSlice(allocator),
-        .comptime_files = try comptime_matched.toOwnedSlice(allocator),
+        .files = try comptime_files.toOwnedSlice(allocator),
+        .disables_subset = disables_subset,
     };
 }
 
@@ -785,16 +1105,83 @@ fn synthesizeComptimeRoot(allocator: std.mem.Allocator, files: []const []const u
     return synthesizeRoot(allocator, "@import \"modules/std/test.sx\";\n", files);
 }
 
+const CachedTestRecord = struct {
+    idx: usize,
+    stage: u8,
+    file: []const u8,
+    line: usize,
+    name: []const u8,
+};
+
+fn unescapeRecordField(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\\') {
+            i += 1;
+            if (i >= raw.len) return error.InvalidRecord;
+            const ch: u8 = switch (raw[i]) {
+                '\\' => '\\',
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                else => return error.InvalidRecord,
+            };
+            try out.append(allocator, ch);
+        } else {
+            try out.append(allocator, raw[i]);
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn parseCachedTestRecords(allocator: std.mem.Allocator, stdout: []const u8) ![]const CachedTestRecord {
+    var records = std.ArrayList(CachedTestRecord).empty;
+    errdefer records.deinit(allocator);
+    if (stdout.len == 0) return try records.toOwnedSlice(allocator);
+    if (stdout[stdout.len - 1] != '\n') return error.InvalidRecord;
+
+    var it = std.mem.splitScalar(u8, stdout[0 .. stdout.len - 1], '\n');
+    while (it.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const idx_str = fields.next() orelse return error.InvalidRecord;
+        const stage_str = fields.next() orelse return error.InvalidRecord;
+        const raw_file = fields.next() orelse return error.InvalidRecord;
+        const line_str = fields.next() orelse return error.InvalidRecord;
+        const raw_name = fields.next() orelse return error.InvalidRecord;
+        if (fields.next() != null) return error.InvalidRecord;
+
+        const idx = std.fmt.parseInt(usize, idx_str, 10) catch return error.InvalidRecord;
+        const stage = std.fmt.parseInt(u8, stage_str, 10) catch return error.InvalidRecord;
+        if (stage > 2) return error.InvalidRecord;
+        const line_no = std.fmt.parseInt(usize, line_str, 10) catch return error.InvalidRecord;
+        const file = try unescapeRecordField(allocator, raw_file);
+        const name = try unescapeRecordField(allocator, raw_name);
+        try records.append(allocator, .{
+            .idx = idx,
+            .stage = stage,
+            .file = file,
+            .line = line_no,
+            .name = name,
+        });
+    }
+    return try records.toOwnedSlice(allocator);
+}
+
+/// Queries `<bin_path> --list-records` for selected tests. Returns null when
+/// the cached binary fails to execute, exits non-zero, or emits malformed output.
 fn listCachedBinaryTests(
     allocator: std.mem.Allocator,
     io: std.Io,
     bin_path: []const u8,
     opts: ?*const TestOpts,
-) ![]const []const u8 {
+) !?[]const CachedTestRecord {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, bin_path);
-    try argv.append(allocator, "--list");
+    try argv.append(allocator, "--list-records");
     if (opts) |o| {
         for (o.filters.items) |f| {
             try argv.append(allocator, "--filter");
@@ -806,36 +1193,49 @@ fn listCachedBinaryTests(
         }
         if (o.exact) try argv.append(allocator, "--exact");
     }
-    const r = std.process.run(allocator, io, .{ .argv = argv.items }) catch return error.CompileError;
+    const r = std.process.run(allocator, io, .{ .argv = argv.items }) catch return null;
     defer allocator.free(r.stderr);
     if (r.term != .exited or r.term.exited != 0) {
         allocator.free(r.stdout);
-        return error.CompileError;
+        return null;
     }
-    var lines = std.ArrayList([]const u8).empty;
-    var it = std.mem.splitScalar(u8, r.stdout, '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        try lines.append(allocator, line);
-    }
-    return try lines.toOwnedSlice(allocator);
-}
-
-fn formatListLine(allocator: std.mem.Allocator, ct: *const sx.ir.Module.CompiledTest) ![]const u8 {
-    const stage_tag: []const u8 = switch (ct.stage) {
-        .comptime_ => "[comptime] ",
-        .both => "[both] ",
-        .runtime => "",
+    return parseCachedTestRecords(allocator, r.stdout) catch |err| switch (err) {
+        error.InvalidRecord => {
+            allocator.free(r.stdout);
+            return null;
+        },
+        error.OutOfMemory => {
+            allocator.free(r.stdout);
+            return error.OutOfMemory;
+        },
     };
-    if (ct.scope.len > 0) {
-        return std.fmt.allocPrint(allocator, "{s}:{d}  {s}{s}::{s}", .{ ct.file, ct.line, stage_tag, ct.scope, ct.name });
-    }
-    return std.fmt.allocPrint(allocator, "{s}:{d}  {s}{s}", .{ ct.file, ct.line, stage_tag, ct.name });
 }
 
-fn findBinaryTestIndex(all_lines: []const []const u8, expected: []const u8) ?usize {
-    for (all_lines, 0..) |line, idx| {
-        if (std.mem.eql(u8, line, expected)) return idx;
+fn recordNameMatches(record_name: []const u8, ct: *const sx.ir.Module.CompiledTest) bool {
+    if (ct.scope.len == 0) return std.mem.eql(u8, record_name, ct.name);
+    if (record_name.len != ct.scope.len + 2 + ct.name.len) return false;
+    return std.mem.startsWith(u8, record_name, ct.scope) and
+        record_name[ct.scope.len] == ':' and
+        record_name[ct.scope.len + 1] == ':' and
+        std.mem.endsWith(u8, record_name, ct.name);
+}
+
+fn findCachedRecordIndex(
+    records: []const CachedTestRecord,
+    matched: []bool,
+    ct: *const sx.ir.Module.CompiledTest,
+) ?usize {
+    const stage: u8 = @intFromEnum(ct.stage);
+    const line = std.math.cast(usize, ct.line) orelse return null;
+    for (records, 0..) |rec, rec_i| {
+        if (matched[rec_i]) continue;
+        if (rec.stage == stage and rec.line == line and
+            std.mem.eql(u8, rec.file, ct.file) and
+            recordNameMatches(rec.name, ct))
+        {
+            matched[rec_i] = true;
+            return rec.idx;
+        }
     }
     return null;
 }

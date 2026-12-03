@@ -18,6 +18,8 @@ pub fn build(b: *std.Build) void {
         target_query.os_version_max = .{ .semver = host_os.version_range.semver.max };
     }
     const target = b.resolveTargetQuery(target_query);
+    // Default to ReleaseSafe; pass -Doptimize=Debug for Debug (`b.release_mode`
+    // is `.off` both when `--release` is omitted and for `--release=off`).
     const optimize: std.builtin.OptimizeMode = b.option(
         std.builtin.OptimizeMode,
         "optimize",
@@ -298,15 +300,14 @@ pub fn build(b: *std.Build) void {
     });
     mod.addImport("build_options", build_opts_mod);
 
-    // Nothing in the Zig sources calls these C entry points — the JIT resolves
-    // them via dlsym at comptime, and AOT output picks them up via an
-    // auto-injected c_import. With no static reference, dead-strip drops them in
-    // every non-Debug mode and `@run` fails with "symbol not found via dlsym",
-    // so pin them as undefined to force retention.
-    // `-u` matches the mangled name, and Mach-O prefixes C symbols with `_`.
+    // The JIT resolves these C runtime entry points via dlsym, and AOT output
+    // picks them up via an auto-injected c_import. Pin them on every binary
+    // that runs JIT code (exe and mod_tests) so non-Debug dead-strip cannot
+    // drop symbols without a static Zig reference. `-u` matches the mangled
+    // name, and Mach-O prefixes C symbols with `_`.
     // Covered by tests/jit_symbols_retained.sh.
     const u_prefix: []const u8 = if (target_os == .macos) "_" else "";
-    for ([_][]const u8{
+    const jit_dlsym_symbols = [_][]const u8{
         "sx_trace_push",
         "sx_trace_clear",
         "sx_trace_len",
@@ -318,7 +319,8 @@ pub fn build(b: *std.Build) void {
         "sx_jni_env_tl_set",
         "sx_fiber_worker",
         "sx_fiber_set_worker",
-    }) |sym| {
+    };
+    for (jit_dlsym_symbols) |sym| {
         exe.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
     }
     if (target_os == .linux) {
@@ -363,34 +365,27 @@ pub fn build(b: *std.Build) void {
     // example. The runner test depends on the install step (below) so this
     // exists — and so the sibling library/ tree the binary loads is in place.
     corpus_opts.addOption([]const u8, "sx_exe", b.getInstallPath(.bin, "sx"));
-    // `zig build test -Dupdate-goldens` flips src/corpus_run.test.zig from
-    // verify mode to regenerate mode: instead of asserting against an
-    // example's expected .exit/.stdout/.stderr (+ .ir where one exists), it
-    // rewrites each one that is missing or differs from the freshly-normalized
-    // output. A matching snapshot keeps its bytes.
+    mod.addOptions("corpus_paths", corpus_opts);
+
+    // Passed to `run_corpus` as runtime argv rather than `corpus_paths` so
+    // toggling them does not recompile `sx`, `mod_tests`, or `corpus`.
     const update_goldens = b.option(
         bool,
         "update-goldens",
         "Regenerate example snapshots instead of verifying them (use with `zig build test`)",
     ) orelse false;
-    corpus_opts.addOption(bool, "update_goldens", update_goldens);
-    // `zig build test -Dname=examples/0213-foo.sx[,examples/0214-bar.sx]` restricts
-    // the corpus runner to ONLY the named example(s) — full repo-relative `.sx`
-    // paths, comma-separated. Empty = run every example. Use it to verify or
-    // regenerate (-Dupdate-goldens) a specific example without re-running (or
-    // clobbering the snapshots of) the rest of the corpus; a named example with
-    // no snapshots yet has them recorded by -Dupdate-goldens.
     const name_filter = b.option(
         []const u8,
         "name",
         "Run only the named example(s): comma-separated repo-relative .sx paths (e.g. examples/0213-foo.sx)",
     ) orelse "";
-    corpus_opts.addOption([]const u8, "name", name_filter);
-    mod.addOptions("corpus_paths", corpus_opts);
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
+    for (jit_dlsym_symbols) |sym| {
+        mod_tests.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
+    }
     if (target_os == .linux) mod_tests.rdynamic = true;
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
@@ -418,6 +413,8 @@ pub fn build(b: *std.Build) void {
     });
     corpus.root_module.addOptions("corpus_paths", corpus_opts);
     const run_corpus = b.addRunArtifact(corpus);
+    if (update_goldens) run_corpus.addArg("--update-goldens");
+    if (name_filter.len > 0) run_corpus.addArgs(&.{ "--name", name_filter });
     run_corpus.stdio = .inherit;
     run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_corpus.step.dependOn(b.getInstallStep());

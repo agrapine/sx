@@ -7,6 +7,8 @@ const ir_types = @import("../../ir/types.zig");
 const comptime_vm = @import("../../ir/comptime_vm.zig");
 const Reflection = @import("reflection.zig").Reflection;
 
+extern fn sx_trace_clear() void;
+
 const LLVMEmitter = emit.LLVMEmitter;
 const Inst = ir_inst.Inst;
 const BinOp = ir_inst.BinOp;
@@ -1741,6 +1743,8 @@ pub const Ops = struct {
                 self.e.ir_mod.types.getString(dn)
             else
                 self.e.ir_mod.types.getString(callee_func.name);
+            sx_trace_clear();
+            defer sx_trace_clear();
             const evaluation = comptime_vm.tryEval(self.e.alloc, self.e.ir_mod, call_op.callee, self.e.build_config, self.e.import_sources, null, .{});
             defer evaluation.destroy();
             if (evaluation.completed()) |result| {

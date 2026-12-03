@@ -192,3 +192,11 @@ test "computeCacheKey: a field value does not stand for the next field" {
     const features_x = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
     try std.testing.expect(cpu_x != features_x);
 }
+
+test "defaultTargetTriple returns the same process-lifetime slice across calls" {
+    const first = target.defaultTargetTriple();
+    try std.testing.expect(first.len > 0);
+    const second = target.defaultTargetTriple();
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expectEqual(first.len, second.len);
+}

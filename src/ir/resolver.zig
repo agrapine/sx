@@ -9,7 +9,7 @@ const lookup = @import("../name_lookup.zig");
 pub const LookupContext = lookup.Context;
 pub const ScopeView = lookup.ScopeView;
 
-/// Drop declaration order when lookup is at file root in a file with no published spreads.
+/// Drop declaration order when lookup is at file root in a file with no recorded spreads.
 pub fn normalizeContext(context: LookupContext) LookupContext {
     const order = context.order orelse return context;
     if (lookup.parent(context) != null) return context;

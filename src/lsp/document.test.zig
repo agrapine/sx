@@ -1784,3 +1784,87 @@ test "scope enumeration resolves spread conflicts privacy cycles and pinned alia
             try std.testing.expectEqualStrings("lib.sx", member.declaration.info().source.?);
     }
 }
+
+test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefixes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
+
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const abs_inside = try std.fs.path.join(alloc, &.{ cwd, "keep", "b.sx" });
+    _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate(abs_inside, "b :: 2;", 1);
+    _ = try store.openOrUpdate("keep_other/c.sx", "c :: 3;", 1);
+    _ = try store.openOrUpdate("outside.sx", "d :: 4;", 1);
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get(abs_inside) != null);
+    try std.testing.expect(store.get("keep_other/c.sx") == null);
+    try std.testing.expect(store.get("outside.sx") == null);
+
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+    const abs_outside = try std.fs.path.join(alloc, &.{ parent, "evict-outside", "x.sx" });
+    _ = try store.openOrUpdate("local.sx", "x :: 1;", 1);
+    _ = try store.openOrUpdate("..dots.sx", "y :: 2;", 1);
+    _ = try store.openOrUpdate("../outside.sx", "z :: 3;", 1);
+    _ = try store.openOrUpdate(abs_outside, "w :: 4;", 1);
+    store.evictExceptPrefix(".");
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("..dots.sx") != null);
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get("../outside.sx") == null);
+    try std.testing.expect(store.get(abs_outside) == null);
+
+    _ = try store.openOrUpdate("../outside.sx", "z :: 3;", 1);
+    store.evictExceptPrefix(cwd);
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("..dots.sx") != null);
+    try std.testing.expect(store.get("../outside.sx") == null);
+
+    if (std.fs.path.dirname(parent)) |grandparent| {
+        const outside_parent = try std.fs.path.join(alloc, &.{ grandparent, "evict-outside-parent", "x.sx" });
+        const abs_in_parent = try std.fs.path.join(alloc, &.{ parent, "sibling", "in_parent.sx" });
+        _ = try store.openOrUpdate("../sibling/rel.sx", "r :: 1;", 1);
+        _ = try store.openOrUpdate(abs_in_parent, "s :: 2;", 1);
+        _ = try store.openOrUpdate("../../outside.sx", "o :: 3;", 1);
+        _ = try store.openOrUpdate(outside_parent, "p :: 4;", 1);
+        store.evictExceptPrefix(parent);
+        try std.testing.expect(store.get("local.sx") != null);
+        try std.testing.expect(store.get("../sibling/rel.sx") != null);
+        try std.testing.expect(store.get(abs_in_parent) != null);
+        try std.testing.expect(store.get("../../outside.sx") == null);
+        try std.testing.expect(store.get(outside_parent) == null);
+
+        _ = try store.openOrUpdate("../../outside.sx", "o :: 3;", 1);
+        store.evictExceptPrefix("..");
+        try std.testing.expect(store.get("local.sx") != null);
+        try std.testing.expect(store.get("../sibling/rel.sx") != null);
+        try std.testing.expect(store.get("../../outside.sx") == null);
+    }
+}
+
+test "evicting a C-importing module leaves its namespace target path intact for importers" {
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const lib = try store.openOrUpdate("c-evict-lib.sx",
+        \\c :: @import c { @include "examples/modules/2751-modules-cimport-distinct-authors/abs.h"; };
+    , 1);
+    try store.analyzeDocument(lib);
+
+    const main = try store.openOrUpdate("keep/c-evict-main.sx",
+        \\@import "c-evict-lib.sx";
+    , 1);
+    try store.analyzeDocument(main);
+
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(store.get("c-evict-lib.sx") == null);
+
+    const ns = main.sema.?.selection.select("c").?;
+    const target = ns.table.environment(ns.info().environment.?).namespaces.get("c").?;
+    try std.testing.expectEqualStrings("c-evict-lib.sx", target.target_module_path);
+    try std.testing.expectEqualStrings("c-evict-lib.sx", ns.info().node.?.data.namespace_decl.target_module_path);
+}

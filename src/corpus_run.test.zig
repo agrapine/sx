@@ -1715,11 +1715,11 @@ fn corpusVerbose() bool {
 }
 
 /// Print the failures of a sweep, and return whether it passed.
-fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) bool {
+fn reportFailures(label: []const u8, ran: usize, mode: Mode, failures: []const []const u8) bool {
     if (failures.len > 0 or corpusVerbose())
         std.debug.print("[corpus-run] {s}: {d} ran, {d} failed\n", .{ label, ran, failures.len });
     for (failures) |f| std.debug.print("FAIL {s}\n", .{f});
-    if (failures.len > 0 and !corpus_paths.update_goldens) std.debug.print(
+    if (failures.len > 0 and mode != .update) std.debug.print(
         \\
         \\  ── snapshot mismatch ──────────────────────────────────────────────
         \\  If the new output is CORRECT (intentional change), regenerate snapshots:
@@ -1732,20 +1732,62 @@ fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) b
     return failures.len == 0;
 }
 
+const CliOpts = struct {
+    mode: Mode = .verify,
+    name_filter: ?[]const u8 = null,
+};
+
+fn parseArgs(args: []const [:0]const u8) !CliOpts {
+    var opts: CliOpts = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (std.mem.eql(u8, arg, "--update-goldens")) {
+            opts.mode = .update;
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            i += 1;
+            if (i >= args.len) return error.MissingNameValue;
+            opts.name_filter = args[i];
+        } else {
+            return error.UnknownArg;
+        }
+    }
+    return opts;
+}
+
 /// Every examples/*.sx runs and matches its snapshot. `zig build test` runs
 /// this file as the `corpus` executable, whose run inherits stdio, so the
 /// sweep's progress lines reach a pipe while it runs.
 pub fn main(init: std.process.Init) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const opts = parseArgs(args) catch |err| {
+        std.debug.print("[corpus-run] invalid arguments ({s})\n", .{@errorName(err)});
+        return 1;
+    };
+
     var failures: std.ArrayList([]const u8) = .empty;
     defer failures.deinit(init.gpa);
 
-    const sweep = try sweepRoot(init.gpa, init.io, corpus_paths.examples_dir, corpus_paths.name, if (corpus_paths.update_goldens) .update else .verify, .progress, &failures);
+    const sweep = try sweepRoot(init.gpa, init.io, corpus_paths.examples_dir, opts.name_filter orelse "", opts.mode, .progress, &failures);
     defer for (failures.items) |f| init.gpa.free(f);
     if (sweep.selected == 0) {
         std.debug.print("[corpus-run] examples: the sweep selects no example\n", .{});
         return 1;
     }
-    return if (reportFailures("examples", sweep.ran, failures.items)) 0 else 1;
+    return if (reportFailures("examples", sweep.ran, opts.mode, failures.items)) 0 else 1;
+}
+
+test "parseArgs: parses --update-goldens and --name and rejects unknown or incomplete flags" {
+    const defaults = try parseArgs(&[_][:0]const u8{"corpus"});
+    try std.testing.expectEqual(Mode.verify, defaults.mode);
+    try std.testing.expect(defaults.name_filter == null);
+
+    const both = try parseArgs(&[_][:0]const u8{ "corpus", "--update-goldens", "--name", "examples/a.sx,examples/b.sx" });
+    try std.testing.expectEqual(Mode.update, both.mode);
+    try std.testing.expectEqualStrings("examples/a.sx,examples/b.sx", both.name_filter.?);
+
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name" }));
+    try std.testing.expectError(error.UnknownArg, parseArgs(&[_][:0]const u8{ "corpus", "--bogus" }));
 }
 
 test "progress: a sweep prints a line at each twentieth of its examples and at its last, or at each example of a sweep of fewer" {

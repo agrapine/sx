@@ -238,11 +238,13 @@ pub const SiteIndex = struct {
 
     /// The cached prefix for a declaration, for extending a site's ordinal
     /// under an `inline` expansion without re-hashing the source strings.
-    pub fn prefixFor(self: *const SiteIndex, declaration: []const u8) ?u64 {
+    pub fn prefixFor(self: *SiteIndex, declaration: []const u8) ?u64 {
+        self.ensureBuilt();
         return self.prefixes.get(declaration);
     }
 
-    pub fn count(self: *const SiteIndex) usize {
+    pub fn count(self: *SiteIndex) usize {
+        self.ensureBuilt();
         return self.sites.count();
     }
 };

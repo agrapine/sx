@@ -1285,11 +1285,12 @@ pub const Lowering = struct {
     scanned_namespaces: ast.DeclLists,
     /// How many namespace scans the running scan is inside.
     namespace_scan_depth: u32 = 0,
-    /// The globals of the namespace lists that the outermost running scan
-    /// entered, in scan order. That scan initializes them after it registered
-    /// its own globals: a module that loads while a module it imports back
-    /// still loads has a list without that module's declarations.
+    /// Declarations from nested namespace scans whose globals initialize once
+    /// the outermost scan registers its own globals.
     namespace_globals: std.ArrayListUnmanaged(*const Node) = .empty,
+    /// Unresolved declarations from nested namespace scans retried once the
+    /// outermost scan finishes its own declarations.
+    deferred_namespace_decls: std.ArrayListUnmanaged(*const Node) = .empty,
     settled_namespaces: ast.DeclLists,
     settled_decls: std.AutoHashMap(*const Node, void),
     layout_reserved_namespaces: ast.DeclLists,
@@ -5100,7 +5101,7 @@ pub const Lowering = struct {
 
     /// The unselected branch `name` would have read, and the declaration it
     /// would have read there. Null when anything published answers the name.
-    fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
+    pub fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -5725,7 +5726,6 @@ pub const Lowering = struct {
     pub const findVariantIndex = lower_decl.findVariantIndex;
     pub const lowerDeferredTypeFns = lower_decl.lowerDeferredTypeFns;
     pub const lowerDecls = lower_decl.lowerDecls;
-    pub const detectContextDecl = lower_decl.detectContextDecl;
     pub const adoptContextMode = lower_decl.adoptContextMode;
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;

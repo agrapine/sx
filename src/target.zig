@@ -5,31 +5,23 @@ const c = llvm.c;
 const zig_backend = @import("zig_backend.zig");
 const jit_emutls = @import("jit_emutls.zig");
 
-var default_triple_buf: [256]u8 = undefined;
-var default_triple_len: usize = 0;
+var default_triple: ?[]const u8 = null;
 var default_triple_ready: std.atomic.Value(bool) = .init(false);
 var default_triple_lock: std.atomic.Mutex = .unlocked;
 
 /// Process-lifetime cache of `LLVMGetDefaultTargetTriple()`.
 pub fn defaultTargetTriple() []const u8 {
-    if (default_triple_ready.load(.acquire)) {
-        return default_triple_buf[0..default_triple_len];
-    }
+    if (default_triple_ready.load(.acquire)) return default_triple.?;
     while (!default_triple_lock.tryLock()) {
         std.Thread.yield() catch {};
     }
     defer default_triple_lock.unlock();
-    if (default_triple_ready.load(.monotonic)) {
-        return default_triple_buf[0..default_triple_len];
-    }
-    const dt = c.LLVMGetDefaultTargetTriple();
-    defer c.LLVMDisposeMessage(dt);
-    const span = std.mem.span(dt);
-    std.debug.assert(span.len <= default_triple_buf.len);
-    @memcpy(default_triple_buf[0..span.len], span);
-    default_triple_len = span.len;
+    if (default_triple_ready.load(.monotonic)) return default_triple.?;
+    // Retained for process lifetime; never disposed.
+    const triple: []const u8 = std.mem.span(c.LLVMGetDefaultTargetTriple());
+    default_triple = triple;
     default_triple_ready.store(true, .release);
-    return default_triple_buf[0..span.len];
+    return triple;
 }
 
 pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: TargetConfig, compiler_hash: u64) u64 {
@@ -537,6 +529,11 @@ fn emitZigLinkArgv(
 pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBufferRef, priority_dylibs: []const [:0]const u8) !u8 {
     const program = try loadJIT(obj_buf, c_objects, priority_dylibs);
 
+    // Reset host TLS runtime slots before executing JIT code; compilation shares this thread.
+    sx_trace_clear();
+    sx_fiber_set_worker(null);
+    sx_jni_env_tl_set(null);
+
     _ = atexit(finalizeJIT);
     unfinalized_jit = .{ .jit = program.jit, .c_lifecycle = program.c_lifecycle };
     const err = c.sx_jit_run_initializers(program.jit, program.c_lifecycle);
@@ -667,6 +664,9 @@ fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBuffer
 }
 
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+extern fn sx_trace_clear() void;
+extern fn sx_fiber_set_worker(w: ?*anyopaque) void;
+extern fn sx_jni_env_tl_set(env: ?*anyopaque) void;
 
 /// The JIT whose finalizers are still owed. A program that calls exit()
 /// never returns from main(), so `finalizeJIT` also runs as an atexit handler.
