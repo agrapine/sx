@@ -5337,16 +5337,26 @@ WorkerServer :: struct {
     // the shard. False where the allocator has no memory: the buffer stays.
     ensureWbuf :: (self: *WorkerServer, conn: *Conn, need: i64, keep: i64) -> bool {
         if conn.wbufCap >= need { return true; }
-        if conn.wbuf == null and need <= WBUF_POOL_SIZE {
-            if b := self.wbufPool {
-                self.wbufPool = b.next;
-                self.wbufPoolN -= 1;
-                vb : *void = b;
-                conn.wbuf = vb.([*]u8);
-                conn.wbufCap = WBUF_POOL_SIZE;
-                return true;
-            }
-        }
+        if self.popWbuf(conn, need) { return true; }
+        return self.growWbuf(conn, need, keep);
+    }
+
+    // Gives `conn`, which has no write buffer, one of the pool where `need`
+    // bytes fit in it.
+    popWbuf :: (self: *WorkerServer, conn: *Conn, need: i64) -> bool {
+        if conn.wbuf != null or need > WBUF_POOL_SIZE { return false; }
+        b := self.wbufPool ?? { return false; };
+        self.wbufPool = b.next;
+        self.wbufPoolN -= 1;
+        vb : *void = b;
+        conn.wbuf = vb.([*]u8);
+        conn.wbufCap = WBUF_POOL_SIZE;
+        return true;
+    }
+
+    // Grows the write buffer of `conn` to hold `need` bytes, of which it
+    // keeps the first `keep`.
+    growWbuf :: (self: *WorkerServer, conn: *Conn, need: i64, keep: i64) -> bool {
         want := ((need + 4095) / 4096) * 4096;
         nb : [*]u8 = mem.alloc(self.srv.ownAlloc, u8, want).ptr;
         if nb == null { return false; }
@@ -5465,8 +5475,6 @@ WorkerServer :: struct {
     // the inline paths serialize into the slot's persistent wbuf
     // (outOwned = false) — zero per-response allocations on the fast path.
     serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding) {
-        // A body of `VEC_MIN` bytes or more goes from its own memory.
-        if resp.body.len >= VEC_MIN and !headOnly and self.stageVec(slot, resp, keep) { return; }
         conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
         if resp.streamed and resp.producer != null and !headOnly and !noBody {
@@ -5497,9 +5505,15 @@ WorkerServer :: struct {
         hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, noBody, false);
         bodyLen : i64 = if headOnly or noBody then 0 else resp.body.len;
         base := conn.waitingOut();
-        if !self.ensureWbuf(conn, base + hl + bodyLen, base) {
-            WorkerServer.noWbuf(conn, base);
-            return;
+        need := base + hl + bodyLen;
+        if conn.wbufCap < need and !self.popWbuf(conn, need) {
+            // A body of `VEC_MIN` bytes or more that the write buffer
+            // cannot hold goes from its own memory.
+            if bodyLen >= VEC_MIN and self.stageVec(conn, resp, keep) { return; }
+            if !self.growWbuf(conn, need, base) {
+                WorkerServer.noWbuf(conn, base);
+                return;
+            }
         }
         w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
         if bodyLen > 0 { c.memcpy(*conn.wbuf[w], resp.body.ptr, bodyLen); }
@@ -5522,13 +5536,12 @@ WorkerServer :: struct {
     }
 
     // Stages the head of `resp` after the bytes that wait in the write
-    // buffer of `slot`: its body goes to the socket from its own memory
-    // (`vecOut`). False where the connection runs TLS, the response streams
-    // or has no body, the body views the read buffer, or the allocator has
-    // no memory for the sidecar: the body is copied then.
-    stageVec :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool) -> bool {
-        conn: *Conn = self.slotAt(slot);
-        if conn.has(.tls) or resp.streamed or resp.status == 204 or resp.status == 304 or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
+    // buffer of `conn`: its body goes to the socket from its own memory
+    // (`vecOut`). False where the connection runs TLS, the response
+    // streams, the body views the read buffer, or the allocator has no
+    // memory for the sidecar: the body is copied then.
+    stageVec :: (self: *WorkerServer, conn: *Conn, resp: *Response, keep: bool) -> bool {
+        if conn.has(.tls) or resp.streamed or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
         x := self.ensureExt(conn) ?? { return false; };
         date := self.dateNow();
         base := conn.waitingOut();
