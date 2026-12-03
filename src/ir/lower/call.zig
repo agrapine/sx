@@ -2904,15 +2904,6 @@ pub fn diagnoseMissingContext(self: *Lowering, what: []const u8) Ref {
     return self.poison(.unresolved);
 }
 
-/// The `Allocator` value currently installed as `context.allocator`.
-pub fn ambientAllocator(self: *Lowering) ?Ref {
-    if (!self.implicit_ctx_enabled or self.current_ctx_ref == Ref.none) return null;
-    const ctx_ty = self.module.types.findByName(self.module.types.internString("Context")) orelse return null;
-    const af = self.contextFieldByName("allocator") orelse return null;
-    const ctx = self.builder.load(self.current_ctx_ref, ctx_ty);
-    return self.builder.structGet(ctx, af.index, af.ty);
-}
-
 /// Prepend the caller's current `__sx_ctx` to `args` when the callee
 /// has the implicit context param. Returns either the original `args`
 /// (when no prepend is needed) or a newly-allocated slice with ctx at
