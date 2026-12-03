@@ -156,9 +156,10 @@ allocates nothing.
 The Brotli `Encoder` writes a meta-block for each 64 KiB of input (at most
 the window), whose matches reach back into the 64 KiB before it, and ends
 the stream in `finish`. Its memory is fixed by `init`. The `Decoder` decodes
-a meta-block once its input is staged, and keeps the window that the stream
-declares, the bytes of one meta-block, and the input of one
-meta-block; it does not keep the stream. It raises `OutputLimit` past its
+its input as it comes, in steps as small as one literal, and gives out the
+bytes of a meta-block before the meta-block ends. It stages at most 64 KiB
+of input, and keeps the window that the stream declares and the bytes of
+one meta-block; it does not keep the stream. It raises `OutputLimit` past its
 `maxOutput`, `InvalidData` for bytes after the stream, and `UnexpectedEnd`
 in `finish` for a stream cut short. `reset` on either starts a new stream
 and keeps the buffers.

@@ -843,13 +843,7 @@ brotli :: scope {
                 }
                 maxDistance := if pos < window then pos else window;
                 if distance > maxDistance {
-                    if copyLen < 4 or copyLen > 24 { raise .InvalidData; }
-                    word := distance - maxDistance - 1;
-                    wordBits := DICT_NDBITS[copyLen];
-                    transform := word >> wordBits;
-                    if transform >= 121 { raise .InvalidData; }
-                    wordAt := DICT_OFFSET[copyLen] + (word & ((1 << wordBits) - 1)) * copyLen;
-                    pos = try transformWord(out, pos, end, wordAt, copyLen, transform);
+                    pos = try dictionaryWord(out, pos, end, distance - maxDistance - 1, copyLen);
                 } else {
                     if distanceCode != 0 {
                         ring[3] = ring[2];
@@ -1056,13 +1050,7 @@ brotli :: scope {
                 }
                 maxDistance := if pos < window then pos else window;
                 if distance > maxDistance {
-                    if copyLen < 4 or copyLen > 24 { raise .InvalidData; }
-                    word := distance - maxDistance - 1;
-                    wordBits := DICT_NDBITS[copyLen];
-                    transform := word >> wordBits;
-                    if transform >= 121 { raise .InvalidData; }
-                    wordAt := DICT_OFFSET[copyLen] + (word & ((1 << wordBits) - 1)) * copyLen;
-                    pos = try transformWord(out, pos, end, wordAt, copyLen, transform);
+                    pos = try dictionaryWord(out, pos, end, distance - maxDistance - 1, copyLen);
                     continue;
                 }
                 if distanceCode != 0 {
@@ -1157,6 +1145,17 @@ brotli :: scope {
         i := 0;
         while i < len { out[pos + i] = tables.BROTLI_PREFIX_SUFFIX[at + 1 + i]; i += 1; }
         pos + len
+    }
+
+    // Writes word `word` of the dictionary words of `copyLen` bytes, under
+    // its transform, at `out[pos..]`; the end of the bytes written.
+    private dictionaryWord :: (out: [*]u8, pos: i64, end: i64, word: i64, copyLen: i64) -> (i64, !compress.Error) {
+        if copyLen < 4 or copyLen > 24 { raise .InvalidData; }
+        wordBits := DICT_NDBITS[copyLen];
+        transform := word >> wordBits;
+        if transform >= 121 { raise .InvalidData; }
+        wordAt := DICT_OFFSET[copyLen] + (word & ((1 << wordBits) - 1)) * copyLen;
+        transformWord(out, pos, end, wordAt, copyLen, transform)
     }
 
     private transformWord :: (out: [*]u8, start: i64, end: i64, wordAt: i64, wordLen: i64, transform: i64) -> (i64, !compress.Error) {
@@ -2234,45 +2233,6 @@ brotli :: scope {
         decompressor.decompressInto(data, output)
     }
 
-    // Bytes that grow by doubling. A failed growth raises and keeps the
-    // bytes.
-    private Bytes :: struct {
-        alloc: Allocator;
-        data: string;
-        cap: i64;
-
-        append :: (self: *Bytes, bytes: string) -> !compress.Error {
-            if bytes.len == 0 { return; }
-            if bytes.len > self.cap - self.data.len {
-                if bytes.len > i64.max / 2 - self.data.len { raise .TooLarge; }
-                capacity := if self.cap < 256 then 256 else self.cap;
-                while capacity < self.data.len + bytes.len { capacity *= 2; }
-                raw := self.alloc.allocBytes(capacity);
-                if raw == null { raise .AllocationFailed; }
-                if self.data.len > 0 { c.memcpy(raw, self.data.ptr, self.data.len); }
-                if self.cap > 0 { self.alloc.deallocBytes(self.data.ptr); }
-                self.data.ptr = raw.([*]u8);
-                self.cap = capacity;
-            }
-            c.memcpy(*(self.data.ptr[self.data.len]), bytes.ptr, bytes.len);
-            self.data.len += bytes.len;
-        }
-
-        // Removes the first `n` bytes.
-        drop :: (self: *Bytes, n: i64) {
-            if n == 0 { return; }
-            rest := self.data.len - n;
-            if rest > 0 { c.memmove(self.data.ptr, *(self.data.ptr[n]), rest); }
-            self.data.len = rest;
-        }
-
-        free :: (self: *Bytes) {
-            if self.cap > 0 { self.alloc.deallocBytes(self.data.ptr); }
-            self.data = .{ ptr = null, len = 0 };
-            self.cap = 0;
-        }
-    }
-
     // The bytes of `from[..len]` past `drained.*` that fit `output`, copied
     // into it; their count.
     private drainInto :: (from: [*]u8, len: i64, drained: *i64, output: string) -> i64 {
@@ -2459,19 +2419,32 @@ brotli :: scope {
         deinit :: (self: *Encoder) { self.deinit(); }
     }
 
-    // The streaming decoder stages its input until it holds the next
-    // meta-block, and decodes the meta-block after the window of the
-    // stream. Its memory is the window, one meta-block, and the input of
-    // one meta-block. A failed attempt to decode a meta-block waits for
-    // twice the staged input, so the attempts stay linear in its length.
+    // The most input bytes the streaming decoder stages. Each step of a
+    // stream fits: the largest, a literal context map of 256 block types,
+    // takes at most 31 KiB.
+    private STAGE :: 65536;
+
+    // The part of a stream that the streaming decoder reads next.
+    private Step :: enum {
+        window; header; metadata; stored;
+        blockTypes; contexts; literalMap; distanceMap; literalTrees; commandTrees; distanceTrees;
+        command; literals; distance; padding; ended;
+    }
+
+    // The streaming decoder decodes its input in steps: the window bits, a
+    // meta-block header, the block types of a category, a context map, a
+    // prefix code, a command, literals, a distance and its copy, or stored
+    // bytes. A step that the staged input does not hold whole leaves the
+    // decoder as it was, and runs again when more input comes. Its memory is
+    // `STAGE` bytes of input, the window of the stream, and the meta-block it
+    // decodes.
     Decoder :: struct {
         state: *DecodeState;
         maxOutput: i64;
-        // The staged input. Its first `bit` bits belong to the meta-block
-        // before.
-        input: Bytes;
+        // `STAGE` bytes. The first `bit` bits of `input[0]` were decoded.
+        input: [*]u8;
+        staged: i64;
         bit: i64;
-        nextAttempt: i64;
         // The decoded bytes: the window back from `len`, given out up to
         // `drained`.
         buffer: [*]u8;
@@ -2481,12 +2454,32 @@ brotli :: scope {
         total: i64;
         window: i64;
         ring: [4]i64;
-        started: bool;
-        ended: bool;
+        step: Step;
+        // The meta-block: the last of the stream, its metadata or stored
+        // bytes left, and the end of its bytes in `buffer`.
+        last: bool;
+        left: i64;
+        end: i64;
+        // The category or the tree that the header step reads next.
+        index: i64;
+        direct: i64;
+        postfix: i64;
+        literalTreeCount: i64;
+        distanceTreeCount: i64;
+        // The command: its literals left, its copy length, and whether it
+        // copies at the last distance.
+        insertLeft: i64;
+        copyLen: i64;
+        implicit: bool;
 
         init :: (maxOutput: i64 = DEFAULT_MAX_OUTPUT) -> (Decoder, !compress.Error) {
             state := try DecodeState.make(maxOutput);
-            Decoder{ state = state, maxOutput = maxOutput, input = .{ alloc = state.alloc, data = .{ ptr = null, len = 0 }, cap = 0 }, bit = 0, nextAttempt = 0, buffer = null, cap = 0, len = 0, drained = 0, total = 0, window = 0, ring = .[4, 11, 15, 16], started = false, ended = false }
+            raw := state.alloc.allocBytes(STAGE);
+            if raw == null {
+                state.free();
+                raise .AllocationFailed;
+            }
+            Decoder{ state = state, maxOutput = maxOutput, input = raw.([*]u8), staged = 0, bit = 0, buffer = null, cap = 0, len = 0, drained = 0, total = 0, window = 0, ring = .[4, 11, 15, 16], step = .window, last = false, left = 0, end = 0, index = 0, direct = 0, postfix = 0, literalTreeCount = 0, distanceTreeCount = 0, insertLeft = 0, copyLen = 0, implicit = false }
         }
 
         // Starts a new stream. The buffers stay.
@@ -2494,15 +2487,13 @@ brotli :: scope {
             if maxOutput < 0 { raise .InvalidArgument; }
             self.state.maxOutput = maxOutput;
             self.maxOutput = maxOutput;
-            self.input.data.len = 0;
+            self.staged = 0;
             self.bit = 0;
-            self.nextAttempt = 0;
             self.len = 0;
             self.drained = 0;
             self.total = 0;
             self.ring = .[4, 11, 15, 16];
-            self.started = false;
-            self.ended = false;
+            self.step = .window;
         }
 
         read :: (self: *Decoder, input: string, output: string) -> (compress.Progress, !compress.Error) {
@@ -2511,20 +2502,21 @@ brotli :: scope {
             while true {
                 produced += drainInto(self.buffer, self.len, *self.drained, output[produced..]);
                 if self.drained < self.len { return compress.Progress{ consumed = consumed, produced = produced, status = .needOutput }; }
-                if self.ended {
-                    if consumed < input.len or self.input.data.len > 0 { raise .InvalidData; }
+                if self.step == .ended {
+                    if consumed < input.len or self.staged > 0 { raise .InvalidData; }
                     return compress.Progress{ consumed = consumed, produced = produced, status = .done };
                 }
-                if self.input.data.len < self.nextAttempt and consumed < input.len {
-                    n := self.nextAttempt - self.input.data.len;
-                    if n > input.len - consumed { n = input.len - consumed; }
-                    try self.input.append(input[consumed .. consumed + n]);
+                n := STAGE - self.staged;
+                if n > input.len - consumed { n = input.len - consumed; }
+                if n > 0 {
+                    c.memcpy(*(self.input[self.staged]), *(input.ptr[consumed]), n);
+                    self.staged += n;
                     consumed += n;
                 }
-                if self.input.data.len < self.nextAttempt { return compress.Progress{ consumed = consumed, produced = produced, status = .needInput }; }
-                if !(try self.next(false)) {
-                    staged := self.input.data.len;
-                    self.nextAttempt = if staged < 64 then staged + 64 else 2 * staged;
+                if !(try self.advance(false)) {
+                    // A full stage holds every step of a stream.
+                    if consumed < input.len { raise .InvalidData; }
+                    return compress.Progress{ consumed = consumed, produced = produced, status = .needInput };
                 }
             }
             raise .InvalidData;
@@ -2535,71 +2527,250 @@ brotli :: scope {
             while true {
                 produced += drainInto(self.buffer, self.len, *self.drained, output[produced..]);
                 if self.drained < self.len { return compress.Progress{ consumed = 0, produced = produced, status = .needOutput }; }
-                if self.ended {
-                    if self.input.data.len > 0 { raise .InvalidData; }
+                if self.step == .ended {
+                    if self.staged > 0 { raise .InvalidData; }
                     return compress.Progress{ consumed = 0, produced = produced, status = .done };
                 }
-                unused := try self.next(true);
+                unused := try self.advance(true);
             }
             raise .InvalidData;
         }
 
-        // Decodes the next meta-block of the staged input. False when the
-        // input ends inside it and more may come.
-        next :: (self: *Decoder, final: bool) -> (bool, !compress.Error) {
-            br := BitReader{ data = self.input.data, at = 0, acc = 0, count = 0 };
-            ring := self.ring;
-            failure : ?compress.Error = null;
-            self.decodeNext(*br, *ring) catch |e| { failure = e; };
-            if failure != null {
-                if failure == .UnexpectedEnd and !final { return false; }
-                raise failure;
-            }
-            self.ring = ring;
-            self.started = true;
-            consumedBits := 8 * br.at - br.count;
-            self.input.drop(consumedBits >> 3);
-            self.bit = consumedBits & 7;
-            self.nextAttempt = self.input.data.len;
-            true
-        }
-
-        decodeNext :: (self: *Decoder, br: *BitReader, ring: *[4]i64) -> !compress.Error {
-            unused := try br.read(self.bit);
-            if !self.started { self.window = (1 << (try readWindowBits(br))) - 16; }
-            header := try readMetaHeader(br);
-            if header.kind == .end {
-                self.ended = true;
-            } else if header.kind == .metadata {
-                at := br.bytePos();
-                if at + header.len > br.data.len { raise .UnexpectedEnd; }
-                br.seek(at + header.len);
-                self.ended = header.last;
-            } else {
-                mlen := header.len;
-                if mlen > self.maxOutput - self.total { raise .OutputLimit; }
-                if header.kind == .stored {
-                    at := br.bytePos();
-                    if at + mlen > br.data.len { raise .UnexpectedEnd; }
-                    try self.room(mlen);
-                    c.memcpy(*(self.buffer[self.len]), *(br.data.ptr[at]), mlen);
-                    br.seek(at + mlen);
-                } else {
-                    try self.room(mlen);
-                    unused := try self.state.metaBlock(br, self.buffer, self.len, mlen, self.window, ring);
+        // Runs the steps that the staged input holds, and drops the input
+        // they decoded. False when it ran no step. With `final`, a step cut
+        // short raises UnexpectedEnd.
+        advance :: (self: *Decoder, final: bool) -> (bool, !compress.Error) {
+            br := BitReader{ data = .{ ptr = self.input, len = self.staged }, at = 0, acc = 0, count = 0 };
+            if self.bit > 0 { unused := try br.read(self.bit); }
+            ran := false;
+            while self.step != .ended {
+                mark := br;
+                blocks := self.state.blocks;
+                poolLen := self.state.poolLen;
+                failure : ?compress.Error = null;
+                self.decodeStep(*br) catch |e| { failure = e; };
+                if failure != null {
+                    if failure != .UnexpectedEnd or final { raise failure; }
+                    br = mark;
+                    self.state.blocks = blocks;
+                    self.state.poolLen = poolLen;
+                    break;
                 }
-                self.len += mlen;
-                self.total += mlen;
-                self.ended = header.last;
+                ran = true;
             }
-            if self.ended { try br.align(); }
+            consumedBits := 8 * br.at - br.count;
+            drop := consumedBits >> 3;
+            if drop > 0 {
+                self.staged -= drop;
+                if self.staged > 0 { c.memmove(self.input, *(self.input[drop]), self.staged); }
+            }
+            self.bit = consumedBits & 7;
+            ran
         }
 
-        // Makes room for `mlen` bytes after the window. Every decoded byte
-        // was given out.
+        // Runs one step. A step changes the decoder only after its last
+        // read, except for the block states and the table pool, which
+        // `advance` restores when the step is cut short.
+        decodeStep :: (self: *Decoder, br: *BitReader) -> !compress.Error {
+            state := self.state;
+            if self.step == .window {
+                self.window = (1 << (try readWindowBits(br))) - 16;
+                self.step = .header;
+            } else if self.step == .header {
+                header := try readMetaHeader(br);
+                self.last = header.last;
+                self.left = header.len;
+                if header.kind == .end {
+                    self.step = .padding;
+                } else if header.kind == .metadata {
+                    self.step = .metadata;
+                } else {
+                    if header.len > self.maxOutput - self.total { raise .OutputLimit; }
+                    try self.room(header.len);
+                    self.end = self.len + header.len;
+                    self.total += header.len;
+                    if header.kind == .stored {
+                        self.step = .stored;
+                    } else {
+                        state.poolLen = 0;
+                        self.index = 0;
+                        self.step = .blockTypes;
+                    }
+                }
+            } else if self.step == .metadata or self.step == .stored {
+                if self.left > 0 {
+                    at := br.bytePos();
+                    n := br.data.len - at;
+                    if n == 0 { raise .UnexpectedEnd; }
+                    if n > self.left { n = self.left; }
+                    if self.step == .stored {
+                        c.memcpy(*(self.buffer[self.len]), *(br.data.ptr[at]), n);
+                        self.len += n;
+                    }
+                    br.seek(at + n);
+                    self.left -= n;
+                }
+                if self.left == 0 { self.step = if self.last then .padding else .header; }
+            } else if self.step == .blockTypes {
+                category := self.index;
+                types := try DecodeState.readCount(br);
+                state.blocks[category].types = types;
+                state.blocks[category].current = 0;
+                state.blocks[category].previous = 1;
+                state.blocks[category].left = 0;
+                if types >= 2 {
+                    state.blocks[category].typeTree = try state.readPrefixCode(br, types + 2, ROOT);
+                    state.blocks[category].countTree = try state.readPrefixCode(br, 26, ROOT);
+                    state.blocks[category].left = try state.readBlockCount(br, state.blocks[category].countTree);
+                }
+                self.index += 1;
+                if self.index == 3 { self.step = .contexts; }
+            } else if self.step == .contexts {
+                postfix := try br.read(2);
+                direct := (try br.read(4)) << postfix;
+                i := 0;
+                while i < state.blocks[0].types { state.modes[i] = (try br.read(2)).(u8); i += 1; }
+                self.literalTreeCount = try DecodeState.readCount(br);
+                self.postfix = postfix;
+                self.direct = direct;
+                self.step = .literalMap;
+            } else if self.step == .literalMap {
+                size := 64 * state.blocks[0].types;
+                if self.literalTreeCount >= 2 {
+                    mark := state.poolLen;
+                    try state.readContextMap(br, size, self.literalTreeCount, state.literalMap.ptr);
+                    state.poolLen = mark;
+                } else {
+                    c.memset(state.literalMap.ptr, 0, size);
+                }
+                self.step = .distanceMap;
+            } else if self.step == .distanceMap {
+                count := try DecodeState.readCount(br);
+                size := 4 * state.blocks[2].types;
+                if count >= 2 {
+                    mark := state.poolLen;
+                    try state.readContextMap(br, size, count, state.distanceMap.ptr);
+                    state.poolLen = mark;
+                } else {
+                    c.memset(state.distanceMap.ptr, 0, size);
+                }
+                self.distanceTreeCount = count;
+                self.index = 0;
+                self.step = .literalTrees;
+            } else if self.step == .literalTrees {
+                state.literalTrees[self.index] = try state.readPrefixCode(br, 256, LITERAL_ROOT);
+                self.index += 1;
+                if self.index == self.literalTreeCount {
+                    self.index = 0;
+                    self.step = .commandTrees;
+                }
+            } else if self.step == .commandTrees {
+                state.commandTrees[self.index] = try state.readPrefixCode(br, 704, COMMAND_ROOT);
+                self.index += 1;
+                if self.index == state.blocks[1].types {
+                    self.index = 0;
+                    self.step = .distanceTrees;
+                }
+            } else if self.step == .distanceTrees {
+                state.distanceTrees[self.index] = try state.readPrefixCode(br, 16 + self.direct + (48 << self.postfix), ROOT);
+                self.index += 1;
+                if self.index == self.distanceTreeCount { self.step = .command; }
+            } else if self.step == .command {
+                if state.blocks[1].types >= 2 {
+                    if state.blocks[1].left == 0 { try state.switchBlock(br, 1); }
+                    state.blocks[1].left -= 1;
+                }
+                command := try br.symbol(state.pool.ptr, state.commandTrees[state.blocks[1].current], COMMAND_ROOT);
+                insert := state.commandInsert[command].(i64);
+                copy := state.commandCopy[command].(i64);
+                insertLen := (insert & 16777215) + (try br.read(insert >> 24));
+                copyLen := (copy & 16777215) + (try br.read((copy >> 24) & 31));
+                if self.len + insertLen > self.end { raise .InvalidData; }
+                self.insertLeft = insertLen;
+                self.copyLen = copyLen;
+                self.implicit = (copy >> 31) != 0;
+                self.step = .literals;
+            } else if self.step == .literals {
+                // A literal takes at most 69 bits: a block switch and its
+                // symbol. After the first literal, the step decodes literals
+                // while that many bits are staged, so none of them is cut
+                // short.
+                out := self.buffer;
+                while self.insertLeft > 0 {
+                    if state.blocks[0].types >= 2 {
+                        if state.blocks[0].left == 0 { try state.switchBlock(br, 0); }
+                        state.blocks[0].left -= 1;
+                    }
+                    kind := state.blocks[0].current;
+                    pos := self.len;
+                    p1 := if pos >= 1 then out[pos - 1].(i64) else 0;
+                    p2 := if pos >= 2 then out[pos - 2].(i64) else 0;
+                    lut := state.modes[kind].(i64) * 512;
+                    context := tables.BROTLI_CONTEXT_LOOKUP[lut + p1].(i64) | tables.BROTLI_CONTEXT_LOOKUP[lut + 256 + p2].(i64);
+                    tree := state.literalTrees[state.literalMap.ptr[kind * 64 + context]];
+                    out[pos] = (try br.symbol(state.pool.ptr, tree, LITERAL_ROOT)).(u8);
+                    self.len = pos + 1;
+                    self.insertLeft -= 1;
+                    if br.count + 8 * (br.data.len - br.at) < 69 { break; }
+                }
+                if self.insertLeft == 0 { self.step = if self.len == self.end then self.endStep() else .distance; }
+            } else if self.step == .distance {
+                distanceCode := 0;
+                distance := self.ring[0];
+                copyLen := self.copyLen;
+                if !self.implicit {
+                    if state.blocks[2].types >= 2 {
+                        if state.blocks[2].left == 0 { try state.switchBlock(br, 2); }
+                        state.blocks[2].left -= 1;
+                    }
+                    context := if copyLen > 4 then 3 else copyLen - 2;
+                    tree := state.distanceTrees[state.distanceMap.ptr[state.blocks[2].current * 4 + context]];
+                    distanceCode = try br.symbol(state.pool.ptr, tree, ROOT);
+                    if distanceCode < 16 {
+                        distance = self.ring[SHORT_RING[distanceCode]] + SHORT_DELTA[distanceCode];
+                        if distance <= 0 { raise .InvalidData; }
+                    } else if distanceCode < 16 + self.direct {
+                        distance = distanceCode - 15;
+                    } else {
+                        x := distanceCode - self.direct - 16;
+                        extraBits := 1 + (x >> (self.postfix + 1));
+                        offset := ((2 + ((x >> self.postfix) & 1)) << extraBits) - 4;
+                        distance = ((offset + (try br.read(extraBits))) << self.postfix) + (x & ((1 << self.postfix) - 1)) + self.direct + 1;
+                    }
+                }
+                pos := self.len;
+                maxDistance := if pos < self.window then pos else self.window;
+                if distance > maxDistance {
+                    self.len = try dictionaryWord(self.buffer, pos, self.end, distance - maxDistance - 1, copyLen);
+                } else {
+                    if pos + copyLen > self.end { raise .InvalidData; }
+                    if distanceCode != 0 {
+                        self.ring[3] = self.ring[2];
+                        self.ring[2] = self.ring[1];
+                        self.ring[1] = self.ring[0];
+                        self.ring[0] = distance;
+                    }
+                    self.len = copyMatch(self.buffer, pos, distance, copyLen, self.end);
+                }
+                self.step = if self.len == self.end then self.endStep() else .command;
+            } else if self.step == .padding {
+                try br.align();
+                self.step = .ended;
+            }
+        }
+
+        // The step after a meta-block.
+        endStep :: (self: *Decoder) -> Step {
+            if self.last then .padding else .header
+        }
+
+        // Makes room for `mlen` bytes after the window and the bytes not
+        // given out.
         room :: (self: *Decoder, mlen: i64) -> !compress.Error {
             if self.len + mlen <= self.cap { return; }
+            pending := self.len - self.drained;
             keep := if self.len < self.window then self.len else self.window;
+            if keep < pending { keep = pending; }
             if keep + mlen <= self.cap {
                 c.memmove(self.buffer, *(self.buffer[self.len - keep]), keep);
             } else {
@@ -2613,13 +2784,14 @@ brotli :: scope {
                 self.cap = capacity;
             }
             self.len = keep;
-            self.drained = keep;
+            self.drained = keep - pending;
         }
 
         deinit :: (self: *Decoder) {
             if self.buffer != null { self.state.alloc.deallocBytes(self.buffer); }
             self.buffer = null;
-            self.input.free();
+            if self.input != null { self.state.alloc.deallocBytes(self.input); }
+            self.input = null;
             if self.state != null { self.state.free(); }
             self.state = null;
         }
