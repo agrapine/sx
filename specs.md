@@ -3396,9 +3396,7 @@ context is never the target of an operand.
 
 Only a modeled conversion converts, implicitly or through `.(T)`. A pair the
 built-in ladder does not convert is a compile error
-(`no conversion from 'A' to 'B'`), even when an `impl Into(B) for A` exists:
-`@convert` is the only call of that impl. Equal storage size grants no
-conversion.
+(`no conversion from 'A' to 'B'`). Equal storage size grants no conversion.
 Dest-inferred `xx` is also an error when the value is already the slot type
 (`already 'i64'`) or an implicit conversion already applies
 (`already converts to '*void'`).
@@ -5072,7 +5070,7 @@ Available categories: `int`, `signed`, `unsigned`, `float`, `bool`, `string`, `v
 > silently dead arm. Unknown names and value patterns are pointed
 > compile errors.
 
-Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. Over an `any` subject, a `signed`, `unsigned` or `float` arm's capture reads the value at any width of the arm's tag set as an `i64`, `u64` or `f64`. An EXACT-tag walk asserts with `val.(T)`.
+Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `val.(T)`.
 
 #### Type Switch (`any` subjects)
 
