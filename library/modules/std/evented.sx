@@ -81,7 +81,7 @@ evented :: scope {
     Backend :: enum { uring; epoll; kqueue; }
 
     // What the thread does once it switched off the stack of a fiber.
-    Pending :: enum { none; park; fd; fdWake; done; home; yield; }
+    Pending :: enum { none; park; fd; done; home; yield; }
 
     Stack :: struct {
         block: []u8;
@@ -108,7 +108,7 @@ evented :: scope {
         // Set where the fiber went on a list of a descriptor: `rd` or `wr`
         // can be linked.
         hasFd: bool = false;
-        // The descriptor of a pending `.fd` or `.fdWake` park.
+        // The descriptor of a pending `.fd` park.
         fd: i32 = 0;
         // Ready-queue and free-list link.
         next: *Fiber = null;
@@ -163,8 +163,8 @@ evented :: scope {
         rec: Task = .{};
         ring: trace.Ring = .{};
         body: Closure() -> void = ---;
-        // The waits of a pending `.fd` or `.fdWake` park for `fd`: `rd` for
-        // `wantRead`, `wr` for `wantWrite`.
+        // The waits of a pending `.fd` park for `fd`: `rd` for `wantRead`,
+        // `wr` for `wantWrite`.
         rd: FdLink = .{};
         wr: FdLink = .{};
         // The waits of a pending batch park: the first `linkCount` links of
@@ -1886,59 +1886,6 @@ evented :: scope {
             return .timedOut;
         }
 
-        // Parks the current fiber like `parkFd` until `fd` is ready for one of
-        // `wants`, and a `futexWake` of `word` ends the park too, with
-        // `.woken`. Where `word` does not hold `expected`, it gives `.woken`
-        // at once. A `.woken` can come with no wake: the caller checks its
-        // condition again. A thread that is no worker of the core polls.
-        parkFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-            f := currentFiber(self) ?? {
-                r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
-                return r;
-            };
-            if takeRequest(f) { raise .Canceled; }
-            if fd < 0 { return .ready; }
-            if self.mode == .pinned and f.owner.local {
-                w := f.owner;
-                i := watchLocal(w, word, expected) ?? { return .woken; };
-                linkLocal(w, f, word, i);
-                f.fd = fd;
-                f.wantRead = wants.read;
-                f.wantWrite = wants.write;
-                f.fdReady = false;
-                addFdWaiter(w, f);
-                holdLocal(w, f, deadlineNs, f.protection == .unblocked);
-                switchOutLocal(w, f);
-                if takeRequest(f) { raise .Canceled; }
-                if f.fdReady { return .ready; }
-                if f.woken { return .woken; }
-                if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
-                return .woken;
-            }
-            if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
-            rec := *f.pw;
-            rec.addr = word;
-            rec.state.store(park.IDLE, .relaxed);
-            f.fd = fd;
-            f.wantRead = wants.read;
-            f.wantWrite = wants.write;
-            f.fdReady = false;
-            f.waiter = rec;
-            f.expected = expected;
-            f.deadlineNs = deadlineNs;
-            f.pending = .fdWake;
-            cancelable := f.protection == .unblocked;
-            f.parkCancelable = cancelable;
-            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
-            switchOut(f);
-            released := park.leave(rec) == .released;
-            if takeRequest(f) { raise .Canceled; }
-            if f.fdReady { return .ready; }
-            if released { return .woken; }
-            if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
-            return .woken;
-        }
-
         // The cancellation point of a CPU loop.
         checkCancel :: (self: *Core) -> !IoErr.Canceled {
             f := currentFiber(self) ?? { return; };
@@ -3182,20 +3129,6 @@ evented :: scope {
                 f.pending = .none;
                 core := f.core;
                 if canceledAtPark(f) {
-                    resume(core, w, f);
-                    return;
-                }
-                addFdWaiter(w, f);
-                if d := f.deadlineNs { addTimer(w, f, d); }
-                publishPark(core, w, f);
-            }
-            // The record goes in the wait table before the fd waiter and the
-            // timer: a wake, the descriptor or the timer claims `f`, and the
-            // first claim wins.
-            case .fdWake: {
-                f.pending = .none;
-                core := f.core;
-                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
                     resume(core, w, f);
                     return;
                 }
