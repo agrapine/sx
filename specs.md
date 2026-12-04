@@ -2633,8 +2633,9 @@ copyBlock :: (src: [*]u8) {
 - `@section` puts a module-scope binding or a function into the named section
   of the object file. An Apple target names a Mach-O section
   `segment,section` (`"__DATA,__boot"`): one `,` between a segment and a
-  section of 1 to 16 characters each, without the blanks around them. Any
-  other name, a section type after a second `,` included, is a compile error.
+  section of 1 to 16 characters each, neither of which starts or ends with a
+  blank. Any other name, a section type after a second `,` included, is a
+  compile error.
   A local lives on the stack and takes no section, and a local constant
   `name : T : value` has no storage, so it takes no attribute.
 - One section holds one kind of item: code, constant data or mutable data. A

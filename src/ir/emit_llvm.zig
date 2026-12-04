@@ -817,6 +817,7 @@ pub const LLVMEmitter = struct {
                 const message = switch (defect) {
                     .no_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has no ','", .{name}),
                     .second_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has more than one ','", .{name}),
+                    .edge_blank => |field| std.fmt.allocPrint(self.alloc, prefix ++ ": the {s} of '{s}' starts or ends with a blank", .{ @tagName(field), name }),
                     .segment_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the segment of '{s}' has {d} characters, and a segment has 1 to 16", .{ name, n }),
                     .section_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the section of '{s}' has {d} characters, and a section has 1 to 16", .{ name, n }),
                 } catch unreachable;
@@ -833,21 +834,26 @@ pub const LLVMEmitter = struct {
     const MachOSectionDefect = union(enum) {
         no_comma,
         second_comma,
+        edge_blank: enum { segment, section },
         segment_length: usize,
         section_length: usize,
     };
 
     /// What keeps the Mach-O section name `name` from being `segment,section`
     /// with a segment and a section of 1 to 16 characters each, or null.
-    /// LLVM reads each field without the blanks around it. A field after the
-    /// section (a section type) is refused: LLVM aborts when it differs from
-    /// the type of an existing section of that name, `__TEXT,__text` included.
+    /// LLVM reads each field without the blanks around it. Such a blank is
+    /// refused so that a section has one spelling: the section claims of
+    /// lowering compare names. A field after the section (a section
+    /// type) is refused: LLVM aborts when it differs from the type of an
+    /// existing section of that name, `__TEXT,__text` included.
     fn machOSectionDefect(name: []const u8) ?MachOSectionDefect {
         const blanks = " \t\n\x0b\x0c\r";
         var fields = std.mem.splitScalar(u8, name, ',');
-        const segment = std.mem.trim(u8, fields.first(), blanks);
-        const section = std.mem.trim(u8, fields.next() orelse return .no_comma, blanks);
+        const segment = fields.first();
+        const section = fields.next() orelse return .no_comma;
         if (fields.next() != null) return .second_comma;
+        if (std.mem.trim(u8, segment, blanks).len != segment.len) return .{ .edge_blank = .segment };
+        if (std.mem.trim(u8, section, blanks).len != section.len) return .{ .edge_blank = .section };
         if (segment.len < 1 or segment.len > 16) return .{ .segment_length = segment.len };
         if (section.len < 1 or section.len > 16) return .{ .section_length = section.len };
         return null;
