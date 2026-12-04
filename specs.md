@@ -5847,7 +5847,8 @@ mem :: scope {
     @context.extend allocator: Allocator = kAllocator;
 }
 
-// std/io.sx
+// std/io.sx: a hosted target. A target with no OS (`.none`, `.sox`) has
+// `kIo : SystemIo`, whose slots panic.
 io :: scope {
     threaded : Threaded = .{};
     @context.extend io: Io = threaded;
@@ -7113,12 +7114,12 @@ arity-switched cdecl trampoline).
 | `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
 | `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
-`fs.File` is a small value-typed handle wrapping a POSIX fd, with
-methods `isValid / close / read / write / seek`. Higher-level helpers
-(`fs.readFile`, `fs.writeFile`, `fs.copyFile`) bypass `*fs.File` methods and
-call libc directly so they remain callable from the post-link IR
-interpreter (which doesn't yet handle `*Self` method dispatch on
-locally-unwrapped optionals).
+`fs.File` is a small value-typed handle: `handle: ?i64`, null when the file
+is closed, with methods `isOpen / open / close / read / write / seekTo`. `open`
+gives the handle of an open file and raises `InvalidArgument` for a closed one.
+`fs.Dir` holds `handle: ?i64`, where null is the current working directory:
+`fs.cwd()` is `Dir{}`, and its `close` closes nothing. The directory slots of
+`Io` take the `?i64` of a `Dir`, and the POSIX code gives AT_FDCWD for null.
 
 [library/modules/std/process.sx](library/modules/std/process.sx) (POSIX backend):
 
