@@ -497,8 +497,10 @@ handler :: (req: *http.Request, resp: *http.Response) {
   of the stream wait for a window or for the socket. After the handler
   returns, the server sends `resp.body`, then the trailers of
   `resp.addTrailer`, and ends the stream.
-  Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
-  sends no trailers.
+  Over HTTP/1.x, `resp.write` adds the bytes to the body, and the server
+  sends no trailers. A body of up to 64 bytes stays in the Response, with
+  no allocation: `resp.content()` reads it. `resp.writeInt(n)` writes the
+  decimal of `n`.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
   sets it and wakes the fiber. The next `req.read` or `resp.write` raises
   `BodyErr.Canceled`, and so does a wait through `context.io` (a sleep, a
