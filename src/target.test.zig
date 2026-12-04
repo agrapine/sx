@@ -340,6 +340,16 @@ test "cCodegenFlags: C sources take the relocation model, the code model, --no-b
     try std.testing.expectEqual(@as(usize, 0), hosted.items.len);
 }
 
+test "cCodegenFlags: C sources of a UEFI target call no __chkstk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var uefi = std.ArrayList([:0]const u8).empty;
+    try (TargetConfig{ .triple = "x86_64-unknown-uefi" }).cCodegenFlags(&uefi, a);
+    try std.testing.expectEqual(@as(usize, 1), uefi.items.len);
+    try std.testing.expectEqualStrings("-mno-stack-arg-probe", uefi.items[0]);
+}
+
 test "computeCacheKey: a field value does not stand for the next field" {
     var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
     defer imports.deinit();

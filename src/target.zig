@@ -234,8 +234,9 @@ pub const TargetConfig = struct {
     }
 
     /// The flags that give `@import c` sources the codegen of the sx code:
-    /// the relocation model, the code model, `--no-builtins`, and no red zone
-    /// on an x86-64 `.none` kernel.
+    /// the relocation model, the code model, `--no-builtins`, no red zone on
+    /// an x86-64 `.none` kernel, and no stack probe on a UEFI target, whose
+    /// image has no `__chkstk` to call.
     pub fn cCodegenFlags(self: TargetConfig, out: *std.ArrayList([:0]const u8), allocator: std.mem.Allocator) !void {
         if (self.reloc_model == .static) try out.append(allocator, "-fno-pic");
         if (self.code_model != .default) try out.append(allocator, switch (self.code_model) {
@@ -247,6 +248,7 @@ pub const TargetConfig = struct {
         });
         if (self.no_builtins) try out.append(allocator, "-fno-builtin");
         if (self.hasNoRedZone()) try out.append(allocator, "-mno-red-zone");
+        if (self.isUefi()) try out.append(allocator, "-mno-stack-arg-probe");
     }
 
     /// An x86-64 `.none` kernel keeps no data below the stack pointer: an

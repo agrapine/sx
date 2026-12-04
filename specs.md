@@ -7110,7 +7110,8 @@ the `--lflags`. The output is a static ELF executable with no C library.
 An `x86_64-uefi` target is a UEFI application (`@host.os == .uefi`): a PE32+
 image that the firmware loads. Its C convention is Microsoft x64, and it has
 no C library and no error-trace runtime. No function calls `__chkstk`: each
-has `"no-stack-arg-probe"`. The link is
+sx function has `"no-stack-arg-probe"`, and its `@import c` sources compile
+with `-mno-stack-arg-probe`. The link is
 `lld-link /subsystem:efi_application /nodefaultlib`, then `/entry:<entry>` when
 it is set, `/out:<output>`, the objects, the `/libpath:` paths, the libraries
 and the `--lflags`. `sx build` names the output `<name>.efi` when no `-o` is
