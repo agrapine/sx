@@ -191,6 +191,8 @@ pub fn main(init: std.process.Init) !void {
             enable_cache = true;
         } else if (std.mem.eql(u8, arg, "--emit-obj")) {
             target_config.emit_obj = true;
+        } else if (std.mem.eql(u8, arg, "--compile-only")) {
+            target_config.compile_only = true;
         } else if (std.mem.eql(u8, arg, "--linker-script")) {
             i += 1;
             if (i >= args.len) {
@@ -281,6 +283,11 @@ pub fn main(init: std.process.Init) !void {
         // `--emit-obj` keeps a debuggable object; DWARF only emits at opt
         // none/less, so default to -O0 unless the user set --opt explicitly.
         if (target_config.emit_obj and !explicit_opt) target_config.opt_level = .none;
+        if (target_config.compile_only) {
+            const object_name = target_config.output_path orelse try std.fmt.allocPrint(allocator, "{s}.o", .{deriveOutputName(path)});
+            compileObject(allocator, io, path, object_name, target_config, show_timing, stdlib_paths) catch std.process.exit(1);
+            return;
+        }
         const output_name = target_config.output_path orelse blk: {
             const base = deriveOutputName(path);
             if (target_config.isEmscripten()) {
@@ -555,6 +562,7 @@ fn printUsage() void {
         \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
         \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
         \\  --no-builtins       Take no call as a call of a C library function LLVM knows
+        \\  --compile-only      Write the object (<name>.o, or -o) and do not link
         \\  --linker-script <path>  Linker script of a .none or .sox link
         \\  --entry <symbol>    Entry symbol of a .none, .sox or Windows link
         \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox)
@@ -719,6 +727,30 @@ fn emitAsm(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, tar
     const asm_path_z = try allocator.dupeZ(u8, asm_path);
     comp.ir_emitter.?.emitAssembly(asm_path_z.ptr) catch return error.CompileError;
     std.debug.print("emitted: {s}\n", .{asm_path});
+}
+
+/// `sx build --compile-only`: writes the object of the program to
+/// `object_path` and links nothing. The build driver does not run, so the
+/// program's `@onBuild` callback and `@BuildOptions` take no part. The object
+/// holds the sx code alone, so a program that compiles C sources is refused.
+fn compileObject(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, object_path: []const u8, target_config: sx.target.TargetConfig, show_timing: bool, stdlib_paths: []const []const u8) !void {
+    var timer = Timing.init(io, show_timing);
+    var comp = try compilePipeline(allocator, io, input_path, target_config, &timer, stdlib_paths);
+    defer comp.deinit();
+    for (try comp.collectCImportSources()) |info| {
+        if (info.sources.len == 0) continue;
+        std.debug.print("error: --compile-only writes the object of the sx code alone, and the program compiles the C source '{s}'\n", .{info.sources[0]});
+        return error.CompileError;
+    }
+    if (std.mem.lastIndexOfScalar(u8, object_path, '/')) |sep| {
+        if (sep > 0) std.Io.Dir.createDirPath(.cwd(), io, object_path[0..sep]) catch {};
+    }
+    const object_path_z = try allocator.dupeZ(u8, object_path);
+    timer.mark();
+    comp.ir_emitter.?.emitObject(object_path_z.ptr) catch return error.CompileError;
+    timer.record("emit");
+    timer.printAll();
+    std.debug.print("compiled: {s}\n", .{object_path});
 }
 
 fn compile(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, output_path: []const u8, target_config: sx.target.TargetConfig, show_timing: bool, enable_cache: bool, stdlib_paths: []const []const u8) !void {

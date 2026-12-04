@@ -6965,6 +6965,7 @@ a warnings-only build still exits 0.
 | `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
 | `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
+| `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error |
 | `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
 | `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `link.exe` or `lld-link` on Windows. On another link it is an error |
 | `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target) |

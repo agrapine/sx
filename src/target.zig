@@ -109,6 +109,9 @@ pub const TargetConfig = struct {
     linker_script: ?[]const u8 = null,
     /// The entry symbol of the link (`--entry`).
     entry: ?[]const u8 = null,
+    /// `sx build` writes the object of the program and does not link
+    /// (`--compile-only`).
+    compile_only: bool = false,
     /// Library search paths (-L flags).
     lib_paths: []const []const u8 = &.{},
     /// Framework search paths (-F flags). Apple-only.

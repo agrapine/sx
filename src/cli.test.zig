@@ -215,6 +215,30 @@ test "sx test with stderr on a pipe writes no progress line when the compile end
     try std.testing.expect(secs < 120);
 }
 
+test "sx build --compile-only writes the relocatable object of a sox program and links nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sx", .data = "start :: () -> i64 abi(.c) export \"_start\" { return 7; }\n" });
+
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "build", "app.sx", "--target", "aarch64-sox", "--compile-only", "--opt", "2" },
+        .cwd = .{ .path = dir },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expectEqualStrings("compiled: app.o\n", r.stderr);
+    const bytes = try tmp.dir.readFileAlloc(io, "app.o", a, .limited(1 << 20));
+    const header = std.mem.bytesToValue(std.elf.Elf64.Ehdr, bytes[0..@sizeOf(std.elf.Elf64.Ehdr)]);
+    try std.testing.expectEqual(std.elf.ET.REL, header.type);
+    try std.testing.expectEqual(std.elf.EM.AARCH64, header.machine);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "app", .{}));
+}
+
 test "--code-model kernel on an AArch64 target is an error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
