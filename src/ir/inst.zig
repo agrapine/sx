@@ -884,6 +884,13 @@ pub const Function = struct {
     /// narrower than 32 bits → `i32`, `f32` → `f64`, `isize`/`usize` at the
     /// target's address width).
     is_c_variadic: bool = false,
+    /// `@align(N)`: the alignment of the function's code.
+    alignment: ?u32 = null,
+    /// `@section("…")`: the object-file section of the function's code.
+    section: ?StringId = null,
+    /// The `@section` attribute, for the warning when the binary drops the
+    /// function.
+    site: ?DeclSite = null,
     /// True if `params[0]` is the synthetic `__sx_ctx: *Context`
     /// parameter that every default-conv sx function receives. Callers
     /// read this flag to decide whether to prepend their current
@@ -1031,6 +1038,23 @@ pub const Global = struct {
     is_thread_local: bool = false,
     /// For comptime globals: the function to interpret to get the init value.
     comptime_func: ?FuncId = null,
+    /// `@align(N)`: the alignment of the storage, at least its type's.
+    alignment: ?u32 = null,
+    /// `@section("…")`: the object-file section of the storage.
+    section: ?StringId = null,
+    /// `@export(…)`: external linkage under exactly `name`, and a root of
+    /// dead-global elimination.
+    is_export: bool = false,
+    /// The declaration, for the warning when dead-global elimination drops a
+    /// `@section` global.
+    site: ?DeclSite = null,
+};
+
+/// A declaration's source position, for a diagnostic the backend reports.
+pub const DeclSite = struct {
+    file: ?[]const u8,
+    start: u32,
+    end: u32,
 };
 
 // ── ConstantValue ───────────────────────────────────────────────────────

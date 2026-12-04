@@ -2562,9 +2562,13 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
             // in the loop would address the same identity.
             .const_decl => |cd| if (cd.value.data == .array_literal) {
                 if (!self.registerComptimeTypeList(&decl.data.const_decl)) self.registerConstArrayGlobal(&decl.data.const_decl);
-            } else {
+            } else if (cd.value.data == .struct_literal) {
                 self.registerComptimeTypeListAlias(&decl.data.const_decl);
                 self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+            } else if (constHasStorage(&decl.data.const_decl)) {
+                registerConstScalarGlobal(self, &decl.data.const_decl);
+            } else {
+                self.registerComptimeTypeListAlias(&decl.data.const_decl);
             },
             else => {},
         }
@@ -2943,6 +2947,121 @@ pub fn constExprInitFits(self: *Lowering, init_ty: TypeId, dst_ty: TypeId) bool 
     return self.module.types.sameType(init_ty, dst_ty);
 }
 
+/// What a `@section` holds. One section holds one kind: the linker gives a
+/// section one set of flags.
+pub const SectionKind = enum {
+    code,
+    constant,
+    variable,
+
+    fn noun(kind: SectionKind) []const u8 {
+        return switch (kind) {
+            .code => "code",
+            .constant => "constant data",
+            .variable => "mutable data",
+        };
+    }
+};
+
+pub const SectionClaim = struct {
+    kind: SectionKind,
+    owner: []const u8,
+};
+
+/// The section `storage` names, claimed for `kind`: a diagnostic when an
+/// earlier declaration put another kind into it.
+pub fn claimSection(self: *Lowering, storage: ast.StorageAttrs, kind: SectionKind, owner: []const u8) ?StringId {
+    const section = storage.section orelse return null;
+    const entry = self.section_claims.getOrPut(self.alloc, section) catch @panic("out of memory");
+    if (!entry.found_existing) {
+        entry.value_ptr.* = .{ .kind = kind, .owner = owner };
+    } else if (entry.value_ptr.kind != kind) {
+        if (self.diagnostics) |d| d.addFmt(.err, storage.section_span, "section '{s}' holds the {s} '{s}', so it cannot hold the {s} '{s}'", .{
+            section, entry.value_ptr.kind.noun(), entry.value_ptr.owner, kind.noun(), owner,
+        });
+    }
+    return self.module.types.internString(section);
+}
+
+/// The alignment `@align(N)` gives storage of type `ty`, or a function's code
+/// when `ty` is null: `N` when it is a compile-time power of two of at least
+/// the type's alignment, else a diagnostic and null.
+pub fn storageAlignment(self: *Lowering, storage: ast.StorageAttrs, ty: ?TypeId) ?u32 {
+    const node = storage.alignment orelse return null;
+    const n = self.evalComptimeInt(node) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align' takes a compile-time integer", .{});
+        return null;
+    };
+    if (n <= 0 or !std.math.isPowerOfTwo(n) or n > std.math.maxInt(u32)) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is not a power of two from 1 to 2147483648", .{n});
+        return null;
+    }
+    const storage_ty = ty orelse return @intCast(n);
+    const natural = self.module.types.typeAlignBytes(storage_ty);
+    if (n < natural) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is below the alignment {d} of type '{s}'", .{ n, natural, self.formatTypeName(storage_ty) });
+        return null;
+    }
+    return @intCast(n);
+}
+
+/// The `@align`, `@section` and `@export` of a module-scope binding onto
+/// its global `gid`. An exported global takes its symbol as its name.
+fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, storage: ast.StorageAttrs, kind: SectionKind, name: []const u8, export_symbol: ?[]const u8) void {
+    const global = &self.module.globals.items[gid.index()];
+    global.alignment = storageAlignment(self, storage, global.ty);
+    global.section = claimSection(self, storage, kind, name);
+    if (export_symbol) |symbol| {
+        global.is_export = true;
+        global.name = self.module.types.internString(symbol);
+    }
+    if (storage.section != null) global.site = .{ .file = self.current_source_file, .start = storage.section_span.start, .end = storage.section_span.end };
+}
+
+/// The `@align` and `@section` of function `fd` onto its function `fid`.
+fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId, name: []const u8) void {
+    const alignment = storageAlignment(self, fd.storage, null);
+    const section = claimSection(self, fd.storage, .code, name);
+    const func = self.module.getFunctionMut(fid);
+    func.alignment = alignment;
+    func.section = section;
+    if (fd.storage.section != null) func.site = .{ .file = self.current_source_file, .start = fd.storage.section_span.start, .end = fd.storage.section_span.end };
+}
+
+/// The symbol of an `@export` binding: its `@export("sym")` name or its own.
+fn exportSymbol(is_export: bool, export_name: ?[]const u8, name: []const u8) ?[]const u8 {
+    if (!is_export) return null;
+    return export_name orelse name;
+}
+
+/// Whether a constant declares storage: `@export`, `@section` or `@align`.
+pub fn constHasStorage(cd: *const ast.ConstDecl) bool {
+    return cd.is_export or cd.storage.section != null or cd.storage.alignment != null;
+}
+
+/// Register a typed scalar `::` constant that declares storage
+/// (`MAGIC : u32 @export("magic") : 0x5358;`) as an immutable global. Reads
+/// load it; folds read the module constant.
+fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
+    const src = self.current_source_file orelse self.main_file orelse return;
+    const ci = self.sourceModuleConst(src, cd.name) orelse return;
+    if (ci.ty == .unresolved) return;
+    const errors_before = errorCount(self);
+    const init_val = self.constExprValue(cd.value, ci.ty) orelse {
+        if (errorCount(self) == errors_before) if (self.diagnostics) |d|
+            d.addFmt(.err, cd.value.span, "constant '{s}' declares storage, so its value must be a compile-time constant", .{cd.name});
+        return;
+    };
+    const gid = self.module.addGlobal(.{
+        .name = self.module.types.internString(cd.name),
+        .ty = ci.ty,
+        .init_val = init_val,
+        .is_const = true,
+    });
+    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
+}
+
 /// Register an array-typed `::` constant (`K : [4]i64 : .[...]`, or the
 /// untyped `A :: .[1, 2, 3]`) as an IMMUTABLE module global: one storage,
 /// reads GEP it, the emitter marks it LLVMSetGlobalConstant, dead-global
@@ -2978,6 +3097,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
+    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
     if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
@@ -3047,6 +3167,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         .init_val = init_val,
         .is_const = true,
     });
+    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -3099,13 +3220,15 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
             }
             break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
         };
-        break :shared self.module.addGlobal(.{
+        const fresh = self.module.addGlobal(.{
             .name = name_id,
             .ty = var_ty,
             .init_val = null,
             .is_const = false,
             .is_extern = vd.is_extern,
         });
+        placeGlobal(self, fresh, vd.storage, .variable, vd.name, exportSymbol(vd.is_export, vd.export_name, vd.name));
+        break :shared fresh;
     };
     const info = program_index_mod.GlobalInfo{ .id = gid, .ty = var_ty };
     self.global_decl_infos.put(vd, info) catch @panic("out of memory while indexing global declaration identity");
@@ -5331,6 +5454,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
         func.is_naked = (fd.abi == .naked);
         func.is_get = fd.is_get;
         func.is_set = fd.is_set;
+        placeFunction(self, fd, fid, name);
         self.extern_name_map.put(name, c_name) catch {};
         self.bindDeclFuncId(fd, fid);
         return;
@@ -5352,6 +5476,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     func.is_naked = (fd.abi == .naked);
     func.is_get = fd.is_get;
     func.is_set = fd.is_set;
+    placeFunction(self, fd, fid, name);
     // An intrinsic has no symbol at all — the backend must not declare it.
     if (fd.body.data == .intrinsic_expr) {
         if (intrinsics.find(name, self.current_source_file)) |e| func.intrinsic = e.id;

@@ -250,6 +250,8 @@ pub const Lexer = struct {
                     .{ "@abi", Tag.at_abi },
                     .{ "@extern", Tag.at_extern },
                     .{ "@export", Tag.at_export },
+                    .{ "@align", Tag.at_align },
+                    .{ "@section", Tag.at_section },
                 };
                 inline for (directives) |d| {
                     const keyword = d[0];
