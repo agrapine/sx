@@ -508,7 +508,7 @@ c := vstack(1.0) {
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
 - `string` — the text type: `[]u8`, under its name (§Slice Types)
-- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. Unboxing via `xx` is an UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads); the checked form is the query `av as? T` (and `(av as? T)?!`). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
+- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. `xx` and `as` do not read an `any`: the query `av as? T` (and `(av as? T)?!`) checks the boxed type, and `@unbox(T, av)` is the UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
 - `Type` — compile-time type value. At runtime, represented as an `i64` type tag (same tag space as `any`).
 
 ### Char Literals
@@ -3453,9 +3453,11 @@ CONSTRAINT target refuses (no runtime values).
 `any` and the raw view `@Any` (`{data, typeId}`, built field-wise). From an
 interface value, it gives `*void` (the raw ctx), `@Interface`
 (`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
-set value, it gives `any`. An optional receiver converts to an optional
-(`o as ?B` maps the conversion over a present payload) or to `any`. Every
-other target of an erased value is a compile error that names `as?`.
+set value, it gives `any`. Each also converts to an optional of its own
+type (`s as ?Speaker`). An optional receiver converts to an optional
+(`o as ?B` maps the conversion, under these rules, over a present payload)
+or to `any`. Every other target of an erased value is a compile error that
+names `as?`.
 
 **The queries.** `as?` takes only an erased receiver; a concrete receiver
 is a compile error, also in a generic body (branch with `inline if T is P`
@@ -3473,9 +3475,9 @@ there), and so is an optional receiver (unwrap it first):
 
 `(x as? T)?!` gives the value or stops the program through `@panic`
 (SIGABRT): `type assertion failed: expected T, got U`, with the site, the
-written target and the type the value holds. A failed re-erasure stops with
-`re-erasure to 'Seeker' failed`. `@unbox(T, av)` is the unchecked read of
-a box, and `xx av` is refused.
+written target and the type the value holds, a failed re-erasure included.
+A match is the answer, also when it is a null pointer or an empty slice.
+`@unbox(T, av)` is the unchecked read of a box, and `xx av` is refused.
 
 ---
 
@@ -5027,7 +5029,7 @@ Available categories: `int`, `signed`, `unsigned`, `float`, `bool`, `string`, `v
 > silently dead arm. Unknown names and value patterns are pointed
 > compile errors.
 
-Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `val as T`.
+Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `(val as? T)?!`.
 
 #### Type Switch (`any` subjects)
 
@@ -6093,7 +6095,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 - `enumTagBits(av: any) -> i64` — the tag of a boxed enum value as an `i64`: a signed tag widens, an unsigned one converts.
 - `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`: `convert` runs with `context.allocator` bound to `alloc`. A context with no `allocator` field is not changed.
 - `@reinterpret($T: Type, v: $S) -> T` — `v`'s bytes read as a `T`. No conversion runs on either side: the value's storage is the result, byte for byte. `T` is a type known at compile time, and the pairing is admitted when `@sizeOf(T)` equals `@sizeOf(S)` and that size is not zero — any other pair is a compile-time error naming both sizes. The evaluator reads the same bytes, so a `@run` call folds to the same value compiled code computes.
-- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`. `(p as? Q)?!` between interfaces is the handle build plus `@assert(<row present>, "re-erasure to 'Q' failed")` at the site.
+- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`.
 
 ### Vectors
 - `@Vector($N: int, $T: Type) -> Type` — returns an LLVM vector type of `N` elements of type `T`
