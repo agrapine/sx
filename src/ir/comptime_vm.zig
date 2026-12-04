@@ -993,7 +993,8 @@ pub const Vm = struct {
             .boolean => |b| @intFromBool(b),
             .float => |v| @bitCast(v),
             .null_val, .zeroinit, .undef => null_addr,
-            else => self.failMsg("comptime VM: global_get static init kind not yet supported (string/aggregate/vtable/func_ref)"),
+            .func_ref => |fid| funcRefWord(fid),
+            else => self.failMsg("comptime VM: global_get static init kind not yet supported (string/aggregate/vtable)"),
         };
     }
 
