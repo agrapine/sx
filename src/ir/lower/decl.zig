@@ -694,8 +694,9 @@ fn lowerDeclsIn(self: *Lowering, authored: []const *const Node, namespaces: *ast
             false;
         switch (decl.data) {
             .fn_decl => |fd| {
-                self.program_index.registerFunction(fd.name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
-                self.lowerFunction(&fd, fd.name, is_imported);
+                const name = self.atScopedName(&decl.data.fn_decl) orelse fd.name;
+                self.program_index.registerFunction(name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
+                self.lowerFunction(&fd, name, is_imported);
             },
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
@@ -913,6 +914,17 @@ pub fn declIdOf(self: *Lowering, ref: imports.RawDeclRef) ?imports.DeclId {
 /// The IR function `fd` owns, or null before it is declared.
 pub fn declFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
     return self.fn_decl_fids.get(self.declIdOf(.{ .fn_decl = fd }) orelse return null);
+}
+
+/// The IR function of `fd`, an `@extern` or intrinsic declaration, declared in
+/// its own context on first use.
+pub fn stubFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
+    if (self.declFuncId(fd)) |fid| return fid;
+    const saved_source = self.lexicalContext();
+    self.setFunctionContext(fd);
+    self.declareFunction(fd, fd.name);
+    self.restoreLexicalContext(saved_source);
+    return self.declFuncId(fd);
 }
 
 /// Give `fd` its IR function.
@@ -1374,9 +1386,10 @@ fn scanDeclsIn(self: *Lowering, all_decls: []const *const Node, outer_unclaimed:
                 // not take the name from the author already behind it. The
                 // shadowed author stays reachable through its qualified name
                 // and through its own identity.
-                if (!self.program_index.contains(.function, fd.name))
-                    self.program_index.registerFunction(fd.name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
-                self.declareFunction(&decl.data.fn_decl, fd.name);
+                const name = self.atScopedName(&decl.data.fn_decl) orelse fd.name;
+                if (!self.program_index.contains(.function, name))
+                    self.program_index.registerFunction(name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
+                self.declareFunction(&decl.data.fn_decl, name);
             },
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
@@ -5186,7 +5199,8 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, name: []const 
     return false;
 }
 
-pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
+pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []const u8) void {
+    const name = self.atScopedName(fd) orelse written_name;
     // One declaration is one function, so a module reached along two import
     // paths declares its functions once.
     if (self.declFuncId(fd)) |fid| {
@@ -5457,7 +5471,7 @@ fn validateIntrinsicDecl(self: *Lowering, fd: *const ast.FnDecl, name: []const u
 /// "which kind is it?" and never reports.
 pub fn isEvaluateIntrinsic(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) bool {
     if (fd.body.data != .intrinsic_expr) return false;
-    const e = intrinsics.find(name, self.current_source_file) orelse return false;
+    const e = intrinsics.find(self.atScopedName(fd) orelse name, self.current_source_file) orelse return false;
     return e.mode == .evaluate;
 }
 

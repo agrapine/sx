@@ -364,6 +364,11 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
+                                if (self.l.atScopedFunction(sel)) |fd| {
+                                    if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
+                                    const fid = self.l.stubFuncId(fd) orelse return .unresolved;
+                                    return self.l.functionSignatureType(fid) orelse .unresolved;
+                                }
                                 const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);
@@ -418,7 +423,6 @@ pub const ExprTyper = struct {
                 if (self.l.scope) |scope| {
                     if (scope.lookupPtr(id.name)) |binding| return self.l.bindingType(binding);
                 }
-                if (std.mem.eql(u8, id.name, "@comptime.active")) return .bool;
                 // `context` is the implicit-ctx identifier; type is Context
                 // when the program has registered it (i.e. std.sx imported).
                 if (self.l.implicit_ctx_enabled and std.mem.eql(u8, id.name, "context")) {

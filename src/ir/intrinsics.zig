@@ -114,7 +114,9 @@ pub const Id = enum(u16) {
     @"@comptime.fs.openDir",
     @"@comptime.fs.readDir",
     @"@comptime.fs.closeDir",
-    // ── std/core.sx — the memory of the comptime VM (evaluate-only) ────────
+    // ── std/core.sx — the `@comptime` scope: the stage probe, and the memory
+    // of the comptime VM (evaluate-only) ─────────────────────────────────────
+    @"@comptime.active",
     @"@comptime.malloc",
     @"@comptime.free",
     // ── std/math/scalar.sx ──────────────────────────────────────────────────
@@ -317,6 +319,9 @@ pub const entries = [_]Entry{
     .{ .id = .@"@comptime.fs.closeDir", .module = comptime_fs, .name = "@comptime.fs.closeDir", .mode = .evaluate, .arity = 1 },
 
     // ── std/core.sx: memory of the comptime VM, for an allocator under `@run`.
+    // The `@comptime` scope: a member is named by its path. `active` lowers to
+    // the `is_comptime` op, which each backend answers for itself.
+    .{ .id = .@"@comptime.active", .module = core, .name = "@comptime.active", .mode = .lower, .arity = 0, .ret = .bool },
     // A block lives until the evaluation ends: `free` releases nothing.
     .{ .id = .@"@comptime.malloc", .module = core, .name = "@comptime.malloc", .mode = .evaluate, .arity = 2 },
     .{ .id = .@"@comptime.free", .module = core, .name = "@comptime.free", .mode = .evaluate, .arity = 1, .ret = .void },

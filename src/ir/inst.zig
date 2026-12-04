@@ -90,7 +90,7 @@ pub const Op = union(enum) {
     const_string: StringId,
     const_null,
     const_undef, // `---` undefined initializer
-    /// `@comptime.active` name. The SAME lowered IR is run by both
+    /// `@comptime.active`, the getter of the `@comptime` scope. The SAME lowered IR is run by both
     /// the comptime interpreter and the compiled backend, so this can't fold at
     /// lower time: the interp evaluates it to `true`, emit_llvm emits constant
     /// `false`. Lets stdlib (`process.exit`, `@panic`) take a comptime-only

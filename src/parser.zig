@@ -76,6 +76,10 @@ pub const Parser = struct {
     /// the way `;` does. Cleared by every nested block.
     comma_separates_items: bool = false,
     in_defer_body: bool = false,
+    /// The depth of the enclosing scope blocks of an `@`-rooted scope
+    /// (`@comptime :: scope { fs :: scope { … } }`). There a member
+    /// signature with no body is a compiler-owned function.
+    in_at_scope: u32 = 0,
     /// Set for the statement just parsed: true when it is an EXPRESSION
     /// statement, whose value the enclosing block can hand on (`endExprStatement`);
     /// false for a declaration (`endDeclaration`). `parseBlock` reads it after the
@@ -301,6 +305,11 @@ pub const Parser = struct {
     fn parseScopeDecl(self: *Parser, name: []const u8, name_span: ast.Span, start: u32, is_raw: bool) anyerror!*Node {
         try self.expect(.kw_scope);
         try self.expect(.l_brace);
+        const at_rooted = self.in_at_scope > 0 or contracts.isAtName(name);
+        if (at_rooted) self.in_at_scope += 1;
+        defer if (at_rooted) {
+            self.in_at_scope -= 1;
+        };
         var decls = std.ArrayList(*Node).empty;
         while (self.tokens.tag(self.tok) != .r_brace and !self.atEof()) {
             try decls.append(self.allocator, try self.parseTopLevel());
@@ -487,6 +496,11 @@ pub const Parser = struct {
         // ahead of the function-definition heuristic, which reads a bodyless
         // `(types) -> R` as a function-type alias.
         if (name.len > 0 and name[0] == '@' and self.tokens.tag(self.tok) == .l_paren) {
+            return self.parseAtFnDecl(name, name_span, start_pos, name_is_raw);
+        }
+        // A member of an `@`-rooted scope is a compiler-owned function too: the
+        // sigil of the scope covers its members.
+        if (placement == .module and self.in_at_scope > 0 and self.tokens.tag(self.tok) == .l_paren) {
             return self.parseAtFnDecl(name, name_span, start_pos, name_is_raw);
         }
 
@@ -2943,8 +2957,8 @@ pub const Parser = struct {
     /// `@NAME :: (params) [-> R] { body }` or, where the implementation is the
     /// compiler's, `@NAME :: (params) [-> R];`. A bodyless declaration takes
     /// the `.intrinsic_expr` body node, so every downstream consumer reads one
-    /// shape. Either form carries no ABI,
-    /// linkage, `ufcs`, or accessor modifier.
+    /// shape. Either form carries no ABI, linkage or `ufcs` modifier. A getter
+    /// with no parameter (`active :: () -> bool @get;`) is read without `()`.
     fn parseAtFnDecl(self: *Parser, name: []const u8, name_span: ast.Span, start_pos: u32, name_is_raw: bool) anyerror!*Node {
         const list = try self.parseParams();
         if (list.is_c_variadic) {
@@ -2956,6 +2970,14 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok) == .arrow) {
             self.advance();
             return_type = try self.parseFnReturnType();
+        }
+
+        var is_get = false;
+        if (self.tokens.tag(self.tok) == .at_get) {
+            if (params.len != 0) return self.fail("an '@get' compiler-owned function takes no parameter");
+            if (return_type == null) return self.fail("an '@get' compiler-owned function returns a value: add '-> T'");
+            is_get = true;
+            self.advance();
         }
 
         const body = if (self.tokens.tag(self.tok) == .l_brace)
@@ -2975,6 +2997,7 @@ pub const Parser = struct {
             .type_params = type_params,
             .name_span = name_span,
             .is_raw = name_is_raw,
+            .is_get = is_get,
         } });
     }
 
@@ -6388,6 +6411,49 @@ test "parse void function with builtin body" {
     try std.testing.expect(decl.data == .fn_decl);
     try std.testing.expectEqualStrings("@foo", decl.data.fn_decl.name);
     try std.testing.expect(decl.data.fn_decl.body.data == .intrinsic_expr);
+}
+
+test "a bodyless member of an `@`-rooted scope, nested scopes included, is a compiler-owned function" {
+    const source =
+        \\@comptime :: scope {
+        \\    active :: () -> bool @get;
+        \\    fs :: scope {
+        \\        close :: (handle: i64) -> !OpErr;
+        \\    }
+        \\}
+        \\geo :: scope {
+        \\    Map :: (x: i64) -> i64;
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    const root = try parser.parse();
+    const at_scope = root.data.root.decls[0].data.scope_decl;
+    try std.testing.expectEqualStrings("@comptime", at_scope.name);
+    const active = at_scope.decls[0].data.fn_decl;
+    try std.testing.expectEqualStrings("active", active.name);
+    try std.testing.expect(active.is_get);
+    try std.testing.expect(active.body.data == .intrinsic_expr);
+    const close = at_scope.decls[1].data.scope_decl.decls[0].data.fn_decl;
+    try std.testing.expectEqualStrings("close", close.name);
+    try std.testing.expect(close.body.data == .intrinsic_expr);
+    // Outside an `@`-rooted scope the same shape is a function type alias.
+    try std.testing.expect(root.data.root.decls[1].data.scope_decl.decls[0].data == .const_decl);
+}
+
+test "a flat dotted `@comptime` declaration does not parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "@comptime.malloc :: (size: i64, align: i64) -> *void;");
+    try std.testing.expectError(error.ParseError, parser.parse());
+}
+
+test "an '@get' compiler-owned function takes no parameter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "@comptime :: scope { active :: (x: i64) -> bool @get; }");
+    try std.testing.expectError(error.ParseError, parser.parse());
 }
 
 test "parse void function with extern import" {

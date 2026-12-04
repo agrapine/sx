@@ -37,6 +37,7 @@ const ObjcLowering = @import("ffi_objc.zig").ObjcLowering;
 const semantic_diagnostics = @import("semantic_diagnostics.zig");
 const source_site = @import("../source_site.zig");
 const contracts = @import("../contracts.zig");
+const intrinsics = @import("intrinsics.zig");
 const lower_error = @import("lower/error.zig");
 const lower_comptime = @import("lower/comptime.zig");
 const lower_stmt = @import("lower/stmt.zig");
@@ -3847,6 +3848,45 @@ pub const Lowering = struct {
         return self.declarationEnvironment(.{ .fn_decl = fd }, fd.body.source_file);
     }
 
+    /// The name of a function declared in an `@`-rooted scope is its path
+    /// (`@comptime.fs.open`): the name of its contract and of its intrinsic
+    /// entry. Null for a function of any other scope.
+    pub fn atScopedName(self: *Lowering, fd: *const ast.FnDecl) ?[]const u8 {
+        const path = self.atScopePath(fd) orelse return null;
+        var name: std.ArrayList(u8) = .empty;
+        for (path) |part| {
+            name.appendSlice(self.alloc, part) catch @panic("out of memory");
+            name.append(self.alloc, '.') catch @panic("out of memory");
+        }
+        name.appendSlice(self.alloc, fd.name) catch @panic("out of memory");
+        return name.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    }
+
+    fn atScopePath(self: *Lowering, fd: *const ast.FnDecl) ?[]const []const u8 {
+        const id = self.program_index.idForRef(.{ .fn_decl = fd }) orelse return null;
+        const env = self.program_index.declaration(id).environment orelse return null;
+        const path = self.program_index.declarations().environment(env).scope_path;
+        if (path.len == 0 or !contracts.isAtName(path[0])) return null;
+        return path;
+    }
+
+    /// The function a qualified member selects when an `@`-rooted scope
+    /// declares it. Its member name is not its name, so a lookup of that name
+    /// finds another function (`@comptime.malloc` is not libc `malloc`).
+    pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
+        const fd = self.selectedFunction(member) orelse return null;
+        return if (self.atScopePath(fd) != null) fd else null;
+    }
+
+    /// The intrinsic a getter of an `@`-rooted scope reads
+    /// (`active :: () -> bool @get`): `path.name` is its value, and no call
+    /// of it exists. Null for a function that is not such a getter.
+    pub fn atScopedGetter(self: *Lowering, fd: *const ast.FnDecl) ?*const intrinsics.Entry {
+        if (!fd.is_get) return null;
+        const entry = intrinsics.find(self.atScopedName(fd) orelse return null, fd.body.source_file) orelse return null;
+        return if (entry.arity == 0) entry else null;
+    }
+
     /// Stamp a caller-provided comptime `$`-arg node with the caller's source
     /// file. When the node is later substituted into the (defining-module-pinned)
     /// metaprogram body and lowered, lowerExpr's per-node source switch resolves
@@ -5892,6 +5932,7 @@ pub const Lowering = struct {
     pub const declId = lower_decl.declId;
     pub const declIdOf = lower_decl.declIdOf;
     pub const declFuncId = lower_decl.declFuncId;
+    pub const stubFuncId = lower_decl.stubFuncId;
     pub const bindDeclFuncId = lower_decl.bindDeclFuncId;
     pub const numericConstValue = lower_decl.numericConstValue;
     pub const emitModuleConst = lower_decl.emitModuleConst;

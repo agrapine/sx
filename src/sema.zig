@@ -28,6 +28,15 @@ fn baseName(name: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, name, '.')) |idx| name[idx + 1 ..] else name;
 }
 
+/// `@comptime.active` as a builtin name, as `context` is one: `std/core.sx`
+/// declares the getter in every program, but the index holds only the modules
+/// the file imports.
+fn isComptimeActive(fa: ast.FieldAccess) bool {
+    return fa.object.data == .identifier and !fa.is_optional and
+        std.mem.eql(u8, fa.object.data.identifier.name, "@comptime") and
+        std.mem.eql(u8, fa.field, "active");
+}
+
 /// An integer written without a type: a literal, its negation or complement,
 /// arithmetic or a bitwise operation over such integers, or a shift of one.
 fn isUntypedInteger(node: *const Node) bool {
@@ -890,7 +899,6 @@ pub const Analyzer = struct {
                 if (std.mem.eql(u8, ident.name, "context")) {
                     return .{ .struct_type = "Context" };
                 }
-                if (std.mem.eql(u8, ident.name, "@comptime.active")) return .boolean;
                 return Type.unresolved;
             },
             .if_expr => |ie| {
@@ -972,6 +980,8 @@ pub const Analyzer = struct {
                 return inner;
             },
             .field_access => |fa| {
+                if (self.scopeGetterType(fa)) |ty| return ty;
+                if (isComptimeActive(fa)) return .boolean;
                 var obj_ty = self.inferExprType(fa.object);
                 // `p.field` where `p` is `*T` resolves on the pointee `T`.
                 if (obj_ty.isPointer()) {
@@ -1400,7 +1410,7 @@ pub const Analyzer = struct {
         }
 
         // Built-in names that aren't declared in source
-        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context", "@comptime.active" };
+        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context", "@comptime" };
         for (builtins) |b| {
             if (std.mem.eql(u8, name, b)) return;
         }
@@ -1410,6 +1420,17 @@ pub const Analyzer = struct {
             .span = span,
             .message = "undefined variable",
         });
+    }
+
+    /// The type a getter of a scope reads as (`@comptime.active`): the return
+    /// type its declaration gives. Null when the path selects no such getter.
+    fn scopeGetterType(self: *Analyzer, fa: ast.FieldAccess) ?Type {
+        const scope = self.qualifiedTypeName(fa.object) orelse return null;
+        if (self.pathRootIsLocalValue(scope) or !self.selection.isScope(scope)) return null;
+        const path = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ scope, fa.field }) catch return null;
+        const member = (self.selection.select(path) orelse return null).info().node orelse return null;
+        if (member.data != .fn_decl or !member.data.fn_decl.is_get) return null;
+        return self.resolveReturnType(member.data.fn_decl);
     }
 
     fn pathRootIsLocalValue(self: *Analyzer, path: []const u8) bool {

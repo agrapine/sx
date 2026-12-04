@@ -129,6 +129,10 @@ pub const entries = [_]Contract{
     .{ .name = "@emitObject", .module = "modules/compiler.sx" },
     .{ .name = "@link", .module = "modules/compiler.sx" },
     .{ .name = "@buildFlags", .module = "modules/compiler.sx" },
+    // Members of the `@comptime` scope, named by their path in it.
+    .{ .name = "@comptime.active", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.malloc", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.free", .module = "modules/std/core.sx" },
     .{ .name = "@comptime.fs.open", .module = "modules/std/fs/comptime.sx" },
     .{ .name = "@comptime.fs.close", .module = "modules/std/fs/comptime.sx" },
     .{ .name = "@comptime.fs.read", .module = "modules/std/fs/comptime.sx" },
@@ -213,8 +217,6 @@ pub const entries = [_]Contract{
     .{ .name = "@variant", .module = "modules/std/core.sx" },
     .{ .name = "@convert", .module = "modules/std/core.sx" },
     .{ .name = "@reinterpret", .module = "modules/std/core.sx" },
-    .{ .name = "@comptime.malloc", .module = "modules/std/core.sx" },
-    .{ .name = "@comptime.free", .module = "modules/std/core.sx" },
     .{ .name = "@trap", .module = "modules/std/core.sx" },
     .{ .name = "@memcpy", .module = "modules/std/core.sx" },
     .{ .name = "@memmove", .module = "modules/std/core.sx" },
@@ -514,6 +516,14 @@ pub fn isAtName(name: []const u8) bool {
     return name.len > 0 and name[0] == '@';
 }
 
+/// True when the contract `name` is a member of the `@`-rooted scope `path`
+/// or of a scope nested in it: `@comptime.fs.open` is in `@comptime` and in
+/// `@comptime.fs`. A module that declares such a contract may declare a block
+/// of that scope, and no other module may.
+pub fn inScope(name: []const u8, path: []const u8) bool {
+    return name.len > path.len + 1 and std.mem.startsWith(u8, name, path) and name[path.len] == '.';
+}
+
 test "every contract is found by its own name" {
     for (entries) |e| {
         const got = find(e.name) orelse return error.TestUnexpectedResult;
@@ -521,6 +531,14 @@ test "every contract is found by its own name" {
         try std.testing.expect(isAtName(e.name));
     }
     try std.testing.expect(find("@NotAContract") == null);
+}
+
+test "a scoped contract is in its scope and in each enclosing scope" {
+    try std.testing.expect(inScope("@comptime.fs.open", "@comptime"));
+    try std.testing.expect(inScope("@comptime.fs.open", "@comptime.fs"));
+    try std.testing.expect(!inScope("@comptime.fs.open", "@comptime.f"));
+    try std.testing.expect(!inScope("@comptime.malloc", "@comptime.fs"));
+    try std.testing.expect(!inScope("@comptime", "@comptime"));
 }
 
 test "the @SourceSite shape is the one lowering builds" {

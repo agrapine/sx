@@ -95,33 +95,14 @@ pub const UnknownTypeChecker = struct {
         const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
         defer self.alloc.free(decls);
 
-        // `@` contract identity: an `@`-named declaration is legal only in the
-        // module the registry says owns it, so a lookalike cannot stand in for
-        // the canonical declaration. Every module is checked.
+        // `@` contract identity: an `@`-named declaration, and a member of an
+        // `@`-rooted scope by its dotted path, is legal only in the module the
+        // registry says owns it, so a lookalike cannot stand in for the
+        // canonical declaration. Every module is checked.
         {
             const saved = self.diagnostics.current_source_file;
             defer self.diagnostics.current_source_file = saved;
-            const roots: []const []const u8 = if (self.lowering) |l| l.stdlib_paths else &.{};
-            for (decls) |decl| {
-                const name = declaredName(decl) orelse continue;
-                if (!contracts.isAtName(name)) continue;
-                const file = decl.source_file orelse self.main_file;
-                const contract = contracts.find(name);
-                if (contract != null and contract.?.kind == .declared and
-                    contracts.declaredIn(self.alloc, contract.?, file, roots))
-                {
-                    self.checkContractShape(decl, contract.?, file);
-                    continue;
-                }
-                if (file) |f| self.diagnostics.current_source_file = f;
-                const span = ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(name.len)) };
-                if (contract) |c| switch (c.kind) {
-                    .compiler_formed => self.diagnostics.addFmt(.err, span, "'{s}' is formed by the compiler and has no declaration — it cannot be declared anywhere", .{name}),
-                    .declared => self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained contract declared by '{s}' — this module cannot declare it", .{ name, c.module }),
-                } else {
-                    self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained contract — '@' names belong to the compiler; a declaration name is an ordinary identifier", .{name});
-                }
-            }
+            self.checkContractIdentities(authored, null);
         }
 
         // Unknown-type diagnostic: main-file decls only; imported
@@ -176,6 +157,75 @@ pub const UnknownTypeChecker = struct {
                 else => {},
             }
         }
+    }
+
+    /// `at_path` is the path of the enclosing `@`-rooted scope, null outside
+    /// one. A scope that is not `@`-rooted resets nothing: an `@` name inside
+    /// `mem :: scope` is the contract of that name.
+    fn checkContractIdentities(self: UnknownTypeChecker, decls: []const *const Node, at_path: ?[]const u8) void {
+        const roots: []const []const u8 = if (self.lowering) |l| l.stdlib_paths else &.{};
+        for (decls) |decl| {
+            const file = decl.source_file orelse self.main_file;
+            if (decl.data == .scope_decl) {
+                const scope = decl.data.scope_decl;
+                const path = self.memberPath(at_path, scope.name);
+                defer if (at_path != null) self.alloc.free(path);
+                if (!contracts.isAtName(path)) {
+                    self.checkContractIdentities(scope.decls, null);
+                    continue;
+                }
+                if (self.atScopeAdmitted(decl, path, file, roots)) self.checkContractIdentities(scope.decls, path);
+                continue;
+            }
+            const own = declaredName(decl) orelse continue;
+            const name = self.memberPath(at_path, own);
+            defer if (at_path != null) self.alloc.free(name);
+            if (!contracts.isAtName(name)) continue;
+            const contract = contracts.find(name);
+            if (contract != null and contract.?.kind == .declared and
+                contracts.declaredIn(self.alloc, contract.?, file, roots))
+            {
+                self.checkContractShape(decl, contract.?, file);
+                continue;
+            }
+            if (file) |f| self.diagnostics.current_source_file = f;
+            const span = ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(own.len)) };
+            if (contract) |c| switch (c.kind) {
+                .compiler_formed => self.diagnostics.addFmt(.err, span, "'{s}' is formed by the compiler and has no declaration — it cannot be declared anywhere", .{name}),
+                .declared => self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained contract declared by '{s}' — this module cannot declare it", .{ name, c.module }),
+            } else {
+                self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained contract — '@' names belong to the compiler; a declaration name is an ordinary identifier", .{name});
+            }
+        }
+    }
+
+    fn memberPath(self: UnknownTypeChecker, at_path: ?[]const u8, name: []const u8) []const u8 {
+        const path = at_path orelse return name;
+        return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ path, name }) catch @panic("out of memory");
+    }
+
+    /// A module declares a block of the `@`-rooted scope `path` only when it
+    /// owns a contract in that scope. A refused block is reported once, and
+    /// its members are not checked one by one.
+    fn atScopeAdmitted(self: UnknownTypeChecker, decl: *const Node, path: []const u8, file: ?[]const u8, roots: []const []const u8) bool {
+        var owners: std.ArrayList(u8) = .empty;
+        defer owners.deinit(self.alloc);
+        for (contracts.entries) |c| {
+            if (c.kind != .declared or !contracts.inScope(c.name, path)) continue;
+            if (contracts.declaredIn(self.alloc, c, file, roots)) return true;
+            if (std.mem.indexOf(u8, owners.items, c.module) != null) continue;
+            if (owners.items.len > 0) owners.appendSlice(self.alloc, "' and '") catch @panic("out of memory");
+            owners.appendSlice(self.alloc, c.module) catch @panic("out of memory");
+        }
+        if (file) |f| self.diagnostics.current_source_file = f;
+        const name_span = decl.data.scope_decl.name_span;
+        const span = if (name_span.end > name_span.start) name_span else ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(decl.data.scope_decl.name.len)) };
+        if (owners.items.len == 0) {
+            self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained scope — '@' names belong to the compiler; a scope name is an ordinary identifier", .{path});
+        } else {
+            self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained scope declared by '{s}' — this module cannot declare it", .{ path, owners.items });
+        }
+        return false;
     }
 
     fn claimBindingDecl(self: UnknownTypeChecker, node: *const Node) bool {
