@@ -30,8 +30,8 @@ def row(rps, **fields):
 class Report(unittest.TestCase):
     def run_report(self, results, base=None, profiles="baseline,json-h2c", digests=None, mtime=None):
         """latest.json and REPORT.md of report.py on `results`
-        ({profile: {conns: {fw: rps or result file}}}). `mtime` is the time
-        of each result file."""
+        ({profile: {conns: {fw: rps or the JSON value of the result file}}}).
+        `mtime` is the time of each result file."""
         with tempfile.TemporaryDirectory() as d:
             for profile, by_conns in results.items():
                 for conns, rows in by_conns.items():
@@ -39,7 +39,7 @@ class Report(unittest.TestCase):
                     for fw, result in rows.items():
                         path = os.path.join(d, "arena", "results", profile, conns, fw + ".json")
                         with open(path, "w") as f:
-                            json.dump(result if isinstance(result, dict) else raw(result), f)
+                            json.dump(raw(result) if isinstance(result, int) else result, f)
                         if mtime is not None:
                             os.utime(path, (mtime, mtime))
             args = [sys.executable, REPORT, "--httparena", os.path.join(d, "arena"),
@@ -165,6 +165,37 @@ class Report(unittest.TestCase):
         self.assertEqual(rows["actix"]["image_digest"], "sha256:actix")
         self.assertNotIn("sx_commit", rows["actix"])
         self.assertIn("| 2 | proa | 200 | 50.0% | 1.50 ms | 10.0 MiB | 1,000 | 2026-11-27 |", report)
+
+    def test_result_file_that_is_not_an_object_is_skipped(self):
+        out, report = self.run_report({"baseline": {"512": {"sx": 100, "actix": [300]}}})
+        self.assertEqual(list(out["profiles"]["baseline"]["512"]), ["sx"])
+        self.assertIn("| baseline | 512 | 100 | 1 of 1 | sx | 100 | 1.00 |", report)
+
+    def test_null_rps_counts_as_zero(self):
+        out, report = self.run_report(
+            {"json-comp": {"512": {"sx": raw(100, bandwidth="97.66KB/s"),
+                                   "actix": dict(raw(0, bandwidth="1.00KB/s"), rps=None)}}},
+            profiles="json-comp")
+        actix = out["profiles"]["json-comp"]["512"]["actix"]
+        self.assertEqual((actix["rps"], actix["bpr"], actix["effective_rps"]), (0, None, None))
+        self.assertIn("| unranked | actix | 0 |", report)
+
+    def test_unranked_rows_with_null_rps_sort_as_zero(self):
+        out, report = self.run_report(
+            {"json-comp": {"512": {"sx": raw(100, bandwidth="97.66KB/s")}}},
+            base={"json-comp": {"512": {"proa": dict(row(0), rps=None), "actix": row(5)}}},
+            profiles="json-comp")
+        e = self.summary(out)[("json-comp", 512)]
+        self.assertEqual((e["entries"], e["scorable"], e["unranked"]), (3, 1, 2))
+        self.assertLess(report.index("| unranked | actix | 5 |"), report.index("| unranked | proa | - |"))
+
+    def test_runs_that_is_not_a_list_is_not_read(self):
+        out, _ = self.run_report({"baseline": {"512": {"sx": raw(100, runs=None),
+                                                       "actix": raw(300, runs={"run": 1, "rps": 300})}}})
+        rows = out["profiles"]["baseline"]["512"]
+        self.assertEqual((rows["sx"]["rps"], rows["actix"]["rps"]), (100, 300))
+        self.assertNotIn("runs", rows["sx"])
+        self.assertNotIn("runs", rows["actix"])
 
 
 if __name__ == "__main__":

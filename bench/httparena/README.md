@@ -88,11 +88,13 @@ The script does these steps:
    `httparena-sx` from `debian:bookworm-slim`.
 5. It runs `./scripts/validate.sh sx`. A failure stops the run.
 6. It removes `results/<profile>/*/sx.json` for each profile of the run, so
-   that a profile that sx fails or skips has no sx result. It runs
+   that a profile that sx fails or skips has no sx result. It writes the sx
+   commit to `sx-commit`, in the parent directory of `HTTPARENA_CACHE`. It runs
    `./scripts/benchmark.sh <framework> <profiles> --save` for sx and then for
    each competitor, and `report.py`. Before each `benchmark.sh`, it records the
    image ID of `httparena-<framework>` (`docker image inspect`) in
-   `image-digests.json`, in the parent directory of `HTTPARENA_CACHE`.
+   `image-digests.json`, next to `sx-commit`. When the image has no ID, the
+   file gets no entry for the framework, and the run continues.
    `benchmark.sh` writes its output to `bench-<framework>.log` of the log
    directory. Each `PROGRESS_EVERY` seconds the script logs the profile,
    connection count and run in progress. An image build of step 3 logs the
@@ -113,12 +115,17 @@ The script does these steps:
 
 The log shows `***` in place of `FORGEJO_TOKEN` and `SAK_TRACKER_TOKEN`.
 
+When the script exits, on `SIGINT` and `SIGTERM` too, it sends `SIGTERM` to
+the image build or `benchmark.sh` that runs in the background, and to each of
+its child processes. Then it removes the toolbox container.
+
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
 `sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). `full`
 removes the `results` directory of `HTTPARENA_CACHE` and `image-digests.json`
-before step 6. In `sx-only` the report takes the competitor rows from the
-result files of the last full run in `HTTPARENA_CACHE`, and the script gives
-`report.py` `--base-json results/latest.json` (see `report.py` below).
+before step 6, unless `KEEP_RESULTS=1` (see below). In `sx-only` the report
+takes the competitor rows from the result files of the last full run in
+`HTTPARENA_CACHE`, and the script gives `report.py`
+`--base-json results/latest.json` (see `report.py` below).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -129,7 +136,10 @@ result files of the last full run in `HTTPARENA_CACHE`, and the script gives
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
 | `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
-| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. |
+| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. `0` gives no progress lines. |
+| `KEEP_RESULTS` | `0` | With `1` and `MODE=full`, the run is one batch of a full run (see below). |
+| `SKIP_SX` | `0` | With `1` (only with `MODE=full` and `KEEP_RESULTS=1`), the batch does not build, validate or measure sx. |
+| `REPORT_COMPETITORS` | the 10 below | With `KEEP_RESULTS=1`, the competitors of the report, separated by spaces or commas. |
 | `PUBLISH_SITE` | `0` | With `1` (and `PUSH_RESULTS=1`), the script starts the publish flow of sx-lang.org. |
 | `SAK_URL` | `https://sak.swipelab.com` | The sak server that gets the flow run. |
 | `SITE_PUBLISH_TASK_ID` | empty | The sak task of the publish flow run. |
@@ -144,6 +154,27 @@ The core profiles are `baseline`, `limited-conn`, `json-comp`, `json-tls`,
 
 The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
 `fulmine`, `ntex`, `actix`, `cnetmod`, `okena` and `morojs`.
+
+### A full run in batches
+
+The `httparena` flow stops a run after 3600 s. When sx and all the
+competitors do not fit in one run, run them in batches with `MODE=full`,
+`KEEP_RESULTS=1` and the same `PROFILES` (the report reads only the profiles
+of its run), for example:
+
+1. `KEEP_RESULTS=1 COMPETITORS="proa cinatra dusty-tuned genhttp-ioxide fulmine"`
+2. `KEEP_RESULTS=1 SKIP_SX=1 COMPETITORS="ntex actix cnetmod okena morojs"`
+
+With `KEEP_RESULTS=1`, the script keeps the `results` directory and
+`image-digests.json`. Before step 6 it removes, for each profile of the run,
+only the result files of sx and of each framework of `COMPETITORS`. The result
+files of the other frameworks stay from the earlier batches. The report reads
+sx and each framework of `REPORT_COMPETITORS`, so each batch writes one
+`latest.json` and `REPORT.md` with every framework that has a result file.
+
+With `SKIP_SX=1`, the batch keeps the sx result files of an earlier batch, and
+the report gives them the sx commit of `sx-commit`, which that batch wrote.
+Without `sx-commit` the script stops before step 1.
 
 ### The edits to HttpArena
 
@@ -174,7 +205,9 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
 `report.py` reads HttpArena's `results/<profile>/<conns>/<framework>.json`
 for each profile and framework of the run, and writes `results/latest.json`
 and `results/REPORT.md`. `meta.measured_at` in `latest.json` is the UTC time
-of the report in ISO 8601, for example `2026-11-29T07:58:19Z`.
+of the report in ISO 8601, for example `2026-11-29T07:58:19Z`. It skips a
+result file that is not a JSON object, and logs the file. An `rps` of `null`
+counts as 0.
 
 ### Ranks
 
