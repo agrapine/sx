@@ -2647,7 +2647,9 @@ main :: () { }
 
 The convention is part of the type. An `abi(.c)`, `extern`, `export` or
 `abi(.naked)` function takes its arguments by the C convention with no implicit
-sx context, so its type states `abi(.c)`. An `extern` takes a slice parameter
+sx context, so its type states `abi(.c)`. The body of an `abi(.c)` or `export`
+function runs under `kDefaultContext`. The body of an `abi(.naked)` function is
+its assembly alone: it has no frame and no context. An `extern` takes a slice parameter
 or result as one C pointer, but a call through a function pointer passes the
 whole slice. Such an extern thus has no function-pointer value: call it by its
 name, or from a lambda.
