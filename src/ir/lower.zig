@@ -3851,10 +3851,7 @@ pub const Lowering = struct {
     /// (`@comptime.fs.open`): the name of its contract and of its intrinsic
     /// entry. Null for a function of any other scope.
     pub fn atScopedName(self: *Lowering, fd: *const ast.FnDecl) ?[]const u8 {
-        const id = self.program_index.idForRef(.{ .fn_decl = fd }) orelse return null;
-        const env = self.program_index.declaration(id).environment orelse return null;
-        const path = self.program_index.declarations().environment(env).scope_path;
-        if (path.len == 0 or !contracts.isAtName(path[0])) return null;
+        const path = self.atScopePath(fd) orelse return null;
         var name: std.ArrayList(u8) = .empty;
         for (path) |part| {
             name.appendSlice(self.alloc, part) catch @panic("out of memory");
@@ -3862,6 +3859,22 @@ pub const Lowering = struct {
         }
         name.appendSlice(self.alloc, fd.name) catch @panic("out of memory");
         return name.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    }
+
+    fn atScopePath(self: *Lowering, fd: *const ast.FnDecl) ?[]const []const u8 {
+        const id = self.program_index.idForRef(.{ .fn_decl = fd }) orelse return null;
+        const env = self.program_index.declaration(id).environment orelse return null;
+        const path = self.program_index.declarations().environment(env).scope_path;
+        if (path.len == 0 or !contracts.isAtName(path[0])) return null;
+        return path;
+    }
+
+    /// The function a qualified member selects when an `@`-rooted scope
+    /// declares it. Its member name is not its name, so a lookup of that name
+    /// finds another function (`@comptime.malloc` is not libc `malloc`).
+    pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
+        const fd = self.selectedFunction(member) orelse return null;
+        return if (self.atScopePath(fd) != null) fd else null;
     }
 
     /// Stamp a caller-provided comptime `$`-arg node with the caller's source
@@ -5909,6 +5922,7 @@ pub const Lowering = struct {
     pub const declId = lower_decl.declId;
     pub const declIdOf = lower_decl.declIdOf;
     pub const declFuncId = lower_decl.declFuncId;
+    pub const stubFuncId = lower_decl.stubFuncId;
     pub const bindDeclFuncId = lower_decl.bindDeclFuncId;
     pub const numericConstValue = lower_decl.numericConstValue;
     pub const emitModuleConst = lower_decl.emitModuleConst;

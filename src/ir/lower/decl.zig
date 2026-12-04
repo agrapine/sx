@@ -916,6 +916,17 @@ pub fn declFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
     return self.fn_decl_fids.get(self.declIdOf(.{ .fn_decl = fd }) orelse return null);
 }
 
+/// The IR function of `fd`, an `@extern` or intrinsic declaration, declared in
+/// its own context on first use.
+pub fn stubFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
+    if (self.declFuncId(fd)) |fid| return fid;
+    const saved_source = self.lexicalContext();
+    self.setFunctionContext(fd);
+    self.declareFunction(fd, fd.name);
+    self.restoreLexicalContext(saved_source);
+    return self.declFuncId(fd);
+}
+
 /// Give `fd` its IR function.
 pub fn bindDeclFuncId(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
     self.fn_decl_fids.put(self.declId(.{ .fn_decl = fd }, fd.body.source_file), fid) catch {};

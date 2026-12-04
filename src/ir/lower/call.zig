@@ -1999,13 +1999,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     }
                     if (self.checkCallArity(fd, self.atScopedName(fd) orelse fd.name, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
                     const fid: FuncId = if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr)
-                        self.declFuncId(fd) orelse declared: {
-                            const saved_source = self.lexicalContext();
-                            self.setFunctionContext(fd);
-                            self.declareFunction(fd, fd.name);
-                            self.restoreLexicalContext(saved_source);
-                            break :declared self.declFuncId(fd) orelse return self.emitError(fd.name, c.callee.span);
-                        }
+                        self.stubFuncId(fd) orelse return self.emitError(fd.name, c.callee.span)
                     else
                         self.selectedFuncId(sf);
                     const func = &self.module.functions.items[@intFromEnum(fid)];

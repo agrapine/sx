@@ -365,6 +365,10 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
+                                if (self.l.atScopedFunction(sel)) |fd| {
+                                    const fid = self.l.stubFuncId(fd) orelse return .unresolved;
+                                    return self.l.functionSignatureType(fid) orelse .unresolved;
+                                }
                                 const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);

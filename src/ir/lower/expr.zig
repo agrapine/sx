@@ -1555,6 +1555,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!self.identifierBindsVisibleValue(root)) {
             switch (self.qualifiedMemberVerdict(full_path)) {
                 .selected => |sel| {
+                    if (self.atScopedFunction(sel)) |fd| return atScopedFunctionValue(self, fd, span);
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
                         // The name outlives `full_path`, so it is the AST's own slice.
@@ -4509,17 +4510,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             else => break :fd_blk null,
                         }
                     };
-                    if (fd_any) |fd| {
-                        // Both reflection shapes read the one declared
-                        // signature, convention and tail included.
-                        const fn_tid = self.declSignatureType(fd);
-                        if (self.target_type == .type_value) {
-                            break :blk self.builder.constType(fn_tid);
-                        }
-                        const sid = self.module.types.internString(self.module.types.formatTypeName(self.alloc, fn_tid, null));
-                        const str = self.builder.constString(sid);
-                        break :blk self.boxAnyOf(str, .string, null);
-                    }
+                    if (fd_any) |fd| break :blk functionTypeValue(self, fd);
                 }
                 // taking a bare same-name fn as a VALUE
                 // (func_ref, fn-ptr / closure coercion) must capture the
@@ -4556,78 +4547,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     }
                     break :blk_fv self.resolveFuncByName(eff_fn_name);
                 };
-                if (value_fid) |fid| {
-                    if (self.module.getFunction(fid).llvm_intrinsic != null) {
-                        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(self.module.getFunction(fid).name)});
-                        break :blk self.poison(.unresolved);
-                    }
-                    // Auto-promote bare function → closure when target_type is closure
-                    if (self.target_type) |tt| {
-                        if (!tt.isBuiltin()) {
-                            const tt_info = self.module.types.get(tt);
-                            if (self.slotReturnType(tt)) |slot_ret| {
-                                const declared_ret = self.module.functions.items[@intFromEnum(fid)].ret;
-                                if (!self.checkSlotChannel(declared_ret, slot_ret, node.span))
-                                    break :blk self.poison(.unresolved);
-                            }
-                            // A signature that differs falls through to the
-                            // function value, whose coercion refuses it.
-                            if (tt_info == .closure and self.fnPromotesTo(fid, tt)) {
-                                const tramp_id = self.createBareFnTrampoline(fid, tt_info.closure);
-                                break :blk self.builder.closureCreate(tramp_id, Ref.none, tt);
-                            }
-                            // fn → Closure promotion composes with T → ?T
-                            // wrapping: a `?Closure(...)` target
-                            // promotes to the CHILD closure type here, and the
-                            // standard optional_wrap coercion wraps the value —
-                            // call args, struct-literal fields, decl targets,
-                            // and returns all thread target_type through.
-                            if (tt_info == .optional and !tt_info.optional.child.isBuiltin()) {
-                                const child = tt_info.optional.child;
-                                const child_info = self.module.types.get(child);
-                                if (child_info == .closure and self.fnPromotesTo(fid, child)) {
-                                    const tramp_id = self.createBareFnTrampoline(fid, child_info.closure);
-                                    break :blk self.builder.closureCreate(tramp_id, Ref.none, child);
-                                }
-                            }
-                            // Coercing a bare fn name to a fn-pointer
-                            // type — the call_conv must match. A
-                            // default-conv sx fn assigned to a
-                            // @abi(.c) slot (e.g. passed to
-                            // pthread_create) would otherwise crash at
-                            // runtime when the C caller doesn't supply
-                            // the implicit __sx_ctx arg.
-                            if (tt_info == .function) {
-                                const target_fn = self.module.functions.items[@intFromEnum(fid)];
-                                const func_cc = target_fn.call_conv;
-                                if (func_cc != tt_info.function.call_conv) {
-                                    if (self.diagnostics) |d| {
-                                        const want_cc = if (tt_info.function.call_conv == .c) "@abi(.c)" else "default sx convention";
-                                        const have_cc = if (func_cc == .c) "@abi(.c)" else "default sx convention";
-                                        d.addFmt(.err, node.span, "call-convention mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ eff_fn_name, have_cc, want_cc });
-                                    }
-                                    break :blk self.poison(.unresolved);
-                                }
-                                // A C-variadic tail is part of the ABI: the
-                                // caller promotes tail arguments and the callee
-                                // reads them through a cursor, so a fixed
-                                // signature and a variadic one cannot stand in
-                                // for each other.
-                                if (target_fn.is_c_variadic != tt_info.function.is_c_variadic) {
-                                    if (self.diagnostics) |d| {
-                                        const want_tail = if (tt_info.function.is_c_variadic) "a C-variadic '...' tail" else "a fixed parameter list";
-                                        const have_tail = if (target_fn.is_c_variadic) "a C-variadic '...' tail" else "a fixed parameter list";
-                                        d.addFmt(.err, node.span, "variadic-tail mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ eff_fn_name, have_tail, want_tail });
-                                    }
-                                    break :blk self.poison(.unresolved);
-                                }
-                            }
-                        }
-                    }
-                    const sig_ty = self.functionSignatureType(fid) orelse return Ref.none;
-                    if (refuseSliceCollapsingValue(self, fid, eff_fn_name, node.span)) break :blk self.poison(sig_ty);
-                    break :blk self.builder.emit(.{ .func_ref = fid }, sig_ty);
-                }
+                if (value_fid) |fid| break :blk functionPointerValue(self, fid, eff_fn_name, node.span);
             }
             // Type-as-value: a name that resolves to a TypeId
             // (primitive, alias, registered struct/enum/union,
@@ -6548,6 +6468,93 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
     }
     const non_negative = self.builder.emit(.{ .cmp_ge = .{ .lhs = signed, .rhs = zero } }, .bool);
     return self.builder.emit(.{ .bool_and = .{ .lhs = non_negative, .rhs = unsigned_cmp } }, .bool);
+}
+
+/// The value of a function of an `@`-rooted scope: selected by its declaration
+/// and named by its path, never by its member name.
+fn atScopedFunctionValue(self: *Lowering, fd: *const ast.FnDecl, span: ast.Span) Ref {
+    if (self.target_type == .any or self.target_type == .type_value) {
+        const saved = self.lexicalContext();
+        self.setFunctionContext(fd);
+        defer self.restoreLexicalContext(saved);
+        return functionTypeValue(self, fd);
+    }
+    const name = self.atScopedName(fd).?;
+    const fid = self.stubFuncId(fd) orelse return self.emitError(name, span);
+    return functionPointerValue(self, fid, name, span);
+}
+
+/// A function named in a `Type` slot is its function type, and in an `Any`
+/// slot the name of that type: both read the one declared signature,
+/// convention and tail included.
+fn functionTypeValue(self: *Lowering, fd: *const ast.FnDecl) Ref {
+    const fn_tid = self.declSignatureType(fd);
+    if (self.target_type == .type_value) return self.builder.constType(fn_tid);
+    const sid = self.module.types.internString(self.module.types.formatTypeName(self.alloc, fn_tid, null));
+    const str = self.builder.constString(sid);
+    return self.boxAnyOf(str, .string, null);
+}
+
+/// The function `fid` as a value: a function pointer, or the closure the target
+/// slot takes. A diagnostic names it `name`.
+fn functionPointerValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) Ref {
+    if (self.module.getFunction(fid).llvm_intrinsic != null) {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(self.module.getFunction(fid).name)});
+        return self.poison(.unresolved);
+    }
+    if (self.target_type) |tt| {
+        if (!tt.isBuiltin()) {
+            const tt_info = self.module.types.get(tt);
+            if (self.slotReturnType(tt)) |slot_ret| {
+                const declared_ret = self.module.functions.items[@intFromEnum(fid)].ret;
+                if (!self.checkSlotChannel(declared_ret, slot_ret, span))
+                    return self.poison(.unresolved);
+            }
+            // A signature that differs falls through to the function value,
+            // whose coercion refuses it.
+            if (tt_info == .closure and self.fnPromotesTo(fid, tt)) {
+                const tramp_id = self.createBareFnTrampoline(fid, tt_info.closure);
+                return self.builder.closureCreate(tramp_id, Ref.none, tt);
+            }
+            // A `?Closure(...)` target promotes to the child closure type
+            // here, and the optional_wrap coercion wraps the value.
+            if (tt_info == .optional and !tt_info.optional.child.isBuiltin()) {
+                const child = tt_info.optional.child;
+                const child_info = self.module.types.get(child);
+                if (child_info == .closure and self.fnPromotesTo(fid, child)) {
+                    const tramp_id = self.createBareFnTrampoline(fid, child_info.closure);
+                    return self.builder.closureCreate(tramp_id, Ref.none, child);
+                }
+            }
+            // The call convention must match: a C caller of a default-
+            // convention function does not pass the implicit __sx_ctx.
+            if (tt_info == .function) {
+                const target_fn = self.module.functions.items[@intFromEnum(fid)];
+                const func_cc = target_fn.call_conv;
+                if (func_cc != tt_info.function.call_conv) {
+                    if (self.diagnostics) |d| {
+                        const want_cc = if (tt_info.function.call_conv == .c) "@abi(.c)" else "default sx convention";
+                        const have_cc = if (func_cc == .c) "@abi(.c)" else "default sx convention";
+                        d.addFmt(.err, span, "call-convention mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ name, have_cc, want_cc });
+                    }
+                    return self.poison(.unresolved);
+                }
+                // A C-variadic tail is part of the ABI: the caller promotes
+                // tail arguments and the callee reads them through a cursor.
+                if (target_fn.is_c_variadic != tt_info.function.is_c_variadic) {
+                    if (self.diagnostics) |d| {
+                        const want_tail = if (tt_info.function.is_c_variadic) "a C-variadic '...' tail" else "a fixed parameter list";
+                        const have_tail = if (target_fn.is_c_variadic) "a C-variadic '...' tail" else "a fixed parameter list";
+                        d.addFmt(.err, span, "variadic-tail mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ name, have_tail, want_tail });
+                    }
+                    return self.poison(.unresolved);
+                }
+            }
+        }
+    }
+    const sig_ty = self.functionSignatureType(fid) orelse return Ref.none;
+    if (refuseSliceCollapsingValue(self, fid, name, span)) return self.poison(sig_ty);
+    return self.builder.emit(.{ .func_ref = fid }, sig_ty);
 }
 
 /// Refuse the function-pointer value of an extern whose C ABI passes a slice
