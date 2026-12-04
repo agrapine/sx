@@ -356,7 +356,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
             walk(self, nc.rhs, out);
         },
         .deref_expr => |de| walk(self, de.operand, out),
-        .postfix_cast => |pc| walk(self, pc.operand, out),
+        .cast_expr => |pc| walk(self, pc.operand, out),
         .spread_expr => |se| walk(self, se.operand, out),
         .named_arg => |na| walk(self, na.value, out),
 
@@ -1974,7 +1974,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         subject_ty = .any;
     }
     // An OPEN SET subject switches on the member its tag names, through the same
-    // view `v.(any)` gives: the member's address inside the slot and the member's
+    // view `v as any` gives: the member's address inside the slot and the member's
     // own type. From there the arms, the captures, and the first-wins rule are the
     // any switch's. Non-null for a set subject — a set is OPEN, so what its arms
     // may name and what the switch must cover are both decided by membership.
@@ -2587,7 +2587,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
                 }
             } else if (is_any_switch) {
                 // A concrete arm binds the typed value — exactly what
-                // `v := av.(T)` produces, with the tag pre-proven by the
+                // `v := (av as? T)?!` produces, with the tag pre-proven by the
                 // switch (no panic path). A category arm binds the reading
                 // its whole tag set shares.
                 if (arm_concrete.items[i]) |cty| {

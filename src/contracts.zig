@@ -224,7 +224,6 @@ pub const entries = [_]Contract{
     // sole authorship of the name and lets any module reach it.
     .{ .name = "@panic", .module = "modules/std/core.sx" },
     .{ .name = "@error", .module = "modules/std/core.sx" },
-    .{ .name = "@cast", .module = "modules/std/core.sx" },
     .{ .name = "@assert", .module = "modules/std/core.sx" },
     .{ .name = "@mathSqrt", .module = "modules/std/math/scalar.sx" },
     .{ .name = "@mathAbs", .module = "modules/std/math/scalar.sx" },

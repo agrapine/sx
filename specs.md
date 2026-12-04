@@ -106,8 +106,8 @@ Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
 (wrapped by `modules/std/math.sx`), `@isComptime`
 (§Compile-time Evaluation, `@isComptime()`).
 `@panic` is ordinary sx: a body written in the owning module, over the stderr
-writer and `@isComptime`. So is the postfix assertion's spelled form, `@cast`
-(§Postfix Cast), owned by `modules/std/core.sx`.
+writer and `@isComptime`. So is `castPanic`, which `(x as? T)?!` calls on a
+miss (§Casts), owned by `modules/std/core.sx`.
 
 `@panic(msg: string, site: @SourceSite = @caller) -> noreturn` writes
 `file:line: msg` to stderr and stops the program; a site with `line == 0`
@@ -508,7 +508,7 @@ c := vstack(1.0) {
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
 - `string` — the text type: `[]u8`, under its name (§Slice Types)
-- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. Unboxing via `xx` is an UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads); the checked forms are the postfix assertions (`av.(T)` / `try av.(T)` / `av.(?T)`). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
+- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. `xx` and `as` do not read an `any`: the query `av as? T` (and `(av as? T)?!`) checks the boxed type, and `@unbox(T, av)` is the UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
 - `Type` — compile-time type value. At runtime, represented as an `i64` type tag (same tag space as `any`).
 
 ### Char Literals
@@ -863,7 +863,7 @@ contributions precede named ones and fill fields from the left in declaration
 order without skipping:
 
 ```sx
-coords := .{3.(i32), 4.(i32)};
+coords := .{3 as i32, 4 as i32};
 c := Sprite{..coords, y = 9};  // x=3, y=9, scale=1
 d := Sprite{3, 4, scale = 2}; // x=3, y=4, scale=2
 ```
@@ -1305,12 +1305,12 @@ Into :: constraint(Target: Type) {
 }
 // `@convert(T, val, alloc = context.allocator)` is the one entry to an
 // `impl Into(T) for Source`: the compiler monomorphizes `convert` for the
-// (Source, T) pair and emits a direct call. `xx` and `.(T)` never reach
+// (Source, T) pair and emits a direct call. `xx` and `as` never reach
 // `Into`.
 ```
 
 **A constraint makes no value.** Every value spelling — a
-constraint-typed position, `xx`, postfix `.(C)` — is a compile error:
+constraint-typed position, `xx`, `as C` — is a compile error:
 
 ```sx
 o : Ord = 5;      // i64 conforms — but Ord has no values to make
@@ -1461,10 +1461,9 @@ error: cannot borrow a temporary into a 'Sizable' handle — bind the
        use the handle over that
 ```
 
-**Explicit coercion.** `x.(I)` states the same coercion, over the same
-arms, at any expression position. There is no allocating form: `.(I,
-alloc)` is not a spelling. The postfix is optional when the destination
-is already I-typed: `measure(w)` and `measure(w.(Sizable))` are the same
+**Explicit coercion.** `x as I` states the same coercion, over the same
+arms, at any expression position. There is no allocating form. The cast
+is optional when the destination is already I-typed: `measure(w)` and `measure(w as Sizable)` are the same
 coercion.
 
 **`.{ }` is a struct literal.** It never forms a handle and is never
@@ -1509,7 +1508,7 @@ program's job.
 ##### 6.1 RTTI: `@typeOf`, downcast, type switch
 
 Every handle answers `@typeOf` with its referent's concrete type id,
-read from slot 1. The downcast `p.(T)` and the type switch on a handle
+read from slot 1. The downcast `(p as? T)?!` and the type switch on a handle
 subject follow the same source: a runtime typeId compare. There is no
 implicit opening of a handle; the type switch is the opening construct.
 
@@ -1519,7 +1518,7 @@ implicit opening of a handle; the type switch is the opening construct.
 @Interface :: struct { ctx: *void; typeId: Type; }
 ```
 
-`p.(@Interface)` (and `xx p` at an `@Interface` target) builds the pair
+`p as @Interface` (and `xx p` at an `@Interface` target) builds the pair
 **field-wise per the operand's layout — never a bit reinterpret**: a
 prefix copy of the handle.
 
@@ -1527,15 +1526,15 @@ prefix copy of the handle.
 
 Boxing a handle into `any` yields a view of the **referent**: `{data =
 ctx, typeId = concrete}` — the handle's byte prefix. The reverse
-direction is refused: a postfix assertion with an *interface* target on
-an `any` receiver is a compile error (an `any`'s tag is always a
-concrete type, so the assertion could only ever fail) — assert the
-concrete type or use a type switch.
+direction is refused: `av as? I` with an *interface* target on an `any`
+receiver is a compile error (an `any`'s tag is always a concrete type, so
+the query could only ever answer null) — ask for the concrete type or use a
+type switch.
 
-##### 6.4 Re-erasure — `p.(Q)` between interfaces
+##### 6.4 Re-erasure — `p as? Q` between interfaces
 
-Re-erasure to a different interface is a direct conversion (a recovery
-target of the postfix engine), never a manual downcast-then-erase — the
+Re-erasure to a different interface is a direct query, never a manual
+downcast-then-erase — the
 concrete type behind `p` is not statically known, so only the compiler
 can perform it.
 
@@ -1547,11 +1546,11 @@ dispatch word). A pair with visibility-disjoint duplicate impls (§3) is
 absent from the table and reads null: the site-local visibility that
 arbitrates an ordinary coercion does not exist at a dynamic conversion.
 The table is built per `Q` when a re-erasure to `Q`, a runtime
-conformance `is` against `Q`, or a `p.(?Q)` probe on an erased
-receiver exists; construction waits on the impl facts of §6.9.
+conformance `is` against `Q` exists; construction waits on the impl facts
+of §6.9.
 
-Both forms read the same null: unconsumed `p.(Q)` panics, `p.(?Q)`
-answers null. `Q == I` is the identity handle copy of §5.2.
+Both forms read the same null: `(p as? Q)?!` panics, `p as? Q` answers
+null. `Q == I` is the identity handle copy of §5.2.
 
 ##### 6.5 Equality
 
@@ -1701,7 +1700,7 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   ```sx
   GPA :: struct { … }
   Serialize :: interface { write :: (self: *Self, out: *Buf); }
-  HAS :: @run { g := GPA{… }; g.(?Serialize) != null };
+  HAS :: @run { g := GPA{… }; g is Serialize };
   inline if !HAS { impl Serialize for GPA { … } }
   ```
   ```
@@ -1716,8 +1715,8 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   with the ordinary error at the operation's site. A suspended **soft**
   probe answers null.
 
-**The probe.** A soft interface target on a *concrete* receiver —
-`gpa.(?Serialize)` — answers conformance directly, no value ceremony.
+**The probe.** `gpa is Serialize` on a *concrete* value answers
+conformance directly, no value ceremony.
 What it answers is **site-local impl visibility** — the same static fact
 that decides whether the site could coerce, and a different question
 from the dynamic re-erasure check, which consults program-wide
@@ -1803,7 +1802,7 @@ when a call in the program dispatches that slot of the interface. Every
 other slot is null, and its method is compiled only if code calls it
 directly. The `(typeId, Q) → vtable-or-null`
 re-erasure table of §6.4 emits per target interface when a re-erasure
-to `Q`, a runtime conformance `is` against `Q`, or a `p.(?Q)` probe on
+to `Q`, a runtime conformance `is` against `Q`, or a `p as? Q` probe on
 an erased receiver exists. The result handle reuses `p`'s ctx and
 typeId and takes the table's vtable-or-null (same referent, new
 dispatch word).
@@ -1965,7 +1964,7 @@ lane count, or a generic value-param count. A count is an integer-typed slot
 under the narrowing rule of "Implicit float → integer" (§2 Type Conversions):
 an integral compile-time float folds (`[4.0]i64` ≡ `[4]i64`) and a non-integral
 one is rejected ("array dimension must be an integer, but '4.5' is a
-non-integral float"). A count has no `xx` / `.(T)` escape.
+non-integral float"). A count has no `xx` / `as T` escape.
 The accepted *range* of a count is **context-dependent** — zero is legal for
 some counts and not others:
 
@@ -2225,8 +2224,8 @@ val := mp[2];             // 30
 - An ObjC or JNI class pointer → a pointer to a class, interface, or protocol
   its `extends =` and `implements =` declarations reach
 
-`*T` → `[*]T` requires `.([*]T)`. Recovering a C-convention function
-from `*void` requires `.((Args) -> Result abi(.c))`. Other code-pointer
+`*T` → `[*]T` requires `as [*]T`. Recovering a C-convention function
+from `*void` requires `as (Args) -> Result abi(.c)`. Other code-pointer
 reads and ObjC downcasts use `@reinterpret`. No conversion adds a
 terminator guarantee.
 
@@ -3262,9 +3261,9 @@ isReady : ValueListenable(bool) = map(
   `& | ^ ~`, and `<< >>` with an untyped left operand) — fold exactly at
   compile time, in 128-bit arithmetic. Only the folded value takes a type, and
   it must fit it: its destination's type, through `?` as well, or its typed
-  peer's type, and `i64` without either. An explicit cast (`.(T)`, `xx`)
+  peer's type, and `i64` without either. An explicit cast (`as T`, `xx`)
   converts it, truncating; within a larger operand the cast is no destination,
-  so `({ 300 }).(u8)` converts the block's `i64` `300` to `44`.
+  so `({ 300 }) as u8` converts the block's `i64` `300` to `44`.
   `f : u64 = 0xFFFF_FFFF_FFFF_FFFF / 2` is `9223372036854775807`,
   `d : i8 = 100 + 100` is refused because `200` does not fit `i8`, and
   `m : u8 = ~0` is refused because `-1` does not fit `u8`. A value outside 128
@@ -3306,7 +3305,7 @@ pair := 0.0 - 1.0;
 - Pointer conversions follow §Pointer Types.
 
 **Implicit float → integer** — a float flowing into an integer-typed slot
-without `xx` / `.(T)`:
+without `xx` / `as T`:
 
 - An **integral** compile-time float **folds** to its integer, whether written
   as a literal or as a const expression: `y : i64 = 4.0` ≡ `y : i64 = 4`,
@@ -3317,39 +3316,39 @@ without `xx` / `.(T)`:
   (folds), `5.0 / 2.0` is `2.5` (errors) — never integer truncating division.
 - A **non-integral** compile-time float — literal or const expression — is a
   **compile error**: `y : i64 = 1.5` → "cannot implicitly narrow non-integral
-  float '1.5' to 'i64'; use an explicit cast (`.(i64)`)". A count slot has
+  float '1.5' to 'i64'; use an explicit cast (`as i64`)". A count slot has
   no cast escape and phrases its rejection as "array dimension must be an
   integer, but '…' is a non-integral float".
 - A **runtime** float (one with no compile-time value) is unaffected — narrow
-  it explicitly with `xx` / postfix `.(T)`.
+  it explicitly with `xx` / `as T`.
 
-**Explicit (narrowing)** — requires `xx` prefix (or postfix `x.(T)`):
+**Explicit (narrowing)** — requires `xx` prefix (or `x as T`):
 - Integer to narrower integer (`i32` → `u8`)
 - Signed to unsigned (`i32` → `u32`)
 - Float to narrower float (`f64` → `f32`)
 - Float to any integer (`f64` → `u16`) — always **truncates**, integral or not
   (`y : i64 = xx 1.5` → 1); this is the escape hatch from the implicit rule above.
   A NaN, or a value whose truncation is outside the integer type, is a compile
-  error where the conversion is evaluated at compile time (`1e30.(i32)`, or
+  error where the conversion is evaluated at compile time (`1e30 as i32`, or
   inside a `@run`); at run time the language does not define its result
 - Unsigned to signed of same or narrower width (`u8` → `i8`)
 
 `bool` is not numeric: it converts to and from integers and floats only
-explicitly. `b.(T)` is `1` for `true` and `0` for `false`; `n.(bool)` is
-`n != 0`, so `2.(bool)` is `true`.
+explicitly. `b as T` is `1` for `true` and `0` for `false`; `n as bool` is
+`n != 0`, so `2 as bool` is `true`.
 
 Function values carry their parameter types, return type, calling convention and
 C-variadic tail. A matching function slot takes the value unchanged. Raw function
 addresses use `@reinterpret(T, function)` with a pointer-sized destination.
 
-An error value's `.(T)` conversion to an integer reads its `i32` discriminant,
+An error value's `as T` conversion to an integer reads its `i32` discriminant,
 then applies the integer conversion to `T`; a member's payload is not read.
 
 The three explicit integer operations have distinct contracts:
 
 | Operation | Result |
 |---|---|
-| `value.(T)` | Converts silently, truncating excess bits; `300.(u8)` is `44`. |
+| `value as T` | Converts silently, truncating excess bits; `300 as u8` is `44`. |
 | `math.checkedCast(T, value)` | Preserves the mathematical value or raises `math.MathError.OutOfRange`. |
 | `@reinterpret(T, value)` | Reads the same bytes as `T`; source and destination must have equal, non-zero size. |
 
@@ -3357,7 +3356,7 @@ The three explicit integer operations have distinct contracts:
 (`modules/std/math.sx`) takes an integer destination type and an integer
 value, `@int` widths included. Any other type is a compile error. It raises
 `.OutOfRange` when `v` is outside `[T.min, T.max]`, and otherwise returns
-`v.(T)`. It is an ordinary generic function: the result uses ordinary error
+`v as T`. It is an ordinary generic function: the result uses ordinary error
 handling (`try`, `catch`, or destructuring), and an out-of-range constant
 raises `.OutOfRange` when the call runs, at run time or under `@run`. For
 `byte :: (n: i64) -> (u8, !math.MathError) { return try math.checkedCast(u8, n); }`,
@@ -3394,7 +3393,7 @@ An explicit `xx` in a comparison still takes its target from the OTHER operand:
 `t : <type of a> = xx b; a == t`. A comparison yields `bool`; the surrounding
 context is never the target of an operand.
 
-Only a modeled conversion converts, implicitly or through `.(T)`. A pair the
+Only a modeled conversion converts, implicitly or through `as T`. A pair the
 built-in ladder does not convert is a compile error
 (`no conversion from 'A' to 'B'`). Equal storage size grants no conversion.
 Dest-inferred `xx` is also an error when the value is already the slot type
@@ -3407,113 +3406,79 @@ the layout struct; `@Slice(T, Len)` is the parameterized slice type constructor.
 Address reads use a pointer-sized integer; a different integer width requires
 a separate integer conversion.
 
-### Postfix Cast `expr.(T)`
+### Casts `x as T` and `x as? T`
 
-`expr.(T)` converts `expr` to the written compile-time type `T` — the
-explicit-target form of `xx`, sharing its entire engine: the same coercion
-ladder, one engine rather than a second cast. "Safe" means
-**well-defined**, not value-preserving: `1000.(i8)` truncates by definition.
+`x as T` converts `x` to the written compile-time type `T`. It is the
+explicit-target form of `xx` and uses the same coercion ladder. It is
+static: it never panics, never reads an `any` and never calls `Into`.
+"Safe" means **well-defined**, not value-preserving: `1000 as i8`
+truncates by definition.
 
-An INTERFACE target `expr.(I)` is the explicit view coercion (see
-Constraints and Interfaces §5.2): a conforming lvalue borrows in
-place, a `*Concrete` receiver borrows its pointee, a `*I` receiver
-loads the stored handle, an `I` receiver copies the handle. A
-concrete rvalue is a compile error — the target never invents a temp.
-The postfix is optional when the destination is already I-typed.
-There is no allocating form. A CONSTRAINT target refuses (no runtime
-values). A soft interface target on a concrete receiver is the
-conformance PROBE; an interface-to-interface conversion is RE-ERASURE
-— both defined in Constraints and Interfaces.
+`x as? T` asks an ERASED value at run time — an `any`, an interface value
+or an `@OpenSet` value — whether it holds a `T`. Its type is `?T`: the
+value on a match, `null` otherwise. The target always takes one optional
+level and never flattens, so `av as? ?i64` is `??i64`.
+
+`as` and `as?` bind tighter than `* / %` and looser than the unary
+operators and the postfix operators, and they chain left to right. A `?`
+glued to `as` makes the query; a spaced `?` opens an optional target.
 
 ```sx
-b := a.(i8);            // narrow (truncates)
-v := f.(i64);           // float → int
-p := raw.(*Point);      // pointer bitcast; composite targets parse: *T, []u8, ?T
-o := 5.(?i64);          // optional wrap
-s := dog.(Speaker);                    // handle over dog's own storage
-x.(u8).(i64)            // postfix chains left to right
--x.(i8)                 // postfix binds tighter: -(x.(i8))
+b := a as i8;               // narrow (truncates)
+v := f as i64;              // float → int
+p := raw as *Point;         // pointer bitcast
+o := 5 as ?i64;             // optional wrap
+s := dog as Speaker;        // handle over dog's own storage
+x as u8 as i64              // (x as u8) as i64
+-x as i8                    // (-x) as i8
+(p as *i64).*               // a postfix operator needs the parentheses
+n := av as? i64 ?? 0;       // the query, with a default
+w := (av as? Widget)?!;     // the query, or stop the program
 ```
 
-The target is exactly one **compile-time** type (a runtime-`Type` target
-would make the expression untypeable). `56.(i8)` lexes as a cast (never a
-float); `0..(5)` stays a range.
+The target is exactly one **compile-time** type. A cast of a compile-time
+constant is a compile-time constant with the value the run-time cast
+computes, so `G : u8 = K as u8;` initializes a global. `x as T` where `x`
+already is `T` warns in code that is not generic, unless `x` is an untyped
+literal.
 
-A cast of a compile-time constant is a compile-time constant with the value
-the run-time cast computes, so `G : u8 = K.(u8);` initializes a global.
+An INTERFACE target `x as I` is the explicit view coercion (see
+Constraints and Interfaces §5.2): a conforming lvalue borrows in place, a
+`*Concrete` receiver borrows its pointee, a `*I` receiver loads the stored
+handle, an `I` receiver copies the handle. A concrete rvalue is a compile
+error — the target never invents a temp. There is no allocating form. A
+CONSTRAINT target refuses (no runtime values).
 
-**Interface and boxed views.** `p.(@Interface)` retrieves `{ctx, typeId}`
-field-wise from a handle; `av.(@Any)` retrieves `{data, typeId}` from a box.
-These are modeled conversions. An interface handle's other concrete targets
-use the checked downcast (see the assertion temperaments);
-the recovery targets — a pointer type (`p.(*T)`, the typed ctx read; `T`
-must be a CONCRETE type or `void` — a pointer-to-interface target is refused,
-since ctx addresses the referent),
-`@Interface`, `any` (a handle boxes as its referent), and
-another interface (re-erasure) — are conversions and pass through.
+**What `as` takes from an erased value.** From an `any`, `as` gives only
+`any` and the raw view `@Any` (`{data, typeId}`, built field-wise). From an
+interface value, it gives `*void` (the raw ctx), `@Interface`
+(`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
+set value, it gives `any`. Each converts to an optional as it converts to
+the payload: to its own type (`s as ?Speaker`) or to one of these targets
+(`s as ?*void`). An optional receiver converts to an optional (`o as ?B`
+maps the conversion, under these rules, over a present payload) or to
+`any`. Every other target of an erased value is a compile error that names
+the `as?` of the payload (`av as ?i64` names `as? i64`).
 
-`p.(?*T)` is the SOFT ctx recovery — the pointer target under the soft
-temperament. It asks the DOWNCAST's question (is the receiver a `T`?) and
-answers it with a pointer: `*T` addressing the receiver's own ctx on a
-match, `null` otherwise. It BORROWS where `p.(?T)` copies the value out,
-and it CHECKS where `p.(*T)` reinterprets ctx unconditionally. The pointee
-names the type to test, so it must be a concrete one: `?*void` and a
-pointer-to-interface pointee are refused.
+**The queries.** `as?` takes only an erased receiver; a concrete receiver
+is a compile error, also in a generic body (branch with `inline if T is P`
+there), and so is an optional receiver (unwrap it first):
 
-On an **`any` receiver** the assertion has three temperaments:
+1. `av as? T` — an `any`: an exact `TypeId` compare, a copy on a match. An
+   interface or an open set target is refused, since a box always holds a
+   concrete value.
+2. `s as? Dog` — an interface value: a copy of its concrete value.
+3. `s as? *Dog` — an interface value: its ctx as a `*Dog`, a checked borrow.
+   `*void` and a pointer to an interface are refused.
+4. `r as? Seeker` — an interface value: re-erasure, one runtime read of the
+   conformance table of `Seeker`.
+5. `v as? Label` — an open set value: a tag compare, a copy of the member.
 
-- **`.(T)` consumed via the error channel = graceful**: the assertion is
-  failable `(T, !CastError)`; `try av.(i64)` propagates (`CastError.mismatch`
-  merges into an inferred `!` caller and is accepted by any named channel
-  holding it), `av.(i64) catch 0` falls back,
-  `av.(i64) catch |e| { … }` binds the error. Only a DIRECT assertion operand
-  is consumed — an assertion nested in a call argument stays unconsumed.
-- **`.(T)` unconsumed = panic on mismatch**: `v := av.(i64);` yields the
-  value on a tag match and otherwise prints `type assertion failed at
-  file:line: expected T, got U` (runtime type names) and exits 1. This is
-  a carve-out from the unconsumed-failable rule, scoped to assertion
-  forms — the implicit handler is `catch { panic }`, never a silent
-  default.
-- **`.(?T)` = soft**: mismatch is a *value* — `null` — never a failure or
-  panic; the optional IS the check (comma-ok parity). The asserted type is
-  the inner `T`, the result exactly `?T`, composing with the optional
-  toolbox: `av.(?f64) ?? 9.5`, `if v := av.(?i64) { … }`, `== null`.
-
-`@cast(T, av) -> T` spells the unconsumed temperament and reports its own
-call site.
-
-**`av.(@Any)` is the raw-view retrieval, not an assertion** — the one
-target exempt from the three temperaments: it answers the view's own
-`{data, typeId}` pair, built field-wise (name-AND-shape gated, so only
-the std `@Any` shape triggers). The exemption is the bare postfix
-target only: the soft form `.(?@Any)` still asserts the boxed payload,
-and `@unbox(T, av)` is the unchecked read for EVERY target, `@Any`
-included (a generic `(av: any) -> $T { @unbox(T, av) }` depends on it).
-`@rawMakeAny(r.typeId, r.data)` reassembles a working view from the
-pair.
-
-**Optional chaining**: `o?.(T)` maps the cast over an optional receiver —
-chain-null is ALWAYS a value (`null` result, type `?T`), never a failure;
-the regime applies to the payload. A typed `?U` receiver maps the
-conversion (never fails: `ap?.(i64)` is `?i64`); a `?any` receiver maps the
-assertion with the same three temperaments, each judging only a PRESENT
-payload: `try o?.(i64)` is `(?i64, !CastError)` (null → null, match →
-value, present mismatch → raises), unconsumed `o?.(i64)` panics only on a
-present mismatch, and `o?.(?i64)` conflates chain-null and mismatch-null.
-`??` consumes no assertion: `o?.(i64) ?? 0` defaults the null of the
-unconsumed form, and a present mismatch panics.
-An optional TARGET flattens — `ap?.(?i64)` is `?i64`, one null level, never
-`??i64`. An unchained `.(T)` on an optional receiver is a compile error
-pointing at `?.(T)` / unwrap-first, and `x?.(T)` on a non-optional receiver
-is likewise refused. Unchecked unboxing is `@unbox`; `xx av` is refused
-naming the three readings.
-An **interface-handle** receiver's checked downcast (`p.(Square)`) is live:
-a handle carries its referent's `typeId` word and reads as its
-`{ctx, typeId}` prefix view, and the check is a compare against that
-word — a target the receiver's interface has no conformer for simply
-never matches. The same three temperaments apply (`try p.(Square)` /
-unconsumed panic / `p.(?Square)` soft). See the handle-receiver
-paragraph above for the recovery targets that bypass the downcast.
+`(x as? T)?!` gives the value or stops the program through `@panic`
+(SIGABRT): `type assertion failed: expected T, got U`, with the site, the
+written target and the type the value holds, a failed re-erasure included.
+A match is the answer, also when it is a null pointer or an empty slice.
+`@unbox(T, av)` is the unchecked read of a box, and `xx av` is refused.
 
 ---
 
@@ -4049,8 +4014,8 @@ There, the source decides. An open-set value carries its member inline, so a
 target that declares membership in that set is a tag check over storage the value
 already holds: `write` compares the slot tag and copies the payload on a match.
 The target's own shape says what another tag answers — a member panics, an
-optional of a member answers null — the same distinction `v.(Label)` and
-`v.(?Label)` spell explicitly.
+optional of a member answers null — the same distinction `(v as? Label)?!` and
+`v as? Label` spell explicitly.
 
 An **interface** target is one of the modeled conversions: the source coerces to
 a handle per §5.2 and `write` fills the three words.
@@ -4060,7 +4025,7 @@ unmodeled concrete leaf is refused. It is a handle to its referent, not the
 referent's value, so no concrete value is available for the formation write. The
 refusal is located where the expression is written, in both argument and
 dot-receiver spellings. The explicit downcast reads the referent out
-(`h.(Round)`, `h.(?Round)`), and what it yields forms like any other value.
+(`(h as? Round)?!`, `h as? Round`), and what it yields forms like any other value.
 
 A set target answers in the terms it decides by whatever the source is: a type
 that never declared itself into the set is refused as a non-member.
@@ -4280,9 +4245,9 @@ module that imported no such set is told so rather than handed one, and one that
 see two is asked which.
 
 Every position that names a type asks that same question. A module that declares
-a name of its own reaches its own — asking `v.(?Panel)` where this module declares
+a name of its own reaches its own — asking `v as? Panel` where this module declares
 `Panel` is asking about this module's, whatever other modules spell it — and a
-qualified target reaches the module it names (`v.(?compose.Row)`).
+qualified target reaches the module it names (`v as? compose.Row`).
 
 A member is an ordinary standalone type: constructible (`Label{ text = "x" }`),
 with its own `@sizeOf`, its own methods, and no wrapper around it. `Self` inside
@@ -4400,7 +4365,7 @@ v: View = source;   // an independent slot carrying Label
 ```
 
 The same coercion applies wherever a set is the expected type: an assignment, an
-argument, a `return`, a field initializer. `value.(P)` is the **explicit** spelling
+argument, a `return`, a field initializer. `value as P` is the **explicit** spelling
 of that same conversion — never required where the expected type already supplies
 `P`, and accepting exactly what formation accepts.
 
@@ -4476,7 +4441,7 @@ v = Panel{ title = "panel" };
 @typeOf(v);        // Panel
 ```
 
-`v.(any)` is the raw polymorphic view a set has: the member's address **inside the
+`v as any` is the raw polymorphic view a set has: the member's address **inside the
 slot**, and the member's own type. Nothing allocates and no payload is copied — the
 view borrows the slot, so it answers for the member carried there and is valid
 exactly as long as that slot is. Every boxing position agrees with that spelling —
@@ -4484,16 +4449,11 @@ an `any` local, an `any` argument, a formatted value — so a set value is never
 as the set anywhere `any` is. A set value is not an interface handle: it has no
 `@Interface` view, and `any` is the one it has.
 
-Because a box holds the member, **no `any` holds a set value**, and each assertion
-form answers from its own contract. `av.(View)` states that a box holds one, which
-nothing can make true, so it is refused where it is written — through a type
-parameter instantiated at a set, through a `?any` chain, and in the consumed forms
-(`try av.(View)`, `av.(View) catch …`), which are that same assertion with a failure
-channel. `av.(?View)` is a question, not a statement, so it stays total and
-answers `null` for every box, as does the chained `o?.(?View)`: generic code that
-probes keeps working when it is instantiated at a set. An **optional** of a set is
-an ordinary value — a box of `?View` holds what it was given, and `xx` recovers it
-as that.
+Because a box holds the member, **no `any` holds a set value**, so
+`av as? View` could only answer null. It is refused where it is written, also
+through a type parameter instantiated at a set. An **optional** of a set is an
+ordinary value — a box of `?View` holds what it was given, and `av as? ?View`
+recovers it as that.
 
 The numbering is written at the freeze, so a compile-time evaluation that asks
 what a set value is **waits** for it (§6.9) and reads the same answer the running
@@ -4502,22 +4462,22 @@ program reads.
 **Reading a member back out.** A slot carries one member and its tag says which, so
 asking a set value for a member is one compare against that member's tag, and the
 answer is the member's own value — a **copy** read out of the payload, with its own
-fields and its own methods. The two temperaments are the ones every checked
-conversion has: `v.(Label)` **states** that the slot carries a `Label` and panics on
-another member, naming the member actually carried; `v.(?Label)` **asks**, and
+fields and its own methods. The two spellings are the ones every query
+has: `(v as? Label)?!` **states** that the slot carries a `Label` and panics on
+another member, naming the member actually carried; `v as? Label` **asks**, and
 answers `null` on another member.
 
 ```sx
 v: View = Panel{ title = "panel" };
-p := v.(Panel);        // the Panel it carries
-v.(?Label);            // null — it carries a Panel
-v.(Label);             // panics: expected Label, got Panel
+p := (v as? Panel)?!;        // the Panel it carries
+v as? Label;            // null — it carries a Panel
+(v as? Label)?!;             // panics: expected Label, got Panel
 ```
 
 A target that never declared itself into the set is refused: membership is a
 declaration, so no tag ever selects that type and no value of the set is ever one.
-`xx` cannot spell this conversion at all — reading a member out can fail, and `xx`
-states no temperament — so the spellings that do are what the refusal names.
+Neither `xx` nor `as` spells this conversion — reading a member out can fail —
+so the refusal names `as?`.
 
 The downcast is also how a method the set cannot dispatch is reached: a required
 method mentioning `Self` past the receiver has no caller-side type on a set value,
@@ -4549,7 +4509,7 @@ of the slot and is unmoved by that.
 
 **Unwritten slots.** A set-typed location left `---` has an undefined tag until
 formation or an `@Init.write` fills it, and consulting that tag — dispatch,
-`@typeOf`, a type switch, a downcast, `.(any)` — is **undefined behavior**. There is
+`@typeOf`, a type switch, a downcast, `as any` — is **undefined behavior**. There is
 no poison tag, no default-arm trap, and no dispatch-time check; writing before
 publishing is the discipline. The other way to reach a tag that means nothing is a
 wrong `xx` force from an `any` (`xx a : ?View` where the box holds something else),
@@ -4757,7 +4717,7 @@ All bitwise operators work on integer types, and `&`, `|` and `^` also on two
 A shift happens in the LEFT operand's own width — there is no promotion to a
 wider type — so the amount must be less than that width. A constant amount that
 is negative or at least the width is refused where it is written; widen the
-operand first (`x.(u32) << 16`) to shift further.
+operand first (`x as u32 << 16`) to shift further.
 
 ```sx
 x := 0xFF & 0x0F;   // 15  — AND
@@ -4836,9 +4796,9 @@ implicitly to the lane type, and is refused otherwise: `x` enters `i64` lanes,
 `w` does not enter `i32` lanes. An untyped operand beside a vector takes the
 lane type. A shift keeps its left operand's type. A shift whose left operand is
 untyped is itself untyped: it takes a typed peer's type, an integer
-destination's type or an explicit cast's type (`.(T)`, `xx`), and is `i64`
+destination's type or an explicit cast's type (`as T`, `xx`), and is `i64`
 otherwise. With `n : u8`, `z : u16 = (1 << n) + 1` shifts in `u16`, and
-`((1 << n) >> 2).(u8)` in `u8`.
+`((1 << n) >> 2) as u8` in `u8`.
 
 **Opposite signedness.** A comparison of integers of opposite signedness with
 no common type is exact: a negative signed operand is less than every unsigned
@@ -4900,7 +4860,7 @@ evaluated, so its side effects happen.
 **An `any`** reads its runtime TAG: tag identity, category, per-pair
 conformance, and membership all answer from the tag. An `any` holding a `Type`
 answers `at is type` — the tag is `Type`, and `is` does not peel it. Classifying
-the held type unboxes first: `at.(?Type)` is the total form, and `av.(Type)`
+the held type unboxes first: `at as? Type` is the total form, and `(av as? Type)?!`
 panics on a value-holding `any`. (`@typeName` peels a `Type`-holding `any`; `is`
 reads the tag.)
 
@@ -5070,7 +5030,7 @@ Available categories: `int`, `signed`, `unsigned`, `float`, `bool`, `string`, `v
 > silently dead arm. Unknown names and value patterns are pointed
 > compile errors.
 
-Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `val.(T)`.
+Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `(val as? T)?!`.
 
 #### Type Switch (`any` subjects)
 
@@ -5093,7 +5053,7 @@ match av {
 - **Concrete arms** name one type — named, builtin, or a composite type
   expression — resolved by the same resolver every type position uses
   (aliases are transparent). An optional `|v|` capture binds exactly what
-  `v := av.(T)` produces, with the tag pre-proven by the switch: no panic
+  `v := (av as? T)?!` produces, with the tag pre-proven by the switch: no panic
   path. Works in value position.
 - **Category arms** (`int`, `signed`, `unsigned`, `float`, `struct`, `enum`,
   `union`, `slice`, `array`, `pointer`, `vector`, `optional`, `error`,
@@ -5131,7 +5091,7 @@ match av {
 type param** selects its arm at lower time — the siblings are dropped
 whole, exactly like `inline if` branch elimination. Each kind arm may
 therefore use kind-specific operations that would not type-check for other
-kinds (`x.len` in a slice arm, `x.(@Interface)` in an interface arm):
+kinds (`x.len` in a slice arm, `x as @Interface` in an interface arm):
 
 ```sx
 free :: ufcs (a: Allocator, x: $T) {
@@ -5752,7 +5712,7 @@ scaffold() { chatList(); };                    // defaults skipped, block binds 
 - **`return` is local**: a `return` inside the block returns from the
   closure, never from the enclosing function (no non-local return).
 - **Chain continuation**: after the block's closing `}`, **dot-led** postfix
-  continues the chain — member access, UFCS call, and `.(T)` cast all apply to
+  continues the chain — member access, UFCS call, and `as T` cast all apply to
   the call's result: `f(x) { … }.modifier()`, `emit.column(4) { … }.emit();`.
   The `.` may sit on the next line. Only `.` continues the postfix chain; infix
   reads on past the `}` like after any other value (`f() { … } + x` is an add).
@@ -6108,15 +6068,15 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `@typeInfo(T).slice.sentinel` / `.array.sentinel` / `.manyPointer.sentinel` — the terminator `X` of `[:X]T`, `[N:X]T` and `[*:X]T` as a `?i64`, null for an unterminated shape; a single pointer's `.pointer.sentinel` is null.
 - `@typeInfo(tp)` accepts a **runtime `Type` value**: it loads the type's constant record from `__sx_type_infos` (one record per type, bytes matching the `TypeInfo` layout), so kind-first dispatch (`match @typeInfo(tp) { case .struct: |si| { … } }`) and every member read answer identically on compile-time and runtime `Type`s.
 - `@anyElement(elem: Type, av: any, idx: i64) -> any` — element view into an array/vector held by `av`: pure stride math, `{elem, @rawAnyData(av) + idx * @sizeOf(elem)}`. `elem` may be a compile-time type (the size folds to a constant) or a runtime `Type` (the size reads the runtime table). Bounds are the caller's responsibility (same OOB rule as the member views); vector lanes are packed, so the same stride walks both arrays and vectors.
-- `@rawAnyData(av: any) -> *void` / `@rawMakeAny(tp: Type, data: *void) -> any` — the raw layer over the `any` view's two words. The `{tag, data}` layout itself stays private; these are the stable contract, and `av.(@Any)` retrieves both words as one `{data, typeId}` pair (see Raw-view retrieval, §Postfix Cast). `@rawMakeAny` is UNCHECKED at runtime — the caller asserts `data` points at a live, aligned value of `tp` covering `@sizeOf(tp)` bytes — but a non-pointer `data` argument is a compile error. Three sharp edges: **tags are per-build values** (a serializer writes type names and re-resolves on load — never raw tags); **byte copies through the data pointer are shallow** (interior pointers — string/slice data, nested views — are not followed; a deep copy walks `@typeInfo`); **a view carries no lifetime** (assembling or copying a view never transfers or extends ownership of the referent).
+- `@rawAnyData(av: any) -> *void` / `@rawMakeAny(tp: Type, data: *void) -> any` — the raw layer over the `any` view's two words. The `{tag, data}` layout itself stays private; these are the stable contract, and `av as @Any` retrieves both words as one `{data, typeId}` pair (§Casts). `@rawMakeAny` is UNCHECKED at runtime — the caller asserts `data` points at a live, aligned value of `tp` covering `@sizeOf(tp)` bytes — but a non-pointer `data` argument is a compile error. Three sharp edges: **tags are per-build values** (a serializer writes type names and re-resolves on load — never raw tags); **byte copies through the data pointer are shallow** (interior pointers — string/slice data, nested views — are not followed; a deep copy walks `@typeInfo`); **a view carries no lifetime** (assembling or copying a view never transfers or extends ownership of the referent).
 - `@errorName(e: $T) -> string` — `Owner.Member` for the member an error value carries (`"FooError.D"`) — the composition `e.set.name`, `"."`, and `e.name` spell out. Reads the always-linked qualified-name table at the value's member id.
 - `@errorPayload(e: $T) -> any` — the live member's payload as an `any` VIEW of the channel's payload area (same borrow rules as the boxed-view family). A payload-free member views as `void`.
 - `@isFlags($T: Type) -> bool` — returns `true` if `T` is a flags enum (declared with `@flags`)
 - `@typeEq($A: Type, $B: Type) -> bool` — type equality (`@typeEq(i64, i64)` is `true`, distinct shapes are `false`); folds at compile time, so `inline if @typeEq(...)` is comptime-decidable
-- `@unbox($T: Type, v: any) -> T` — the boxed storage read AS `T`: an unchecked typed load through the view, with no tag check, so `T` must be the boxed type and a wider one overreads. The checked forms are the postfix assertions (`v.(T)` / `try v.(T)` / `v.(?T)`).
+- `@unbox($T: Type, v: any) -> T` — the boxed storage read AS `T`: an unchecked typed load through the view, with no tag check, so `T` must be the boxed type and a wider one overreads. The checked form is the query `v as? T` (and `(v as? T)?!`).
 - A boxed part view is an `any` value holding `{the part's type, a pointer to it inside the receiver}`. An addressable receiver is borrowed (mutations of it stay visible through a live view) and an rvalue receiver spills to a frame temp first, so a view is valid only while the storage it names lives. A wrong-kind tag or an index past the count is **undefined behavior** (in-bounds GEP — the caller gates on `@len`).
 - `@len(v: any) -> i64` — the receiver's part count: struct and union fields, enum variants, array elements, vector lanes, and the count a slice's or string's header carries. A `Type` receiver — spelled, or a runtime `Type` value — answers that type's part count (`@len(@Vector(3, f32))` is `3`, the one vector length the size tables cannot answer, since a vector's ABI size is pow2-rounded); a spelled type with no parts is a compile error, a runtime tag of such a kind answers 0.
-- `@field(v, idx)` selects a field by its index in the whole struct. For a statically typed struct and a compile-time integer index, the result has the field's own type and denotes its storage when the receiver is addressable; ordinary mutability checks apply. Out-of-range constant indices diagnose. Otherwise it returns an `any` view of the `idx`-th part `@len` counts: a member at its layout offset — a payload enum's members share the PAYLOAD offset (the header size, the same for every variant), a union's arms all sit at 0 — or an array, vector, slice, or string element, striding by the element size from the in-place storage or from the buffer a fat pointer names. Nested access chains by repeated calls with no copies. An arbitrary-width int member views under its TRUE (non-builtin) tag — dispatch consumers (`x.(f.type)`) monomorphize exactly; the `{}` formatter's builtin-width int arm does not match such a tag and prints `<?>`.
+- `@field(v, idx)` selects a field by its index in the whole struct. For a statically typed struct and a compile-time integer index, the result has the field's own type and denotes its storage when the receiver is addressable; ordinary mutability checks apply. Out-of-range constant indices diagnose. Otherwise it returns an `any` view of the `idx`-th part `@len` counts: a member at its layout offset — a payload enum's members share the PAYLOAD offset (the header size, the same for every variant), a union's arms all sit at 0 — or an array, vector, slice, or string element, striding by the element size from the in-place storage or from the buffer a fat pointer names. Nested access chains by repeated calls with no copies. An arbitrary-width int member views under its TRUE (non-builtin) tag — dispatch consumers (`x as f.type`) monomorphize exactly; the `{}` formatter's builtin-width int arm does not match such a tag and prints `<?>`.
 - `@inner(v: any) -> ?any` — an optional's payload, `null` when it is absent.
 
 Signedness is asked with `type is unsigned` (§The `is` Operator), which the `{}`
@@ -6126,17 +6086,17 @@ one.
 
 The type-only builtins — `@sizeOf`, `@alignOf`, `@typeName`, `@typeEq`, `@isFlags` — strictly require a **type** argument. A spelled type (`i64`, `*u8`, `Point`) or a generic type parameter (`T`) is accepted by all of them. A runtime `Type` value (`@typeOf(x)`, a `[]Type` element, a `Type`-typed local) is supported by the whole scalar family: `@typeName`, plus `@sizeOf`, `@alignOf`, and `@isFlags` — each reads a lazily-emitted, tag-indexed table (`__sx_type_sizes` / `_aligns` / `_flag_bits`; built only when a dynamic call site exists, so programs without runtime reflection carry no tables) — and `@typeEq`, which compares the canonical types read from the lazily-emitted, tag-indexed `__sx_canonical_types` table. Passing a non-Type VALUE (`@sizeOf(6)`, `@isFlags(true)`) is a compile-time error — `<builtin> expects a type, got '<type>'` — never a silent reinterpretation of the value's bits as a type.
 
-An `any` is accepted because it can hold either a value or a `Type`. `@typeName` consults the `any`'s runtime type-tag, not its payload: an `any` holding a *value* reports the type **of that value** (`av : any = 6` → `@typeName(av)` is `"i64"`), while an `any` holding a *`Type` value* (e.g. `@typeOf(x)` stored in an `any`) names the **held type**. This is the same tag the `{}` formatter reads, so `print(av)` and `@typeName(av)` agree on what `av` is. `is` reads that tag rather than peeling it: `at is type` is true for a `Type`-holding `any`, and classifying the held type unboxes first (`at.(?Type)`).
+An `any` is accepted because it can hold either a value or a `Type`. `@typeName` consults the `any`'s runtime type-tag, not its payload: an `any` holding a *value* reports the type **of that value** (`av : any = 6` → `@typeName(av)` is `"i64"`), while an `any` holding a *`Type` value* (e.g. `@typeOf(x)` stored in an `any`) names the **held type**. This is the same tag the `{}` formatter reads, so `print(av)` and `@typeName(av)` agree on what `av` is. `is` reads that tag rather than peeling it: `at is type` is true for a `Type`-holding `any`, and classifying the held type unboxes first (`at as? Type`).
 
 ### Type Conversion
-- Conversions are implicit, or they name the type with `expr.(T)`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion is the compiler's conversion ladder. Runtime-typed data travels as `any` and comes back through the assertion forms.
+- Conversions are implicit, or they name the type with `expr as T`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion is the compiler's conversion ladder. Runtime-typed data travels as `any` and comes back through the assertion forms.
 - `@tag(v: $T)` — an enum value's tag: a typed enum's tag in its tag type; a boxed one as an `any` view typed by its tag type.
 - `@variant($E: Type, index: i64, payload: $P) -> E` — the `E` holding the variant `@typeInfo(E).enum.fields[index]` names, built as its construction `.name{payload}` builds it: the tag is the variant's value and `payload` converts to the variant's payload type. `index` is a compile-time integer, and a payload-free variant takes `{}` — so a variant chosen by reflection is built without spelling its name.
 - `variantIndex(av: any) -> ?i64` — the sequential ordinal of a boxed enum value's variant, null when its tag names none.
 - `enumTagBits(av: any) -> i64` — the tag of a boxed enum value as an `i64`: a signed tag widens, an unsigned one converts.
 - `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`: `convert` runs with `context.allocator` bound to `alloc`. A context with no `allocator` field is not changed.
 - `@reinterpret($T: Type, v: $S) -> T` — `v`'s bytes read as a `T`. No conversion runs on either side: the value's storage is the result, byte for byte. `T` is a type known at compile time, and the pairing is admitted when `@sizeOf(T)` equals `@sizeOf(S)` and that size is not zero — any other pair is a compile-time error naming both sizes. The evaluator reads the same bytes, so a `@run` call folds to the same value compiled code computes.
-- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`. `p.(Q)` between interfaces is the handle build plus `@assert(<row present>, "re-erasure to 'Q' failed")` at the site.
+- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`.
 
 ### Vectors
 - `@Vector($N: int, $T: Type) -> Type` — returns an LLVM vector type of `N` elements of type `T`
@@ -6165,7 +6125,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 ### Integers
 - `@int($N: int, .signed | .unsigned) -> Type` — returns the integer type of width `N` (1 to 64); `@int(8, .signed)` is `i8`
 - `u7`, `u15`, `u31`, `u63` — narrow unsigned aliases in `modules/std/core.sx` (re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`, `@int(31, .unsigned)`, and `@int(63, .unsigned)`.
-- `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10.(u8))` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
+- `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10 as u8)` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
 - `modules/std/endian.sx` (`endian :: scope`, explicit import) provides byte-order conversion (`endian.Order` `.little`/`.big`, `endian.native`, `endian.toOrder`/`fromOrder`, `endian.toLittle`/`fromLittle`, `endian.toBig`/`fromBig`), unaligned slice reads/writes (`endian.read($T, src, $order)`, `endian.write(dst, value, $order)`), fixed-size byte encoding (`endian.bytes(value, $order)`), and `Writer` streaming (`endian.writeEndian` / UFCS `w.writeEndian(value, $order)`) for 8/16/32/64-bit integers and IEEE-754 floats (`f32`, `f64`).
 
 ---

@@ -47,6 +47,7 @@ pub const Tag = enum(u8) {
     kw_ufcs, // ufcs
     kw_in, // in
     kw_is, // is (type-classification infix)
+    kw_as, // as (static conversion infix; `as?` is the checked query)
     kw_impl, // impl
     kw_Self, // Self (in interface/constraint declarations)
     kw_inline, // inline (compile-time if/for/while)
@@ -281,6 +282,7 @@ pub const Tag = enum(u8) {
             .kw_extern,
             .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             => .keyword,
@@ -411,6 +413,7 @@ pub const Tag = enum(u8) {
             .kw_extern,
             .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             => true,
@@ -567,6 +570,7 @@ pub const keywords = std.StaticStringMap(Tag).initComptime(.{
     // `asm` is a real keyword; `volatile` / `clobbers` stay OUT of this table
     // (recognized contextually only inside an `asm { … }` body).
     .{ "asm", .kw_asm },
+    .{ "as", .kw_as },
     // `private` restricts a module-scope declaration or a struct field to its
     // declaring source file. A reserved word; `` `private `` stays usable as a
     // raw identifier.

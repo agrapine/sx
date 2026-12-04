@@ -52,7 +52,7 @@ window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
 
 board := AppleWebPage.open(.{ width = 390.0, height = 844.0 }, script);
 defer board.close();
-board.(fluent.WebPage).loadUrl("assets/board.html");
+(board as fluent.WebPage).loadUrl("assets/board.html");
 ```
 
 `open(size, script)` makes a web view of `size` points. WebKit runs `script`

@@ -33,8 +33,9 @@ const Level = struct {
     const shift: u8 = 8;
     const additive: u8 = 9;
     const multiplicative: u8 = 10;
-    const prefix: u8 = 11;
-    const postfix: u8 = 12;
+    const cast: u8 = 11;
+    const prefix: u8 = 12;
+    const postfix: u8 = 13;
 };
 
 /// Print a node back to source text, with its `private` marker.
@@ -58,6 +59,7 @@ fn level(node: *const Node) u8 {
         .binary_op => |b| binaryLevel(b.op),
         .chained_comparison => Level.comparison,
         .null_coalesce => Level.null_coalesce,
+        .cast_expr => Level.cast,
         .unary_op => Level.prefix,
         .try_expr,
         .optional_type_expr,
@@ -323,11 +325,10 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll(if (fa.is_optional) "?." else ".");
             try writeName(fa.field, fa.field_is_raw, writer);
         },
-        .postfix_cast => |pc| {
-            try emitObject(pc.operand, !pc.is_optional_chain, writer);
-            try writer.writeAll(if (pc.is_optional_chain) "?.(" else ".(");
-            try emit(pc.type_expr, Level.open, writer);
-            try writer.writeByte(')');
+        .cast_expr => |c| {
+            try emit(c.operand, Level.cast, writer);
+            try writer.writeAll(if (c.is_checked) " as? " else " as ");
+            try emit(c.type_expr, Level.open, writer);
         },
         .deref_expr => |d| {
             try emitObject(d.operand, true, writer);
@@ -496,7 +497,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeAll(" := ");
                 try printHeader(ie.condition, Level.open, writer);
             } else {
-                try printHeader(ie.condition, Level.logical_or, writer);
+                try printHeader(ie.condition, Level.null_coalesce, writer);
             }
             if (ie.is_inline) {
                 try writer.writeAll(" then ");

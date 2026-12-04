@@ -217,7 +217,7 @@ impl route.RouteGuide for Guide {
     recordRoute :: (self: *Guide, requests: grpc.Recv(route.Point)) -> (route.RouteSummary, !grpc.Error) {
         n := 0;
         while p := try requests.recv() { n += 1; }
-        route.RouteSummary{ pointCount = n.(i32) }
+        route.RouteSummary{ pointCount = n as i32 }
     }
 }
 

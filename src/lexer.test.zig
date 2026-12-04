@@ -67,13 +67,20 @@ test "a `.` between digits lexes as one float literal" {
 }
 
 test "decimal exponents bind their sign and preserve member and range boundaries" {
-    var tl = try lexT("1e10 1.5E-3 1_0.e2 1e+2__0_ 1e2..3 1e2.(f32) 0x1e10");
+    var tl = try lexT("1e10 1.5E-3 1_0.e2 1e+2__0_ 1e2..3 1e2.x 0x1e10");
     defer deinitT(&tl);
     try std.testing.expectEqualSlices(Tag, &.{
         .float_literal, .float_literal, .int_literal, .dot,         .identifier,
         .float_literal, .float_literal, .dot_dot,     .int_literal, .float_literal,
-        .dot,           .l_paren,       .kw_f32,      .r_paren,     .int_literal,
-        .eof,
+        .dot,           .identifier,    .int_literal, .eof,
+    }, tl.tags);
+}
+
+test "as? lexes as the keyword and a question mark" {
+    var tl = try lexT("x as? T s.as??0");
+    defer deinitT(&tl);
+    try std.testing.expectEqualSlices(Tag, &.{
+        .identifier, .kw_as, .question, .identifier, .identifier, .dot, .kw_as, .question_question, .int_literal, .eof,
     }, tl.tags);
 }
 

@@ -96,6 +96,9 @@ pub const Parser = struct {
     /// True while parsing a parameter's default expression — the one place
     /// `@caller` may be written.
     in_param_default: bool = false,
+    /// False while parsing the target type of `as` / `as?`: there a `/` after
+    /// a `$T` binder is division, not a bound list (`x as $T / 2`).
+    allow_type_bounds: bool = true,
 
     /// Lexes `source` and owns the resulting list from `allocator`.
     pub fn init(allocator: std.mem.Allocator, source: [:0]const u8) error{OutOfMemory}!Parser {
@@ -819,7 +822,7 @@ pub const Parser = struct {
                     .index = idx_val,
                 } });
             }
-            const pc = try self.parseBoundList();
+            const pc: []const *Node = if (self.allow_type_bounds) try self.parseBoundList() else &.{};
             return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = true, .binder = .sigil, .protocol_constraints = pc } });
         }
         // Function type: (ParamTypes) -> ReturnType
@@ -3657,6 +3660,23 @@ pub const Parser = struct {
                 continue;
             }
 
+            // `x as T` / `x as? T`: the `?` glued to `as` makes the checked
+            // query; a spaced `?` opens an optional target (`x as ?u8`).
+            if (self.tokens.tag(self.tok) == .kw_as and Prec.cast >= min_prec) {
+                self.advance();
+                var checked = false;
+                if (self.tokens.tag(self.tok) == .question and self.tokens.flagsOf(self.tok).glued_left) {
+                    checked = true;
+                    self.advance();
+                }
+                const saved_bounds = self.allow_type_bounds;
+                self.allow_type_bounds = false;
+                defer self.allow_type_bounds = saved_bounds;
+                const target = try self.parseTypeExpr();
+                lhs = try self.createNode(lhs.span.start, .{ .cast_expr = .{ .operand = lhs, .type_expr = target, .is_checked = checked } });
+                continue;
+            }
+
             const info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
             if (info.prec < min_prec) break;
 
@@ -3893,13 +3913,7 @@ pub const Parser = struct {
                 if (self.tokens.tag(self.tok) != .dot) break;
             } else if (self.tokens.tag(self.tok) == .dot) {
                 self.advance();
-                if (self.tokens.tag(self.tok) == .l_paren) {
-                    // Postfix cast `expr.(T)`: one type.
-                    self.advance(); // '('
-                    const target = try self.parseTypeExpr();
-                    try self.expect(.r_paren);
-                    expr = try self.createNode(expr.span.start, .{ .postfix_cast = .{ .operand = expr, .type_expr = target } });
-                } else if (self.tokens.tag(self.tok) == .l_brace) {
+                if (self.tokens.tag(self.tok) == .l_brace) {
                     // `expr.{ |s| stmts }` — a self-trailing block binding the
                     // value's pointer to the header name or to `self`. It rides
                     // on a juxtaposition (settling copies it onto the aggregate)
@@ -3974,16 +3988,6 @@ pub const Parser = struct {
                 self.advance();
                 if (self.dotMember()) |member| {
                     expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = member.name, .field_is_raw = member.is_raw, .is_optional = true } });
-                } else if (self.tokens.tag(self.tok) == .l_paren) {
-                    // Optional-chained postfix cast `x?.(T)`: null
-                    // propagates, the cast/assertion applies to the
-                    // payload; the result is `?T`.
-                    self.advance(); // '('
-                    const target = try self.parseTypeExpr();
-                    if (self.tokens.tag(self.tok) == .comma)
-                        return self.fail("a postfix cast '.(T)' takes exactly one type");
-                    try self.expect(.r_paren);
-                    expr = try self.createNode(expr.span.start, .{ .postfix_cast = .{ .operand = expr, .type_expr = target, .is_optional_chain = true } });
                 } else {
                     return self.fail("expected field name after '?.'");
                 }
@@ -4377,8 +4381,7 @@ pub const Parser = struct {
                     return try self.createNode(start, .{ .array_literal = .{ .elements = try elements.toOwnedSlice(self.allocator) } });
                 }
                 // `.( )` is not an aggregate literal: the one aggregate
-                // literal is `.{ … }`. The spelling is reserved for the
-                // postfix cast.
+                // literal is `.{ … }`.
                 if (self.tokens.tag(self.tok) == .l_paren) {
                     return self.fail("'.( )' is not an aggregate literal — write '.{ … }'");
                 }
@@ -4587,7 +4590,7 @@ pub const Parser = struct {
         }
 
         // Handle and/or with proper Pratt precedence
-        condition = try self.parseBinaryRhs(condition, Prec.logical_or, .bit_or);
+        condition = try self.parseBinaryRhs(condition, Prec.none, .bit_or);
         self.header = saved_if_cond;
 
         // Inline form: `if cond then? result (else result)?`. `then` delimits a
@@ -5356,7 +5359,7 @@ pub const Parser = struct {
                 self.tokens.tag(self.tok) == .star or self.tokens.tag(self.tok) == .slash or
                 self.tokens.tag(self.tok) == .percent or self.tokens.tag(self.tok) == .plus or
                 self.tokens.tag(self.tok) == .minus or self.tokens.tag(self.tok) == .question or
-                self.tokens.tag(self.tok) == .bang or
+                self.tokens.tag(self.tok) == .bang or self.tokens.tag(self.tok) == .kw_as or
                 // `|` composes the sets of a channel: `-> !(A | B)`.
                 self.tokens.tag(self.tok) == .pipe or
                 // A named multi-return slot DEFAULT (`-> (sum: i32 = 0, …)`):
@@ -5490,6 +5493,7 @@ pub const Parser = struct {
             .kw_extern,
             .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             .colon,
@@ -5640,6 +5644,7 @@ pub const Parser = struct {
         const shift: u8 = 8; // << >>
         const additive: u8 = 9; // + -
         const multiplicative: u8 = 10; // * / %
+        const cast: u8 = 11; // as as?
     };
 
     const BinaryInfo = struct { prec: u8, op: ast.BinaryOp.Op, comparison: bool };
@@ -5711,6 +5716,7 @@ pub const Parser = struct {
             .kw_extern,
             .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             .colon,
@@ -7406,56 +7412,66 @@ fn e02ExpectPrints(alloc: std.mem.Allocator, node: *const Node, expected: []cons
     try std.testing.expectEqualStrings(expected, aw.writer.toArrayList().items);
 }
 
-test "postfix cast parses: a.(i8)" {
+test "cast parses: a as i8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a.(i8); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try e02ExpectPrints(arena.allocator(), v, "a.(i8)");
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a as i8; }");
+    try std.testing.expect(v.data == .cast_expr and !v.data.cast_expr.is_checked);
+    try e02ExpectPrints(arena.allocator(), v, "a as i8");
 }
 
-test "postfix cast: int-literal receiver does not lex as a float" {
+test "a glued ? makes the checked query, a spaced ? an optional target" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := 56.(i8); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try std.testing.expect(v.data.postfix_cast.operand.data == .int_literal);
+    const q = try e02FirstValue(arena.allocator(), "f :: () { v := x as? i64; }");
+    try std.testing.expect(q.data == .cast_expr and q.data.cast_expr.is_checked);
+    try std.testing.expect(q.data.cast_expr.type_expr.data != .optional_type_expr);
+    const o = try e02FirstValue(arena.allocator(), "f :: () { v := x as ?i64; }");
+    try std.testing.expect(o.data == .cast_expr and !o.data.cast_expr.is_checked);
+    try std.testing.expect(o.data.cast_expr.type_expr.data == .optional_type_expr);
 }
 
-test "postfix cast: composite targets *T / []u8 / ?T" {
+test "cast is looser than unary minus and tighter than *" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const p = try e02FirstValue(arena.allocator(), "f :: () { v := x.(*Point); }");
-    try std.testing.expect(p.data == .postfix_cast);
-    try e02ExpectPrints(arena.allocator(), p, "x.(*Point)");
-    const s = try e02FirstValue(arena.allocator(), "f :: () { v := x.([]u8); }");
-    try std.testing.expect(s.data == .postfix_cast);
-    const o = try e02FirstValue(arena.allocator(), "f :: () { v := x.(?i64); }");
-    try std.testing.expect(o.data == .postfix_cast);
-    try std.testing.expect(o.data.postfix_cast.type_expr.data == .optional_type_expr);
+    const n = try e02FirstValue(arena.allocator(), "f :: () { v := -x as i8; }");
+    try std.testing.expect(n.data == .cast_expr);
+    try std.testing.expect(n.data.cast_expr.operand.data == .unary_op);
+    const m = try e02FirstValue(arena.allocator(), "f :: () { v := a * b as f64; }");
+    try std.testing.expect(m.data == .binary_op and m.data.binary_op.rhs.data == .cast_expr);
+    try e02ExpectPrints(arena.allocator(), n, "-x as i8");
 }
 
-test "postfix cast binds tighter than unary minus: -x.(i8)" {
+test "a cast under a prefix or a postfix prints parenthesized" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := -x.(i8); }");
-    try std.testing.expect(v.data == .unary_op and v.data.unary_op.op == .negate);
-    try std.testing.expect(v.data.unary_op.operand.data == .postfix_cast);
+    const n = try e02FirstValue(arena.allocator(), "f :: () { v := -(x as f64); }");
+    try e02ExpectPrints(arena.allocator(), n, "-(x as f64)");
+    const m = try e02FirstValue(arena.allocator(), "f :: () { v := (x as Foo).bar; }");
+    try e02ExpectPrints(arena.allocator(), m, "(x as Foo).bar");
 }
 
-test "postfix cast takes one type: a second element is a parse error" {
+test "a / after a cast to a binder divides" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x.(P, alloc); }"));
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := x as $T / 2; }");
+    try std.testing.expect(v.data == .binary_op and v.data.binary_op.op == .div);
+    try std.testing.expect(v.data.binary_op.lhs.data == .cast_expr);
 }
 
-test "optional-chained cast parses: x?.(i64)" {
+test "the cast spellings x.(T) and x?.(T) are parse errors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := x?.(i64); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try std.testing.expect(v.data.postfix_cast.is_optional_chain);
-    try e02ExpectPrints(arena.allocator(), v, "x?.(i64)");
+    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x.(i64); }"));
+    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x?.(i64); }"));
+}
+
+test "a member named as takes ?! after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := s.as?!; }");
+    try std.testing.expect(v.data == .force_unwrap);
+    try std.testing.expect(v.data.force_unwrap.operand.data == .field_access);
 }
 
 test "try binds tighter than ??: try foo() ?? try boo()" {

@@ -14,7 +14,9 @@ pub const Binding = struct {
     name: []const u8,
 };
 
-pub const entries = [_]Binding{};
+pub const entries = [_]Binding{
+    .{ .module = "modules/std/core.sx", .name = "castPanic" },
+};
 
 pub fn find(name: []const u8) ?Binding {
     for (entries) |e| {

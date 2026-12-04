@@ -321,7 +321,7 @@ pub const CoercionResolver = struct {
 
         // Int ↔ payload-less enum. Such an enum IS an integer of its backing
         // type (§Enums), so the conversion is that integer conversion plus a
-        // retype. No range check: like every other `xx`/`.(T)` conversion
+        // retype. No range check: like every other `xx`/`as T` conversion
         // this is well-defined, not value-preserving, and a flags enum makes
         // non-variant bit patterns legal by construction.
         if (src_int and self.l.enumBackingType(dst_ty) != null) return .int_to_enum;
@@ -463,8 +463,8 @@ pub const CoercionResolver = struct {
 
     /// Is `dst_ty` the `@Any` view — the declared contract struct with
     /// a pointer field "data" and a `Type` field "typeId"? Same
-    /// name-AND-shape gate as `isProtocolViewDst`. Consulted only by postfix
-    /// `av.(@Any)` (the view's own pair); `@unbox` is the payload read.
+    /// name-AND-shape gate as `isProtocolViewDst`. Consulted only by
+    /// `av as @Any` (the view's own pair); `@unbox` is the payload read.
     pub fn isAnyViewDst(self: CoercionResolver, dst_ty: TypeId) bool {
         if (dst_ty.isBuiltin()) return false;
         const info = self.l.module.types.get(dst_ty);

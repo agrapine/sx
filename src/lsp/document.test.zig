@@ -690,7 +690,7 @@ test "analyzeDocument: a protocol-typed local owns its method uses" {
     const main_src: [:0]const u8 =
         \\@import "proto_lib.sx";
         \\main :: (b: *Box) {
-        \\    s : Shape = b.(Shape);
+        \\    s : Shape = b as Shape;
         \\    _ = s.area();
         \\}
     ;
@@ -729,7 +729,7 @@ test "analyzeDocument: a re-export alias carries its target type to importers" {
     const main_src: [:0]const u8 =
         \\@import "alias_facade.sx";
         \\main :: (b: *Box) {
-        \\    s : Shape = b.(Shape);
+        \\    s : Shape = b as Shape;
         \\    _ = s.area();
         \\}
     ;
