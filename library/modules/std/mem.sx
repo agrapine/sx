@@ -9,33 +9,33 @@ mem :: scope {
     // The allocated storage is uninitialised.
     create :: ufcs (a: Allocator, $T: Type) -> *T {
         if @sizeOf(T) == 0 { return null; }
-        a.allocBytes(@sizeOf(T)) as *T
+        a.allocBytes(@sizeOf(T), @alignOf(T)) as *T
     }
 
     // The initializer writes into the allocation; a null destination stays unwritten.
     make :: ufcs (a: Allocator, value: $I/@Init($T)) -> *T {
         if @sizeOf(T) == 0 { return null; }
-        p := a.allocBytes(@sizeOf(T)) as *T;
+        p := a.allocBytes(@sizeOf(T), @alignOf(T)) as *T;
         if p != null { value.write(p); }
         p
     }
 
     // `count` uninitialised `T`, owned, from `a`.
     alloc :: ufcs (a: Allocator, $T: Type, count: i64) -> []T {
-        raw := a.allocBytes(count * @sizeOf(T));
+        raw := a.allocBytes(count * @sizeOf(T), @alignOf(T));
         .{ ptr = raw as [*]T, len = count }
     }
 
     // `size` zeroed bytes and the 0 past them, owned, from context.allocator.
     allocStringZ :: (size: i64) -> [:0]u8 {
-        raw := context.allocator.allocBytes(size + 1);
+        raw := context.allocator.allocBytes(size + 1, 1);
         @memset(raw, 0, size + 1);
         .{ ptr = raw as [*]u8, len = size }
     }
 
     // `count` zeroed `T`, owned, from context.allocator.
     allocSlice :: ($T: Type, count: i64) -> []T {
-        raw := context.allocator.allocBytes(count * @sizeOf(T));
+        raw := context.allocator.allocBytes(count * @sizeOf(T), @alignOf(T));
         @memset(raw, 0, count * @sizeOf(T));
         s : []T = ---;
         s.ptr = raw as [*]T;
@@ -73,14 +73,14 @@ mem :: scope {
 
     // A copy of `src`, owned, from `a`.
     clone :: ufcs (a: Allocator, src: []$T) -> []T {
-        raw := a.allocBytes(src.len * @sizeOf(T));
+        raw := a.allocBytes(src.len * @sizeOf(T), @alignOf(T));
         @memcpy(raw, src.ptr, src.len * @sizeOf(T));
         .{ ptr = raw as [*]T, len = src.len }
     }
 
     // A copy of `src` and the 0 past it, owned, from `a`.
     cloneZ :: ufcs (a: Allocator, src: []$T) -> [:0]T {
-        raw := a.allocBytes((src.len + 1) * @sizeOf(T));
+        raw := a.allocBytes((src.len + 1) * @sizeOf(T), @alignOf(T));
         @memcpy(raw, src.ptr, src.len * @sizeOf(T));
         p := raw as [*]T;
         p[src.len] = 0;
@@ -91,7 +91,7 @@ mem :: scope {
     // from `a`, which takes `slice` back. Failure leaves the original slice
     // live and owned by the caller.
     resize :: ufcs (a: Allocator, slice: []$T, newCount: i64) -> ?[]T {
-        raw := a.allocBytes(newCount * @sizeOf(T));
+        raw := a.allocBytes(newCount * @sizeOf(T), @alignOf(T));
         if raw == null { return null; }
         n := if slice.len < newCount then slice.len else newCount;
         @memcpy(raw, slice.ptr, n * @sizeOf(T));
@@ -99,9 +99,11 @@ mem :: scope {
         .{ ptr = raw as [*]T, len = newCount }
     }
 
-    // Failure preserves ptr. Alignment beyond the heap's natural alignment is not supported.
+    // `new` bytes aligned to `align` that open with as many of the `old` bytes
+    // at `ptr` as fit, owned, from `a`, which takes `ptr` back. Failure
+    // preserves ptr.
     realloc :: ufcs (a: Allocator, ptr: *void, old: i64, new: i64, align: i64) -> *void {
-        raw := a.allocBytes(new);
+        raw := a.allocBytes(new, align);
         if raw == null { return null; }
         n := if old < new then old else new;
         @memcpy(raw, ptr, n);
@@ -114,18 +116,30 @@ mem :: scope {
     // a call panics. Safe from any thread, as malloc and free are.
     SystemAllocator :: struct {}
 
+    // malloc aligns a block of n bytes to the largest power of two that is
+    // at most n, up to `MALLOC_ALIGN`.
+    inline if @host.pointerSize == 4 { MALLOC_ALIGN :: 8; } else { MALLOC_ALIGN :: 16; }
+
     impl Allocator for SystemAllocator {
-        // `malloc(0)` may answer null, which reads as out of memory.
-        allocBytes :: (self: *SystemAllocator, size: i64) -> *void {
-            n := if size == 0 then 1 else size;
-            if @comptime.active {
-                if size < 0 { return null; }
-                return @comptime.malloc(n);
-            }
+        // malloc gets at least `align` bytes, never 0: `malloc(0)` may answer
+        // null, which reads as out of memory. A negative size is past
+        // PTRDIFF_MAX as a 64-bit size_t: malloc answers null.
+        allocBytes :: (self: *SystemAllocator, size: i64, align: i64) -> *void {
+            if @comptime.active { return @comptime.malloc(size, align); }
             inline if @host.os == .none or @host.os == .sox {
                 @panic("SystemAllocator: the target has no system allocator");
             } else {
-                return c.malloc(n);
+                inline if @host.os == .windows {
+                    // `_aligned_malloc` ends the process on an `align` that is
+                    // not a power of two.
+                    if size < 0 or align < 1 or (align & (align - 1)) != 0 { return null; }
+                    return c._aligned_malloc((if size == 0 then 1 else size) as usize, align as usize);
+                } else {
+                    // A 32-bit size_t holds the low half of a larger size.
+                    if (size as u64) > (usize.max as u64) { return null; }
+                    if ((align - 1) as u64) < MALLOC_ALIGN { return c.malloc(if (size as u64) < (align as u64) then align else size); }
+                    return systemAlignedAlloc(size, align);
+                }
             }
         }
         deallocBytes :: (self: *SystemAllocator, ptr: *void) {
@@ -136,8 +150,19 @@ mem :: scope {
             inline if @host.os == .none or @host.os == .sox {
                 @panic("SystemAllocator: the target has no system allocator");
             } else {
-                c.free(ptr);
+                inline if @host.os == .windows { c._aligned_free(ptr); } else { c.free(ptr); }
             }
+        }
+    }
+
+    inline if @host.os != .none and @host.os != .sox and @host.os != .windows {
+        // The `SystemAllocator.allocBytes` path for an `align` outside 1 to
+        // `MALLOC_ALIGN`.
+        systemAlignedAlloc :: (size: i64, align: i64) -> *void {
+            if size < 0 or align < 1 or (align as u64) > (usize.max as u64) or (align & (align - 1)) != 0 { return null; }
+            p : *void = null;
+            if c.posix_memalign(*p, align as usize, (if size == 0 then 1 else size) as usize) != 0 { return null; }
+            p
         }
     }
 
@@ -147,29 +172,42 @@ mem :: scope {
     @context.extend allocator: Allocator = kAllocator;
 
     inline if @host.os != .none and @host.os != .sox {
-        // Pages from the kernel through mmap, back through munmap. A block starts
-        // at a page, and the page under it holds the length of its mapping.
-        // Safe from any thread.
+        // Pages from the kernel through mmap, back through munmap. A block
+        // starts at a page, and the page under it holds the start and the
+        // length of its mapping. Safe from any thread.
         PageAllocator :: struct {}
+
+        PageHeader :: struct {
+            base: *void;
+            len: i64;
+        }
 
         impl Allocator for PageAllocator {
             // A block of 0 bytes is a block of 1 byte.
-            allocBytes :: (self: *PageAllocator, size: i64) -> *void {
+            allocBytes :: (self: *PageAllocator, size: i64, align: i64) -> *void {
                 page := c.getpagesize() as i64;
-                if size < 0 or size > i64.max - page * 2 { return null; }
+                if size < 0 or align < 1 or (align & (align - 1)) != 0 { return null; }
+                // A mapping starts at a page: past a page, `align` takes
+                // `align` more bytes to choose the start from.
+                slack := if align > page then align else 0;
+                if size > i64.max - page * 2 - slack { return null; }
                 n := if size == 0 then 1 else size;
-                len := (n + page - 1) / page * page + page;
+                len := (n + page - 1) / page * page + page + slack;
+                // A 32-bit size_t holds the low half of a larger length.
+                if (len as u64) > (usize.max as u64) { return null; }
                 p := c.mmap(null, len, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
                 if @reinterpret(usize, p) == c.MAP_FAILED { return null; }
-                (p as *i64).* = len;
-                b : [*]u8 = p as [*]u8;
-                *b[page]
+                at := alignUp(@reinterpret(usize, p) + (page as usize), align as usize);
+                header := @reinterpret(*PageHeader, at - (page as usize));
+                header.base = p;
+                header.len = len;
+                @reinterpret(*void, at)
             }
             deallocBytes :: (self: *PageAllocator, ptr: *void) {
                 if ptr == null { return; }
                 page := c.getpagesize() as usize;
-                base : *void = @reinterpret(*void, @reinterpret(usize, ptr) - page);
-                c.munmap(base, (base as *i64).*);
+                header := @reinterpret(*PageHeader, @reinterpret(usize, ptr) - page);
+                c.munmap(header.base, header.len);
             }
         }
 
@@ -178,14 +216,18 @@ mem :: scope {
 
     ArenaChunk :: struct {
         next: ?*ArenaChunk;
-        // The bytes of the chunk, this header included. Fixed at creation.
+        // The bytes of the chunk, this header included, as the parent gave
+        // them.
+        allocCap: i64;
+        // The bytes from the start of the chunk that `bumpShared` gives:
+        // `allocCap`, or fewer where a `LocalArena` took the end of the chunk
+        // before it became shared.
         cap: i64;
         // The bytes past the header that allocations reserved. It grows past
         // the room of the chunk once the chunk is full: each thread that tries
-        // the full chunk adds its size and then moves on.
+        // the full chunk adds its size and then moves on. The header is 32
+        // bytes, so an allocation at a multiple of 16 is 16-byte aligned.
         endIndex: atomic.Atomic(i64);
-        // Makes the header 32 bytes, so each allocation is 16-byte aligned.
-        pad: i64 = 0;
 
         bytes :: (chunk: *ArenaChunk, at: i64) -> *void {
             buf : [*]u8 = @reinterpret([*]u8, chunk);
@@ -197,8 +239,8 @@ mem :: scope {
         }
     }
 
-    // The largest allocation of an arena: past it, the size of a chunk
-    // overflows.
+    // The largest allocation of an arena, and its largest `align`: past them,
+    // the size of a chunk overflows.
     inline if @host.arch == .wasm32 { ARENA_MAX :: 1 << 30; } else { ARENA_MAX :: 1 << 60; }
 
     // `size` in 0..ARENA_MAX.
@@ -208,22 +250,32 @@ mem :: scope {
         return size;
     }
 
-    // The size of a chunk for `size` bytes: `firstSize` for the first chunk
-    // where it holds them, else one and a half times the last chunk and
-    // `size`.
-    // Each of the three is at most `ARENA_MAX`, so the size does not
-    // overflow.
+    // The size of a chunk for `size` bytes, a multiple of 16: `firstSize` for
+    // the first chunk where it holds them, else one and a half times the last
+    // chunk and `size`.
+    // `prevCap` and `firstSize` are at most `ARENA_MAX`, and `size` at most
+    // twice `ARENA_MAX`, so the size does not overflow.
     chunkLen :: (prevCap: i64, firstSize: i64, size: i64) -> i64 {
         if prevCap == 0 and size <= firstSize { return @sizeOf(ArenaChunk) + firstSize; }
         len := clampSize(prevCap) + @sizeOf(ArenaChunk) + size;
-        return len + len / 2;
+        return alignUp(len + len / 2, 16);
+    }
+
+    // The bytes an allocation of an arena takes from a chunk whose free room
+    // starts and ends at a multiple of 16: an `align` past 16 takes the
+    // bytes to choose the start from.
+    arenaNeed :: (size: i64, align: i64) -> i64 {
+        need := alignUp(size, 16);
+        if align > 16 { need += align - 16; }
+        need
     }
 
     // `allocBytes` is safe from any thread when the parent allocator is safe:
     // the chunk list is lock-free, and an allocation costs one atomic add.
-    // Each allocation is 16-byte aligned. The first chunk holds `size` bytes
-    // and is made at the first allocation. `reset`, `deinit`, `capacity` and
-    // `used` are not thread-safe.
+    // An allocation takes a multiple of 16 bytes at a multiple of 16, and
+    // one with an `align` past 16 takes `align - 16` bytes more. The first
+    // chunk holds `size` bytes and is made at the first allocation. `reset`,
+    // `deinit`, `capacity` and `used` are not thread-safe.
     Arena :: struct {
         // The newest chunk. Its `next` chain holds the older chunks.
         head: atomic.Atomic(?*ArenaChunk);
@@ -239,7 +291,7 @@ mem :: scope {
             total : i64 = 0;
             it := a.head.load(.relaxed);
             while chunk := it {
-                total += chunk.cap;
+                total += chunk.allocCap;
                 it = chunk.next;
             }
             total
@@ -268,6 +320,7 @@ mem :: scope {
                     a.parent.deallocBytes(chunk);
                 }
                 first.next = null;
+                first.cap = first.allocCap;
                 first.endIndex.store(0, .relaxed);
             }
         }
@@ -282,23 +335,27 @@ mem :: scope {
         }
     }
 
-    // A chunk from `parent` with room for `size` bytes past its header, its
+    // A chunk from `parent` with room for `need` bytes past its header, its
     // `endIndex` and `next` unset. Null when the parent has no memory.
-    newChunk :: (parent: Allocator, firstSize: i64, prevCap: i64, size: i64) -> ?*ArenaChunk {
-        len := chunkLen(prevCap, firstSize, size);
-        raw := parent.allocBytes(len);
+    newChunk :: (parent: Allocator, firstSize: i64, prevCap: i64, need: i64) -> ?*ArenaChunk {
+        len := chunkLen(prevCap, firstSize, need);
+        raw := parent.allocBytes(len, 16);
         if raw == null { return null; }
         chunk := raw as *ArenaChunk;
+        chunk.allocCap = len;
         chunk.cap = len;
-        chunk.pad = 0;
         chunk
+    }
+
+    alignPtr :: (p: *void, align: i64) -> *void {
+        @reinterpret(*void, alignUp(@reinterpret(usize, p), align as usize))
     }
 
     // The allocation of an arena that several threads use: one atomic add,
     // and a compare-and-swap of `head` for a new chunk.
-    bumpShared :: (head: *atomic.Atomic(?*ArenaChunk), parent: Allocator, firstSize: i64, size: i64) -> *void {
-        if size < 0 or size > ARENA_MAX { return null; }
-        aligned := alignUp(size, 16);
+    bumpShared :: (head: *atomic.Atomic(?*ArenaChunk), parent: Allocator, firstSize: i64, size: i64, align: i64) -> *void {
+        if size < 0 or size > ARENA_MAX or align > ARENA_MAX { return null; }
+        aligned := arenaNeed(size, align);
         first := head.load(.acquire);
         spare : ?*ArenaChunk = null;
         while true {
@@ -311,10 +368,11 @@ mem :: scope {
                     at := chunk.endIndex.fetchAdd(aligned, .relaxed);
                     if at >= 0 and at <= room - aligned {
                         if s := spare { parent.deallocBytes(s); }
+                        if align > 16 { return alignPtr(chunk.bytes(at), align); }
                         return chunk.bytes(at);
                     }
                 }
-                prevCap = chunk.cap;
+                prevCap = chunk.allocCap;
             }
             if s := spare {
                 if s.room() < aligned {
@@ -329,6 +387,7 @@ mem :: scope {
             if won := head.compareExchange(first, fresh, .release, .acquire) {
                 first = won;
             } else {
+                if align > 16 { return alignPtr(fresh.bytes(0), align); }
                 return fresh.bytes(0);
             }
         }
@@ -337,19 +396,27 @@ mem :: scope {
     }
 
     impl Allocator for Arena {
-        allocBytes :: (self: *Arena, size: i64) -> *void {
-            bumpShared(*self.head, self.parent, self.firstSize, size)
+        allocBytes :: (self: *Arena, size: i64, align: i64) -> *void {
+            bumpShared(*self.head, self.parent, self.firstSize, size, align)
         }
         deallocBytes :: (self: *Arena, ptr: *void) {}
     }
 
-    // An arena for one thread at a time: an allocation is a bump of an index,
-    // with no atomic operation. Each allocation is 16-byte aligned. The first
-    // chunk holds `size` bytes and is made at the first allocation. Once
-    // `shared` is 1, an allocation is that of `Arena`, safe from any
-    // thread. An `Io` sets it before it gives the context to a task that can
-    // run on another thread (`shareContextArena`).
+    // The free room of a `LocalArena` that has no chunk: empty, at an
+    // address, so that an allocation of 0 bytes gives a pointer.
+    localArenaNoRoom : u64 = 0;
+
+    // An arena for one thread at a time: an allocation moves `cur` down
+    // toward `base` and rounds it down to `align`, with no atomic operation.
+    // The first chunk holds `size` bytes and is made at the first
+    // allocation. Once `shared` is 1, an allocation is that of `Arena`, safe
+    // from any thread. An `Io` sets it before it gives the context to a task
+    // that can run on another thread (`shareContextArena`).
     LocalArena :: struct {
+        // The free room of the newest chunk is `base` up to `cur`, while
+        // `shared` is 0.
+        cur: usize;
+        base: usize;
         head: atomic.Atomic(?*ArenaChunk) = .{ value = null };
         parent: Allocator;
         firstSize: i64 = 0;
@@ -357,7 +424,8 @@ mem :: scope {
         shared: atomic.Atomic(u8) = .{ value = 0 };
 
         init :: (size: i64, parent: Allocator = context.allocator) -> LocalArena {
-            LocalArena{ parent = parent, firstSize = alignUp(clampSize(size), 16) }
+            none := @reinterpret(usize, *localArenaNoRoom);
+            LocalArena{ cur = none, base = none, parent = parent, firstSize = alignUp(clampSize(size), 16) }
         }
 
         // Keeps the newest chunk and frees the others. The arena is for one
@@ -371,7 +439,10 @@ mem :: scope {
                     a.parent.deallocBytes(chunk);
                 }
                 first.next = null;
+                first.cap = first.allocCap;
                 first.endIndex.store(0, .relaxed);
+                a.base = @reinterpret(usize, first.bytes(0));
+                a.cur = @reinterpret(usize, first) + (first.allocCap as usize);
             }
         }
 
@@ -382,18 +453,24 @@ mem :: scope {
                 a.parent.deallocBytes(chunk);
             }
             a.head.value = null;
+            a.cur = @reinterpret(usize, *localArenaNoRoom);
+            a.base = a.cur;
         }
     }
 
     // Sets `shared` of each LocalArena on the chain of parents of
     // `context.allocator`. Runs before the context goes to another thread:
     // an `Arena` on the chain takes a new chunk from its parent on any
-    // thread.
+    // thread. A LocalArena that becomes shared gives its free room to
+    // `bumpShared`: the room of its newest chunk ends at `cur`.
     shareContextArena :: () {
         it := context.allocator;
         while true {
             if a := it as? *LocalArena {
-                a.shared.store(1, .release);
+                if a.shared.load(.relaxed) == 0 {
+                    if chunk := a.head.value { chunk.cap = (a.cur - @reinterpret(usize, chunk)) as i64; }
+                    a.shared.store(1, .release);
+                }
                 it = a.parent;
             } else if a := it as? *Arena {
                 it = a.parent;
@@ -403,36 +480,43 @@ mem :: scope {
         }
     }
 
+    // The path of `LocalArena.allocBytes` where the free room is too small:
+    // a new chunk from the parent becomes the free room. Where the parent
+    // has no memory, the free room stays.
+    growLocalArena :: (self: *LocalArena, size: i64, align: i64) -> *void {
+        if size < 0 or size > ARENA_MAX or align < 1 or align > ARENA_MAX { return null; }
+        prevCap : i64 = 0;
+        if chunk := self.head.value { prevCap = chunk.allocCap; }
+        len := chunkLen(prevCap, self.firstSize, arenaNeed(size, align));
+        raw := self.parent.allocBytes(len, 16);
+        if raw == null { return null; }
+        fresh := raw as *ArenaChunk;
+        fresh.allocCap = len;
+        fresh.cap = len;
+        fresh.endIndex = .{ value = 0 };
+        fresh.next = self.head.value;
+        self.head.value = fresh;
+        self.base = @reinterpret(usize, fresh.bytes(0));
+        self.cur = (@reinterpret(usize, fresh) + (len as usize) - (size as usize)) & (0 - (align as usize));
+        @reinterpret(*void, self.cur)
+    }
+
     impl Allocator for LocalArena {
-        allocBytes :: (self: *LocalArena, size: i64) -> *void {
-            if self.shared.load(.relaxed) != 0 { return bumpShared(*self.head, self.parent, self.firstSize, size); }
-            if size < 0 or size > ARENA_MAX { return null; }
+        allocBytes :: (self: *LocalArena, size: i64, align: i64) -> *void {
+            if self.shared.load(.relaxed) != 0 { return bumpShared(*self.head, self.parent, self.firstSize, size, align); }
             self.guard.enter("two threads are inside one LocalArena");
-            aligned := alignUp(size, 16);
-            prevCap : i64 = 0;
-            if chunk := self.head.value {
-                at := chunk.endIndex.value;
-                if at + aligned <= chunk.room() {
-                    chunk.endIndex.value = at + aligned;
+            // A negative size reads as a size past the free room.
+            if (size as u64) <= ((self.cur - self.base) as u64) {
+                next := (self.cur - (size as usize)) & (0 - (align as usize));
+                if next >= self.base {
+                    self.cur = next;
                     self.guard.leave();
-                    return chunk.bytes(at);
+                    return @reinterpret(*void, next);
                 }
-                prevCap = chunk.cap;
             }
-            len := chunkLen(prevCap, self.firstSize, aligned);
-            raw := self.parent.allocBytes(len);
-            if raw == null {
-                self.guard.leave();
-                return null;
-            }
-            fresh := raw as *ArenaChunk;
-            fresh.cap = len;
-            fresh.pad = 0;
-            fresh.endIndex = .{ value = aligned };
-            fresh.next = self.head.value;
-            self.head.value = fresh;
+            p := growLocalArena(self, size, align);
             self.guard.leave();
-            fresh.bytes(0)
+            p
         }
         deallocBytes :: (self: *LocalArena, ptr: *void) {}
     }
@@ -470,14 +554,16 @@ mem :: scope {
     }
 
     impl Allocator for BufAlloc {
-        allocBytes :: (self: *BufAlloc, size: i64) -> *void {
+        allocBytes :: (self: *BufAlloc, size: i64, align: i64) -> *void {
             if size < 0 or size > self.len { return null; }
             self.guard.enter("two threads are inside one BufAlloc");
-            aligned := alignUp(size, 8);
+            start := @reinterpret(usize, self.buf);
+            // An `at` that wraps past the address space is past the buffer.
+            at := alignUp(start + (self.pos as usize), align as usize) - start;
             ptr : *void = null;
-            if aligned <= self.len - self.pos {
-                ptr = *self.buf[self.pos];
-                self.pos = self.pos + aligned;
+            if at <= ((self.len - size) as usize) {
+                ptr = @reinterpret(*void, start + at);
+                self.pos = (at as i64) + size;
             }
             self.guard.leave();
             ptr
@@ -518,8 +604,9 @@ mem :: scope {
     }
 
     impl Allocator for TrackingAllocator {
-        allocBytes :: (self: *TrackingAllocator, size: i64) -> *void {
-            ptr := self.parent.allocBytes(size);
+        allocBytes :: (self: *TrackingAllocator, size: i64, align: i64) -> *void {
+            if align < 1 or (align & (align - 1)) != 0 { return null; }
+            ptr := self.parent.allocBytes(size, align);
             if ptr != null {
                 self.allocCount.fetchAdd(1, .relaxed);
                 self.totalAllocBytes.fetchAdd(size, .relaxed);

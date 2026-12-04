@@ -1068,7 +1068,7 @@ Hasher    :: interface {
     sum :: (self: *Self) -> u64;
 }
 Allocator :: interface {
-    allocBytes   :: (self: *Self, size: i64) -> *void;
+    allocBytes   :: (self: *Self, size: i64, align: i64) -> *void;
     deallocBytes :: (self: *Self, ptr: *void);
 }
 View      :: interface {
@@ -6067,8 +6067,9 @@ error: 'intern' runs only at compile time — it cannot be called from the
   - Linear algebra: `math.Vec2`, `math.Vec3`, `math.Vec4`, `math.Quat`, `math.Mat4` (with `at`/`set`/`row`/`col`/`fromRows`/`fromCols`/`transpose`/`toRowMajor`/`fromRowMajor`, SIMD `mul`, `lookAt`), and `math.ClipSpace` (`OPENGL`, `ZERO_TO_ONE`, `REVERSE_Z`, `VULKAN`) passed to `Mat4.ortho` and `Mat4.perspective`.
 
 ### Memory
-- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`. Sx code copies, fills and compares bytes with `@memcpy`, `@memmove`, `@memset` and `@memcmp`.
+- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`, and `c.posix_memalign` (`c._aligned_malloc` and `c._aligned_free` on Windows). Sx code copies, fills and compares bytes with `@memcpy`, `@memmove`, `@memset` and `@memcmp`.
 - `modules/std/mem.sx` (`mem :: scope`) provides allocators (`SystemAllocator` and its global `kAllocator`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
+- `Allocator.allocBytes(size, align)` gives `size` bytes at a multiple of `align`. The caller gives a positive power of two as `align` (`@alignOf(T)` for storage of `T`), and an allocator's fast path does not check it. Null answers a negative size or out of memory. `deallocBytes(ptr)` takes the pointer alone. `create`, `make`, `alloc`, `allocSlice`, `clone`, `cloneZ` and `resize` give `@alignOf(T)`, and `realloc` gives its `align`.
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
@@ -6264,9 +6265,11 @@ Each member is one name with its dots (`@comptime.fs.open` is one intrinsic):
   `if @comptime.active { … }` is not compiled into the binary, and a function
   that only such an arm calls is not in the runtime call graph, so the arm can
   call a compile-time-only intrinsic.
-- `@comptime.malloc(size: i64) -> *void` and `@comptime.free(ptr: *void)`
-  give and take back memory of the evaluator, declared by
-  `modules/std/core.sx`. A block lives until the evaluation ends.
+- `@comptime.malloc(size: i64, align: i64) -> *void` and
+  `@comptime.free(ptr: *void)` give and take back memory of the evaluator,
+  declared by `modules/std/core.sx`. A block lives until the evaluation ends.
+  `malloc` gives a block at a multiple of `align`, and null for a negative
+  size or an `align` that is not a positive power of two.
   `mem.SystemAllocator` calls them in its `if @comptime.active` arm, so a
   `@run` allocates on every target, `.none` and `.sox` included.
 - `@comptime.fs.open`, `close`, `read`, `write`, `seek`, `setLength`,

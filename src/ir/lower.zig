@@ -5991,7 +5991,6 @@ pub const Lowering = struct {
     pub const fillConformanceTables = lower_protocol.fillConformanceTables;
 
     pub const protocolTypeIdWord = lower_protocol.protocolTypeIdWord;
-    pub const allocViaAllocatorValue = lower_protocol.allocViaAllocatorValue;
     pub const firstUnimplementedMethod = lower_protocol.firstUnimplementedMethod;
     pub const conformanceAnswer = lower_protocol.conformanceAnswer;
     pub const defaultConstraint = lower_protocol.defaultConstraint;

@@ -2930,9 +2930,12 @@ pub const Vm = struct {
         const table = try self.requireTable();
         if (try self.callComptimeFs(table, intr, args, frame, result_ty)) |r| return r;
         if (intr == .@"@comptime.malloc") {
-            const size = try self.argLen(args, frame, 0);
-            if (size > max_builtin_alloc) return self.failMsg("comptime malloc: size exceeds the VM cap");
-            return self.machine.allocBytes(size, 16);
+            const size: i64 = @bitCast(frame.get(args[0].index()));
+            const alignment: i64 = @bitCast(frame.get(args[1].index()));
+            if (size < 0 or alignment < 1 or !std.math.isPowerOfTwo(alignment)) return null_addr;
+            if (@as(usize, @intCast(size)) > max_builtin_alloc or @as(usize, @intCast(alignment)) > max_builtin_alloc)
+                return self.failMsg("comptime malloc: size exceeds the VM cap");
+            return self.machine.allocBytes(@intCast(size), @intCast(alignment));
         }
         // A block lives until the evaluation ends.
         if (intr == .@"@comptime.free") return @as(Reg, 0);
