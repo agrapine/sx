@@ -215,14 +215,20 @@ pub const TargetConfig = struct {
     };
 
     /// True when LLVM compiles the target with `code_model`. LLVM stops the
-    /// process on the others: AArch64 has no kernel model and has the tiny
-    /// model on ELF alone, and x86-64 has no tiny model.
+    /// process on a model that the target does not have: AArch64 has no kernel
+    /// model and has the tiny model on ELF alone, and x86-64 has no tiny model.
+    /// On AArch64 ELF, LLVM gives the code of the small model for the large
+    /// model with PIC.
     pub fn takesCodeModel(self: TargetConfig) bool {
-        if (self.isAarch64()) return switch (self.code_model) {
-            .kernel => false,
-            .tiny => !self.isMacOS() and !self.isIOS() and !self.isWindows(),
-            else => true,
-        };
+        if (self.isAarch64()) {
+            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows();
+            return switch (self.code_model) {
+                .kernel => false,
+                .tiny => elf,
+                .large => !elf or self.reloc_model == .static,
+                else => true,
+            };
+        }
         if (self.isX86_64()) return self.code_model != .tiny;
         return true;
     }

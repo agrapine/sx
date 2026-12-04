@@ -522,7 +522,13 @@ pub fn codegenFlag(target_config: *sx.target.TargetConfig, allocator: std.mem.Al
 pub fn checkCodeModel(target_config: sx.target.TargetConfig) !void {
     if (target_config.takesCodeModel()) return;
     const triple = if (target_config.triple) |t| std.mem.span(t) else sx.target.defaultTargetTriple();
-    std.debug.print("error: --code-model {s} is not a code model of the target '{s}'\n", .{ @tagName(target_config.code_model), triple });
+    var static = target_config;
+    static.reloc_model = .static;
+    if (static.takesCodeModel()) {
+        std.debug.print("error: --code-model {s} on the target '{s}' takes --reloc-model static\n", .{ @tagName(target_config.code_model), triple });
+    } else {
+        std.debug.print("error: --code-model {s} is not a code model of the target '{s}'\n", .{ @tagName(target_config.code_model), triple });
+    }
     return error.CompileError;
 }
 
@@ -933,13 +939,14 @@ pub fn emitAndLinkCompilation(
     }
 
     // `--linker-script` and `--entry` fill the `@BuildOptions` fields that
-    // `@run` left null, and the link takes the fields.
+    // `@run` left null. The link takes the fields, else the flags when the
+    // program has no `@BuildOptions`.
     if (comp.ir_module) |mod| {
         try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "linkerScript", target_config.linker_script);
         try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "entry", target_config.entry);
     }
-    merged_config.linker_script = comp.getBuildOptionalString("linkerScript");
-    merged_config.entry = comp.getBuildOptionalString("entry");
+    merged_config.linker_script = comp.getBuildOptionalString("linkerScript") orelse target_config.linker_script;
+    merged_config.entry = comp.getBuildOptionalString("entry") orelse target_config.entry;
 
     // Ensure output directory exists
     if (std.mem.lastIndexOfScalar(u8, final_output, '/')) |sep| {

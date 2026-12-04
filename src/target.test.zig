@@ -233,6 +233,12 @@ test "takesCodeModel: AArch64 has no kernel model and has the tiny model on ELF 
     try std.testing.expect(!(TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
 }
 
+test "takesCodeModel: AArch64 ELF takes the large model with a static relocation model alone" {
+    try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .large }).takesCodeModel());
+    try std.testing.expect((TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .large, .reloc_model = .static }).takesCodeModel());
+    try std.testing.expect((TargetConfig{ .triple = "aarch64-apple-darwin", .code_model = .large }).takesCodeModel());
+}
+
 test "parseCodegenFlag reads the codegen flags and their values, and refuses an unknown model" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
