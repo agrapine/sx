@@ -665,10 +665,15 @@ private Conn :: struct {
     bits: ConnBits = .outOwned;
     // The read buffer, rented from the pool of the shard at the first read
     // of a request and given back where the connection waits for its next
-    // request. It grows toward config.readBufCap.
+    // request. It grows toward config.readBufCap. `readBuf` is a cursor
+    // `readHead` bytes into the memory of the buffer (`readMem`): the
+    // requests of a pipelined burst that the reactor served are behind it,
+    // and `readCompact` moves the bytes after them to the front once, at the
+    // end of the burst. `readLen` and `readCap` count from the cursor.
     readBuf: [*]u8 = null;
     readLen: u32 = 0;
     readCap: u32 = 0;
+    readHead: u32 = 0;
     // The parse progress of the request at the front of `readBuf`, reset
     // when that request is consumed or the bytes are discarded (see
     // resetParse). `hdrEnd`: the index of the \r\n\r\n terminator, once
@@ -742,6 +747,32 @@ private Conn :: struct {
     h2Conn :: (self: *Conn) -> ?*H2ServerConn {
         if x := self.ext { return x.h2; }
         null
+    }
+
+    // The memory of the read buffer, and its size.
+    readMem :: (self: *Conn) -> [*]u8 {
+        if self.readBuf == null { return null; }
+        *self.readBuf[0 - (self.readHead as i64)]
+    }
+    readMemCap :: (self: *Conn) -> u32 { self.readCap + self.readHead }
+
+    // The `n` bytes at the cursor are consumed: the cursor moves past them.
+    readTake :: (self: *Conn, n: i64) {
+        self.readBuf = *self.readBuf[n];
+        self.readCap -= n as u32;
+        self.readHead += n as u32;
+        self.readLen -= n as u32;
+    }
+
+    // The cursor goes back to the start of the memory of the read buffer,
+    // with the `readLen` bytes after it.
+    readCompact :: (self: *Conn) {
+        if self.readHead == 0 { return; }
+        base := self.readMem();
+        if self.readLen > 0 { @memmove(base, self.readBuf, self.readLen); }
+        self.readBuf = base;
+        self.readCap += self.readHead;
+        self.readHead = 0;
     }
 
     // forget the incremental parse progress. Call whenever the
@@ -2649,6 +2680,7 @@ WorkerServer :: struct {
                     vb := c.ringBid?!;
                     c.readBuf = null;
                     c.readCap = 0;
+                    c.readHead = 0;
                     c.ringBid = null;
                     c.off(.ringView);
                     br.recycle(vb as u16);
@@ -3781,10 +3813,11 @@ WorkerServer :: struct {
                 }
             }
             if c.readBuf != null {
-                if ringHeldIn { self.ringAlloc?!.deallocBytes(c.readBuf); }
-                else { oa.deallocBytes(c.readBuf); }
+                if ringHeldIn { self.ringAlloc?!.deallocBytes(c.readMem()); }
+                else { oa.deallocBytes(c.readMem()); }
                 c.readBuf = null;
                 c.readCap = 0;
+                c.readHead = 0;
             }
             c.off(.ringHeld);
             if c.wbuf != null {   // the persistent write buffer
@@ -4446,13 +4479,14 @@ WorkerServer :: struct {
         if conn.inlineFiber != null and conn.readBuf != null {
             x := self.ensureExt(conn) ?? { return false; };
             if x.heldReadBuf == null {
-                x.heldReadBuf = conn.readBuf;
+                x.heldReadBuf = conn.readMem();
                 held = true;
             }
         }
-        if !held { self.putReadBuf(conn.readBuf, conn.readCap); }
+        if !held { self.putReadBuf(conn.readMem(), conn.readMemCap()); }
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
         return true;
     }
 
@@ -4471,6 +4505,7 @@ WorkerServer :: struct {
             conn.readBuf = nb;
         }
         conn.readCap = self.readPoolSize as u32;
+        conn.readHead = 0;
         return true;
     }
 
@@ -4479,10 +4514,11 @@ WorkerServer :: struct {
     // the slot for its next request. A ring buffer (`ringView`) is smaller
     // than the pool size: the end of `connRecv` gives it back.
     idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readCap as i64 != self.readPoolSize { return; }
-        self.putReadBuf(conn.readBuf, conn.readCap);
+        if conn.readMemCap() as i64 != self.readPoolSize { return; }
+        self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
     }
 
     giveReadBuf :: (self: *WorkerServer, conn: *Conn) {
@@ -4490,9 +4526,10 @@ WorkerServer :: struct {
             self.ringRelease(conn, false);
             return;
         }
-        self.putReadBuf(conn.readBuf, conn.readCap);
+        self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
     }
 
     // Puts the read buffer `b` of `cap` bytes on the pool, or gives it to
@@ -4535,7 +4572,7 @@ WorkerServer :: struct {
     // back to the pool, and a buffer that a receive grew past `readBufCap`
     // goes to the allocator. A buffer between the two stays with the slot.
     closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if !conn.has(.ringView) and conn.readCap as i64 != self.readPoolSize and conn.readCap as i64 <= self.srv.cfg.readBufCap { return; }
+        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap { return; }
         self.giveReadBuf(conn);
     }
 
@@ -4555,6 +4592,7 @@ WorkerServer :: struct {
                 @memcpy(conn.readBuf, src, conn.readLen);
             } else {
                 conn.readCap = 0;
+                conn.readHead = 0;
             }
             br := evm.evented.workerBufRing(self.core?!, 0, 0)?!;
             br.recycle((conn.ringBid?!) as u16);
@@ -4939,6 +4977,9 @@ WorkerServer :: struct {
         while c.gen == gen and c.state == CONN_READING {
             if !self.tryServeOne(slot) { break; }
         }
+        // A handler that parked, a `FiberJob` and a ring buffer that a
+        // handler holds view the bytes at the cursor.
+        if c.gen == gen and c.readHead > 0 and c.inlineFiber == null and !c.has(.fiberOn) and !c.has(.ringHeld) { c.readCompact(); }
         if c.gen == gen and c.state == CONN_READING and c.outSent < c.outLen { self.writeMore(slot, false); }
     }
 
@@ -5362,9 +5403,10 @@ WorkerServer :: struct {
                     }
                 }
                 if conn.has(.ringHeld) and !live {
-                    self.ringGive(conn.readBuf);
+                    self.ringGive(conn.readMem());
                     conn.readBuf = null;
                     conn.readCap = 0;
+                    conn.readHead = 0;
                     conn.readLen = 0;
                     conn.off(.ringHeld);
                 }
@@ -5389,16 +5431,26 @@ WorkerServer :: struct {
         rest := conn.readLen - consumed;
         if conn.has(.vecOut) and conn.ext?!.vecPin {
             rest = self.pinReadBuf(conn, consumed, rest);
-        } else if consumed > 0 and rest > 0 {
-            @memmove(conn.readBuf, *conn.readBuf[consumed], rest);
+            conn.readLen = rest as u32;
+        } else if rest == 0 {
+            conn.readLen = 0;
+            conn.readCompact();
+        } else if !detached and !streamed {
+            // The reactor serves the next request of the burst at the
+            // cursor: `serveBuffered` compacts once after the burst.
+            conn.readTake(consumed);
+        } else {
+            if consumed > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
+            conn.readLen = rest as u32;
         }
-        conn.readLen = rest as u32;
         conn.resetParse();
         if detached or streamed {
             if conn.has(.ringHeld) {
                 ring := conn.readBuf;
+                ringMem := conn.readMem();
                 conn.readBuf = null;
                 conn.readCap = 0;
+                conn.readHead = 0;
                 if rest > 0 {
                     if self.rentReadBuf(conn) {
                         @memcpy(conn.readBuf, ring, rest);
@@ -5407,7 +5459,7 @@ WorkerServer :: struct {
                         conn.on(.closeAfter);
                     }
                 }
-                self.ringGive(ring);
+                self.ringGive(ringMem);
                 conn.off(.ringHeld);
             }
             conn.state = CONN_READING;
@@ -5739,22 +5791,23 @@ WorkerServer :: struct {
     // and the response is the last one.
     pinReadBuf :: (self: *WorkerServer, conn: *Conn, consumed: i64, rest: i64) -> i64 {
         x := conn.ext?!;
-        pinned := conn.readBuf;
-        cap := conn.readCap;
-        x.vecReadBuf = pinned;
+        from : [*]u8 = *conn.readBuf[consumed];
+        cap := conn.readMemCap();
+        x.vecReadBuf = conn.readMem();
         x.vecReadCap = cap;
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
         if rest <= 0 { return 0; }
         if rest <= self.readPoolSize {
             if self.rentReadBuf(conn) {
-                @memcpy(conn.readBuf, *pinned[consumed], rest);
+                @memcpy(conn.readBuf, from, rest);
                 return rest;
             }
         } else {
             nb := self.srv.ownAlloc.allocBytes(cap, @alignOf(PoolBuf)) as [*]u8;
             if nb != null {
-                @memcpy(nb, *pinned[consumed], rest);
+                @memcpy(nb, from, rest);
                 conn.readBuf = nb;
                 conn.readCap = cap;
                 return rest;
