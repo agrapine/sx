@@ -3039,6 +3039,11 @@ pub fn constHasStorage(cd: *const ast.ConstDecl) bool {
     return cd.is_export or cd.storage.section != null or cd.storage.alignment != null;
 }
 
+fn refuseStorageValue(self: *Lowering, cd: *const ast.ConstDecl) void {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, cd.value.span, "constant '{s}' declares storage, so its value must be a compile-time constant", .{cd.name});
+}
+
 /// Register a typed scalar `::` constant that declares storage
 /// (`MAGIC : u32 @export("magic") : 0x5358;`) as an immutable global. Reads
 /// load it; folds read the module constant.
@@ -3048,8 +3053,7 @@ fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
     if (ci.ty == .unresolved) return;
     const errors_before = errorCount(self);
     const init_val = self.constExprValue(cd.value, ci.ty) orelse {
-        if (errorCount(self) == errors_before) if (self.diagnostics) |d|
-            d.addFmt(.err, cd.value.span, "constant '{s}' declares storage, so its value must be a compile-time constant", .{cd.name});
+        if (errorCount(self) == errors_before) refuseStorageValue(self, cd);
         return;
     };
     const gid = self.module.addGlobal(.{
@@ -3156,10 +3160,16 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
     if (cd.value.data != .struct_literal) return;
     const src = self.current_source_file orelse self.main_file orelse return;
     const ci = self.sourceModuleConst(src, cd.name) orelse return;
-    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") return;
+    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const errors_before = errorCount(self);
     const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, ci.declared_type != null);
-    if (init_val == null and errorCount(self) == errors_before) return;
+    if (init_val == null and errorCount(self) == errors_before) {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const name_id = self.module.types.internString(cd.name);
     const gid = self.module.addGlobal(.{
         .name = name_id,
