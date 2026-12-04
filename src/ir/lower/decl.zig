@@ -2968,21 +2968,67 @@ pub const SectionClaim = struct {
     owner: []const u8,
 };
 
+/// What a symbol names: a function's code or a global's data.
+pub const SymbolKind = enum {
+    code,
+    data,
+
+    fn noun(kind: SymbolKind) []const u8 {
+        return switch (kind) {
+            .code => "function",
+            .data => "global",
+        };
+    }
+};
+
 /// The declaration that exports a symbol.
 pub const ExportClaim = struct {
     decl: *const anyopaque,
     owner: []const u8,
+    kind: SymbolKind,
 };
 
+/// The first `@extern` that imports a symbol.
+pub const ImportClaim = struct {
+    owner: []const u8,
+    kind: SymbolKind,
+};
+
+/// Whether an import of `imported` can name the symbol that an export of
+/// `exported` defines: only a function and an `@extern` function, which
+/// `dedupeExternSymbol` binds to it or refuses for its signature.
+fn importNamesExport(imported: SymbolKind, exported: SymbolKind) bool {
+    return imported == .code and exported == .code;
+}
+
 /// Claim the exported `symbol` for `decl`: a diagnostic at `span` when
-/// another declaration exports it.
-fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, span: ast.Span) void {
+/// another declaration exports it, or when an `@extern` imports it.
+fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
     const entry = self.export_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
-    if (!entry.found_existing) {
-        entry.value_ptr.* = .{ .decl = decl, .owner = owner };
-    } else if (entry.value_ptr.decl != decl) {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', which '{s}' exports", .{ owner, symbol, entry.value_ptr.owner });
+    if (entry.found_existing) {
+        if (entry.value_ptr.decl != decl) {
+            if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', which '{s}' exports", .{ owner, symbol, entry.value_ptr.owner });
+        }
+        return;
     }
+    entry.value_ptr.* = .{ .decl = decl, .owner = owner, .kind = kind };
+    const imported = self.import_claims.get(symbol) orelse return;
+    if (importNamesExport(imported.kind, kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the {s} '{s}' exports the symbol '{s}', which the '@extern' {s} '{s}' imports", .{
+        kind.noun(), owner, symbol, imported.kind.noun(), imported.owner,
+    });
+}
+
+/// Claim the `symbol` that the `@extern` `owner` imports: a diagnostic at
+/// `span` when the program exports it.
+fn claimImport(self: *Lowering, symbol: []const u8, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
+    const entry = self.import_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (!entry.found_existing) entry.value_ptr.* = .{ .owner = owner, .kind = kind };
+    const exported = self.export_claims.get(symbol) orelse return;
+    if (importNamesExport(kind, exported.kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the '@extern' {s} '{s}' imports the symbol '{s}', which the {s} '{s}' exports", .{
+        kind.noun(), owner, symbol, exported.kind.noun(), exported.owner,
+    });
 }
 
 /// The section `storage` names, claimed for `kind`: a diagnostic when an
@@ -3029,7 +3075,7 @@ fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, 
     global.alignment = storageAlignment(self, storage, global.ty);
     global.section = claimSection(self, storage, kind, name);
     if (export_symbol) |symbol| {
-        claimExport(self, symbol, decl, name, name_span);
+        claimExport(self, symbol, decl, name, .data, name_span);
         global.is_export = true;
         global.name = self.module.types.internString(symbol);
     }
@@ -3038,7 +3084,7 @@ fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, 
 
 /// The `@align` and `@section` of function `fd` onto its function `fid`.
 pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
-    if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, fd.name_span);
+    if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, .code, fd.name_span);
     const alignment = storageAlignment(self, fd.storage, null);
     const section = claimSection(self, fd.storage, .code, fd.name);
     const func = self.module.getFunctionMut(fid);
@@ -3241,14 +3287,17 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
             self.module.globals.items[registered.id.index()].ty = var_ty;
             break :shared registered.id;
         }
-        if (vd.is_extern) for (self.module.globals.items, 0..) |global, i| {
-            if (!global.is_extern or global.name != name_id) continue;
-            if (!self.module.types.sameType(global.ty, var_ty)) {
-                if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
-                break;
+        if (vd.is_extern) {
+            claimImport(self, sym_name, vd.name, .data, vd.name_span);
+            for (self.module.globals.items, 0..) |global, i| {
+                if (!global.is_extern or global.name != name_id) continue;
+                if (!self.module.types.sameType(global.ty, var_ty)) {
+                    if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
+                    break;
+                }
+                break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
             }
-            break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
-        };
+        }
         const fresh = self.module.addGlobal(.{
             .name = name_id,
             .ty = var_ty,
@@ -5375,6 +5424,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
             if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an '@extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
             return;
         }
+        claimImport(self, symbol, name, .code, if (fd.name_span.end > 0) fd.name_span else fd.body.span);
     }
 
     // Skip generic templates — they're monomorphized on demand, not declared as
@@ -5497,7 +5547,9 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     if (is_extern_decl and self.dedupeExternSymbol(fd, name, name_id, params.items, ret_ty, is_c_variadic)) return;
     const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
     const func = self.module.getFunctionMut(fid);
-    if (fd.extern_export == .none and !isExportedEntryFunc(self, fd, name)) func.linkage = .internal;
+    if (fd.extern_export == .none) {
+        if (isExportedEntryFunc(self, fd, name)) claimExport(self, name, fd, name, .code, fd.name_span) else func.linkage = .internal;
+    }
     func.call_conv = cc;
     func.source_file = self.current_source_file;
     func.is_c_variadic = is_c_variadic;

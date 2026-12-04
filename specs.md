@@ -2598,9 +2598,13 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   `write` vs an sx builtin) and gives an export a stable C-visible name.
 - An `@export` global has external linkage under its exact symbol, and the
   binary keeps it whether or not sx code reads it. One declaration exports a
-  symbol: a second global or function that exports it is a compile error. A typed constant
+  symbol, and the entry point `main` exports its name: a second global or
+  function that exports it is a compile error. A typed constant
   `NAME : T @export(…) : value;` is immutable storage, and its value is a
   compile-time constant.
+- An `@extern` imports no symbol that the program exports, except that an
+  `@extern` function with the signature of an `@export` function names that
+  function. Any other such pair is a compile error.
 
 ### Alignment and Sections
 
