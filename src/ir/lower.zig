@@ -674,7 +674,7 @@ pub fn nameVisibleOverEdges(
     return false;
 }
 
-/// The operand of an explicit `.(T)` or `xx`, which the cast converts. Only an
+/// The operand of an explicit `as T` or `xx`, which the cast converts. Only an
 /// untyped constant operand truncates by request; a literal inside a typed
 /// operand must fit the type it takes.
 pub const CastOperand = enum { typed, untyped };
@@ -1513,7 +1513,7 @@ pub const Lowering = struct {
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
-    /// True while lowering postfix `expr.(T)` — dest is written on the value.
+    /// True while lowering `expr as T` — dest is written on the value.
     /// Prefix `xx` uses the slot dest and is an error when implicit already applies.
     xx_is_postfix: bool = false,
     /// Whole-program-converged inferred error sets: a bare-`!` DECLARATION →

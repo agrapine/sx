@@ -17,7 +17,7 @@ const ParamImplEntry = Lowering.ParamImplEntry;
 
 /// Lower the `xx` operator (type coercion).
 /// Uses self.target_type for context when available. Handles:
-/// - Any → concrete type: compile error naming `av.(T)` / `@unbox`
+/// - Any → concrete type: compile error naming `av as? T` / `@unbox`
 /// - int → int: widen/narrow
 /// - int ↔ float: int_to_float/float_to_int
 pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
@@ -56,7 +56,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // Out of a set: the only conversion is to the member the slot carries, and it
-    // can fail. `xx` states no temperament, so it cannot spell that question —
+    // can fail. `xx` cannot fail, so it cannot spell that question —
     // and a type that is not a member is not an answer to it at all.
     if (target_explicit and self.isOpenSet(src_ty) and dst_ty != src_ty and dst_ty != .any and dst_ty != .unresolved) {
         const cs = self.builder.current_span;
@@ -78,7 +78,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
             }
             return self.builder.constUndef(dst_ty);
         },
-        // Same type: postfix `.(T)` is a no-op. Dest-inferred `xx` is an
+        // Same type: `as T` is a no-op. Dest-inferred `xx` is an
         // error when the operand's own type is already dest; a literal
         // that adopted dest is truncation, not this case.
         .no_op => {
@@ -97,8 +97,8 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         .erase_protocol => return self.buildProtocolErasure(operand, operand_node, src_ty, dst_ty),
         // Interface → interface: one row of the target's conformance table
         // supplies the new dispatch word; ctx and typeId ride across unchanged.
-        // An absent row panics here — the soft form reads it as a value
-        // instead. Re-erasure is the assertion regime, spelled `p.(Q)`.
+        // An absent row panics here — `p as? Q` reads it as a value
+        // instead.
         .reerase_protocol => {
             if (!self.xx_is_postfix) return refuseInferredReerase(self, dst_ty);
             return reeraseHandle(self, operand, src_ty, dst_ty, .panic);
@@ -129,7 +129,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         // `{ ctx, typeId, vtable_ptr }` value.
         .protocol_to_pointer => {
             // A pointer-to-PROTOCOL target is a type lie, not a recovery:
-            // ctx addresses the CONCRETE value, so `s.(*Sizable)` would
+            // ctx addresses the CONCRETE value, so `s as *Sizable` would
             // return concrete bytes typed as a protocol-value pointer —
             // and `*P` dispatch would load them as {ctx, typeId, vtable}.
             // Refuse with the two honest spellings.
@@ -187,7 +187,7 @@ fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
     return self.builder.constUndef(dst_ty);
 }
 
-/// The compiler's conversion `xx` and `.(T)` enter after the classifier's
+/// The compiler's conversion `xx` and `as T` enter after the classifier's
 /// special arms. A pair with no conversion is a diagnostic.
 pub fn lowerCoerce(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {
     if (self.coercionResolver().classify(src_ty, dst_ty) != .none)
@@ -797,10 +797,10 @@ pub fn arrayToSliceView(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeI
     } }, slice_ty);
 }
 
-/// `p.(Q)` between interfaces (§6.4). The conformance check and the result's
+/// `p as? Q` between interfaces (§6.4). The conformance check and the result's
 /// dispatch word are one runtime read: the result reuses `p`'s ctx and typeId
 /// and takes the table's vtable-or-null. `on_absent` is what a null row means
-/// here — the unconsumed form panics, the soft form answers the null handle,
+/// here — `(p as? Q)?!` panics, `p as? Q` answers the null handle,
 /// whose ctx is the `?Q` absent sentinel.
 pub fn reeraseHandle(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId, on_absent: enum { panic, absent }) Ref {
     const void_ptr = self.module.types.ptrTo(.void);
@@ -1568,7 +1568,7 @@ pub fn coerceToType(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) R
     return self.coerceMode(val, src_ty, dst_ty, .implicit);
 }
 
-/// EXPLICIT coercion — the `xx` / postfix-`.(T)` escape hatch. A float→int
+/// EXPLICIT coercion — the `xx` / `as T` escape hatch. A float→int
 /// here always truncates, bypassing the integral-fold / non-integral-error rule.
 pub fn coerceExplicit(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {
     return self.coerceMode(val, src_ty, dst_ty, .explicit);

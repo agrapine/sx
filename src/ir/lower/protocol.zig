@@ -1631,13 +1631,11 @@ pub fn typesClearlyDiffer(self: *Lowering, a: TypeId, b: TypeId) bool {
     return a != b;
 }
 
-/// Refusal for a postfix ASSERTION with a PROTOCOL target on an `any`
-/// receiver: an any's type tag is always the CONCRETE type of the boxed
-/// value — never an erased protocol — so `av.(Sizable)` (and its soft /
-/// failable forms) can never succeed. Diagnose at compile time instead of
-/// shipping a defined-but-always-failing runtime check. `type_node` is the
-/// assertion's target (an optional target's INNER type is checked too);
-/// returns true when a diagnostic was emitted.
+/// Refusal for `av as? P` with a PROTOCOL target on an `any` receiver: an
+/// any's type tag is always the CONCRETE type of the boxed value — never an
+/// erased protocol — so the query could only answer null. Diagnose at compile
+/// time instead of shipping an always-null runtime check. `type_node` is the
+/// query's target; returns true when a diagnostic was emitted.
 pub fn refuseProtocolAssertTargetOnAny(self: *Lowering, type_node: *const Node, span: ast.Span) bool {
     const tname: []const u8 = switch (type_node.data) {
         .identifier => |id| id.name,
@@ -1666,7 +1664,7 @@ pub fn allocViaAllocatorValue(self: *Lowering, allocator: Ref, size_ref: Ref) Re
     return emitProtocolDispatch(self, allocator, alloc_ty, pd, "allocBytes", &.{size_ref}, .{ .start = cs.start, .end = cs.end });
 }
 
-/// Postfix erasure `expr.(I)` — an interface handle BORROWS its referent, so
+/// Erasure `expr as I` — an interface handle BORROWS its referent, so
 /// there is no allocating spelling.
 pub fn lowerInterfaceErasure(self: *Lowering, pc: *const ast.CastExpr, dst_ty: TypeId, span: ast.Span) Ref {
     if (self.refuseValuelessProtocol(dst_ty, span, "make a value of")) return self.builder.constUndef(dst_ty);

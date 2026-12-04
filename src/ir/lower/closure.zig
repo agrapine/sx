@@ -1569,7 +1569,7 @@ pub fn collectCaptures(self: *Lowering, node: *const Node, param_names: *std.Str
         // is an outer var). `out_value` payloads are Type nodes — descending is
         // harmless (the identifier arm filters type/fn names from capture).
         // A cast's OPERAND is an ordinary expression and may name a
-        // capture (`place(Row{ w = width }.(View))` inside a build closure).
+        // capture (`place(Row{ w = width } as View)` inside a build closure).
         // The type expression is a type, never a value. Without this arm the
         // operand's names never enter the env and the body reports them
         // unresolved, while the same literal without the cast works.

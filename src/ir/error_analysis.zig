@@ -982,7 +982,7 @@ pub const ErrorAnalysis = struct {
                     self.contributeCallee(call, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
-                    // checked assertion (`av.(T)`) — escapes through a channel
+                    // forced query (`(av as? T)?!`) — escapes through a channel
                     // no declaration names. A `try { … }` boundary escapes
                     // through the sites the recursion below collects.
                     dyn.* = true;
