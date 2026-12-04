@@ -2599,7 +2599,8 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
 - An `@export` global has external linkage under its exact symbol, and the
   binary keeps it whether or not sx code reads it. One declaration exports a
   symbol, and the entry point `main` exports its name: a second global or
-  function that exports it is a compile error. A typed constant
+  function that exports it is a compile error. LLVM reserves the symbols that
+  start with `llvm.`, so an export of one is a compile error. A typed constant
   `NAME : T @export(…) : value;` is immutable storage, and its value is a
   compile-time constant.
 - An `@extern` imports no symbol that the program exports, except that an

@@ -3002,7 +3002,8 @@ fn importNamesExport(imported: SymbolKind, exported: SymbolKind) bool {
 }
 
 /// Claim the exported `symbol` for `decl`: a diagnostic at `span` when
-/// another declaration exports it, or when an `@extern` imports it.
+/// another declaration exports it, when LLVM reserves it, or when an
+/// `@extern` imports it.
 fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
     const entry = self.export_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
     if (entry.found_existing) {
@@ -3012,6 +3013,10 @@ fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owne
         return;
     }
     entry.value_ptr.* = .{ .decl = decl, .owner = owner, .kind = kind };
+    if (std.mem.startsWith(u8, symbol, "llvm.")) {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', and LLVM reserves the symbols that start with 'llvm.'", .{ owner, symbol });
+        return;
+    }
     const imported = self.import_claims.get(symbol) orelse return;
     if (importNamesExport(imported.kind, kind)) return;
     if (self.diagnostics) |d| d.addFmt(.err, span, "the {s} '{s}' exports the symbol '{s}', which the '@extern' {s} '{s}' imports", .{
