@@ -353,6 +353,70 @@ pub const SourceConstCtx = struct {
     }
 };
 
+/// Folding context for a VALUE position: a node the ordinary lowering answers
+/// when the fold declines. Each leaf folds as it does in the body, but a layout
+/// query that waits on the open-set freeze declines instead of being refused.
+pub const ValueFoldCtx = struct {
+    lowering: *Lowering,
+    pub fn lookupDimName(self: ValueFoldCtx, name: []const u8) ?i128 {
+        return self.lowering.lookupDimName(name);
+    }
+    pub fn lookupPackLen(self: ValueFoldCtx, name: []const u8) ?i64 {
+        return self.lowering.lookupPackLen(name);
+    }
+    pub fn typeLimitInt(self: ValueFoldCtx, receiver: *const Node, field: []const u8) ?i128 {
+        return self.lowering.typeLimitInt(receiver, field);
+    }
+    pub fn untypedLeaf(self: ValueFoldCtx, node: *const Node) ?program_index_mod.Untyped {
+        return self.lowering.untypedLeaf(node);
+    }
+    pub fn floatLeafType(self: ValueFoldCtx, node: *const Node) ?TypeId {
+        return self.lowering.floatLeafType(node);
+    }
+    pub fn adoptFloatValue(self: ValueFoldCtx, value: f64, ty: TypeId, span: ast.Span) f64 {
+        return self.lowering.adoptFloatValue(value, ty, span);
+    }
+    pub fn lookupFloatName(self: ValueFoldCtx, name: []const u8) ?f64 {
+        return self.lowering.lookupFloatName(name);
+    }
+    pub fn nameIsFloatTyped(self: ValueFoldCtx, name: []const u8) bool {
+        return self.lowering.nameIsFloatTyped(name);
+    }
+    pub fn lookupConstAggLen(self: ValueFoldCtx, name: []const u8) ?i64 {
+        return self.lowering.lookupConstAggLen(name);
+    }
+    pub fn lookupConstArrayElem(self: ValueFoldCtx, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
+        return self.lowering.lookupConstArrayElem(name, idx, span);
+    }
+    pub fn lookupConstStructField(self: ValueFoldCtx, name: []const u8, field: []const u8, span: ?ast.Span) ?i128 {
+        return self.lowering.lookupConstStructField(name, field, span);
+    }
+    pub fn evalConstCallInt(self: ValueFoldCtx, node: *const Node) ?i64 {
+        return self.lowering.foldConstCallInt(node, .value);
+    }
+    pub fn evalConstFieldAccessInt(self: ValueFoldCtx, node: *const Node) ?i64 {
+        return self.lowering.evalConstFieldAccessInt(node);
+    }
+    pub fn lookupQualifiedConst(self: ValueFoldCtx, ns: []const u8, field: []const u8) ?i128 {
+        return self.lowering.lookupQualifiedConst(ns, field);
+    }
+    pub fn lookupQualifiedConstFloat(self: ValueFoldCtx, ns: []const u8, field: []const u8) ?f64 {
+        return self.lowering.lookupQualifiedConstFloat(ns, field);
+    }
+    pub fn qualifiedNameIsFloatTyped(self: ValueFoldCtx, ns: []const u8, field: []const u8) bool {
+        return self.lowering.qualifiedNameIsFloatTyped(ns, field);
+    }
+    pub fn lookupQualifiedConstNode(self: ValueFoldCtx, node: *const Node) ?i128 {
+        return self.lowering.lookupQualifiedConstNode(node);
+    }
+    pub fn lookupQualifiedConstNodeFloat(self: ValueFoldCtx, node: *const Node) ?f64 {
+        return self.lowering.lookupQualifiedConstNodeFloat(node);
+    }
+    pub fn qualifiedNodeIsFloatTyped(self: ValueFoldCtx, node: *const Node) bool {
+        return self.lowering.qualifiedNodeIsFloatTyped(node);
+    }
+};
+
 // ── Scope ───────────────────────────────────────────────────────────────
 
 /// The identity of one declared binding. Flow narrowing proves a BINDING
@@ -2843,7 +2907,16 @@ pub const Lowering = struct {
         return .{ .kind = kind, .type_arg = c.args[0] };
     }
 
+    /// Where a folded number goes. A `fixed` position (an array dimension, a
+    /// `::` constant, an `inline for` bound) keeps it where it is written; a
+    /// `value` position is lowered when its fold declines.
+    pub const FoldPosition = enum { fixed, value };
+
     pub fn evalConstCallInt(self: *Lowering, node: *const Node) ?i64 {
+        return self.foldConstCallInt(node, .fixed);
+    }
+
+    pub fn foldConstCallInt(self: *Lowering, node: *const Node, position: FoldPosition) ?i64 {
         if (self.fieldCall(node) != null) return self.foldFieldInt(node, null);
         const query = layoutQuery(node) orelse return null;
         // A runtime Type arg is not a compile-time integer — and resolveTypeArg
@@ -2854,14 +2927,16 @@ pub const Lowering = struct {
         if (ty == .unresolved) return null;
         self.settleLayout(ty, node.span);
         // An open set's layout is not a number yet unless nothing can still grow
-        // it: a folded position is fixed WHERE IT IS WRITTEN, so answering it here
-        // would bake a size a member declared later contradicts.
-        if (self.openSetLayoutDependsOnSet(ty) and !self.openSetLayoutFinal(ty)) {
-            self.refuseUnfrozenLayout(ty, node.span);
+        // it: a fixed position keeps the number WHERE IT IS WRITTEN, so answering
+        // it here would bake a size a member declared later contradicts. A value
+        // position declines, and its lowering reads the frozen layout.
+        if (self.openSetLayoutDependsOnSet(ty) and !self.openSetLayoutFinal(ty)) switch (position) {
+            .value => return null,
             // Refused, not unfoldable: the measurement as it stands keeps the
             // type it dimensions well-formed for the rest of the pass, and the
             // build stops on the error before any of it is emitted.
-        }
+            .fixed => self.refuseUnfrozenLayout(ty, node.span),
+        };
         return switch (query.kind) {
             .size => @intCast(self.typeSizeBytes(ty)),
             .alignment => @intCast(self.typeAlignBytes(ty)),
