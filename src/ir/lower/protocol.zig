@@ -1023,8 +1023,8 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
 ///
 ///   @kDefaultContext = internal constant %Context {
 ///     %Allocator { ptr null, i64 <SystemAllocator typeId>,       (each field in
-///                  ptr @__thunk_CAllocator_Allocator_alloc_bytes,
-///                  ptr @__thunk_CAllocator_Allocator_dealloc_bytes },
+///                  ptr @__thunk_SystemAllocator_Allocator_allocBytes,
+///                  ptr @__thunk_SystemAllocator_Allocator_deallocBytes },
 ///     %Io { … },                                     its protocol's own
 ///     <each @context.extend field's evaluated default>   declared layout)
 ///   }

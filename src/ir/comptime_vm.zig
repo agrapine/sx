@@ -796,7 +796,7 @@ pub const Vm = struct {
 
     /// The opaque implicit context gets its type and initializer from
     /// `kDefaultContext`. Its allocator slots dispatch through `SystemAllocator`
-    /// to `c.malloc`, backed by VM memory. The global must be available at
+    /// to `@comptime.malloc`, backed by VM memory. The global must be available at
     /// this point in lowering, including scan-time type-function evaluation.
     fn materializeDefaultContext(self: *Vm, module: *const Module) Error!Addr {
         const table = self.table orelse return self.failMsg("comptime VM: default context needs a type table");
