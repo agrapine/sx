@@ -106,6 +106,18 @@ Memory), `@trap`, `@memcpy`, `@memmove`, `@memset` and `@memcmp` (§Intrinsics,
 Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
 (wrapped by `modules/std/math.sx`), `@comptime.malloc` and `@comptime.free`
 (§Compile-time Evaluation, The `@comptime` namespace).
+
+An `@` name also declares a scope: `@comptime :: scope { … }`. In such an
+`@`-rooted scope, and in each scope nested in it, a member is a contract named
+by its path (`@comptime.malloc`, `@comptime.fs.open`), and a member signature
+with no body is a compiler-owned function. A getter with no parameter
+(`active :: () -> bool @get;`) is read without `()`. A module declares a
+block of an `@`-rooted scope only when it owns a member of that scope, and
+each member it declares must be its contract:
+
+```sx
+@comptime :: scope { peek :: () -> i64; }   // ERROR: 'modules/std/core.sx' and 'modules/std/fs/comptime.sx' declare it
+```
 `@panic` is ordinary sx: a body written in the owning module, which calls
 `context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
 (§Casts), owned by `modules/std/core.sx`.
@@ -125,7 +137,9 @@ A contract name resolves program-wide, and `modules/std/core.sx` is in every
 program, so an `@` name needs no import. The registry admits exactly one
 canonical declaration of it, so there is no second author for the
 import-visibility rule to choose between: `@SourceSite` and `@VaList` are
-spelled bare wherever they are written.
+spelled bare wherever they are written. An `@`-rooted scope resolves
+program-wide too: `@comptime.fs.open(…)` needs no import of
+`modules/std/fs/comptime.sx`.
 
 Separately, a few `@` names are **compiler-formed** — `@run`, `@insert`, `@Init(T)`,
 `@BuildBlock(P)`, `@Vector(N, T)`, `@Array(N, T)`, `@Slice(T, Len)` and
@@ -6255,8 +6269,18 @@ response := format(...);       // mutable, runtime
 
 ### The `@comptime` namespace
 
-`@comptime` names the compiler's services to code that runs at compile time.
-Each member is one name with its dots (`@comptime.fs.open` is one intrinsic):
+`@comptime` is the `@`-rooted scope of the compiler's services to code that
+runs at compile time (§Lexical Structure, The `@` namespace).
+`modules/std/core.sx` declares its block, and `modules/std/fs/comptime.sx`
+declares the nested `fs` scope in a block of its own:
+
+```sx
+@comptime :: scope {
+    active :: () -> bool @get;
+    malloc :: (size: i64, align: i64) -> *void;
+    free :: (ptr: *void);
+}
+```
 
 - `@comptime.active` is a `bool` that answers which machine runs the code:
   `true` under the comptime evaluator, `false` in compiled code. It needs no
