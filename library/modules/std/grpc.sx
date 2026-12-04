@@ -17,8 +17,8 @@
 // and a handler raises one to end its call with that status. Each message
 // that a call receives is one copy from context.allocator, or a view of the
 // request body where the http.Server of a served call read the whole body,
-// and the message's strings are views into those bytes. The deadline and the metadata
-// of a call are fields of the implicit context. A channel carries many calls
+// and the message's strings are views into those bytes. The deadline and
+// the metadata of a call are fields of the implicit context. A channel carries many calls
 // at one time, each on a stream of its own, on one thread at a time.
 grpc :: scope {
     @import "modules/std.sx";
@@ -68,8 +68,8 @@ grpc :: scope {
             free(*self.trailers);
         }
 
-        // The fields of the head: `headers`, after it took in the fields of
-        // the request where it holds them not yet.
+        // The fields of the head: `headers`, after it copied in the fields
+        // of the request that it did not hold.
         fields :: (self: *Metadata) -> []Header {
             if self.request.len > 0 {
                 taken := self.request;
@@ -1234,9 +1234,10 @@ grpc :: scope {
     ServerOptions :: struct {
         // The port to listen on. 0 takes a port that the kernel chooses,
         // which `Server.port` gives. With null, the server listens on no
-        // port: an http.Server hands it each call through `Server.serve`,
-        // and the fields from `bindAddr` to `keepaliveTimeoutMs` are those
-        // of that http.Server's own config.
+        // port: an http.Server hands it each call through `Server.serve`.
+        // The config of that http.Server then gives what `bindAddr`,
+        // `reusePort`, `tls`, `maxStreams`, `maxConnections` and the
+        // keepalive fields give.
         port: ?i64 = 50051;
         // The address to listen on, as a numeric literal. With "", the
         // server listens on each IPv4 address.
@@ -1395,8 +1396,6 @@ grpc :: scope {
         recvEncoding: Encoding = .identity;
         sendEncoding: Encoding = .identity;
         clientAcceptsGzip: bool = false;
-        // A message too large for one DATA frame, encoded apart.
-        out: List(u8) = .{};
         // The response holds a message, after its head.
         answered: bool = false;
 
@@ -1468,67 +1467,63 @@ grpc :: scope {
 
         // Sends `m`, after the head of the response where it is the first.
         write :: (self: *ServerCall, m: *$T/proto.Message) -> !Error {
+            s := self.resp.stream?!;
             n := m.size();
-            if !self.answered and self.sendEncoding == .gzip {
+            gz := self.sendEncoding == .gzip;
+            if !self.answered and gz {
                 self.resp.h2Headers.append(.{ name = "grpc-encoding", value = "gzip" });
             }
-            if self.sendEncoding == .gzip and n > 0 {
+            if self.info.kind == .unary or self.info.kind == .clientStream {
+                // The one message of a unary answer is the body of the
+                // response, which the connection writes once the handler
+                // returned: it comes from the allocator of the response,
+                // which outlives an allocator that an interceptor pushes.
+                // The prefix and the message share one buffer.
+                s.check() catch |e| { try fault(e); return; };
+                a := self.resp.h2Headers.allocator;
+                if gz and n > 0 {
+                    raw := mem.alloc(context.allocator, u8, n);
+                    defer mem.free(context.allocator, raw);
+                    rw := proto.Writer.init(raw);
+                    m.encode(*rw);
+                    room := gzip.bound(n) catch { raise Error.Internal{"the response message does not compress"}; };
+                    p := mem.alloc(a, u8, 5 + room);
+                    comp := gzip.encodeInto(raw, p[5..]) catch {
+                        mem.free(a, p);
+                        raise Error.Internal{"the response message does not compress"};
+                    };
+                    prefixFlag(p, 1, comp.len);
+                    self.resp.body = p[.. 5 + comp.len];
+                } else {
+                    p := mem.alloc(a, u8, 5 + n);
+                    prefix(p, n);
+                    w := proto.Writer.init(p[5 .. 5 + n]);
+                    m.encode(*w);
+                    self.resp.body = p;
+                }
+                self.answered = true;
+                return;
+            }
+            if gz and n > 0 {
                 raw := mem.alloc(context.allocator, u8, n);
                 defer mem.free(context.allocator, raw);
                 rw := proto.Writer.init(raw);
                 m.encode(*rw);
                 comp := gzip.encode(raw) catch { raise Error.Internal{"the response message does not compress"}; };
                 defer mem.free(context.allocator, comp);
-                if s := self.resp.stream {
-                    p := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); return; };
-                    prefixFlag(p, 1, comp.len);
-                    @memcpy(*p[5], comp.ptr, comp.len);
-                    self.answered = true;
-                    s.commit(self.resp) catch |e| { try fault(e); };
-                    return;
-                }
-                self.out.clear();
-                self.out.ensureCapacity(5 + comp.len);
-                p := self.out.items.ptr;
-                prefixFlag(p[0 .. 5 + comp.len], 1, comp.len);
+                p := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); return; };
+                prefixFlag(p, 1, comp.len);
                 @memcpy(*p[5], comp.ptr, comp.len);
-                self.out.items.len = 5 + comp.len;
-                self.answered = true;
-                self.resp.write(self.out.items) catch |e| { try fault(e); };
-                return;
-            }
-            // The one message of a unary answer is the body of the
-            // response, which the connection writes once the handler
-            // returned: it comes from the allocator of the response, which
-            // outlives an allocator that an interceptor pushes.
-            if s := self.resp.stream {
-                if self.info.kind == .unary or self.info.kind == .clientStream {
-                    s.check() catch |e| { try fault(e); return; };
-                    p := mem.alloc(self.resp.h2Headers.allocator, u8, 5 + n);
-                    prefix(p, n);
-                    w := proto.Writer.init(p[5 .. 5 + n]);
-                    m.encode(*w);
-                    self.answered = true;
-                    self.resp.body = p;
-                    return;
-                }
-                p := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); return; };
-                prefix(p, n);
-                w := proto.Writer.init(p[5 .. 5 + n]);
-                m.encode(*w);
                 self.answered = true;
                 s.commit(self.resp) catch |e| { try fault(e); };
                 return;
             }
-            self.out.clear();
-            self.out.ensureCapacity(5 + n);
-            p := self.out.items.ptr;
-            prefix(p[0 .. 5 + n], n);
+            p := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); return; };
+            prefix(p, n);
             w := proto.Writer.init(p[5 .. 5 + n]);
             m.encode(*w);
-            self.out.items.len = 5 + n;
             self.answered = true;
-            self.resp.write(self.out.items) catch |e| { try fault(e); };
+            s.commit(self.resp) catch |e| { try fault(e); };
         }
 
         // Ends the call with `failure`, or with the status OK where it is
