@@ -727,20 +727,24 @@ pub const LLVMEmitter = struct {
     }
 
     /// Gives each function that the module defines the attributes of the
-    /// target: `"no-builtins"` with `--no-builtins`, and `noredzone` on an
-    /// x86-64 `.none` kernel.
+    /// target: `"no-builtins"` with `--no-builtins`, `noredzone` on an
+    /// x86-64 `.none` kernel, and `"no-stack-arg-probe"` on a UEFI target,
+    /// whose image has no `__chkstk` to call.
     fn addTargetFunctionAttributes(self: *LLVMEmitter) void {
         const no_builtins = self.target_config.no_builtins;
         const no_red_zone = self.target_config.hasNoRedZone();
-        if (!no_builtins and !no_red_zone) return;
+        const no_stack_probe = self.target_config.isUefi();
+        if (!no_builtins and !no_red_zone and !no_stack_probe) return;
         const func_idx_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
         const no_builtins_key = "no-builtins";
+        const no_stack_probe_key = "no-stack-arg-probe";
         const noredzone_id = c.LLVMGetEnumAttributeKindForName("noredzone", 9);
         var func = c.LLVMGetFirstFunction(self.llvm_module);
         while (func != null) : (func = c.LLVMGetNextFunction(func)) {
             if (c.LLVMIsDeclaration(func) != 0) continue;
             if (no_builtins) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, no_builtins_key.ptr, no_builtins_key.len, "", 0));
             if (no_red_zone) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateEnumAttribute(self.context, noredzone_id, 0));
+            if (no_stack_probe) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, no_stack_probe_key.ptr, no_stack_probe_key.len, "", 0));
         }
     }
 
@@ -2088,12 +2092,12 @@ pub const LLVMEmitter = struct {
 
         // main always returns i32 at the LLVM level (JIT expects it)
         const raw_ret_ty = self.toLLVMType(func.ret);
-        const needs_c_abi = func.is_extern or func.call_conv == .c;
+        const c_abi = self.cAbiOf(func.call_conv, func.is_extern);
         // The caller allocates the result, passes its address as a hidden
         // first argument with `sret(<T>)`, and the function writes through it
         // and returns void.
-        const uses_sret = !is_main and self.returnsThroughSret(func.ret, needs_c_abi, func.is_extern);
-        const ret_ty = if (is_main) self.cached_i32 else if (uses_sret) self.cached_void else if (needs_c_abi) self.abiCoerceParamTypeEx(func.ret, raw_ret_ty, func.is_extern) else raw_ret_ty;
+        const uses_sret = !is_main and self.returnsThroughSret(func.ret, c_abi, func.is_extern);
+        const ret_ty = if (is_main) self.cached_i32 else if (uses_sret) self.cached_void else if (c_abi) |abi| abi.abiCoerceParamTypeEx(func.ret, raw_ret_ty, func.is_extern) else raw_ret_ty;
 
         // Build parameter types.
         // C ABI (extern / @abi(.c)): full size-bucket coercion (string→ptr, ≤8→i64, …).
@@ -2117,8 +2121,8 @@ pub const LLVMEmitter = struct {
             if (param.ty == .void) continue;
             const llvm_ty = self.toLLVMType(param.ty);
             byval_types[slot] = null;
-            if (needs_c_abi) {
-                const cross = self.abiLowering().classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
+            if (c_abi) |abi| {
+                const cross = abi.classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
                 param_types[slot + sret_offset] = cross.llvmType(self.cached_ptr);
                 if (cross == .indirect) byval_types[slot] = llvm_ty;
             } else {
@@ -2148,7 +2152,7 @@ pub const LLVMEmitter = struct {
             const param1_idx: c.LLVMAttributeIndex = @bitCast(@as(i32, 1));
             c.LLVMAddAttributeAtIndex(llvm_func, param1_idx, sret_attr);
         }
-        if (needs_c_abi and self.abiLowering().usesLlvmByvalAttr()) {
+        if (c_abi != null and c_abi.?.usesLlvmByvalAttr()) {
             for (byval_types, 0..) |maybe_raw, j| {
                 const raw_ty = maybe_raw orelse continue;
                 self.markByvalParam(llvm_func, @intCast(j + sret_offset + 1), raw_ty);
@@ -2168,10 +2172,7 @@ pub const LLVMEmitter = struct {
             if (func.linkage == .external) self.llvm_used.append(self.alloc, llvm_func) catch unreachable;
         }
 
-        // Set calling convention
-        if (func.call_conv == .c) {
-            c.LLVMSetFunctionCallConv(llvm_func, c.LLVMCCallConv);
-        }
+        if (func.call_conv.isC()) c.LLVMSetFunctionCallConv(llvm_func, llvmCallConv(func.call_conv));
 
         // Add frame-pointer and nounwind attributes for correct ARM64 codegen
         {
@@ -2247,8 +2248,8 @@ pub const LLVMEmitter = struct {
         // i+1 — mapping without the shift would hand the body the sret
         // pointer as its first argument. Must mirror declareFunction's
         // classification exactly. A `void` param has no LLVM param.
-        const needs_c_abi_sig = func.is_extern or func.call_conv == .c;
-        const fn_uses_sret = !self.current_func_is_main and self.returnsThroughSret(func.ret, needs_c_abi_sig, func.is_extern);
+        const c_abi_sig = self.cAbiOf(func.call_conv, func.is_extern);
+        const fn_uses_sret = !self.current_func_is_main and self.returnsThroughSret(func.ret, c_abi_sig, func.is_extern);
         self.indexRefTypes(func);
         self.undef_refs.clearRetainingCapacity();
         self.param_slots.clearRetainingCapacity();
@@ -2280,15 +2281,16 @@ pub const LLVMEmitter = struct {
 
         // A byval param arrives as a pointer to the callee's copy. A
         // memory-resident one IS that storage; any other is loaded at entry.
-        if (needs_c_abi_sig and func.blocks.items.len > 0) {
+        if (c_abi_sig != null and func.blocks.items.len > 0) {
+            const abi = c_abi_sig.?;
             const entry_key = makeBlockKey(func_idx, 0);
             const entry_bb = self.block_map.get(entry_key) orelse unreachable;
             c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
-            var reg_budget = self.abiLowering().initRegBudget(fn_uses_sret);
+            var reg_budget = abi.initRegBudget(fn_uses_sret);
             for (func.params, 0..) |param, pi| {
                 if (param.ty == .void) continue;
                 const raw_llvm_ty = self.toLLVMType(param.ty);
-                const cross = self.abiLowering().classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
+                const cross = abi.classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
                 if (!self.isMemoryResident(param.ty) and cross == .indirect) {
                     const ptr_val = self.ref_map.get(@intCast(pi)).?;
                     const loaded = c.LLVMBuildLoad2(self.builder, raw_llvm_ty, ptr_val, "byval.load");
@@ -2306,7 +2308,7 @@ pub const LLVMEmitter = struct {
                 if (param.ty == .void or self.isMemoryResident(param.ty)) continue;
                 const passed = self.ref_map.get(@intCast(pi)).?;
                 const own = self.toLLVMType(param.ty);
-                if (!needs_c_abi_sig and self.holdsWideVector(param.ty)) {
+                if (c_abi_sig == null and self.holdsWideVector(param.ty)) {
                     self.ref_map.put(@intCast(pi), c.LLVMBuildLoad2(self.builder, own, passed, "wide")) catch unreachable;
                     continue;
                 }
@@ -2955,9 +2957,9 @@ pub const LLVMEmitter = struct {
     /// Whether a `ret`-typed result returns through a hidden `sret` pointer at
     /// parameter 0: a memory-resident result in either convention, a result
     /// that holds a wide vector in the default convention, and every result
-    /// the C ABI returns indirectly.
-    pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: bool, is_extern: bool) bool {
-        if (c_abi) return self.needsByval(ret, self.toLLVMType(ret), is_extern);
+    /// the C convention `c_abi` returns indirectly.
+    pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: ?llvm_abi.AbiLowering, is_extern: bool) bool {
+        if (c_abi) |abi| return abi.needsByval(ret, self.toLLVMType(ret), is_extern);
         return self.isMemoryResident(ret) or self.holdsWideVector(ret);
     }
 
@@ -3759,8 +3761,26 @@ pub const LLVMEmitter = struct {
         return .{ .e = self };
     }
 
+    /// The crossing of the C convention of the target.
     pub fn abiLowering(self: *LLVMEmitter) llvm_abi.AbiLowering {
-        return .{ .e = self };
+        return .{ .e = self, .win64 = self.target_config.isWin64() };
+    }
+
+    /// The crossing of a function of convention `cc`.
+    pub fn abiLoweringFor(self: *LLVMEmitter, cc: TypeInfo.CallConv) llvm_abi.AbiLowering {
+        return .{ .e = self, .win64 = cc == .win64 or self.target_config.isWin64() };
+    }
+
+    /// The crossing of a function of convention `cc`, or null for a function
+    /// of the sx convention that is not `@extern`.
+    pub fn cAbiOf(self: *LLVMEmitter, cc: TypeInfo.CallConv, is_extern: bool) ?llvm_abi.AbiLowering {
+        if (!is_extern and !cc.isC()) return null;
+        return self.abiLoweringFor(cc);
+    }
+
+    /// The LLVM calling convention of `cc`.
+    pub fn llvmCallConv(cc: TypeInfo.CallConv) c_uint {
+        return @intCast(if (cc == .win64) c.LLVMWin64CallConv else c.LLVMCCallConv);
     }
 
     fn debugInfo(self: *LLVMEmitter) llvm_debug.DebugInfo {
@@ -4061,8 +4081,8 @@ pub const LLVMEmitter = struct {
     /// (success — exit code truncated to u8 downstream); else resolve the
     /// member's `Owner.Member` spelling, hand it + the tag to
     /// `sx_trace_report_unhandled` (prints the header + return trace to stderr),
-    /// and `ret i32 1`. A bare-metal target (`.none`, `.sox`) has no trace
-    /// runtime: its error branch is `ret i32 1` alone.
+    /// and `ret i32 1`. A freestanding target (`.none`, `.sox`, `.uefi`) has
+    /// no trace runtime: its error branch is `ret i32 1` alone.
     pub fn emitFailableMainRet(self: *LLVMEmitter, value: ?c.LLVMValueRef, tag_val: c.LLVMValueRef, tag_ty: TypeId) void {
         const llvm_func = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(self.builder));
         const tag_i32 = self.coerceArg(self.channelTag(tag_val, tag_ty), self.cached_i32);
@@ -4079,7 +4099,7 @@ pub const LLVMEmitter = struct {
 
         // Error: resolve the member spelling, report to stderr, exit 1.
         c.LLVMPositionBuilderAtEnd(self.builder, err_bb);
-        if (self.target_config.isNone() or self.target_config.isSox()) {
+        if (self.target_config.isFreestanding()) {
             _ = c.LLVMBuildRet(self.builder, c.LLVMConstInt(self.cached_i32, 1, 0));
             return;
         }

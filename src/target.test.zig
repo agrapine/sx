@@ -117,9 +117,28 @@ test "setTarget: a none and a sox shorthand give the bare-metal triple, and only
     try std.testing.expect(sox.isSox() and !sox.isNone());
 }
 
+test "setTarget: x86_64-uefi gives the UEFI triple, a freestanding target whose C convention is Microsoft x64" {
+    const a = std.testing.allocator;
+    var uefi: TargetConfig = .{};
+    try target.setTarget(&uefi, a, "x86_64-uefi");
+    defer a.free(std.mem.span(uefi.triple.?));
+    try std.testing.expectEqualStrings("x86_64-unknown-uefi", std.mem.span(uefi.triple.?));
+    try std.testing.expect(uefi.isUefi() and uefi.isFreestanding() and uefi.isWin64());
+    try std.testing.expect(!uefi.isNone() and !uefi.isWindows());
+    try std.testing.expectEqual(@as(u8, 1), uefi.vaListWords());
+
+    const kernel: TargetConfig = .{ .triple = "x86_64-unknown-none-elf" };
+    try std.testing.expect(!kernel.isUefi() and !kernel.isWin64());
+}
+
 test "isNone: the none ABI of a macOS triple is not bare metal" {
     const mac: TargetConfig = .{ .triple = "aarch64-macos-none" };
     try std.testing.expect(mac.isMacOS() and !mac.isNone());
+}
+
+test "isNone: a UEFI triple with a none component is UEFI, not bare metal" {
+    const uefi: TargetConfig = .{ .triple = "x86_64-none-uefi" };
+    try std.testing.expect(uefi.isUefi() and !uefi.isNone());
 }
 
 test "resolveCpu: an explicit generic stays apart from no --cpu" {
@@ -229,6 +248,7 @@ test "takesCodeModel: AArch64 has no kernel model and has the tiny model on ELF 
     try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
     try std.testing.expect((TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
     try std.testing.expect(!(TargetConfig{ .triple = "aarch64-apple-darwin", .code_model = .tiny }).takesCodeModel());
+    try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-uefi", .code_model = .tiny }).takesCodeModel());
     try std.testing.expect((TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
     try std.testing.expect(!(TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
 }
@@ -290,6 +310,27 @@ test "bareMetalLinkArgv: a static ELF with no C library, 4 KiB pages, the linker
     for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
 }
 
+test "uefiLinkArgv: an EFI application with no C library and the entry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = std.ArrayList([]const u8).empty;
+    const tc: TargetConfig = .{
+        .triple = "x86_64-unknown-uefi",
+        .entry = "efi_main",
+        .lib_paths = &.{"lib"},
+        .extra_link_flags = &.{"/debug"},
+    };
+    try target.uefiLinkArgv(&argv, a, &.{ "zig", "lld-link" }, "main.o", &.{"boot.o"}, "BOOTX64.EFI", &.{"k"}, tc);
+    const want = [_][]const u8{
+        "zig",              "lld-link", "/subsystem:efi_application", "/nodefaultlib", "/entry:efi_main",
+        "/out:BOOTX64.EFI", "main.o",   "boot.o",                     "/libpath:lib",  "k.lib",
+        "/debug",
+    };
+    try std.testing.expectEqual(want.len, argv.items.len);
+    for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
 test "cCodegenFlags: C sources take the relocation model, the code model, --no-builtins and the red zone of the sx code" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -303,6 +344,16 @@ test "cCodegenFlags: C sources take the relocation model, the code model, --no-b
     var hosted = std.ArrayList([:0]const u8).empty;
     try (TargetConfig{ .triple = "x86_64-linux-gnu" }).cCodegenFlags(&hosted, a);
     try std.testing.expectEqual(@as(usize, 0), hosted.items.len);
+}
+
+test "cCodegenFlags: C sources of a UEFI target call no __chkstk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var uefi = std.ArrayList([:0]const u8).empty;
+    try (TargetConfig{ .triple = "x86_64-unknown-uefi" }).cCodegenFlags(&uefi, a);
+    try std.testing.expectEqual(@as(usize, 1), uefi.items.len);
+    try std.testing.expectEqualStrings("-mno-stack-arg-probe", uefi.items[0]);
 }
 
 test "computeCacheKey: a field value does not stand for the next field" {

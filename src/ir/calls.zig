@@ -171,7 +171,7 @@ pub const CallResolver = struct {
                 .kind = .fn_pointer,
                 .return_type = fi.ret,
                 .target = target,
-                .prepends_ctx = self.l.implicit_ctx_enabled and fi.call_conv != .c,
+                .prepends_ctx = self.l.implicit_ctx_enabled and !fi.call_conv.isC(),
             },
         };
     }

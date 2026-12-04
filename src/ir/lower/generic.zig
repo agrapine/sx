@@ -177,7 +177,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // A monomorph keeps the declaration's C shape: the convention, the `...`
     // tail, and the declaration itself, which `@vaStart` reads its tail
     // requirement from.
-    self.builder.currentFunc().call_conv = if (ast.takesCConvention(fd)) .c else .default;
+    self.builder.currentFunc().call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     self.builder.currentFunc().is_c_variadic = fd.is_c_variadic;
     const saved_fn_decl_mono = self.current_fn_decl;
     defer self.current_fn_decl = saved_fn_decl_mono;

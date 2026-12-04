@@ -1647,7 +1647,7 @@ pub fn declSignatureType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
     var param_ids = std.ArrayList(TypeId).empty;
     defer param_ids.deinit(self.alloc);
     for (effective) |*param| param_ids.append(self.alloc, self.resolveParamType(param)) catch {};
-    const cc: types.TypeInfo.CallConv = if (ast.takesCConvention(fd)) .c else .default;
+    const cc = types.TypeInfo.CallConv.ofDecl(fd);
     return self.module.types.functionTypeVariadic(param_ids.items, self.resolveReturnType(fd), cc, is_c_variadic);
 }
 
@@ -2318,7 +2318,7 @@ pub fn tailAdmissible(self: *Lowering, ty: TypeId) bool {
             .pointer, .many_pointer => true,
             else => false,
         },
-        .function => |f| f.call_conv == .c,
+        .function => |f| f.call_conv.isC(),
         else => false,
     };
 }

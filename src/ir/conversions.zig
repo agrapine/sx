@@ -366,7 +366,7 @@ pub const CoercionResolver = struct {
         if (self.isVoidPointer(dst_ty) and self.isTypedAddress(src_ty)) return .ptr_to_void;
         if (self.isVoidPointer(src_ty)) {
             if (dst == .pointer or (dst == .many_pointer and dst.many_pointer.sentinel == null)) return .void_to_ptr;
-            if (dst == .function and dst.function.call_conv == .c) return .void_to_c_function;
+            if (dst == .function and dst.function.call_conv.isC()) return .void_to_c_function;
         }
         if (src == .many_pointer) {
             if (dst == .pointer and tt.sameType(src.many_pointer.element, dst.pointer.pointee)) return .many_to_single;

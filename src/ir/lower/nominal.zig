@@ -1092,6 +1092,7 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
                 const eff = self.accessorEffName(method_fd);
                 const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sd.name, eff }) catch continue;
                 self.program_index.registerFunction(qualified, method_fd, self.functionEnvironment(method_fd));
+                self.refuseWin64Function(method_fd);
             }
         }
         return;

@@ -362,7 +362,34 @@ pub const TypeInfo = union(enum) {
         is_c_variadic: bool = false,
     };
 
-    pub const CallConv = enum { default, c };
+    pub const CallConv = enum {
+        default,
+        c,
+        /// The Microsoft x64 convention on any x86-64 target.
+        win64,
+
+        /// The convention of a call of `fd`.
+        pub fn ofDecl(fd: *const ast.FnDecl) CallConv {
+            if (fd.abi == .win64) return .win64;
+            return if (ast.takesCConvention(fd)) .c else .default;
+        }
+
+        /// A C convention: the call passes no implicit sx context, and each
+        /// aggregate crosses as the convention places it.
+        pub fn isC(self: CallConv) bool {
+            return self != .default;
+        }
+
+        /// The `@abi(…)` of a function type of the convention, or the empty
+        /// string for the sx convention.
+        pub fn typeSuffix(self: CallConv) []const u8 {
+            return switch (self) {
+                .default => "",
+                .c => " @abi(.c)",
+                .win64 => " @abi(.win64)",
+            };
+        }
+    };
 
     pub const ClosureInfo = struct {
         params: []const TypeId,
@@ -2611,7 +2638,7 @@ pub const TypeTable = struct {
                     buf.appendSlice(alloc, " -> ") catch break :blk "(?)";
                     buf.appendSlice(alloc, self.formatTypeName(alloc, f.ret, leaf)) catch break :blk "(?)";
                 }
-                if (f.call_conv == .c) buf.appendSlice(alloc, " @abi(.c)") catch break :blk "(?)";
+                buf.appendSlice(alloc, f.call_conv.typeSuffix()) catch break :blk "(?)";
                 break :blk buf.toOwnedSlice(alloc) catch "(?)";
             },
             .closure => |co| blk: {

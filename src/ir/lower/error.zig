@@ -51,11 +51,11 @@ pub fn getTraceFids(self: *Lowering) struct { push: FuncId, clear: FuncId } {
 /// Error return-traces are emitted in debug-ish builds and skipped in
 /// release. `sx run` defaults to `-O0`
 /// (`.none`), the common dev path; `.default`/`.aggressive` are release.
-/// The opt level is the gate. A bare-metal target (`.none`, `.sox`) has no
-/// trace runtime and records no trace at any opt level.
+/// The opt level is the gate. A freestanding target (`.none`, `.sox`,
+/// `.uefi`) has no trace runtime and records no trace at any opt level.
 pub fn tracesEnabled(self: *Lowering) bool {
     const tc = self.target_config orelse return true; // no target → treat as debug
-    if (tc.isNone() or tc.isSox()) return false;
+    if (tc.isFreestanding()) return false;
     return tc.opt_level == .none or tc.opt_level == .less;
 }
 

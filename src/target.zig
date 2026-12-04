@@ -221,7 +221,7 @@ pub const TargetConfig = struct {
     /// model with PIC.
     pub fn takesCodeModel(self: TargetConfig) bool {
         if (self.isAarch64()) {
-            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows();
+            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows() and !self.isUefi();
             return switch (self.code_model) {
                 .kernel => false,
                 .tiny => elf,
@@ -234,8 +234,9 @@ pub const TargetConfig = struct {
     }
 
     /// The flags that give `@import c` sources the codegen of the sx code:
-    /// the relocation model, the code model, `--no-builtins`, and no red zone
-    /// on an x86-64 `.none` kernel.
+    /// the relocation model, the code model, `--no-builtins`, no red zone on
+    /// an x86-64 `.none` kernel, and no stack probe on a UEFI target, whose
+    /// image has no `__chkstk` to call.
     pub fn cCodegenFlags(self: TargetConfig, out: *std.ArrayList([:0]const u8), allocator: std.mem.Allocator) !void {
         if (self.reloc_model == .static) try out.append(allocator, "-fno-pic");
         if (self.code_model != .default) try out.append(allocator, switch (self.code_model) {
@@ -247,6 +248,7 @@ pub const TargetConfig = struct {
         });
         if (self.no_builtins) try out.append(allocator, "-fno-builtin");
         if (self.hasNoRedZone()) try out.append(allocator, "-mno-red-zone");
+        if (self.isUefi()) try out.append(allocator, "-mno-stack-arg-probe");
     }
 
     /// An x86-64 `.none` kernel keeps no data below the stack pointer: an
@@ -365,9 +367,10 @@ pub const TargetConfig = struct {
 
     /// True for a bare-metal target that is not sox: a triple that names no
     /// hosted OS and has a `none` component (`aarch64-unknown-none-elf`,
-    /// `arm-none-eabi`). `aarch64-macos-none` is macOS.
+    /// `arm-none-eabi`). `aarch64-macos-none` is macOS, and `x86_64-none-uefi`
+    /// is UEFI.
     pub fn isNone(self: TargetConfig) bool {
-        if (self.sox) return false;
+        if (self.sox or self.isUefi()) return false;
         if (self.isWasm() or self.isWindows() or self.isAndroid() or self.isLinux() or self.isIOS() or self.isMacOS()) return false;
         var parts = std.mem.splitScalar(u8, self.effectiveTriple(), '-');
         _ = parts.next();
@@ -382,6 +385,23 @@ pub const TargetConfig = struct {
         return self.sox;
     }
 
+    /// True for a UEFI application (`x86_64-unknown-uefi`): a PE32+ image
+    /// that the firmware loads, with the Microsoft x64 convention.
+    pub fn isUefi(self: TargetConfig) bool {
+        return self.tripleContains("-uefi");
+    }
+
+    /// True for a target with no C library: `.none`, `.sox` and `.uefi`.
+    pub fn isFreestanding(self: TargetConfig) bool {
+        return self.isNone() or self.isSox() or self.isUefi();
+    }
+
+    /// True when the C convention of the target is the Microsoft x64
+    /// convention: an x86-64 Windows or UEFI target.
+    pub fn isWin64(self: TargetConfig) bool {
+        return self.isX86_64() and (self.isWindows() or self.isUefi());
+    }
+
     /// How many pointer-sized words the target's C `va_list` occupies.
     ///
     /// x86-64 SysV holds a three-word register-save record; AArch64 AAPCS holds
@@ -390,7 +410,7 @@ pub const TargetConfig = struct {
     /// the COMPOSITE shape: the C parameter points at the record. A count of
     /// one is the POINTER-LIKE shape: the C parameter IS the word.
     pub fn vaListWords(self: TargetConfig) u8 {
-        if (self.isWindows()) return 1;
+        if (self.isWindows() or self.isUefi()) return 1;
         if (self.isX86_64()) return 3;
         if (self.isAarch64() and !self.isMacOS() and !self.isIOS()) return 4;
         return 1;
@@ -1106,24 +1126,66 @@ pub fn bareMetalLinkArgv(
     }
 }
 
+/// The linker of a `.uefi` link: the `--linker` command, else the `lld-link`
+/// of a discovered `zig`, else `lld-link` on the PATH.
+fn uefiLinker(allocator: std.mem.Allocator, tc: TargetConfig) ![]const []const u8 {
+    if (tc.linker) |cmd| return allocator.dupe([]const u8, &.{cmd});
+    if (zig_backend.discoverZig(allocator)) |found| return allocator.dupe([]const u8, &.{ found.path, "lld-link" });
+    return &.{"lld-link"};
+}
+
+/// The `lld-link` argv of a `.uefi` link: a PE32+ EFI application with no C
+/// library, the `--entry` symbol when given, then the objects, the libraries
+/// and the `--lflags`.
+pub fn uefiLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    linker: []const []const u8,
+    output_obj: []const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    libraries: []const []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.appendSlice(allocator, linker);
+    try argv.appendSlice(allocator, &.{ "/subsystem:efi_application", "/nodefaultlib" });
+    if (tc.entry) |symbol| try argv.append(allocator, try std.fmt.allocPrint(allocator, "/entry:{s}", .{symbol}));
+    try argv.append(allocator, try std.fmt.allocPrint(allocator, "/out:{s}", .{output_bin}));
+    try argv.append(allocator, output_obj);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "/libpath:{s}", .{lp}));
+    }
+    for (libraries) |lib| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "{s}.lib", .{lib}));
+    }
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
 pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, extra_objects: []const []const u8, output_bin: []const u8, libraries: []const []const u8, frameworks: []const []const u8, target_config: TargetConfig, has_jni_main: bool, tmp_dir: []const u8) !void {
     var argv = std.ArrayList([]const u8).empty;
 
     const bare_metal = target_config.isNone() or target_config.isSox();
-    const zig_linker = if (bare_metal) null else try selectZigLinker(allocator, target_config);
+    const uefi = target_config.isUefi();
+    const zig_linker = if (bare_metal or uefi) null else try selectZigLinker(allocator, target_config);
     // `link.exe` and `lld-link` take `/entry:`.
-    const msvc_link = !bare_metal and zig_linker == null and target_config.isWindows();
+    const msvc_link = uefi or (!bare_metal and zig_linker == null and target_config.isWindows());
     if (target_config.linker_script != null and !bare_metal) {
         std.debug.print("error: --linker-script applies to a .none or .sox target alone\n", .{});
         return error.LinkError;
     }
     if (target_config.entry != null and !bare_metal and !msvc_link) {
-        std.debug.print("error: --entry applies to a .none or .sox target, and to a Windows link through link.exe or lld-link\n", .{});
+        std.debug.print("error: --entry applies to a .none, .sox or .uefi target, and to a Windows link through link.exe or lld-link\n", .{});
         return error.LinkError;
     }
 
     if (bare_metal) {
         try bareMetalLinkArgv(&argv, allocator, try bareMetalLinker(allocator, target_config), output_obj, extra_objects, output_bin, libraries, target_config);
+    } else if (uefi) {
+        try uefiLinkArgv(&argv, allocator, try uefiLinker(allocator, target_config), output_obj, extra_objects, output_bin, libraries, target_config);
     } else if (zig_linker) |zig_path| {
         // Bundled-zig backend: macOS/Linux/Windows linked uniformly via
         // `zig cc`, which supplies lld + CRT + libc with no host toolchain.
@@ -1530,6 +1592,8 @@ pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]co
         "aarch64-unknown-none-elf"
     else if (eql(u8, raw, "x86_64-none") or eql(u8, raw, "x86_64-sox"))
         "x86_64-unknown-none-elf"
+    else if (eql(u8, raw, "x86_64-uefi"))
+        "x86_64-unknown-uefi"
     else
         raw;
     return allocator.dupeZ(u8, expanded);

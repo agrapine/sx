@@ -1205,7 +1205,7 @@ pub const Analyzer = struct {
         switch (node.data) {
             .fn_decl => |fd| {
                 const saved_cc = self.in_c_conv;
-                self.in_c_conv = fd.abi == .c;
+                self.in_c_conv = fd.abi == .c or fd.abi == .win64;
                 try self.pushScope();
                 try self.analyzeParams(fd.params);
                 try self.analyzeNode(fd.body);
@@ -1235,7 +1235,7 @@ pub const Analyzer = struct {
                     if (mnode.data == .fn_decl) {
                         const m = mnode.data.fn_decl;
                         const saved_cc = self.in_c_conv;
-                        self.in_c_conv = m.abi == .c;
+                        self.in_c_conv = m.abi == .c or m.abi == .win64;
                         try self.pushScope();
                         try self.analyzeParams(m.params);
                         try self.analyzeNode(m.body);
@@ -1400,7 +1400,7 @@ pub const Analyzer = struct {
             try self.diagnostics.append(self.allocator, .{
                 .level = .warn,
                 .span = span,
-                .message = "`context` is unavailable in an `@abi(.c)` function — the C ABI has no implicit context parameter; pass what you need explicitly",
+                .message = "`context` is unavailable in an `@abi(.c)` or `@abi(.win64)` function — a C convention has no implicit context parameter; pass what you need explicitly",
             });
             return;
         }
@@ -1468,7 +1468,7 @@ pub const Analyzer = struct {
                     });
                 }
                 const saved_cc = self.in_c_conv;
-                self.in_c_conv = fd.abi == .c;
+                self.in_c_conv = fd.abi == .c or fd.abi == .win64;
                 try self.pushScope();
                 try self.analyzeParams(fd.params);
                 try self.analyzeNode(fd.body);

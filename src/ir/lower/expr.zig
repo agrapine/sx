@@ -6529,6 +6529,14 @@ fn functionTypeValue(self: *Lowering, fd: *const ast.FnDecl) Ref {
     return self.boxAnyOf(str, .string, null);
 }
 
+fn callConvName(cc: types.TypeInfo.CallConv) []const u8 {
+    return switch (cc) {
+        .default => "default sx convention",
+        .c => "@abi(.c)",
+        .win64 => "@abi(.win64)",
+    };
+}
+
 /// The function `fid` as a value: a function pointer, or the closure the target
 /// slot takes. A diagnostic names it `name`.
 fn functionPointerValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) Ref {
@@ -6567,8 +6575,8 @@ fn functionPointerValue(self: *Lowering, fid: FuncId, name: []const u8, span: as
                 const func_cc = target_fn.call_conv;
                 if (func_cc != tt_info.function.call_conv) {
                     if (self.diagnostics) |d| {
-                        const want_cc = if (tt_info.function.call_conv == .c) "@abi(.c)" else "default sx convention";
-                        const have_cc = if (func_cc == .c) "@abi(.c)" else "default sx convention";
+                        const want_cc = callConvName(tt_info.function.call_conv);
+                        const have_cc = callConvName(func_cc);
                         d.addFmt(.err, span, "call-convention mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ name, have_cc, want_cc });
                     }
                     return self.poison(.unresolved);

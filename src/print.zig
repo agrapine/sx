@@ -1205,6 +1205,7 @@ fn printAbi(abi: ast.ABI, writer: Writer) anyerror!void {
     switch (abi) {
         .default => {},
         .c => try writer.writeAll(" @abi(.c)"),
+        .win64 => try writer.writeAll(" @abi(.win64)"),
         .naked => try writer.writeAll(" @abi(.naked)"),
     }
 }

@@ -679,6 +679,7 @@ test "emit: a payload enum's payload area is words of its header's alignment" {
 // which feed callconv(.c) / #extern signatures.
 
 const llvm = @import("../llvm_api.zig");
+const llvm_abi = @import("../backend/llvm/abi.zig");
 const cc = llvm.c;
 
 fn ownedFields(module: *Module, field_tys: []const TypeId) []const types.TypeInfo.StructInfo.Field {
@@ -781,6 +782,41 @@ test "emit: System V AMD64 classifies unions, mixed aggregates, and register exh
     }
     try std.testing.expect(x86.abiLowering().classifyParam(three_f, x86.toLLVMType(three_f), true, &budget) == .indirect);
     try std.testing.expect(x86.abiLowering().classifyParam(union_hu, x86.toLLVMType(union_hu), true, &budget) == .direct);
+}
+
+test "emit: the Microsoft x64 convention passes an aggregate of 1, 2, 4 or 8 bytes as an integer and any other by pointer" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    const one = internStruct(&module, "One", &.{.u8});
+    const two = internStruct(&module, "Two", &.{ .u8, .u8 });
+    const three = internStruct(&module, "Three", &.{ .u8, .u8, .u8 });
+    const four = internStruct(&module, "Four", &.{.f32});
+    const eight = internStruct(&module, "Eight", &.{ .f32, .f32 });
+    const guid = internStruct(&module, "Guid", &.{ .u32, .u16, .u16, module.types.arrayOf(.u8, 8) });
+
+    var windows = LLVMEmitter.init(alloc, &module, "test_win64_windows", .{ .triple = "x86_64-windows-msvc" });
+    defer windows.deinit();
+    var kernel = LLVMEmitter.init(alloc, &module, "test_win64_kernel", .{ .triple = "x86_64-unknown-none-elf" });
+    defer kernel.deinit();
+
+    const win64 = [_]llvm_abi.AbiLowering{ windows.abiLowering(), kernel.abiLoweringFor(.win64) };
+    for (win64) |abi| {
+        const e = abi.e;
+        try std.testing.expect(abi.abiCoerceParamType(one, e.toLLVMType(one)) == e.cached_i8);
+        try std.testing.expect(abi.abiCoerceParamType(two, e.toLLVMType(two)) == e.cached_i16);
+        try std.testing.expect(abi.needsByval(three, e.toLLVMType(three), true));
+        try std.testing.expect(abi.abiCoerceParamType(four, e.toLLVMType(four)) == e.cached_i32);
+        try std.testing.expect(abi.abiCoerceParamType(eight, e.toLLVMType(eight)) == e.cached_i64);
+        try std.testing.expect(abi.needsByval(guid, e.toLLVMType(guid), true));
+        try std.testing.expect(!abi.usesLlvmByvalAttr());
+    }
+
+    // The C convention of the kernel is System V.
+    var sysv_elems = [_]cc.LLVMTypeRef{ kernel.cached_i64, kernel.cached_i64 };
+    const sysv_guid = cc.LLVMStructTypeInContext(kernel.context, &sysv_elems, 2, 0);
+    try std.testing.expect(kernel.abiLoweringFor(.c).abiCoerceParamType(guid, kernel.toLLVMType(guid)) == sysv_guid);
 }
 
 // Default ABI must pack ≤8-byte non-HFA structs (Color-shaped
