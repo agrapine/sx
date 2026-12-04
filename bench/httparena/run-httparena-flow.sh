@@ -181,23 +181,46 @@ progress() { # log-file
         }' "$1"
 }
 
+# The PID of the command that run_logged runs, while it runs.
+ACTIVE_PID=
+TOOLBOX_STARTED=0
+
 # Runs a command with its output in a log file. While the command runs, the
 # script logs where it is each PROGRESS_EVERY seconds, so that a long step is
 # never silent.
 run_logged() { # log-file label command...
-    local out=$1 label=$2 pid waited=0 status=0
+    local out=$1 label=$2 waited=0 status=0
     shift 2
     "$@" > "$out" 2>&1 &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
+    ACTIVE_PID=$!
+    while kill -0 "$ACTIVE_PID" 2>/dev/null; do
         sleep 1
         waited=$((waited + 1))
-        if [ $((waited % PROGRESS_EVERY)) -eq 0 ]; then
+        if [ "$PROGRESS_EVERY" -gt 0 ] && [ $((waited % PROGRESS_EVERY)) -eq 0 ]; then
             log "$label: $(progress "$out"), ${waited}s"
         fi
     done
-    wait "$pid" || status=$?
+    wait "$ACTIVE_PID" || status=$?
+    ACTIVE_PID=
     return "$status"
+}
+
+# Sends TERM to a process and to each of its descendants. A background command
+# ignores SIGINT, and a TERM to the script alone does not reach it. The whole
+# tree is listed before the first kill: a child whose parent stopped is no
+# longer found under it.
+stop_tree() { # pid
+    local pids=("$1") i=0 child
+    while [ "$i" -lt "${#pids[@]}" ]; do
+        for child in $(pgrep -P "${pids[$i]}" || true); do pids+=("$child"); done
+        i=$((i + 1))
+    done
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+}
+
+cleanup() {
+    if [ -n "$ACTIVE_PID" ]; then stop_tree "$ACTIVE_PID"; fi
+    if [ "$TOOLBOX_STARTED" = 1 ]; then stop_toolbox; fi
 }
 
 have_image() { [ "$REBUILD_IMAGES" != 1 ] && docker image inspect "$1" >/dev/null 2>&1; }
@@ -267,6 +290,7 @@ build_sx() {
 # its network namespace.
 start_toolbox() {
     docker rm -f "$NETNS" >/dev/null 2>&1 || true
+    TOOLBOX_STARTED=1
     docker run -d --name "$NETNS" --cgroupns host \
         --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" -e HOME=/tmp \
         --security-opt seccomp=unconfined \
@@ -417,6 +441,10 @@ LOG_DIR="${LOG_DIR:-$HTTPARENA_DIR/../logs/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$LOG_DIR"
 log "mode $MODE, server CPUs $SERVER_CPUS, load generator CPUs $LOADGEN_CPUS, $THREADS threads, $RUNS runs of $DURATION, logs in $LOG_DIR"
 
+trap cleanup EXIT
+trap 'log "stopping on SIGINT"; exit 130' INT
+trap 'log "stopping on SIGTERM"; exit 143' TERM
+
 fetch_httparena
 patch_httparena
 build_loadgen_images
@@ -425,7 +453,6 @@ if [ "$MODE" = images-only ]; then log "images ready"; exit 0; fi
 
 build_sx
 start_toolbox
-trap stop_toolbox EXIT
 validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
 if [ "$MODE" = validate-only ]; then exit 0; fi
 

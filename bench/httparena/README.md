@@ -113,6 +113,10 @@ The script does these steps:
 
 The log shows `***` in place of `FORGEJO_TOKEN` and `SAK_TRACKER_TOKEN`.
 
+When the script exits, on `SIGINT` and `SIGTERM` too, it sends `SIGTERM` to
+the image build or `benchmark.sh` that runs in the background, and to each of
+its child processes. Then it removes the toolbox container.
+
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
 `sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). `full`
 removes the `results` directory of `HTTPARENA_CACHE` and `image-digests.json`
@@ -129,7 +133,7 @@ result files of the last full run in `HTTPARENA_CACHE`, and the script gives
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
 | `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
-| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. |
+| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. `0` gives no progress lines. |
 | `PUBLISH_SITE` | `0` | With `1` (and `PUSH_RESULTS=1`), the script starts the publish flow of sx-lang.org. |
 | `SAK_URL` | `https://sak.swipelab.com` | The sak server that gets the flow run. |
 | `SITE_PUBLISH_TASK_ID` | empty | The sak task of the publish flow run. |
