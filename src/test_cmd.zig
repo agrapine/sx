@@ -371,7 +371,7 @@ pub fn run(
             compile_line_live = false;
             comp.renderDiagnostics();
 
-            const can_cache = cache_ready and !comp.diagnostics.hasWarnings() and !comp.ir_module.?.comptime_host_effects;
+            const can_cache = cache_ready and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects;
             const link_target: []const u8 = if (target_config.output_path) |out|
                 out
             else if (opts.no_run)

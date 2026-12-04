@@ -262,6 +262,9 @@ pub const LLVMEmitter = struct {
     // when set, so an invalid/placeholder initializer never reaches the object
     // file or the JIT — the emit-time diagnostic is the surfaced error.
     comptime_failed: bool = false,
+    /// The emitter printed a warning. An object cache hit skips the emitter,
+    /// so a compile with a warning is not cached.
+    warned: bool = false,
     // Set when LLVM emission encounters an IR invariant violation that has
     // already produced a specific diagnostic. The driver aborts before
     // verification/optimization/object emission, so malformed placeholder IR
@@ -812,6 +815,7 @@ pub const LLVMEmitter = struct {
     /// Warn that dead-code elimination drops `what` `name`, which `@section`
     /// places in `section`: nothing exports it and nothing reaches it.
     fn warnDroppedSection(self: *LLVMEmitter, site: ?ir_inst.DeclSite, what: []const u8, name: []const u8, section: StringId) void {
+        self.warned = true;
         if (!self.print_emission_diagnostics) return;
         const message = std.fmt.allocPrint(self.alloc, "the {s} '{s}' in section '{s}' is not exported and nothing uses it, so the binary drops it", .{
             what, name, self.ir_mod.types.getString(section),

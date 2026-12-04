@@ -5067,6 +5067,13 @@ fn refusedAsm(self: *Lowering, ae: *const ast.AsmExpr) Ref {
 /// diagnostics, then emit the `inline_asm` op. Every rejection returns a
 /// poison instead of the op, so `hasErrors()` aborts the build on
 /// whichever diagnostic fired.
+/// Whether every alternative of `constraint` is an integer immediate.
+fn isImmediateConstraint(constraint: []const u8) bool {
+    if (constraint.len == 0) return false;
+    for (constraint) |ch| if (ch != 'i' and ch != 'n') return false;
+    return true;
+}
+
 pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref {
     defer self.endExposedProofs();
     const diags = self.diagnostics orelse return refusedAsm(self, ae);
@@ -5158,6 +5165,15 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     for (ae.operands) |op| {
         if (op.role == .out_place or std.mem.indexOfScalar(u8, op.constraint, '*') == null) continue;
         diags.addFmt(.err, op.payload.span, "asm constraint \"{s}\" is indirect: its operand is a place output, `-> *place`", .{op.constraint});
+        return refusedAsm(self, ae);
+    }
+
+    // (6) An immediate-only constraint (`"i"`, `"n"`) puts the operand's value
+    // into the instruction, so the value is known at compile time.
+    for (ae.operands) |op| {
+        if (op.role != .input or !isImmediateConstraint(op.constraint)) continue;
+        if (self.evalComptimeInt(op.payload) != null) continue;
+        diags.addFmt(.err, op.payload.span, "asm constraint \"{s}\" is an immediate: its operand is a compile-time integer", .{op.constraint});
         return refusedAsm(self, ae);
     }
 
