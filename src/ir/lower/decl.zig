@@ -3286,8 +3286,9 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
 
 /// The address of the function `v` names, as a static constant of function
 /// type `ty`. Null when `v` names no declared, non-generic function or `ty` is
-/// no function type. A function the module of `v` does not see, and a
-/// signature other than `ty`, are reported.
+/// no function type. A function the module of `v` does not see, a signature
+/// other than `ty`, and an extern whose C ABI takes or gives a slice as one
+/// pointer are reported.
 pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.ConstantValue {
     if (v.data != .identifier or ty.isBuiltin() or self.module.types.get(ty) != .function) return null;
     const name = v.data.identifier.name;
@@ -3318,11 +3319,12 @@ pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.Const
         self.module.getFunctionMut(fid).ret = self.resolveReturnType(fd);
     }
     const sig = self.functionSignatureType(fid) orelse return null;
-    if (sig != ty) {
+    if (!self.module.types.sameType(sig, ty)) {
         if (self.diagnostics) |d|
             d.addFmt(.err, v.span, "'{s}' is a '{s}', and this value must be a '{s}'", .{ name, self.formatTypeName(sig), self.formatTypeName(ty) });
         return null;
     }
+    if (fd.extern_export == .extern_ and self.refuseSliceCollapsingValue(fid, name, v.span)) return null;
     self.static_fn_refs.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name, .shadow = selected == .func }) catch @panic("out of memory");
     return .{ .func_ref = fid };
 }
@@ -3431,6 +3433,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
                 }
                 if (self.constExprValue(v, var_ty)) |cv| break :blk cv;
             }
+            if (errorCount(self) != errors_before) break :blk null;
             if (self.constFuncRef(v, var_ty)) |cv| break :blk cv;
             if (errorCount(self) != errors_before) break :blk null;
             if (self.diagnostics) |d|
