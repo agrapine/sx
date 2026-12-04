@@ -5063,10 +5063,6 @@ fn refusedAsm(self: *Lowering, ae: *const ast.AsmExpr) Ref {
     return self.poison(self.asmResultType(ae));
 }
 
-/// Inline assembly lowering: validate the asm shape with specific named
-/// diagnostics, then emit the `inline_asm` op. Every rejection returns a
-/// poison instead of the op, so `hasErrors()` aborts the build on
-/// whichever diagnostic fired.
 /// Whether every alternative of `constraint` is an integer immediate.
 fn isImmediateConstraint(constraint: []const u8) bool {
     if (constraint.len == 0) return false;
@@ -5074,6 +5070,10 @@ fn isImmediateConstraint(constraint: []const u8) bool {
     return true;
 }
 
+/// Inline assembly lowering: validate the asm shape with specific named
+/// diagnostics, then emit the `inline_asm` op. Every rejection returns a
+/// poison instead of the op, so `hasErrors()` aborts the build on
+/// whichever diagnostic fired.
 pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref {
     defer self.endExposedProofs();
     const diags = self.diagnostics orelse return refusedAsm(self, ae);
