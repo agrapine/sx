@@ -4765,8 +4765,13 @@ fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     for (c.args) |a| {
         if (!self.authored_call_defaults.contains(a)) written += 1;
     }
-    if (written < 2 or c.args.len != 3) {
+    if (written < 2 or written > 3) {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{written});
+        return self.poison(.unresolved);
+    }
+    // A spread of a runtime width stops the call from filling the default.
+    if (c.args.len != 3) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'", .{});
         return self.poison(.unresolved);
     }
     const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
