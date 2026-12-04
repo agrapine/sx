@@ -367,7 +367,7 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 ## Standard Library
 
-`modules/std.sx`: `print`, `List($T)`, string helpers, the `Allocator` interface, and the spread `mem` scope: `GPA`, `Arena`, and `a.create(T)` / `a.free(x)` on any `Allocator`.
+`modules/std.sx`: `print`, `List($T)`, string helpers, the `Allocator` interface, and the spread `mem` scope: `Arena`, `TrackingAllocator`, and `a.create(T)` / `a.free(x)` on any `Allocator`.
 
 **Containers** — `List`, `HashMap` and `IndexMap` keep their allocator: the one current where the container is made, or the one its literal names (`xs : List(i64) = .{ allocator = arena };`). Their methods take none.
 

@@ -14,7 +14,7 @@
 //!   - `.declared` — stdlib owns the canonical declaration, and the compiler
 //!     recognizes it by (module, name) identity plus, for a struct, its field
 //!     shape. `@SourceSite`, `@BuildSink`, `@BuildShape`, `@VaList`,
-//!     `@volatileLoad`, `@volatileStore`, `@isComptime`, `@panic`, the `@va`
+//!     `@volatileLoad`, `@volatileStore`, `@comptime.malloc`, `@panic`, the `@va`
 //!     cursor operations.
 //!   - `.compiler_formed` — the compiler FORMS the type; there is no
 //!     declaration anywhere, so declaring the name is an error wherever it
@@ -129,26 +129,26 @@ pub const entries = [_]Contract{
     .{ .name = "@emitObject", .module = "modules/compiler.sx" },
     .{ .name = "@link", .module = "modules/compiler.sx" },
     .{ .name = "@buildFlags", .module = "modules/compiler.sx" },
-    .{ .name = "@comptimeFsOpen", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsClose", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRead", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsWrite", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSeek", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetLength", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsAccess", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsCreateDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsDeleteFile", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsDeleteDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRename", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetMode", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRealPath", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSymLink", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsReadLink", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsOpenDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsReadDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsCloseDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.open", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.close", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.read", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.write", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.seek", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setLength", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.modifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.access", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.createDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.deleteFile", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.deleteDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.rename", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setMode", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.realPath", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.symLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.readLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.openDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.readDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.closeDir", .module = "modules/std/fs/comptime.sx" },
     // The build state: the compiler snapshots and materializes the instance
     // by this field order, and the driver reads / writes fields by name.
     .{
@@ -213,7 +213,8 @@ pub const entries = [_]Contract{
     .{ .name = "@variant", .module = "modules/std/core.sx" },
     .{ .name = "@convert", .module = "modules/std/core.sx" },
     .{ .name = "@reinterpret", .module = "modules/std/core.sx" },
-    .{ .name = "@isComptime", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.malloc", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.free", .module = "modules/std/core.sx" },
     .{ .name = "@trap", .module = "modules/std/core.sx" },
     .{ .name = "@memcpy", .module = "modules/std/core.sx" },
     .{ .name = "@memmove", .module = "modules/std/core.sx" },

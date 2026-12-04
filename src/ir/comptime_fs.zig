@@ -1,5 +1,5 @@
 //! The file system of the machine that runs the compiler, behind the
-//! `@comptimeFs*` intrinsics of std/fs/comptime.sx. Each call goes to the
+//! `@comptime.fs` intrinsics of std/fs/comptime.sx. Each call goes to the
 //! host's libc with the host's flags, layouts and errno, whatever the target
 //! of the build.
 

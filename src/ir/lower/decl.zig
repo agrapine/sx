@@ -302,10 +302,10 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // emitted.
     _ = self.typeWaitingFields();
     // Pass 1b: emit the process-wide default Context global, statically
-    // initialised to a CAllocator-backed Allocator value. Used by FFI
+    // initialised to a SystemAllocator-backed Allocator value. Used by FFI
     // wrappers and by the interp's `callWithDefaultContext` entry.
     // Only fires when the program imports `std.sx` (so Context +
-    // Allocator + CAllocator are all registered).
+    // Allocator + SystemAllocator are all registered).
     self.emitDefaultContextGlobal();
     initializeContextReaders(self);
     self.refuseUnexplainedFields();

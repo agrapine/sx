@@ -1818,7 +1818,7 @@ pub fn evalComptimeString(self: *Lowering, expr: *const Node) ?[:0]const u8 {
     // Case 2: evaluate on the comptime VM (the SOLE evaluator), reusing
     // the parent module. The parent's `scanDecls` pass has already registered
     // every type / protocol / impl / thunk the comptime call may need
-    // (Allocator, CAllocator, Context, the per-impl thunks); a fresh empty
+    // (Allocator, SystemAllocator, Context, the per-impl thunks); a fresh empty
     // module would miss those and break `context.allocator.X`.
     //
     // Lowering-time IR can be malformed (e.g. a `ret Ref.none` left by an

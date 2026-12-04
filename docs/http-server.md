@@ -119,8 +119,8 @@ once each returned.
 
 - **The Server's constructing allocator must be thread-safe** where more
   than one thread serves (`reusePort` shards, a task of each connection
-  under `io.Threaded`): `GPA`/malloc — never an `Arena`.
-- **`GPA` is thread-safe** (malloc/free). **`Arena`
+  under `io.Threaded`): `mem.kAllocator`/malloc — never an `Arena`.
+- **`mem.kAllocator` is thread-safe** (malloc/free). **`Arena`
   allocates from any thread** when its parent is thread-safe. Its `reset` and
   `deinit` are not thread-safe. **Every other context-flowing allocator is not
   thread-safe** — never share one across threads.
@@ -170,7 +170,7 @@ counters). `stats()` sums the shards.
 
 - Returning a pointer into the `Request`/read-buffer from a handler and using it
   later — the buffer is reused by the next request.
-- Sharing an `Arena` (or any non-GPA allocator) across the shards.
+- Sharing an `Arena` (or any allocator that is not thread-safe) across the shards.
 - A handler that computes for long on a worker loop — it stalls the
   connections of its worker. Split the work, or wait through `context.io`.
 
@@ -266,7 +266,7 @@ hWs :: (rc: *http.RouteCtx) {
   thread-safe and outlives every upgraded connection: they return to it on
   the connection's thread after `onClose` returns, which nothing reports, so
   once a connection has upgraded the allocator stays live for the rest of
-  the process. The callbacks allocate through a GPA of their own thread.
+  the process. The callbacks allocate through the default context of their thread.
 
 The client is blocking and single-threaded:
 

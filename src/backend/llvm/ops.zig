@@ -104,13 +104,13 @@ pub const Ops = struct {
 
     pub fn emitIsComptime(self: Ops) void {
         // Compiled code is never the comptime interpreter → constant
-        // `false`. A `if @isComptime() { … }` branch becomes dead.
+        // `false`. A `if @comptime.active { … }` branch becomes dead.
         self.e.mapRef(c.LLVMConstInt(self.e.cached_i1, 0, 0));
     }
 
     pub fn emitInterpPrintFrames(self: Ops) void {
         // No interpreter stack in compiled code; this only ever sits in
-        // a dead `@isComptime()` branch. Emit nothing.
+        // a dead `@comptime.active` branch. Emit nothing.
         self.e.advanceRefCounter();
     }
 

@@ -1022,7 +1022,7 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
 /// Emit the process-wide default Context as an LLVM static constant.
 ///
 ///   @kDefaultContext = internal constant %Context {
-///     %Allocator { ptr null, i64 <CAllocator typeId>,       (each field in
+///     %Allocator { ptr null, i64 <SystemAllocator typeId>,       (each field in
 ///                  ptr @__thunk_CAllocator_Allocator_alloc_bytes,
 ///                  ptr @__thunk_CAllocator_Allocator_dealloc_bytes },
 ///     %Io { … },                                     its protocol's own
@@ -1038,7 +1038,7 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
 ///
 /// Used by FFI inbound wrappers and the interp's default-context call entry.
 /// Only emitted when the program imports `std.sx` — without that, Context /
-/// Allocator / CAllocator aren't registered and the global has no purpose.
+/// Allocator / SystemAllocator aren't registered and the global has no purpose.
 pub fn emitDefaultContextGlobal(self: *Lowering) void {
     emitDefaultContextGlobalImpl(self, .final);
 }
@@ -1073,7 +1073,7 @@ fn emitDefaultContextGlobalImpl(self: *Lowering, mode: enum { early, final }) vo
     // `@context.extend` declaration (the struct decl itself is empty —
     // allocator/io are declared in std/mem.sx and std/io.sx like any user
     // field), so the whole initializer flows through the declaration-default
-    // serializer; the stateless thunk tables come from the `xx mem.cAllocator` /
+    // serializer; the stateless thunk tables come from the `xx mem.kAllocator` /
     // `xx io.cBlocking` erasure folds. A field with NO matching declaration
     // (a hand-declared Context struct with its own fields, outside std) has
     // no constructible default — emit no global at all rather than a

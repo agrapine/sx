@@ -90,7 +90,7 @@ pub const Op = union(enum) {
     const_string: StringId,
     const_null,
     const_undef, // `---` undefined initializer
-    /// `@isComptime()` builtin. The SAME lowered IR is run by both
+    /// `@comptime.active` name. The SAME lowered IR is run by both
     /// the comptime interpreter and the compiled backend, so this can't fold at
     /// lower time: the interp evaluates it to `true`, emit_llvm emits constant
     /// `false`. Lets stdlib (`process.exit`, `@panic`) take a comptime-only
@@ -98,7 +98,7 @@ pub const Op = union(enum) {
     is_comptime,
     /// `trace.printInterpreterFrames()`. At comptime the interp
     /// walks its sx call-frame chain and appends it to the output; in compiled
-    /// code it's a no-op (only ever reached from a dead `@isComptime()` branch,
+    /// code it's a no-op (only ever reached from a dead `@comptime.active` branch,
     /// where there is no interpreter stack to walk).
     interp_print_frames,
     /// a return-trace frame value (`u64`) for the push site.
