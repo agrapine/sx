@@ -2968,6 +2968,23 @@ pub const SectionClaim = struct {
     owner: []const u8,
 };
 
+/// The declaration that exports a symbol.
+pub const ExportClaim = struct {
+    decl: *const anyopaque,
+    owner: []const u8,
+};
+
+/// Claim the exported `symbol` for `decl`: a diagnostic at `span` when
+/// another declaration exports it.
+fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, span: ast.Span) void {
+    const entry = self.export_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (!entry.found_existing) {
+        entry.value_ptr.* = .{ .decl = decl, .owner = owner };
+    } else if (entry.value_ptr.decl != decl) {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', which '{s}' exports", .{ owner, symbol, entry.value_ptr.owner });
+    }
+}
+
 /// The section `storage` names, claimed for `kind`: a diagnostic when an
 /// earlier declaration put another kind into it.
 pub fn claimSection(self: *Lowering, storage: ast.StorageAttrs, kind: SectionKind, owner: []const u8) ?StringId {
@@ -3005,13 +3022,14 @@ pub fn storageAlignment(self: *Lowering, storage: ast.StorageAttrs, ty: ?TypeId)
     return @intCast(n);
 }
 
-/// The `@align`, `@section` and `@export` of a module-scope binding onto
-/// its global `gid`. An exported global takes its symbol as its name.
-fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, storage: ast.StorageAttrs, kind: SectionKind, name: []const u8, export_symbol: ?[]const u8) void {
+/// The `@align`, `@section` and `@export` of the module-scope binding `decl`
+/// onto its global `gid`. An exported global takes its symbol as its name.
+fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, storage: ast.StorageAttrs, kind: SectionKind, name: []const u8, name_span: ast.Span, export_symbol: ?[]const u8) void {
     const global = &self.module.globals.items[gid.index()];
     global.alignment = storageAlignment(self, storage, global.ty);
     global.section = claimSection(self, storage, kind, name);
     if (export_symbol) |symbol| {
+        claimExport(self, symbol, decl, name, name_span);
         global.is_export = true;
         global.name = self.module.types.internString(symbol);
     }
@@ -3020,6 +3038,7 @@ fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, storage: ast.StorageAttr
 
 /// The `@align` and `@section` of function `fd` onto its function `fid`.
 pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, fd.name_span);
     const alignment = storageAlignment(self, fd.storage, null);
     const section = claimSection(self, fd.storage, .code, fd.name);
     const func = self.module.getFunctionMut(fid);
@@ -3062,7 +3081,7 @@ fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -3101,7 +3120,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
     if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
@@ -3177,7 +3196,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd.storage, .constant, cd.name, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -3237,7 +3256,7 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
             .is_const = false,
             .is_extern = vd.is_extern,
         });
-        placeGlobal(self, fresh, vd.storage, .variable, vd.name, exportSymbol(vd.is_export, vd.export_name, vd.name));
+        placeGlobal(self, fresh, vd, vd.storage, .variable, vd.name, vd.name_span, exportSymbol(vd.is_export, vd.export_name, vd.name));
         break :shared fresh;
     };
     const info = program_index_mod.GlobalInfo{ .id = gid, .ty = var_ty };

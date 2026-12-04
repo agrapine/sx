@@ -1113,6 +1113,8 @@ pub const Lowering = struct {
     evaluated_constants: std.AutoHashMapUnmanaged(*const ast.ConstDecl, inst_mod.GlobalId) = .empty,
     /// The first declaration placed in each `@section`, by section name.
     section_claims: std.StringHashMapUnmanaged(lower_decl.SectionClaim) = .empty,
+    /// The declaration that exports each symbol, by symbol.
+    export_claims: std.StringHashMapUnmanaged(lower_decl.ExportClaim) = .empty,
     /// Set while a global's initializer is folded with each part no constant
     /// holds standing in as a zero value; `reached` records one.
     unfoldable_probe: ?UnfoldableProbe = null,
