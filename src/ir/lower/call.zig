@@ -1185,6 +1185,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         // so lower them here (before generic arg lowering) like reflection calls.
         if (self.tryLowerAtomicIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerVolatileIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
+        if (tryLowerMemoryIntrinsic(self, c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerCursorIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerBitIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerSimdIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
@@ -1199,6 +1200,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             if (self.tryLowerReflectionCall(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerAtomicIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerVolatileIntrinsic(sf.decl.name, c)) |ref| return ref;
+            if (tryLowerMemoryIntrinsic(self, sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerCursorIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerBitIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerSimdIntrinsic(sf.decl.name, c)) |ref| return ref;
@@ -1279,6 +1281,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (self.tryLowerReflectionCall(fd.name, c)) |ref| return ref;
                 if (self.tryLowerAtomicIntrinsic(fd.name, c)) |ref| return ref;
                 if (self.tryLowerVolatileIntrinsic(fd.name, c)) |ref| return ref;
+                if (tryLowerMemoryIntrinsic(self, fd.name, c)) |ref| return ref;
                 if (self.tryLowerCursorIntrinsic(fd.name, c)) |ref| return ref;
                 if (self.tryLowerBitIntrinsic(fd.name, c)) |ref| return ref;
                 if (self.tryLowerSimdIntrinsic(fd.name, c)) |ref| return ref;
@@ -3053,6 +3056,11 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@volatileStore",
         .@"@simdSplat",
         .@"@isComptime",
+        .@"@trap",
+        .@"@memcpy",
+        .@"@memmove",
+        .@"@memset",
+        .@"@memcmp",
         .@"@tests",
         .@"@error",
         .@"@vaStart",
@@ -3422,6 +3430,11 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
+        .@"@trap",
+        .@"@memcpy",
+        .@"@memmove",
+        .@"@memset",
+        .@"@memcmp",
         .@"@tests",
         .@"@error",
         .@"@vaStart",
@@ -3680,6 +3693,11 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         => true,
 
         .@"@isComptime",
+        .@"@trap",
+        .@"@memcpy",
+        .@"@memmove",
+        .@"@memset",
+        .@"@memcmp",
         .@"@tests",
         .@"@error",
         .@"@vaStart",
@@ -3853,6 +3871,64 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
 
     self.builder.emitVoid(.{ .volatile_store = .{ .ptr = ptr, .val = val, .val_ty = elem_ty } }, .void);
     return Ref.none; // store has a void result
+}
+
+/// Lower `@trap`, `@memcpy`, `@memmove`, `@memset` and `@memcmp`
+/// (`modules/std/core.sx`) to their `call_builtin` ops. The pointer operands
+/// convert to `*void` as a typed parameter does. `len` keeps its own integer
+/// type: the backend widens it to the target size type, so a call
+/// monomorphizes nothing.
+fn tryLowerMemoryIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
+    const id = intrinsics.findByName(name) orelse return null;
+    const builtin: inst_mod.BuiltinId = switch (id) {
+        .@"@trap" => .trap,
+        .@"@memcpy" => .mem_copy,
+        .@"@memmove" => .mem_move,
+        .@"@memset" => .mem_set,
+        .@"@memcmp" => .mem_cmp,
+        else => return null,
+    };
+    const entry = intrinsics.byId(id);
+    if (c.args.len != entry.arity) {
+        reportIntrinsicError(self, c.callee.span, "{s} expects {d} arguments", .{ name, entry.arity });
+        return self.poison(.unresolved);
+    }
+    if (builtin == .trap) {
+        const ref = self.builder.callBuiltin(.trap, &.{}, .noreturn);
+        self.builder.emitUnreachable();
+        return ref;
+    }
+    const void_ptr = self.module.types.ptrTo(.void);
+    var args: [3]Ref = undefined;
+    for (0..2) |i| {
+        if (i == 1 and builtin == .mem_set) {
+            args[1] = lowerMemoryOperand(self, c.args[1], .u8) orelse return self.poison(.unresolved);
+            continue;
+        }
+        args[i] = lowerMemoryOperand(self, c.args[i], void_ptr) orelse return self.poison(.unresolved);
+    }
+    const len = self.lowerExpr(c.args[2]);
+    const len_ty = self.builder.getRefType(len);
+    if (len_ty == .unresolved) return self.poison(.unresolved);
+    if (!self.module.types.isIntegerType(len_ty)) {
+        reportIntrinsicError(self, c.args[2].span, "{s} needs an integer length — '{s}' is not an integer type", .{ name, self.formatTypeName(len_ty) });
+        return self.poison(.unresolved);
+    }
+    args[2] = len;
+    return self.builder.callBuiltin(builtin, &args, entry.ret.?);
+}
+
+/// `arg` lowered against `ty`, or null when the conversion is refused.
+fn lowerMemoryOperand(self: *Lowering, arg: *const Node, ty: TypeId) ?Ref {
+    const saved_target = self.target_type;
+    self.target_type = ty;
+    defer self.target_type = saved_target;
+    const raw = self.lowerExpr(arg);
+    const raw_ty = self.builder.getRefType(raw);
+    if (raw_ty == .unresolved) return null;
+    const converted = self.coerceChecked(raw, raw_ty, ty);
+    if (converted.refused) return null;
+    return converted.ref;
 }
 
 fn reportIntrinsicError(self: *Lowering, span: ast.Span, comptime fmt: []const u8, args: anytype) void {
@@ -4402,6 +4478,11 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@rawMakeAny",
         .@"@typeInfo",
         .@"@isComptime",
+        .@"@trap",
+        .@"@memcpy",
+        .@"@memmove",
+        .@"@memset",
+        .@"@memcmp",
         .@"@tests",
         .@"@error",
         .@"@envType",

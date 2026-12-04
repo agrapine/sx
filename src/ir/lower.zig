@@ -917,6 +917,9 @@ pub const Lowering = struct {
     /// Each context field's default as it folded, by its expression: null for
     /// one that does not fold.
     context_defaults: std.AutoHashMapUnmanaged(*const Node, ?inst_mod.ConstantValue) = .empty,
+    /// The functions a static initializer names by address; Pass 2c lowers
+    /// their bodies.
+    static_fn_refs: std.ArrayList([]const u8) = .empty,
     /// Whether the default context is emitted. Until then a global
     /// initializer's read of `context` does not fold and sets `context_wait`.
     context_settled: bool = false,
@@ -5738,6 +5741,7 @@ pub const Lowering = struct {
     pub const readsContext = lower_context_ext.readsContext;
     pub const defaultContextValue = lower_context_ext.defaultContextValue;
     pub const registerBorrowedDefaultGlobals = lower_context_ext.registerBorrowedDefaultGlobals;
+    pub const declareDefaultFunctions = lower_context_ext.declareDefaultFunctions;
     pub const assembleContextIfReady = lower_context_ext.assembleContextIfReady;
     pub const contextExtensionDefault = lower_context_ext.contextExtensionDefault;
     pub const hasContextExtension = lower_context_ext.hasContextExtension;
@@ -5760,6 +5764,7 @@ pub const Lowering = struct {
     pub const registerTopLevelGlobal = lower_decl.registerTopLevelGlobal;
     pub const registerGlobalAhead = lower_decl.registerGlobalAhead;
     pub const globalInitValue = lower_decl.globalInitValue;
+    pub const constFuncRef = lower_decl.constFuncRef;
     pub const globalInitValuePayload = lower_decl.globalInitValuePayload;
     pub const diagnoseNonConstGlobal = lower_decl.diagnoseNonConstGlobal;
     pub const resolveForwardIdentifierAliases = lower_decl.resolveForwardIdentifierAliases;

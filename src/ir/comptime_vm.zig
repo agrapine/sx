@@ -2358,6 +2358,7 @@ pub const Vm = struct {
         const module = self.module orelse return self.failMsg("comptime VM: call needs a module (not provided)");
         if (fid.index() >= module.functions.items.len) return self.failMsg("comptime VM: call to an out-of-range function id");
         const callee = module.getFunction(fid);
+        if (std.mem.eql(u8, module.types.getString(callee.name), "@panic")) return self.comptimePanic(callee, args, frame);
         const argbuf = self.gpa.alloc(Reg, args.len) catch @panic("comptime VM: out of memory (call args)");
         defer self.gpa.free(argbuf);
         for (args, 0..) |a, i| argbuf[i] = frame.get(a.index());
@@ -2392,6 +2393,31 @@ pub const Vm = struct {
         const result = try self.runInto(callee, argbuf, try self.retSlot(frame, ref, result_ty));
         if (callee.comptime_role == .run_wrapper) try self.checkRunEscape(module, callee.ret, callee.comptime_display_name orelse callee.name, result);
         return result;
+    }
+
+    /// A `@panic` the VM reaches writes `file:line: msg` to stderr, and the
+    /// compiler exits with code 1. A site with no line writes `msg` alone.
+    /// Under captured output the text is captured, and the evaluation fails.
+    fn comptimePanic(self: *Vm, callee: *const Function, args: []const Ref, frame: *Frame) Error!Reg {
+        const table = try self.requireTable();
+        const base: usize = if (callee.has_implicit_ctx) 1 else 0;
+        if (args.len < base + 2 or callee.params.len < base + 2) return self.failMsg("comptime @panic: missing arguments");
+        const msg = try self.readStringArg(table, frame.get(args[base].index()));
+        const site_ty = callee.params[base + 1].ty;
+        const site = frame.get(args[base + 1].index());
+        const file = try self.readStringArg(table, site + fieldOffset(table, site_ty, 0));
+        const line: i32 = @bitCast(@as(u32, @truncate(try self.machine.readWord(site + fieldOffset(table, site_ty, 2), 4))));
+        const text = if (line != 0)
+            std.fmt.allocPrint(self.gpa, "{s}:{d}: {s}\n", .{ file, line, msg }) catch @panic("comptime VM: out of memory (panic text)")
+        else
+            std.fmt.allocPrint(self.gpa, "{s}\n", .{msg}) catch @panic("comptime VM: out of memory (panic text)");
+        defer self.gpa.free(text);
+        if (self.capture_output) |cap| {
+            cap.appendSlice(self.gpa, text) catch {};
+            return self.failMsg("comptime test panicked");
+        }
+        _ = std.c.write(2, text.ptr, text.len);
+        std.c.exit(1);
     }
 
     /// The slot a call at `ref` receives its `ty` result in when that is an aggregate.
@@ -2584,6 +2610,18 @@ pub const Vm = struct {
     const max_builtin_alloc: usize = 1 << 28; // 256 MiB
 
     /// Read call arg `i` as a non-negative byte count (libc size/length arg).
+    /// The `len` operand of a byte-memory intrinsic, read at its own integer
+    /// type. A negative signed length is a comptime error.
+    fn memBuiltinLength(self: *Vm, len: Ref, frame: *Frame, ref_types: []const TypeId) Error!usize {
+        const table = try self.requireTable();
+        const layout = table.integerLayout(try self.refTy(ref_types, len)) orelse
+            return self.failMsg("comptime byte-memory intrinsic: the length is not an integer");
+        const word = layout.normalize(frame.get(len.index()));
+        if (layout.signed and @as(i64, @bitCast(word)) < 0)
+            return self.failMsg("comptime byte-memory intrinsic: the length is negative");
+        return std.math.cast(usize, word) orelse self.failMsg("comptime byte-memory intrinsic: the length is too large");
+    }
+
     fn argLen(self: *Vm, args: []const Ref, frame: *Frame, i: usize) Error!usize {
         const w: i64 = @bitCast(frame.get(args[i].index()));
         return std.math.cast(usize, w) orelse self.failMsg("comptime mem builtin: negative/oversized size arg");
@@ -3339,6 +3377,33 @@ pub const Vm = struct {
     /// builtin the VM doesn't model yet (caller bails).
     fn callBuiltinVm(self: *Vm, bi: inst_mod.BuiltinCall, ins_ty: TypeId, frame: *Frame, ref: usize, ref_types: []const TypeId) Error!?Reg {
         switch (bi.builtin) {
+            .trap => return self.failMsg("comptime code reached @trap()"),
+            .mem_copy, .mem_move, .mem_set, .mem_cmp => {
+                const n = try self.memBuiltinLength(bi.args[2], frame, ref_types);
+                if (n == 0) return @as(Reg, 0);
+                const a = frame.get(bi.args[0].index());
+                if (bi.builtin == .mem_set) {
+                    try self.touch(a, n, .write);
+                    @memset(try self.machine.bytes(a, n), @truncate(frame.get(bi.args[1].index())));
+                    return @as(Reg, 0);
+                }
+                const b = frame.get(bi.args[1].index());
+                if (bi.builtin == .mem_cmp) {
+                    try self.touch(a, n, .read);
+                    try self.touch(b, n, .read);
+                    return switch (std.mem.order(u8, try self.machine.bytes(a, n), try self.machine.bytes(b, n))) {
+                        .lt => @as(Reg, @bitCast(@as(i64, -1))),
+                        .eq => @as(Reg, 0),
+                        .gt => @as(Reg, 1),
+                    };
+                }
+                try self.touch(b, n, .read);
+                try self.touch(a, n, .write);
+                const d = try self.machine.bytes(a, n);
+                const src = try self.machine.bytes(b, n);
+                if (a < b) std.mem.copyForwards(u8, d, src) else std.mem.copyBackwards(u8, d, src);
+                return @as(Reg, 0);
+            },
             // `declare(name)` and `define(handle, info)` are plain sx in
             // `modules/std/meta.sx` over the compiler-API primitives
             // `declare_type` / `register_type` (`callCompilerFn`).

@@ -503,6 +503,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
                     },
                     else => {},
                 }
+                if (self.constFuncRef(expr, expected_ty)) |value| break :blk value;
             }
             if (expr.data == .field_access) {
                 const fa = expr.data.field_access;
