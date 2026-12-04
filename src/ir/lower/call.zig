@@ -503,6 +503,15 @@ pub fn selectUfcsGenericByReceiver(self: *Lowering, name: []const u8, args_ast: 
     return if (tie) null else best;
 }
 
+/// Report a top-level function `name` the reader's module does not see.
+pub fn reportHiddenFunction(self: *Lowering, name: []const u8, span: ast.Span) void {
+    const d = self.diagnostics orelse return;
+    if (nameAuthoredOnlyPrivately(self, name))
+        d.addFmt(.err, span, "'{s}' is private to its declaring module", .{name})
+    else
+        d.addFmt(.err, span, "'{s}' is not visible; @import the module that declares it", .{name});
+}
+
 /// True when every module authoring `name` declares it `private` (and at
 /// least one does). Steers the visibility-gate diagnostic: "@import the
 /// module that declares it" is useless advice for a private name.
@@ -1239,12 +1248,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             !self.isNameVisible(eff_name))
         {
             if (self.bareNameMissWaits(id_name)) return self.awaiting(.unresolved);
-            if (self.diagnostics) |d| {
-                if (nameAuthoredOnlyPrivately(self, eff_name))
-                    d.addFmt(.err, c.callee.span, "'{s}' is private to its declaring module", .{eff_name})
-                else
-                    d.addFmt(.err, c.callee.span, "'{s}' is not visible; @import the module that declares it", .{eff_name});
-            }
+            reportHiddenFunction(self, eff_name, c.callee.span);
             return self.poison(.unresolved);
         }
     }

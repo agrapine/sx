@@ -3286,7 +3286,8 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
 
 /// The address of the function `v` names, as a static constant of function
 /// type `ty`. Null when `v` names no declared, non-generic function or `ty` is
-/// no function type. A signature other than `ty` is reported.
+/// no function type. A function the module of `v` does not see, and a
+/// signature other than `ty`, are reported.
 pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.ConstantValue {
     if (v.data != .identifier or ty.isBuiltin() or self.module.types.get(ty) != .function) return null;
     const name = v.data.identifier.name;
@@ -3295,7 +3296,14 @@ pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.Const
     const selected = self.selectCallableAuthor(name, env, .non_generic);
     const fd: *const ast.FnDecl = switch (selected) {
         .func => |sf| sf.decl,
-        .none => self.program_index.lookup(.function, name) orelse return null,
+        .none => winner: {
+            const winner = self.program_index.lookup(.function, name) orelse return null;
+            if (!self.isNameVisible(name)) {
+                self.reportHiddenFunction(name, v.span);
+                return null;
+            }
+            break :winner winner;
+        },
         else => return null,
     };
     if (fd.type_params.len > 0 or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) return null;

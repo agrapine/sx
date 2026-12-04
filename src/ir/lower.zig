@@ -6068,6 +6068,7 @@ pub const Lowering = struct {
     pub const diagnoseMissingContext = lower_call.diagnoseMissingContext;
     pub const prependCtxIfNeeded = lower_call.prependCtxIfNeeded;
     pub const resolveFuncByName = lower_call.resolveFuncByName;
+    pub const reportHiddenFunction = lower_call.reportHiddenFunction;
     pub const resolveBuiltin = lower_call.resolveBuiltin;
     pub const lowerGenericCall = lower_call.lowerGenericCall;
     pub const tryLowerReflectionCall = lower_call.tryLowerReflectionCall;
