@@ -3453,11 +3453,12 @@ CONSTRAINT target refuses (no runtime values).
 `any` and the raw view `@Any` (`{data, typeId}`, built field-wise). From an
 interface value, it gives `*void` (the raw ctx), `@Interface`
 (`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
-set value, it gives `any`. Each also converts to an optional of its own
-type (`s as ?Speaker`). An optional receiver converts to an optional
-(`o as ?B` maps the conversion, under these rules, over a present payload)
-or to `any`. Every other target of an erased value is a compile error that
-names `as?`.
+set value, it gives `any`. Each converts to an optional as it converts to
+the payload: to its own type (`s as ?Speaker`) or to one of these targets
+(`s as ?*void`). An optional receiver converts to an optional (`o as ?B`
+maps the conversion, under these rules, over a present payload) or to
+`any`. Every other target of an erased value is a compile error that names
+the `as?` of the payload (`av as ?i64` names `as? i64`).
 
 **The queries.** `as?` takes only an erased receiver; a concrete receiver
 is a compile error, also in a generic body (branch with `inline if T is P`

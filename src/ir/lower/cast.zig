@@ -265,10 +265,18 @@ fn lowerStatic(self: *Lowering, c: *const ast.CastExpr, node: *const Node) Ref {
         if (dst != .any)
             return fail(self, node.span, "this value is optional ('{s}') — convert it to an optional ('as ?{s}') or unwrap it first", .{ self.formatTypeName(recv_ty), self.formatTypeName(dst) });
     }
-    if (isErased(self, recv_ty) and isOptional(self, dst) and self.module.types.sameType(self.module.types.get(dst).optional.child, recv_ty))
-        return self.builder.optionalWrap(self.lowerExpr(c.operand), dst);
     if (refuseErased(self, recv_ty, dst, node, .plain)) return self.typelessRecovery();
+    if (isErased(self, recv_ty) and isOptional(self, dst)) {
+        const to = payloadTarget(self, recv_ty, dst);
+        const value = if (self.module.types.sameType(to, recv_ty)) self.lowerExpr(c.operand) else convert(self, c, recv_ty, to, node);
+        return wrapTo(self, value, to, dst);
+    }
     warnRedundant(self, c, recv_ty, dst, node);
+    return convert(self, c, recv_ty, dst, node);
+}
+
+/// `x as dst` once the refusals passed: the operand lowered and converted.
+fn convert(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, dst: TypeId, node: *const Node) Ref {
     if (recv_ty == .any) {
         const av = self.lowerExpr(c.operand);
         return if (dst == .any) av else anyView(self, av, dst);
@@ -296,46 +304,61 @@ fn isErased(self: *Lowering, ty: TypeId) bool {
     return ty == .any or self.getProtocolInfo(ty) != null or self.isOpenSet(ty);
 }
 
+/// What `recv_ty` converts to when it converts to `dst`. An erased value
+/// converts to an optional as it converts to the payload under every layer,
+/// down to its own type.
+fn payloadTarget(self: *Lowering, recv_ty: TypeId, dst: TypeId) TypeId {
+    if (!isErased(self, recv_ty)) return dst;
+    const tt = &self.module.types;
+    var to = dst;
+    while (isOptional(self, to) and !tt.sameType(to, recv_ty)) to = tt.get(to).optional.child;
+    return to;
+}
+
+/// `value`, a `ty`, wrapped in each optional layer of `dst` above `ty`.
+fn wrapTo(self: *Lowering, value: Ref, ty: TypeId, dst: TypeId) Ref {
+    if (self.module.types.sameType(ty, dst)) return value;
+    return self.builder.optionalWrap(wrapTo(self, value, ty, self.module.types.get(dst).optional.child), dst);
+}
+
 /// Whether the erased receiver sits in an optional, which `as?` asks only once
 /// it is unwrapped.
 const Receiver = enum { plain, optional };
 
 /// Refuses what only a run-time check answers about an erased value: an `any`
 /// read as a concrete type, an interface value as a concrete type, a concrete
-/// pointer or another interface, an open set value as one of its members.
+/// pointer or another interface, an open set value as one of its members. The
+/// error names the `as?` query of the payload `dst` converts to.
 fn refuseErased(self: *Lowering, recv_ty: TypeId, dst: TypeId, node: *const Node, receiver: Receiver) bool {
     const ask = switch (receiver) {
         .plain => "",
         .optional => "unwrap it and ",
     };
+    const to = payloadTarget(self, recv_ty, dst);
     if (recv_ty == .any) {
-        if (dst == .any or self.coercionResolver().isAnyViewDst(dst)) return false;
-        _ = fail(self, node.span, "'as' does not read an 'any' — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+        if (to == .any or self.coercionResolver().isAnyViewDst(to)) return false;
+        _ = fail(self, node.span, "'as' does not read an 'any' — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(to) });
         return true;
     }
     if (self.getProtocolInfo(recv_ty) != null) {
-        switch (self.coercionResolver().classifyXX(recv_ty, dst)) {
+        switch (self.coercionResolver().classifyXX(recv_ty, to)) {
             .protocol_to_raw, .protocol_to_any, .no_op => return false,
-            .protocol_to_pointer => if (self.module.types.get(dst).pointer.pointee == .void) return false,
+            .protocol_to_pointer => if (self.module.types.get(to).pointer.pointee == .void) return false,
             .reerase_protocol => {
-                _ = fail(self, node.span, "an interface value re-erases through a run-time lookup — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
-                return true;
-            },
-            .reerase_protocol_wrap => {
-                _ = fail(self, node.span, "an interface value re-erases through a run-time lookup — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(self.module.types.get(dst).optional.child) });
+                _ = fail(self, node.span, "an interface value re-erases through a run-time lookup — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(to) });
                 return true;
             },
             else => {},
         }
-        _ = fail(self, node.span, "'as' cannot check which concrete type an interface value holds — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+        _ = fail(self, node.span, "'as' cannot check which concrete type an interface value holds — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(to) });
         return true;
     }
-    if (self.isOpenSet(recv_ty) and dst != recv_ty and dst != .any and !self.isOpenSet(dst)) {
-        if (self.openSetDeclaresMembership(dst, self.openSetOf(recv_ty).?.decl)) {
-            _ = fail(self, node.span, "'as' cannot check which member an open set value carries — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+    if (self.isOpenSet(recv_ty) and to != recv_ty and to != .any and !self.isOpenSet(to)) {
+        if (self.openSetDeclaresMembership(to, self.openSetOf(recv_ty).?.decl)) {
+            _ = fail(self, node.span, "'as' cannot check which member an open set value carries — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(to) });
             return true;
         }
-        _ = self.refuseOpenSetNonMemberTarget(recv_ty, dst, node.span);
+        _ = self.refuseOpenSetNonMemberTarget(recv_ty, to, node.span);
         return true;
     }
     return false;
@@ -369,40 +392,57 @@ fn anyView(self: *Lowering, av: Ref, dst: TypeId) Ref {
     return self.builder.structInit(&fields, dst);
 }
 
-/// `?A as ?B`: null stays null, a present `A` converts to `B`. A payload that a
-/// handle borrows is borrowed where the optional stores it.
+/// `?A as ?B`: null stays null, and a present `A` converts to `B`, through each
+/// optional layer the two share. A payload that a handle borrows is borrowed
+/// where the optional stores it.
 fn optionalToOptional(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, dst: TypeId, node: *const Node) Ref {
     const tt = &self.module.types;
-    const child = tt.get(recv_ty).optional.child;
-    const dst_child = tt.get(dst).optional.child;
-    if (refuseErased(self, child, dst_child, node, .optional)) return self.typelessRecovery();
-    warnRedundant(self, c, recv_ty, dst, node);
-    const erases = !child.isBuiltin() and tt.get(child) == .@"struct" and !isErased(self, child) and erasedInterface(self, dst_child) != null;
-    var slot: ?Ref = null;
-    if (erases) {
-        if (!self.isLvalueExpr(c.operand)) {
-            self.refuseRvalueInterfaceErasure(erasedInterface(self, dst_child).?, c.operand.span);
-            return self.poison(dst);
-        }
-        slot = self.lowerExprAsPtr(c.operand);
+    var from = recv_ty;
+    var to = dst;
+    while (isOptional(self, from) and isOptional(self, to)) {
+        from = tt.get(from).optional.child;
+        to = tt.get(to).optional.child;
     }
-    const opt_val = if (slot) |s| self.builder.load(s, recv_ty) else self.lowerExpr(c.operand);
+    if (refuseErased(self, from, to, node, .optional)) return self.typelessRecovery();
+    warnRedundant(self, c, recv_ty, dst, node);
+    const borrows = !from.isBuiltin() and tt.get(from) == .@"struct" and !isErased(self, from) and erasedInterface(self, to) != null;
+    if (!borrows) return mapPresent(self, .{ .value = self.lowerExpr(c.operand) }, recv_ty, dst, c.operand);
+    if (!self.isLvalueExpr(c.operand)) {
+        self.refuseRvalueInterfaceErasure(erasedInterface(self, to).?, c.operand.span);
+        return self.poison(dst);
+    }
+    return mapPresent(self, .{ .stored = self.lowerExprAsPtr(c.operand) }, recv_ty, dst, c.operand);
+}
+
+/// An optional or a payload to convert: its value, or the address that stores
+/// it.
+const Source = union(enum) { value: Ref, stored: Ref };
+
+/// The optional `src` (a `from`) converted to the optional `to`: null stays
+/// null, a present payload converts.
+fn mapPresent(self: *Lowering, src: Source, from: TypeId, to: TypeId, node: *const Node) Ref {
+    const tt = &self.module.types;
+    const from_child = tt.get(from).optional.child;
+    const opt_val = switch (src) {
+        .value => |v| v,
+        .stored => |s| self.builder.load(s, from),
+    };
     const has_val = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
     const some_bb = self.freshBlock("cast.some");
     const none_bb = self.freshBlock("cast.none");
-    const merge_bb = self.freshBlockWithParams("cast.merge", &.{dst});
+    const merge_bb = self.freshBlockWithParams("cast.merge", &.{to});
     self.builder.condBr(has_val, some_bb, &.{}, none_bb, &.{});
     self.builder.switchToBlock(some_bb);
-    const converted = if (slot) |s| blk: {
-        const iface = erasedInterface(self, dst_child).?;
-        const handle = self.buildProtocolErasure(self.optionalPayloadAddress(s, recv_ty), c.operand, tt.ptrTo(child), iface);
-        break :blk if (iface == dst_child) handle else self.builder.optionalWrap(handle, dst_child);
-    } else payload(self, self.builder.emit(.{ .optional_unwrap = .{ .operand = opt_val } }, child), child, dst_child, c.operand);
-    self.builder.br(merge_bb, &.{self.builder.optionalWrap(converted, dst)});
+    const inner: Source = switch (src) {
+        .value => |v| .{ .value = self.builder.emit(.{ .optional_unwrap = .{ .operand = v } }, from_child) },
+        .stored => |s| .{ .stored = self.optionalPayloadAddress(s, from) },
+    };
+    const converted = payload(self, inner, from_child, tt.get(to).optional.child, node);
+    self.builder.br(merge_bb, &.{self.builder.optionalWrap(converted, to)});
     self.builder.switchToBlock(none_bb);
-    self.builder.br(merge_bb, &.{self.builder.constNull(dst)});
+    self.builder.br(merge_bb, &.{self.builder.constNull(to)});
     self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, dst);
+    return self.builder.blockParam(merge_bb, 0, to);
 }
 
 /// The interface `ty` is, or the one `ty` holds as an optional.
@@ -415,15 +455,29 @@ fn erasedInterface(self: *Lowering, ty: TypeId) ?TypeId {
     return null;
 }
 
-/// The unwrapped payload `value` of the optional `node` converted to `dst`.
-/// The payload is a value with no storage of its own, so what boxes it boxes a
-/// copy.
-fn payload(self: *Lowering, value: Ref, child: TypeId, dst: TypeId, node: *const Node) Ref {
-    if (child == .any) return if (dst == .any) value else anyView(self, value, dst);
-    if (dst == .any) return lower_coerce.boxAnyOf(self, value, child, null);
+/// The payload `src` (a `from`) of the optional `node` converted to `to`. A
+/// stored payload is the concrete value a handle borrows. A payload value has
+/// no storage of its own, so what boxes it boxes a copy.
+fn payload(self: *Lowering, src: Source, from: TypeId, to: TypeId, node: *const Node) Ref {
+    const tt = &self.module.types;
+    if (isOptional(self, from) and isOptional(self, to)) return mapPresent(self, src, from, to, node);
+    const value = switch (src) {
+        .stored => |s| {
+            const iface = erasedInterface(self, to).?;
+            return wrapTo(self, self.buildProtocolErasure(s, node, tt.ptrTo(from), iface), iface, to);
+        },
+        .value => |v| v,
+    };
+    if (tt.sameType(from, to)) return value;
+    if (isErased(self, from) and isOptional(self, to)) {
+        const inner = payloadTarget(self, from, to);
+        return wrapTo(self, payload(self, src, from, inner, node), inner, to);
+    }
+    if (from == .any) return if (to == .any) value else anyView(self, value, to);
+    if (to == .any) return lower_coerce.boxAnyOf(self, value, from, null);
     const saved_target = self.target_type;
     const saved_postfix = self.xx_is_postfix;
-    self.target_type = dst;
+    self.target_type = to;
     self.xx_is_postfix = true;
     defer {
         self.target_type = saved_target;
