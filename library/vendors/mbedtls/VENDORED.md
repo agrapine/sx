@@ -21,7 +21,7 @@ c/include/sx_mbedtls_anchor.h       # sx-added: anchors -Ic/include (see below)
 ```
 
 `@import "vendors/mbedtls/mbedtls.sx"` compiles `c/library/*.c` through sx's
-content-addressed C-object cache and binds every `extern mbedtls` decl against
+content-addressed C-object cache and binds every `@extern(mbedtls)` decl against
 it — no system mbedTLS, no `zig cc`. A program that never imports it compiles
 none of it. The import supplies the `mbedtls` scope: the bindings are reached as
 `mbedtls.mbedtls_ssl_init`, `mbedtls.SslContext`, `mbedtls.MBEDTLS_SSL_IS_SERVER`,

@@ -393,7 +393,7 @@ Pair;
 **Terminators — one rule, applied wherever a statement or a declaration ENDS.**
 Top-level and local bindings, expression statements (a jump among them),
 assignments, `defer`, `@import` / `@insert` / `@error` and
-the other directive forms, and a function's `extern` / `=> expr`
+the other directive forms, and a function's `@extern(…)` / `=> expr`
 body all take the `;`. A `return` with nothing to return takes it the same way:
 
 ```sx
@@ -2225,7 +2225,7 @@ val := mp[2];             // 30
   its `extends =` and `implements =` declarations reach
 
 `*T` → `[*]T` requires `as [*]T`. Recovering a C-convention function
-from `*void` requires `as (Args) -> Result abi(.c)`. Other code-pointer
+from `*void` requires `as (Args) -> Result @abi(.c)`. Other code-pointer
 reads and ObjC downcasts use `@reinterpret`. No conversion adds a
 terminator guarantee.
 
@@ -2499,33 +2499,36 @@ Optionals work in `@run` blocks — `??`, `?!`, `if val :=`, null checks all sup
 
 ### C Interop
 
-C linkage is expressed with the postfix `extern` (import) and `export` (define +
-expose) keywords. `extern` declares a symbol defined elsewhere — a C function or
-data global resolved at link time; `export` is its dual — **define** a symbol in
-sx and expose it under the C ABI so C (or asm, or another language) can call it.
-Both imply `abi(.c)`, carry external linkage, and suppress the implicit sx
-context parameter. They are postfix modifiers, written in the slot after the
-`abi(...)` annotation.
+C linkage is expressed with the attributes `@extern(…)` (import) and
+`@export(…)` (define + expose). `@extern` declares a symbol defined elsewhere — a
+C function or data global resolved at link time; `@export` is its dual —
+**define** a symbol in sx and expose it under the C ABI so C (or asm, or another
+language) can call it. Both imply `@abi(.c)`, carry external linkage, and
+suppress the implicit sx context parameter. A function's attributes follow its
+return type in any order, each at most once: `@abi(…)`, `@extern(…)` or
+`@export(…)`, `@intrinsic(…)`, `@cpu.require(…)` and `@cpu.enable(…)`. An
+attribute keeps its parentheses with no argument (`@extern()`, `@export()`).
+`abi`, `extern` and `export` are ordinary names.
 
 ```sx
 // Declare a named library constant
 libc :: @library "c";
 sdl  :: @library "SDL3";
 
-// Functions — `extern` imports, `export` defines + exposes
-socket    :: (domain: i32, type: i32, protocol: i32) -> i32 extern libc;
-SDL_Init  :: (flags: u32) -> bool extern sdl;
-abs       :: (x: i32) -> i32 extern;            // no LIB: resolves from a framework / auto-linked lib
-writeFd   :: (fd: i32, buf: [*]u8, n: u64) -> i64 extern libc "write";  // [LIB] ["csym"] rename
-sx_square :: (x: i32) -> i32 export { x * x }   // define; C can call `sx_square`
-tripleC   :: (x: i32) -> i32 export "triple_c" { x * 3 }  // export under a C name
+// Functions — `@extern` imports, `@export` defines + exposes
+socket    :: (domain: i32, type: i32, protocol: i32) -> i32 @extern(libc);
+SDL_Init  :: (flags: u32) -> bool @extern(sdl);
+abs       :: (x: i32) -> i32 @extern();          // no LIB: resolves from a framework / auto-linked lib
+writeFd   :: (fd: i32, buf: [*]u8, n: u64) -> i64 @extern(libc, "write");  // (LIB, "csym") rename
+sx_square :: (x: i32) -> i32 @export() { x * x }   // define; C can call `sx_square`
+tripleC   :: (x: i32) -> i32 @export("triple_c") { x * 3 }  // export under a C name
 
-// Data globals — `extern` imports an external global
-__stdinp  : *void extern;
+// Data globals — `@extern` imports an external global
+__stdinp  : *void @extern();
 
-// Aggregates (Obj-C / JNI runtime classes) — postfix after the directive
-NSObject  :: @ObjcClass("NSObject") extern { alloc :: () -> *NSObject; }  // reference
-SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self) { … } }  // define
+// Aggregates (Obj-C / JNI runtime classes) — after the directive
+NSObject  :: @ObjcClass("NSObject") @extern() { alloc :: () -> *NSObject; }  // reference
+SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Self) { … } }  // define
 ```
 
 - `@library "name"` must be assigned to a named constant. The library is passed
@@ -2535,16 +2538,17 @@ SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self)
   before `main` starts, so the Objective-C runtime finds the classes of a
   framework that no C symbol of the program names. A framework that the host
   does not have (UIKit on macOS) is skipped.
-- `extern lib_ref` declares a function (or `<name> : <type> extern;` a data
-  global) as an external C symbol. The library reference is optional: when present
+- `@extern(lib_ref)` declares a function (or `<name> : <type> @extern(lib_ref);`
+  a data global) as an external C symbol. The library reference is optional: when present
   it is passed to the linker (`-lname` on Unix); when omitted, the symbol must
   resolve at link time from a framework or an already-linked / auto-detected
   library. The `@library` declaration + build-flag linking mechanism is a separate
-  axis — `extern` *references* a library, it does not declare one. `lib_ref` is
+  axis — `@extern` *references* a library, it does not declare one. `lib_ref` is
   the constant's name or a dotted path through the scopes that declare it:
-  `extern c.libc` names the `libc` declared in `c :: scope { … }`.
-- `extern lib_ref "c_symbol"` (and `export "c_symbol"`) renames the binding: the
-  sx name differs from the C symbol. This avoids name collisions (e.g. POSIX
+  `@extern(c.libc)` names the `libc` declared in `c :: scope { … }`.
+- `@extern(lib_ref, "c_symbol")`, `@extern("c_symbol")` and `@export("c_symbol")`
+  rename the binding: the sx name differs from the C symbol. An `@export` names
+  no library: it defines its symbol. This avoids name collisions (e.g. POSIX
   `write` vs an sx builtin) and gives an export a stable C-visible name.
 
 ### C Interop Type Mapping
@@ -2644,11 +2648,11 @@ compute :: (x: i32) -> i32 { x * x; }
 main :: () { }
 ```
 
-The convention is part of the type. An `abi(.c)`, `extern`, `export` or
-`abi(.naked)` function takes its arguments by the C convention with no implicit
-sx context, so its type states `abi(.c)`. The body of an `abi(.c)` or `export`
-function runs under `kDefaultContext`. The body of an `abi(.naked)` function is
-its assembly alone: it has no frame and no context. An `extern` takes a slice parameter
+The convention is part of the type. An `@abi(.c)`, `@extern` or `@export` or
+`@abi(.naked)` function takes its arguments by the C convention with no implicit
+sx context, so its type states `@abi(.c)`. The body of an `@abi(.c)` or `@export`
+function runs under `kDefaultContext`. The body of an `@abi(.naked)` function is
+its assembly alone: it has no frame and no context. An `@extern` takes a slice parameter
 or result as one C pointer, but a call through a function pointer passes the
 whole slice. Such an extern thus has no function-pointer value: call it by its
 name, or from a lambda.
@@ -2738,7 +2742,7 @@ sum :: (a: $T, b: T) -> T {
   A return takes no address of its value, so `-> *$R` matches only a pointer.
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
   back none, or one the return type cannot match — is refused at the return type, and so
-  is any return binder on an `extern`, which has no body.
+  is any return binder on an `@extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
@@ -2928,20 +2932,20 @@ pathJoin :: (..parts: []string) -> string { ... }
 A parameter list may end in `...`, C's variadic tail:
 
 ```sx
-printf :: (fmt: [*:0]u8, ...) -> i32 extern;
-tally  :: (n: i32, ...) -> i64 abi(.c) { ... }
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+tally  :: (n: i32, ...) -> i64 @abi(.c) { ... }
 ```
 
 The tail binds no name and no type, so it is a property of the signature rather
 than a parameter, and the **fixed count** is the number of entries before it —
 zero when the list is just `(...)`. It is legal on an **effective-C signature**
-only: a definition carrying `abi(.c)` or `export`, an `extern` declaration, or an
-`abi(.c)` function type. Each states the C shape with no implicit sx context, so
+only: a definition carrying `@abi(.c)` or `@export`, an `@extern` declaration, or an
+`@abi(.c)` function type. Each states the C shape with no implicit sx context, so
 the LLVM type is exactly what a C compiler builds for the same prototype.
-`abi(.naked)` and a `Closure` literal carry no such shape and refuse the tail.
+`@abi(.naked)` and a `Closure` literal carry no such shape and refuse the tail.
 
 A C prototype imported by `@import c { @include … }` keeps its tail: a
-declaration ending in `...` synthesizes an `extern` ending in `...`, over the
+declaration ending in `...` synthesizes an `@extern` ending in `...`, over the
 fixed parameters C wrote — none of them where C23 states no named parameter
 before the tail.
 
@@ -2955,7 +2959,7 @@ value carrying the C convention. Anything else — an aggregate, a `string` or
 slice (two words), a width C has no variadic slot for — is refused at the call,
 naming the argument.
 
-An `extern` declaration may instead end in `..name: []T`, the **homogeneous
+An `@extern` declaration may instead end in `..name: []T`, the **homogeneous
 constraint** over the tail: the author asserts every tail argument is a `T`.
 Each argument at or past the fixed count takes the ordinary implicit conversion
 to `T` — the one any typed parameter of `T` performs, so a string literal reaches
@@ -2970,21 +2974,21 @@ and are refused where the second is written.
 
 #### A C-variadic function type
 
-A function TYPE takes the same tail, and `abi(.c)` is the only spelling that
+A function TYPE takes the same tail, and `@abi(.c)` is the only spelling that
 gives it its C signature — a type carries no linkage slot:
 
 ```sx
-Callback :: (fixed: i32, ...) -> i64 abi(.c);
-Zero     :: (...) -> i64 abi(.c);
+Callback :: (fixed: i32, ...) -> i64 @abi(.c);
+Zero     :: (...) -> i64 @abi(.c);
 ```
 
 A signature with a body is a definition and a bodyless one is a function-type
-alias. `abi(...)` states a convention rather than a body, so it appears on
+alias. `@abi(...)` states a convention rather than a body, so it appears on
 both.
 
-The tail joins the type's identity. `(fixed: i32) -> i64 abi(.c)` and
-`(fixed: i32, ...) -> i64 abi(.c)` are different types, and so are
-`() -> i64 abi(.c)` and `(...) -> i64 abi(.c)`; a function binds only to the one
+The tail joins the type's identity. `(fixed: i32) -> i64 @abi(.c)` and
+`(fixed: i32, ...) -> i64 @abi(.c)` are different types, and so are
+`() -> i64 @abi(.c)` and `(...) -> i64 @abi(.c)`; a function binds only to the one
 that states its own tail. A call through such a value states the fixed arguments
 and then as many tail arguments as it likes, each crossing under the promotions
 and the admissibility rule above. Every other function type is exact-arity.
@@ -3005,7 +3009,7 @@ operations that walk it are compiler-maintained contracts declared by
 ```
 
 ```sx
-sum :: (n: i32, ...) -> i64 abi(.c) {
+sum :: (n: i32, ...) -> i64 @abi(.c) {
     ap: @VaList = ---;
     @vaStart(*ap);
     defer @vaEnd(*ap);
@@ -3053,9 +3057,9 @@ only in an effective-C signature. The rule is independent of a `...` tail —
 a signature that takes a list needs none of its own:
 
 ```sx
-vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 extern;
+vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 @extern();
 
-sx_vsum :: (n: i32, ap: @VaList) -> i64 export {
+sx_vsum :: (n: i32, ap: @VaList) -> i64 @export() {
     total: i64 = 0;
     for i in 0..n { total += xx @vaArg(i32, *ap); }
     return total;
@@ -3076,7 +3080,7 @@ from an `ap: @VaList` local or parameter, `f(fmt, ap.*)` from an internal
 value copy:
 
 ```sx
-relay :: (fmt: [*:0]u8, ...) -> i32 abi(.c) {
+relay :: (fmt: [*:0]u8, ...) -> i32 @abi(.c) {
     ap: @VaList = ---;
     @vaStart(*ap);
     defer @vaEnd(*ap);
@@ -6175,8 +6179,8 @@ level where code goes dead:
 
 ```sx
 inline match @host.os {
-    case .macos: errnoLocation :: () -> *i32 extern libc "__error";
-    case .linux: errnoLocation :: () -> *i32 extern libc "__errno_location";
+    case .macos: errnoLocation :: () -> *i32 @extern(libc, "__error");
+    case .linux: errnoLocation :: () -> *i32 @extern(libc, "__errno_location");
     else:        @error("errnoLocation: unsupported target — add its libc symbol.");
 }
 ```
@@ -6371,25 +6375,25 @@ feature that LLVM enables with `f` and that the OS can probe. `@cpu.has` is
 use the features: the function is compiled for the target CPU plus them. A
 `@cpu.enable` function of another architecture than the target's compiles to
 a stub. `@cpu.enable` is not allowed where no SX caller proves the features:
-on `main`, on an OS entry point, on an `extern` or `export` function, on a
+on `main`, on an OS entry point, on an `@extern` or `@export` function, on a
 `@get` or `@set` accessor, on a function with a compile-time value
 parameter, on an `impl` method, on a method of an `@OpenVariant`, on an
 inherent method that an `impl` adopts, on a method of an `@ObjcClass` or a
-`@JniClass`, and on an `abi(.c)` function that takes or returns a vector
+`@JniClass`, and on an `@abi(.c)` function that takes or returns a vector
 wider than the target CPU's vector registers.
 
 On x86-64, the default SX convention passes a value that holds a vector wider
 than the vector registers of the target CPU (16 bytes, 32 with AVX, 64 with
 AVX-512F) by address, and returns it through a hidden pointer. A
 `@cpu.enable` function and its caller then agree on where the value is. The C
-convention (`abi(.c)`, `extern`) is the platform's.
+convention (`@abi(.c)`, `@extern`) is the platform's.
 
 `@intrinsic("llvm.…")` declares, in `modules/std/arch`, a bodyless function
 that is the LLVM intrinsic of that exact name. Its parameters and result are
 integers, floats, pointers, or `@Vector`s of integers or floats, and its
 signature is the intrinsic's. A parameter that LLVM takes as an immediate is a
 compile-time `$` parameter, and only such a parameter is. `@cpu.require(…)`
-names the features that a call needs. An `extern` that names an `llvm.*`
+names the features that a call needs. An `@extern` that names an `llvm.*`
 symbol is an error. An `@intrinsic` does not run at compile time: a `@run`
 that reaches one is an error at the call.
 
@@ -6458,8 +6462,8 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
 Scope qualification does not enter link or runtime symbol names. A function has
-its bare name, or the name it gives, as its symbol when it is `extern` or
-`export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
+its bare name, or the name it gives, as its symbol when it is `@extern` or
+`@export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
 `Java_…` JNI method, and the implementation of an Objective-C method. The
 symbol of any other function is `sx.` followed by its name. No C symbol has
 that name, so no C function and no runtime call that LLVM emits by name
@@ -7796,11 +7800,19 @@ at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
 var_decl        = IDENT ':=' expr end
                 | IDENT ':' type ('=' expr)? end
                   // no `= expr` is `= @default`
-                | IDENT ':' type 'extern' linkage_tail end
-linkage_tail    = IDENT? STRING?    // `[LIB] ["csym"]`; the declaration's
-                  // `end` closes the tail
-fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? block
+                | IDENT ':' type extern_attr end
+fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? fn_attr* block
+                | IDENT '::' '(' params? ')' ('->' ret_type)? fn_attr* end
+                  // the bodyless form carries `@extern(…)` or `@intrinsic(…)`
                 | IDENT '::' block
+fn_attr         = abi_attr | extern_attr | export_attr
+                  // in any order with `@intrinsic(…)`, `@cpu.require(…)` and
+                  // `@cpu.enable(…)`, each at most once; never both
+                  // `@extern` and `@export`
+abi_attr        = '@abi' '(' '.' ('c' | 'naked') ')'
+extern_attr     = '@extern' '(' (lib_ref (',' STRING)? | STRING)? ')'
+export_attr     = '@export' '(' STRING? ')'
+lib_ref         = IDENT ('.' IDENT)*
 ret_type        = type      // the multi-return signature `(A, B)` is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
@@ -7824,8 +7836,8 @@ params          = param (',' param)* (',' c_tail)? ','?
                 | c_tail ','?
 c_tail          = '...'             // the C-variadic tail; binds no name and no
                                     // type, is the last entry, and needs an
-                                    // effective-C signature (`abi(.c)`,
-                                    // `export`, or `extern`)
+                                    // effective-C signature (`@abi(.c)`,
+                                    // `@export`, or `@extern`)
 param           = IDENT ':' type ('=' expr)?
 block           = '{' stmt* '}'     // the LAST expr may drop `end`; written or
                   // not, that expr is the block's value — `;` only separates
@@ -7897,11 +7909,11 @@ type            = '$' IDENT | 'i32' | 'f32' | 'f64' | 'bool' | 'string'
                 | 'any' | 'Type' | '..' type | '[' expr ']' type | IDENT
                 | '(' ')'                                    // the void type
                 | '(' type ')'                               // grouping (bare parens never form a product)
-                | '(' fn_type_list? ')' '->' ret_type        // function type (params optional)
+                | '(' fn_type_list? ')' '->' ret_type abi_attr?  // function type (params optional)
                 | result_list
                 | '!' chan?                                  // pure failable (`!` / `!Chan`)
 fn_type_list    = type (',' type)* (',' c_tail)? ','?
-                | c_tail ','?       // a C-variadic function type needs `abi(.c)`
+                | c_tail ','?       // a C-variadic function type needs `@abi(.c)`
 result_list     = '(' tuple_type_elem ',' '!' chan? ','? ')'                            // one value + channel
                 | '(' tuple_type_elem (',' tuple_type_elem)+ (',' '!' chan?)? ','? ')'  // multi-return signature
                   // `!` is the last slot, never an interior one

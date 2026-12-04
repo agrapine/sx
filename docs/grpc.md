@@ -409,7 +409,7 @@ server on each of its threads, each with `reusePort`, so that the kernel
 shares the connections of the port between them:
 
 ```sx
-serve :: (arg: *void) -> *void abi(.c) {
+serve :: (arg: *void) -> *void @abi(.c) {
     guide : *Guide = arg;
     gpa := GPA.init();
     ev : io.Evented = .{ threadLimit = 0 };
