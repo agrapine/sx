@@ -318,7 +318,7 @@ pub const entries = [_]Entry{
 
     // ── std/core.sx: memory of the comptime VM, for an allocator under `@run`.
     // A block lives until the evaluation ends: `free` releases nothing.
-    .{ .id = .@"@comptime.malloc", .module = core, .name = "@comptime.malloc", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.malloc", .module = core, .name = "@comptime.malloc", .mode = .evaluate, .arity = 2 },
     .{ .id = .@"@comptime.free", .module = core, .name = "@comptime.free", .mode = .evaluate, .arity = 1, .ret = .void },
 
     // ── math: lowered to `call_builtin` ops the LLVM backend maps to hardware

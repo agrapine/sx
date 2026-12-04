@@ -921,7 +921,8 @@ pub fn emitObjcDefinedAllocAndInit(
     };
     const ctx_val = self.builder.load(ctx_addr, ctx_ty);
     const allocator = self.builder.structGet(ctx_val, af.index, af.ty);
-    const state = dispatchAllocator(self, allocator, af.ty, "allocBytes", &.{self.builder.constInt(@intCast(state_size), .i64)}, ctx_addr) orelse return null;
+    const state_align: i64 = @intCast(self.module.types.typeAlignBytes(state_struct_ty));
+    const state = dispatchAllocator(self, allocator, af.ty, "allocBytes", &.{ self.builder.constInt(@intCast(state_size), .i64), self.builder.constInt(state_align, .i64) }, ctx_addr) orelse return null;
 
     // (3) memset(state, 0, STATE_SIZE) — zero everything including the
     // allocator slot; the next store re-writes the allocator slot.

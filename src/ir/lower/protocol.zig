@@ -1657,15 +1657,6 @@ pub fn refuseProtocolAssertTargetOnAny(self: *Lowering, type_node: *const Node, 
     return true;
 }
 
-/// Allocate `size_ref` bytes through an ALLOCATOR VALUE. Goes through the
-/// ordinary method dispatch, so `Allocator`'s declaration stays the stdlib's.
-pub fn allocViaAllocatorValue(self: *Lowering, allocator: Ref, size_ref: Ref) Ref {
-    const alloc_ty = self.builder.getRefType(allocator);
-    const pd = self.getProtocolInfo(alloc_ty) orelse return self.emitError("allocator", null);
-    const cs = self.builder.current_span;
-    return emitProtocolDispatch(self, allocator, alloc_ty, pd, "allocBytes", &.{size_ref}, .{ .start = cs.start, .end = cs.end });
-}
-
 /// Erasure `expr as I` — an interface handle BORROWS its referent, so
 /// there is no allocating spelling.
 pub fn lowerInterfaceErasure(self: *Lowering, pc: *const ast.CastExpr, dst_ty: TypeId, span: ast.Span) Ref {
