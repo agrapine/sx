@@ -1212,7 +1212,7 @@ pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeCl
 
     // Default-context address for the implicit __sx_ctx the dealloc
     // fn-ptr takes as its first arg (the dealloc body might allocate
-    // internally; default GPA is the safe baseline).
+    // internally; the default allocator is thread-safe).
     const default_ctx_gi = self.program_index.lookup(.global, "kDefaultContext") orelse {
         if (self.diagnostics) |d| {
             d.addFmt(.err, ast.Span{ .start = 0, .end = 0 }, "emitObjcDefinedClassDeallocImp: kDefaultContext global missing for class '{s}'", .{fcd.name});

@@ -303,7 +303,7 @@ messages:
 
 ```sx
 routeChat :: (self: *Guide, requests: grpc.Recv(route.RouteNote), responses: grpc.Send(route.RouteNote)) -> !grpc.Error {
-    scratch := mem.Arena.init(context.allocator, 4096);
+    scratch := mem.Arena.init(4096);
     defer scratch.deinit();
     while true {
         push .{ allocator = scratch } {
@@ -411,11 +411,10 @@ shares the connections of the port between them:
 ```sx
 serve :: (arg: *void) -> *void @abi(.c) {
     guide : *Guide = arg;
-    gpa := GPA.init();
     ev : io.Evented = .{ threadLimit = 0 };
     ev.setup() catch { return null; };
     defer ev.deinit();
-    push .{ allocator = gpa, io = *ev } {
+    push .{ io = *ev } {
         server := grpc.Server.init(.{ port = 50051, reusePort = true }) catch { return null; };
         route.registerRouteGuide(*server, guide);
         server.run();

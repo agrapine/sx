@@ -4393,6 +4393,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk binding.ref;
                 }
             }
+            // True under the comptime interpreter, false in compiled code: the
+            // op decides per backend, since one lowered body serves both.
+            if (std.mem.eql(u8, id.name, "@comptime.active")) break :blk self.builder.emit(.{ .is_comptime = {} }, .bool);
             // A compile-time constant answers before globals.
             if (self.rangeCursorValue(id.name)) |v| break :blk self.builder.constInt(v, .i64);
             if (self.comptime_constants.get(id.name)) |cv| {

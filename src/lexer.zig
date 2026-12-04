@@ -268,6 +268,17 @@ pub const Lexer = struct {
                 var tok = self.lexIdentifier(id_start);
                 tok.loc.start = start;
                 tok.tag = .at_identifier;
+                // A member of the `@comptime` namespace is one name with its
+                // dots: `@comptime.fs.open` is the name of one intrinsic.
+                if (std.mem.eql(u8, self.source[start..self.index], "@comptime")) {
+                    while (self.index + 1 < self.source.len and self.source[self.index] == '.' and
+                        isIdentStart(self.source[self.index + 1]))
+                    {
+                        self.index += 1;
+                        while (self.index < self.source.len and isIdentContinue(self.source[self.index])) self.index += 1;
+                    }
+                    tok.loc.end = self.index;
+                }
                 return tok;
             }
             self.index += 1;

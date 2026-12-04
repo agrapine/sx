@@ -795,8 +795,8 @@ pub const Vm = struct {
     }
 
     /// The opaque implicit context gets its type and initializer from
-    /// `kDefaultContext`. Its allocator slots dispatch through `CAllocator`
-    /// to `c.malloc`, backed by VM memory. The global must be available at
+    /// `kDefaultContext`. Its allocator slots dispatch through `SystemAllocator`
+    /// to `@comptime.malloc`, backed by VM memory. The global must be available at
     /// this point in lowering, including scan-time type-function evaluation.
     fn materializeDefaultContext(self: *Vm, module: *const Module) Error!Addr {
         const table = self.table orelse return self.failMsg("comptime VM: default context needs a type table");
@@ -1867,7 +1867,7 @@ pub const Vm = struct {
                 return .{ .value = try self.readField(table, base + tag_size, payload_ty) };
             },
 
-            // `@isComptime()` — always true on the comptime VM (folds to false in
+            // `@comptime.active` — always true on the comptime VM (folds to false in
             // compiled code).
             .is_comptime => return .{ .value = @as(Reg, 1) },
 
@@ -2779,7 +2779,7 @@ pub const Vm = struct {
         return @enumFromInt(try self.argHandle(args, frame, i));
     }
 
-    /// Service a `@comptimeFs*` intrinsic on the file system of the machine
+    /// Service a `@comptime.fs` intrinsic on the file system of the machine
     /// that runs the compiler (`comptime_fs`). Null for any other intrinsic.
     fn callComptimeFs(self: *Vm, table: *const types.TypeTable, intr: intrinsics.Id, args: []const Ref, frame: *Frame, result_ty: TypeId) Error!?Reg {
         if (!std.mem.eql(u8, intrinsics.byId(intr).module, intrinsics.comptime_fs)) return null;
@@ -2792,56 +2792,56 @@ pub const Vm = struct {
             }
         };
         switch (intr) {
-            .@"@comptimeFsOpen" => {
+            .@"@comptime.fs.open" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 return try self.fsResult(i64, table, result_ty, fs.open(path, @truncate(w.int(frame, args, 1))));
             },
-            .@"@comptimeFsClose" => return try self.fsResult(void, table, result_ty, fs.close(w.int(frame, args, 0))),
-            .@"@comptimeFsRead" => return try self.fsResult(i64, table, result_ty, fs.read(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .write))),
-            .@"@comptimeFsWrite" => return try self.fsResult(i64, table, result_ty, fs.write(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .read))),
-            .@"@comptimeFsSeek" => return try self.fsResult(i64, table, result_ty, fs.seek(w.int(frame, args, 0), w.int(frame, args, 1), @truncate(w.int(frame, args, 2)))),
-            .@"@comptimeFsSetLength" => return try self.fsResult(void, table, result_ty, fs.setLength(w.int(frame, args, 0), w.int(frame, args, 1))),
-            .@"@comptimeFsModifiedSeconds" => return try self.fsResult(i64, table, result_ty, fs.modifiedSeconds(w.int(frame, args, 0))),
-            .@"@comptimeFsAccess", .@"@comptimeFsDeleteFile", .@"@comptimeFsDeleteDir", .@"@comptimeFsOpenDir" => {
+            .@"@comptime.fs.close" => return try self.fsResult(void, table, result_ty, fs.close(w.int(frame, args, 0))),
+            .@"@comptime.fs.read" => return try self.fsResult(i64, table, result_ty, fs.read(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .write))),
+            .@"@comptime.fs.write" => return try self.fsResult(i64, table, result_ty, fs.write(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .read))),
+            .@"@comptime.fs.seek" => return try self.fsResult(i64, table, result_ty, fs.seek(w.int(frame, args, 0), w.int(frame, args, 1), @truncate(w.int(frame, args, 2)))),
+            .@"@comptime.fs.setLength" => return try self.fsResult(void, table, result_ty, fs.setLength(w.int(frame, args, 0), w.int(frame, args, 1))),
+            .@"@comptime.fs.modifiedSeconds" => return try self.fsResult(i64, table, result_ty, fs.modifiedSeconds(w.int(frame, args, 0))),
+            .@"@comptime.fs.access", .@"@comptime.fs.deleteFile", .@"@comptime.fs.deleteDir", .@"@comptime.fs.openDir" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 return switch (intr) {
-                    .@"@comptimeFsAccess" => try self.fsResult(void, table, result_ty, fs.access(path)),
-                    .@"@comptimeFsDeleteFile" => try self.fsResult(void, table, result_ty, fs.deleteFile(path)),
-                    .@"@comptimeFsDeleteDir" => try self.fsResult(void, table, result_ty, fs.deleteDir(path)),
+                    .@"@comptime.fs.access" => try self.fsResult(void, table, result_ty, fs.access(path)),
+                    .@"@comptime.fs.deleteFile" => try self.fsResult(void, table, result_ty, fs.deleteFile(path)),
+                    .@"@comptime.fs.deleteDir" => try self.fsResult(void, table, result_ty, fs.deleteDir(path)),
                     else => try self.fsResult(i64, table, result_ty, fs.openDir(path)),
                 };
             },
-            .@"@comptimeFsCreateDir", .@"@comptimeFsSetMode", .@"@comptimeFsSetModifiedSeconds" => {
+            .@"@comptime.fs.createDir", .@"@comptime.fs.setMode", .@"@comptime.fs.setModifiedSeconds" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 const v = w.int(frame, args, 1);
                 return switch (intr) {
-                    .@"@comptimeFsCreateDir" => try self.fsResult(void, table, result_ty, fs.createDir(path, @truncate(@as(u64, @bitCast(v))))),
-                    .@"@comptimeFsSetMode" => try self.fsResult(void, table, result_ty, fs.setMode(path, @truncate(@as(u64, @bitCast(v))))),
+                    .@"@comptime.fs.createDir" => try self.fsResult(void, table, result_ty, fs.createDir(path, @truncate(@as(u64, @bitCast(v))))),
+                    .@"@comptime.fs.setMode" => try self.fsResult(void, table, result_ty, fs.setMode(path, @truncate(@as(u64, @bitCast(v))))),
                     else => try self.fsResult(void, table, result_ty, fs.setModifiedSeconds(path, v)),
                 };
             },
-            .@"@comptimeFsRename", .@"@comptimeFsSymLink" => {
+            .@"@comptime.fs.rename", .@"@comptime.fs.symLink" => {
                 const first = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(first);
                 const second = try self.fsPath(table, args, frame, 1);
                 defer self.gpa.free(second);
-                if (intr == .@"@comptimeFsRename") return try self.fsResult(void, table, result_ty, fs.rename(first, second));
+                if (intr == .@"@comptime.fs.rename") return try self.fsResult(void, table, result_ty, fs.rename(first, second));
                 return try self.fsResult(void, table, result_ty, fs.symLink(first, second));
             },
-            .@"@comptimeFsRealPath", .@"@comptimeFsReadLink" => {
+            .@"@comptime.fs.realPath", .@"@comptime.fs.readLink" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 const out = try self.fsBytes(table, args, frame, 1, .write);
-                const r = if (intr == .@"@comptimeFsRealPath") fs.realPath(path, out) else fs.readLink(path, out);
+                const r = if (intr == .@"@comptime.fs.realPath") fs.realPath(path, out) else fs.readLink(path, out);
                 return try self.fsResult(i64, table, result_ty, switch (r) {
                     .ok => |n| .{ .ok = @intCast(n) },
                     .failed => |f| .{ .failed = f },
                 });
             },
-            .@"@comptimeFsReadDir" => {
+            .@"@comptime.fs.readDir" => {
                 const out_reg = frame.get(args[1].index());
                 const out = try self.fsBytes(table, args, frame, 1, .write);
                 return try self.fsResult(?Reg, table, result_ty, switch (fs.readDir(w.int(frame, args, 0), out)) {
@@ -2849,19 +2849,19 @@ pub const Vm = struct {
                     .failed => |f| .{ .failed = f },
                 });
             },
-            .@"@comptimeFsCloseDir" => return try self.fsResult(void, table, result_ty, fs.closeDir(w.int(frame, args, 0))),
+            .@"@comptime.fs.closeDir" => return try self.fsResult(void, table, result_ty, fs.closeDir(w.int(frame, args, 0))),
             else => return null,
         }
     }
 
-    /// String arg `i` of a `@comptimeFs*` call as a NUL-terminated copy, owned
+    /// String arg `i` of a `@comptime.fs` call as a NUL-terminated copy, owned
     /// by `gpa`.
     fn fsPath(self: *Vm, table: *const types.TypeTable, args: []const Ref, frame: *Frame, i: usize) Error![:0]u8 {
         const text = try self.fsBytes(table, args, frame, i, .read);
         return self.gpa.dupeZ(u8, text) catch @panic("comptime VM: out of memory (fs path)");
     }
 
-    /// The bytes string arg `i` of a `@comptimeFs*` call views.
+    /// The bytes string arg `i` of a `@comptime.fs` call views.
     fn fsBytes(self: *Vm, table: *const types.TypeTable, args: []const Ref, frame: *Frame, i: usize, access: Access) Error![]u8 {
         const s = frame.get(args[i].index());
         const n: usize = @intCast(try self.sliceLen(table, .string, s));
@@ -2870,7 +2870,7 @@ pub const Vm = struct {
         return self.machine.bytes(data, n);
     }
 
-    /// The `result_ty` value of a `@comptimeFs*` call: `-> !E` or `-> (T, !E)`.
+    /// The `result_ty` value of a `@comptime.fs` call: `-> !E` or `-> (T, !E)`.
     /// A failure becomes the member of `E` its name names, else
     /// `E.Unexpected` carrying the host errno.
     fn fsResult(self: *Vm, comptime T: type, table: *const types.TypeTable, result_ty: TypeId, r: comptime_fs.Result(T)) Error!Reg {
@@ -2929,6 +2929,13 @@ pub const Vm = struct {
     fn callCompilerFn(self: *Vm, intr: intrinsics.Id, name: []const u8, args: []const Ref, frame: *Frame, ref_types: []const TypeId, result_ty: TypeId) Error!?Reg {
         const table = try self.requireTable();
         if (try self.callComptimeFs(table, intr, args, frame, result_ty)) |r| return r;
+        if (intr == .@"@comptime.malloc") {
+            const size = try self.argLen(args, frame, 0);
+            if (size > max_builtin_alloc) return self.failMsg("comptime malloc: size exceeds the VM cap");
+            return self.machine.allocBytes(size, 16);
+        }
+        // A block lives until the evaluation ends.
+        if (intr == .@"@comptime.free") return @as(Reg, 0);
         if (intr == .@"@rawIntern") {
             if (args.len != 1) return self.failMsg("comptime intern: expected one string arg");
             const s = frame.get(args[0].index()); // string fat-pointer Addr

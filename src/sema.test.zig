@@ -397,3 +397,24 @@ test "sema: UFCS call results retain their fields and member references" {
     }
     return error.MissingMemberReference;
 }
+
+test "sema: @comptime.active needs no declaration and is a bool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source =
+        \\main :: () {
+        \\    active := @comptime.active;
+        \\    if @comptime.active { }
+        \\}
+    ;
+    var parser = try Parser.init(alloc, source);
+    var analyzer = sema.Analyzer.init(alloc);
+    analyzer.source = source;
+    const result = try analyzer.analyze(try parser.parse());
+    for (result.diagnostics) |diag| {
+        std.debug.print("unexpected diagnostic: {s}\n", .{diag.message});
+    }
+    try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    try std.testing.expectEqualDeep(Type.boolean, symType(result, "active").?);
+}

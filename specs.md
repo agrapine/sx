@@ -104,8 +104,8 @@ same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
 Memory), `@trap`, `@memcpy`, `@memmove`, `@memset` and `@memcmp` (§Intrinsics,
 Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
-(wrapped by `modules/std/math.sx`), `@isComptime`
-(§Compile-time Evaluation, `@isComptime()`).
+(wrapped by `modules/std/math.sx`), `@comptime.malloc` and `@comptime.free`
+(§Compile-time Evaluation, The `@comptime` namespace).
 `@panic` is ordinary sx: a body written in the owning module, which calls
 `context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
 (§Casts), owned by `modules/std/core.sx`.
@@ -1580,9 +1580,9 @@ statically-constructed value. In each of them the one operand that
 coerces names a **module-scope global**:
 
 ```sx
-cAllocator : CAllocator = .{};
-@context.extend allocator: Allocator = cAllocator;    // bare global
-fallback : Allocator = mem.cAllocator;                // module-qualified
+kAllocator : SystemAllocator = .{};
+@context.extend allocator: Allocator = kAllocator;    // bare global
+fallback : Allocator = mem.kAllocator;                // module-qualified
 ```
 
 The initializer is a bare or module-qualified path whose **root** is a
@@ -5573,12 +5573,12 @@ if handler := btn.onClick {
 A `|…|` literal allocates nothing: its env is the value, living wherever the
 binding, parameter, or temporary lives. Heap enters at `mem.closure(f, alloc)` and
 only there, defaulting to `context.allocator` — the compiler initializes
-`context` with the default `mem.CAllocator` (malloc/free wrapper) at the start of `main()`, and
+`context` with the default `mem.SystemAllocator` (malloc/free wrapper) at the start of `main()`, and
 `push Context` overrides it. An auto-promoted function or empty lambda funds
 nothing.
 ```sx
 base  := 10;
-arena := mem.Arena.init(context.allocator, 4096);
+arena := mem.Arena.init(4096);
 f  := |x: i64|_{ base } -> i64 x + base;   // env in f's storage
 cb := mem.closure(f, arena);                   // env copied into the arena
 ```
@@ -5843,11 +5843,12 @@ A `push .{ ... }` literal is spread+patch: fields the literal does NOT name are 
 ```sx
 // std/mem.sx
 mem :: scope {
-    cAllocator : CAllocator = .{};
-    @context.extend allocator: Allocator = cAllocator;
+    kAllocator : SystemAllocator = .{};
+    @context.extend allocator: Allocator = kAllocator;
 }
 
-// std/io.sx
+// std/io.sx: a hosted target. A target with no OS (`.none`, `.sox`) has
+// `kIo : SystemIo`, whose slots panic.
 io :: scope {
     threaded : Threaded = .{};
     @context.extend io: Io = threaded;
@@ -6067,7 +6068,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 
 ### Memory
 - `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`. Sx code copies, fills and compares bytes with `@memcpy`, `@memmove`, `@memset` and `@memcmp`.
-- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
+- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`SystemAllocator` and its global `kAllocator`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
@@ -6251,16 +6252,32 @@ response :: @run format(...);  // compile time
 response := format(...);       // mutable, runtime
 ```
 
-### `@isComptime()`
+### The `@comptime` namespace
 
-`@isComptime() -> bool` answers which machine is running the code: `true` under
-the comptime evaluator, `false` in compiled code. One lowered body serves both
-stages, so the answer is the backend's rather than a fold — in the binary the
-call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
-into the binary, and a function that only such an arm calls is not in the
-runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
-the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
-namespace) declared by `modules/std/core.sx`.
+`@comptime` names the compiler's services to code that runs at compile time.
+Each member is one name with its dots (`@comptime.fs.open` is one intrinsic):
+
+- `@comptime.active` is a `bool` that answers which machine runs the code:
+  `true` under the comptime evaluator, `false` in compiled code. It needs no
+  import. One lowered body serves both stages, so the answer is the backend's
+  rather than a fold: in the binary it folds to `false`. The arm of
+  `if @comptime.active { … }` is not compiled into the binary, and a function
+  that only such an arm calls is not in the runtime call graph, so the arm can
+  call a compile-time-only intrinsic.
+- `@comptime.malloc(size: i64) -> *void` and `@comptime.free(ptr: *void)`
+  give and take back memory of the evaluator, declared by
+  `modules/std/core.sx`. A block lives until the evaluation ends.
+  `mem.SystemAllocator` calls them in its `if @comptime.active` arm, so a
+  `@run` allocates on every target, `.none` and `.sox` included.
+- `@comptime.fs.open`, `close`, `read`, `write`, `seek`, `setLength`,
+  `modifiedSeconds`, `access`, `createDir`, `deleteFile`, `deleteDir`,
+  `rename`, `setMode`, `setModifiedSeconds`, `realPath`, `symLink`, `readLink`,
+  `openDir`, `readDir` and `closeDir` reach the file system of the machine that
+  runs the compiler, declared by `modules/std/fs/comptime.sx`
+  (§`fs.sx` and `process.sx` stdlib modules).
+
+Every member other than `active` is compile-time-only: a call that compiled
+code can reach is an error.
 
 ### Build Configuration
 
@@ -6723,7 +6740,7 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       time / posix / thread / socket / event / compress /
                       deflate / zlib / gzip / png / zip scopes and names the
                       remaining module imports
-modules/std/          mem.sx (CAllocator, GPA, Arena, LocalArena, TrackingAllocator),
+modules/std/          mem.sx (SystemAllocator, Arena, LocalArena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx,
@@ -6745,9 +6762,9 @@ vendors/              vendored C libraries; the bindings sqlite, mbedtls,
 `@import "modules/std.sx"` gives every prelude name bare, plus `json.parse`,
 `fs.exists`, `hash.sha256Hex`, `log.warn`, ... through the carried namespace
 tail. std.sx spreads the `mem` scope (`..mem;`), so its surface carries `mem`
-and each of its members bare (`GPA`, `Arena`, `create`, `free`, ...). A
+and each of its members bare (`Arena`, `create`, `free`, ...). A
 self-scoped file supplies its scope on direct import:
-`@import "modules/std/mem.sx";` exposes `mem.GPA`. Unscoped files provide bare
+`@import "modules/std/mem.sx";` exposes `mem.Arena`. Unscoped files provide bare
 access, such as `List` from `modules/std/list.sx`.
 
 A `ufcs` function of `mem` that allocates or frees takes the allocator as its
@@ -7064,8 +7081,8 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
 on the machine that runs the compiler. At compile time each `fs` function and
-`fs.File` method takes its `if @isComptime()` arm, which calls the
-`@comptimeFs*` intrinsics of
+`fs.File` method takes its `if @comptime.active` arm, which calls the
+`@comptime.fs` intrinsics of
 [library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
 comptime evaluator services them on the libc of that machine, with its flags,
 layouts and errno, whatever the target of the build: a `@run` of an Android or
@@ -7097,12 +7114,12 @@ arity-switched cdecl trampoline).
 | `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
 | `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
-`fs.File` is a small value-typed handle wrapping a POSIX fd, with
-methods `isValid / close / read / write / seek`. Higher-level helpers
-(`fs.readFile`, `fs.writeFile`, `fs.copyFile`) bypass `*fs.File` methods and
-call libc directly so they remain callable from the post-link IR
-interpreter (which doesn't yet handle `*Self` method dispatch on
-locally-unwrapped optionals).
+`fs.File` is a small value-typed handle: `handle: ?i64`, null when the file
+is closed, with methods `isOpen / open / close / read / write / seekTo`. `open`
+gives the handle of an open file and raises `InvalidArgument` for a closed one.
+`fs.Dir` holds `handle: ?i64`, where null is the current working directory:
+`fs.cwd()` is `Dir{}`, and its `close` closes nothing. The directory slots of
+`Io` take the `?i64` of a `Dir`, and the POSIX code gives AT_FDCWD for null.
 
 [library/modules/std/process.sx](library/modules/std/process.sx) (POSIX backend):
 

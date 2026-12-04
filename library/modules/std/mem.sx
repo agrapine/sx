@@ -1,8 +1,10 @@
 mem :: scope {
     @import "modules/std/core.sx";
-    @import "modules/std/fmt.sx";
     @import "modules/std/atomic.sx";
-    @import "modules/std/c.sx";
+    inline if @host.os != .none and @host.os != .sox {
+        @import "modules/std/fmt.sx";
+        @import "modules/std/c.sx";
+    }
 
     // The allocated storage is uninitialised.
     create :: ufcs (a: Allocator, $T: Type) -> *T {
@@ -107,65 +109,71 @@ mem :: scope {
         raw
     }
 
-    CAllocator :: struct {}
+    // The allocator of the system: the heap of libc on a hosted target, the
+    // memory of the evaluator under `@run`. A target with no OS has none, and
+    // a call panics. Safe from any thread, as malloc and free are.
+    SystemAllocator :: struct {}
 
-    impl Allocator for CAllocator {
+    impl Allocator for SystemAllocator {
         // `malloc(0)` may answer null, which reads as out of memory.
-        allocBytes :: (self: *CAllocator, size: i64) -> *void {
-            c.malloc(if size == 0 then 1 else size)
+        allocBytes :: (self: *SystemAllocator, size: i64) -> *void {
+            n := if size == 0 then 1 else size;
+            if @comptime.active {
+                if size < 0 { return null; }
+                return @comptime.malloc(n);
+            }
+            inline if @host.os == .none or @host.os == .sox {
+                @panic("SystemAllocator: the target has no system allocator");
+            } else {
+                return c.malloc(n);
+            }
         }
-        deallocBytes :: (self: *CAllocator, ptr: *void) {
-            c.free(ptr);
+        deallocBytes :: (self: *SystemAllocator, ptr: *void) {
+            if @comptime.active {
+                @comptime.free(ptr);
+                return;
+            }
+            inline if @host.os == .none or @host.os == .sox {
+                @panic("SystemAllocator: the target has no system allocator");
+            } else {
+                c.free(ptr);
+            }
         }
     }
 
     // The default context borrows this global's storage.
-    cAllocator : CAllocator = .{};
+    kAllocator : SystemAllocator = .{};
 
-    @context.extend allocator: Allocator = cAllocator;
+    @context.extend allocator: Allocator = kAllocator;
 
-    // Pages from the kernel through mmap, back through munmap. A block starts
-    // at a page, and the page under it holds the length of its mapping.
-    // Safe from any thread.
-    PageAllocator :: struct {}
+    inline if @host.os != .none and @host.os != .sox {
+        // Pages from the kernel through mmap, back through munmap. A block starts
+        // at a page, and the page under it holds the length of its mapping.
+        // Safe from any thread.
+        PageAllocator :: struct {}
 
-    impl Allocator for PageAllocator {
-        // A block of 0 bytes is a block of 1 byte.
-        allocBytes :: (self: *PageAllocator, size: i64) -> *void {
-            page := c.getpagesize() as i64;
-            if size < 0 or size > i64.max - page * 2 { return null; }
-            n := if size == 0 then 1 else size;
-            len := (n + page - 1) / page * page + page;
-            p := c.mmap(null, len, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
-            if @reinterpret(usize, p) == c.MAP_FAILED { return null; }
-            (p as *i64).* = len;
-            b : [*]u8 = p as [*]u8;
-            *b[page]
+        impl Allocator for PageAllocator {
+            // A block of 0 bytes is a block of 1 byte.
+            allocBytes :: (self: *PageAllocator, size: i64) -> *void {
+                page := c.getpagesize() as i64;
+                if size < 0 or size > i64.max - page * 2 { return null; }
+                n := if size == 0 then 1 else size;
+                len := (n + page - 1) / page * page + page;
+                p := c.mmap(null, len, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
+                if @reinterpret(usize, p) == c.MAP_FAILED { return null; }
+                (p as *i64).* = len;
+                b : [*]u8 = p as [*]u8;
+                *b[page]
+            }
+            deallocBytes :: (self: *PageAllocator, ptr: *void) {
+                if ptr == null { return; }
+                page := c.getpagesize() as usize;
+                base : *void = @reinterpret(*void, @reinterpret(usize, ptr) - page);
+                c.munmap(base, (base as *i64).*);
+            }
         }
-        deallocBytes :: (self: *PageAllocator, ptr: *void) {
-            if ptr == null { return; }
-            page := c.getpagesize() as usize;
-            base : *void = @reinterpret(*void, @reinterpret(usize, ptr) - page);
-            c.munmap(base, (base as *i64).*);
-        }
-    }
 
-    pageAllocator : PageAllocator = .{};
-
-    // Safe from any thread, as malloc and free are.
-    GPA :: struct {
-        init :: () -> GPA {
-            GPA{}
-        }
-    }
-
-    impl Allocator for GPA {
-        allocBytes :: (self: *GPA, size: i64) -> *void {
-            cAllocator.allocBytes(size)
-        }
-        deallocBytes :: (self: *GPA, ptr: *void) {
-            cAllocator.deallocBytes(ptr);
-        }
+        pageAllocator : PageAllocator = .{};
     }
 
     ArenaChunk :: struct {
@@ -222,8 +230,8 @@ mem :: scope {
         parent: Allocator;
         firstSize: i64 = 0;
 
-        init :: (parentAlloc: Allocator, size: i64) -> Arena {
-            Arena{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parentAlloc, firstSize = alignUp(clampSize(size), 16) }
+        init :: (size: i64, parent: Allocator = context.allocator) -> Arena {
+            Arena{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parent, firstSize = alignUp(clampSize(size), 16) }
         }
 
         // The bytes of all chunks, headers included.
@@ -348,8 +356,8 @@ mem :: scope {
         guard: OneThread = .{};
         shared: atomic.Atomic(u8) = .{ value = 0 };
 
-        init :: (parentAlloc: Allocator, size: i64) -> LocalArena {
-            LocalArena{ parent = parentAlloc, firstSize = alignUp(clampSize(size), 16) }
+        init :: (size: i64, parent: Allocator = context.allocator) -> LocalArena {
+            LocalArena{ parent = parent, firstSize = alignUp(clampSize(size), 16) }
         }
 
         // Keeps the newest chunk and frees the others. The arena is for one
@@ -485,9 +493,9 @@ mem :: scope {
         deallocCount: atomic.Atomic(i64);
         totalAllocBytes: atomic.Atomic(i64);
 
-        init :: (parentAlloc: Allocator) -> TrackingAllocator {
+        init :: (parent: Allocator = context.allocator) -> TrackingAllocator {
             TrackingAllocator{
-                parent = parentAlloc,
+                parent = parent,
                 allocCount = atomic.Atomic(i64).init(0),
                 deallocCount = atomic.Atomic(i64).init(0),
                 totalAllocBytes = atomic.Atomic(i64).init(0),
@@ -498,9 +506,14 @@ mem :: scope {
             t.allocCount.load(.relaxed) - t.deallocCount.load(.relaxed)
         }
 
+        // Prints the counters.
         report :: (t: *TrackingAllocator) {
-            print("TrackingAllocator: allocs={} deallocs={} outstanding={} totalAllocBytes={}\n",
-                  t.allocCount.load(.relaxed), t.deallocCount.load(.relaxed), t.leakCount(), t.totalAllocBytes.load(.relaxed));
+            inline if @host.os == .none or @host.os == .sox {
+                @error("TrackingAllocator.report: a target with no OS has no print");
+            } else {
+                print("TrackingAllocator: allocs={} deallocs={} outstanding={} totalAllocBytes={}\n",
+                      t.allocCount.load(.relaxed), t.deallocCount.load(.relaxed), t.leakCount(), t.totalAllocBytes.load(.relaxed));
+            }
         }
     }
 
