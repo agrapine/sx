@@ -1333,7 +1333,10 @@ pub fn evalComptimeInt(self: *Lowering, node: *const Node) ?i64 {
 /// interpretation), plus a global constant to hold the result. While a fold
 /// awaits, no constant is made: its wrapper could call bodies the fold returns
 /// to their stubs, and the fold's next attempt reads the constant again.
-pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, name: []const u8, expr: *const Node, type_ann: ?*const Node) void {
+pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, cd: *const ast.ConstDecl) void {
+    const name = cd.name;
+    const expr = cd.value.data.comptime_expr.expr;
+    const type_ann = cd.type_annotation;
     if (self.program_index.get(.global, declaration) != null) return;
     if (self.expansion.awaiting()) return;
     // A cyclic reference reaches the constant while its initializer lowers and
@@ -1356,6 +1359,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
         .comptime_func = func_id,
     });
     self.module.getFunctionMut(func_id).initializes = gid;
+    lower_decl.placeConstGlobal(self, gid, cd);
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
@@ -3909,7 +3913,7 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
     self.scope = null;
     self.setAuthorContext(author.id);
     self.enterTypeView(null);
-    self.lowerComptimeGlobal(author.id, cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+    self.lowerComptimeGlobal(author.id, cd);
     return self.program_index.get(.global, author.id);
 }
 

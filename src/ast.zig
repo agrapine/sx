@@ -237,6 +237,16 @@ pub const FnDecl = struct {
     /// `@cpu.enable(…)`: the CPU features the body may use. A call or a
     /// reference of the function needs them.
     cpu_enable: ?CpuFeatureSet = null,
+    storage: StorageAttrs = .{},
+};
+
+/// The `@align(N)` and `@section("…")` of a typed binding or a function.
+pub const StorageAttrs = struct {
+    /// The compile-time expression `N`: a power of two, at least the natural
+    /// alignment of the binding's type.
+    alignment: ?*Node = null,
+    section: ?[]const u8 = null,
+    section_span: Span = .{ .start = 0, .end = 0 },
 };
 
 /// The features of one `@cpu.require`, `@cpu.enable` or `@cpu.has`, all of
@@ -532,6 +542,11 @@ pub const ConstDecl = struct {
     /// name exemption can't be dropped — mirrors `checkBindingName`'s required
     /// `is_raw` argument so the parser and the check can't desync.
     is_raw: bool,
+    storage: StorageAttrs = .{},
+    /// `name : T @export("sym") : value;` — module-scope storage under the
+    /// exact symbol `export_name orelse name`.
+    is_export: bool = false,
+    export_name: ?[]const u8 = null,
 };
 
 pub const VarDecl = struct {
@@ -550,6 +565,13 @@ pub const VarDecl = struct {
     /// (`` `i32 := … ``). A raw name is exempt from the reserved-type-name
     /// binding check.
     is_raw: bool = false,
+    storage: StorageAttrs = .{},
+    /// `g : T @export("sym") = value;` — a module-scope global defined under
+    /// the exact symbol `export_name orelse name`, with external linkage.
+    is_export: bool = false,
+    export_name: ?[]const u8 = null,
+    /// Span of the `@export(…)` or `@extern(…)` attribute.
+    linkage_span: Span = .{ .start = 0, .end = 0 },
 };
 
 pub const Assignment = struct {

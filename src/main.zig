@@ -383,7 +383,7 @@ pub fn main(init: std.process.Init) !void {
             // Save .o to cache (extract data before JIT takes ownership).
             // A later hit skips lowering, so a compile whose warnings or
             // compile-time host effects would vanish is never cached.
-            if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_module.?.comptime_host_effects) {
+            if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects) {
                 saveObjectToCache(allocator, buf, io, cache_obj);
             }
 

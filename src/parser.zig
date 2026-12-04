@@ -588,35 +588,20 @@ pub const Parser = struct {
         // After `name :`
         // Parse type
         const type_node = try self.parseTypeExpr();
+        const attrs = try self.parseBindingAttributes();
+        const linkage: Linkage = attrs.linkage orelse .{ .modifier = .none };
+        const is_extern = linkage.modifier == .extern_;
+        const is_export = linkage.modifier == .export_;
 
-        if (self.atStatementEnd()) {
-            // name : type; is name : type = @default;
-            const value = try self.allocator.create(Node);
-            value.* = .{ .span = type_node.span, .data = .{ .default_value = {} } };
-            try self.expectStatementEnd();
-            return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .colon) {
-            // name : type : value; (typed constant)
-            self.advance();
-            const value = try self.parseExpr();
-            try self.endDeclaration(value);
-            return try self.createNode(start_pos, .{ .const_decl = .{ .name = name, .type_annotation = type_node, .value = value, .name_span = name_span, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .equal) {
-            // name : type = value; (typed variable)
-            self.advance();
-            const value = try self.parseExpr();
-            try self.endDeclaration(value);
-            return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .at_extern) {
+        if (is_extern) {
             // name : type @extern(LIB, "csym");   (extern data global, resolved
             // at link time)
-            const tail = try self.parseLinkage(.lib_and_symbol);
+            if (attrs.storage.section != null or attrs.storage.alignment != null) {
+                const at = if (attrs.storage.alignment) |alignment| alignment.span else attrs.storage.section_span;
+                return self.failAt(at, "'@align' and '@section' place storage: an '@extern' binding has none");
+            }
+            if (!self.atStatementEnd())
+                return self.fail("an '@extern' binding has no value: end it with ';'");
             try self.expectStatementEnd();
             return try self.createNode(start_pos, .{ .var_decl = .{
                 .name = name,
@@ -624,13 +609,123 @@ pub const Parser = struct {
                 .type_annotation = type_node,
                 .value = null,
                 .is_extern = true,
-                .extern_lib = tail.lib,
-                .extern_name = tail.name,
+                .extern_lib = linkage.lib,
+                .extern_name = linkage.name,
                 .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .linkage_span = attrs.linkage_span,
             } });
         }
 
-        return self.fail("expected ':', '=', ';', or '@extern(…)' after type annotation");
+        if (self.atStatementEnd()) {
+            // name : type; is name : type = @default;
+            const value = try self.allocator.create(Node);
+            value.* = .{ .span = type_node.span, .data = .{ .default_value = {} } };
+            try self.expectStatementEnd();
+            return try self.createNode(start_pos, .{ .var_decl = .{
+                .name = name,
+                .name_span = name_span,
+                .type_annotation = type_node,
+                .value = value,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+                .linkage_span = attrs.linkage_span,
+            } });
+        }
+
+        if (self.tokens.tag(self.tok) == .colon) {
+            // name : type : value; (typed constant)
+            self.advance();
+            const value = try self.parseExpr();
+            try self.endDeclaration(value);
+            return try self.createNode(start_pos, .{ .const_decl = .{
+                .name = name,
+                .type_annotation = type_node,
+                .value = value,
+                .name_span = name_span,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+            } });
+        }
+
+        if (self.tokens.tag(self.tok) == .equal) {
+            // name : type = value; (typed variable)
+            self.advance();
+            const value = try self.parseExpr();
+            try self.endDeclaration(value);
+            return try self.createNode(start_pos, .{ .var_decl = .{
+                .name = name,
+                .name_span = name_span,
+                .type_annotation = type_node,
+                .value = value,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+                .linkage_span = attrs.linkage_span,
+            } });
+        }
+
+        return self.fail("expected ':', '=', ';', '@align(…)', '@section(…)', '@export(…)' or '@extern(…)' after type annotation");
+    }
+
+    const BindingAttributes = struct {
+        storage: ast.StorageAttrs = .{},
+        linkage: ?Linkage = null,
+        linkage_span: ast.Span = .{ .start = 0, .end = 0 },
+    };
+
+    /// The `@align(N)`, `@section("…")` and `@export(…)` or `@extern(…)`
+    /// attributes after a binding's type, in any order, each at most once.
+    fn parseBindingAttributes(self: *Parser) anyerror!BindingAttributes {
+        var out: BindingAttributes = .{};
+        while (true) {
+            const ann_start = self.tokens.start(self.tok);
+            switch (self.tokens.tag(self.tok)) {
+                .at_align, .at_section => try self.parseStorageAttr(&out.storage, "a binding"),
+                .at_extern, .at_export => {
+                    if (out.linkage) |prior| {
+                        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+                        if (is_extern != (prior.modifier == .extern_))
+                            return self.fail("conflicting linkage: '@extern' and '@export' cannot be combined — a declaration is either an import ('@extern') or a definition ('@export')");
+                        return self.fail(if (is_extern) "a binding takes one '@extern(…)'" else "a binding takes one '@export(…)'");
+                    }
+                    out.linkage = try self.parseLinkage(.lib_and_symbol);
+                    out.linkage_span = .{ .start = ann_start, .end = self.tokens.end(self.tokens.prev(self.tok)) };
+                },
+                else => return out,
+            }
+        }
+    }
+
+    /// One `@align(N)` or `@section("…")`, the attribute token current, into
+    /// `storage`. `owner` names the declaration kind in the diagnostics.
+    fn parseStorageAttr(self: *Parser, storage: *ast.StorageAttrs, comptime owner: []const u8) anyerror!void {
+        const ann_start = self.tokens.start(self.tok);
+        if (self.tokens.tag(self.tok) == .at_align) {
+            if (storage.alignment != null) return self.fail(owner ++ " takes one '@align(…)'");
+            self.advance();
+            try self.expect(.l_paren);
+            storage.alignment = try self.parseExpr();
+            try self.expect(.r_paren);
+            return;
+        }
+        if (storage.section != null) return self.fail(owner ++ " takes one '@section(…)'");
+        self.advance();
+        try self.expect(.l_paren);
+        if (self.tokens.tag(self.tok) != .string_literal)
+            return self.fail("'@section' takes the section name as a string literal: '@section(\".text.boot\")'");
+        const raw = self.tokens.slice(self.tok);
+        const section = raw[1 .. raw.len - 1];
+        if (section.len == 0) return self.fail("'@section' takes a section name that is not empty");
+        self.advance();
+        try self.expect(.r_paren);
+        storage.section = section;
+        storage.section_span = .{ .start = ann_start, .end = self.tokens.end(self.tokens.prev(self.tok)) };
     }
 
     /// Parse a function/method/lambda/closure/fn-pointer return type.
@@ -3039,6 +3134,8 @@ pub const Parser = struct {
         const extern_export = linkage.modifier;
         if (ann.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
             return self.failAt(ann.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
+        if ((ann.llvm_intrinsic != null or extern_export == .extern_) and (ann.storage.alignment != null or ann.storage.section != null))
+            return self.fail("'@align' and '@section' place a function body: an '@extern' or '@intrinsic' declaration has none");
 
         // A `...` tail is legal only on an EFFECTIVE-C SIGNATURE: a
         // definition carrying `@abi(.c)` or `@export(…)`, or an `@extern(…)`
@@ -3106,6 +3203,7 @@ pub const Parser = struct {
             .llvm_intrinsic_span = ann.llvm_intrinsic_span,
             .cpu_require = ann.require,
             .cpu_enable = ann.enable,
+            .storage = ann.storage,
         } });
     }
 
@@ -3116,11 +3214,13 @@ pub const Parser = struct {
         llvm_intrinsic_span: ast.Span = .{ .start = 0, .end = 0 },
         require: ?ast.CpuFeatureSet = null,
         enable: ?ast.CpuFeatureSet = null,
+        storage: ast.StorageAttrs = .{},
     };
 
-    /// The `@abi(…)`, `@extern(…)` or `@export(…)`, `@intrinsic("llvm.…")`,
-    /// `@cpu.require(…)` and `@cpu.enable(…)` annotations after a function's
-    /// return type, in any order, each at most once.
+    /// The `@abi(…)`, `@align(N)`, `@section("…")`, `@extern(…)` or
+    /// `@export(…)`, `@intrinsic("llvm.…")`, `@cpu.require(…)` and
+    /// `@cpu.enable(…)` annotations after a function's return type, in any
+    /// order, each at most once.
     fn parseFnAnnotations(self: *Parser) anyerror!FnAnnotations {
         var out: FnAnnotations = .{};
         while (true) {
@@ -3130,6 +3230,7 @@ pub const Parser = struct {
                     if (out.abi != null) return self.fail("a function takes one '@abi(…)'");
                     out.abi = try self.parseOptionalAbi();
                 },
+                .at_align, .at_section => try self.parseStorageAttr(&out.storage, "a function"),
                 .at_extern, .at_export => {
                     if (out.linkage) |prior| {
                         const is_extern = self.tokens.tag(self.tok) == .at_extern;
@@ -5298,7 +5399,7 @@ pub const Parser = struct {
         // `@set` is a bodied accessor with NO return type, so it sits directly
         // after `)` (`(self, v) @set { … }`) — a fn-def marker like `{`/`=>`.
         return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .at_abi or tag == .at_extern or tag == .at_export or
-            tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable;
+            tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable or tag == .at_align or tag == .at_section;
     }
 
     fn hasFnBodyAfterArrow(self: *Parser) bool {
@@ -5348,7 +5449,7 @@ pub const Parser = struct {
             if (self.tokens.tag(self.tok) == .at_get) return true; // `-> R @get => …` is a fn def
             if (self.tokens.tag(self.tok) == .at_set) return true; // `-> R @set { … }` is a fn def
             switch (self.tokens.tag(self.tok)) {
-                .at_intrinsic, .at_cpu_require, .at_cpu_enable => return true,
+                .at_intrinsic, .at_cpu_require, .at_cpu_enable, .at_align, .at_section => return true,
                 else => {},
             }
             // A linkage attribute after the return type: `-> R @extern();` /
@@ -5607,6 +5708,8 @@ pub const Parser = struct {
             .at_abi,
             .at_extern,
             .at_export,
+            .at_align,
+            .at_section,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -5825,6 +5928,8 @@ pub const Parser = struct {
             .at_abi,
             .at_extern,
             .at_export,
+            .at_align,
+            .at_section,
             .triple_minus,
             .minus_minus,
             .eof,

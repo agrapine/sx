@@ -5063,6 +5063,13 @@ fn refusedAsm(self: *Lowering, ae: *const ast.AsmExpr) Ref {
     return self.poison(self.asmResultType(ae));
 }
 
+/// Whether every alternative of `constraint` is an integer immediate.
+fn isImmediateConstraint(constraint: []const u8) bool {
+    if (constraint.len == 0) return false;
+    for (constraint) |ch| if (ch != 'i' and ch != 'n') return false;
+    return true;
+}
+
 /// Inline assembly lowering: validate the asm shape with specific named
 /// diagnostics, then emit the `inline_asm` op. Every rejection returns a
 /// poison instead of the op, so `hasErrors()` aborts the build on
@@ -5161,6 +5168,15 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
         return refusedAsm(self, ae);
     }
 
+    // (6) An immediate-only constraint (`"i"`, `"n"`) puts the operand's value
+    // into the instruction, so the value is known at compile time.
+    for (ae.operands) |op| {
+        if (op.role != .input or !isImmediateConstraint(op.constraint)) continue;
+        if (self.evalComptimeInt(op.payload) != null) continue;
+        diags.addFmt(.err, op.payload.span, "asm constraint \"{s}\" is an immediate: its operand is a compile-time integer", .{op.constraint});
+        return refusedAsm(self, ae);
+    }
+
     // ── Build the IR op. Result type from the out_value operands (0→void,
     // 1→T, N→named tuple). N outputs → LLVM returns a struct {T1,…,Tn}, which
     // is exactly sx's tuple representation, so emit needs no special case. ──
@@ -5180,7 +5196,12 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             // mangled name the template emits, e.g. a direct `bl %[fn]`). A
             // symbol RHS (a function name) lowers to its address (`ptr @fn`);
             // emit passes it with its own type so the backend prints the symbol.
-            .input => operand_ref = self.lowerExpr(op.payload),
+            // An immediate takes the folded value: a constant with storage
+            // lowers to a load of its global.
+            .input => operand_ref = if (isImmediateConstraint(op.constraint))
+                self.builder.constInt(self.evalComptimeInt(op.payload).?, self.inferExprType(op.payload))
+            else
+                self.lowerExpr(op.payload),
             .out_value => out_ty = self.resolveTypeWithBindings(op.payload),
             .out_place => {
                 // Read-write (`+`) outputs tie an input to the output and seed

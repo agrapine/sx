@@ -709,7 +709,7 @@ fn lowerDeclsIn(self: *Lowering, authored: []const *const Node, namespaces: *ast
                 } else if (cd.value.data == .union_decl) {
                     self.registerUnionDecl(&cd.value.data.union_decl);
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 }
             },
             .comptime_expr => |ct| {
@@ -2562,9 +2562,13 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
             // in the loop would address the same identity.
             .const_decl => |cd| if (cd.value.data == .array_literal) {
                 if (!self.registerComptimeTypeList(&decl.data.const_decl)) self.registerConstArrayGlobal(&decl.data.const_decl);
-            } else {
+            } else if (cd.value.data == .struct_literal) {
                 self.registerComptimeTypeListAlias(&decl.data.const_decl);
                 self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+            } else if (constHasStorage(&decl.data.const_decl)) {
+                registerConstScalarGlobal(self, &decl.data.const_decl);
+            } else {
+                self.registerComptimeTypeListAlias(&decl.data.const_decl);
             },
             else => {},
         }
@@ -2943,6 +2947,205 @@ pub fn constExprInitFits(self: *Lowering, init_ty: TypeId, dst_ty: TypeId) bool 
     return self.module.types.sameType(init_ty, dst_ty);
 }
 
+/// What a `@section` holds. One section holds one kind: the linker gives a
+/// section one set of flags.
+pub const SectionKind = enum {
+    code,
+    constant,
+    variable,
+
+    fn noun(kind: SectionKind) []const u8 {
+        return switch (kind) {
+            .code => "code",
+            .constant => "constant data",
+            .variable => "mutable data",
+        };
+    }
+};
+
+pub const SectionClaim = struct {
+    kind: SectionKind,
+    owner: []const u8,
+};
+
+/// What a symbol names: a function's code or a global's data.
+pub const SymbolKind = enum {
+    code,
+    data,
+
+    fn noun(kind: SymbolKind) []const u8 {
+        return switch (kind) {
+            .code => "function",
+            .data => "global",
+        };
+    }
+};
+
+/// The declaration that exports a symbol.
+pub const ExportClaim = struct {
+    decl: *const anyopaque,
+    owner: []const u8,
+    kind: SymbolKind,
+};
+
+/// The first `@extern` that imports a symbol.
+pub const ImportClaim = struct {
+    owner: []const u8,
+    kind: SymbolKind,
+};
+
+/// Whether an import of `imported` can name the symbol that an export of
+/// `exported` defines: only a function and an `@extern` function, which
+/// `dedupeExternSymbol` binds to it or refuses for its signature.
+fn importNamesExport(imported: SymbolKind, exported: SymbolKind) bool {
+    return imported == .code and exported == .code;
+}
+
+/// Claim the exported `symbol` for `decl`: a diagnostic at `span` when
+/// another declaration exports it, when LLVM reserves it, or when an
+/// `@extern` imports it.
+fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
+    const entry = self.export_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (entry.found_existing) {
+        if (entry.value_ptr.decl != decl) {
+            if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', which '{s}' exports", .{ owner, symbol, entry.value_ptr.owner });
+        }
+        return;
+    }
+    entry.value_ptr.* = .{ .decl = decl, .owner = owner, .kind = kind };
+    if (std.mem.startsWith(u8, symbol, "llvm.")) {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', and LLVM reserves the symbols that start with 'llvm.'", .{ owner, symbol });
+        return;
+    }
+    const imported = self.import_claims.get(symbol) orelse return;
+    if (importNamesExport(imported.kind, kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the {s} '{s}' exports the symbol '{s}', which the '@extern' {s} '{s}' imports", .{
+        kind.noun(), owner, symbol, imported.kind.noun(), imported.owner,
+    });
+}
+
+/// Claim the `symbol` that the `@extern` `owner` imports: a diagnostic at
+/// `span` when the program exports it.
+fn claimImport(self: *Lowering, symbol: []const u8, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
+    const entry = self.import_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (!entry.found_existing) entry.value_ptr.* = .{ .owner = owner, .kind = kind };
+    const exported = self.export_claims.get(symbol) orelse return;
+    if (importNamesExport(kind, exported.kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the '@extern' {s} '{s}' imports the symbol '{s}', which the {s} '{s}' exports", .{
+        kind.noun(), owner, symbol, exported.kind.noun(), exported.owner,
+    });
+}
+
+/// The section `storage` names, claimed for `kind`: a diagnostic when an
+/// earlier declaration put another kind into it.
+pub fn claimSection(self: *Lowering, storage: ast.StorageAttrs, kind: SectionKind, owner: []const u8) ?StringId {
+    const section = storage.section orelse return null;
+    const entry = self.section_claims.getOrPut(self.alloc, section) catch @panic("out of memory");
+    if (!entry.found_existing) {
+        entry.value_ptr.* = .{ .kind = kind, .owner = owner };
+    } else if (entry.value_ptr.kind != kind) {
+        if (self.diagnostics) |d| d.addFmt(.err, storage.section_span, "section '{s}' holds the {s} '{s}', so it cannot hold the {s} '{s}'", .{
+            section, entry.value_ptr.kind.noun(), entry.value_ptr.owner, kind.noun(), owner,
+        });
+    }
+    return self.module.types.internString(section);
+}
+
+/// The alignment `@align(N)` gives storage of type `ty`, or a function's code
+/// when `ty` is null: `N` when it is a compile-time power of two of at least
+/// the type's alignment, else a diagnostic and null.
+pub fn storageAlignment(self: *Lowering, storage: ast.StorageAttrs, ty: ?TypeId) ?u32 {
+    const node = storage.alignment orelse return null;
+    const n = self.evalComptimeInt(node) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align' takes a compile-time integer", .{});
+        return null;
+    };
+    if (n <= 0 or !std.math.isPowerOfTwo(n) or n > std.math.maxInt(u32)) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is not a power of two from 1 to 2147483648", .{n});
+        return null;
+    }
+    const storage_ty = ty orelse return @intCast(n);
+    const natural = self.module.types.typeAlignBytes(storage_ty);
+    if (n < natural) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is below the alignment {d} of type '{s}'", .{ n, natural, self.formatTypeName(storage_ty) });
+        return null;
+    }
+    return @intCast(n);
+}
+
+/// The `@align`, `@section` and `@export` of the module-scope binding `decl`
+/// onto its global `gid`. An exported global takes its symbol as its name.
+fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, storage: ast.StorageAttrs, kind: SectionKind, name: []const u8, name_span: ast.Span, export_symbol: ?[]const u8) void {
+    const global = &self.module.globals.items[gid.index()];
+    global.alignment = storageAlignment(self, storage, global.ty);
+    global.section = claimSection(self, storage, kind, name);
+    if (export_symbol) |symbol| {
+        claimExport(self, symbol, decl, name, .data, name_span);
+        global.is_export = true;
+        global.name = self.module.types.internString(symbol);
+    }
+    if (storage.section != null) global.site = .{ .file = self.current_source_file, .start = storage.section_span.start, .end = storage.section_span.end };
+}
+
+/// The `@align` and `@section` of function `fd` onto its function `fid`.
+pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, .code, fd.name_span);
+    const alignment = storageAlignment(self, fd.storage, null);
+    const section = claimSection(self, fd.storage, .code, fd.name);
+    const func = self.module.getFunctionMut(fid);
+    func.alignment = alignment;
+    func.section = section;
+    if (fd.storage.section != null) func.site = .{ .file = self.current_source_file, .start = fd.storage.section_span.start, .end = fd.storage.section_span.end };
+}
+
+/// The `@align`, `@section` and `@export` of the module-scope constant `cd`
+/// onto its immutable global `gid`.
+pub fn placeConstGlobal(self: *Lowering, gid: inst_mod.GlobalId, cd: *const ast.ConstDecl) void {
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+}
+
+/// The symbol of an `@export` binding: its `@export("sym")` name or its own.
+fn exportSymbol(is_export: bool, export_name: ?[]const u8, name: []const u8) ?[]const u8 {
+    if (!is_export) return null;
+    return export_name orelse name;
+}
+
+/// Whether a constant declares storage: `@export`, `@section` or `@align`.
+pub fn constHasStorage(cd: *const ast.ConstDecl) bool {
+    return cd.is_export or cd.storage.section != null or cd.storage.alignment != null;
+}
+
+fn refuseStorageValue(self: *Lowering, cd: *const ast.ConstDecl) void {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, cd.value.span, "constant '{s}' declares storage, so its value must be a compile-time constant", .{cd.name});
+}
+
+/// Register a typed scalar `::` constant that declares storage
+/// (`MAGIC : u32 @export("magic") : 0x5358;`) as an immutable global. Reads
+/// load it; folds read the module constant.
+fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
+    const src = self.current_source_file orelse self.main_file orelse return;
+    const ci = self.sourceModuleConst(src, cd.name) orelse {
+        // `lowerComptimeGlobal` places a `@run` constant.
+        if (cd.value.data != .comptime_expr) refuseStorageValue(self, cd);
+        return;
+    };
+    if (ci.ty == .unresolved) return;
+    const errors_before = errorCount(self);
+    const init_val = self.constExprValue(cd.value, ci.ty) orelse {
+        if (errorCount(self) == errors_before) refuseStorageValue(self, cd);
+        return;
+    };
+    const gid = self.module.addGlobal(.{
+        .name = self.module.types.internString(cd.name),
+        .ty = ci.ty,
+        .init_val = init_val,
+        .is_const = true,
+    });
+    placeConstGlobal(self, gid, cd);
+    self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
+}
+
 /// Register an array-typed `::` constant (`K : [4]i64 : .[...]`, or the
 /// untyped `A :: .[1, 2, 3]`) as an IMMUTABLE module global: one storage,
 /// reads GEP it, the emitter marks it LLVMSetGlobalConstant, dead-global
@@ -2978,6 +3181,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
+    placeConstGlobal(self, gid, cd);
     if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
@@ -3036,10 +3240,16 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
     if (cd.value.data != .struct_literal) return;
     const src = self.current_source_file orelse self.main_file orelse return;
     const ci = self.sourceModuleConst(src, cd.name) orelse return;
-    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") return;
+    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const errors_before = errorCount(self);
     const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, ci.declared_type != null);
-    if (init_val == null and errorCount(self) == errors_before) return;
+    if (init_val == null and errorCount(self) == errors_before) {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const name_id = self.module.types.internString(cd.name);
     const gid = self.module.addGlobal(.{
         .name = name_id,
@@ -3047,6 +3257,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         .init_val = init_val,
         .is_const = true,
     });
+    placeConstGlobal(self, gid, cd);
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -3091,21 +3302,26 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
             self.module.globals.items[registered.id.index()].ty = var_ty;
             break :shared registered.id;
         }
-        if (vd.is_extern) for (self.module.globals.items, 0..) |global, i| {
-            if (!global.is_extern or global.name != name_id) continue;
-            if (!self.module.types.sameType(global.ty, var_ty)) {
-                if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
-                break;
+        if (vd.is_extern) {
+            claimImport(self, sym_name, vd.name, .data, vd.name_span);
+            for (self.module.globals.items, 0..) |global, i| {
+                if (!global.is_extern or global.name != name_id) continue;
+                if (!self.module.types.sameType(global.ty, var_ty)) {
+                    if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
+                    break;
+                }
+                break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
             }
-            break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
-        };
-        break :shared self.module.addGlobal(.{
+        }
+        const fresh = self.module.addGlobal(.{
             .name = name_id,
             .ty = var_ty,
             .init_val = null,
             .is_const = false,
             .is_extern = vd.is_extern,
         });
+        placeGlobal(self, fresh, vd, vd.storage, .variable, vd.name, vd.name_span, exportSymbol(vd.is_export, vd.export_name, vd.name));
+        break :shared fresh;
     };
     const info = program_index_mod.GlobalInfo{ .id = gid, .ty = var_ty };
     self.global_decl_infos.put(vd, info) catch @panic("out of memory while indexing global declaration identity");
@@ -4148,7 +4364,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                         }
                     }
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 } else if (cd.value.data == .array_literal) {
                     lowerEvaluatedConstant(self, &decl.data.const_decl);
                 }
@@ -5223,6 +5439,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
             if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an '@extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
             return;
         }
+        claimImport(self, symbol, name, .code, if (fd.name_span.end > 0) fd.name_span else fd.body.span);
     }
 
     // Skip generic templates — they're monomorphized on demand, not declared as
@@ -5331,6 +5548,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
         func.is_naked = (fd.abi == .naked);
         func.is_get = fd.is_get;
         func.is_set = fd.is_set;
+        lower_cpu.applyFnDeclAttrs(self, fd, fid);
         self.extern_name_map.put(name, c_name) catch {};
         self.bindDeclFuncId(fd, fid);
         return;
@@ -5344,7 +5562,9 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     if (is_extern_decl and self.dedupeExternSymbol(fd, name, name_id, params.items, ret_ty, is_c_variadic)) return;
     const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
     const func = self.module.getFunctionMut(fid);
-    if (fd.extern_export == .none and !isExportedEntryFunc(self, fd, name)) func.linkage = .internal;
+    if (fd.extern_export == .none) {
+        if (isExportedEntryFunc(self, fd, name)) claimExport(self, name, fd, name, .code, fd.name_span) else func.linkage = .internal;
+    }
     func.call_conv = cc;
     func.source_file = self.current_source_file;
     func.is_c_variadic = is_c_variadic;

@@ -262,6 +262,9 @@ pub const LLVMEmitter = struct {
     // when set, so an invalid/placeholder initializer never reaches the object
     // file or the JIT — the emit-time diagnostic is the surfaced error.
     comptime_failed: bool = false,
+    /// The emitter printed a warning. An object cache hit skips the emitter,
+    /// so a compile with a warning is not cached.
+    warned: bool = false,
     // Set when LLVM emission encounters an IR invariant violation that has
     // already produced a specific diagnostic. The driver aborts before
     // verification/optimization/object emission, so malformed placeholder IR
@@ -297,6 +300,13 @@ pub const LLVMEmitter = struct {
 
     // Maps IR GlobalId → LLVM global value
     global_map: std.AutoHashMap(u32, c.LLVMValueRef),
+    /// The exported functions that `@section` places: elements of
+    /// `@llvm.used`.
+    llvm_used: std.ArrayList(c.LLVMValueRef) = .empty,
+    /// The exported globals that `@section` places, by global index: elements
+    /// of `@llvm.used`. An index, because a comptime initializer can move the
+    /// global to a new LLVM value (`initializeGlobal`).
+    llvm_used_globals: std.ArrayList(u32) = .empty,
 
     // Maps (func_idx, block_idx) → LLVM BasicBlock
     block_map: std.AutoHashMap(u64, c.LLVMBasicBlockRef),
@@ -584,6 +594,8 @@ pub const LLVMEmitter = struct {
         self.jni_slots.deinit();
         self.jni_class_slots.deinit(self.alloc);
         self.global_map.deinit();
+        self.llvm_used.deinit(self.alloc);
+        self.llvm_used_globals.deinit(self.alloc);
         self.pending_comptime_inits.deinit(self.alloc);
         self.image_globals.deinit();
         self.block_map.deinit();
@@ -701,6 +713,7 @@ pub const LLVMEmitter = struct {
         self.emitMacosBundleChdir();
 
         self.addTargetFunctionAttributes();
+        self.emitLlvmUsed();
 
         // Pass 3: Verify typeSizeBytes matches LLVM's ABI sizes, and that
         // memory-resident values never appear first-class.
@@ -777,6 +790,110 @@ pub const LLVMEmitter = struct {
         // Reclaiming a taken name uniquifies it as `name.N`.
         c.LLVMSetValueName2(holder, name.ptr, name.len);
         return symbol;
+    }
+
+    /// The module's global for the exported symbol `name`, added as `ty`. The
+    /// symbol always takes its exact name: a global that holds it yields,
+    /// renamed to a unique name, and every reference follows because
+    /// references hold the global value.
+    fn cGlobal(self: *LLVMEmitter, name: [:0]const u8, ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const holder = c.LLVMGetNamedGlobal(self.llvm_module, name.ptr) orelse
+            return c.LLVMAddGlobal(self.llvm_module, ty, name.ptr);
+        c.LLVMSetValueName2(holder, "", 0);
+        const symbol = c.LLVMAddGlobal(self.llvm_module, ty, name.ptr);
+        // Reclaiming a taken name uniquifies it as `name.N`.
+        c.LLVMSetValueName2(holder, name.ptr, name.len);
+        return symbol;
+    }
+
+    /// Put `value` in `section`. LLVM aborts on a Mach-O section name it
+    /// cannot read, so the compiler reports such a name at `site`.
+    fn setSection(self: *LLVMEmitter, value: c.LLVMValueRef, section: StringId, site: ?ir_inst.DeclSite) void {
+        const name = self.ir_mod.types.getString(section);
+        if (self.target_config.isMacOS() or self.target_config.isIOS()) {
+            if (machOSectionDefect(name)) |defect| {
+                self.emission_failed = true;
+                const prefix = "an Apple target names a section 'segment,section', such as '__DATA,__boot'";
+                const message = switch (defect) {
+                    .no_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has no ','", .{name}),
+                    .second_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has more than one ','", .{name}),
+                    .edge_blank => |field| std.fmt.allocPrint(self.alloc, prefix ++ ": the {s} of '{s}' starts or ends with a blank", .{ @tagName(field), name }),
+                    .segment_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the segment of '{s}' has {d} characters, and a segment has 1 to 16", .{ name, n }),
+                    .section_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the section of '{s}' has {d} characters, and a section has 1 to 16", .{ name, n }),
+                } catch unreachable;
+                defer self.alloc.free(message);
+                self.reportAt(site, .err, message);
+                return;
+            }
+        }
+        const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
+        defer self.alloc.free(name_z);
+        c.LLVMSetSection(value, name_z.ptr);
+    }
+
+    const MachOSectionDefect = union(enum) {
+        no_comma,
+        second_comma,
+        edge_blank: enum { segment, section },
+        segment_length: usize,
+        section_length: usize,
+    };
+
+    /// What keeps the Mach-O section name `name` from being `segment,section`
+    /// with a segment and a section of 1 to 16 characters each, or null.
+    /// LLVM reads each field without the blanks around it. Such a blank is
+    /// refused so that a section has one spelling: the section claims of
+    /// lowering compare names. A field after the section (a section
+    /// type) is refused: LLVM aborts when it differs from the type of an
+    /// existing section of that name, `__TEXT,__text` included.
+    fn machOSectionDefect(name: []const u8) ?MachOSectionDefect {
+        const blanks = " \t\n\x0b\x0c\r";
+        var fields = std.mem.splitScalar(u8, name, ',');
+        const segment = fields.first();
+        const section = fields.next() orelse return .no_comma;
+        if (fields.next() != null) return .second_comma;
+        if (std.mem.trim(u8, segment, blanks).len != segment.len) return .{ .edge_blank = .segment };
+        if (std.mem.trim(u8, section, blanks).len != section.len) return .{ .edge_blank = .section };
+        if (segment.len < 1 or segment.len > 16) return .{ .segment_length = segment.len };
+        if (section.len < 1 or section.len > 16) return .{ .section_length = section.len };
+        return null;
+    }
+
+    /// Warn that dead-code elimination drops `what` `name`, which `@section`
+    /// places in `section`: nothing exports it and nothing reaches it.
+    fn warnDroppedSection(self: *LLVMEmitter, site: ?ir_inst.DeclSite, what: []const u8, name: []const u8, section: StringId) void {
+        self.warned = true;
+        const message = std.fmt.allocPrint(self.alloc, "the {s} '{s}' in section '{s}' is not exported and nothing uses it, so the binary drops it", .{
+            what, name, self.ir_mod.types.getString(section),
+        }) catch unreachable;
+        defer self.alloc.free(message);
+        self.reportAt(site, .warn, message);
+    }
+
+    fn reportAt(self: *LLVMEmitter, site: ?ir_inst.DeclSite, level: errors.Level, message: []const u8) void {
+        if (!self.print_emission_diagnostics) return;
+        const at = site orelse {
+            std.debug.print("{s}: {s}\n", .{ if (level == .err) "error" else "warning", message });
+            return;
+        };
+        const file = at.file orelse self.main_file;
+        var diagnostics = errors.DiagnosticList.init(self.alloc, self.sourceForFile(file), file);
+        defer diagnostics.deinit();
+        diagnostics.add(level, message, .{ .start = at.start, .end = at.end });
+        diagnostics.renderStderr();
+    }
+
+    /// `@llvm.used`: each exported global and function that `@section`
+    /// places, kept by every pass that removes unused symbols.
+    fn emitLlvmUsed(self: *LLVMEmitter) void {
+        for (self.llvm_used_globals.items) |i| self.llvm_used.append(self.alloc, self.global_map.get(i).?) catch unreachable;
+        if (self.llvm_used.items.len == 0) return;
+        const ptr_ty = c.LLVMPointerTypeInContext(self.context, 0);
+        const array_ty = c.LLVMArrayType2(ptr_ty, self.llvm_used.items.len);
+        const used = c.LLVMAddGlobal(self.llvm_module, array_ty, "llvm.used");
+        c.LLVMSetLinkage(used, c.LLVMAppendingLinkage);
+        c.LLVMSetSection(used, "llvm.metadata");
+        c.LLVMSetInitializer(used, c.LLVMConstArray2(ptr_ty, self.llvm_used.items.ptr, self.llvm_used.items.len));
     }
 
     /// The symbol of a function the program neither exports nor imports. The
@@ -1316,13 +1433,18 @@ pub const LLVMEmitter = struct {
         var pending = std.ArrayList(u32).empty;
         defer pending.deinit(self.alloc);
         for (self.ir_mod.globals.items, 0..) |global, i| {
+            if (global.is_export) used.put(@intCast(i), {}) catch {};
             if (global.comptime_func != null or used.contains(@intCast(i))) pending.append(self.alloc, @intCast(i)) catch {};
         }
         while (pending.pop()) |i| {
             if (self.ir_mod.globals.items[i].init_val) |iv| self.markConstGlobalRefs(iv, &used, &pending);
         }
         for (self.ir_mod.globals.items, 0..) |global, i| {
-            if (global.comptime_func == null and !used.contains(@intCast(i))) continue;
+            if (global.comptime_func == null and !used.contains(@intCast(i))) {
+                if (global.section) |section|
+                    self.warnDroppedSection(global.site, "global", self.ir_mod.types.getString(global.name), section);
+                continue;
+            }
             const comptime_value: ?Value = if (global.comptime_func) |func_id| self.evalComptimeGlobal(global.name, func_id) else null;
             // A void global holds no value; its `@run` still ran above.
             if (global.ty == .void) continue;
@@ -1331,7 +1453,15 @@ pub const LLVMEmitter = struct {
             const name_z = self.alloc.dupeZ(u8, name) catch continue;
             defer self.alloc.free(name_z);
 
-            const llvm_global = c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
+            const llvm_global = if (global.is_export)
+                self.cGlobal(name_z, llvm_ty)
+            else
+                c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
+            if (global.alignment) |alignment| c.LLVMSetAlignment(llvm_global, alignment);
+            if (global.section) |section| {
+                self.setSection(llvm_global, section, global.site);
+                if (global.is_export) self.llvm_used_globals.append(self.alloc, @intCast(i)) catch unreachable;
+            }
 
             // Extern globals (`<name> : <type> @extern();`) resolve at link time
             // to a libSystem / framework symbol — no initializer, default linkage.
@@ -1341,7 +1471,7 @@ pub const LLVMEmitter = struct {
                 continue;
             }
 
-            c.LLVMSetLinkage(llvm_global, c.LLVMInternalLinkage);
+            c.LLVMSetLinkage(llvm_global, if (global.is_export) c.LLVMExternalLinkage else c.LLVMInternalLinkage);
 
             if (global.is_thread_local) {
                 c.LLVMSetThreadLocal(llvm_global, 1);
@@ -1901,6 +2031,7 @@ pub const LLVMEmitter = struct {
         c.LLVMSetLinkage(moved, c.LLVMGetLinkage(global));
         c.LLVMSetThreadLocal(moved, c.LLVMIsThreadLocal(global));
         c.LLVMSetGlobalConstant(moved, c.LLVMIsGlobalConstant(global));
+        if (c.LLVMGetSection(global)) |section| c.LLVMSetSection(moved, section);
         const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
         const alignment: c_uint = @intCast(@max(self.ir_mod.types.typeAlignBytes(ty), c.LLVMABIAlignmentOfType(dl, c.LLVMGlobalGetValueType(global))));
         c.LLVMSetAlignment(moved, @max(alignment, c.LLVMGetAlignment(global)));
@@ -1923,7 +2054,11 @@ pub const LLVMEmitter = struct {
         // with no `define`, which fails LLVM verification. Nothing the binary can
         // reach refers to it, so there is nothing to declare it for.
         if (self.reach) |r| {
-            if (!r.emits(ir_inst.FuncId.fromIndex(func_idx))) return;
+            if (!r.emits(ir_inst.FuncId.fromIndex(func_idx))) {
+                if (func.section) |section| if (func.linkage != .external)
+                    self.warnDroppedSection(func.site, "function", name, section);
+                return;
+            }
         }
 
         // An intrinsic has no symbol: it folded to a constant, lowered to ops, or
@@ -2026,6 +2161,11 @@ pub const LLVMEmitter = struct {
             .external => c.LLVMSetLinkage(llvm_func, c.LLVMExternalLinkage),
             .internal => c.LLVMSetLinkage(llvm_func, c.LLVMInternalLinkage),
             .private => c.LLVMSetLinkage(llvm_func, c.LLVMPrivateLinkage),
+        }
+        if (func.alignment) |alignment| c.LLVMSetAlignment(llvm_func, alignment);
+        if (func.section) |section| {
+            self.setSection(llvm_func, section, func.site);
+            if (func.linkage == .external) self.llvm_used.append(self.alloc, llvm_func) catch unreachable;
         }
 
         // Set calling convention

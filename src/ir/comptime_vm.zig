@@ -1015,14 +1015,18 @@ pub const Vm = struct {
             return gi.base;
         }
         const size = table.typeSizeBytes(g.ty);
-        if (!builds and kindOf(table, g.ty) == .aggregate) {
+        // A cached aggregate lies at its type's alignment, which `@align`
+        // can exceed.
+        if (!builds and kindOf(table, g.ty) == .aggregate and g.alignment == null) {
             if (self.global_cache.get(idx)) |value| {
                 self.recordGlobalInstance(value, size, gid, .settled);
                 self.global_addr_cache.put(idx, value) catch @panic("comptime VM: out of memory (global address cache)");
                 return value;
             }
         }
-        const addr = self.machine.allocBytes(size, table.typeAlignBytes(g.ty));
+        const alignment = g.alignment orelse table.typeAlignBytes(g.ty);
+        if (alignment > max_builtin_alloc) return self.failMsg(align_cap_msg);
+        const addr = self.machine.allocBytes(size, alignment);
         const state: GlobalInstance.State = if (builds) .building else if (g.init_val) |iv| blk: {
             try self.layoutConst(table, iv, g.ty, addr);
             break :blk .settled;
@@ -1459,6 +1463,7 @@ pub const Vm = struct {
             // ── Memory + structs (flat layout, target-aware) ────
             .alloca => |allocation| {
                 const table = try self.requireTable();
+                if (allocation.alignment > max_builtin_alloc) return self.failMsg(align_cap_msg);
                 return .{ .value = self.machine.allocBytes(table.typeSizeBytes(allocation.ty), allocation.alignment) };
             },
             .load => |u| {
@@ -2609,6 +2614,7 @@ pub const Vm = struct {
     /// pathological comptime `malloc` above this bails rather than OOM-panicking
     /// the compiler via `allocBytes`.
     const max_builtin_alloc: usize = 1 << 28; // 256 MiB
+    const align_cap_msg = "an '@align' above 268435456 exceeds the compile-time evaluator's cap";
 
     /// The `len` operand of a byte-memory intrinsic, read at its own integer
     /// type. A negative signed length is a comptime error.

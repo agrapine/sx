@@ -144,6 +144,8 @@ pub const Tag = enum(u8) {
     at_abi, // `@abi(.c)` / `@abi(.naked)` — the calling convention of a function or function type
     at_extern, // `@extern(LIB, "sym")` — import: external linkage, C ABI, no body
     at_export, // `@export("sym")` — define and expose: external linkage, C ABI
+    at_align, // `@align(N)` — the alignment of a typed binding or a function
+    at_section, // `@section(".name")` — the object-file section of a typed binding or a function
     triple_minus, // ---
     minus_minus,
 
@@ -302,6 +304,8 @@ pub const Tag = enum(u8) {
             .at_abi,
             .at_extern,
             .at_export,
+            .at_align,
+            .at_section,
             => .directive,
             .plus,
             .minus,
@@ -500,6 +504,8 @@ pub const Tag = enum(u8) {
             .at_abi,
             .at_extern,
             .at_export,
+            .at_align,
+            .at_section,
             .triple_minus,
             .minus_minus,
             .eof,
