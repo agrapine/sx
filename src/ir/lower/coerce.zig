@@ -95,19 +95,9 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         },
         // Concrete → Protocol: build protocol value.
         .erase_protocol => return self.buildProtocolErasure(operand, operand_node, src_ty, dst_ty),
-        // Interface → interface: one row of the target's conformance table
-        // supplies the new dispatch word; ctx and typeId ride across unchanged.
-        // An absent row panics here — `p as? Q` reads it as a value
-        // instead.
-        .reerase_protocol => {
-            if (!self.xx_is_postfix) return refuseInferredReerase(self, dst_ty);
-            return reeraseHandle(self, operand, src_ty, dst_ty, .panic);
-        },
-        .reerase_protocol_wrap => {
-            if (!self.xx_is_postfix) return refuseInferredReerase(self, dst_ty);
-            const child = self.module.types.get(dst_ty).optional.child;
-            return self.builder.optionalWrap(reeraseHandle(self, operand, src_ty, child, .absent), dst_ty);
-        },
+        // Interface → interface reads a conformance row at run time, and a
+        // missing row is an answer only `p as? Q` can give.
+        .reerase_protocol, .reerase_protocol_wrap => return refuseReerasure(self, dst_ty),
         // Concrete → ?Protocol: erase to the protocol CHILD first — node-aware,
         // so the operand's shape classifies from the AST exactly like the
         // plain `s : P` position (borrow-class targets borrow lvalues; the
@@ -125,28 +115,19 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
             // type name is not node-inferable) — fall through to the generic
             // ladder below, whose value arm erases via a self-contained copy.
         },
-        // Protocol → pointer: recover the typed ctx pointer (field 0) of the
-        // `{ ctx, typeId, vtable_ptr }` value.
+        // Protocol → `*void`: the raw ctx (field 0) of the
+        // `{ ctx, typeId, vtable_ptr }` value. A typed pointer names the
+        // concrete type the value holds, which only `p as? *T` checks.
         .protocol_to_pointer => {
-            // A pointer-to-PROTOCOL target is a type lie, not a recovery:
-            // ctx addresses the CONCRETE value, so `s as *Sizable` would
-            // return concrete bytes typed as a protocol-value pointer —
-            // and `*P` dispatch would load them as {ctx, typeId, vtable}.
-            // Refuse with the two honest spellings.
-            if (!dst_ty.isBuiltin()) {
-                const dinfo = self.module.types.get(dst_ty);
-                if (dinfo == .pointer and self.getProtocolInfo(dinfo.pointer.pointee) != null) {
-                    if (self.diagnostics) |d| {
-                        const cs = self.builder.current_span;
-                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type (e.g. `p as? *YourConcrete` or `p as *void`); to point at the handle itself, take its address with prefix `*`", .{});
-                    }
-                    return self.poison(dst_ty);
-                }
-            }
             const void_ptr_ty = self.module.types.ptrTo(.void);
-            const ctx_ref = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
-            if (dst_ty == void_ptr_ty) return ctx_ref;
-            return self.builder.emit(.{ .bitcast = .{ .operand = ctx_ref, .from = void_ptr_ty, .to = dst_ty } }, dst_ty);
+            if (dst_ty != void_ptr_ty) {
+                if (self.diagnostics) |d| {
+                    const cs = self.builder.current_span;
+                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' cannot check which concrete type an interface value holds — ask it with 'as? {s}', or take the raw ctx with 'as *void'", .{self.formatTypeName(dst_ty)});
+                }
+                return self.poison(dst_ty);
+            }
+            return self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
         },
         // Protocol → @Interface: the modeled raw-view retrieval. Built
         // FIELD-WISE — {ctx, typeId} is the prefix of BOTH protocol
@@ -178,13 +159,13 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     return self.lowerCoerce(operand, src_ty, dst_ty);
 }
 
-fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
+fn refuseReerasure(self: *Lowering, dst_ty: TypeId) Ref {
     if (self.diagnostics) |d| {
         const cs = self.builder.current_span;
         const target = if (!dst_ty.isBuiltin() and self.module.types.get(dst_ty) == .optional) self.module.types.get(dst_ty).optional.child else dst_ty;
-        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface handle re-erases through the query 'p as? {s}', not 'xx'", .{self.formatTypeName(target)});
+        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface value re-erases only through the query 'p as? {s}'", .{self.formatTypeName(target)});
     }
-    return self.builder.constUndef(dst_ty);
+    return self.poison(dst_ty);
 }
 
 /// The compiler's conversion `xx` and `as T` enter after the classifier's
@@ -795,73 +776,6 @@ pub fn arrayToSliceView(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeI
         .hi = hi,
         .base_ty = self.module.types.manyPtrTo(elem_ty),
     } }, slice_ty);
-}
-
-/// `p as? Q` between interfaces (§6.4). The conformance check and the result's
-/// dispatch word are one runtime read: the result reuses `p`'s ctx and typeId
-/// and takes the table's vtable-or-null. `on_absent` is what a null row means
-/// here — `(p as? Q)?!` panics, `p as? Q` answers the null handle,
-/// whose ctx is the `?Q` absent sentinel.
-pub fn reeraseHandle(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId, on_absent: enum { panic, absent }) Ref {
-    const void_ptr = self.module.types.ptrTo(.void);
-    const ctx = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr);
-    const tid = self.protocolTypeIdWord(operand);
-    const table = self.conformanceTable(dst_ty) orelse return self.builder.constUndef(dst_ty);
-    const vt = self.builder.emit(.{ .conformance_lookup = .{
-        .contract = dst_ty,
-        .tag = tid,
-        .table = table,
-        .row = .vtable,
-    } }, void_ptr);
-    const present = self.builder.emit(.{ .cmp_ne = .{ .lhs = vt, .rhs = self.builder.constNull(void_ptr) } }, .bool);
-    const eff_ctx = switch (on_absent) {
-        .panic => blk: {
-            refuseAbsentReerasure(self, present, dst_ty);
-            break :blk ctx;
-        },
-        .absent => blk: {
-            const some_bb = self.freshBlock("reerase.some");
-            const none_bb = self.freshBlock("reerase.none");
-            const merge_bb = self.freshBlockWithParams("reerase.merge", &.{void_ptr});
-            self.builder.condBr(present, some_bb, &.{}, none_bb, &.{});
-            self.builder.switchToBlock(some_bb);
-            self.builder.br(merge_bb, &.{ctx});
-            self.builder.switchToBlock(none_bb);
-            self.builder.br(merge_bb, &.{self.builder.constNull(void_ptr)});
-            self.builder.switchToBlock(merge_bb);
-            break :blk self.builder.blockParam(merge_bb, 0, void_ptr);
-        },
-    };
-    _ = src_ty;
-    var fields = [3]Ref{ eff_ctx, tid, vt };
-    return self.builder.structInit(&fields, dst_ty);
-}
-
-/// Stop the program when a re-erasure finds no row: the spelled
-/// `@assert(<row present>, "<literal naming the target>")`, synthesized as an
-/// identifier call so the assertion carries the site.
-fn refuseAbsentReerasure(self: *Lowering, present: Ref, dst_ty: TypeId) void {
-    const cs = self.builder.current_span;
-    const span = ast.Span{ .start = cs.start, .end = cs.end };
-    const src = self.current_source_file;
-    // A declared default lowers with no scope; the bound bool lives on a
-    // child scope installed for the synthesized call.
-    var tmp = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-    defer tmp.deinit();
-    const saved = self.scope;
-    self.scope = &tmp;
-    defer self.scope = saved;
-    var buf: [48]u8 = undefined;
-    const nm = std.fmt.bufPrint(&buf, "$conforms_{d}", .{self.block_counter}) catch "$conforms";
-    self.block_counter += 1;
-    const owned = self.alloc.dupe(u8, nm) catch return;
-    tmp.put(owned, .{ .ref = present, .ty = .bool, .is_alloca = false });
-    const ok = self.synthNode(.{ .identifier = .{ .name = owned } }, span, src);
-    const text = std.fmt.allocPrint(self.alloc, "re-erasure to '{s}' failed", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)}) catch return;
-    const msg = self.synthNode(.{ .string_literal = .{ .raw = text } }, span, src);
-    const callee = self.synthNode(.{ .identifier = .{ .name = "@assert" } }, span, src);
-    const args = self.alloc.dupe(*Node, &.{ ok, msg }) catch return;
-    _ = self.lowerCall(&.{ .callee = callee, .args = args });
 }
 
 pub fn buildProtocolErasure(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId) Ref {
@@ -1878,7 +1792,8 @@ pub fn conversionAvailable(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode
     const plan = self.coercionResolver().classify(src_ty, dst_ty);
     if (plan == .none or plan.refuses()) return false;
     return switch (plan) {
-        .error_to_int, .single_to_many, .void_to_c_function, .unbox_any, .bool_to_number, .number_to_bool => mode == .explicit,
+        .error_to_int, .single_to_many, .void_to_c_function, .bool_to_number, .number_to_bool => mode == .explicit,
+        .unbox_any => false,
         .optional_wrap => self.conversionAvailable(src_ty, self.module.types.get(dst_ty).optional.child, mode),
         .optional_to_optional => self.conversionAvailable(self.module.types.get(src_ty).optional.child, self.module.types.get(dst_ty).optional.child, mode),
         else => true,
@@ -2008,28 +1923,22 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             const tag = self.builder.emit(.{ .struct_get = .{ .base = val, .field_index = @intCast(count), .base_type = src_ty } }, src.err);
             return self.buildFailableTuple(dst_ty, values.items, self.coerceMode(tag, src.err, dst.err, mode));
         },
-        // Unbox Any → concrete type. An IMPLICIT unbox (`s : S = some_any`) is
-        // rejected: the unbox blindly reinterprets the boxed payload
-        // word as `dst_ty` with NO runtime tag check, so a wrong target silently
-        // yields garbage (`f64 = any_holding_i64` → 0.0) or — for an aggregate
-        // target — dereferences the payload word as a pointer and segfaults. sx
-        // prevents this class at compile time (like the no-implicit-optional-unwrap
-        // rule) rather than with a runtime trap: dispatch on the value's type
-        // (`match` / `type_name`), or force it with an explicit `xx` if the boxed
-        // type is known. An EXPLICIT `xx` (mode == .explicit, and `lowerXX`'s own
-        // unbox arm) stays the acknowledged escape hatch; compiler-generated
-        // type-dispatch / pack-extraction unboxes emit `.unbox_any` DIRECTLY (not
-        // through this arm), so they are unaffected.
+        // Any → concrete type. The boxed type is not checked here, so a wrong
+        // target would reinterpret the payload (garbage for a scalar, a crash
+        // for an aggregate). Neither an assignment nor `xx` reads an `any`:
+        // `as? T` asks it, `@unbox(T, av)` reads it unchecked. The unboxes the
+        // compiler generates (a type switch, a pack extraction) emit
+        // `.unbox_any` directly.
         .unbox_any => {
-            if (mode == .implicit) {
-                if (self.diagnostics) |d| {
-                    const cs = self.builder.current_span;
-                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? {s}`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+            if (self.diagnostics) |d| {
+                const cs = self.builder.current_span;
+                const span = ast.Span{ .start = cs.start, .end = cs.end };
+                switch (mode) {
+                    .implicit => d.addFmt(.err, span, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? {s}`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) }),
+                    .explicit => d.addFmt(.err, span, "'xx' does not read a boxed value: 'av as? {s}' asks it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) }),
                 }
-                // Diagnosed — `hasErrors()` aborts the build before run time; the
-                // emitted op is never executed.
             }
-            return self.builder.emit(.{ .unbox_any = .{ .operand = val } }, dst_ty);
+            return self.poison(dst_ty);
         },
         // A member value into its set's slot: the tag the freeze numbers plus a
         // COPY of the member's bytes. An independent slot — the set is an inline

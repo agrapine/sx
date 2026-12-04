@@ -1227,11 +1227,13 @@ pub const Vm = struct {
                 }
                 return self.failFmt("comptime VM: '{s}' has no member numbered {d}", .{ module.types.typeName(t.set), tag });
             },
-            // A conformance row. The table's rows are written once the impls are
-            // final, and the VM runs before that, so the answer comes from the
-            // recorded rows rather than from the global's storage.
+            // A conformance row. The rows cover the impls of the whole program,
+            // so an evaluation before they are written has no answer: a null
+            // row there would claim that no impl exists.
             .conformance_lookup => |t| {
                 const module = self.module orelse return self.failMsg("comptime VM: a conformance row needs a module");
+                if (!module.conformance_rows_written)
+                    return self.failFmt("comptime VM: the conformance table of '{s}' is not written yet — its rows cover the impls of the whole program, so a run-time 'is' or 'as?' on an interface answers only once every impl is declared", .{module.types.typeName(t.contract)});
                 const tag: i64 = @bitCast(frame.get(t.tag.index()));
                 const g = module.globals.items[t.table.index()];
                 const init_val = g.init_val orelse return .{ .value = 0 };

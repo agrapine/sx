@@ -17,6 +17,7 @@ const lower_open_set = @import("open_set.zig");
 const Lowering = lower.Lowering;
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
+const BlockId = inst_mod.BlockId;
 
 /// What a checked cast answers: the optional itself, or its payload with a
 /// miss that panics (`(x as? T)?!`).
@@ -46,7 +47,11 @@ fn target(self: *Lowering, c: *const ast.CastExpr) ?TypeId {
 
 pub fn lowerChecked(self: *Lowering, c: *const ast.CastExpr, node: *const Node, mode: Mode) Ref {
     const recv_ty = self.inferExprType(c.operand);
-    if (recv_ty == .unresolved) return self.typelessRecovery();
+    if (recv_ty == .unresolved) {
+        // The operand's own lowering reports what it names.
+        _ = self.lowerExpr(c.operand);
+        return self.typelessRecovery();
+    }
     if (isOptional(self, recv_ty))
         return fail(self, node.span, "'as?' asks an erased value, and this one is optional ('{s}') — unwrap it first", .{self.formatTypeName(recv_ty)});
     if (recv_ty == .any) return checkedFromAny(self, c, node, mode);
@@ -63,28 +68,21 @@ fn checkedFromAny(self: *Lowering, c: *const ast.CastExpr, node: *const Node, mo
     self.target_type = .any;
     const av = self.lowerExpr(c.operand);
     self.target_type = saved;
-    const answer = anyQuery(self, av, t);
-    if (mode == .query) return answer;
-    return assertAnswer(self, answer, t, anyTypeWord(self, av), node);
+    return anyQuery(self, av, t, mode, node);
 }
 
 fn checkedFromInterface(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, node: *const Node, mode: Mode) Ref {
     const t = target(self, c) orelse return self.typelessRecovery();
     const tt = &self.module.types;
+    if (self.isOpenSet(t))
+        return fail(self, node.span, "an interface value never holds an open set value — '{s}' is an open set, so ask for one of its members", .{self.formatTypeName(t)});
     if (!t.isBuiltin() and tt.get(t) == .pointer) {
         const pointee = tt.get(t).pointer.pointee;
         if (pointee == .void or pointee == .any or pointee == .unresolved or self.getProtocolInfo(pointee) != null)
             return fail(self, c.type_expr.span, "'as? *T' borrows the concrete value an interface value holds, and '{s}' is not a concrete type — the raw ctx is 'as *void'", .{self.formatTypeName(pointee)});
-        const operand = self.lowerExpr(c.operand);
-        const answer = pointerQuery(self, operand, t, pointee);
-        if (mode == .query) return answer;
-        return assertAnswer(self, answer, t, self.protocolTypeIdWord(operand), node);
+        return pointerQuery(self, self.lowerExpr(c.operand), t, pointee, mode, node);
     }
-    if (self.getProtocolInfo(t) != null) {
-        const operand = self.lowerExpr(c.operand);
-        if (mode == .assert) return lower_coerce.reeraseHandle(self, operand, recv_ty, t, .panic);
-        return self.builder.optionalWrap(lower_coerce.reeraseHandle(self, operand, recv_ty, t, .absent), tt.optionalOf(t));
-    }
+    if (self.getProtocolInfo(t) != null) return reeraseQuery(self, self.lowerExpr(c.operand), t, mode, node);
     switch (self.coercionResolver().classifyXX(recv_ty, t)) {
         .protocol_to_raw, .protocol_to_any, .no_op => return fail(self, node.span, "the conversion of an interface value to '{s}' cannot fail — write 'as'", .{self.formatTypeName(t)}),
         else => {},
@@ -94,9 +92,7 @@ fn checkedFromInterface(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId
     self.target_type = .any;
     const av = self.lowerExpr(xx_node);
     self.target_type = saved;
-    const answer = anyQuery(self, av, t);
-    if (mode == .query) return answer;
-    return assertAnswer(self, answer, t, anyTypeWord(self, av), node);
+    return anyQuery(self, av, t, mode, node);
 }
 
 fn checkedFromOpenSet(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, node: *const Node, mode: Mode) Ref {
@@ -139,10 +135,10 @@ fn checkedFromOpenSet(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, 
         return self.typelessRecovery();
     }
     const value = self.lowerExpr(c.operand);
-    const answer = self.lowerOpenSetDowncast(recv_ty, t, value, c.operand);
-    if (mode == .query) return answer;
     const slot = lower_open_set.slotAddress(self, recv_ty, value, c.operand);
-    return assertAnswer(self, answer, t, lower_open_set.memberTypeId(self, recv_ty, slot), node);
+    const matches = lower_open_set.carriesMember(self, recv_ty, t, slot);
+    const check = branch(self, matches, mode, t, .{ .set_slot = .{ .set_ty = recv_ty, .slot = slot } }, node);
+    return answer(self, check, lower_open_set.readMember(self, recv_ty, t, slot));
 }
 
 /// The `Type` an `any` view carries.
@@ -150,70 +146,106 @@ fn anyTypeWord(self: *Lowering, av: Ref) Ref {
     return self.builder.emit(.{ .struct_get = .{ .base = av, .field_index = 1 } }, .type_value);
 }
 
-/// `?T` over the `any` view `av`: the boxed tag against `t`, a typed load on a
-/// match.
-fn anyQuery(self: *Lowering, av: Ref, t: TypeId) Ref {
-    const result_ty = self.module.types.optionalOf(t);
+/// The `any` view `av` asked for `t`: the boxed tag against `t`, a typed load
+/// on a match.
+fn anyQuery(self: *Lowering, av: Ref, t: TypeId, mode: Mode, node: *const Node) Ref {
     const eq_args = self.alloc.dupe(Ref, &.{ anyTypeWord(self, av), self.builder.constType(t) }) catch unreachable;
     const matches = self.builder.callBuiltin(.rt_type_eq, eq_args, .bool);
-    const ok_bb = self.freshBlock("cast.ok");
-    const miss_bb = self.freshBlock("cast.miss");
-    const merge_bb = self.freshBlockWithParams("cast.merge", &.{result_ty});
-    self.builder.condBr(matches, ok_bb, &.{}, miss_bb, &.{});
-    self.builder.switchToBlock(ok_bb);
-    const value = self.builder.emit(.{ .unbox_any = .{ .operand = av } }, t);
-    self.builder.br(merge_bb, &.{self.builder.optionalWrap(value, result_ty)});
-    self.builder.switchToBlock(miss_bb);
-    self.builder.br(merge_bb, &.{self.builder.constNull(result_ty)});
-    self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, result_ty);
+    const check = branch(self, matches, mode, t, .{ .any_view = av }, node);
+    return answer(self, check, self.builder.emit(.{ .unbox_any = .{ .operand = av } }, t));
 }
 
-/// `?*T` over the interface value `operand`: its ctx typed as `*T` when the
+/// The interface value `handle` asked for `*T`: its ctx typed as `*T` when the
 /// value holds a `T`, so the concrete value is borrowed in place.
-fn pointerQuery(self: *Lowering, operand: Ref, ptr_ty: TypeId, pointee: TypeId) Ref {
-    const result_ty = self.module.types.optionalOf(ptr_ty);
-    const got = self.protocolTypeIdWord(operand);
+fn pointerQuery(self: *Lowering, handle: Ref, ptr_ty: TypeId, pointee: TypeId, mode: Mode, node: *const Node) Ref {
+    const got = self.protocolTypeIdWord(handle);
     const matches = self.builder.emit(.{ .cmp_eq = .{ .lhs = got, .rhs = self.builder.constType(pointee) } }, .bool);
-    const ok_bb = self.freshBlock("cast.ok");
-    const miss_bb = self.freshBlock("cast.miss");
-    const merge_bb = self.freshBlockWithParams("cast.merge", &.{result_ty});
-    self.builder.condBr(matches, ok_bb, &.{}, miss_bb, &.{});
-    self.builder.switchToBlock(ok_bb);
+    const check = branch(self, matches, mode, ptr_ty, .{ .handle = handle }, node);
     const void_ptr_ty = self.module.types.ptrTo(.void);
-    const ctx = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
-    const typed = self.builder.emit(.{ .bitcast = .{ .operand = ctx, .from = void_ptr_ty, .to = ptr_ty } }, ptr_ty);
-    self.builder.br(merge_bb, &.{self.builder.optionalWrap(typed, result_ty)});
-    self.builder.switchToBlock(miss_bb);
+    const ctx = self.builder.emit(.{ .struct_get = .{ .base = handle, .field_index = 0 } }, void_ptr_ty);
+    return answer(self, check, self.builder.emit(.{ .bitcast = .{ .operand = ctx, .from = void_ptr_ty, .to = ptr_ty } }, ptr_ty));
+}
+
+/// The interface value `handle` asked for the interface `q`: the row of `q`'s
+/// conformance table for the type the value holds. A present row is the
+/// dispatch word of the new handle; ctx and typeId ride across unchanged.
+fn reeraseQuery(self: *Lowering, handle: Ref, q: TypeId, mode: Mode, node: *const Node) Ref {
+    const void_ptr = self.module.types.ptrTo(.void);
+    const table = self.conformanceTable(q) orelse return self.typelessRecovery();
+    const tid = self.protocolTypeIdWord(handle);
+    const vt = self.builder.emit(.{ .conformance_lookup = .{
+        .contract = q,
+        .tag = tid,
+        .table = table,
+        .row = .vtable,
+    } }, void_ptr);
+    const present = self.builder.emit(.{ .cmp_ne = .{ .lhs = vt, .rhs = self.builder.constNull(void_ptr) } }, .bool);
+    const check = branch(self, present, mode, q, .{ .handle = handle }, node);
+    const ctx = self.builder.emit(.{ .struct_get = .{ .base = handle, .field_index = 0 } }, void_ptr);
+    var fields = [3]Ref{ ctx, tid, vt };
+    return answer(self, check, self.builder.structInit(&fields, q));
+}
+
+/// Where a miss reads the type the asked value holds.
+const Held = union(enum) {
+    any_view: Ref,
+    handle: Ref,
+    set_slot: struct { set_ty: TypeId, slot: Ref },
+};
+
+fn heldType(self: *Lowering, held: Held) Ref {
+    return switch (held) {
+        .any_view => |av| anyTypeWord(self, av),
+        .handle => |h| self.protocolTypeIdWord(h),
+        .set_slot => |s| lower_open_set.memberTypeId(self, s.set_ty, s.slot),
+    };
+}
+
+/// A query split on whether the value holds the target; the hit block is the
+/// current one.
+const Check = struct { mode: Mode, t: TypeId, miss_bb: BlockId };
+
+/// Splits on `matches`. Under `.assert` the miss block stops the program
+/// through `castPanic`, so a hit is the payload itself and never passes through
+/// `?T`: a null pointer or an empty slice is a hit, not an absent answer.
+fn branch(self: *Lowering, matches: Ref, mode: Mode, t: TypeId, held: Held, node: *const Node) Check {
+    const hit_bb = self.freshBlock("cast.hit");
+    const miss_bb = self.freshBlock("cast.miss");
+    self.builder.condBr(matches, hit_bb, &.{}, miss_bb, &.{});
+    if (mode == .assert) {
+        self.builder.switchToBlock(miss_bb);
+        emitCastPanic(self, t, heldType(self, held), node);
+    }
+    self.builder.switchToBlock(hit_bb);
+    return .{ .mode = mode, .t = t, .miss_bb = miss_bb };
+}
+
+/// What the query answers from `value`, read in the hit block: `value` under
+/// `.assert`, else the `?T` that holds it on a hit and is null on a miss.
+fn answer(self: *Lowering, check: Check, value: Ref) Ref {
+    if (check.mode == .assert) return value;
+    const result_ty = self.module.types.optionalOf(check.t);
+    const merge_bb = self.freshBlockWithParams("cast.merge", &.{result_ty});
+    self.builder.br(merge_bb, &.{self.builder.optionalWrap(value, result_ty)});
+    self.builder.switchToBlock(check.miss_bb);
     self.builder.br(merge_bb, &.{self.builder.constNull(result_ty)});
     self.builder.switchToBlock(merge_bb);
     return self.builder.blockParam(merge_bb, 0, result_ty);
-}
-
-/// The payload of the `?T` answer, or a stop through `castPanic` naming the
-/// written target and the type `actual` the value holds.
-fn assertAnswer(self: *Lowering, answer: Ref, t: TypeId, actual: Ref, node: *const Node) Ref {
-    const has = self.builder.emit(.{ .optional_has_value = .{ .operand = answer } }, .bool);
-    const ok_bb = self.freshBlock("cast.hit");
-    const fail_bb = self.freshBlock("cast.fail");
-    self.builder.condBr(has, ok_bb, &.{}, fail_bb, &.{});
-    self.builder.switchToBlock(fail_bb);
-    emitCastPanic(self, t, actual, node);
-    self.builder.switchToBlock(ok_bb);
-    return self.builder.emit(.{ .optional_unwrap = .{ .operand = answer } }, t);
 }
 
 fn emitCastPanic(self: *Lowering, t: TypeId, actual: Ref, node: *const Node) void {
     if (self.runtimeBinding("castPanic")) |fid| {
         if (self.sourceSiteType() != null) {
-            const site = self.lowerCallerSite(node);
-            var args = std.ArrayList(Ref).empty;
-            if (self.module.functions.items[fid.index()].has_implicit_ctx)
-                args.append(self.alloc, self.current_ctx_ref) catch unreachable;
-            args.appendSlice(self.alloc, &.{ self.builder.constType(t), actual, site }) catch unreachable;
-            _ = self.builder.emit(.{ .call = .{ .callee = fid, .args = args.items } }, self.module.getFunction(fid).ret);
-            _ = self.builder.emit(.{ .@"unreachable" = {} }, .void);
-            return;
+            const wants_ctx = self.module.functions.items[fid.index()].has_implicit_ctx;
+            if (!wants_ctx or self.current_ctx_ref != Ref.none) {
+                const site = self.lowerCallerSite(node);
+                var args = std.ArrayList(Ref).empty;
+                if (wants_ctx) args.append(self.alloc, self.current_ctx_ref) catch unreachable;
+                args.appendSlice(self.alloc, &.{ self.builder.constType(t), actual, site }) catch unreachable;
+                _ = self.builder.emit(.{ .call = .{ .callee = fid, .args = args.items } }, self.module.getFunction(fid).ret);
+                _ = self.builder.emit(.{ .@"unreachable" = {} }, .void);
+                return;
+            }
         }
     }
     const callee = self.synthNode(.{ .identifier = .{ .name = "@panic" } }, node.span, node.source_file);
@@ -227,33 +259,20 @@ fn emitCastPanic(self: *Lowering, t: TypeId, actual: Ref, node: *const Node) voi
 
 fn lowerStatic(self: *Lowering, c: *const ast.CastExpr, node: *const Node) Ref {
     const recv_ty = self.inferExprType(c.operand);
-    if (recv_ty == .any) return staticFromAny(self, c, node);
     const dst = target(self, c) orelse return self.typelessRecovery();
-    const tt = &self.module.types;
     if (isOptional(self, recv_ty)) {
         if (isOptional(self, dst)) return optionalToOptional(self, c, recv_ty, dst, node);
         if (dst != .any)
             return fail(self, node.span, "this value is optional ('{s}') — convert it to an optional ('as ?{s}') or unwrap it first", .{ self.formatTypeName(recv_ty), self.formatTypeName(dst) });
     }
-    if (self.getProtocolInfo(recv_ty) != null) {
-        switch (self.coercionResolver().classifyXX(recv_ty, dst)) {
-            .protocol_to_raw, .protocol_to_any, .no_op => {},
-            .protocol_to_pointer => {
-                const pointee = tt.get(dst).pointer.pointee;
-                if (pointee != .void)
-                    return fail(self, node.span, "'as' cannot check which concrete type an interface value holds — write 'as? {s}'", .{self.formatTypeName(dst)});
-            },
-            .reerase_protocol, .reerase_protocol_wrap => return fail(self, node.span, "an interface value re-erases through a run-time lookup — write 'as? {s}'", .{self.formatTypeName(dst)}),
-            else => return fail(self, node.span, "'as' cannot check which concrete type an interface value holds — write 'as? {s}'", .{self.formatTypeName(dst)}),
-        }
-    }
-    if (self.isOpenSet(recv_ty) and dst != recv_ty and dst != .any and !self.isOpenSet(dst)) {
-        if (self.openSetDeclaresMembership(dst, self.openSetOf(recv_ty).?.decl))
-            return fail(self, node.span, "'as' cannot check which member an open set value carries — write 'as? {s}'", .{self.formatTypeName(dst)});
-        _ = self.refuseOpenSetNonMemberTarget(recv_ty, dst, node.span);
-        return self.typelessRecovery();
-    }
+    if (isErased(self, recv_ty) and isOptional(self, dst) and self.module.types.sameType(self.module.types.get(dst).optional.child, recv_ty))
+        return self.builder.optionalWrap(self.lowerExpr(c.operand), dst);
+    if (refuseErased(self, recv_ty, dst, node, .plain)) return self.typelessRecovery();
     warnRedundant(self, c, recv_ty, dst, node);
+    if (recv_ty == .any) {
+        const av = self.lowerExpr(c.operand);
+        return if (dst == .any) av else anyView(self, av, dst);
+    }
     // An interface target over a concrete (or pointer) receiver builds the
     // handle that borrows that receiver's storage.
     if (self.getProtocolInfo(recv_ty) == null and self.getProtocolInfo(dst) != null)
@@ -271,6 +290,55 @@ fn lowerStatic(self: *Lowering, c: *const ast.CastExpr, node: *const Node) Ref {
     self.xx_is_postfix = true;
     defer self.xx_is_postfix = saved_postfix;
     return self.lowerXX(operand, c.operand);
+}
+
+fn isErased(self: *Lowering, ty: TypeId) bool {
+    return ty == .any or self.getProtocolInfo(ty) != null or self.isOpenSet(ty);
+}
+
+/// Whether the erased receiver sits in an optional, which `as?` asks only once
+/// it is unwrapped.
+const Receiver = enum { plain, optional };
+
+/// Refuses what only a run-time check answers about an erased value: an `any`
+/// read as a concrete type, an interface value as a concrete type, a concrete
+/// pointer or another interface, an open set value as one of its members.
+fn refuseErased(self: *Lowering, recv_ty: TypeId, dst: TypeId, node: *const Node, receiver: Receiver) bool {
+    const ask = switch (receiver) {
+        .plain => "",
+        .optional => "unwrap it and ",
+    };
+    if (recv_ty == .any) {
+        if (dst == .any or self.coercionResolver().isAnyViewDst(dst)) return false;
+        _ = fail(self, node.span, "'as' does not read an 'any' — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+        return true;
+    }
+    if (self.getProtocolInfo(recv_ty) != null) {
+        switch (self.coercionResolver().classifyXX(recv_ty, dst)) {
+            .protocol_to_raw, .protocol_to_any, .no_op => return false,
+            .protocol_to_pointer => if (self.module.types.get(dst).pointer.pointee == .void) return false,
+            .reerase_protocol => {
+                _ = fail(self, node.span, "an interface value re-erases through a run-time lookup — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+                return true;
+            },
+            .reerase_protocol_wrap => {
+                _ = fail(self, node.span, "an interface value re-erases through a run-time lookup — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(self.module.types.get(dst).optional.child) });
+                return true;
+            },
+            else => {},
+        }
+        _ = fail(self, node.span, "'as' cannot check which concrete type an interface value holds — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+        return true;
+    }
+    if (self.isOpenSet(recv_ty) and dst != recv_ty and dst != .any and !self.isOpenSet(dst)) {
+        if (self.openSetDeclaresMembership(dst, self.openSetOf(recv_ty).?.decl)) {
+            _ = fail(self, node.span, "'as' cannot check which member an open set value carries — {s}ask it with 'as? {s}'", .{ ask, self.formatTypeName(dst) });
+            return true;
+        }
+        _ = self.refuseOpenSetNonMemberTarget(recv_ty, dst, node.span);
+        return true;
+    }
+    return false;
 }
 
 /// `x as T` where `x` already is `T`, in code that is not generic: the cast
@@ -293,47 +361,73 @@ fn takesTarget(n: *const Node) bool {
     };
 }
 
-/// `any` converts statically only to its own raw view (`@Any`) and to `any`.
-fn staticFromAny(self: *Lowering, c: *const ast.CastExpr, node: *const Node) Ref {
-    const dst = target(self, c) orelse return self.typelessRecovery();
-    if (dst == .any) {
-        warnRedundant(self, c, .any, .any, node);
-        return self.lowerExpr(c.operand);
-    }
-    if (self.coercionResolver().isAnyViewDst(dst)) {
-        const av = self.lowerExpr(c.operand);
-        const void_ptr_ty = self.module.types.ptrTo(.void);
-        const data_ref = self.builder.emit(.{ .struct_get = .{ .base = av, .field_index = 0 } }, void_ptr_ty);
-        var fields = [2]Ref{ data_ref, anyTypeWord(self, av) };
-        return self.builder.structInit(&fields, dst);
-    }
-    return fail(self, node.span, "'as' does not read an 'any' — ask it with 'as? {s}'", .{self.formatTypeName(dst)});
+/// The raw view (`@Any`) of the `any` value `av`.
+fn anyView(self: *Lowering, av: Ref, dst: TypeId) Ref {
+    const void_ptr_ty = self.module.types.ptrTo(.void);
+    const data_ref = self.builder.emit(.{ .struct_get = .{ .base = av, .field_index = 0 } }, void_ptr_ty);
+    var fields = [2]Ref{ data_ref, anyTypeWord(self, av) };
+    return self.builder.structInit(&fields, dst);
 }
 
-/// `?A as ?B`: null stays null, a present `A` converts to `B`.
+/// `?A as ?B`: null stays null, a present `A` converts to `B`. A payload that a
+/// handle borrows is borrowed where the optional stores it.
 fn optionalToOptional(self: *Lowering, c: *const ast.CastExpr, recv_ty: TypeId, dst: TypeId, node: *const Node) Ref {
-    warnRedundant(self, c, recv_ty, dst, node);
     const tt = &self.module.types;
     const child = tt.get(recv_ty).optional.child;
     const dst_child = tt.get(dst).optional.child;
-    const opt_val = self.lowerExpr(c.operand);
+    if (refuseErased(self, child, dst_child, node, .optional)) return self.typelessRecovery();
+    warnRedundant(self, c, recv_ty, dst, node);
+    const erases = !child.isBuiltin() and tt.get(child) == .@"struct" and !isErased(self, child) and erasedInterface(self, dst_child) != null;
+    var slot: ?Ref = null;
+    if (erases) {
+        if (!self.isLvalueExpr(c.operand)) {
+            self.refuseRvalueInterfaceErasure(erasedInterface(self, dst_child).?, c.operand.span);
+            return self.poison(dst);
+        }
+        slot = self.lowerExprAsPtr(c.operand);
+    }
+    const opt_val = if (slot) |s| self.builder.load(s, recv_ty) else self.lowerExpr(c.operand);
     const has_val = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
     const some_bb = self.freshBlock("cast.some");
     const none_bb = self.freshBlock("cast.none");
     const merge_bb = self.freshBlockWithParams("cast.merge", &.{dst});
     self.builder.condBr(has_val, some_bb, &.{}, none_bb, &.{});
     self.builder.switchToBlock(some_bb);
-    const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = opt_val } }, child);
-    const saved_target = self.target_type;
-    const saved_postfix = self.xx_is_postfix;
-    self.target_type = dst_child;
-    self.xx_is_postfix = true;
-    const converted = self.lowerXX(unwrapped, c.operand);
-    self.target_type = saved_target;
-    self.xx_is_postfix = saved_postfix;
+    const converted = if (slot) |s| blk: {
+        const iface = erasedInterface(self, dst_child).?;
+        const handle = self.buildProtocolErasure(self.optionalPayloadAddress(s, recv_ty), c.operand, tt.ptrTo(child), iface);
+        break :blk if (iface == dst_child) handle else self.builder.optionalWrap(handle, dst_child);
+    } else payload(self, self.builder.emit(.{ .optional_unwrap = .{ .operand = opt_val } }, child), child, dst_child, c.operand);
     self.builder.br(merge_bb, &.{self.builder.optionalWrap(converted, dst)});
     self.builder.switchToBlock(none_bb);
     self.builder.br(merge_bb, &.{self.builder.constNull(dst)});
     self.builder.switchToBlock(merge_bb);
     return self.builder.blockParam(merge_bb, 0, dst);
+}
+
+/// The interface `ty` is, or the one `ty` holds as an optional.
+fn erasedInterface(self: *Lowering, ty: TypeId) ?TypeId {
+    if (self.getProtocolInfo(ty) != null) return ty;
+    if (isOptional(self, ty)) {
+        const child = self.module.types.get(ty).optional.child;
+        if (self.getProtocolInfo(child) != null) return child;
+    }
+    return null;
+}
+
+/// The unwrapped payload `value` of the optional `node` converted to `dst`.
+/// The payload is a value with no storage of its own, so what boxes it boxes a
+/// copy.
+fn payload(self: *Lowering, value: Ref, child: TypeId, dst: TypeId, node: *const Node) Ref {
+    if (child == .any) return if (dst == .any) value else anyView(self, value, dst);
+    if (dst == .any) return lower_coerce.boxAnyOf(self, value, child, null);
+    const saved_target = self.target_type;
+    const saved_postfix = self.xx_is_postfix;
+    self.target_type = dst;
+    self.xx_is_postfix = true;
+    defer {
+        self.target_type = saved_target;
+        self.xx_is_postfix = saved_postfix;
+    }
+    return self.lowerXX(value, node);
 }

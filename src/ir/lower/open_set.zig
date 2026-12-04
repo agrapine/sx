@@ -1350,33 +1350,18 @@ fn anyViewOfSlot(self: *Lowering, set_ty: TypeId, slot: Ref) Ref {
     return self.builder.makeAny(memberTypeId(self, set_ty, slot), data);
 }
 
-/// A set value asked for one of its members (`v as? Member`): the tag decides.
-/// `member` is a member of `set_ty`, so the question is one compare against that
-/// member's constant tag, and the answer is a COPY of the member read out of the
-/// payload, or null on another member.
-pub fn lowerDowncast(self: *Lowering, set_ty: TypeId, member: TypeId, value: Ref, value_node: *const Node) Ref {
-    const table = &self.module.types;
-    const result_ty = table.optionalOf(member);
-    const slot = slotAddress(self, set_ty, value, value_node);
-    const tag_ptr = self.builder.structGepTyped(slot, 0, table.ptrTo(tag_type), set_ty);
+/// Whether the set slot at `slot` carries `member`: one compare of its tag
+/// against that member's constant tag.
+pub fn carriesMember(self: *Lowering, set_ty: TypeId, member: TypeId, slot: Ref) Ref {
+    const tag_ptr = self.builder.structGepTyped(slot, 0, self.module.types.ptrTo(tag_type), set_ty);
     const tag = self.builder.load(tag_ptr, tag_type);
     const want = self.builder.emit(.{ .open_set_tag_of = .{ .set = set_ty, .member = member } }, tag_type);
-    const matches = self.builder.emit(.{ .cmp_eq = .{ .lhs = tag, .rhs = want } }, .bool);
+    return self.builder.emit(.{ .cmp_eq = .{ .lhs = tag, .rhs = want } }, .bool);
+}
 
-    const ok_bb = self.freshBlock("setcast.ok");
-    const fail_bb = self.freshBlock("setcast.fail");
-    const merge_bb = self.freshBlockWithParams("setcast.merge", &.{result_ty});
-    self.builder.condBr(matches, ok_bb, &.{}, fail_bb, &.{});
-
-    self.builder.switchToBlock(ok_bb);
-    const held = self.builder.load(payloadAddress(self, slot, set_ty, member), member);
-    self.builder.br(merge_bb, &.{self.builder.optionalWrap(held, result_ty)});
-
-    self.builder.switchToBlock(fail_bb);
-    self.builder.br(merge_bb, &.{self.builder.constNull(result_ty)});
-
-    self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, result_ty);
+/// A copy of the `member` the set slot at `slot` carries.
+pub fn readMember(self: *Lowering, set_ty: TypeId, member: TypeId, slot: Ref) Ref {
+    return self.builder.load(payloadAddress(self, slot, set_ty, member), member);
 }
 
 /// Refuse asking a set value for a type that never declared itself into the set —

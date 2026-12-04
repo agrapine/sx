@@ -193,6 +193,7 @@ pub fn conformanceTable(self: *Lowering, contract: TypeId) ?inst_mod.GlobalId {
 pub fn fillConformanceTables(self: *Lowering) void {
     var it = self.conformance_tables.iterator();
     while (it.next()) |entry| fillOneTable(self, entry.key_ptr.*, entry.value_ptr.*);
+    self.module.conformance_rows_written = true;
 }
 
 fn fillOneTable(self: *Lowering, contract: TypeId, gid: inst_mod.GlobalId) void {
