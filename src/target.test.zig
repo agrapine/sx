@@ -136,6 +136,11 @@ test "isNone: the none ABI of a macOS triple is not bare metal" {
     try std.testing.expect(mac.isMacOS() and !mac.isNone());
 }
 
+test "isNone: a UEFI triple with a none component is UEFI, not bare metal" {
+    const uefi: TargetConfig = .{ .triple = "x86_64-none-uefi" };
+    try std.testing.expect(uefi.isUefi() and !uefi.isNone());
+}
+
 test "resolveCpu: an explicit generic stays apart from no --cpu" {
     var generic: TargetConfig = .{ .cpu = "generic", .triple = "aarch64-apple-darwin" };
     try generic.resolveCpu(std.testing.allocator);
@@ -243,6 +248,7 @@ test "takesCodeModel: AArch64 has no kernel model and has the tiny model on ELF 
     try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
     try std.testing.expect((TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
     try std.testing.expect(!(TargetConfig{ .triple = "aarch64-apple-darwin", .code_model = .tiny }).takesCodeModel());
+    try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-uefi", .code_model = .tiny }).takesCodeModel());
     try std.testing.expect((TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
     try std.testing.expect(!(TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
 }

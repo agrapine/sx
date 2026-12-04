@@ -175,10 +175,10 @@ pub const aarch64_windows_table = [_]Entry{
 };
 
 /// The probe table of the target, or null for a target with no probes. A
-/// `.none` or `.sox` target runs no probe.
+/// freestanding target (`.none`, `.sox`, `.uefi`) runs no probe.
 pub fn tableFor(e: *const LLVMEmitter) ?[]const Entry {
     const tc = e.target_config;
-    if (tc.isNone() or tc.isSox()) return null;
+    if (tc.isFreestanding()) return null;
     if (tc.isX86_64()) return &x86_table;
     if (tc.isAarch64()) {
         if (tc.isLinux() or tc.isAndroid()) return &aarch64_linux_table;

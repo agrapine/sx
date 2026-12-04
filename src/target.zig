@@ -221,7 +221,7 @@ pub const TargetConfig = struct {
     /// model with PIC.
     pub fn takesCodeModel(self: TargetConfig) bool {
         if (self.isAarch64()) {
-            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows();
+            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows() and !self.isUefi();
             return switch (self.code_model) {
                 .kernel => false,
                 .tiny => elf,
@@ -367,9 +367,10 @@ pub const TargetConfig = struct {
 
     /// True for a bare-metal target that is not sox: a triple that names no
     /// hosted OS and has a `none` component (`aarch64-unknown-none-elf`,
-    /// `arm-none-eabi`). `aarch64-macos-none` is macOS.
+    /// `arm-none-eabi`). `aarch64-macos-none` is macOS, and `x86_64-none-uefi`
+    /// is UEFI.
     pub fn isNone(self: TargetConfig) bool {
-        if (self.sox) return false;
+        if (self.sox or self.isUefi()) return false;
         if (self.isWasm() or self.isWindows() or self.isAndroid() or self.isLinux() or self.isIOS() or self.isMacOS()) return false;
         var parts = std.mem.splitScalar(u8, self.effectiveTriple(), '-');
         _ = parts.next();
