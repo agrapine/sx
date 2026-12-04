@@ -973,7 +973,7 @@ pub const UnknownTypeChecker = struct {
                 self.walkBodyTypes(nc.rhs, declared, in_scope, type_vals);
             },
             .deref_expr => |de| self.walkBodyTypes(de.operand, declared, in_scope, type_vals),
-            // Postfix cast: the written target is a TYPE position.
+            // A cast: the written target is a TYPE position.
             .cast_expr => |pc| {
                 self.walkBodyTypes(pc.operand, declared, in_scope, type_vals);
                 self.checkTypeNodeForUnknown(pc.type_expr, declared, in_scope.items, type_vals.items, false);

@@ -7459,7 +7459,7 @@ test "a / after a cast to a binder divides" {
     try std.testing.expect(v.data.binary_op.lhs.data == .cast_expr);
 }
 
-test "the postfix cast spelling is gone" {
+test "the cast spellings x.(T) and x?.(T) are parse errors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x.(i64); }"));
