@@ -102,18 +102,24 @@ the import can stand in for the canonical declaration:
 A contract need not be a type: an `@` name also declares a function, under the
 same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
+Memory), `@trap`, `@memcpy`, `@memmove`, `@memset` and `@memcmp` (§Intrinsics,
 Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
 (wrapped by `modules/std/math.sx`), `@isComptime`
 (§Compile-time Evaluation, `@isComptime()`).
-`@panic` is ordinary sx: a body written in the owning module, over the stderr
-writer and `@isComptime`. So is `castPanic`, which `(x as? T)?!` calls on a
-miss (§Casts), owned by `modules/std/core.sx`.
+`@panic` is ordinary sx: a body written in the owning module, which calls
+`context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
+(§Casts), owned by `modules/std/core.sx`.
 
-`@panic(msg: string, site: @SourceSite = @caller) -> noreturn` writes
-`file:line: msg` to stderr and stops the program; a site with `line == 0`
-writes bare `msg`. A `@run` panic exits the COMPILER with code 1, a compiled
-panic raises SIGABRT. It renders through an `FdWriter` and allocates nothing,
-so it reaches its message with a broken or exhausted allocator behind it.
+`@panic(msg: string, site: @SourceSite = @caller) -> noreturn` calls
+`context.panic(msg, site)`, a `PanicFn :: (msg: string, site: @SourceSite) ->
+noreturn` that `modules/std/core.sx` adds to the Context
+(`@context.extend panic: PanicFn = defaultPanic;`), and `push .{ panic = f }`
+replaces it. `defaultPanic` writes `file:line: msg` to stderr and raises
+SIGABRT. A site with `line == 0` writes bare `msg`. It renders through an
+`FdWriter` and allocates nothing, so it reaches its message with a broken or
+exhausted allocator behind it. On a target with no OS (`.none`, `.sox`) it
+calls `@trap()`. The comptime evaluator stops a `@run` panic itself: it writes
+the same text to stderr, and the COMPILER exits with code 1.
 
 A contract name resolves program-wide, and `modules/std/core.sx` is in every
 program, so an `@` name needs no import. The registry admits exactly one
@@ -5846,6 +5852,9 @@ io :: scope {
     threaded : Threaded = .{};
     @context.extend io: Io = threaded;
 }
+
+// std/core.sx
+@context.extend panic: PanicFn = defaultPanic;
 ```
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
 
@@ -5886,7 +5895,7 @@ sentinel, per the pointer contract.
 - **Assembly**: the compiler assembles the program's `Context` from every declaration in the compilation — there is no builtin prefix — in a deterministic order (sorted by declaring module path, then field name). Field offsets are program-specific — never rely on them across programs.
 - **Access is global and unconditional**: after assembly, `context.field` works in ANY module of the program with no import requirement. Imports gate existence only (an uncompiled module contributes nothing); there is no per-source scoping of context fields.
 - **One flat namespace, loud collisions**: two declarations with the same field name (or colliding with a builtin field) are a hard compile error naming both declaration sites.
-- **Defaults are mandatory and comptime-evaluable**: a declaration without a default — or with one that doesn't fold to a compile-time constant — is a compile error; the default context must be constructible before `main` runs. Defaults fold into `kDefaultContext`. An interface-typed field's default folds to the handle over a named module-scope global; any other initializer is refused there (see Constraints and Interfaces §6.6). `*T = null` is the idiom for pointer fields (`?*T = null` where checked absence is wanted); the root `push` in `main` is the idiom for wiring real values.
+- **Defaults are mandatory and comptime-evaluable**: a declaration without a default — or with one that doesn't fold to a compile-time constant — is a compile error; the default context must be constructible before `main` runs. Defaults fold into `kDefaultContext`. An interface-typed field's default folds to the handle over a named module-scope global; any other initializer is refused there (see Constraints and Interfaces §6.6). A function-typed field's default can name a function of that signature, and folds to its address. `*T = null` is the idiom for pointer fields (`?*T = null` where checked absence is wanted); the root `push` in `main` is the idiom for wiring real values.
 - **`push` semantics**: added fields patch exactly like builtin ones.
 - **Comptime**: `@run` bodies execute under a VM-LOCAL copy of the assembled default context (see Constraints and Interfaces, compile-time execution): an added field's default is readable at comptime; interface-typed fields reference VM-owned instances whose mutations are execution-local and discarded — comptime code cannot mutate globals (the VM reads globals into VM-local copies and never writes back).
 - **Cost guideline** (not enforced): reads are a constant-offset load and calls share the pusher's slot — the only growth cost is the spread-copy at `push` (and the per-fiber snapshot). Prefer one POINTER per concern (`*Ui`, `*Logger`) over fat inline values; a 2 KB inline field makes every push a 2 KB memcpy. Small inline value fields are fine.
@@ -6057,12 +6066,14 @@ error: 'intern' runs only at compile time — it cannot be called from the
   - Linear algebra: `math.Vec2`, `math.Vec3`, `math.Vec4`, `math.Quat`, `math.Mat4` (with `at`/`set`/`row`/`col`/`fromRows`/`fromCols`/`transpose`/`toRowMajor`/`fromRowMajor`, SIMD `mul`, `lookAt`), and `math.ClipSpace` (`OPENGL`, `ZERO_TO_ONE`, `REVERSE_Z`, `VULKAN`) passed to `Mat4.ortho` and `Mat4.perspective`.
 
 ### Memory
-- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`.
+- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`. Sx code copies, fills and compares bytes with `@memcpy`, `@memmove`, `@memset` and `@memcmp`.
 - `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
 
+- `@trap() -> noreturn` — stops the program with the target's trap instruction (`llvm.trap`). A `@run` that reaches it is a compile-time error.
+- `@memcpy(dst: *void, src: *void, len: $T)` / `@memmove(dst: *void, src: *void, len: $T)` / `@memset(dst: *void, val: u8, len: $T)` / `@memcmp(a: *void, b: *void, len: $T) -> i32` — copy, fill and compare `len` bytes, declared by `modules/std/core.sx`. `len` is an integer of any type, and a call makes no monomorph. The compiler widens `len` to the target's `size_t`: a signed one sign-extends, an unsigned one zero-extends. `@memcpy` needs two ranges that do not overlap. `@memmove` permits overlap. `@memcmp` compares unsigned bytes: its result is less than 0, 0, or more than 0. The copy and fill forms are `llvm.memcpy`, `llvm.memmove` and `llvm.memset` with no test of `len`, so a constant length folds to plain loads and stores. `@memcmp` is a libc `memcmp` call, and a `len` that is not a positive constant gets a `len == 0` test first. A `len` of 0 reads and writes no byte, so its pointers can be null. All five run under `@run`, and a negative `len` there is a compile-time error.
 - `@vaStart(list: *@VaList)` / `@vaArg($T: Type, list: *@VaList) -> T` / `@vaCopy(dst: *@VaList, src: *@VaList)` / `@vaEnd(list: *@VaList)` — the C-variadic cursor: `@vaStart` opens one over the tail arguments of the definition being lowered, `@vaArg` reads the next and advances, `@vaCopy` forks a second cursor at the first's position, and `@vaEnd` closes one. `@VaList` is opaque, owned by the function that declares it, and cannot escape the frame whose tail it reads; `T` is the type the C default argument promotions leave in the slot. A C `va_list` parameter is written by value as `ap: @VaList` in an effective-C signature and passed as the place it names; sx-internal forwarding is `ap: *@VaList`. Full rules under §Variadic Functions, The C-Variadic Tail. All five carry the `@` sigil: they are compiler-maintained contracts (§Lexical Structure, The `@` namespace) declared by `modules/std/core.sx`.
 
 ### Type Introspection
@@ -6249,8 +6260,7 @@ call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
 into the binary, and a function that only such an arm calls is not in the
 runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
 the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
-namespace) declared by `modules/std/core.sx`, which uses it in `@panic` to exit
-the compiler where a compiled panic aborts.
+namespace) declared by `modules/std/core.sx`.
 
 ### Build Configuration
 
