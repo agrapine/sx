@@ -1024,6 +1024,68 @@ grpcRouted :: scope {
     }
 }
 
+grpcGzipLate :: scope {
+    Atlas :: struct {}
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := self;
+            io.sleep(io.untilNs(context.grpcDeadline?! + 1000000)) catch {};
+            guide.Feature{ name = "late", location = req }
+        }
+    }
+
+    @test("a gzip unary answer after the deadline ends the call with no grpc-encoding") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", encoding = .gzip });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        conn := try http.H2Conn.open("127.0.0.1", server.port()?!, .{ ioTimeoutMs = 5000 });
+        p := guide.Point{ latitude = 1 };
+        n := p.size();
+        frame := mem.alloc(context.allocator, u8, 5 + n);
+        defer mem.free(context.allocator, frame);
+        frame[0] = 0; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+        frame[4] = n as u8;
+        w := proto.Writer.init(frame[5 ..]);
+        p.encode(*w);
+
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/GetFeature", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+            .{ name = "grpc-accept-encoding", value = "gzip" },
+            .{ name = "grpc-timeout", value = "50m" },
+        ] }, true);
+        try s.send(frame, true);
+        deadlineStatus := false;
+        encoded := false;
+        done := false;
+        while !done {
+            part := try s.next();
+            match part {
+                case .head: |h| {
+                    for f in h.fields {
+                        if f.name == "grpc-status" and f.value == "4" { deadlineStatus = true; }
+                        if f.name == "grpc-encoding" { encoded = true; }
+                    }
+                    done = h.end;
+                }
+                case .data: |d| { done = d.end; }
+                case .trailers: { done = true; }
+            }
+        }
+        s.close();
+        conn.close();
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expect(deadlineStatus, "grpc-status 4 ends the call");
+        try test.expect(!encoded, "the head holds no grpc-encoding");
+    }
+}
+
 grpcIncomingShared :: scope {
     // Two threads that call `fields` of one Metadata at the same moment.
     Race :: struct {

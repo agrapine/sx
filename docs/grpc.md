@@ -267,9 +267,11 @@ main :: () -> ! {
 - `options.encoding` sets the default outgoing response encoding (`.identity`
   by default, or `.gzip` when the client advertises `gzip` in
   `grpc-accept-encoding`). A handler can select the response encoding before
-  sending its first message with `grpc.setEncoding`. The server decompresses
-  a request with `grpc-encoding: gzip`. An unsupported `grpc-encoding` ends
-  the call with `Unimplemented` and `grpc-accept-encoding: gzip`.
+  sending its first message with `grpc.setEncoding`. The head of the
+  response holds `grpc-encoding: gzip` only where a message follows it. The
+  server decompresses a request with `grpc-encoding: gzip`. An unsupported
+  `grpc-encoding` ends the call with `Unimplemented` and
+  `grpc-accept-encoding: gzip`.
 - `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
   A connection sends a `PING` after that many milliseconds with no inbound
   traffic, and closes if no `PING ACK` arrives within
