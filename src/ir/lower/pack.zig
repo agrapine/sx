@@ -1547,6 +1547,7 @@ pub fn monomorphizePackFn(
     self.builder.currentFunc().is_naked = (fd.abi == .naked);
     self.builder.currentFunc().is_get = fd.is_get;
     self.builder.currentFunc().is_set = fd.is_set;
+    self.builder.currentFunc().call_conv = types.TypeInfo.CallConv.ofDecl(fd);
 
     const entry_name = self.module.types.internString("entry");
     const entry = self.builder.appendBlock(entry_name, &.{});
