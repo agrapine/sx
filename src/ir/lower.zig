@@ -3847,6 +3847,23 @@ pub const Lowering = struct {
         return self.declarationEnvironment(.{ .fn_decl = fd }, fd.body.source_file);
     }
 
+    /// The name of a function declared in an `@`-rooted scope is its path
+    /// (`@comptime.fs.open`): the name of its contract and of its intrinsic
+    /// entry. Null for a function of any other scope.
+    pub fn atScopedName(self: *Lowering, fd: *const ast.FnDecl) ?[]const u8 {
+        const id = self.program_index.idForRef(.{ .fn_decl = fd }) orelse return null;
+        const env = self.program_index.declaration(id).environment orelse return null;
+        const path = self.program_index.declarations().environment(env).scope_path;
+        if (path.len == 0 or !contracts.isAtName(path[0])) return null;
+        var name: std.ArrayList(u8) = .empty;
+        for (path) |part| {
+            name.appendSlice(self.alloc, part) catch @panic("out of memory");
+            name.append(self.alloc, '.') catch @panic("out of memory");
+        }
+        name.appendSlice(self.alloc, fd.name) catch @panic("out of memory");
+        return name.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    }
+
     /// Stamp a caller-provided comptime `$`-arg node with the caller's source
     /// file. When the node is later substituted into the (defining-module-pinned)
     /// metaprogram body and lowered, lowerExpr's per-node source switch resolves

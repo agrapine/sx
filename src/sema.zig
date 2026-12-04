@@ -890,7 +890,6 @@ pub const Analyzer = struct {
                 if (std.mem.eql(u8, ident.name, "context")) {
                     return .{ .struct_type = "Context" };
                 }
-                if (std.mem.eql(u8, ident.name, "@comptime.active")) return .boolean;
                 return Type.unresolved;
             },
             .if_expr => |ie| {
@@ -972,6 +971,7 @@ pub const Analyzer = struct {
                 return inner;
             },
             .field_access => |fa| {
+                if (fa.isComptimeActive()) return .boolean;
                 var obj_ty = self.inferExprType(fa.object);
                 // `p.field` where `p` is `*T` resolves on the pointee `T`.
                 if (obj_ty.isPointer()) {
@@ -1400,7 +1400,7 @@ pub const Analyzer = struct {
         }
 
         // Built-in names that aren't declared in source
-        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context", "@comptime.active" };
+        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context", "@comptime" };
         for (builtins) |b| {
             if (std.mem.eql(u8, name, b)) return;
         }

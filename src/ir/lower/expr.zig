@@ -1487,6 +1487,9 @@ pub fn typeNamedHere(self: *Lowering, name: []const u8, raw: bool) ?TypeId {
 }
 
 pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.Span) Ref {
+    // True under the comptime interpreter, false in compiled code: the op
+    // decides per backend, since one lowered body serves both.
+    if (fa.isComptimeActive()) return self.builder.emit(.{ .is_comptime = {} }, .bool);
     // An `inline for` element capture as the receiver: re-enter with the
     // synthesized `<iterable>[<i>]` as the object, so every element rule below
     // (interface-only constraint check, projection, substitution) sees the
@@ -4393,9 +4396,6 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk binding.ref;
                 }
             }
-            // True under the comptime interpreter, false in compiled code: the
-            // op decides per backend, since one lowered body serves both.
-            if (std.mem.eql(u8, id.name, "@comptime.active")) break :blk self.builder.emit(.{ .is_comptime = {} }, .bool);
             // A compile-time constant answers before globals.
             if (self.rangeCursorValue(id.name)) |v| break :blk self.builder.constInt(v, .i64);
             if (self.comptime_constants.get(id.name)) |cv| {

@@ -1205,6 +1205,14 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     // and proved that its body is intrinsic; the terminal name alone is not
     // authority (intrinsic identity is module + name).
     if (qualified_author) |sf| {
+        // A getter with no parameter is read as `path.name`: there is no call
+        // of it to lower.
+        if (sf.decl.is_get and sf.decl.params.len == 0) {
+            const shown = self.qualifiedTypeName(c.callee) orelse sf.decl.name;
+            if (self.diagnostics) |d|
+                d.addFmt(.err, c.callee.span, "'{s}' is a getter, not a function — read it without '()'", .{shown});
+            return self.poison(.unresolved);
+        }
         if (sf.decl.body.data == .intrinsic_expr) {
             if (self.tryLowerReflectionCall(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerAtomicIntrinsic(sf.decl.name, c)) |ref| return ref;
@@ -1989,7 +1997,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         if (typeFunctionCallValue(self, fa.field, fd, c)) |ty| return ty;
                         return self.lowerGenericCall(fd, selectedDispatchName(self, sf), c, args.items);
                     }
-                    if (self.checkCallArity(fd, fd.name, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
+                    if (self.checkCallArity(fd, self.atScopedName(fd) orelse fd.name, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
                     const fid: FuncId = if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr)
                         self.declFuncId(fd) orelse declared: {
                             const saved_source = self.lexicalContext();
@@ -3101,6 +3109,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@comptime.fs.openDir",
         .@"@comptime.fs.readDir",
         .@"@comptime.fs.closeDir",
+        .@"@comptime.active",
         .@"@comptime.malloc",
         .@"@comptime.free",
         .@"@buildOptions",
@@ -3475,6 +3484,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@comptime.fs.openDir",
         .@"@comptime.fs.readDir",
         .@"@comptime.fs.closeDir",
+        .@"@comptime.active",
         .@"@comptime.malloc",
         .@"@comptime.free",
         .@"@buildOptions",
@@ -3814,6 +3824,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@comptime.fs.openDir",
         .@"@comptime.fs.readDir",
         .@"@comptime.fs.closeDir",
+        .@"@comptime.active",
         .@"@comptime.malloc",
         .@"@comptime.free",
         .@"@buildOptions",
@@ -4588,6 +4599,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@comptime.fs.openDir",
         .@"@comptime.fs.readDir",
         .@"@comptime.fs.closeDir",
+        .@"@comptime.active",
         .@"@comptime.malloc",
         .@"@comptime.free",
         .@"@buildOptions",

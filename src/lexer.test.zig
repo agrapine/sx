@@ -139,15 +139,11 @@ test "@run lexes as the compile-time prefix; @running is an @-name" {
     try std.testing.expectEqual(Tag.at_identifier, tl2.tags[0]);
 }
 
-test "`@comptime.fs.open` is one name and `@host.os` is a field read" {
+test "`@comptime.fs.open` is an @-name and two field reads" {
     var tl = try lexT("@comptime.fs.open(p)");
     defer deinitT(&tl);
-    try std.testing.expectEqualSlices(Tag, &.{ .at_identifier, .l_paren, .identifier, .r_paren, .eof }, tl.tags);
-    try std.testing.expectEqual(@as(u32, 17), tl.ends[0]);
-
-    var tl2 = try lexT("@host.os");
-    defer deinitT(&tl2);
-    try std.testing.expectEqualSlices(Tag, &.{ .at_identifier, .dot, .identifier, .eof }, tl2.tags);
+    try std.testing.expectEqualSlices(Tag, &.{ .at_identifier, .dot, .identifier, .dot, .identifier, .l_paren, .identifier, .r_paren, .eof }, tl.tags);
+    try std.testing.expectEqual(@as(u32, 9), tl.ends[0]);
 }
 
 test "#run is not a directive" {

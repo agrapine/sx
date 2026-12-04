@@ -188,6 +188,20 @@ pub fn parent(context: Context) ?Context {
     return .{ .table = context.table, .environment = context.table.findEnvironment(environment.file, path[0 .. path.len - 1]).?, .order = context.order };
 }
 
+fn isAtName(name: []const u8) bool {
+    return name.len > 0 and name[0] == '@';
+}
+
+/// An `@`-rooted scope resolves program-wide, as an `@` contract name does:
+/// every file's top-level block of it is a block of the one scope, whatever
+/// the file imports. Only the modules that own its contracts declare it.
+fn atScopeClaim(table: *const imports.DeclTable, claim: imports.Claim) ?Declaration {
+    if (table.environment(claim.environment).scope_path.len != 0) return null;
+    const decl = Declaration{ .table = table, .id = claim.id };
+    if (decl.info().scope == null) return null;
+    return decl;
+}
+
 fn samePath(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
@@ -666,6 +680,13 @@ pub fn Query(comptime Backend: type) type {
         }
 
         fn scopeEnvironments(self: *Self, list: *std.ArrayList(Context), view: ScopeView) Error!void {
+            if (isAtName(view.path[0])) {
+                var claims = view.context.table.claimsOf(view.path[0]);
+                while (claims.next()) |c| {
+                    if (atScopeClaim(view.context.table, c) == null) continue;
+                    try self.addEnvironment(list, .{ .table = view.context.table, .environment = c.environment, .order = view.context.order }, view.path);
+                }
+            }
             var root = view.context.root();
             root.order = view.context.order;
             try self.carriedEnvironments(list, root, view.path);
@@ -744,6 +765,13 @@ pub fn Query(comptime Backend: type) type {
         }
 
         pub fn bare(self: *Self, context: Context, name: []const u8, requester: []const u8) Error!Candidates {
+            if (isAtName(name)) {
+                var claims = context.table.claimsOf(name);
+                while (claims.next()) |c| {
+                    const decl = atScopeClaim(context.table, c) orelse continue;
+                    return .{ .own = .{ .declaration = decl, .view = context } };
+                }
+            }
             var current: ?Context = context;
             var ordered = std.ArrayList(Selected).empty;
             errdefer ordered.deinit(self.alloc);
