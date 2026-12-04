@@ -37,6 +37,7 @@ const ObjcLowering = @import("ffi_objc.zig").ObjcLowering;
 const semantic_diagnostics = @import("semantic_diagnostics.zig");
 const source_site = @import("../source_site.zig");
 const contracts = @import("../contracts.zig");
+const intrinsics = @import("intrinsics.zig");
 const lower_error = @import("lower/error.zig");
 const lower_comptime = @import("lower/comptime.zig");
 const lower_stmt = @import("lower/stmt.zig");
@@ -3875,6 +3876,15 @@ pub const Lowering = struct {
     pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
         const fd = self.selectedFunction(member) orelse return null;
         return if (self.atScopePath(fd) != null) fd else null;
+    }
+
+    /// The intrinsic a getter of an `@`-rooted scope reads
+    /// (`active :: () -> bool @get`): `path.name` is its value, and no call
+    /// of it exists. Null for a function that is not such a getter.
+    pub fn atScopedGetter(self: *Lowering, fd: *const ast.FnDecl) ?*const intrinsics.Entry {
+        if (!fd.is_get) return null;
+        const entry = intrinsics.find(self.atScopedName(fd) orelse return null, fd.body.source_file) orelse return null;
+        return if (entry.arity == 0) entry else null;
     }
 
     /// Stamp a caller-provided comptime `$`-arg node with the caller's source

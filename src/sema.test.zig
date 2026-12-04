@@ -418,3 +418,23 @@ test "sema: @comptime.active needs no declaration and is a bool" {
     try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
     try std.testing.expectEqualDeep(Type.boolean, symType(result, "active").?);
 }
+
+test "sema: a getter of a scope reads as the return type of its declaration through a scope alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source =
+        \\@comptime :: scope {
+        \\    active :: () -> bool @get;
+        \\}
+        \\stage :: @comptime;
+        \\main :: () {
+        \\    active := stage.active;
+        \\}
+    ;
+    var parser = try Parser.init(alloc, source);
+    var analyzer = sema.Analyzer.init(alloc);
+    analyzer.source = source;
+    const result = try analyzer.analyze(try parser.parse());
+    try std.testing.expectEqualDeep(Type.boolean, symType(result, "active").?);
+}

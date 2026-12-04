@@ -252,7 +252,6 @@ pub const ExprTyper = struct {
                 return .void;
             },
             .field_access => |fa| {
-                if (fa.isComptimeActive()) return .bool;
                 if (self.l.comptimeValueType(node)) |t| return t;
                 // Pack-arity intercept: `<pack_name>.len` is i64. Mirrors
                 // the lowerFieldAccess intercept so AST-level type
@@ -366,6 +365,7 @@ pub const ExprTyper = struct {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
                                 if (self.l.atScopedFunction(sel)) |fd| {
+                                    if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
                                     const fid = self.l.stubFuncId(fd) orelse return .unresolved;
                                     return self.l.functionSignatureType(fid) orelse .unresolved;
                                 }

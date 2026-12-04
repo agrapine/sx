@@ -138,8 +138,11 @@ program, so an `@` name needs no import. The registry admits exactly one
 canonical declaration of it, so there is no second author for the
 import-visibility rule to choose between: `@SourceSite` and `@VaList` are
 spelled bare wherever they are written. An `@`-rooted scope resolves
-program-wide too: `@comptime.fs.open(…)` needs no import of
-`modules/std/fs/comptime.sx`.
+program-wide too, over the blocks of it that the program loads:
+`@comptime.fs.open(…)` resolves in every file once a module of the program
+loads `modules/std/fs/comptime.sx` (an import of `modules/std/fs.sx` or
+`modules/std.sx` loads it), and the file that calls it needs no import of that
+module.
 
 Separately, a few `@` names are **compiler-formed** — `@run`, `@insert`, `@Init(T)`,
 `@BuildBlock(P)`, `@Vector(N, T)`, `@Array(N, T)`, `@Slice(T, Len)` and

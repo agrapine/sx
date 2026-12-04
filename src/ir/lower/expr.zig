@@ -10,6 +10,7 @@ const program_index_mod = @import("../program_index.zig");
 const unescape = @import("../../unescape.zig");
 const literal_fields = @import("../../literal_fields.zig");
 const contracts = @import("../../contracts.zig");
+const intrinsics = @import("../intrinsics.zig");
 const errors = @import("../../errors.zig");
 const imports_mod = @import("../../imports.zig");
 const TypeResolver = @import("../type_resolver.zig").TypeResolver;
@@ -1487,9 +1488,6 @@ pub fn typeNamedHere(self: *Lowering, name: []const u8, raw: bool) ?TypeId {
 }
 
 pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.Span) Ref {
-    // True under the comptime interpreter, false in compiled code: the op
-    // decides per backend, since one lowered body serves both.
-    if (fa.isComptimeActive()) return self.builder.emit(.{ .is_comptime = {} }, .bool);
     // An `inline for` element capture as the receiver: re-enter with the
     // synthesized `<iterable>[<i>]` as the object, so every element rule below
     // (interface-only constraint check, projection, substitution) sees the
@@ -1555,7 +1553,10 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!self.identifierBindsVisibleValue(root)) {
             switch (self.qualifiedMemberVerdict(full_path)) {
                 .selected => |sel| {
-                    if (self.atScopedFunction(sel)) |fd| return atScopedFunctionValue(self, fd, span);
+                    if (self.atScopedFunction(sel)) |fd| {
+                        if (self.atScopedGetter(fd)) |entry| return readAtScopedGetter(self, entry);
+                        return atScopedFunctionValue(self, fd, span);
+                    }
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
                         // The name outlives `full_path`, so it is the AST's own slice.
@@ -6468,6 +6469,18 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
     }
     const non_negative = self.builder.emit(.{ .cmp_ge = .{ .lhs = signed, .rhs = zero } }, .bool);
     return self.builder.emit(.{ .bool_and = .{ .lhs = non_negative, .rhs = unsigned_cmp } }, .bool);
+}
+
+/// The value of a getter of an `@`-rooted scope, of the type its entry gives.
+fn readAtScopedGetter(self: *Lowering, entry: *const intrinsics.Entry) Ref {
+    return switch (entry.id) {
+        // True under the comptime interpreter, false in compiled code: the op
+        // decides per backend, since one lowered body serves both.
+        .@"@comptime.active" => self.builder.emit(.{ .is_comptime = {} }, entry.ret.?),
+        // `@comptime.active` is the only entry of an `@`-rooted scope with no
+        // parameter.
+        else => unreachable,
+    };
 }
 
 /// The value of a function of an `@`-rooted scope: selected by its declaration

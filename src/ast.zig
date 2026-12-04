@@ -486,13 +486,6 @@ pub const FieldAccess = struct {
     /// (`` m.`i32 ``) is the type declared `` `i32 ``.
     field_is_raw: bool = false,
     is_optional: bool = false,
-
-    /// `@comptime.active`: the stage probe, a `bool` the backend answers.
-    pub fn isComptimeActive(self: FieldAccess) bool {
-        return self.object.data == .identifier and !self.is_optional and
-            std.mem.eql(u8, self.object.data.identifier.name, "@comptime") and
-            std.mem.eql(u8, self.field, "active");
-    }
 };
 
 pub const IfExpr = struct {
