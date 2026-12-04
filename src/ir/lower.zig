@@ -780,6 +780,15 @@ pub const NominalAuthor = struct {
     }
 };
 
+/// A function a static initializer names by address. `shadow` is set when
+/// the author is not the one its bare name keys.
+pub const StaticFnRef = struct {
+    fd: *const ast.FnDecl,
+    fid: FuncId,
+    name: []const u8,
+    shadow: bool,
+};
+
 pub const Lowering = struct {
     module: *Module,
     builder: Builder,
@@ -917,6 +926,9 @@ pub const Lowering = struct {
     /// Each context field's default as it folded, by its expression: null for
     /// one that does not fold.
     context_defaults: std.AutoHashMapUnmanaged(*const Node, ?inst_mod.ConstantValue) = .empty,
+    /// The functions a static initializer names by address; Pass 2c lowers
+    /// their bodies.
+    static_fn_refs: std.ArrayList(StaticFnRef) = .empty,
     /// Whether the default context is emitted. Until then a global
     /// initializer's read of `context` does not fold and sets `context_wait`.
     context_settled: bool = false,
@@ -5738,6 +5750,7 @@ pub const Lowering = struct {
     pub const readsContext = lower_context_ext.readsContext;
     pub const defaultContextValue = lower_context_ext.defaultContextValue;
     pub const registerBorrowedDefaultGlobals = lower_context_ext.registerBorrowedDefaultGlobals;
+    pub const declareDefaultFunctions = lower_context_ext.declareDefaultFunctions;
     pub const assembleContextIfReady = lower_context_ext.assembleContextIfReady;
     pub const contextExtensionDefault = lower_context_ext.contextExtensionDefault;
     pub const hasContextExtension = lower_context_ext.hasContextExtension;
@@ -5760,6 +5773,7 @@ pub const Lowering = struct {
     pub const registerTopLevelGlobal = lower_decl.registerTopLevelGlobal;
     pub const registerGlobalAhead = lower_decl.registerGlobalAhead;
     pub const globalInitValue = lower_decl.globalInitValue;
+    pub const constFuncRef = lower_decl.constFuncRef;
     pub const globalInitValuePayload = lower_decl.globalInitValuePayload;
     pub const diagnoseNonConstGlobal = lower_decl.diagnoseNonConstGlobal;
     pub const resolveForwardIdentifierAliases = lower_decl.resolveForwardIdentifierAliases;
@@ -6054,6 +6068,7 @@ pub const Lowering = struct {
     pub const diagnoseMissingContext = lower_call.diagnoseMissingContext;
     pub const prependCtxIfNeeded = lower_call.prependCtxIfNeeded;
     pub const resolveFuncByName = lower_call.resolveFuncByName;
+    pub const reportHiddenFunction = lower_call.reportHiddenFunction;
     pub const resolveBuiltin = lower_call.resolveBuiltin;
     pub const lowerGenericCall = lower_call.lowerGenericCall;
     pub const tryLowerReflectionCall = lower_call.tryLowerReflectionCall;
@@ -6191,6 +6206,7 @@ pub const Lowering = struct {
     // --- lower/expr.zig (lower_expr) ---
     pub const lowerStructLiteral = lower_expr.lowerStructLiteral;
     pub const refuseEmptyLiteral = lower_expr.refuseEmptyLiteral;
+    pub const refuseSliceCollapsingValue = lower_expr.refuseSliceCollapsingValue;
     pub const payloadEnumHead = lower_expr.payloadEnumHead;
     pub const StructLiteralIndices = lower_expr.StructLiteralIndices;
     pub const literalSpreadTypes = lower_expr.literalSpreadTypes;

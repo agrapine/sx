@@ -418,6 +418,30 @@ pub fn registerBorrowedDefaultGlobals(self: *Lowering) void {
     }
 }
 
+/// Declare each function a `@context.extend` default names, as the module of
+/// the default sees the name, so the default folds to its address before the
+/// scan reaches the function.
+pub fn declareDefaultFunctions(self: *Lowering) void {
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    for (self.program_index.context_extensions) |e| {
+        if (!e.valid) continue;
+        const de = e.default_expr orelse continue;
+        if (de.data != .identifier) continue;
+        const name = de.data.identifier.name;
+        self.setDeclarationContext(de);
+        const env = self.environmentForSource(self.current_source_file) orelse continue;
+        const fd = switch (self.selectCallableAuthor(name, env, .non_generic)) {
+            .func => |sf| sf.decl,
+            .none => self.program_index.lookup(.function, name) orelse continue,
+            .ambiguous, .not_callable => continue,
+        };
+        if (fd.type_params.len > 0 or self.declFuncId(fd) != null) continue;
+        self.setFunctionContext(fd);
+        self.declareFunction(fd, fd.name);
+    }
+}
+
 /// Is `fname` a collected `@context.extend` declaration (valid or not)?
 pub fn hasContextExtension(self: *Lowering, fname: []const u8) bool {
     for (self.program_index.context_extensions) |e| {

@@ -3149,11 +3149,18 @@ pub const LLVMEmitter = struct {
 
         // Set up basic blocks
         const cur_fn = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(b));
+        const nonempty_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.nonempty");
         const memcmp_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.memcmp");
         const merge_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.merge");
 
         const cur_bb = c.LLVMGetInsertBlock(b);
-        _ = c.LLVMBuildCondBr(b, len_eq, memcmp_bb, merge_bb);
+        _ = c.LLVMBuildCondBr(b, len_eq, nonempty_bb, merge_bb);
+
+        // Two empty sequences are equal, and their pointers can be null, which
+        // memcmp must not receive.
+        c.LLVMPositionBuilderAtEnd(b, nonempty_bb);
+        const is_empty = c.LLVMBuildICmp(b, c.LLVMIntEQ, lhs_n, c.LLVMConstInt(size_ty, 0, 0), "str.empty");
+        _ = c.LLVMBuildCondBr(b, is_empty, merge_bb, memcmp_bb);
 
         // memcmp block
         c.LLVMPositionBuilderAtEnd(b, memcmp_bb);
@@ -3172,9 +3179,10 @@ pub const LLVMEmitter = struct {
         c.LLVMPositionBuilderAtEnd(b, merge_bb);
         const phi = c.LLVMBuildPhi(b, i1_ty, "str.eq");
         const false_val = c.LLVMConstInt(i1_ty, 0, 0);
-        var phi_vals = [_]c.LLVMValueRef{ false_val, content_eq };
-        var phi_bbs = [_]c.LLVMBasicBlockRef{ cur_bb, memcmp_bb };
-        c.LLVMAddIncoming(phi, &phi_vals, &phi_bbs, 2);
+        const true_val = c.LLVMConstInt(i1_ty, 1, 0);
+        var phi_vals = [_]c.LLVMValueRef{ false_val, true_val, content_eq };
+        var phi_bbs = [_]c.LLVMBasicBlockRef{ cur_bb, nonempty_bb, memcmp_bb };
+        c.LLVMAddIncoming(phi, &phi_vals, &phi_bbs, 3);
 
         const result = if (is_eq)
             phi
@@ -3249,7 +3257,7 @@ pub const LLVMEmitter = struct {
     }
 
     /// Returns the LLVM type for C `size_t`: i32 on wasm32, i64 on 64-bit targets (including wasm64).
-    fn sizeType(self: *LLVMEmitter) c.LLVMTypeRef {
+    pub fn sizeType(self: *LLVMEmitter) c.LLVMTypeRef {
         return if (self.target_config.isWasm32()) self.cached_i32 else self.cached_i64;
     }
 
@@ -3322,7 +3330,7 @@ pub const LLVMEmitter = struct {
         return c.LLVMFunctionType(ft, &param_types, 2, 0);
     }
 
-    fn getOrDeclareMemcmp(self: *LLVMEmitter) c.LLVMValueRef {
+    pub fn getOrDeclareMemcmp(self: *LLVMEmitter) c.LLVMValueRef {
         // memcmp(ptr, ptr, size_t) → i32
         var param_types = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr, self.sizeType() };
         return self.cFunction("memcmp", c.LLVMFunctionType(self.cached_i32, &param_types, 3, 0));

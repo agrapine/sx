@@ -6550,7 +6550,7 @@ fn compareOppositeSignedness(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs
 /// Refuse the function-pointer value of an extern whose C ABI passes a slice
 /// parameter or result as its pointer alone: a call through a function
 /// pointer passes the whole slice. A call of the name passes the pointer.
-fn refuseSliceCollapsingValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) bool {
+pub fn refuseSliceCollapsingValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) bool {
     const f = self.module.getFunction(fid);
     if (!f.is_extern) return false;
     const tt = &self.module.types;

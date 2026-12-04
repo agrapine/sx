@@ -1058,6 +1058,7 @@ pub fn emitDefaultContextGlobalEarly(self: *Lowering) void {
     const mute = Lowering.Mute.enter(self);
     defer mute.restore();
     self.registerBorrowedDefaultGlobals();
+    self.declareDefaultFunctions();
     emitDefaultContextGlobalImpl(self, .early);
 }
 

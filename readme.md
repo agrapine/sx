@@ -304,9 +304,10 @@ push .{ allocator = myArena } { doWork(); }
 
 @context.extend logger: ?*Logger = null;
 push .{ logger = *myLogger } { serve(); }
+push .{ panic = logAndExit } { run(); }   // logAndExit :: (msg: string, site: @SourceSite) -> noreturn
 ```
 
-`Context` is assembled from every `@context.extend`. Defaults are required and comptime.
+`Context` is assembled from every `@context.extend`. Defaults are required and comptime. A runtime `@panic(msg)` calls `context.panic`, a `PanicFn` whose default writes `file:line: msg` to stderr and aborts.
 
 ## Quick Sort Example
 
@@ -629,6 +630,8 @@ fluent.tappable(stockRow, open, says = .by(mem.closure(||_{ stock } -> fluent.Sp
 While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `.page` gesture that moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
+
+**Bytes** — `@memcpy(dst, src, len)`, `@memmove(dst, src, len)`, `@memset(dst, val, len)` and `@memcmp(a, b, len)` from `core.sx`, with a `len` of any integer type. `@trap()` stops the program with a trap instruction.
 
 **C-variadic** — a trailing `..` on an `@abi(.c)` / `@extern` / `@export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
 

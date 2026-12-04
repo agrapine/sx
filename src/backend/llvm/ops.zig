@@ -2542,11 +2542,84 @@ pub const Ops = struct {
                 const tb = self.reflectArgTypeId(bi.args[1], "@typeEq");
                 self.e.mapRef(c.LLVMBuildICmp(self.e.builder, c.LLVMIntEQ, self.scalarTableRead(.canonical_type, ta), self.scalarTableRead(.canonical_type, tb), "rteq"));
             },
+            .trap => {
+                const name = "llvm.trap";
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, null, 0);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, null, 0);
+                _ = c.LLVMBuildCall2(self.e.builder, fn_ty, decl, null, 0, "");
+                self.e.advanceRefCounter();
+            },
+            .mem_copy, .mem_move, .mem_set => {
+                const dst = self.e.resolveRef(bi.args[0]);
+                const len = self.memLength(bi.args[2]);
+                _ = switch (bi.builtin) {
+                    .mem_copy => c.LLVMBuildMemCpy(self.e.builder, dst, 1, self.e.resolveRef(bi.args[1]), 1, len),
+                    .mem_move => c.LLVMBuildMemMove(self.e.builder, dst, 1, self.e.resolveRef(bi.args[1]), 1, len),
+                    .mem_set => c.LLVMBuildMemSet(self.e.builder, dst, self.e.coerceArg(self.e.resolveRef(bi.args[1]), self.e.cached_i8), len, 1),
+                    else => unreachable,
+                };
+                self.e.advanceRefCounter();
+            },
+            .mem_cmp => {
+                const len = self.memLength(bi.args[2]);
+                if (c.LLVMIsAConstantInt(len) != null and c.LLVMConstIntGetZExtValue(len) == 0) {
+                    self.e.mapRef(c.LLVMConstInt(self.e.cached_i32, 0, 0));
+                    return;
+                }
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const memcmp_fn = self.e.getOrDeclareMemcmp();
+                const fn_ty = c.LLVMGlobalGetValueType(memcmp_fn);
+                var args = [_]c.LLVMValueRef{ a, b, len };
+                const positive = c.LLVMIsAConstantInt(len) != null and c.LLVMConstIntGetSExtValue(len) > 0;
+                if (positive) {
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, memcmp_fn, &args, 3, "memcmp"));
+                    return;
+                }
+                // A length of 0 compares no byte, and its pointers can be null,
+                // which memcmp must not receive.
+                const builder = self.e.builder;
+                const cur_fn = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(builder));
+                const call_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "memcmp.call");
+                const merge_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "memcmp.merge");
+                const cur_bb = c.LLVMGetInsertBlock(builder);
+                const empty = c.LLVMBuildICmp(builder, c.LLVMIntEQ, len, c.LLVMConstInt(c.LLVMTypeOf(len), 0, 0), "memcmp.empty");
+                _ = c.LLVMBuildCondBr(builder, empty, merge_bb, call_bb);
+                c.LLVMPositionBuilderAtEnd(builder, call_bb);
+                const result = c.LLVMBuildCall2(builder, fn_ty, memcmp_fn, &args, 3, "memcmp");
+                _ = c.LLVMBuildBr(builder, merge_bb);
+                c.LLVMPositionBuilderAtEnd(builder, merge_bb);
+                const phi = c.LLVMBuildPhi(builder, self.e.cached_i32, "memcmp.result");
+                var phi_vals = [_]c.LLVMValueRef{ c.LLVMConstInt(self.e.cached_i32, 0, 0), result };
+                var phi_bbs = [_]c.LLVMBasicBlockRef{ cur_bb, call_bb };
+                c.LLVMAddIncoming(phi, &phi_vals, &phi_bbs, 2);
+                self.e.mapRef(phi);
+            },
             else => {
                 // @sizeOf, cast — handled by lowering or codegen glue
                 self.e.mapRef(self.e.undefOf(instruction.ty));
             },
         }
+    }
+
+    /// A byte-memory length at the target size type: a signed integer
+    /// sign-extends, an unsigned one zero-extends, a wider one truncates.
+    fn memLength(self: Ops, ref: Ref) c.LLVMValueRef {
+        const val = self.e.resolveRef(ref);
+        const size_ty = self.e.sizeType();
+        const from = c.LLVMGetIntTypeWidth(c.LLVMTypeOf(val));
+        const to = c.LLVMGetIntTypeWidth(size_ty);
+        if (from == to) return val;
+        if (from > to) return c.LLVMBuildTrunc(self.e.builder, val, size_ty, "len.trunc");
+        const signed = if (self.e.getRefIRType(ref)) |ty|
+            if (self.e.ir_mod.types.integerLayout(ty)) |layout| layout.signed else false
+        else
+            false;
+        return if (signed)
+            c.LLVMBuildSExt(self.e.builder, val, size_ty, "len.sext")
+        else
+            c.LLVMBuildZExt(self.e.builder, val, size_ty, "len.zext");
     }
 
     pub fn emitCallClosure(self: Ops, instruction: *const Inst, call_op: CallIndirect) void {

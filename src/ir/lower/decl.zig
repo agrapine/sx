@@ -381,6 +381,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Pass 2b: lower a build's root (`isBuildRoot`). It sits in the
     // flat-imported `modules/build.sx`, so NOT in the main `decls` above.
     if (self.drives_build) self.lazyLowerFunction(default_build_pipeline);
+    // Pass 2c: lower each function a static initializer names.
+    lowerStaticFnRefs(self);
     // Pass 3: lower deferred functions (anyToString etc.) now that all types are registered
     self.lowerDeferredTypeFns();
     // Pass 4: target-specific entry-point sanity checks
@@ -3282,6 +3284,78 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
     return self.globalInitValuePayload(vd, v, var_ty);
 }
 
+/// The address of the function `v` names, as a static constant of function
+/// type `ty`. Null when `v` names no declared, non-generic function or `ty` is
+/// no function type. A function the module of `v` does not see, a signature
+/// other than `ty`, and an extern whose C ABI takes or gives a slice as one
+/// pointer are reported.
+pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.ConstantValue {
+    if (v.data != .identifier or ty.isBuiltin() or self.module.types.get(ty) != .function) return null;
+    const name = v.data.identifier.name;
+    if (self.scope) |scope| if (scope.lookup(name) != null) return null;
+    const env = self.environmentForSource(self.current_source_file) orelse return null;
+    const selected = self.selectCallableAuthor(name, env, .non_generic);
+    const fd: *const ast.FnDecl = switch (selected) {
+        .func => |sf| sf.decl,
+        .none => winner: {
+            const winner = self.program_index.lookup(.function, name) orelse return null;
+            if (!self.isNameVisible(name)) {
+                self.reportHiddenFunction(name, v.span);
+                return null;
+            }
+            break :winner winner;
+        },
+        else => return null,
+    };
+    if (fd.type_params.len > 0 or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) return null;
+    const fid = self.declFuncId(fd) orelse fid: {
+        // An author the scan did not declare, such as one whose name an
+        // earlier import also declares, is declared by the fold that reports:
+        // a muted fold can run before the types of its signature are
+        // registered.
+        if (self.diagnostics == null) return null;
+        const saved = self.lexicalContext();
+        defer self.restoreLexicalContext(saved);
+        self.setFunctionContext(fd);
+        self.declareFunction(fd, fd.name);
+        break :fid self.declFuncId(fd) orelse return null;
+    };
+    if (self.module.getFunction(fid).ret == .unresolved) {
+        // A muted fold runs before the scan registers what an inferred return
+        // reads, and the fold that reports settles it.
+        if (self.diagnostics == null) return null;
+        const saved = self.lexicalContext();
+        defer self.restoreLexicalContext(saved);
+        self.setFunctionContext(fd);
+        self.module.getFunctionMut(fid).ret = self.resolveReturnType(fd);
+    }
+    const sig = self.functionSignatureType(fid) orelse return null;
+    if (!self.module.types.sameType(sig, ty)) {
+        if (self.diagnostics) |d|
+            d.addFmt(.err, v.span, "'{s}' is a '{s}', and this value must be a '{s}'", .{ name, self.formatTypeName(sig), self.formatTypeName(ty) });
+        return null;
+    }
+    if (fd.extern_export == .extern_ and self.refuseSliceCollapsingValue(fid, name, v.span)) return null;
+    self.static_fn_refs.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name, .shadow = selected == .func }) catch @panic("out of memory");
+    return .{ .func_ref = fid };
+}
+
+/// Lower the body of each function a static initializer names. The name-keyed
+/// author lowers through the lazy path, and a shadowed author into its own
+/// function.
+pub fn lowerStaticFnRefs(self: *Lowering) void {
+    var i: usize = 0;
+    while (i < self.static_fn_refs.items.len) : (i += 1) {
+        const ref = self.static_fn_refs.items[i];
+        if (!ref.shadow) {
+            self.lazyLowerFunction(ref.name);
+        } else if (!self.lowered_fids.contains(ref.fid)) {
+            self.lowered_fids.put(ref.fid, {}) catch @panic("out of memory");
+            self.lowerFunctionBodyInto(ref.fd, ref.fid, ref.name);
+        }
+    }
+}
+
 /// Serialize a global initializer expression against `var_ty` into a static
 /// `ConstantValue`, WITHOUT any optional wrapping (see `globalInitValue`,
 /// which handles the optional `{payload, has_value}` layout before calling
@@ -3353,15 +3427,13 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
             // `module_const_map` via `registerTypedModuleConst`, run in the
             // same pass-2 before this). Copy the SOURCE-AWARE author's
             // value (own-wins), folding its RHS in the author's context, and
-            // reject a ≥2-flat ambiguity loudly.
-            if (self.program_index.contains(.module_const, id.name)) {
+            // reject a ≥2-flat ambiguity loudly. An own author that is no
+            // usable const hides every imported const of the name.
+            read: {
+                if (!self.program_index.contains(.module_const, id.name)) break :read;
                 switch (self.selectModuleConst(id.name)) {
                     .resolved, .none => {},
-                    .own_opaque, .not_a_const => {
-                        if (self.diagnostics) |d|
-                            d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
-                        break :blk null;
-                    },
+                    .own_opaque, .not_a_const => break :read,
                     .ambiguous => {
                         if (self.diagnostics) |d|
                             d.addFmt(.err, v.span, "'{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{id.name});
@@ -3370,6 +3442,9 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
                 }
                 if (self.constExprValue(v, var_ty)) |cv| break :blk cv;
             }
+            if (errorCount(self) != errors_before) break :blk null;
+            if (self.constFuncRef(v, var_ty)) |cv| break :blk cv;
+            if (errorCount(self) != errors_before) break :blk null;
             if (self.diagnostics) |d|
                 d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
             break :blk null;

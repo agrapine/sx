@@ -725,6 +725,11 @@ pub const Server = struct {
             .{ .label = "@This", .detail = "() -> Type — the enclosing struct, union, enum or member" },
             .{ .label = "@sizeOf", .detail = "(T | tp: Type) -> i64" },
             .{ .label = "@alignOf", .detail = "(T | tp: Type) -> i64" },
+            .{ .label = "@trap", .detail = "() -> noreturn — stop the program with a trap instruction" },
+            .{ .label = "@memcpy", .detail = "(dst: *void, src: *void, len: $T) -> void — copy len bytes, the ranges do not overlap" },
+            .{ .label = "@memmove", .detail = "(dst: *void, src: *void, len: $T) -> void — copy len bytes, the ranges may overlap" },
+            .{ .label = "@memset", .detail = "(dst: *void, val: u8, len: $T) -> void — write val to len bytes" },
+            .{ .label = "@memcmp", .detail = "(a: *void, b: *void, len: $T) -> i32 — compare len bytes" },
             .{ .label = "@abi", .detail = "(.c | .naked) — the calling convention of a function or a function type" },
             .{ .label = "@extern", .detail = "(LIB, \"sym\") — import a symbol; each argument is optional" },
             .{ .label = "@export", .detail = "(\"sym\") — define and expose a symbol; the argument is optional" },
@@ -1279,6 +1284,11 @@ pub const Server = struct {
             .{ .name = "@This", .label = "@This() -> Type", .params = &.{} },
             .{ .name = "@sizeOf", .label = "@sizeOf($T: Type) -> i64", .params = &.{"$T: Type"} },
             .{ .name = "@alignOf", .label = "@alignOf($T: Type) -> i64", .params = &.{"$T: Type"} },
+            .{ .name = "@trap", .label = "@trap() -> noreturn", .params = &.{} },
+            .{ .name = "@memcpy", .label = "@memcpy(dst: *void, src: *void, len: $T) -> void", .params = &.{ "dst: *void", "src: *void", "len: $T" } },
+            .{ .name = "@memmove", .label = "@memmove(dst: *void, src: *void, len: $T) -> void", .params = &.{ "dst: *void", "src: *void", "len: $T" } },
+            .{ .name = "@memset", .label = "@memset(dst: *void, val: u8, len: $T) -> void", .params = &.{ "dst: *void", "val: u8", "len: $T" } },
+            .{ .name = "@memcmp", .label = "@memcmp(a: *void, b: *void, len: $T) -> i32", .params = &.{ "a: *void", "b: *void", "len: $T" } },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {

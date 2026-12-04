@@ -679,6 +679,15 @@ pub const BuiltinId = enum(u16) {
     simd_reduce_add,
     simd_reduce_min,
     simd_reduce_max,
+    // `@trap`: a trap instruction. The lowering ends its block with
+    // `unreachable`.
+    trap,
+    // `@memcpy` / `@memmove` / `@memset` / `@memcmp`: `(dst, src, len)`,
+    // `(dst, val, len)` and `(a, b, len)`. `len` keeps its source integer type.
+    mem_copy,
+    mem_move,
+    mem_set,
+    mem_cmp,
     @"@sizeOf",
     @"@alignOf",
     // Comptime-only reflection builtins. `tryLowerReflectionCall`

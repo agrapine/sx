@@ -178,6 +178,12 @@ pub const Id = enum(u16) {
     @"@volatileStore",
     @"@isComptime",
     @"@error",
+    // ── std/core.sx — the trap and the byte-memory operations ──────────────
+    @"@trap",
+    @"@memcpy",
+    @"@memmove",
+    @"@memset",
+    @"@memcmp",
     @"@vaStart",
     @"@vaArg",
     @"@vaCopy",
@@ -397,6 +403,17 @@ pub const entries = [_]Entry{
     // body serves both stages, so the answer cannot be folded here.
     .{ .id = .@"@isComptime", .module = core, .name = "@isComptime", .mode = .lower, .arity = 0, .ret = .bool },
     .{ .id = .@"@error", .module = core, .name = "@error", .mode = .lower, .arity = 2 },
+
+    // Lowered to `call_builtin` ops: `@trap` to `llvm.trap` and `unreachable`,
+    // the copy and fill forms to `llvm.memcpy` / `llvm.memmove` / `llvm.memset`
+    // at the target size type, `@memcmp` to a libc `memcmp` call. The `len`
+    // operand keeps its own integer type, so a call monomorphizes nothing. The
+    // VM evaluates all five.
+    .{ .id = .@"@trap", .module = core, .name = "@trap", .mode = .lower, .arity = 0, .ret = .noreturn },
+    .{ .id = .@"@memcpy", .module = core, .name = "@memcpy", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memmove", .module = core, .name = "@memmove", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memset", .module = core, .name = "@memset", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memcmp", .module = core, .name = "@memcmp", .mode = .lower, .arity = 3, .ret = .i32 },
 
     // Lowered to the four cursor IR ops. A cursor walks arguments a real call
     // frame delivered, so there is no VM arm: `@run` over one bails loudly
