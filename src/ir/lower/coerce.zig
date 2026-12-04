@@ -87,7 +87,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
                 if (self.module.types.sameType(natural, src_ty) or natural == .unresolved) {
                     if (self.diagnostics) |d| {
                         const cs = self.builder.current_span;
-                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "already '{s}'", .{self.formatTypeName(src_ty)});
+                        d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already is '{s}'", .{self.formatTypeName(src_ty)});
                     }
                 }
             }
@@ -167,14 +167,10 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // Dest-inferred `xx` is an error when implicit conversion already applies.
-    if (!self.xx_is_postfix and target_explicit and src_ty != dst_ty) {
-        const plan = self.coercionResolver().classify(src_ty, dst_ty);
-        if (isGlyphFreeImplicit(plan) and (implicitIntegerConversion(self, src_ty, dst_ty) orelse true)) {
-            if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
-                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "already converts to '{s}'", .{self.formatTypeName(dst_ty)});
-            }
-            return self.builder.constUndef(dst_ty);
+    if (!self.xx_is_postfix and target_explicit and src_ty != dst_ty and isImplicitlyConvertible(self, src_ty, dst_ty)) {
+        if (self.diagnostics) |d| {
+            const cs = self.builder.current_span;
+            d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already converts to '{s}'", .{self.formatTypeName(dst_ty)});
         }
     }
 
@@ -274,6 +270,12 @@ pub fn castConstant(self: *Lowering, value: inst_mod.ConstantValue, src: TypeId,
             const child = tt.get(dst).optional.child;
             return self.someConstant(child, castConstant(self, value, src, child, span) orelse return null);
         },
+        .optional_to_optional => {
+            const payload = self.constantPayload(value, src) orelse return self.nullConstant(dst);
+            const dst_child = tt.get(dst).optional.child;
+            const converted = castConstant(self, payload, tt.get(src).optional.child, dst_child, span) orelse return null;
+            return self.someConstant(dst_child, converted);
+        },
         else => return null,
     }
 }
@@ -284,6 +286,20 @@ fn scalarZero(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
     if (Lowering.isFloat(ty)) return .{ .float = 0 };
     if (self.module.types.integerLayout(ty) != null) return .{ .int = 0 };
     return null;
+}
+
+/// Whether `src` converts to `dst` with no glyph: the plan is implicit, and so
+/// is every payload or length conversion it carries.
+fn isImplicitlyConvertible(self: *Lowering, src: TypeId, dst: TypeId) bool {
+    const plan = self.coercionResolver().classify(src, dst);
+    if (!isGlyphFreeImplicit(plan)) return false;
+    if (!(implicitIntegerConversion(self, src, dst) orelse true)) return false;
+    const tt = &self.module.types;
+    return switch (plan) {
+        .optional_to_optional => isImplicitlyConvertible(self, tt.get(src).optional.child, tt.get(dst).optional.child),
+        .slice_len_convert => implicitIntegerConversion(self, tt.lenTypeOf(src), tt.lenTypeOf(dst)) orelse true,
+        else => true,
+    };
 }
 
 fn isGlyphFreeImplicit(plan: @import("../conversions.zig").CoercionResolver.CoercionPlan) bool {

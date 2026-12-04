@@ -700,7 +700,7 @@ pub const Server = struct {
             "match",      "case",      "break", "enum",   "struct",
             "true",       "false",     "xx",    "while",  "continue",
             "and",        "or",        "union", "is",     "impl",
-            "constraint", "interface",
+            "constraint", "interface", "as",
         };
 
         const builtins = [_]struct { label: []const u8, detail: []const u8 }{
@@ -1721,6 +1721,9 @@ pub const Server = struct {
             .binary_op => |bop| {
                 self.collectCallHints(doc, bop.lhs, hints);
                 self.collectCallHints(doc, bop.rhs, hints);
+            },
+            .cast_expr => |c| {
+                self.collectCallHints(doc, c.operand, hints);
             },
             .unary_op => |uop| {
                 self.collectCallHints(doc, uop.operand, hints);
