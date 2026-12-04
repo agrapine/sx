@@ -6959,7 +6959,11 @@ a warnings-only build still exits 0.
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
 | `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: `apple-m1` on macOS `aarch64`, `generic` on other targets). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture. A name that the LLVM target does not know is an error |
+| `--features <list>` | LLVM target features of the sx code and the `@import c` sources (`+lse,-neon`). With `--cpu native` the list follows the host features and wins |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
+| `--code-model <model>` | `default`, `tiny`, `small`, `kernel` or `large` (default: `default`, the choice of the target). A model that LLVM does not compile the target with is an error: AArch64 has no `kernel` model and has `tiny` on ELF alone, and x86-64 has no `tiny` model |
+| `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
+| `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
 
 ### Target Shorthands
@@ -6981,7 +6985,10 @@ Full triples are also accepted and passed through as-is.
 
 A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
 target is an EL0 program on sox (`@host.os == .sox`). The two have the same
-LLVM triple, and neither has the error-trace runtime.
+LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
+`@cpu.has` of a feature that the baseline CPU does not have is `false`. Each
+function of an x86-64 `.none` kernel has `noredzone`, and its `@import c`
+sources compile with `-mno-red-zone`.
 
 ---
 

@@ -214,3 +214,11 @@ test "sx test with stderr on a pipe writes no progress line when the compile end
     try std.testing.expect(std.mem.startsWith(u8, r.stderr, "  ✓ Compiled quick.sx  ("));
     try std.testing.expect(secs < 120);
 }
+
+test "--code-model kernel on an AArch64 target is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try runSx(arena.allocator(), &.{ "build", "cli-error.sx", "--target", "aarch64-none", "--code-model", "kernel" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'\n", r.stderr);
+}

@@ -16,6 +16,7 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Intrinsics.h>
@@ -598,19 +599,29 @@ static LLVMMemoryBufferRef compileCToObject(const char *filename,
         return nullptr;
     }
 
-    // The CPU, the features and the optimization level of the invocation, as
-    // Clang's own backend takes them. Creating the target filled `Features`.
+    // The CPU, the features, the optimization level, the relocation model
+    // and the code model of the invocation, as Clang's own backend takes
+    // them. Creating the target filled `Features`.
     const clang::TargetOptions &target_opts = CI->getTargetOpts();
+    const clang::CodeGenOptions &codegen_opts = CI->getCodeGenOpts();
     llvm::CodeGenOptLevel opt_level =
-        llvm::CodeGenOpt::getLevel(CI->getCodeGenOpts().OptimizationLevel)
+        llvm::CodeGenOpt::getLevel(codegen_opts.OptimizationLevel)
             .value_or(llvm::CodeGenOptLevel::Default);
+    std::optional<llvm::CodeModel::Model> code_model =
+        llvm::StringSwitch<std::optional<llvm::CodeModel::Model>>(codegen_opts.CodeModel)
+            .Case("tiny", llvm::CodeModel::Tiny)
+            .Case("small", llvm::CodeModel::Small)
+            .Case("kernel", llvm::CodeModel::Kernel)
+            .Case("medium", llvm::CodeModel::Medium)
+            .Case("large", llvm::CodeModel::Large)
+            .Default(std::nullopt);
     llvm::TargetOptions opts;
-    opts.EmulatedTLS = CI->getCodeGenOpts().EmulatedTLS;
-    opts.UseInitArray = CI->getCodeGenOpts().UseInitArray;
+    opts.EmulatedTLS = codegen_opts.EmulatedTLS;
+    opts.UseInitArray = codegen_opts.UseInitArray;
     auto TM = std::unique_ptr<llvm::TargetMachine>(
         target->createTargetMachine(triple, target_opts.CPU,
                                     llvm::join(target_opts.Features, ","), opts,
-                                    llvm::Reloc::PIC_, std::nullopt, opt_level));
+                                    codegen_opts.RelocationModel, code_model, opt_level));
     if (!TM) {
         if (out_error) *out_error = strdup("failed to create target machine");
         return nullptr;

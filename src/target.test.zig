@@ -214,6 +214,69 @@ test "computeCacheKey: a sox target and a none target of one triple vary the key
     try std.testing.expect(none != sox);
 }
 
+test "computeCacheKey: the code model, the relocation model and --no-builtins vary the key" {
+    var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
+    defer imports.deinit();
+    const src: [:0]const u8 = "main :: () { }";
+    const triple = "x86_64-unknown-none-elf";
+    const plain = target.computeCacheKey(src, &imports, .{ .triple = triple }, 1);
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .code_model = .kernel }, 1));
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .reloc_model = .static }, 1));
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .no_builtins = true }, 1));
+}
+
+test "takesCodeModel: AArch64 has no kernel model and has the tiny model on ELF alone, and x86-64 has no tiny model" {
+    try std.testing.expect(!(TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
+    try std.testing.expect((TargetConfig{ .triple = "aarch64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
+    try std.testing.expect(!(TargetConfig{ .triple = "aarch64-apple-darwin", .code_model = .tiny }).takesCodeModel());
+    try std.testing.expect((TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .kernel }).takesCodeModel());
+    try std.testing.expect(!(TargetConfig{ .triple = "x86_64-unknown-none-elf", .code_model = .tiny }).takesCodeModel());
+}
+
+test "parseCodegenFlag reads the codegen flags and their values, and refuses an unknown model" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = [_][]const u8{ "--features", "+lse,-neon", "--code-model", "small", "--reloc-model", "static", "--no-builtins", "--opt" };
+    var tc: TargetConfig = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (!try target.parseCodegenFlag(&tc, a, &args, &i)) break;
+    }
+    try std.testing.expectEqual(@as(usize, 7), i);
+    try std.testing.expectEqualStrings("+lse,-neon", std.mem.span(tc.getFeatures()));
+    try std.testing.expectEqual(TargetConfig.CodeModel.small, tc.code_model);
+    try std.testing.expectEqual(TargetConfig.RelocModel.static, tc.reloc_model);
+    try std.testing.expect(tc.no_builtins);
+
+    const bad = [_][]const u8{ "--code-model", "medium" };
+    var j: usize = 0;
+    try std.testing.expectError(error.UnknownCodeModel, target.parseCodegenFlag(&tc, a, &bad, &j));
+}
+
+test "resolveCpu: the --features list follows the features of a native CPU" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var native: TargetConfig = .{ .cpu = "native", .features = "-crc" };
+    try native.resolveCpu(arena.allocator());
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.span(native.getFeatures()), "-crc"));
+}
+
+test "cCodegenFlags: C sources take the relocation model, the code model, --no-builtins and the red zone of the sx code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var none = std.ArrayList([:0]const u8).empty;
+    try (TargetConfig{ .triple = "x86_64-unknown-none-elf", .reloc_model = .static, .code_model = .kernel, .no_builtins = true }).cCodegenFlags(&none, a);
+    const want = [_][]const u8{ "-fno-pic", "-mcmodel=kernel", "-fno-builtin", "-mno-red-zone" };
+    try std.testing.expectEqual(want.len, none.items.len);
+    for (want, none.items) |w, got| try std.testing.expectEqualStrings(w, got);
+
+    var hosted = std.ArrayList([:0]const u8).empty;
+    try (TargetConfig{ .triple = "x86_64-linux-gnu" }).cCodegenFlags(&hosted, a);
+    try std.testing.expectEqual(@as(usize, 0), hosted.items.len);
+}
+
 test "computeCacheKey: a field value does not stand for the next field" {
     var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
     defer imports.deinit();

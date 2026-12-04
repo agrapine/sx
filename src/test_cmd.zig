@@ -201,7 +201,7 @@ pub fn run(
                 return error.CompileError;
             }
             try link_flags.append(allocator, raw_args[i]);
-        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+        } else if (try main.codegenFlag(&target_config, allocator, raw_args, &i)) {} else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             printTestUsage();
             return;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
@@ -230,6 +230,7 @@ pub fn run(
     target_config.framework_paths = try framework_paths.toOwnedSlice(allocator);
     target_config.extra_link_flags = try link_flags.toOwnedSlice(allocator);
     try main.resolveCpu(allocator, &target_config);
+    try main.checkCodeModel(target_config);
 
     if (target_config.isIOS() and target_config.sysroot == null) {
         const sdk_name: []const u8 = if (target_config.isIOSSimulator()) "iphonesimulator" else "iphoneos";
@@ -1198,6 +1199,10 @@ fn printTestUsage() void {
         \\  --target <target>    Cross-compile target
         \\  --cpu <name>         LLVM CPU name, or native for the host CPU (default: apple-m1
         \\                       on macOS aarch64, generic on other targets)
+        \\  --features <list>    LLVM target features (e.g. +lse,-neon), after those of --cpu
+        \\  --code-model <m>     Code model: default, tiny, small, kernel, large
+        \\  --reloc-model <m>    Relocation model: static, pic (default: pic)
+        \\  --no-builtins        Take no call as a call of a C library function LLVM knows
         \\  -L <path>            Library search path (repeatable)
         \\  -F <path>            Framework search path (repeatable)
         \\  --lflags <flag>      Extra linker flag (repeatable)

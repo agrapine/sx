@@ -191,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
             enable_cache = true;
         } else if (std.mem.eql(u8, arg, "--emit-obj")) {
             target_config.emit_obj = true;
-        } else if (std.mem.startsWith(u8, arg, "-L")) {
+        } else if (codegenFlag(&target_config, allocator, args, &i) catch std.process.exit(1)) {} else if (std.mem.startsWith(u8, arg, "-L")) {
             if (arg.len > 2) {
                 try lib_paths.append(allocator, arg[2..]);
             } else {
@@ -232,6 +232,7 @@ pub fn main(init: std.process.Init) !void {
     target_config.framework_paths = try framework_paths.toOwnedSlice(allocator);
     target_config.extra_link_flags = try link_flags.toOwnedSlice(allocator);
     resolveCpu(allocator, &target_config) catch std.process.exit(1);
+    checkCodeModel(target_config) catch std.process.exit(1);
 
     // Auto-discover iOS SDK once so both the C compile path and the link
     // path see the same sysroot. Honors any explicit --sysroot.
@@ -481,6 +482,29 @@ pub fn resolveCpu(allocator: std.mem.Allocator, target_config: *sx.target.Target
     };
 }
 
+/// `sx.target.parseCodegenFlag`, which prints the error of a missing or
+/// unknown value.
+pub fn codegenFlag(target_config: *sx.target.TargetConfig, allocator: std.mem.Allocator, args: []const []const u8, i: *usize) !bool {
+    const flag = args[i.*];
+    return sx.target.parseCodegenFlag(target_config, allocator, args, i) catch |err| {
+        switch (err) {
+            error.MissingFlagValue => std.debug.print("error: {s} requires a value\n", .{flag}),
+            error.UnknownCodeModel => std.debug.print("error: invalid --code-model value '{s}' (expected: default, tiny, small, kernel, large)\n", .{args[i.*]}),
+            error.UnknownRelocModel => std.debug.print("error: invalid --reloc-model value '{s}' (expected: static, pic)\n", .{args[i.*]}),
+            else => return err,
+        }
+        return error.CompileError;
+    };
+}
+
+/// Refuses a `--code-model` that LLVM does not compile the target with.
+pub fn checkCodeModel(target_config: sx.target.TargetConfig) !void {
+    if (target_config.takesCodeModel()) return;
+    const triple = if (target_config.triple) |t| std.mem.span(t) else sx.target.defaultTargetTriple();
+    std.debug.print("error: --code-model {s} is not a code model of the target '{s}'\n", .{ @tagName(target_config.code_model), triple });
+    return error.CompileError;
+}
+
 fn targetTripleLabel(target_config: sx.target.TargetConfig) []const u8 {
     if (target_config.triple) |t| return std.mem.span(t);
     return "host";
@@ -513,6 +537,10 @@ fn printUsage() void {
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3
         \\  -o <path>           Output path
         \\  -L <path>           Library search path (repeatable)
+        \\  --features <list>   LLVM target features (e.g. +lse,-neon), after those of --cpu
+        \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
+        \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
+        \\  --no-builtins       Take no call as a call of a C library function LLVM knows
         \\  --linker <cmd>      Linker command (default: cc)
         \\  --sysroot <path>    Sysroot for cross-compilation
         \\  --lflags <flag>      Extra linker flag (repeatable, e.g. --lflags -sUSE_SDL=2)

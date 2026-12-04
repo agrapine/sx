@@ -47,6 +47,12 @@ pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHa
     key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
     key = Wyhash.hash(key, "\x01opt");
     key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
+    key = Wyhash.hash(key, "\x01codemodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.code_model));
+    key = Wyhash.hash(key, "\x01relocmodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.reloc_model));
+    key = Wyhash.hash(key, "\x01nobuiltins");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.no_builtins));
     key = Wyhash.hash(key, "\x01llvm");
     var llvm_major: c_uint = 0;
     var llvm_minor: c_uint = 0;
@@ -91,6 +97,14 @@ pub const TargetConfig = struct {
     features: ?[*:0]const u8 = null,
     /// Optimization level.
     opt_level: OptLevel = .default,
+    /// The LLVM code model (`--code-model`). `.default` is the choice of the
+    /// target.
+    code_model: CodeModel = .default,
+    /// The relocation model (`--reloc-model`).
+    reloc_model: RelocModel = .pic,
+    /// LLVM takes no call as a call of a C library function that it knows
+    /// (`--no-builtins`): it does not fold, replace or form such calls.
+    no_builtins: bool = false,
     /// Library search paths (-L flags).
     lib_paths: []const []const u8 = &.{},
     /// Framework search paths (-F flags). Apple-only.
@@ -162,6 +176,71 @@ pub const TargetConfig = struct {
     self_contained: SelfContained = .auto,
 
     pub const SelfContained = enum { auto, on, off };
+
+    pub const CodeModel = enum {
+        default,
+        tiny,
+        small,
+        kernel,
+        large,
+
+        pub fn toLLVM(self: CodeModel) c.LLVMCodeModel {
+            return switch (self) {
+                .default => c.LLVMCodeModelDefault,
+                .tiny => c.LLVMCodeModelTiny,
+                .small => c.LLVMCodeModelSmall,
+                .kernel => c.LLVMCodeModelKernel,
+                .large => c.LLVMCodeModelLarge,
+            };
+        }
+    };
+
+    pub const RelocModel = enum {
+        static,
+        pic,
+
+        pub fn toLLVM(self: RelocModel) c.LLVMRelocMode {
+            return switch (self) {
+                .static => c.LLVMRelocStatic,
+                .pic => c.LLVMRelocPIC,
+            };
+        }
+    };
+
+    /// True when LLVM compiles the target with `code_model`. LLVM stops the
+    /// process on the others: AArch64 has no kernel model and has the tiny
+    /// model on ELF alone, and x86-64 has no tiny model.
+    pub fn takesCodeModel(self: TargetConfig) bool {
+        if (self.isAarch64()) return switch (self.code_model) {
+            .kernel => false,
+            .tiny => !self.isMacOS() and !self.isIOS() and !self.isWindows(),
+            else => true,
+        };
+        if (self.isX86_64()) return self.code_model != .tiny;
+        return true;
+    }
+
+    /// The flags that give `@import c` sources the codegen of the sx code:
+    /// the relocation model, the code model, `--no-builtins`, and no red zone
+    /// on an x86-64 `.none` kernel.
+    pub fn cCodegenFlags(self: TargetConfig, out: *std.ArrayList([:0]const u8), allocator: std.mem.Allocator) !void {
+        if (self.reloc_model == .static) try out.append(allocator, "-fno-pic");
+        if (self.code_model != .default) try out.append(allocator, switch (self.code_model) {
+            .default => unreachable,
+            .tiny => "-mcmodel=tiny",
+            .small => "-mcmodel=small",
+            .kernel => "-mcmodel=kernel",
+            .large => "-mcmodel=large",
+        });
+        if (self.no_builtins) try out.append(allocator, "-fno-builtin");
+        if (self.hasNoRedZone()) try out.append(allocator, "-mno-red-zone");
+    }
+
+    /// An x86-64 `.none` kernel keeps no data below the stack pointer: an
+    /// interrupt writes its frame there.
+    pub fn hasNoRedZone(self: TargetConfig) bool {
+        return self.isX86_64() and self.isNone();
+    }
 
     pub const OptLevel = enum {
         none,
@@ -319,8 +398,9 @@ pub const TargetConfig = struct {
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
-    /// CPU. A host that gives no features (Apple Silicon) leaves `features`
-    /// null. `native` with a target of another architecture is
+    /// CPU, followed by the `--features` list, which wins. A host that gives no
+    /// features (Apple Silicon) leaves the `--features` list alone. `native`
+    /// with a target of another architecture is
     /// `error.NativeCpuForeignArch`, an empty name is `error.EmptyCpu`, and a
     /// name that the LLVM target of the triple does not know is
     /// `error.UnknownCpu`.
@@ -339,7 +419,12 @@ pub const TargetConfig = struct {
             defer c.LLVMDisposeMessage(features);
             self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
             const host_features = std.mem.span(features);
-            self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
+            if (host_features.len > 0) {
+                self.features = if (self.features) |given|
+                    (try std.fmt.allocPrintSentinel(allocator, "{s},{s}", .{ host_features, std.mem.span(given) }, 0)).ptr
+                else
+                    (try allocator.dupeZ(u8, host_features)).ptr;
+            }
         }
         if (std.mem.span(self.cpu.?).len == 0) return error.EmptyCpu;
         if (c.sx_llvm_cpu_is_valid(self.triple, self.cpu.?) == 0) return error.UnknownCpu;
@@ -1302,6 +1387,30 @@ pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]c
     const os_part = it.next() orelse "";
     const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin20.0.0";
     return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
+}
+
+/// Reads the codegen flag at `args[i.*]` into `tc` and moves `i.*` past its
+/// value: `--features <list>`, `--code-model <model>`, `--reloc-model <model>`
+/// or `--no-builtins`. False when `args[i.*]` is none of them.
+pub fn parseCodegenFlag(tc: *TargetConfig, allocator: std.mem.Allocator, args: []const []const u8, i: *usize) !bool {
+    const arg = args[i.*];
+    if (std.mem.eql(u8, arg, "--no-builtins")) {
+        tc.no_builtins = true;
+        return true;
+    }
+    const takes_value = std.mem.eql(u8, arg, "--features") or std.mem.eql(u8, arg, "--code-model") or std.mem.eql(u8, arg, "--reloc-model");
+    if (!takes_value) return false;
+    i.* += 1;
+    if (i.* >= args.len) return error.MissingFlagValue;
+    const value = args[i.*];
+    if (std.mem.eql(u8, arg, "--features")) {
+        tc.features = (try allocator.dupeZ(u8, value)).ptr;
+    } else if (std.mem.eql(u8, arg, "--code-model")) {
+        tc.code_model = std.meta.stringToEnum(TargetConfig.CodeModel, value) orelse return error.UnknownCodeModel;
+    } else {
+        tc.reloc_model = std.meta.stringToEnum(TargetConfig.RelocModel, value) orelse return error.UnknownRelocModel;
+    }
+    return true;
 }
 
 /// Sets the target of `tc` from a `--target` value: a shorthand alias or a
