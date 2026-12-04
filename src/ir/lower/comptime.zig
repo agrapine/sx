@@ -4062,7 +4062,8 @@ pub fn foldComptimeFloatInit(self: *Lowering, node: *const Node, dst: TypeId) ?R
     // and is left to the normal path untouched. (Calling `inferExprType` on
     // a pack-index value before this guard would spuriously resolve the
     // enclosing pack type outside an active binding.)
-    const fv = program_index_mod.evalConstFloatExpr(node, self) orelse return null;
+    const ctx = lower.ValueFoldCtx{ .lowering = self };
+    const fv = program_index_mod.evalConstFloatExpr(node, ctx) orelse return null;
     // Only a FLOAT-flavored initializer narrows here; a plain comptime int
     // (`5`, `M + 2`) is left to the normal integer path. Safe to infer now —
     // `evalConstFloatExpr` only succeeds for literal / const-arithmetic
@@ -4071,6 +4072,6 @@ pub fn foldComptimeFloatInit(self: *Lowering, node: *const Node, dst: TypeId) ?R
     // `i64` for an untyped float-EXPRESSION const (`ME :: 4.0 + 1.0`), so
     // `ME / 2` would look like integer division; `isFloatValuedExpr` (judging
     // by VALUE) catches that case so it narrows under the unified rule too.
-    if (!isFloat(self.inferExprType(node)) and !program_index_mod.isFloatValuedExpr(node, self)) return null;
+    if (!isFloat(self.inferExprType(node)) and !program_index_mod.isFloatValuedExpr(node, ctx)) return null;
     return self.builder.constInt(self.foldIntegralFloat(fv, dst, node.span) orelse 0, dst);
 }
