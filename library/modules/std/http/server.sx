@@ -501,6 +501,12 @@ private ConnExt :: struct {
     // ends, where the body is in it.
     vecBody: string = "";
     vecArena: ?*ReqArena = null;
+    // `vecBody` views the read buffer of the request (`vecPin`): from the
+    // end of the request, the send holds that buffer (`vecReadBuf`, of
+    // `vecReadCap` bytes) until it ends.
+    vecPin: bool = false;
+    vecReadBuf: [*]u8 = null;
+    vecReadCap: u32 = 0;
     // The two slices and the message of a send of `vecBody`.
     vecIov: [2]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
@@ -2916,6 +2922,10 @@ WorkerServer :: struct {
         x := conn.ext?!;
         if ra := x.vecArena { self.dropArena(ra); }
         x.vecArena = null;
+        self.putReadBuf(x.vecReadBuf, x.vecReadCap);
+        x.vecReadBuf = null;
+        x.vecReadCap = 0;
+        x.vecPin = false;
         x.vecBody = "";
         conn.off(.vecOut);
     }
@@ -4726,31 +4736,7 @@ WorkerServer :: struct {
     connWrite :: (self: *WorkerServer, slot: i64, c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         if c.has(.tls) {
             n, step := c.ext?!.tls.write(buf, len);
-            if step == TlsStep.Done {
-                c.off(.tlsWrWantRead);
-                if n > 0 { return n; }
-                raise socket.Error.WouldBlock;              // 0 written → retry on writable
-            }
-            if step == TlsStep.WantRead {
-                // the write needs READABILITY. Drop the write watch —
-                // a level-triggered writable with nothing to act on would
-                // spin the loop; the read watch delivers the retry. (Unless
-                // a blocked TLS READ cross-armed it — that retry still
-                // needs writability, and its routing does real work.)
-                c.on(.tlsWrWantRead);
-                c.off(.readPending);
-                if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
-                    self.writeOff(slot);
-                    c.off(.writeArmed);
-                }
-                raise socket.Error.WouldBlock;
-            }
-            if step == TlsStep.WantWrite {
-                c.off(.tlsWrWantRead);
-                raise socket.Error.WouldBlock;
-            }
-            c.off(.tlsWrWantRead);
-            raise socket.Error.Closed;                      // Closed / Fatal → drop
+            return try self.tlsWrote(slot, c, n, step);
         }
         nq, we := socket.writeNb(c.fd, buf, len);
         if we == .WouldBlock { raise socket.Error.WouldBlock; }
@@ -4758,10 +4744,44 @@ WorkerServer :: struct {
         return nq;
     }
 
+    // The bytes of a TLS write that gave `n` and `step`.
+    tlsWrote :: (self: *WorkerServer, slot: i64, c: *Conn, n: i64, step: TlsStep) -> (i64, !) {
+        if step == TlsStep.Done {
+            c.off(.tlsWrWantRead);
+            if n > 0 { return n; }
+            raise socket.Error.WouldBlock;              // 0 written → retry on writable
+        }
+        if step == TlsStep.WantRead {
+            // the write needs READABILITY. Drop the write watch —
+            // a level-triggered writable with nothing to act on would
+            // spin the loop; the read watch delivers the retry. (Unless
+            // a blocked TLS READ cross-armed it — that retry still
+            // needs writability, and its routing does real work.)
+            c.on(.tlsWrWantRead);
+            c.off(.readPending);
+            if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
+                self.writeOff(slot);
+                c.off(.writeArmed);
+            }
+            raise socket.Error.WouldBlock;
+        }
+        if step == TlsStep.WantWrite {
+            c.off(.tlsWrWantRead);
+            raise socket.Error.WouldBlock;
+        }
+        c.off(.tlsWrWantRead);
+        raise socket.Error.Closed;                      // Closed / Fatal → drop
+    }
+
     // One write of the `len` head bytes at `buf` and the bytes of `vecBody`
-    // of `c`, through `ConnExt.vecMsg`.
-    vecWrite :: (c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
+    // of `c`: through `ConnExt.vecMsg`, or one `writev` of the TLS session.
+    vecWrite :: (self: *WorkerServer, slot: i64, c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         x := c.ext?!;
+        if c.has(.tls) {
+            parts : [2]string = .[ string{ ptr = buf, len = len }, x.vecBody ];
+            n, step := x.tls.writev(if len > 0 then parts[..] else parts[1 ..]);
+            return try self.tlsWrote(slot, c, n, step);
+        }
         n : i32 = 1;
         if len > 0 {
             x.vecIov[0] = .{ base = buf, len = len };
@@ -5367,7 +5387,11 @@ WorkerServer :: struct {
         }
         countAdd(*self.stRequests, 1);
         rest := conn.readLen - consumed;
-        if consumed > 0 and rest > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
+        if conn.has(.vecOut) and conn.ext?!.vecPin {
+            rest = self.pinReadBuf(conn, consumed, rest);
+        } else if consumed > 0 and rest > 0 {
+            @memmove(conn.readBuf, *conn.readBuf[consumed], rest);
+        }
         conn.readLen = rest as u32;
         conn.resetParse();
         if detached or streamed {
@@ -5677,13 +5701,15 @@ WorkerServer :: struct {
 
     // Stages the head of `resp` after the bytes that wait in the write
     // buffer of `conn`: its body goes to the socket from its own memory
-    // (`vecOut`). False where the connection runs TLS, the response
-    // streams, the body views the read buffer, the response is of a
-    // `FiberJob` (its task frees its arena and its request copy before the
-    // send), or the allocator has no memory for the sidecar: the body is
-    // copied then.
+    // (`vecOut`). A body that views the read buffer pins it (`vecPin`).
+    // False where the response streams, the body views a ring buffer or the
+    // read buffer of a detached handler, the response is of a `FiberJob`
+    // (its task frees its arena and its request copy before the send), or
+    // the allocator has no memory for the sidecar: the body is copied then.
     stageVec :: (self: *WorkerServer, conn: *Conn, resp: *Response, keep: bool) -> bool {
-        if conn.has(.tls) or conn.has(.fiberOn) or resp.streamed or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
+        if conn.has(.fiberOn) or resp.streamed { return false; }
+        pin := WorkerServer.viewsReadBuf(conn, resp.body);
+        if pin and (conn.has(.ringView) or conn.has(.ringHeld) or conn.inlineFiber != null) { return false; }
         x := self.ensureExt(conn) ?? { return false; };
         date := self.dateNow();
         base := conn.waitingOut();
@@ -5701,8 +5727,41 @@ WorkerServer :: struct {
         conn.put(.closeAfter, !keep);
         conn.off(.streaming);
         x.vecBody = resp.body;
+        x.vecPin = pin;
         conn.on(.vecOut);
         return true;
+    }
+
+    // The request of `conn` ends at `consumed`, and its `vecOut` body views
+    // the read buffer: the send holds the buffer until `vecEnd`, and the
+    // `rest` bytes after the request go to a new read buffer: the count of
+    // bytes it holds. Where the allocator has no memory for it, they go,
+    // and the response is the last one.
+    pinReadBuf :: (self: *WorkerServer, conn: *Conn, consumed: i64, rest: i64) -> i64 {
+        x := conn.ext?!;
+        pinned := conn.readBuf;
+        cap := conn.readCap;
+        x.vecReadBuf = pinned;
+        x.vecReadCap = cap;
+        conn.readBuf = null;
+        conn.readCap = 0;
+        if rest <= 0 { return 0; }
+        if rest <= self.readPoolSize {
+            if self.rentReadBuf(conn) {
+                @memcpy(conn.readBuf, *pinned[consumed], rest);
+                return rest;
+            }
+        } else {
+            nb := self.srv.ownAlloc.allocBytes(cap, @alignOf(PoolBuf)) as [*]u8;
+            if nb != null {
+                @memcpy(nb, *pinned[consumed], rest);
+                conn.readBuf = nb;
+                conn.readCap = cap;
+                return rest;
+            }
+        }
+        conn.on(.closeAfter);
+        0
     }
 
     // True where `s` holds bytes of the read buffer of `conn`, or where a
@@ -5955,9 +6014,9 @@ WorkerServer :: struct {
     writeVec :: (self: *WorkerServer, slot: i64, c: *Conn) -> bool {
         x := c.ext?!;
         while c.outSent < c.outLen or x.vecBody.len > 0 {
-            nq, we := WorkerServer.vecWrite(c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            nq, we := self.vecWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
             if we == .WouldBlock {
-                if !c.has(.writeArmed) {
+                if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
                     awe := false;
                     self.writeOn(slot) catch { awe = true; };
                     if awe {
