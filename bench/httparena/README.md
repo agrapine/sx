@@ -37,15 +37,21 @@ request asks for it. It runs one `io.Evented` of
 
 The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
-its handlers inline. 8080 compresses a response at level 1 when the request
-accepts it (`compressResponses`): `Accept-Encoding` selects `br`, `gzip` or
-`deflate`, and `br` at the same weight as another.
+its handlers inline.
+
+8080 compresses a JSON or text response of 1024 bytes or more when the
+request accepts it (`compressResponses`, `compressLevel = 1` of `http.Config`).
+`Accept-Encoding` selects the coding of the highest weight among `br`, `gzip`
+and `deflate`, and `br` when it has the same weight as another. Level 1 of the
+`std.compress` scale is Brotli quality 1, and gzip and deflate level 1. The
+`json-comp` requests of HttpArena send `Accept-Encoding: gzip, br`, so sx
+answers them with Brotli.
 
 `GET /json/{count}?m=` computes `total = price * quantity * m` for each of
 the first `count` items, and serializes the whole response with
-`json.stringify` on each request. `BenchmarkService` is served by one
-`grpc.Server` with no port, which `registerBenchmarkService` of
-`sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
+`json.stringify` of `std/json` on each request. `BenchmarkService` is served
+by one `grpc.Server` of `std/grpc` with no port, which
+`registerBenchmarkService` of `sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
 of `/benchmark.BenchmarkService/{method}`.
 
 ## Profiles
@@ -156,7 +162,50 @@ for each profile and framework of the run, and writes `results/latest.json`
 and `results/REPORT.md`. `meta.measured_at` in `latest.json` is the UTC time
 of the report in ISO 8601, for example `2026-11-29T07:58:19Z`.
 
+### Ranks
+
+Each summary entry of `latest.json` is one profile and connection count. It
+gives `entries` (the rows), `scorable` (the rows that have a rank), `unranked`
+(the rows that have no rank), the `leader`, and `sx_rank`, which counts only
+the scorable rows.
+
+- `latency-10k`, `latency-1m` and `8gbit` offer a fixed rate. A row ranks by
+  its `score`, the formula of `scripts/latency_score.py` of the pinned
+  HttpArena commit:
+  `100 * min(1, rps / full rate) * (0.50 * cpu + 0.25 * p99 + 0.25 * mean)`.
+  The full rate is 95% of the offered rate: 9,500, 950,000 and 47,500 RPS.
+  `cpu` is the least `cpu_per_req_us` of the table divided by that of the row.
+  `p99` is `1 - log10(p99 / least p99) / 3`, and `mean` is
+  `1 - log10(mean / least mean)`, each clamped to 0..1. `sx_vs_leader` is the
+  score of sx divided by the score of the leader. The tables also show the CPU
+  time per request and the rate held.
+- `json-comp` ranks by the effective RPS, `rps * (min bpr / bpr)^2`. `bpr`,
+  the bytes per response, is the bandwidth of gcannon (`KB/s`, `MB/s` and
+  `GB/s` in powers of 1024) divided by the RPS, and `min bpr` is the least
+  `bpr` of the table. A row with no `bpr` is unranked: its result file gave no
+  bandwidth, or it comes from a `latest.json` that did not record it.
+  `REPORT.md` shows `unranked` in place of its rank, and gives the rank of sx
+  as, for example, `2 of 2 scorable (8 unranked)`. `sx_vs_leader` is the
+  effective RPS of sx divided by that of the leader.
+- The other profiles rank by RPS.
+
+### Provenance
+
+A row from a result file records:
+
+- `measured_at`: the UTC time in ISO 8601 when `benchmark.sh` wrote the file
+  (the modification time of the file).
+- `image_digest`: the image ID of the framework in `--image-digests`, a JSON
+  object of framework names to image IDs.
+- `sx_commit`: on an sx row, the commit of `--sx-commit`.
+- `bandwidth`: the bandwidth text of the file.
+- `runs`: each run of the measurement, with the numbers of a row, when the
+  file has `runs`.
+
+The tables of `REPORT.md` show the date of `measured_at` of each row.
+
 `--base-json <path>` names an earlier `latest.json`. A competitor that has no
-result file gets its row from that file. A row from a result file stays. An sx
+result file gets its row from that file, with the `measured_at`,
+`image_digest` and `runs` of that row. A row from a result file stays. An sx
 row never comes from `--base-json`, because it belongs to an earlier sx
 commit. A profile where sx has no result file shows `not run` for sx.

@@ -7,19 +7,28 @@ from an earlier latest.json."""
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import sys
+import time
 
-# The profiles that offer a fixed request rate. On them every framework that
-# holds the rate has the same RPS, so the rank comes from the CPU time per
-# request (lower is better), as HttpArena's own score does.
-FIXED_RATE = {"latency-10k", "latency-1m", "8gbit"}
+# The profiles that offer a fixed request rate, and the RPS that gets the full
+# rate factor on each (95% of the offered rate). There the rank comes from the
+# score of HttpArena's scripts/latency_score.py:
+#   100 * min(1, rps / full rate) * (W_CPU * cpu + W_P99 * p99 + W_MEAN * mean)
+# where, against the least value of the profile and connection count,
+#   cpu  = least CPU time per request / CPU time per request
+#   p99  = 1 - log10(p99 / least p99) / P99_DECADES, clamped to 0..1
+#   mean = 1 - log10(mean / least mean) / MEAN_DECADES, clamped to 0..1
+FIXED_RATE = {"latency-10k": 9_500.0, "latency-1m": 950_000.0, "8gbit": 47_500.0}
+W_CPU, W_P99, W_MEAN = 0.50, 0.25, 0.25
+P99_DECADES, MEAN_DECADES = 3.0, 1.0
 
 # The profiles that score the size of the responses, as HttpArena's own score
 # does: an entry's effective RPS is rps * (min bpr / bpr)^2, where bpr is its
 # bytes per response and min bpr is the least bpr of the profile and
-# connection count.
+# connection count. An entry with no bpr is unranked.
 COMPRESSED = {"json-comp"}
 
 
@@ -40,7 +49,8 @@ def number(text, units):
 LATENCY = {"ns": 1e-6, "us": 1e-3, "µs": 1e-3, "ms": 1.0, "s": 1000.0, "": 1.0}
 MEMORY = {"B": 1 / 1048576, "KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0, "kB": 1 / 1048.576,
           "MB": 1 / 1.048576, "GB": 1000 / 1.048576, "": 1.0}
-# Bytes per second. HttpArena writes KB/s, MB/s and GB/s in powers of 1024.
+# Bytes per second. gcannon, the load generator of json-comp, writes KB/s, MB/s
+# and GB/s in powers of 1024.
 BANDWIDTH = {"B/s": 1.0, "KB/s": 1024.0, "MB/s": 1024.0 ** 2, "GB/s": 1024.0 ** 3,
              "KiB/s": 1024.0, "MiB/s": 1024.0 ** 2, "GiB/s": 1024.0 ** 3}
 
@@ -49,8 +59,34 @@ def conns_order(conns):
     return int(conns) if conns.isdigit() else 0
 
 
-def load(root, profiles, frameworks):
-    """{profile: {conns: {framework: row}}} of each result file that exists."""
+def utc(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def metrics(profile, raw):
+    """The numbers of a result of benchmark.sh, or of one of its runs."""
+    m = {
+        "rps": raw.get("rps", 0),
+        "cpu_percent": number(raw.get("cpu"), {"%": 1.0}),
+        "p99_ms": number(raw.get("p99_latency"), LATENCY),
+        "avg_ms": number(raw.get("avg_latency"), LATENCY),
+        "rss_mib": number(raw.get("memory"), MEMORY),
+        "status_2xx": raw.get("status_2xx", 0),
+        "status_4xx": raw.get("status_4xx", 0),
+        "status_5xx": raw.get("status_5xx", 0),
+        "cpu_per_req_us": raw.get("cpu_per_req_us"),
+        "rate_ratio": raw.get("rate_ratio"),
+        "bandwidth": raw.get("bandwidth"),
+    }
+    if profile in COMPRESSED:
+        bandwidth = number(raw.get("bandwidth"), BANDWIDTH)
+        m["bpr"] = bandwidth / m["rps"] if bandwidth and m["rps"] else None
+    return m
+
+
+def load(root, profiles, frameworks, sx_commit, digests):
+    """{profile: {conns: {framework: row}}} of each result file that exists.
+    The measured_at of a row is the time that benchmark.sh wrote its file."""
     out = {}
     for profile in profiles:
         pdir = os.path.join(root, "results", profile)
@@ -66,22 +102,14 @@ def load(root, profiles, frameworks):
                 except (OSError, ValueError) as e:
                     print(f"report: cannot read {path}: {e}", file=sys.stderr)
                     continue
-                row = {
-                    "rps": raw.get("rps", 0),
-                    "cpu_percent": number(raw.get("cpu"), {"%": 1.0}),
-                    "p99_ms": number(raw.get("p99_latency"), LATENCY),
-                    "avg_ms": number(raw.get("avg_latency"), LATENCY),
-                    "rss_mib": number(raw.get("memory"), MEMORY),
-                    "status_2xx": raw.get("status_2xx", 0),
-                    "status_4xx": raw.get("status_4xx", 0),
-                    "status_5xx": raw.get("status_5xx", 0),
-                    "cpu_per_req_us": raw.get("cpu_per_req_us"),
-                    "rate_ratio": raw.get("rate_ratio"),
-                    "language": raw.get("language", ""),
-                }
-                if profile in COMPRESSED:
-                    bandwidth = number(raw.get("bandwidth"), BANDWIDTH)
-                    row["bpr"] = bandwidth / row["rps"] if bandwidth and row["rps"] else None
+                row = metrics(profile, raw)
+                row["language"] = raw.get("language", "")
+                row["measured_at"] = utc(os.path.getmtime(path))
+                row["image_digest"] = digests.get(fw)
+                if fw == "sx":
+                    row["sx_commit"] = sx_commit
+                if "runs" in raw:
+                    row["runs"] = [dict(metrics(profile, run), run=run.get("run")) for run in raw["runs"]]
                 out.setdefault(profile, {}).setdefault(conns, {})[fw] = row
     return out
 
@@ -105,25 +133,52 @@ def score_compressed(rows):
     least = min((r["bpr"] for r in rows.values() if r.get("bpr")), default=None)
     for r in rows.values():
         bpr = r.get("bpr")
-        r["effective_rps"] = r["rps"] * (least / bpr) ** 2 if bpr and least else None
+        r["effective_rps"] = r["rps"] * (least / bpr) ** 2 if bpr else None
+
+
+def clamp(v):
+    return min(1.0, max(0.0, v))
+
+
+def linear(value, best):
+    return clamp(best / value) if value and best else 0.0
+
+
+def decades(value, best, span):
+    return clamp(1.0 - math.log10(max(value, best) / best) / span) if value and best else 0.0
+
+
+def score_fixed_rate(profile, rows):
+    """Sets the score of each row of `rows`, against the least values of
+    `rows`."""
+    def least(key):
+        return min((r[key] for r in rows.values() if r.get(key)), default=None)
+    cpu, p99, mean = least("cpu_per_req_us"), least("p99_ms"), least("avg_ms")
+    for r in rows.values():
+        quality = (W_CPU * linear(r.get("cpu_per_req_us"), cpu)
+                   + W_P99 * decades(r.get("p99_ms"), p99, P99_DECADES)
+                   + W_MEAN * decades(r.get("avg_ms"), mean, MEAN_DECADES))
+        r["score"] = 100.0 * clamp((r["rps"] or 0) / FIXED_RATE[profile]) * quality
+
+
+def value(profile, row):
+    """The number that `row` ranks on (more is better), or None when the row
+    has none."""
+    if profile in COMPRESSED:
+        return row["effective_rps"]
+    if profile in FIXED_RATE:
+        return row["score"]
+    return row["rps"]
 
 
 def ranked(profile, rows):
-    """The frameworks of `rows`, best first."""
-    if profile in COMPRESSED:
-        def key(fw):
-            eff = rows[fw].get("effective_rps")
-            return (0 if eff is not None else 1, -(eff or 0), -rows[fw]["rps"])
-    elif profile in FIXED_RATE:
-        def key(fw):
-            r = rows[fw]
-            cost = r["cpu_per_req_us"]
-            held = (r["rate_ratio"] or 0) >= 0.95
-            return (0 if held else 1, cost if cost is not None else float("inf"), -r["rps"])
-    else:
-        def key(fw):
-            return (-rows[fw]["rps"],)
-    return sorted(rows, key=key)
+    """The frameworks of `rows` that have a rank, best first, and the
+    frameworks that have none, by RPS."""
+    order = sorted((fw for fw in rows if value(profile, rows[fw]) is not None),
+                   key=lambda fw: -value(profile, rows[fw]))
+    unranked = sorted((fw for fw in rows if value(profile, rows[fw]) is None),
+                      key=lambda fw: -rows[fw]["rps"])
+    return order, unranked
 
 
 def fmt(v, digits=0, suffix=""):
@@ -140,8 +195,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--profiles", required=True)
     ap.add_argument("--frameworks", required=True)
+    ap.add_argument("--sx-commit", required=True)
     ap.add_argument("--httparena-sha", default="")
-    ap.add_argument("--sx-commit", default="")
     ap.add_argument("--host", default="")
     ap.add_argument("--server-cpus", default="")
     ap.add_argument("--loadgen-cpus", default="")
@@ -150,21 +205,29 @@ def main():
     ap.add_argument("--duration", default="")
     ap.add_argument("--base-json", help="a latest.json that gives each competitor row "
                     "that has no result file under --httparena")
+    ap.add_argument("--image-digests", help="a JSON object that gives the image digest "
+                    "of each framework that has a result file")
     a = ap.parse_args()
 
     profiles = [p for p in a.profiles.split(",") if p]
     frameworks = a.frameworks.split()
-    data = load(a.httparena, profiles, frameworks)
+    digests = {}
+    if a.image_digests:
+        with open(a.image_digests) as f:
+            digests = json.load(f)
+    data = load(a.httparena, profiles, frameworks, a.sx_commit, digests)
     if a.base_json:
         with open(a.base_json) as f:
             merge_base(data, json.load(f)["profiles"], profiles, frameworks)
-    for profile in COMPRESSED:
-        for rows in data.get(profile, {}).values():
-            score_compressed(rows)
+    for profile, by_conns in data.items():
+        for rows in by_conns.values():
+            if profile in COMPRESSED:
+                score_compressed(rows)
+            elif profile in FIXED_RATE:
+                score_fixed_rate(profile, rows)
 
-    measured_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {
-        "measured_at": measured_at,
+        "measured_at": utc(time.time()),
         "host": a.host, "httparena_sha": a.httparena_sha, "sx_commit": a.sx_commit,
         "server_cpus": a.server_cpus, "loadgen_cpus": a.loadgen_cpus, "threads": a.threads,
         "runs": a.runs, "duration": a.duration, "frameworks": frameworks, "profiles": profiles,
@@ -172,21 +235,18 @@ def main():
     summary = []
     for profile in profiles:
         for conns, rows in data.get(profile, {}).items():
-            order = ranked(profile, rows)
-            entry = {"profile": profile, "connections": int(conns), "entries": len(order),
-                     "leader": order[0], "leader_rps": rows[order[0]]["rps"]}
+            order, unranked = ranked(profile, rows)
+            entry = {"profile": profile, "connections": int(conns), "entries": len(rows),
+                     "scorable": len(order), "unranked": len(unranked)}
+            if order:
+                entry["leader"] = order[0]
+                entry["leader_rps"] = rows[order[0]]["rps"]
             if "sx" in rows:
-                entry["sx_rank"] = order.index("sx") + 1
                 entry["sx_rps"] = rows["sx"]["rps"]
-                lead, own = rows[order[0]], rows["sx"]
-                if profile in FIXED_RATE:
-                    cost, lead_cost = own["cpu_per_req_us"], lead["cpu_per_req_us"]
-                    entry["sx_vs_leader"] = (lead_cost / cost) if cost and lead_cost else None
-                elif profile in COMPRESSED:
-                    eff, lead_eff = own["effective_rps"], lead["effective_rps"]
-                    entry["sx_vs_leader"] = (eff / lead_eff) if eff is not None and lead_eff else None
-                else:
-                    entry["sx_vs_leader"] = (own["rps"] / lead["rps"]) if lead["rps"] else None
+            if "sx" in order:
+                entry["sx_rank"] = order.index("sx") + 1
+                lead = value(profile, rows[order[0]])
+                entry["sx_vs_leader"] = value(profile, rows["sx"]) / lead if lead else None
             summary.append(entry)
 
     os.makedirs(a.out, exist_ok=True)
@@ -201,23 +261,34 @@ def main():
                  "bench/httparena/README.md says how the run is made.")
     lines.append("")
     lines.append("On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rate. "
-                 "There the rank comes from the CPU time per request of the entries that held 95% of the rate, "
-                 "and `sx / leader` is the CPU time per request of the leader divided by that of sx. "
+                 "There the rank comes from the score of HttpArena's `scripts/latency_score.py`: "
+                 "`100 * min(1, rps / (95% of the rate)) * (0.50 * CPU + 0.25 * p99 + 0.25 * mean)`. "
+                 "CPU is the least CPU time per request of the table divided by that of the entry. "
+                 "p99 falls from 1 to 0 over 3 decades above the least p99 of the table, "
+                 "and mean over 1 decade above the least mean latency. "
+                 "`sx / leader` is the score of sx divided by that of the leader. "
                  "On `json-comp` the rank comes from the effective RPS, `rps * (min B/resp / B/resp)^2`, "
                  "where B/resp is the bytes per response, and `sx / leader` is the effective RPS of sx "
-                 "divided by that of the leader. "
-                 "On the other profiles `sx / leader` is the RPS of sx divided by that of the leader.")
+                 "divided by that of the leader. An entry with no B/resp is unranked, and the rank of sx "
+                 "counts only the scorable entries. "
+                 "On the other profiles `sx / leader` is the RPS of sx divided by that of the leader. "
+                 "Measured is the UTC date of the measurement of a row.")
     lines.append("")
     lines.append("## Summary")
     lines.append("")
     lines.append("| Profile | Conns | sx RPS | sx rank | Leader | Leader RPS | sx / leader |")
     lines.append("|---|---:|---:|---:|---|---:|---:|")
     for e in summary:
+        leader = f"{e['leader']} | {fmt(e['leader_rps'])}" if "leader" in e else "- | -"
         if "sx_rank" in e:
-            lines.append(f"| {e['profile']} | {e['connections']} | {fmt(e['sx_rps'])} | {e['sx_rank']} of {e['entries']} | "
-                         f"{e['leader']} | {fmt(e['leader_rps'])} | {fmt(e['sx_vs_leader'], 2) if e['sx_vs_leader'] is not None else '-'} |")
+            of = (f"{e['scorable']} scorable ({e['unranked']} unranked)" if e["unranked"]
+                  else f"{e['entries']}")
+            lines.append(f"| {e['profile']} | {e['connections']} | {fmt(e['sx_rps'])} | {e['sx_rank']} of {of} | "
+                         f"{leader} | {fmt(e['sx_vs_leader'], 2)} |")
+        elif "sx_rps" in e:
+            lines.append(f"| {e['profile']} | {e['connections']} | {fmt(e['sx_rps'])} | unranked | {leader} | - |")
         else:
-            lines.append(f"| {e['profile']} | {e['connections']} | not run | - | {e['leader']} | {fmt(e['leader_rps'])} | - |")
+            lines.append(f"| {e['profile']} | {e['connections']} | not run | - | {leader} | - |")
     missing = [p for p in profiles if p not in data]
     if missing:
         lines.append("")
@@ -232,23 +303,30 @@ def main():
             head = "| # | Framework | RPS | CPU% | p99 | RSS | 2xx |"
             rule = "|---:|---|---:|---:|---:|---:|---:|"
             if fixed:
-                head += " CPU µs/req | Rate held |"
-                rule += "---:|---:|"
+                head += " Mean | CPU µs/req | Rate held | Score |"
+                rule += "---:|---:|---:|---:|"
             if compressed:
                 head += " B/resp | Effective RPS |"
                 rule += "---:|---:|"
+            head += " Measured |"
+            rule += "---|"
             lines.append(head)
             lines.append(rule)
-            for i, fw in enumerate(ranked(profile, rows), 1):
+            order, unranked = ranked(profile, rows)
+            places = [(str(i), fw) for i, fw in enumerate(order, 1)] + [("unranked", fw) for fw in unranked]
+            for place, fw in places:
                 r = rows[fw]
                 name = f"**{fw}**" if fw == "sx" else fw
-                row = (f"| {i} | {name} | {fmt(r['rps'])} | {fmt(r['cpu_percent'], 1, '%')} | "
-                       f"{fmt(r['p99_ms'], 2, ' ms')} | {fmt(r['rss_mib'], 1, ' MiB')} | {fmt(r['status_2xx'])} |")
+                row = (f"| {place} | {name} | {fmt(r['rps'])} | {fmt(r['cpu_percent'], 1, '%')} | "
+                       f"{fmt(r['p99_ms'], 3 if fixed else 2, ' ms')} | {fmt(r['rss_mib'], 1, ' MiB')} | {fmt(r['status_2xx'])} |")
                 if fixed:
                     ratio = r["rate_ratio"]
-                    row += f" {fmt(r['cpu_per_req_us'], 3)} | {fmt(ratio * 100 if ratio is not None else None, 1, '%')} |"
+                    row += (f" {fmt(r['avg_ms'], 3, ' ms')} | {fmt(r['cpu_per_req_us'], 3)} | "
+                            f"{fmt(ratio * 100 if ratio is not None else None, 1, '%')} | {fmt(r['score'], 1)} |")
                 if compressed:
-                    row += f" {fmt(r.get('bpr'))} | {fmt(r.get('effective_rps'))} |"
+                    row += f" {fmt(r.get('bpr'))} | {fmt(r['effective_rps'])} |"
+                measured = r.get("measured_at")
+                row += f" {measured[:10] if measured else '-'} |"
                 lines.append(row)
     with open(os.path.join(a.out, "REPORT.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
