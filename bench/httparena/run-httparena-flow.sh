@@ -4,6 +4,7 @@
 # each mode does and which profiles sx subscribes to.
 #
 #   MODE=full|sx-only|validate-only|images-only  bash bench/httparena/run-httparena-flow.sh
+#   MODE=full KEEP_RESULTS=1 [SKIP_SX=1] COMPETITORS=...  for one batch of a full run
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -31,8 +32,15 @@ NOFILE="${NOFILE:-$((NR_OPEN < 2097152 ? NR_OPEN : 2097152))}"
 REBUILD_IMAGES="${REBUILD_IMAGES:-0}"
 PUSH_RESULTS="${PUSH_RESULTS:-0}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
-COMPETITORS="${COMPETITORS:-proa cinatra dusty-tuned genhttp-ioxide fulmine ntex actix cnetmod okena morojs}"
+DEFAULT_COMPETITORS="proa cinatra dusty-tuned genhttp-ioxide fulmine ntex actix cnetmod okena morojs"
+COMPETITORS="${COMPETITORS:-$DEFAULT_COMPETITORS}"
 COMPETITORS="${COMPETITORS//,/ }"
+# The competitors of the report of a full run with KEEP_RESULTS=1, the
+# competitors of the earlier batches included.
+REPORT_COMPETITORS="${REPORT_COMPETITORS:-$DEFAULT_COMPETITORS}"
+REPORT_COMPETITORS="${REPORT_COMPETITORS//,/ }"
+KEEP_RESULTS="${KEEP_RESULTS:-0}"
+SKIP_SX="${SKIP_SX:-0}"
 CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
 # PROFILES is the name of an array in HttpArena's profiles.sh. The HttpArena
 # scripts run in the toolbox with only the variables that `arena` passes, so
@@ -53,6 +61,8 @@ PROGRESS_EVERY="${PROGRESS_EVERY:-60}"
 # The image ID of httparena-<framework> when benchmark.sh measured it, for each
 # framework that has result files in $HTTPARENA_DIR/results.
 IMAGE_DIGESTS="$(dirname "$HTTPARENA_DIR")/image-digests.json"
+# The sx commit of the sx result files in $HTTPARENA_DIR/results.
+SX_COMMIT_FILE="$(dirname "$HTTPARENA_DIR")/sx-commit"
 
 log() { echo "[httparena $(date +%T)] $*"; }
 
@@ -71,6 +81,21 @@ case "$MODE" in
     full|sx-only|validate-only|images-only) ;;
     *) echo "MODE must be full, sx-only, validate-only or images-only, not '$MODE'" >&2; exit 2 ;;
 esac
+for flag in KEEP_RESULTS SKIP_SX; do
+    case "${!flag}" in
+        0|1) ;;
+        *) echo "$flag must be 0 or 1, not '${!flag}'" >&2; exit 2 ;;
+    esac
+done
+if [ "$SKIP_SX" = 1 ]; then
+    if [ "$MODE" != full ] || [ "$KEEP_RESULTS" != 1 ]; then
+        echo "SKIP_SX=1 needs MODE=full and KEEP_RESULTS=1" >&2; exit 2
+    fi
+    if [ ! -f "$SX_COMMIT_FILE" ]; then
+        echo "SKIP_SX=1 needs $SX_COMMIT_FILE, which a run that measures sx writes" >&2; exit 2
+    fi
+    SX_COMMIT=$(cat "$SX_COMMIT_FILE")
+fi
 
 fetch_httparena() {
     mkdir -p "$(dirname "$HTTPARENA_DIR")"
@@ -355,14 +380,16 @@ os.replace(path + ".tmp", path)
 PY
 }
 
-# Removes the sx result of each profile of the run before benchmark.sh sx: a
-# profile that sx fails or skips then has no sx result, and no older sx result
-# gets the sx commit of this run.
-clear_sx_results() {
-    local profile profiles
+# Removes the result of each framework for each profile of the run before
+# benchmark.sh measures it: a profile that the framework fails or skips then
+# has no result of it, and no older result gets the provenance of this run.
+clear_results() { # framework...
+    local fw profile profiles
     IFS=',' read -ra profiles <<< "$RUN_PROFILES"
-    for profile in "${profiles[@]}"; do
-        rm -f "$HTTPARENA_DIR/results/$profile"/*/sx.json
+    for fw in "$@"; do
+        for profile in "${profiles[@]}"; do
+            rm -f "$HTTPARENA_DIR/results/$profile"/*/"$fw.json"
+        done
     done
 }
 
@@ -378,8 +405,14 @@ bench_one() { # framework
 }
 
 report() {
-    local frameworks="sx" base=() digests=()
-    if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
+    local frameworks base=() digests=()
+    if [ "$MODE" = full ] && [ "$KEEP_RESULTS" = 1 ]; then
+        frameworks="sx $REPORT_COMPETITORS"
+    elif [ "$MODE" = full ]; then
+        frameworks="sx ${BUILT_COMPETITORS[*]}"
+    else
+        frameworks="sx $COMPETITORS"
+    fi
     if [ "$MODE" = sx-only ] && [ -f "$HERE/results/latest.json" ]; then
         base=(--base-json "$HERE/results/latest.json")
     fi
@@ -452,6 +485,9 @@ trigger_site_publish() {
 LOG_DIR="${LOG_DIR:-$HTTPARENA_DIR/../logs/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$LOG_DIR"
 log "mode $MODE, server CPUs $SERVER_CPUS, load generator CPUs $LOADGEN_CPUS, $THREADS threads, $RUNS runs of $DURATION, logs in $LOG_DIR"
+if [ "$MODE" = full ] && [ "$KEEP_RESULTS" = 1 ]; then
+    log "KEEP_RESULTS=1, SKIP_SX=$SKIP_SX: the run measures only $([ "$SKIP_SX" = 1 ] || echo "sx ")$COMPETITORS, and keeps the other results"
+fi
 
 trap cleanup EXIT
 trap 'log "stopping on SIGINT"; exit 130' INT
@@ -463,14 +499,23 @@ build_loadgen_images
 if [ "$MODE" = full ] || [ "$MODE" = images-only ]; then build_competitor_images; fi
 if [ "$MODE" = images-only ]; then log "images ready"; exit 0; fi
 
-build_sx
+if [ "$SKIP_SX" = 0 ]; then build_sx; fi
 start_toolbox
-validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
+if [ "$SKIP_SX" = 0 ]; then
+    validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
+fi
 if [ "$MODE" = validate-only ]; then exit 0; fi
 
-if [ "$MODE" = full ]; then rm -rf "$HTTPARENA_DIR/results" "$IMAGE_DIGESTS"; fi
-clear_sx_results
-bench_one sx
+if [ "$MODE" = full ] && [ "$KEEP_RESULTS" = 1 ]; then
+    clear_results $COMPETITORS
+elif [ "$MODE" = full ]; then
+    rm -rf "$HTTPARENA_DIR/results" "$IMAGE_DIGESTS"
+fi
+if [ "$SKIP_SX" = 0 ]; then
+    clear_results sx
+    printf '%s\n' "$SX_COMMIT" > "$SX_COMMIT_FILE"
+    bench_one sx
+fi
 if [ "$MODE" = full ]; then
     for fw in "${BUILT_COMPETITORS[@]}"; do bench_one "$fw"; done
 fi
