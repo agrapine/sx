@@ -191,6 +191,20 @@ pub fn main(init: std.process.Init) !void {
             enable_cache = true;
         } else if (std.mem.eql(u8, arg, "--emit-obj")) {
             target_config.emit_obj = true;
+        } else if (std.mem.eql(u8, arg, "--linker-script")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --linker-script requires a path\n", .{});
+                std.process.exit(1);
+            }
+            target_config.linker_script = args[i];
+        } else if (std.mem.eql(u8, arg, "--entry")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --entry requires a symbol\n", .{});
+                std.process.exit(1);
+            }
+            target_config.entry = args[i];
         } else if (codegenFlag(&target_config, allocator, args, &i) catch std.process.exit(1)) {} else if (std.mem.startsWith(u8, arg, "-L")) {
             if (arg.len > 2) {
                 try lib_paths.append(allocator, arg[2..]);
@@ -541,7 +555,9 @@ fn printUsage() void {
         \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
         \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
         \\  --no-builtins       Take no call as a call of a C library function LLVM knows
-        \\  --linker <cmd>      Linker command (default: cc)
+        \\  --linker-script <path>  Linker script of a .none or .sox link
+        \\  --entry <symbol>    Entry symbol of a .none, .sox or Windows link
+        \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox)
         \\  --sysroot <path>    Sysroot for cross-compilation
         \\  --lflags <flag>      Extra linker flag (repeatable, e.g. --lflags -sUSE_SDL=2)
         \\  --bundle <Name.app> Wrap the binary in an iOS/macOS .app bundle (after linking)
@@ -883,6 +899,15 @@ pub fn emitAndLinkCompilation(
     if (comp.getBuildWasmShell()) |shell| {
         merged_config.wasm_shell_path = shell;
     }
+
+    // `--linker-script` and `--entry` fill the `@BuildOptions` fields that
+    // `@run` left null, and the link takes the fields.
+    if (comp.ir_module) |mod| {
+        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "linkerScript", target_config.linker_script);
+        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "entry", target_config.entry);
+    }
+    merged_config.linker_script = comp.getBuildOptionalString("linkerScript");
+    merged_config.entry = comp.getBuildOptionalString("entry");
 
     // Ensure output directory exists
     if (std.mem.lastIndexOfScalar(u8, final_output, '/')) |sep| {

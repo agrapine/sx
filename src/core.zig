@@ -229,6 +229,12 @@ pub const Compilation = struct {
         return if (p.len == 0) null else p;
     }
 
+    /// The `?string` field `name` of `@BuildOptions`; null when unset or null.
+    pub fn getBuildOptionalString(self: *Compilation, name: []const u8) ?[]const u8 {
+        const mod = self.ir_module orelse return null;
+        return mod.build_config.getOptionalString(&mod.types, name);
+    }
+
     /// `@BuildOptions.wasmShell` when `@run` set it.
     pub fn getBuildWasmShell(self: *Compilation) ?[]const u8 {
         const mod = self.ir_module orelse return null;

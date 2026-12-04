@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("core.zig");
+const target = @import("target.zig");
 const corpus_paths = @import("corpus_paths");
 
 var g_threaded: ?std.Io.Threaded = null;
@@ -102,4 +103,46 @@ test "a naked function takes no default context, and a C-convention function tak
     ;
     try std.testing.expectEqual(@as(usize, 0), try globalAddrCount(arena.allocator(), source, "entry"));
     try std.testing.expectEqual(@as(usize, 1), try globalAddrCount(arena.allocator(), source, "c_entry"));
+}
+
+test "a .none link gives a static ELF executable that starts at the entry the linker script places" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "kernel.ld", .data = "SECTIONS {\n  . = 0x40080000;\n  .text : { *(.text*) }\n}\n" });
+
+    const source = "_start :: () abi(.naked) export \"_start\" {\n    asm volatile { \"b .\" };\n}\n";
+    const tc: core.TargetConfig = .{
+        .triple = "aarch64-unknown-none-elf",
+        .is_aot = true,
+        .reloc_model = .static,
+        .code_model = .small,
+        .linker_script = try std.fs.path.join(a, &.{ dir, "kernel.ld" }),
+        .entry = "_start",
+    };
+    var comp = core.Compilation.init(a, io, "kernel.sx", source, tc, &.{corpus_paths.library_dir});
+    defer comp.deinit();
+    try comp.parse();
+    try comp.resolveImports();
+    try comp.generateCode();
+    const object = try std.fs.path.joinZ(a, &.{ dir, "kernel.o" });
+    try comp.ir_emitter.?.emitObject(object.ptr);
+    const elf = try std.fs.path.join(a, &.{ dir, "kernel.elf" });
+    try target.link(a, io, object, &.{}, elf, &.{}, &.{}, tc, false, dir);
+
+    const bytes = try tmp.dir.readFileAlloc(io, "kernel.elf", a, .limited(1 << 20));
+    const header = std.mem.bytesToValue(std.elf.Elf64.Ehdr, bytes[0..@sizeOf(std.elf.Elf64.Ehdr)]);
+    try std.testing.expectEqual(std.elf.ET.EXEC, header.type);
+    try std.testing.expectEqual(std.elf.EM.AARCH64, header.machine);
+    try std.testing.expectEqual(@as(u64, 0x40080000), header.entry);
+    for (0..header.phnum) |idx| {
+        const at = header.phoff + idx * header.phentsize;
+        const phdr = std.mem.bytesToValue(std.elf.Elf64.Phdr, bytes[at..][0..@sizeOf(std.elf.Elf64.Phdr)]);
+        try std.testing.expect(phdr.type != .INTERP and phdr.type != .DYNAMIC);
+    }
 }

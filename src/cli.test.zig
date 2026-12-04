@@ -222,3 +222,28 @@ test "--code-model kernel on an AArch64 target is an error" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
     try std.testing.expectEqualStrings("error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'\n", r.stderr);
 }
+
+test "a linker script on a hosted target is an error at the link, from the flag and from @BuildOptions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "flag.sx", .data = "main :: () { }\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "options.sx",
+        .data = "@import \"modules/build.sx\";\n\nconfigure :: () {\n    opts := @buildOptions();\n    opts.linkerScript = \"kernel.ld\";\n}\n@run configure();\n\nmain :: () { }\n",
+    });
+    const refusal = "error: --linker-script applies to a .none or .sox target alone\n";
+    for ([_][]const []const u8{
+        &.{ corpus_paths.sx_exe, "build", "flag.sx", "--linker-script", "kernel.ld" },
+        &.{ corpus_paths.sx_exe, "build", "options.sx" },
+    }) |argv| {
+        const r = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = dir } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+        try std.testing.expect(std.mem.startsWith(u8, r.stderr, refusal));
+    }
+}

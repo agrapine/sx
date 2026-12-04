@@ -262,6 +262,28 @@ test "resolveCpu: the --features list follows the features of a native CPU" {
     try std.testing.expect(std.mem.endsWith(u8, std.mem.span(native.getFeatures()), "-crc"));
 }
 
+test "bareMetalLinkArgv: a static ELF with no C library, 4 KiB pages, the linker script and the entry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = std.ArrayList([]const u8).empty;
+    const tc: TargetConfig = .{
+        .triple = "aarch64-unknown-none-elf",
+        .linker_script = "kernel.ld",
+        .entry = "_start",
+        .lib_paths = &.{"lib"},
+        .extra_link_flags = &.{"--gc-sections -Map=kernel.map"},
+    };
+    try target.bareMetalLinkArgv(&argv, a, &.{ "zig", "ld.lld" }, "main.o", &.{"boot.o"}, "kernel.elf", &.{"k"}, tc);
+    const want = [_][]const u8{
+        "zig", "ld.lld",     "-static", "--nostdlib", "-z",            "max-page-size=4096",
+        "-T",  "kernel.ld",  "-e",      "_start",     "main.o",        "boot.o",
+        "-o",  "kernel.elf", "-Llib",   "-lk",        "--gc-sections", "-Map=kernel.map",
+    };
+    try std.testing.expectEqual(want.len, argv.items.len);
+    for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
 test "cCodegenFlags: C sources take the relocation model, the code model, --no-builtins and the red zone of the sx code" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

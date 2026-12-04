@@ -6965,6 +6965,9 @@ a warnings-only build still exits 0.
 | `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
 | `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
+| `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
+| `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `link.exe` or `lld-link` on Windows. On another link it is an error |
+| `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target) |
 
 ### Target Shorthands
 
@@ -6989,6 +6992,11 @@ LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
 `@cpu.has` of a feature that the baseline CPU does not have is `false`. Each
 function of an x86-64 `.none` kernel has `noredzone`, and its `@import c`
 sources compile with `-mno-red-zone`.
+
+The link of a `.none` or `.sox` target is
+`ld.lld -static --nostdlib -z max-page-size=4096`, then `-T <linkerScript>` and
+`-e <entry>` when they are set, the objects, the `-L` paths, the libraries and
+the `--lflags`. The output is a static ELF executable with no C library.
 
 ---
 
@@ -7052,6 +7060,7 @@ binary because no runtime root reaches it.
 | `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
+| `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox` or Windows link; `null` leaves them to the linker |
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
