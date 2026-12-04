@@ -47,6 +47,12 @@ SAK_URL="${SAK_URL:-https://sak.swipelab.com}"
 SITE_PUBLISH_TASK_ID="${SITE_PUBLISH_TASK_ID:-}"
 SITE_PUBLISH_FLOW_ID="${SITE_PUBLISH_FLOW_ID:-}"
 SAK_TRACKER_TOKEN="${SAK_TRACKER_TOKEN:-}"
+# The seconds between two progress lines of a step that writes its output to a
+# log file.
+PROGRESS_EVERY="${PROGRESS_EVERY:-60}"
+# The image ID of httparena-<framework> when benchmark.sh measured it, for each
+# framework that has result files in $HTTPARENA_DIR/results.
+IMAGE_DIGESTS="$(dirname "$HTTPARENA_DIR")/image-digests.json"
 
 log() { echo "[httparena $(date +%T)] $*"; }
 
@@ -89,6 +95,7 @@ fetch_httparena() {
 #   - every container joins the network namespace of the toolbox instead of
 #     the host's, and validate.sh publishes no port;
 #   - benchmark.sh starts Postgres only when a profile of the run needs it;
+#   - a result file of benchmark.sh holds each valid run in "runs";
 #   - an image that exists is not built again unless REBUILD_IMAGES=1.
 patch_httparena() {
     local s="$HTTPARENA_DIR/scripts"
@@ -117,6 +124,32 @@ if old not in text:
     sys.exit("benchmark.sh: the Postgres start is not where the edit expects it")
 open(path, "w").write(text.replace(old, new, 1))
 PY
+    python3 - "$s/benchmark.sh" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+edits = [
+    ('    BEST_M=()\n    local run\n',
+     '    BEST_M=()\n    RUN_ROWS=()\n    local run\n'),
+    ('        local rps_int=${m[rps]:-0}\n', r"""        local rps_int=${m[rps]:-0}
+        local run_cpr=null
+        if [ -n "${CPU_ACCT_USEC:-}" ] && [ "${m[status_2xx]:-0}" -gt 0 ] 2>/dev/null; then
+            run_cpr=$(awk -v c="$CPU_ACCT_USEC" -v r="${m[status_2xx]}" 'BEGIN{printf "%.4f", c/r}')
+        fi
+        RUN_ROWS+=("$(printf '{"run": %s, "rps": %s, "avg_latency": "%s", "p99_latency": "%s", "cpu": "%s", "memory": "%s", "bandwidth": "%s", "status_2xx": %s, "status_4xx": %s, "status_5xx": %s, "cpu_usec": %s, "cpu_per_req_us": %s, "rate_ratio": %s}' \
+            "$run" "$rps_int" "${m[avg_lat]:-}" "${m[p99_lat]:-}" "$STATS_AVG_CPU" "$STATS_PEAK_MEM" "${m[bandwidth]:-0}" \
+            "${m[status_2xx]:-0}" "${m[status_4xx]:-0}" "${m[status_5xx]:-0}" "${CPU_ACCT_USEC:-null}" "$run_cpr" "${m[rate_ratio]:-null}")")
+"""),
+    ('  "status_5xx": ${BEST_M[status_5xx]:-0}${tpl_extra}${eff_extra}${cpu_extra}\n}\n',
+     '  "status_5xx": ${BEST_M[status_5xx]:-0}${tpl_extra}${eff_extra}${cpu_extra},\n'
+     '  "runs": [$(IFS=,; printf \'%s\' "${RUN_ROWS[*]}")]\n}\n'),
+]
+for old, new in edits:
+    if text.count(old) != 1:
+        sys.exit("benchmark.sh: %r is not where the edit expects it" % old.strip().splitlines()[0])
+    text = text.replace(old, new)
+open(path, "w").write(text)
+PY
     python3 - "$s/lib/framework.sh" <<'PY'
 import sys
 path = sys.argv[1]
@@ -134,12 +167,45 @@ open(path, "w").write(text.replace(old, new, 1))
 PY
 }
 
+# Where a step is, from its log: the profile, connection count and run of a
+# benchmark.sh log, or the last line of another log.
+progress() { # log-file
+    awk '
+        /^=== .* \(tool=[^)]*\) ===$/ { at = $0; sub(/^=== /, "", at); sub(/ \(tool=[^)]*\) ===$/, "", at); run = "" }
+        /^\[run [0-9]+\/[0-9]+\]$/ { run = substr($2, 1, length($2) - 1) }
+        /^\[info\] saved results\// { saved++ }
+        NF { last = substr($0, 1, 120) }
+        END {
+            if (at != "") printf "%s%s, %d results saved", at, (run != "" ? ", run " run : ""), saved
+            else printf "%s", last
+        }' "$1"
+}
+
+# Runs a command with its output in a log file. While the command runs, the
+# script logs where it is each PROGRESS_EVERY seconds, so that a long step is
+# never silent.
+run_logged() { # log-file label command...
+    local out=$1 label=$2 pid waited=0 status=0
+    shift 2
+    "$@" > "$out" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ $((waited % PROGRESS_EVERY)) -eq 0 ]; then
+            log "$label: $(progress "$out"), ${waited}s"
+        fi
+    done
+    wait "$pid" || status=$?
+    return "$status"
+}
+
 have_image() { [ "$REBUILD_IMAGES" != 1 ] && docker image inspect "$1" >/dev/null 2>&1; }
 
 build_image() { # image dockerfile context
     if have_image "$1"; then log "image $1: cached"; return 0; fi
     log "image $1: building"
-    if docker build -t "$1" -f "$2" "$3" > "$LOG_DIR/build-${1//[:\/]/_}.log" 2>&1; then
+    if run_logged "$LOG_DIR/build-${1//[:\/]/_}.log" "image $1" docker build -t "$1" -f "$2" "$3"; then
         log "image $1: built"
     else
         log "image $1: BUILD FAILED, last lines of $LOG_DIR/build-${1//[:\/]/_}.log:"
@@ -157,12 +223,17 @@ build_loadgen_images() {
     build_image "$TOOLBOX_IMAGE" "$HERE/toolbox.Dockerfile" "$HERE"
 }
 
+framework_build_script() { # framework
+    cd "$HTTPARENA_DIR" && "frameworks/$1/build.sh"
+}
+
 BUILT_COMPETITORS=()
 build_competitor_images() {
     local fw
     for fw in $COMPETITORS; do
         if [ -x "$HTTPARENA_DIR/frameworks/$fw/build.sh" ]; then
-            if have_image "httparena-$fw" || (cd "$HTTPARENA_DIR" && "frameworks/$fw/build.sh" > "$LOG_DIR/build-httparena-$fw.log" 2>&1); then
+            if have_image "httparena-$fw" \
+                || run_logged "$LOG_DIR/build-httparena-$fw.log" "image httparena-$fw" framework_build_script "$fw"; then
                 BUILT_COMPETITORS+=("$fw")
             else
                 log "image httparena-$fw: BUILD FAILED (frameworks/$fw/build.sh), skipping $fw"
@@ -228,9 +299,42 @@ validate_sx() {
     log "validate.sh sx passed"
 }
 
+# Records the image ID of httparena-<framework> in IMAGE_DIGESTS. report.py
+# gives it to each row of a result file of the framework.
+record_image_digest() { # framework
+    local id
+    id=$(docker image inspect --format '{{.Id}}' "httparena-$1")
+    python3 - "$IMAGE_DIGESTS" "$1" "$id" <<'PY'
+import json
+import os
+import sys
+path, framework, digest = sys.argv[1:]
+digests = {}
+if os.path.exists(path):
+    with open(path) as f:
+        digests = json.load(f)
+digests[framework] = digest
+with open(path, "w") as f:
+    json.dump(digests, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY
+}
+
+# Removes the sx result of each profile of the run before benchmark.sh sx: a
+# profile that sx fails or skips then has no sx result, and no older sx result
+# gets the sx commit of this run.
+clear_sx_results() {
+    local profile profiles
+    IFS=',' read -ra profiles <<< "$RUN_PROFILES"
+    for profile in "${profiles[@]}"; do
+        rm -f "$HTTPARENA_DIR/results/$profile"/*/sx.json
+    done
+}
+
 bench_one() { # framework
+    record_image_digest "$1"
     log "benchmark.sh $1 $RUN_PROFILES"
-    if arena ./scripts/benchmark.sh "$1" "$RUN_PROFILES" --save > "$LOG_DIR/bench-$1.log" 2>&1; then
+    if run_logged "$LOG_DIR/bench-$1.log" "benchmark.sh $1" arena ./scripts/benchmark.sh "$1" "$RUN_PROFILES" --save; then
         log "benchmark.sh $1: done"
     else
         log "benchmark.sh $1: some measurements failed (see $LOG_DIR/bench-$1.log):"
@@ -245,7 +349,7 @@ report() {
         base=(--base-json "$HERE/results/latest.json")
     fi
     python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
-        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" \
+        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" --image-digests "$IMAGE_DIGESTS" \
         --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
         --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
         --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
@@ -325,7 +429,8 @@ trap stop_toolbox EXIT
 validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
 if [ "$MODE" = validate-only ]; then exit 0; fi
 
-if [ "$MODE" = full ]; then rm -rf "$HTTPARENA_DIR/results"; fi
+if [ "$MODE" = full ]; then rm -rf "$HTTPARENA_DIR/results" "$IMAGE_DIGESTS"; fi
+clear_sx_results
 bench_one sx
 if [ "$MODE" = full ]; then
     for fw in "${BUILT_COMPETITORS[@]}"; do bench_one "$fw"; done

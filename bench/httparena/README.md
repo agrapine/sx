@@ -37,15 +37,21 @@ request asks for it. It runs one `io.Evented` of
 
 The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
-its handlers inline. 8080 compresses a response at level 1 when the request
-accepts it (`compressResponses`): `Accept-Encoding` selects `br`, `gzip` or
-`deflate`, and `br` at the same weight as another.
+its handlers inline.
+
+8080 compresses a JSON or text response of 1024 bytes or more when the
+request accepts it (`compressResponses`, `compressLevel = 1` of `http.Config`).
+`Accept-Encoding` selects the coding of the highest weight among `br`, `gzip`
+and `deflate`, and `br` when it has the same weight as another. Level 1 of the
+`std.compress` scale is Brotli quality 1, and gzip and deflate level 1. The
+`json-comp` requests of HttpArena send `Accept-Encoding: gzip, br`, so sx
+answers them with Brotli.
 
 `GET /json/{count}?m=` computes `total = price * quantity * m` for each of
 the first `count` items, and serializes the whole response with
-`json.stringify` on each request. `BenchmarkService` is served by one
-`grpc.Server` with no port, which `registerBenchmarkService` of
-`sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
+`json.stringify` of `std/json` on each request. `BenchmarkService` is served
+by one `grpc.Server` of `std/grpc` with no port, which
+`registerBenchmarkService` of `sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
 of `/benchmark.BenchmarkService/{method}`.
 
 ## Profiles
@@ -81,8 +87,16 @@ The script does these steps:
    `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
 5. It runs `./scripts/validate.sh sx`. A failure stops the run.
-6. It runs `./scripts/benchmark.sh <framework> <profiles> --save` for sx and
-   then for each competitor, and `report.py`.
+6. It removes `results/<profile>/*/sx.json` for each profile of the run, so
+   that a profile that sx fails or skips has no sx result. It runs
+   `./scripts/benchmark.sh <framework> <profiles> --save` for sx and then for
+   each competitor, and `report.py`. Before each `benchmark.sh`, it records the
+   image ID of `httparena-<framework>` (`docker image inspect`) in
+   `image-digests.json`, in the parent directory of `HTTPARENA_CACHE`.
+   `benchmark.sh` writes its output to `bench-<framework>.log` of the log
+   directory. Each `PROGRESS_EVERY` seconds the script logs the profile,
+   connection count and run in progress. An image build of step 3 logs the
+   last line of its log in the same way.
 7. With `PUSH_RESULTS=1`, `FORGEJO_TOKEN` and `TARGET_BRANCH`, it pushes
    `results/latest.json` and `results/REPORT.md` to `TARGET_BRANCH`. It makes
    up to 3 attempts. Each attempt fetches `TARGET_BRANCH`, checks out its tip
@@ -100,10 +114,11 @@ The script does these steps:
 The log shows `***` in place of `FORGEJO_TOKEN` and `SAK_TRACKER_TOKEN`.
 
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
-`sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). In
-`sx-only` the report takes the competitor rows from the result files of the
-last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
-`--base-json results/latest.json` (see `report.py` below).
+`sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). `full`
+removes the `results` directory of `HTTPARENA_CACHE` and `image-digests.json`
+before step 6. In `sx-only` the report takes the competitor rows from the
+result files of the last full run in `HTTPARENA_CACHE`, and the script gives
+`report.py` `--base-json results/latest.json` (see `report.py` below).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -114,6 +129,7 @@ last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
 | `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
+| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. |
 | `PUBLISH_SITE` | `0` | With `1` (and `PUSH_RESULTS=1`), the script starts the publish flow of sx-lang.org. |
 | `SAK_URL` | `https://sak.swipelab.com` | The sak server that gets the flow run. |
 | `SITE_PUBLISH_TASK_ID` | empty | The sak task of the publish flow run. |
@@ -147,6 +163,10 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
   that needs it. The unedited script starts one for each entry that subscribes
   to `async-db` or `fortunes`, whatever profiles run. That start fails on zen,
   where port 5432 is in use, and then the entry gets no result.
+- A result file of `benchmark.sh` holds each valid run of the measurement in
+  `runs`: the RPS, latencies, CPU, memory, bandwidth, status counts, cgroup
+  CPU time, CPU time per request and rate ratio of the run. The unedited script
+  writes only the run that it keeps.
 - `framework_build` uses the image that exists, unless `REBUILD_IMAGES=1`.
 
 ## report.py
@@ -156,7 +176,50 @@ for each profile and framework of the run, and writes `results/latest.json`
 and `results/REPORT.md`. `meta.measured_at` in `latest.json` is the UTC time
 of the report in ISO 8601, for example `2026-11-29T07:58:19Z`.
 
+### Ranks
+
+Each summary entry of `latest.json` is one profile and connection count. It
+gives `entries` (the rows), `scorable` (the rows that have a rank), `unranked`
+(the rows that have no rank), the `leader`, and `sx_rank`, which counts only
+the scorable rows.
+
+- `latency-10k`, `latency-1m` and `8gbit` offer a fixed rate. A row ranks by
+  its `score`, the formula of `scripts/latency_score.py` of the pinned
+  HttpArena commit:
+  `100 * min(1, rps / full rate) * (0.50 * cpu + 0.25 * p99 + 0.25 * mean)`.
+  The full rate is 95% of the offered rate: 9,500, 950,000 and 47,500 RPS.
+  `cpu` is the least `cpu_per_req_us` of the table divided by that of the row.
+  `p99` is `1 - log10(p99 / least p99) / 3`, and `mean` is
+  `1 - log10(mean / least mean)`, each clamped to 0..1. `sx_vs_leader` is the
+  score of sx divided by the score of the leader. The tables also show the CPU
+  time per request and the rate held.
+- `json-comp` ranks by the effective RPS, `rps * (min bpr / bpr)^2`. `bpr`,
+  the bytes per response, is the bandwidth of gcannon (`KB/s`, `MB/s` and
+  `GB/s` in powers of 1024) divided by the RPS, and `min bpr` is the least
+  `bpr` of the table. A row with no `bpr` is unranked: its result file gave no
+  bandwidth, or it comes from a `latest.json` that did not record it.
+  `REPORT.md` shows `unranked` in place of its rank, and gives the rank of sx
+  as, for example, `2 of 2 scorable (8 unranked)`. `sx_vs_leader` is the
+  effective RPS of sx divided by that of the leader.
+- The other profiles rank by RPS.
+
+### Provenance
+
+A row from a result file records:
+
+- `measured_at`: the UTC time in ISO 8601 when `benchmark.sh` wrote the file
+  (the modification time of the file).
+- `image_digest`: the image ID of the framework in `--image-digests`, a JSON
+  object of framework names to image IDs.
+- `sx_commit`: on an sx row, the commit of `--sx-commit`.
+- `bandwidth`: the bandwidth text of the file.
+- `runs`: each run of the measurement, with the numbers of a row, when the
+  file has `runs`.
+
+The tables of `REPORT.md` show the date of `measured_at` of each row.
+
 `--base-json <path>` names an earlier `latest.json`. A competitor that has no
-result file gets its row from that file. A row from a result file stays. An sx
+result file gets its row from that file, with the `measured_at`,
+`image_digest` and `runs` of that row. A row from a result file stays. An sx
 row never comes from `--base-json`, because it belongs to an earlier sx
 commit. A profile where sx has no result file shows `not run` for sx.
