@@ -709,7 +709,7 @@ fn lowerDeclsIn(self: *Lowering, authored: []const *const Node, namespaces: *ast
                 } else if (cd.value.data == .union_decl) {
                     self.registerUnionDecl(&cd.value.data.union_decl);
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 }
             },
             .comptime_expr => |ct| {
@@ -3093,6 +3093,12 @@ pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
     if (fd.storage.section != null) func.site = .{ .file = self.current_source_file, .start = fd.storage.section_span.start, .end = fd.storage.section_span.end };
 }
 
+/// The `@align`, `@section` and `@export` of the module-scope constant `cd`
+/// onto its immutable global `gid`.
+pub fn placeConstGlobal(self: *Lowering, gid: inst_mod.GlobalId, cd: *const ast.ConstDecl) void {
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+}
+
 /// The symbol of an `@export` binding: its `@export("sym")` name or its own.
 fn exportSymbol(is_export: bool, export_name: ?[]const u8, name: []const u8) ?[]const u8 {
     if (!is_export) return null;
@@ -3114,7 +3120,11 @@ fn refuseStorageValue(self: *Lowering, cd: *const ast.ConstDecl) void {
 /// load it; folds read the module constant.
 fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
     const src = self.current_source_file orelse self.main_file orelse return;
-    const ci = self.sourceModuleConst(src, cd.name) orelse return;
+    const ci = self.sourceModuleConst(src, cd.name) orelse {
+        // `lowerComptimeGlobal` places a `@run` constant.
+        if (cd.value.data != .comptime_expr) refuseStorageValue(self, cd);
+        return;
+    };
     if (ci.ty == .unresolved) return;
     const errors_before = errorCount(self);
     const init_val = self.constExprValue(cd.value, ci.ty) orelse {
@@ -3127,7 +3137,7 @@ fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeConstGlobal(self, gid, cd);
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -3166,7 +3176,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeConstGlobal(self, gid, cd);
     if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
@@ -3242,7 +3252,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         .init_val = init_val,
         .is_const = true,
     });
-    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+    placeConstGlobal(self, gid, cd);
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -4349,7 +4359,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                         }
                     }
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 } else if (cd.value.data == .array_literal) {
                     lowerEvaluatedConstant(self, &decl.data.const_decl);
                 }
