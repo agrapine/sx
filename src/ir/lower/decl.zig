@@ -3291,7 +3291,13 @@ pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.Const
     if (v.data != .identifier or ty.isBuiltin() or self.module.types.get(ty) != .function) return null;
     const name = v.data.identifier.name;
     if (self.scope) |scope| if (scope.lookup(name) != null) return null;
-    const fd = self.program_index.lookup(.function, name) orelse return null;
+    const env = self.environmentForSource(self.current_source_file) orelse return null;
+    const selected = self.selectCallableAuthor(name, env, .non_generic);
+    const fd: *const ast.FnDecl = switch (selected) {
+        .func => |sf| sf.decl,
+        .none => self.program_index.lookup(.function, name) orelse return null,
+        else => return null,
+    };
     if (fd.type_params.len > 0 or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) return null;
     const fid = self.declFuncId(fd) orelse return null;
     if (self.module.getFunction(fid).ret == .unresolved) {
@@ -3309,14 +3315,24 @@ pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.Const
             d.addFmt(.err, v.span, "'{s}' is a '{s}', and this value must be a '{s}'", .{ name, self.formatTypeName(sig), self.formatTypeName(ty) });
         return null;
     }
-    self.static_fn_refs.append(self.alloc, name) catch @panic("out of memory");
+    self.static_fn_refs.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name, .shadow = selected == .func }) catch @panic("out of memory");
     return .{ .func_ref = fid };
 }
 
-/// Lower the body of each function a static initializer names.
+/// Lower the body of each function a static initializer names. The name-keyed
+/// author lowers through the lazy path, and a shadowed author into its own
+/// function.
 pub fn lowerStaticFnRefs(self: *Lowering) void {
     var i: usize = 0;
-    while (i < self.static_fn_refs.items.len) : (i += 1) self.lazyLowerFunction(self.static_fn_refs.items[i]);
+    while (i < self.static_fn_refs.items.len) : (i += 1) {
+        const ref = self.static_fn_refs.items[i];
+        if (!ref.shadow) {
+            self.lazyLowerFunction(ref.name);
+        } else if (!self.lowered_fids.contains(ref.fid)) {
+            self.lowered_fids.put(ref.fid, {}) catch @panic("out of memory");
+            self.lowerFunctionBodyInto(ref.fd, ref.fid, ref.name);
+        }
+    }
 }
 
 /// Serialize a global initializer expression against `var_ty` into a static
@@ -3408,6 +3424,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
                 if (self.constExprValue(v, var_ty)) |cv| break :blk cv;
             }
             if (self.constFuncRef(v, var_ty)) |cv| break :blk cv;
+            if (errorCount(self) != errors_before) break :blk null;
             if (self.diagnostics) |d|
                 d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
             break :blk null;

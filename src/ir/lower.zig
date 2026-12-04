@@ -780,6 +780,15 @@ pub const NominalAuthor = struct {
     }
 };
 
+/// A function a static initializer names by address. `shadow` is set when
+/// the author is not the one its bare name keys.
+pub const StaticFnRef = struct {
+    fd: *const ast.FnDecl,
+    fid: FuncId,
+    name: []const u8,
+    shadow: bool,
+};
+
 pub const Lowering = struct {
     module: *Module,
     builder: Builder,
@@ -919,7 +928,7 @@ pub const Lowering = struct {
     context_defaults: std.AutoHashMapUnmanaged(*const Node, ?inst_mod.ConstantValue) = .empty,
     /// The functions a static initializer names by address; Pass 2c lowers
     /// their bodies.
-    static_fn_refs: std.ArrayList([]const u8) = .empty,
+    static_fn_refs: std.ArrayList(StaticFnRef) = .empty,
     /// Whether the default context is emitted. Until then a global
     /// initializer's read of `context` does not fold and sets `context_wait`.
     context_settled: bool = false,
