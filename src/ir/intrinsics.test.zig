@@ -126,6 +126,13 @@ fn collectDecls(
         const head = std.mem.trimEnd(u8, stmt[0..colons], " \t\r\n");
         var start: usize = head.len;
         while (start > 0 and isIdentChar(head[start - 1])) start -= 1;
+        // A member of the `@comptime` namespace is one name with its dots.
+        var dotted = start;
+        while (dotted > 0 and head[dotted - 1] == '.') {
+            dotted -= 1;
+            while (dotted > 0 and isIdentChar(head[dotted - 1])) dotted -= 1;
+        }
+        if (dotted < start and dotted > 0 and head[dotted - 1] == '@') start = dotted;
         if (start > 0 and head[start - 1] == '@') start -= 1;
         const name = head[start..];
         if (name.len == 0) continue;
@@ -158,6 +165,17 @@ test "collectDecls keeps the `@` sigil, which is part of the registered name" {
     try std.testing.expectEqual(@as(usize, 2), out.items.len);
     try std.testing.expectEqualStrings("@buildOptions", out.items[0]);
     try std.testing.expectEqualStrings("@volatileLoad", out.items[1]);
+}
+
+test "collectDecls takes a member of `@comptime` with its dots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = std.ArrayList([]const u8).empty;
+    try collectDecls(arena.allocator(),
+        \\@comptime.fs.open :: (path: string, mode: i32) -> (i64, !OpErr);
+    , &out);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("@comptime.fs.open", out.items[0]);
 }
 
 test "collectDecls takes an `@` function by its signature and leaves `@` type contracts" {
