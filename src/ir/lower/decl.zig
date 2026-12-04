@@ -3308,7 +3308,18 @@ pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.Const
         else => return null,
     };
     if (fd.type_params.len > 0 or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) return null;
-    const fid = self.declFuncId(fd) orelse return null;
+    const fid = self.declFuncId(fd) orelse fid: {
+        // An author the scan did not declare, such as one whose name an
+        // earlier import also declares, is declared by the fold that reports:
+        // a muted fold can run before the types of its signature are
+        // registered.
+        if (self.diagnostics == null) return null;
+        const saved = self.lexicalContext();
+        defer self.restoreLexicalContext(saved);
+        self.setFunctionContext(fd);
+        self.declareFunction(fd, fd.name);
+        break :fid self.declFuncId(fd) orelse return null;
+    };
     if (self.module.getFunction(fid).ret == .unresolved) {
         // A muted fold runs before the scan registers what an inferred return
         // reads, and the fold that reports settles it.
@@ -3416,15 +3427,13 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
             // `module_const_map` via `registerTypedModuleConst`, run in the
             // same pass-2 before this). Copy the SOURCE-AWARE author's
             // value (own-wins), folding its RHS in the author's context, and
-            // reject a ≥2-flat ambiguity loudly.
-            if (self.program_index.contains(.module_const, id.name)) {
+            // reject a ≥2-flat ambiguity loudly. An own author that is no
+            // usable const hides every imported const of the name.
+            read: {
+                if (!self.program_index.contains(.module_const, id.name)) break :read;
                 switch (self.selectModuleConst(id.name)) {
                     .resolved, .none => {},
-                    .own_opaque, .not_a_const => {
-                        if (self.diagnostics) |d|
-                            d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
-                        break :blk null;
-                    },
+                    .own_opaque, .not_a_const => break :read,
                     .ambiguous => {
                         if (self.diagnostics) |d|
                             d.addFmt(.err, v.span, "'{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{id.name});
