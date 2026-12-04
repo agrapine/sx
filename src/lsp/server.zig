@@ -733,6 +733,8 @@ pub const Server = struct {
             .{ .label = "@abi", .detail = "(.c | .naked) — the calling convention of a function or a function type" },
             .{ .label = "@extern", .detail = "(LIB, \"sym\") — import a symbol; each argument is optional" },
             .{ .label = "@export", .detail = "(\"sym\") — define and expose a symbol; the argument is optional" },
+            .{ .label = "@align", .detail = "(N) — align a typed binding or a function to N bytes, a power of two" },
+            .{ .label = "@section", .detail = "(\".name\") — place a module-scope binding or a function in a section" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
