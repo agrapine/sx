@@ -10,7 +10,7 @@ interfaces, and an LLVM backend — compiled to native code.
 
 Point :: struct {
     x, y: i32;
-    magnitude :: (self: *@This()) -> f32 { @sqrt(self.x * self.x + self.y * self.y).(f32); }
+    magnitude :: (self: *@This()) -> f32 { @sqrt(self.x * self.x + self.y * self.y) as f32; }
 }
 
 main :: () {
@@ -75,7 +75,7 @@ sx lsp                   # start language server
 
 `[N]T` coerces to `[]T`. A `[*]T` has no length — slice it with `ptr[0..len]`; `p[0..]` of a `[*:0]u8` scans to the terminator. A string literal takes the shape its destination names. No conversion adds a terminator: `a.cloneZ(s)` makes an owned `[:0]u8` copy of a `string` through `a`.
 
-A typed store needs a modeled conversion; equal storage size grants none. Byte views use `@reinterpret(T, value)`. `x.(T)` is the explicit ladder: `1000.(i8)` truncates; `dog.(Speaker)` builds an interface handle over `dog`. On `any`: `try av.(i64)` / `av.(i64)` / `av.(?i64)`. `o?.(T)` maps over an optional.
+A typed store needs a modeled conversion; equal storage size grants none. Byte views use `@reinterpret(T, value)`. `x as T` is the explicit ladder: `1000 as i8` truncates; `dog as Speaker` builds an interface handle over `dog`. `as` never panics. On an `any`, an interface value or an open set value, `av as? i64` asks at run time and gives `?i64`; `(av as? i64)?!` stops the program on a miss. `o as ?T` converts an optional.
 
 Limits fold: `i64.max`, `u8.min`, `f64.inf`. See specs → Numeric Limits.
 
@@ -96,7 +96,7 @@ K : [4]i64 : .[11, 22, 33, 44];
 N :: K[0] + K[3];        // folds
 ```
 
-`::` is the only const spelling — writes through the name are errors. A float into an integer slot must be integral at comptime (`4.0` → `4`; `1.5` errors) unless `xx` / `.(i64)`. Bare builtin type names are reserved; `` `i32 `` escapes one.
+`::` is the only const spelling — writes through the name are errors. A float into an integer slot must be integral at comptime (`4.0` → `4`; `1.5` errors) unless `xx` / `as i64`. Bare builtin type names are reserved; `` `i32 `` escapes one.
 
 ### Multiple return values
 
@@ -143,7 +143,7 @@ v2 := Vec3{ 1, 2, 3 };
 Shape :: enum { circle: f32; rect: struct { w, h: f32; }; none; }
 area :: (s: Shape) -> f32 {
     match s {
-        case .circle: |r| (3.14159 * r * r).(f32);
+        case .circle: |r| (3.14159 * r * r) as f32;
         case .rect: |r| r.w * r.h;
         case .none: 0;
     }
@@ -411,7 +411,7 @@ An app pushes its theme and font around the frame. It hands its `fluent.UiRoot` 
 **Typed text on SDL** — `SdlPlatform.showKeyboard(traits)` turns SDL's text input on for the window and `hideKeyboard` turns it off, which an app calls as `root.focus.keyboard()` changes; it pushes each `.input` event of a batch to its root's queue. While text input is on, typing arrives as `.text` and the run an IME is composing as `.composition`, and a key that edits brings its edit after it: Backspace a `.deleteBackward`, Delete a `.deleteForward`, Return a `.text` line break. The chords that select all, copy, cut, paste and undo, held under ⌘ on macOS and Ctrl elsewhere, are the logical keys `.selectAll`, `.copy`, `.cut`, `.paste` and `.undo`, and the undo chord under shift is `.redo`, as Ctrl+Y is off Apple's hosts. A `fluent.textField` takes them and the arrows: it tints its selection, a copy or a cut puts the selection on `fluentClipboard`, a paste types what that holds, and undo and redo walk the session's history. The clipboard is a `Clipboard`, which `SdlPlatform` is, and the app hands it to its `fluent.UiRoot` once:
 
 ```sx
-root.clipboard = (*plat).(fluent.Clipboard);
+root.clipboard = (*plat) as fluent.Clipboard;
 ```
 
 **Cut, copy and paste on UIKit** — `UIKitPlatform` is a `Clipboard` too: it reads and writes the string of the general pasteboard, and an app hands it to its `fluent.UiRoot` as an SDL app does. The view of `modules/platform/uikit_app.sx` takes the standard edit actions Cut, Copy, Paste and Select All, and Undo and Redo, on the session of the focused field. The system edit menu sends the first four, and ⌘X, ⌘C, ⌘V, ⌘A, ⌘Z and ⇧⌘Z on a hardware keyboard send each of them. The view takes cut and copy while the field has a selection and is not secure, paste while the pasteboard holds a string, select all while the field has text that is not all selected, and undo and redo while the session's history has a step to take back or to make again. It takes none while a mark is live. A tap that begins and ends on the focused field shows the edit menu at the caret, and Select All shows it again. A paste reads the pasteboard inside its action, so iOS asks the user no leave to paste.

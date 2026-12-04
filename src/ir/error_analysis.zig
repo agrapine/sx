@@ -396,7 +396,7 @@ pub const ErrorAnalysis = struct {
             .force_unwrap,
             .null_coalesce,
             .deref_expr,
-            .postfix_cast,
+            .cast_expr,
             .null_literal,
             .while_expr,
             .for_expr,
@@ -591,7 +591,7 @@ pub const ErrorAnalysis = struct {
             .force_unwrap,
             .null_coalesce,
             .deref_expr,
-            .postfix_cast,
+            .cast_expr,
             .null_literal,
             .while_expr,
             .for_expr,
@@ -982,7 +982,7 @@ pub const ErrorAnalysis = struct {
                     self.contributeCallee(call, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
-                    // checked assertion (`av.(T)`) — escapes through a channel
+                    // forced query (`(av as? T)?!`) — escapes through a channel
                     // no declaration names. A `try { … }` boundary escapes
                     // through the sites the recursion below collects.
                     dyn.* = true;
@@ -1099,7 +1099,7 @@ pub const ErrorAnalysis = struct {
                 if (se.start) |s| self.collectErrorSites(s, tags, edges, dyn, enclosing_fd);
                 if (se.end) |e| self.collectErrorSites(e, tags, edges, dyn, enclosing_fd);
             },
-            .postfix_cast => |pc| self.collectErrorSites(pc.operand, tags, edges, dyn, enclosing_fd),
+            .cast_expr => |pc| self.collectErrorSites(pc.operand, tags, edges, dyn, enclosing_fd),
             .named_arg => |na| self.collectErrorSites(na.value, tags, edges, dyn, enclosing_fd),
             .struct_literal => |sl| {
                 for (sl.field_inits) |fi| self.collectErrorSites(fi.value, tags, edges, dyn, enclosing_fd);
@@ -1259,7 +1259,7 @@ pub const ErrorAnalysis = struct {
             .force_unwrap,
             .null_coalesce,
             .deref_expr,
-            .postfix_cast,
+            .cast_expr,
             .null_literal,
             .while_expr,
             .for_expr,
@@ -1560,7 +1560,7 @@ pub const ErrorAnalysis = struct {
                 if (se.start) |s| self.collectClosureShapes(s);
                 if (se.end) |e| self.collectClosureShapes(e);
             },
-            .postfix_cast => |pc| self.collectClosureShapes(pc.operand),
+            .cast_expr => |pc| self.collectClosureShapes(pc.operand),
             .named_arg => |na| self.collectClosureShapes(na.value),
             .struct_literal => |sl| {
                 for (sl.field_inits) |fi| self.collectClosureShapes(fi.value);

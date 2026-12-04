@@ -75,6 +75,9 @@ pub const Module = struct {
     /// From there the type table holds every set's final layout, so a size is
     /// measured straight off it.
     open_sets_final: bool = false,
+    /// True once every conformance table holds its rows. The rows cover the
+    /// impls of the whole program, so none exists before that.
+    conformance_rows_written: bool = false,
     /// The CPU features that the target enables in every function.
     cpu_baseline: CpuSet = CpuSet.initEmpty(),
     /// Measurements published BEFORE the freeze, for types whose sets nothing can

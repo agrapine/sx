@@ -319,7 +319,7 @@ fn walk(self: *Lowering, node: *const Node) void {
             walk(self, nc.rhs);
         },
         .deref_expr => |de| walk(self, de.operand),
-        .postfix_cast => |pc| {
+        .cast_expr => |pc| {
             walk(self, pc.operand);
             walk(self, pc.type_expr);
         },

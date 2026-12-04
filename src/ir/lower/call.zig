@@ -4780,13 +4780,13 @@ fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
         return self.poison(.unresolved);
     }
     if (self.getProtocolInfo(dst) != null) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "'@convert({s}, …)' allocates, but an interface handle borrows its referent — write 'v.({s})'", .{ self.formatTypeName(dst), self.formatTypeName(dst) });
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "'@convert({s}, …)' allocates, but an interface handle borrows its referent — write 'v as {s}'", .{ self.formatTypeName(dst), self.formatTypeName(dst) });
         return self.builder.constUndef(dst);
     }
     if (self.isOpenSet(dst)) {
         if (self.diagnostics) |d| {
             const id = d.addFmtId(.err, c.callee.span, "'@convert({s}, …)' is not a conversion that allocates: '{s}' holds its member inline", .{ self.formatTypeName(dst), self.formatTypeName(dst) });
-            d.addHelpFmt(id, c.callee.span, null, "forming a set value is ordinary value formation — write 'v.({s})', or let the expected type form it", .{self.formatTypeName(dst)});
+            d.addHelpFmt(id, c.callee.span, null, "forming a set value is ordinary value formation — write 'v as {s}', or let the expected type form it", .{self.formatTypeName(dst)});
         }
         return self.builder.constUndef(dst);
     }

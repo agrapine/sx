@@ -793,7 +793,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
             try walk(b, n.rhs);
         },
         .deref_expr => |d| try walk(b, d.operand),
-        .postfix_cast => |p| {
+        .cast_expr => |p| {
             try walk(b, p.operand);
             try walk(b, p.type_expr);
         },

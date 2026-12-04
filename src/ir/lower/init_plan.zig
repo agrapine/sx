@@ -231,11 +231,10 @@ fn formationLeaf(self: *Lowering, src: TypeId, dst: TypeId) ?FormationLeaf {
 ///
 /// The decision is taken once, at the ladder's leaf, and it is total. A set
 /// destination answers in membership's terms whatever the source is. A set source
-/// carries its member inline, so a declared member is a tag check over storage the
-/// value already holds — and the target's own shape says what another tag does: a
-/// member panics, an optional of one answers null. A protocol source is a handle
-/// to its conformer with no concrete conformer value at hand to write, so it is
-/// refused. Anything else is the ordinary store, worded as formation.
+/// never narrows to a member here: which member it carries is a run-time question,
+/// asked with `as?`. A protocol source is a handle to its conformer with no
+/// concrete conformer value at hand to write, so it is refused. Anything else is
+/// the ordinary store, worded as formation.
 pub fn formationWriteValue(self: *Lowering, val: Ref, val_ty: TypeId, target: TypeId, node: *const Node) ?Ref {
     const leaf = formationLeaf(self, val_ty, target) orelse return formationStore(self, val, val_ty, target, node);
     const span = node.span;
@@ -245,16 +244,21 @@ pub fn formationWriteValue(self: *Lowering, val: Ref, val_ty: TypeId, target: Ty
     if (self.openSetOf(val_ty)) |set| {
         if (!self.openSetDeclaresMembership(leaf.dst, set.decl))
             return refuseFormationMembership(self, val_ty, target, leaf.dst, val_ty, span);
-        const soft = leaf.wrappers > 0;
-        const narrowed = self.narrowOpenSetMember(val_ty, leaf.dst, val, soft, span);
-        const narrowed_ty = if (soft) self.module.types.optionalOf(leaf.dst) else leaf.dst;
-        if (narrowed_ty == target) return narrowed;
-        return self.coerceToType(narrowed, narrowed_ty, target);
+        return refuseImplicitNarrowing(self, val_ty, leaf.dst, span);
     }
 
     if (self.protocolKindOf(val_ty) != null) return refuseFormationFromProtocol(self, val_ty, target, leaf.dst, span);
 
     return formationStore(self, val, val_ty, target, node);
+}
+
+fn refuseImplicitNarrowing(self: *Lowering, set_ty: TypeId, member: TypeId, span: ast.Span) ?Ref {
+    if (self.diagnostics) |d| {
+        const m = self.formatTypeName(member);
+        const id = d.addFmtId(.err, span, "a '{s}' value does not narrow to its member '{s}' implicitly", .{ self.formatTypeName(set_ty), m });
+        d.addNoteFmt(id, span, "ask for the member: '(v as? {s})?!' stops the program on another member, 'v as? {s}' answers null", .{ m, m });
+    }
+    return null;
 }
 
 /// The ordinary store the write performs when formation has nothing of its own to
@@ -289,7 +293,7 @@ fn refuseFormationFromProtocol(self: *Lowering, src_ty: TypeId, target: TypeId, 
     if (self.diagnostics) |d| {
         const leaf_name = self.formatTypeName(leaf);
         const id = d.addFmtId(.err, span, "'{s}' cannot form an initializer for '{s}': a handle names its conformer, not the conformer", .{ self.formatTypeName(src_ty), self.formatTypeName(target) });
-        d.addHelpFmt(id, span, null, "read the conformer out with a downcast first: '.({s})' panics on another type, '.(?{s})' answers null", .{ leaf_name, leaf_name });
+        d.addHelpFmt(id, span, null, "read the conformer out with a query first: '(p as? {s})?!' stops the program on another type, 'p as? {s}' answers null", .{ leaf_name, leaf_name });
         self.assignability_error_count += 1;
     }
     return null;

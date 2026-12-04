@@ -514,7 +514,7 @@ pub fn tryLowerErrorSetEquality(self: *Lowering, bop: *const ast.BinaryOp) ?Ref 
     if (!l_ok or !r_ok) {
         if (self.diagnostics) |diags| {
             const bad = if (!l_ok) bop.lhs else bop.rhs;
-            diags.addFmt(.err, bad.span, "an error-set value compares only with a `.X` shorthand, a `Set.X` member, or another error-set value; coerce with `.(i64)` to compare the raw id", .{});
+            diags.addFmt(.err, bad.span, "an error-set value compares only with a `.X` shorthand, a `Set.X` member, or another error-set value; convert with `as i64` to compare the raw id", .{});
         }
         return self.builder.constBool(false);
     }
@@ -1503,10 +1503,7 @@ fn emitErrorExit(self: *Lowering, exit: ErrorExit, err: Ref) void {
 /// the failure path takes the enclosing error exit carrying that tag; the
 /// success path continues with X's value — the value part for a value-carrying
 /// callee, `void` for a pure-failable one.
-pub fn lowerTry(self: *Lowering, operand_in: *const Node, span: ast.Span) Ref {
-    // A direct assertion operand (`try av.(T)`) is marked consumed and
-    // consumes through the ordinary machinery below.
-    const operand = self.desugarErasedAssert(operand_in) orelse operand_in;
+pub fn lowerTry(self: *Lowering, operand: *const Node, span: ast.Span) Ref {
     const attempted: Attempted = .{ .node = operand, .boundary = operand.data == .block };
     // (1) `try` is legal only where a failure has somewhere to go — a failable
     //     function, or a `try { … }` boundary.
@@ -1609,13 +1606,8 @@ pub fn diagTryNotFailable(self: *Lowering, span: ast.Span) void {
 /// `catch` consumes the error locally, so — unlike `try` / `raise` — it needs
 /// no failable *enclosing* function.
 pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) Ref {
-    var attempted = catchAttempted(ce_in);
-    // A direct assertion operand (`av.(T) catch …`) is marked consumed;
-    // the ordinary paths below consume it.
-    if (self.desugarErasedAssert(attempted.node)) |dsg| attempted.node = dsg;
-    var ce_rewritten = ce_in.*;
-    ce_rewritten.operand = @constCast(attempted.node);
-    const ce: *const ast.CatchExpr = &ce_rewritten;
+    const attempted = catchAttempted(ce_in);
+    const ce = ce_in;
 
     const attempt = lowerAttempt(self, attempted, span);
     if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
@@ -1765,103 +1757,6 @@ pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set
         // Empty union (no closure of this shape ever raises) → silently
         // allowed: the slot's `!` resolves to ∅.
     }
-}
-
-/// True iff `node` is `expr.(T)` in the checked-assertion shape: an `any`
-/// receiver, or a protocol receiver whose target is a concrete downcast
-/// (the typeId word makes it the any assertion over the
-/// value's {ctx, typeId} prefix view).
-pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
-    if (node.data != .postfix_cast) return false;
-    const pc = &node.data.postfix_cast;
-    // `.(?T)` is the SOFT assertion — a plain `?T` VALUE (null on
-    // mismatch), not a failable; it lowers in the postfix_cast arm and
-    // is never claimed by try/catch.
-    if (pc.type_expr.data == .optional_type_expr) return false;
-    // Chained form `o?.(T)`: the failable shape when the receiver is
-    // `?any` (chain-null is a value; a present mismatch is the error).
-    if (pc.is_optional_chain) {
-        const rt = self.inferExprType(pc.operand);
-        if (rt.isBuiltin()) return false;
-        const ri = self.module.types.get(rt);
-        return ri == .optional and ri.optional.child == .any;
-    }
-    const rt = self.inferExprType(pc.operand);
-    if (rt == .any) {
-        // `.(@Any)` on an `any` is the raw-view retrieval — never
-        // fails, so it is not claimable by try/catch. Name-based like
-        // the @Interface exemption below (this predicate runs
-        // speculatively and must not resolve or diagnose).
-        const tname: []const u8 = switch (pc.type_expr.data) {
-            .identifier => |id| id.name,
-            .type_expr => |te| te.name,
-            else => return true,
-        };
-        return !std.mem.eql(u8, tname, "@Any");
-    }
-    // A PROTOCOL receiver is the downcast — failable exactly like the any
-    // assertion — unless the target is a recovery/conversion (a pointer,
-    // @Interface, `any`, or another protocol), which never fails. The
-    // gate is SHAPE-based (no resolveTypeArg here — this predicate runs
-    // speculatively and must not emit diagnostics).
-    if (self.getProtocolInfo(rt) != null) {
-        {
-            const tname: []const u8 = switch (pc.type_expr.data) {
-                .pointer_type_expr, .many_pointer_type_expr => return false, // ctx recovery
-                .identifier => |id| id.name,
-                .type_expr => |te| te.name,
-                else => return true, // composite targets: assertion by tag
-            };
-            if (std.mem.eql(u8, tname, "@Interface")) return false;
-            if (std.mem.eql(u8, tname, "any")) return false; // prefix view
-            if (self.program_index.contains(.protocol, tname)) return false; // re-erasure
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Mark a DIRECT assertion operand of a graceful consumer (`try` / `catch`)
-/// as consumed, so it types and lowers as the failable `(T, !CastError)` the
-/// ordinary error-channel machinery consumes. Looks through a `try` marker.
-/// Returns null for every other shape — including assertions NESTED inside
-/// the operand expression, which stay in the unconsumed (panic) form by
-/// design.
-pub fn desugarErasedAssert(self: *Lowering, node: *const Node) ?*const Node {
-    if (node.data == .try_expr) {
-        const inner = self.desugarErasedAssert(node.data.try_expr.operand) orelse return null;
-        const wrapped = self.alloc.create(Node) catch unreachable;
-        wrapped.* = node.*;
-        wrapped.data.try_expr.operand = @constCast(inner);
-        return wrapped;
-    }
-    if (!self.isErasedAssertNode(node)) return null;
-    const pc = &node.data.postfix_cast;
-    // A PROTOCOL target on an `any`(-chained) receiver can never succeed
-    // (an any's tag is always concrete) — refuse instead of desugaring to
-    // an always-failing runtime check. Protocol RECEIVERS are exempt (their
-    // protocol-target form is re-erasure, not an assertion).
-    {
-        const recv_t = self.inferExprType(pc.operand);
-        const any_recv = recv_t == .any or (!recv_t.isBuiltin() and blk: {
-            const ri = self.module.types.get(recv_t);
-            break :blk ri == .optional and ri.optional.child == .any;
-        });
-        if (any_recv and self.refuseProtocolAssertTargetOnAny(pc.type_expr, node.span)) return null;
-        // A bare open set as the target is the same shape of impossible: an
-        // `any` never holds a set value. The assertion is answered where it is
-        // written rather than desugared, so the helper is never asked for a
-        // conversion no box can supply.
-        if (any_recv and pc.type_expr.data != .optional_type_expr) {
-            const target = self.resolveTypeArg(pc.type_expr);
-            if (target != .unresolved and self.isOpenSet(target) and
-                self.refuseSetFromAny(target, node.span)) return null;
-        }
-    }
-    const marked = self.alloc.create(Node) catch unreachable;
-    marked.* = node.*;
-    marked.data.postfix_cast.consumed = true;
-    return marked;
 }
 
 // ── whole-program inferred-error-set convergence ──────────

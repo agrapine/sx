@@ -674,7 +674,7 @@ pub fn nameVisibleOverEdges(
     return false;
 }
 
-/// The operand of an explicit `.(T)` or `xx`, which the cast converts. Only an
+/// The operand of an explicit `as T` or `xx`, which the cast converts. Only an
 /// untyped constant operand truncates by request; a literal inside a typed
 /// operand must fit the type it takes.
 pub const CastOperand = enum { typed, untyped };
@@ -1513,7 +1513,7 @@ pub const Lowering = struct {
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
-    /// True while lowering postfix `expr.(T)` — dest is written on the value.
+    /// True while lowering `expr as T` — dest is written on the value.
     /// Prefix `xx` uses the slot dest and is an error when implicit already applies.
     xx_is_postfix: bool = false,
     /// Whole-program-converged inferred error sets: a bare-`!` DECLARATION →
@@ -5265,7 +5265,7 @@ pub const Lowering = struct {
         if (value < r.min or value > r.max) {
             if (self.diagnostics) |d| {
                 const tn = self.formatTypeName(ty);
-                d.addFmt(.err, span, "integer literal {} does not fit in {s} (range {}..{}) — use an explicit `.({s})` to truncate", .{ value, tn, r.min, r.max, tn });
+                d.addFmt(.err, span, "integer literal {} does not fit in {s} (range {}..{}) — use an explicit `as {s}` to truncate", .{ value, tn, r.min, r.max, tn });
             }
         }
     }
@@ -5380,7 +5380,7 @@ pub const Lowering = struct {
         const d = self.diagnostics orelse return true;
         const beside_bool: ?TypeId = if (lhs_ty == .bool) rhs_ty else if (rhs_ty == .bool) lhs_ty else null;
         if (beside_bool) |ty| if (self.coercionResolver().isNumericScalar(ty) and self.operandsFit(op, ty, ty)) {
-            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`.({s})`)", .{
+            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`as {s}`)", .{
                 binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty), self.formatTypeName(ty),
             });
             return true;
@@ -5491,8 +5491,6 @@ pub const Lowering = struct {
     pub const finishCatchHandler = lower_error.finishCatchHandler;
     pub const runCatchBody = lower_error.runCatchBody;
     pub const checkEscapeWidening = lower_error.checkEscapeWidening;
-    pub const isErasedAssertNode = lower_error.isErasedAssertNode;
-    pub const desugarErasedAssert = lower_error.desugarErasedAssert;
     pub const astChannelNode = lower_error.astChannelNode;
     pub const astChannelIsInferred = lower_error.astChannelIsInferred;
     pub const declaredChannelTags = lower_error.declaredChannelTags;
@@ -5903,9 +5901,7 @@ pub const Lowering = struct {
     pub const conformanceTable = lower_protocol.conformanceTable;
     pub const fillConformanceTables = lower_protocol.fillConformanceTables;
 
-    pub const lowerProtocolProbe = lower_protocol.lowerProtocolProbe;
     pub const protocolTypeIdWord = lower_protocol.protocolTypeIdWord;
-    pub const lowerSoftPointerRecovery = lower_protocol.lowerSoftPointerRecovery;
     pub const allocViaAllocatorValue = lower_protocol.allocViaAllocatorValue;
     pub const firstUnimplementedMethod = lower_protocol.firstUnimplementedMethod;
     pub const conformanceAnswer = lower_protocol.conformanceAnswer;
@@ -6285,7 +6281,7 @@ pub const Lowering = struct {
     pub const diagOptionalOperand = lower_expr.diagOptionalOperand;
     pub const unwrapOptionalOperand = lower_expr.unwrapOptionalOperand;
     pub const lowerNullCoalesce = lower_expr.lowerNullCoalesce;
-    pub const castErrorSet = lower_expr.castErrorSet;
+    pub const lowerCastOperand = lower_expr.lowerCastOperand;
     pub const resolveOptionalInner = lower_expr.resolveOptionalInner;
     pub const lowerExpr = lower_expr.lowerExpr;
     pub const lowerMarkedExpr = lower_expr.lowerMarkedExpr;
@@ -6354,8 +6350,6 @@ pub const Lowering = struct {
     pub const noteOpenSetInstantiation = lower_open_set.noteInstantiation;
     pub const openSetMembershipHelp = lower_open_set.membershipHelp;
     pub const refuseUntemperedDowncast = lower_open_set.refuseUntemperedDowncast;
-    pub const lowerOpenSetDowncast = lower_open_set.lowerDowncast;
-    pub const narrowOpenSetMember = lower_open_set.narrowMember;
     pub const coerceMemberToSet = lower_open_set.coerceMemberToSet;
     pub const openSetSlotAddress = lower_open_set.slotAddress;
     pub const openSetMemberTypeId = lower_open_set.memberTypeId;

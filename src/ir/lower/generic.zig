@@ -657,7 +657,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.aliasedFieldAccess(node)) |aliased| return self.resolveTypeArg(aliased);
             // Generic bindings first, mirroring the `.identifier` arm — a
             // `$T` referenced from a type-fn arg inside a parameterized
-            // target (`x.(@pointeeType(T))`) parses as a type_expr, and the
+            // target (`x as @pointeeType(T)`) parses as a type_expr, and the
             // stateless resolver below would fabricate a 0-field stub named
             // "T" instead.
             if (self.type_bindings) |tb| {
@@ -718,7 +718,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
         .optional_type_expr,
         .function_type_expr,
         // A parameterized head (`Box(i64)`, or a Type-returning reflection
-        // builtin the postfix-cast target parses as one — `x.(@pointeeType(T))`)
+        // builtin the cast target parses as one — `x as @pointeeType(T)`)
         // resolves through the gated path, which delegates builtins to
         // `resolveTypeCallWithBindings`.
         .parameterized_type_expr,
@@ -2337,7 +2337,7 @@ pub fn resolveParameterizedWithBindings(self: *Lowering, pt: *const ast.Paramete
     const is_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
 
     // A Type-returning reflection builtin spelled in a TYPE position
-    // (`x.(@pointeeType(T))` — the postfix-cast target parses via
+    // (`x as @pointeeType(T)` — the cast target parses via
     // parseTypeExpr, so the call arrives as a parameterized type). The
     // `.call` resolver owns these folds — delegate with the same arg nodes.
     if (!pt.is_raw and (std.mem.eql(u8, base_name, "@envType") or

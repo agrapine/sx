@@ -93,7 +93,7 @@ pub const Node = struct {
         force_unwrap: ForceUnwrap,
         null_coalesce: NullCoalesce,
         deref_expr: DerefExpr,
-        postfix_cast: PostfixCast,
+        cast_expr: CastExpr,
         null_literal: void,
         while_expr: WhileExpr,
         for_expr: ForExpr,
@@ -987,19 +987,13 @@ pub const DerefExpr = struct {
     operand: *Node,
 };
 
-/// Postfix cast `expr.(T)`. Statically-typed
-/// receivers convert via the explicit-target `xx` engine; type-erased
-/// receivers (`any` / protocol values) are checked assertions. The
-/// optional-chained form `expr?.(T)` maps over the optional receiver:
-/// chain-null propagates as null and the cast/assertion applies to the
-/// payload, yielding `?T`.
-pub const PostfixCast = struct {
+/// `operand as T` converts statically. `operand as? T` asks an erased value
+/// (`any`, an interface value, an `@OpenSet` value) at run time and answers
+/// `?T`.
+pub const CastExpr = struct {
     operand: *Node,
     type_expr: *Node,
-    is_optional_chain: bool = false,
-    // A checked assertion claimed by `try` / `catch`: it types and
-    // lowers as the failable `(T, !CastError)` instead of the panic form.
-    consumed: bool = false,
+    is_checked: bool,
 };
 
 pub const WhileExpr = struct {
