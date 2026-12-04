@@ -806,8 +806,18 @@ pub const LLVMEmitter = struct {
         return symbol;
     }
 
-    fn setSection(self: *LLVMEmitter, value: c.LLVMValueRef, section: StringId) void {
-        const name_z = self.alloc.dupeZ(u8, self.ir_mod.types.getString(section)) catch unreachable;
+    /// Put `value` in `section`. A Mach-O section name is `segment,section`:
+    /// LLVM aborts on any other, so the compiler reports it at `site`.
+    fn setSection(self: *LLVMEmitter, value: c.LLVMValueRef, section: StringId, site: ?ir_inst.DeclSite) void {
+        const name = self.ir_mod.types.getString(section);
+        if ((self.target_config.isMacOS() or self.target_config.isIOS()) and std.mem.indexOfScalar(u8, name, ',') == null) {
+            self.emission_failed = true;
+            const message = std.fmt.allocPrint(self.alloc, "an Apple target names a section 'segment,section', such as '__DATA,__boot': '{s}' has no ','", .{name}) catch unreachable;
+            defer self.alloc.free(message);
+            self.reportAt(site, .err, message);
+            return;
+        }
+        const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
         defer self.alloc.free(name_z);
         c.LLVMSetSection(value, name_z.ptr);
     }
@@ -816,19 +826,23 @@ pub const LLVMEmitter = struct {
     /// places in `section`: nothing exports it and nothing reaches it.
     fn warnDroppedSection(self: *LLVMEmitter, site: ?ir_inst.DeclSite, what: []const u8, name: []const u8, section: StringId) void {
         self.warned = true;
-        if (!self.print_emission_diagnostics) return;
         const message = std.fmt.allocPrint(self.alloc, "the {s} '{s}' in section '{s}' is not exported and nothing uses it, so the binary drops it", .{
             what, name, self.ir_mod.types.getString(section),
         }) catch unreachable;
         defer self.alloc.free(message);
+        self.reportAt(site, .warn, message);
+    }
+
+    fn reportAt(self: *LLVMEmitter, site: ?ir_inst.DeclSite, level: errors.Level, message: []const u8) void {
+        if (!self.print_emission_diagnostics) return;
         const at = site orelse {
-            std.debug.print("warning: {s}\n", .{message});
+            std.debug.print("{s}: {s}\n", .{ if (level == .err) "error" else "warning", message });
             return;
         };
         const file = at.file orelse self.main_file;
         var diagnostics = errors.DiagnosticList.init(self.alloc, self.sourceForFile(file), file);
         defer diagnostics.deinit();
-        diagnostics.add(.warn, message, .{ .start = at.start, .end = at.end });
+        diagnostics.add(level, message, .{ .start = at.start, .end = at.end });
         diagnostics.renderStderr();
     }
 
@@ -1408,7 +1422,7 @@ pub const LLVMEmitter = struct {
                 c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
             if (global.alignment) |alignment| c.LLVMSetAlignment(llvm_global, alignment);
             if (global.section) |section| {
-                self.setSection(llvm_global, section);
+                self.setSection(llvm_global, section, global.site);
                 if (global.is_export) self.llvm_used_globals.append(self.alloc, @intCast(i)) catch unreachable;
             }
 
@@ -2113,7 +2127,7 @@ pub const LLVMEmitter = struct {
         }
         if (func.alignment) |alignment| c.LLVMSetAlignment(llvm_func, alignment);
         if (func.section) |section| {
-            self.setSection(llvm_func, section);
+            self.setSection(llvm_func, section, func.site);
             if (func.linkage == .external) self.llvm_used.append(self.alloc, llvm_func) catch unreachable;
         }
 

@@ -2624,8 +2624,10 @@ copyBlock :: (src: [*]u8) {
   the binding's type. Any other `N` is a compile error. The storage, the stack
   slot or the function's code starts at a multiple of `N`.
 - `@section` puts a module-scope binding or a function into the named section
-  of the object file. A local lives on the stack and takes no section, and a
-  local constant `name : T : value` has no storage, so it takes no attribute.
+  of the object file. An Apple target names a Mach-O section
+  `segment,section` (`"__DATA,__boot"`). A local lives on the stack and takes
+  no section, and a local constant `name : T : value` has no storage, so it
+  takes no attribute.
 - One section holds one kind of item: code, constant data or mutable data. A
   section that two kinds share is a compile error.
 - The binary drops a `@section` item that nothing uses and nothing exports, and
