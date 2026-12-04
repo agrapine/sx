@@ -92,11 +92,11 @@ test "a naked function takes no default context, and a C-convention function tak
     const source =
         \\@import "modules/std.sx";
         \\
-        \\entry :: () abi(.naked) export "entry" {
+        \\entry :: () @abi(.naked) @export("entry") {
         \\    asm volatile { "nop" };
         \\}
         \\
-        \\cEntry :: () abi(.c) export "c_entry" { }
+        \\cEntry :: () @abi(.c) @export("c_entry") { }
         \\
         \\main :: () { }
         \\
@@ -116,7 +116,7 @@ test "a .none link gives a static ELF executable that starts at the entry the li
     const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
     try tmp.dir.writeFile(io, .{ .sub_path = "kernel.ld", .data = "SECTIONS {\n  . = 0x40080000;\n  .text : { *(.text*) }\n}\n" });
 
-    const source = "_start :: () abi(.naked) export \"_start\" {\n    asm volatile { \"b .\" };\n}\n";
+    const source = "_start :: () @abi(.naked) @export(\"_start\") {\n    asm volatile { \"b .\" };\n}\n";
     const tc: core.TargetConfig = .{
         .triple = "aarch64-unknown-none-elf",
         .is_aot = true,

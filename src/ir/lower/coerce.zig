@@ -1619,7 +1619,7 @@ fn recoveringConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) bool {
 /// The SOURCE-LEVEL signature type of the lowered function `fid`: the implicit
 /// `__sx_ctx` parameter dropped and the declared calling convention and C tail
 /// kept, so it interns to the same `TypeId` as the equivalent written annotation
-/// (`(i64) -> i64`, `(i64) -> i64 abi(.c)`, `(i64, ...) -> i64 abi(.c)`). A
+/// (`(i64) -> i64`, `(i64) -> i64 @abi(.c)`, `(i64, ...) -> i64 @abi(.c)`). A
 /// parameter with a default is an ordinary parameter here — a default is a
 /// call-site convenience, not part of the value's signature.
 pub fn functionSignatureType(self: *Lowering, fid: inst_mod.FuncId) ?TypeId {
@@ -2293,7 +2293,7 @@ pub fn tailIntegerWidth(self: *Lowering, ty: TypeId) ?u32 {
 /// The type an argument takes under the C default argument promotions, or null
 /// when it crosses unchanged. A `bool` and every integer narrower than 32 bits
 /// widen to `i32` and `f32` widens to `f64`; wider C ABI integers, `f64`, the
-/// pointer family, and `abi(.c)` function values are already tail-width.
+/// pointer family, and `@abi(.c)` function values are already tail-width.
 pub fn promotedTailType(self: *Lowering, ty: TypeId) ?TypeId {
     if (ty == .f32) return .f64;
     if (tailIntegerWidth(self, ty)) |bits| {
@@ -2342,7 +2342,7 @@ pub fn promoteCVariadicArgs(self: *Lowering, args: []Ref, fixed_count: usize) vo
         if (self.refuseCursorEscape(crossed, span, "cross a C-variadic tail as")) continue;
         if (tailAdmissible(self, crossed)) continue;
         if (self.diagnostics) |d| {
-            d.addFmt(.err, span, "argument {d}: '{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an 'abi(.c)' function value", .{ i + 1, self.formatTypeName(src_ty) });
+            d.addFmt(.err, span, "argument {d}: '{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value", .{ i + 1, self.formatTypeName(src_ty) });
         }
     }
 }

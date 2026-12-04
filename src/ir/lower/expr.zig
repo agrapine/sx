@@ -4590,7 +4590,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             // Coercing a bare fn name to a fn-pointer
                             // type — the call_conv must match. A
                             // default-conv sx fn assigned to a
-                            // abi(.c) slot (e.g. passed to
+                            // @abi(.c) slot (e.g. passed to
                             // pthread_create) would otherwise crash at
                             // runtime when the C caller doesn't supply
                             // the implicit __sx_ctx arg.
@@ -4599,8 +4599,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                 const func_cc = target_fn.call_conv;
                                 if (func_cc != tt_info.function.call_conv) {
                                     if (self.diagnostics) |d| {
-                                        const want_cc = if (tt_info.function.call_conv == .c) "abi(.c)" else "default sx convention";
-                                        const have_cc = if (func_cc == .c) "abi(.c)" else "default sx convention";
+                                        const want_cc = if (tt_info.function.call_conv == .c) "@abi(.c)" else "default sx convention";
+                                        const have_cc = if (func_cc == .c) "@abi(.c)" else "default sx convention";
                                         d.addFmt(.err, node.span, "call-convention mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ eff_fn_name, have_cc, want_cc });
                                     }
                                     break :blk self.poison(.unresolved);

@@ -2611,7 +2611,7 @@ pub const TypeTable = struct {
                     buf.appendSlice(alloc, " -> ") catch break :blk "(?)";
                     buf.appendSlice(alloc, self.formatTypeName(alloc, f.ret, leaf)) catch break :blk "(?)";
                 }
-                if (f.call_conv == .c) buf.appendSlice(alloc, " abi(.c)") catch break :blk "(?)";
+                if (f.call_conv == .c) buf.appendSlice(alloc, " @abi(.c)") catch break :blk "(?)";
                 break :blk buf.toOwnedSlice(alloc) catch "(?)";
             },
             .closure => |co| blk: {

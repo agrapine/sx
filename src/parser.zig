@@ -449,7 +449,7 @@ pub const Parser = struct {
             }
         }
 
-        // Runtime-class binding: `Name :: @JniClass("path", extends = Super, implements = .[I], main = true) extern { … }`
+        // Runtime-class binding: `Name :: @JniClass("path", extends = Super, implements = .[I], main = true) @extern() { … }`
         if (self.tokens.tag(self.tok) == .at_identifier) {
             if (self.runtimeKindForAtName(self.tokens.slice(self.tok))) |kind| {
                 return self.parseRuntimeClassDecl(name, start_pos, kind, name_is_raw);
@@ -599,11 +599,10 @@ pub const Parser = struct {
             return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
         }
 
-        if (self.tokens.tag(self.tok) == .kw_extern) {
-            // name : type extern [LIB] ["csym"];   (extern data global, resolved
+        if (self.tokens.tag(self.tok) == .at_extern) {
+            // name : type @extern(LIB, "csym");   (extern data global, resolved
             // at link time)
-            self.advance();
-            const tail = try self.parseLinkageTail(true);
+            const tail = try self.parseLinkage(.lib_and_symbol);
             try self.expectStatementEnd();
             return try self.createNode(start_pos, .{ .var_decl = .{
                 .name = name,
@@ -617,7 +616,7 @@ pub const Parser = struct {
             } });
         }
 
-        return self.fail("expected ':', '=', ';', or 'extern' after type annotation");
+        return self.fail("expected ':', '=', ';', or '@extern(…)' after type annotation");
     }
 
     /// Parse a function/method/lambda/closure/fn-pointer return type.
@@ -923,14 +922,14 @@ pub const Parser = struct {
                 self.advance(); // skip '->'
                 const return_type = try self.parseFnReturnType();
                 const abi = try self.parseOptionalAbi();
-                // A type has no linkage slot, so `abi(.c)` is the only spelling
+                // A type has no linkage slot, so `@abi(.c)` is the only spelling
                 // that gives the tail its C signature.
                 if (is_c_variadic) {
                     if (abi == .naked) {
-                        return self.failAt(tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use 'abi(.c)'");
+                        return self.failAt(tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)'");
                     }
                     if (abi != .c) {
-                        return self.failAt(tail_span, "a C-variadic '...' tail requires 'abi(.c)'");
+                        return self.failAt(tail_span, "a C-variadic '...' tail requires '@abi(.c)'");
                     }
                 }
                 return try self.createNode(start, .{ .function_type_expr = .{
@@ -1586,13 +1585,22 @@ pub const Parser = struct {
         open_variant_span: ?ast.Span,
     ) anyerror!*Node {
 
-        // Optional `struct abi(.c) extern <lib> { … }` annotation.
-        const struct_abi = try self.parseOptionalAbi();
-        const struct_extern = self.parseOptionalExternExport();
-        var struct_extern_lib: ?[]const u8 = null;
-        if (struct_extern != .none) {
-            struct_extern_lib = (try self.parseLinkageTail(false)).lib;
-        }
+        // Optional `struct @abi(.c) @extern(LIB) { … }` attributes, in either
+        // order.
+        var struct_abi: ?ast.ABI = null;
+        var struct_linkage: ?Linkage = null;
+        while (true) switch (self.tokens.tag(self.tok)) {
+            .at_abi => {
+                if (struct_abi != null) return self.fail("a struct takes one '@abi(…)'");
+                struct_abi = try self.parseOptionalAbi();
+            },
+            .at_extern, .at_export => {
+                if (struct_linkage != null) return self.fail("a struct takes one '@extern(…)' or '@export(…)'");
+                struct_linkage = try self.parseLinkage(.lib);
+            },
+            else => break,
+        };
+        const struct_extern_lib: ?[]const u8 = if (struct_linkage) |l| l.lib else null;
 
         // Optional type params: struct($N: u32, $T: Type) { ... }
         var type_params = std.ArrayList(ast.StructTypeParam).empty;
@@ -1821,7 +1829,7 @@ pub const Parser = struct {
             .type_params = try type_params.toOwnedSlice(self.allocator),
             .methods = try methods.toOwnedSlice(self.allocator),
             .constants = try constants.toOwnedSlice(self.allocator),
-            .abi = struct_abi,
+            .abi = struct_abi orelse .default,
             .extern_lib = struct_extern_lib,
             .is_raw = name_is_raw,
             .open_variant_of = open_variant_of,
@@ -2254,13 +2262,12 @@ pub const Parser = struct {
             return self.fail("'main = true' is only legal on @JniClass or @ObjcClass");
         }
 
-        // Postfix `extern` / `export` after the constructor:
-        //   `… extern { … }`  ⇒ reference an existing runtime class.
-        //   `… export { … }`  ⇒ define + register a new sx class (the default).
+        // `@extern()` / `@export()` after the constructor:
+        //   `… @extern() { … }`  ⇒ reference an existing runtime class.
+        //   `… @export() { … }`  ⇒ define + register a new sx class (the default).
         var is_extern_eff = false;
-        if (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export) {
-            is_extern_eff = self.tokens.tag(self.tok) == .kw_extern;
-            self.advance();
+        if (self.tokens.tag(self.tok) == .at_extern or self.tokens.tag(self.tok) == .at_export) {
+            is_extern_eff = (try self.parseLinkage(.none)).modifier == .extern_;
         }
 
         try self.expect(.l_brace);
@@ -2941,7 +2948,7 @@ pub const Parser = struct {
     fn parseAtFnDecl(self: *Parser, name: []const u8, name_span: ast.Span, start_pos: u32, name_is_raw: bool) anyerror!*Node {
         const list = try self.parseParams();
         if (list.is_c_variadic) {
-            return self.failAt(list.tail_span, "a C-variadic '...' tail requires 'abi(.c)', 'extern', or 'export'");
+            return self.failAt(list.tail_span, "a C-variadic '...' tail requires '@abi(.c)', '@extern(…)', or '@export(…)'");
         }
         const params = list.params;
 
@@ -3003,52 +3010,34 @@ pub const Parser = struct {
                 return self.fail("a '@set' accessor takes exactly the receiver and one value parameter");
         }
 
-        const cpu = try self.parseFnAnnotations();
-        const abi = cpu.abi orelse .default;
-        const extern_export = self.parseOptionalExternExport();
-        if (cpu.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
-            return self.failAt(cpu.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
-
-        // `extern` and `export` are mutually exclusive — one declaration is either
-        // an import or a definition, never both. Reject the redundant second keyword
-        // with a clear message rather than the bare "expected ';'" the body parser
-        // would otherwise emit.
-        if (extern_export != .none and (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export)) {
-            return self.fail("conflicting linkage: 'extern' and 'export' cannot be combined — a declaration is either an import ('extern') or a definition ('export')");
-        }
+        const ann = try self.parseFnAnnotations();
+        const abi = ann.abi orelse .default;
+        const linkage: Linkage = ann.linkage orelse .{ .modifier = .none };
+        const extern_export = linkage.modifier;
+        if (ann.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
+            return self.failAt(ann.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
 
         // A `...` tail is legal only on an EFFECTIVE-C SIGNATURE: a
-        // definition carrying `abi(.c)` or `export`, or an `extern` declaration.
-        // Every one of those emits the C shape with no implicit sx context.
+        // definition carrying `@abi(.c)` or `@export(…)`, or an `@extern(…)`
+        // declaration. Every one of those emits the C shape with no implicit
+        // sx context.
         if (param_list.is_c_variadic) {
             if (abi == .naked) {
-                return self.failAt(param_list.tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use 'abi(.c)' or omit it on an 'extern' or 'export'");
+                return self.failAt(param_list.tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'");
             }
             if (abi != .c and extern_export == .none) {
-                return self.failAt(param_list.tail_span, "a C-variadic '...' tail requires 'abi(.c)', 'extern', or 'export'");
+                return self.failAt(param_list.tail_span, "a C-variadic '...' tail requires '@abi(.c)', '@extern(…)', or '@export(…)'");
             }
-        }
-
-        // Optional `[LIB] ["csym"]` tail after extern/export — a library-alias
-        // ident then a C symbol-name string, both optional (mirrors
-        // `extern LIB "csym"`). Stored on extern_lib/extern_name; the rename
-        // is consumed in `declareFunction`, the lib reference in Part B.
-        var extern_lib: ?[]const u8 = null;
-        var extern_name: ?[]const u8 = null;
-        if (extern_export != .none) {
-            const tail = try self.parseLinkageTail(true);
-            extern_lib = tail.lib;
-            extern_name = tail.name;
         }
 
         // Body: block `{ ... }`, arrow `=> expr;`, or #compiler marker.
-        // An `extern` import has NO body — just `;`. The extern_export modifier
+        // An `@extern` import has NO body — just `;`. The extern_export modifier
         // carries the linkage; we synthesize an empty block as the (non-optional)
         // body placeholder, and lowering routes on the modifier rather than this
-        // block (no `*_expr` node — naming-constraint rule). `export` keeps its
+        // block (no `*_expr` node — naming-constraint rule). `@export` keeps its
         // `{ … }` body and flows through the normal chain below.
         var is_arrow = false;
-        const body = if (cpu.llvm_intrinsic != null) blk: {
+        const body = if (ann.llvm_intrinsic != null) blk: {
             if (self.tokens.tag(self.tok) != .semicolon)
                 return self.fail("an '@intrinsic' declaration has no body: the LLVM intrinsic is its implementation");
             const semi_start = self.tokens.start(self.tok);
@@ -3083,39 +3072,49 @@ pub const Parser = struct {
             .is_arrow = is_arrow,
             .abi = abi,
             .extern_export = extern_export,
-            .extern_lib = extern_lib,
-            .extern_name = extern_name,
+            .extern_lib = linkage.lib,
+            .extern_name = linkage.name,
             .name_span = name_span,
             .is_raw = name_is_raw,
             .is_get = is_get,
             .is_set = is_set,
             .is_c_variadic = param_list.is_c_variadic,
-            .llvm_intrinsic = cpu.llvm_intrinsic,
-            .llvm_intrinsic_span = cpu.llvm_intrinsic_span,
-            .cpu_require = cpu.require,
-            .cpu_enable = cpu.enable,
+            .llvm_intrinsic = ann.llvm_intrinsic,
+            .llvm_intrinsic_span = ann.llvm_intrinsic_span,
+            .cpu_require = ann.require,
+            .cpu_enable = ann.enable,
         } });
     }
 
     const FnAnnotations = struct {
         abi: ?ast.ABI = null,
+        linkage: ?Linkage = null,
         llvm_intrinsic: ?[]const u8 = null,
         llvm_intrinsic_span: ast.Span = .{ .start = 0, .end = 0 },
         require: ?ast.CpuFeatureSet = null,
         enable: ?ast.CpuFeatureSet = null,
     };
 
-    /// The `abi(…)`, `@intrinsic("llvm.…")`, `@cpu.require(…)` and
-    /// `@cpu.enable(…)` annotations after a function's return type, in any
-    /// order, each at most once.
+    /// The `@abi(…)`, `@extern(…)` or `@export(…)`, `@intrinsic("llvm.…")`,
+    /// `@cpu.require(…)` and `@cpu.enable(…)` annotations after a function's
+    /// return type, in any order, each at most once.
     fn parseFnAnnotations(self: *Parser) anyerror!FnAnnotations {
         var out: FnAnnotations = .{};
         while (true) {
             const ann_start = self.tokens.start(self.tok);
             switch (self.tokens.tag(self.tok)) {
-                .kw_abi => {
-                    if (out.abi != null) return self.fail("a function takes one 'abi(…)'");
+                .at_abi => {
+                    if (out.abi != null) return self.fail("a function takes one '@abi(…)'");
                     out.abi = try self.parseOptionalAbi();
+                },
+                .at_extern, .at_export => {
+                    if (out.linkage) |prior| {
+                        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+                        if (is_extern != (prior.modifier == .extern_))
+                            return self.fail("conflicting linkage: '@extern' and '@export' cannot be combined — a declaration is either an import ('@extern') or a definition ('@export')");
+                        return self.fail(if (is_extern) "a function takes one '@extern(…)'" else "a function takes one '@export(…)'");
+                    }
+                    out.linkage = try self.parseLinkage(.lib_and_symbol);
                 },
                 .at_intrinsic => {
                     if (out.llvm_intrinsic != null) return self.fail("a function takes one '@intrinsic'");
@@ -3277,7 +3276,7 @@ pub const Parser = struct {
             self.advance();
             const param_list = try self.parseParamsUntil(.pipe);
             if (param_list.is_c_variadic) {
-                return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R abi(.c)'; Closure values carry an sx environment");
+                return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R @abi(.c)'; Closure values carry an sx environment");
             }
             params = param_list.params;
             env = try self.parseEnv();
@@ -5162,7 +5161,7 @@ pub const Parser = struct {
         // A closure carries an sx environment, so it has no C signature to hang
         // a tail on; the C-variadic function pointer is a function TYPE.
         if (param_list.is_c_variadic) {
-            return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R abi(.c)'; Closure values carry an sx environment");
+            return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R @abi(.c)'; Closure values carry an sx environment");
         }
         const params = param_list.params;
         const env = try self.parseEnv();
@@ -5268,14 +5267,14 @@ pub const Parser = struct {
 
     fn isFunctionDef(self: *Parser) bool {
         const tag = self.peekPastParens() orelse return false;
-        // `(T1, T2) -> R` without a trailing body (`{`, `=>`, or an extern/
+        // `(T1, T2) -> R` without a trailing body (`{`, `=>`, or a linkage/
         // builtin marker) is a function-type literal, not a function def.
         if (tag == .arrow) return self.hasFnBodyAfterArrow();
-        // `kw_extern`/`kw_export`: a postfix linkage modifier (e.g. `f :: () extern;`
-        // with no return type) marks a fn decl just like `abi(...)`.
+        // `@extern(…)`/`@export(…)`: a linkage attribute (e.g. `f :: () @extern();`
+        // with no return type) marks a fn decl just like `@abi(…)`.
         // `@set` is a bodied accessor with NO return type, so it sits directly
         // after `)` (`(self, v) @set { … }`) — a fn-def marker like `{`/`=>`.
-        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .kw_abi or tag == .kw_extern or tag == .kw_export or
+        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .at_abi or tag == .at_extern or tag == .at_export or
             tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable;
     }
 
@@ -5329,15 +5328,15 @@ pub const Parser = struct {
                 .at_intrinsic, .at_cpu_require, .at_cpu_enable => return true,
                 else => {},
             }
-            // Postfix linkage modifier after the return type: `-> R extern;` /
-            // `-> R export { … }` (and `-> R abi(.c) extern`). Marks a fn def.
-            if (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export) return true;
+            // A linkage attribute after the return type: `-> R @extern();` /
+            // `-> R @export() { … }` (and `-> R @abi(.c) @extern()`). Marks a fn def.
+            if (self.tokens.tag(self.tok) == .at_extern or self.tokens.tag(self.tok) == .at_export) return true;
             if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isTypeKeyword() or
-                // `abi(...)` states a convention, not a body: `-> R abi(.c) { … }`
-                // is a definition and `-> R abi(.c);` a function-type alias, so
+                // `@abi(…)` states a convention, not a body: `-> R @abi(.c) { … }`
+                // is a definition and `-> R @abi(.c);` a function-type alias, so
                 // the scan reads through the annotation to whatever follows.
                 // (Its `(`/`.`/name/`)` tokens are already skipped below.)
-                self.tokens.tag(self.tok) == .kw_abi or
+                self.tokens.tag(self.tok) == .at_abi or
                 // A compiler-formed `@Init(T)` is a type spelling like any
                 // other here: skipping it keeps the scan on course to the body
                 // brace, so the decl is classified as a fn DEF and the
@@ -5377,11 +5376,15 @@ pub const Parser = struct {
         return false;
     }
 
+    /// `@abi(.c)` or `@abi(.naked)`; `.default` when the current token is
+    /// not `@abi`.
     fn parseOptionalAbi(self: *Parser) anyerror!ast.ABI {
-        if (self.tokens.tag(self.tok) != .kw_abi) return .default;
+        if (self.tokens.tag(self.tok) != .at_abi) return .default;
         self.advance();
         try self.expect(.l_paren);
-        try self.expect(.dot);
+        if (self.tokens.tag(self.tok) != .dot)
+            return self.fail("'@abi' takes the ABI name: '@abi(.c)' or '@abi(.naked)'");
+        self.advance();
         if (self.tokens.tag(self.tok) != .identifier)
             return self.fail("expected ABI name ('.c' or '.naked') after '.'");
         const abi_name = self.tokens.slice(self.tok);
@@ -5396,42 +5399,63 @@ pub const Parser = struct {
         return abi;
     }
 
-    const LinkageTail = struct {
+    const Linkage = struct {
+        modifier: ast.ExternExportModifier,
         lib: ?[]const u8 = null,
         name: ?[]const u8 = null,
     };
 
-    /// The `[LIB] ["csym"]` tail after `extern` / `export`. Both slots are
-    /// optional, LIB may be a dotted path, and the declaration's `;` is what
-    /// closes the tail.
-    fn parseLinkageTail(self: *Parser, admits_symbol: bool) !LinkageTail {
-        var tail: LinkageTail = .{};
-        if (self.tokens.tag(self.tok) == .identifier) {
-            tail.lib = (try self.parseQualifiedName()).name;
+    /// The arguments a declaration admits in `@extern(…)` / `@export(…)`.
+    const LinkageArgs = enum {
+        /// A function or a global: `@extern(LIB, "sym")`, either slot
+        /// optional; `@export("sym")`, the slot optional.
+        lib_and_symbol,
+        /// A struct: `@extern(LIB)`, the slot optional; `@export()`.
+        lib,
+        /// A runtime class: `@extern()` or `@export()`.
+        none,
+    };
+
+    /// `@extern(…)` or `@export(…)`, the attribute token current. LIB may be
+    /// a dotted path. An `@export` defines its symbol here, so it names no
+    /// library.
+    fn parseLinkage(self: *Parser, args: LinkageArgs) anyerror!Linkage {
+        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+        self.advance();
+        try self.expect(.l_paren);
+        var out: Linkage = .{ .modifier = if (is_extern) .extern_ else .export_ };
+        const admits_symbol = args == .lib_and_symbol;
+        var wants_symbol = admits_symbol;
+        if (is_extern and args != .none and self.tokens.tag(self.tok) == .identifier) {
+            out.lib = (try self.parseQualifiedName()).name;
+            wants_symbol = admits_symbol and self.tokens.tag(self.tok) == .comma;
+            if (wants_symbol) {
+                self.advance();
+                if (self.tokens.tag(self.tok) != .string_literal)
+                    return self.fail("expected the symbol name as a string literal: '@extern(LIB, \"sym\")'");
+            }
         }
-        if (!admits_symbol) return tail;
-        if (self.tokens.tag(self.tok) == .string_literal) {
+        if (wants_symbol and self.tokens.tag(self.tok) == .string_literal) {
             const raw = self.tokens.slice(self.tok);
-            tail.name = raw[1 .. raw.len - 1];
+            out.name = raw[1 .. raw.len - 1];
             self.advance();
         }
-        return tail;
-    }
-
-    /// Postfix linkage modifier in the slot after `abi(...)`:
-    /// `extern` (import) or `export` (define + expose), or `.none` if neither.
-    fn parseOptionalExternExport(self: *Parser) ast.ExternExportModifier {
-        switch (self.tokens.tag(self.tok)) {
-            .kw_extern => {
-                self.advance();
-                return .extern_;
-            },
-            .kw_export => {
-                self.advance();
-                return .export_;
-            },
-            else => return .none,
-        }
+        if (self.tokens.tag(self.tok) != .r_paren) return self.fail(switch (args) {
+            .lib_and_symbol => if (is_extern)
+                "'@extern' takes an optional library and an optional symbol name: '@extern()', '@extern(LIB)', '@extern(\"sym\")' or '@extern(LIB, \"sym\")'"
+            else
+                "'@export' takes an optional symbol name: '@export()' or '@export(\"sym\")'",
+            .lib => if (is_extern)
+                "a struct's '@extern' takes an optional library: '@extern()' or '@extern(LIB)'"
+            else
+                "a struct's '@export' takes no argument: '@export()'",
+            .none => if (is_extern)
+                "a runtime class's '@extern' takes no argument: '@extern()'"
+            else
+                "a runtime class's '@export' takes no argument: '@export()'",
+        });
+        self.advance();
+        return out;
     }
 
     fn assignmentInfo(tag: Tag) ?ast.Assignment.Op {
@@ -5489,9 +5513,6 @@ pub const Parser = struct {
             .kw_impl,
             .kw_Self,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
             .kw_as,
             .kw_private,
@@ -5560,6 +5581,9 @@ pub const Parser = struct {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -5712,9 +5736,6 @@ pub const Parser = struct {
             .kw_impl,
             .kw_Self,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
             .kw_as,
             .kw_private,
@@ -5778,6 +5799,9 @@ pub const Parser = struct {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -6220,25 +6244,6 @@ test "parse minimal main" {
     try std.testing.expectEqual(@as(i64, 42), body.data.block.stmts[0].data.int_literal.value);
 }
 
-test "parseOptionalExternExport recognizes linkage keywords (unconsumed)" {
-    // The helper maps the keywords; no decl path calls it, so drive it
-    // directly.
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    {
-        var parser = try Parser.init(arena.allocator(), "extern");
-        try std.testing.expectEqual(ast.ExternExportModifier.extern_, parser.parseOptionalExternExport());
-    }
-    {
-        var parser = try Parser.init(arena.allocator(), "export");
-        try std.testing.expectEqual(ast.ExternExportModifier.export_, parser.parseOptionalExternExport());
-    }
-    {
-        var parser = try Parser.init(arena.allocator(), "foo");
-        try std.testing.expectEqual(ast.ExternExportModifier.none, parser.parseOptionalExternExport());
-    }
-}
-
 test "extern/export AST fields default to absent (unconsumed)" {
     // FnDecl.extern_export defaults to .none on a normally-parsed function;
     // the fn-decl path does not consume the modifier.
@@ -6386,9 +6391,9 @@ test "parse void function with builtin body" {
 }
 
 test "parse void function with extern import" {
-    // A postfix `extern LIB` fn import builds an empty-block body +
+    // An `@extern(LIB)` fn import builds an empty-block body +
     // extern_export = .extern_ + extern_lib.
-    const source = "InitWindow :: (width: i32, height: i32, title: *u8) -> void extern rl;";
+    const source = "InitWindow :: (width: i32, height: i32, title: *u8) -> void @extern(rl);";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(), source);
@@ -6724,9 +6729,9 @@ test "a parenthesized closure literal is a block tail" {
     try std.testing.expect(branch.data.block.stmts[0].data == .lambda);
 }
 
-test "a closure literal takes no `=>` and no abi tail" {
+test "a closure literal takes no `=>` and no @abi tail" {
     try expectParseErrorAt("f :: () { g := |x: i32| => x; }", "unexpected token in expression", 24);
-    try expectParseErrorAt("f :: () { g := |x: i32| abi(.c) x; }", "unexpected token in expression", 24);
+    try expectParseErrorAt("f :: () { g := |x: i32| @abi(.c) x; }", "unexpected token in expression", 24);
 }
 
 test "a closure literal cannot open a statement" {
@@ -7307,7 +7312,7 @@ test "round-trip print: function, closure, binder and inline aggregate types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][:0]const u8{
-        "(n: i32, [*]u8, ...) -> i32 abi(.c)",
+        "(n: i32, [*]u8, ...) -> i32 @abi(.c)",
         "Closure(*Event, ..$args) -> (i64, !)",
         "Closure(..A) -> R",
         "$T/Eq",

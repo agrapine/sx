@@ -309,7 +309,7 @@ pub const Compilation = struct {
         var violations = ir.verify.verifyModule(&module, lowering.allowedRecovery());
         defer violations.deinit();
         ir.verify.require(&module, violations);
-        // Every `extern <ref>` must name a @library constant or a named
+        // Every `@extern(<ref>)` must name a @library constant or a named
         // `@import c` unit — a typo'd ref otherwise resolves silently through
         // whatever image happens to carry the symbol. Runs after `lowerRoot`,
         // which splices each selected module-scope expansion group into

@@ -160,21 +160,21 @@ pub const Root = struct {
     decls: []const *Node,
 };
 
-/// ABI / calling-convention annotation written as the postfix `abi(.x)` form on a
-/// function declaration or function-type literal.
+/// ABI / calling-convention attribute `@abi(.x)` on a function declaration or
+/// function-type literal.
 /// - `.default` — no annotation: the ordinary sx-internal convention (implicit
 ///   context, sx ABI). There is no surface spelling for `.default`; it is the
-///   value when `abi(...)` is absent.
+///   value when `@abi(...)` is absent.
 /// - `.c` — C ABI / cdecl, no implicit context.
 /// - `.naked` — a naked function (inline asm body), no calling-convention
 ///   prologue/epilogue. The body is responsible for its own `ret`; args arrive
 ///   in ABI registers (no frame, no implicit `__sx_ctx`).
 pub const ABI = enum { default, c, naked };
 
-/// Linkage modifier written in the postfix slot after `abi(...)`:
-/// `name :: (sig) -> Ret [abi(.x)] [extern | export] [lib] [;|{…}];`
-/// `extern` = import (external linkage, no sx ctx — `extern`'s role);
-/// `export` = define + expose (body + external linkage + no ctx).
+/// Linkage attribute after the return type:
+/// `name :: (sig) -> Ret [@abi(.x)] [@extern(LIB, "csym") | @export("csym")] [;|{…}];`
+/// `@extern` = import (external linkage, no sx ctx);
+/// `@export` = define + expose (body + external linkage + no ctx).
 /// Variants carry a trailing `_` to dodge the Zig keywords. `.none` = no linkage
 /// modifier (the ordinary sx-internal decl).
 pub const ExternExportModifier = enum { none, extern_, export_ };
@@ -188,10 +188,10 @@ pub const FnDecl = struct {
     is_arrow: bool = false,
     abi: ABI = .default,
     extern_export: ExternExportModifier = .none,
-    /// Optional library reference + symbol-name override for an `extern`/`export`
-    /// function. Both optional: `extern` alone resolves the sx name against the
-    /// default-linked libs; `extern LIB` names the source library;
-    /// `extern "csym"` renames the symbol.
+    /// Optional library reference + symbol-name override for an `@extern`/`@export`
+    /// function. Both optional: `@extern` alone resolves the sx name against the
+    /// default-linked libs; `@extern(LIB)` names the source library;
+    /// `@extern("csym")` renames the symbol.
     extern_lib: ?[]const u8 = null,
     extern_name: ?[]const u8 = null,
     /// Span of the function's name token, for the reserved-type-name decl
@@ -222,7 +222,7 @@ pub const FnDecl = struct {
     /// The parameter list ends in `...` — a C-variadic tail, which binds no
     /// name and no type and is therefore a signature flag rather than a
     /// `Param`. Legal only on an effective-C signature: a definition carrying
-    /// `abi(.c)` or `export`, or an `extern` declaration. `params` holds only
+    /// `@abi(.c)` or `@export`, or an `@extern` declaration. `params` holds only
     /// the fixed parameters, so the fixed count is `params.len`.
     is_c_variadic: bool = false,
     /// True for a compiler-synthesized `@test("...") { ... }` body function.
@@ -263,7 +263,7 @@ pub const TestDecl = struct {
 };
 
 /// True when `fd` declares an EFFECTIVE-C SIGNATURE: a definition carrying
-/// `abi(.c)` or `export`, or an `extern` declaration. Each emits the C shape
+/// `@abi(.c)` or `@export`, or an `@extern` declaration. Each emits the C shape
 /// with no implicit sx context, so the C-only signature spellings — the `...`
 /// tail and the by-value `@VaList` parameter — belong exactly here.
 pub fn isEffectiveCSignature(fd: *const FnDecl) bool {
@@ -271,7 +271,7 @@ pub fn isEffectiveCSignature(fd: *const FnDecl) bool {
 }
 
 /// True when a call passes `fd` its arguments by the C convention with no
-/// implicit sx context: an effective-C signature, or an `abi(.naked)` function,
+/// implicit sx context: an effective-C signature, or an `@abi(.naked)` function,
 /// whose asm reads the C argument registers.
 pub fn takesCConvention(fd: *const FnDecl) bool {
     return isEffectiveCSignature(fd) or fd.abi == .naked;
@@ -389,7 +389,7 @@ pub const AsmOperand = struct {
 /// §II.2 Deviation 6). Template only — no operands, no `volatile`, no
 /// `clobbers`, no `%` substitution. Lowers to `LLVMAppendModuleInlineAsm`;
 /// multiple blocks concatenate in source order. Symbols it defines are reached
-/// with a lib-less `extern` declaration.
+/// with a lib-less `@extern` declaration.
 pub const AsmGlobal = struct {
     template: *Node, // string-literal / `@string` heredoc node
 };
@@ -539,7 +539,7 @@ pub const VarDecl = struct {
     name_span: Span,
     type_annotation: ?*Node,
     value: ?*Node,
-    /// `extern`-global form `g : T extern [LIB] ["csym"];` — a reference to a
+    /// `@extern`-global form `g : T @extern(LIB, "csym");` — a reference to a
     /// global defined elsewhere (external linkage, resolved at link time).
     /// `extern_lib` is the optional source-library reference and `extern_name`
     /// the optional symbol-name override.
@@ -663,9 +663,9 @@ pub const StructDecl = struct {
     type_params: []const StructTypeParam = &.{},
     methods: []const *Node = &.{}, // fn_decl nodes for struct methods
     constants: []const *Node = &.{}, // const_decl nodes for struct-level constants
-    /// `struct abi(.c) extern <lib> { … }`. Parse-only: no later pass reads it.
+    /// `struct @abi(.c) @extern(<lib>) { … }`. Parse-only: no later pass reads it.
     abi: ABI = .default,
-    /// The `<lib>` after a struct's `extern`. Parse-only.
+    /// The `<lib>` of a struct's `@extern(<lib>)`. Parse-only.
     extern_lib: ?[]const u8 = null,
     /// True when the declared NAME was a backtick raw identifier
     /// (`` `i32 :: struct { … } ``) — exempt from the reserved-type-name decl
@@ -1163,7 +1163,7 @@ pub const FunctionTypeExpr = struct {
     abi: ABI = .default,
     /// The parameter list ends in `...` — a C-variadic tail, which binds no
     /// name and no type and is therefore a signature flag rather than an entry
-    /// of `param_types`. Legal only with `abi(.c)`, so the fixed count is
+    /// of `param_types`. Legal only with `@abi(.c)`, so the fixed count is
     /// `param_types.len` and may be zero.
     is_c_variadic: bool = false,
 };
@@ -1334,7 +1334,7 @@ pub const RuntimeClassDecl = struct {
     runtime: RuntimeKind,
     members: []const RuntimeClassMember = &.{},
     extends_span: Span = .{ .start = 0, .end = 0 }, // the alias right of `extends =`
-    is_extern: bool = false, // `@ObjcClass(…) extern` — class is provided by the runtime; we only reference it (vs `export`, which defines + registers a new sx class)
+    is_extern: bool = false, // `@ObjcClass(…) @extern()` — class is provided by the runtime; we only reference it (vs `@export()`, which defines + registers a new sx class)
     is_main: bool = false, // `main = true` / `main = true` — class is the launchable entry (Activity / UIApplicationDelegate / ...)
     /// True when the sx-side alias NAME was a backtick raw identifier — exempt
     /// from the reserved-type-name decl check.

@@ -1874,7 +1874,7 @@ pub const Ops = struct {
 
         // Read the fn-pointer type's calling convention. A `.c` fn pointer's
         // call site must mirror declareFunction's C-ABI signature for an
-        // sx-defined abi(.c) callee: coerced params, coerced
+        // sx-defined @abi(.c) callee: coerced params, coerced
         // small-struct return, sret for >16 B non-HFA returns.
         const fp_is_c_abi: bool = if (callee_ir_ty) |cty| blk: {
             if (!cty.isBuiltin()) {

@@ -1,6 +1,6 @@
 // Java source emission for sx-defined `@JniClass("...") { ... }` decls.
 //
-// Given a `RuntimeClassDecl` that is not `extern`, emit a `.java` source
+// Given a `RuntimeClassDecl` that is not `@extern`, emit a `.java` source
 // file that:
 //
 //   - declares a `public class` at the runtime_path's package + simple

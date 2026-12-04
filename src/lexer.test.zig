@@ -102,10 +102,12 @@ test "lex the reserved keyword spellings" {
     }, tl.tags);
 }
 
-test "abi/extern/export lex as keywords" {
-    var tl = try lexT("abi extern export");
+test "@abi, @extern and @export lex as directives; abi, extern and export are identifiers" {
+    var tl = try lexT("@abi @extern @export abi extern export");
     defer deinitT(&tl);
-    try std.testing.expectEqualSlices(Tag, &.{ .kw_abi, .kw_extern, .kw_export, .eof }, tl.tags);
+    try std.testing.expectEqualSlices(Tag, &.{
+        .at_abi, .at_extern, .at_export, .identifier, .identifier, .identifier, .eof,
+    }, tl.tags);
 }
 
 test "i32/u8/bool/string stay identifiers" {

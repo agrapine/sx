@@ -398,8 +398,8 @@ pub fn processCImport(
                 try mapCTypeToSxNode(allocator, ret_str);
 
             // Extern-import body: an empty block + `extern_export = .extern_` (no
-            // LIB / csym — symbols resolve at runtime). Same shape the postfix
-            // `extern` keyword produces; lowering reads `extern_export`.
+            // LIB / csym — symbols resolve at runtime). Same shape the
+            // `@extern` attribute produces; lowering reads `extern_export`.
             const extern_body = try allocator.create(Node);
             extern_body.* = .{
                 .span = .{ .start = 0, .end = 0 },
@@ -523,7 +523,7 @@ const ExternRefCheck = struct {
         for (decls) |d| {
             switch (d.data) {
                 .fn_decl => |fd| {
-                    // A library reference rides on the `extern LIB` keyword
+                    // A library reference rides on the `@extern(LIB)` attribute
                     // (extern_lib); it must name a declared @library / @import c unit.
                     if (fd.extern_export != .extern_) continue;
                     const ref = fd.extern_lib orelse continue;
@@ -542,7 +542,7 @@ const ExternRefCheck = struct {
     }
 };
 
-/// Validate every `extern <ref>` in the merged program: the ref must
+/// Validate every `@extern(<ref>)` in the merged program: the ref must
 /// name a `@library` constant or a NAMED `@import c` unit. Refs are
 /// author-side module-local names, but modules merge flat or
 /// namespaced into one tree, so existence is checked program-wide.

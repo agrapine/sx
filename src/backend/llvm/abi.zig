@@ -101,7 +101,7 @@ pub const AbiLowering = struct {
     /// `is_extern_c_api` knob. When true, sx `string` / `[]T` slices
     /// collapse to `ptr` — the libc convention where the user writes
     /// `string` to mean `char *` and the length is dropped. When
-    /// false (sx-internal `abi(.c)` like block trampolines), the
+    /// false (sx-internal `@abi(.c)` like block trampolines), the
     /// full slice shape is preserved and goes through the general
     /// struct-coerce path.
     pub fn abiCoerceParamTypeEx(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool) c.LLVMTypeRef {

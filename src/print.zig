@@ -643,8 +643,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeAll(" : ");
                 try emit(ta, Level.open, writer);
                 if (v.is_extern) {
-                    try writer.writeAll(" extern");
-                    try printLinkageTail(v.extern_lib, v.extern_name, writer);
+                    try printLinkage("@extern", v.extern_lib, v.extern_name, writer);
                 } else if (v.value) |val| {
                     try writer.writeAll(" = ");
                     try emit(val, Level.open, writer);
@@ -1199,17 +1198,19 @@ fn printSentinel(sentinel: ?i64, writer: Writer) anyerror!void {
 fn printAbi(abi: ast.ABI, writer: Writer) anyerror!void {
     switch (abi) {
         .default => {},
-        .c => try writer.writeAll(" abi(.c)"),
-        .naked => try writer.writeAll(" abi(.naked)"),
+        .c => try writer.writeAll(" @abi(.c)"),
+        .naked => try writer.writeAll(" @abi(.naked)"),
     }
 }
 
-fn printLinkageTail(lib: ?[]const u8, name: ?[]const u8, writer: Writer) anyerror!void {
-    if (lib) |l| {
-        try writer.writeByte(' ');
-        try writer.writeAll(l);
+fn printLinkage(head: []const u8, lib: ?[]const u8, name: ?[]const u8, writer: Writer) anyerror!void {
+    try writer.print(" {s}(", .{head});
+    if (lib) |l| try writer.writeAll(l);
+    if (name) |n| {
+        if (lib != null) try writer.writeAll(", ");
+        try writer.print("\"{s}\"", .{n});
     }
-    if (name) |n| try writer.print(" \"{s}\"", .{n});
+    try writer.writeByte(')');
 }
 
 /// `(T, U)` / `(x: T, y: U = d, !E)`: the error channel's name slot holds the
@@ -1303,10 +1304,9 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
     try printAbi(fd.abi, writer);
     switch (fd.extern_export) {
         .none => {},
-        .extern_ => try writer.writeAll(" extern"),
-        .export_ => try writer.writeAll(" export"),
+        .extern_ => try printLinkage("@extern", fd.extern_lib, fd.extern_name, writer),
+        .export_ => try printLinkage("@export", fd.extern_lib, fd.extern_name, writer),
     }
-    if (fd.extern_export != .none) try printLinkageTail(fd.extern_lib, fd.extern_name, writer);
     if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) {
         try writer.writeByte(';');
     } else if (fd.is_arrow) {
@@ -1337,7 +1337,7 @@ fn printStructBody(sd: *const ast.StructDecl, writer: Writer) anyerror!void {
         try writer.writeAll("struct");
     }
     try printAbi(sd.abi, writer);
-    if (sd.extern_lib) |lib| try writer.print(" extern {s}", .{lib});
+    if (sd.extern_lib) |lib| try writer.print(" @extern({s})", .{lib});
     if (sd.type_params.len > 0) {
         try writer.writeByte('(');
         for (sd.type_params, 0..) |tp, i| {
@@ -1448,7 +1448,7 @@ fn printRuntimeClass(rc: *const ast.RuntimeClassDecl, writer: Writer) anyerror!v
     if (implements_open) try writer.writeByte(']');
     if (rc.is_main) try writer.writeAll(", main = true");
     try writer.writeByte(')');
-    if (rc.is_extern) try writer.writeAll(" extern");
+    if (rc.is_extern) try writer.writeAll(" @extern()");
     try writer.writeAll(" {");
     for (rc.members) |member| switch (member) {
         .extends, .implements => {},

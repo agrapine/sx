@@ -725,6 +725,9 @@ pub const Server = struct {
             .{ .label = "@This", .detail = "() -> Type — the enclosing struct, union, enum or member" },
             .{ .label = "@sizeOf", .detail = "(T | tp: Type) -> i64" },
             .{ .label = "@alignOf", .detail = "(T | tp: Type) -> i64" },
+            .{ .label = "@abi", .detail = "(.c | .naked) — the calling convention of a function or a function type" },
+            .{ .label = "@extern", .detail = "(LIB, \"sym\") — import a symbol; each argument is optional" },
+            .{ .label = "@export", .detail = "(\"sym\") — define and expose a symbol; the argument is optional" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
