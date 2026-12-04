@@ -92,7 +92,9 @@ The script does these steps:
    `./scripts/benchmark.sh <framework> <profiles> --save` for sx and then for
    each competitor, and `report.py`. Before each `benchmark.sh`, it records the
    image ID of `httparena-<framework>` (`docker image inspect`) in
-   `image-digests.json`, in the parent directory of `HTTPARENA_CACHE`.
+   `image-digests.json`, in the parent directory of `HTTPARENA_CACHE`. When the
+   image has no ID, the file gets no entry for the framework, and the run
+   continues.
    `benchmark.sh` writes its output to `bench-<framework>.log` of the log
    directory. Each `PROGRESS_EVERY` seconds the script logs the profile,
    connection count and run in progress. An image build of step 3 logs the

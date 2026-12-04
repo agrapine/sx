@@ -324,23 +324,34 @@ validate_sx() {
 }
 
 # Records the image ID of httparena-<framework> in IMAGE_DIGESTS. report.py
-# gives it to each row of a result file of the framework.
+# gives it to each row of a result file of the framework. When the image has
+# no ID, IMAGE_DIGESTS gets no entry for the framework, so that no new row gets
+# the ID of an older image. The file is written whole or not at all.
 record_image_digest() { # framework
     local id
-    id=$(docker image inspect --format '{{.Id}}' "httparena-$1")
+    id=$(docker image inspect --format '{{.Id}}' "httparena-$1" 2>/dev/null || true)
+    if [ -z "$id" ]; then log "image httparena-$1: no image ID to record"; fi
     python3 - "$IMAGE_DIGESTS" "$1" "$id" <<'PY'
 import json
 import os
 import sys
 path, framework, digest = sys.argv[1:]
 digests = {}
-if os.path.exists(path):
+try:
     with open(path) as f:
         digests = json.load(f)
-digests[framework] = digest
-with open(path, "w") as f:
+except FileNotFoundError:
+    pass
+except ValueError as e:
+    print(f"{path} is not JSON ({e}): it starts again with no entry", file=sys.stderr)
+if digest:
+    digests[framework] = digest
+else:
+    digests.pop(framework, None)
+with open(path + ".tmp", "w") as f:
     json.dump(digests, f, indent=2, sort_keys=True)
     f.write("\n")
+os.replace(path + ".tmp", path)
 PY
 }
 
@@ -367,13 +378,14 @@ bench_one() { # framework
 }
 
 report() {
-    local frameworks="sx" base=()
+    local frameworks="sx" base=() digests=()
     if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
     if [ "$MODE" = sx-only ] && [ -f "$HERE/results/latest.json" ]; then
         base=(--base-json "$HERE/results/latest.json")
     fi
+    if [ -f "$IMAGE_DIGESTS" ]; then digests=(--image-digests "$IMAGE_DIGESTS"); fi
     python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
-        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" --image-digests "$IMAGE_DIGESTS" \
+        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" "${digests[@]}" \
         --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
         --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
         --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
