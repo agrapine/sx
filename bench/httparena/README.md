@@ -174,7 +174,9 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
 `report.py` reads HttpArena's `results/<profile>/<conns>/<framework>.json`
 for each profile and framework of the run, and writes `results/latest.json`
 and `results/REPORT.md`. `meta.measured_at` in `latest.json` is the UTC time
-of the report in ISO 8601, for example `2026-11-29T07:58:19Z`.
+of the report in ISO 8601, for example `2026-11-29T07:58:19Z`. It skips a
+result file that is not a JSON object, and logs the file. An `rps` of `null`
+counts as 0.
 
 ### Ranks
 

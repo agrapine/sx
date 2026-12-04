@@ -66,7 +66,7 @@ def utc(seconds):
 def metrics(profile, raw):
     """The numbers of a result of benchmark.sh, or of one of its runs."""
     m = {
-        "rps": raw.get("rps", 0),
+        "rps": raw.get("rps") or 0,
         "cpu_percent": number(raw.get("cpu"), {"%": 1.0}),
         "p99_ms": number(raw.get("p99_latency"), LATENCY),
         "avg_ms": number(raw.get("avg_latency"), LATENCY),
@@ -98,9 +98,13 @@ def load(root, profiles, frameworks, sx_commit, digests):
                 if not os.path.isfile(path):
                     continue
                 try:
-                    raw = json.load(open(path))
+                    with open(path) as f:
+                        raw = json.load(f)
                 except (OSError, ValueError) as e:
                     print(f"report: cannot read {path}: {e}", file=sys.stderr)
+                    continue
+                if not isinstance(raw, dict):
+                    print(f"report: {path} is not a JSON object", file=sys.stderr)
                     continue
                 row = metrics(profile, raw)
                 row["language"] = raw.get("language", "")
@@ -108,7 +112,7 @@ def load(root, profiles, frameworks, sx_commit, digests):
                 row["image_digest"] = digests.get(fw)
                 if fw == "sx":
                     row["sx_commit"] = sx_commit
-                if "runs" in raw:
+                if isinstance(raw.get("runs"), list):
                     row["runs"] = [dict(metrics(profile, run), run=run.get("run")) for run in raw["runs"]]
                 out.setdefault(profile, {}).setdefault(conns, {})[fw] = row
     return out
@@ -177,7 +181,7 @@ def ranked(profile, rows):
     order = sorted((fw for fw in rows if value(profile, rows[fw]) is not None),
                    key=lambda fw: -value(profile, rows[fw]))
     unranked = sorted((fw for fw in rows if value(profile, rows[fw]) is None),
-                      key=lambda fw: -rows[fw]["rps"])
+                      key=lambda fw: -(rows[fw]["rps"] or 0))
     return order, unranked
 
 
