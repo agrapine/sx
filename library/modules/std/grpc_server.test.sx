@@ -1023,3 +1023,81 @@ grpcRouted :: scope {
         }
     }
 }
+
+grpcIncomingShared :: scope {
+    // Two threads that call `fields` of one Metadata at the same moment.
+    Race :: struct {
+        incoming: *grpc.Metadata;
+        ready: u32 = 0;
+        // The threads whose `fields` did not hold x-token.
+        missed: u32 = 0;
+    }
+
+    racer :: (arg: *void) -> *void @abi(.c) {
+        race : *Race = arg;
+        _ = @atomicFetchAdd(u32, *race.ready, 1, .acqRel);
+        while @atomicLoad(u32, *race.ready, .acquire) < 2 {}
+        found := false;
+        for f in race.incoming.fields() {
+            if f.name == "x-token" { found = true; }
+        }
+        if !found { _ = @atomicFetchAdd(u32, *race.missed, 1, .acqRel); }
+        null
+    }
+
+    Atlas :: struct {
+        readsWithoutCopy: i64 = 0;
+        wholeCopies: i64 = 0;
+    }
+
+    impl guide.Guide for Atlas {
+        getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+            _ := req;
+            incoming := context.grpcIncoming?!;
+            if (incoming.header("x-token") ?? "") == "t-1" and incoming.headers.len == 0 { self.readsWithoutCopy += 1; }
+            race := Race{ incoming = incoming };
+            a := thread.Thread.spawn(racer, *race) catch { raise grpc.Error.Internal{"no thread"}; };
+            b := thread.Thread.spawn(racer, *race) catch { raise grpc.Error.Internal{"no thread"}; };
+            a.join();
+            b.join();
+            n := 0;
+            for f in incoming.headers.items {
+                if f.name == "x-token" { n += 1; }
+            }
+            if n == 1 and race.missed == 0 { self.wholeCopies += 1; }
+            guide.Feature{ name = "raced" }
+        }
+    }
+
+    // x-token comes after 64 other fields, so that the copy of the fields
+    // takes long enough for the other thread to read them during it.
+    @test("gRPC handler reads a caller field with no copy, and tasks that read all fields at one time see one whole copy") {
+        atlas := Atlas{};
+        server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
+        guide.registerGuide(*server, *atlas);
+        t := try thread.Thread.spawn(serveMain, *server);
+
+        target := format("127.0.0.1:{}", server.port()?!);
+        defer mem.free(context.allocator, target);
+        ch := try grpc.dial(target);
+        client := guide.GuideClient{ channel = *ch };
+        calls := 200;
+        callArena := mem.Arena.init(4096);
+        defer callArena.deinit();
+        push .{ allocator = callArena } {
+            outgoing : List(grpc.Header) = .{};
+            for i in 0..64 { outgoing.append(.{ name = format("x-f{}", i), value = "v" }); }
+            outgoing.append(.{ name = "x-token", value = "t-1" });
+            push .{ grpcOutgoing = outgoing.items } {
+                for i in 0..calls { _ = try client.getFeature(.{ latitude = (i + 1) as i32 }); }
+            }
+        }
+        ch.close();
+        server.stop();
+        t.join();
+        server.close();
+
+        try test.expectEqual(atlas.readsWithoutCopy, calls);
+        try test.expectEqual(atlas.wholeCopies, calls);
+    }
+}

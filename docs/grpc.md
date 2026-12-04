@@ -351,9 +351,10 @@ the interface. The impl must outlive the server in both forms.
 
 Before a handler runs, the server pushes the deadline of the caller, from
 its `grpc-timeout`, as `grpcDeadline`, and the metadata of the caller as
-`grpcIncoming`: a `grpc.Metadata` that copies the fields of the request into
-its `headers` at the first `header(name)` or `fields()`. A call that reads
-no metadata copies none. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
+`grpcIncoming`: a `grpc.Metadata` that borrows the fields of the request.
+`header(name)` reads them in the request, with no copy, except for a `-bin`
+name. The first `fields()` copies them into `headers` once. The tasks of a
+call can read the metadata at the same time. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
 of `time.monoNs` gives no deadline. A call that the handler makes ends by
 the same deadline. The server does not push `grpcOutgoing`, so a call that
 the handler makes does not send the metadata of the caller on. A call that

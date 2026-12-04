@@ -53,15 +53,18 @@ grpc :: scope {
     // The metadata of a response: the fields of its head, and the fields
     // that end it. Neither holds a field that HTTP/2 or gRPC keeps for
     // itself. The names and the values are the allocator's of the list that
-    // holds them. The metadata of a call that a server serves holds the
-    // fields of the request in `headers` from the first `header` or
-    // `fields`, which copy them.
+    // holds them. The metadata of a call that a server serves borrows the
+    // fields of the request: the first `fields` copies them into `headers`,
+    // and `header` reads them in the request until then.
     Metadata :: struct {
         headers: List(Header) = .{};
         trailers: List(Header) = .{};
-        // The fields of the request of a served call that `headers` does not
-        // hold yet, borrowed from the request.
+        // The fields of the request of a served call, borrowed from the
+        // request.
         private request: []Header = .[];
+        // The copy of `request` into `headers`: COPY_NONE, COPY_BUSY,
+        // COPY_WAITED or COPY_DONE.
+        private copied: u32 = COPY_NONE;
 
         deinit :: (self: *Metadata) {
             free(*self.headers);
@@ -69,22 +72,50 @@ grpc :: scope {
         }
 
         // The fields of the head: `headers`, after it copied in the fields
-        // of the request that it did not hold.
+        // of the request. The tasks of a call can call it at the same time.
         fields :: (self: *Metadata) -> []Header {
-            if self.request.len > 0 {
-                taken := self.request;
-                self.request = .[];
-                keep(*self.headers, taken);
-            }
+            if self.request.len > 0 and @atomicLoad(u32, *self.copied, .acquire) != COPY_DONE { copyRequest(self); }
             self.headers.items
         }
 
-        // The value of the first header that `name` names; null where none does.
-        header :: (self: *Metadata, name: string) -> ?string => first(self.fields(), name);
+        // The value of the first header that `name` names; null where none
+        // does. Before the copy of the fields of a request, it reads them
+        // in the request, and writes nothing.
+        header :: (self: *Metadata, name: string) -> ?string {
+            if self.request.len == 0 or @atomicLoad(u32, *self.copied, .acquire) == COPY_DONE { return first(self.headers.items, name); }
+            if binary(name) { return first(self.fields(), name); }
+            if reserved(name) { return null; }
+            first(self.request, name)
+        }
 
         // The value of the first trailer that `name` names; null where none does.
         trailer :: (self: *Metadata, name: string) -> ?string => first(self.trailers.items, name);
     }
+
+    // Copies the `request` of `self` into its `headers` once. A task that
+    // finds the copy in progress waits until it is done.
+    private copyRequest :: (self: *Metadata) {
+        seen := @atomicCmpxchg(u32, *self.copied, COPY_NONE, COPY_BUSY, .acquire, .acquire) ?? {
+            keep(*self.headers, self.request);
+            if @atomicSwap(u32, *self.copied, COPY_DONE, .release) == COPY_WAITED {
+                context.io.futexWake(*self.copied, 4294967295);
+            }
+            return;
+        };
+        while seen != COPY_DONE {
+            if seen == COPY_BUSY {
+                seen = @atomicCmpxchg(u32, *self.copied, COPY_BUSY, COPY_WAITED, .acquire, .acquire) ?? COPY_WAITED;
+                continue;
+            }
+            context.io.futexWaitUncancelable(*self.copied, COPY_WAITED);
+            seen = @atomicLoad(u32, *self.copied, .acquire);
+        }
+    }
+
+    private COPY_NONE :u32: 0;
+    private COPY_BUSY :u32: 1;
+    private COPY_WAITED :u32: 2;
+    private COPY_DONE :u32: 3;
 
     // The moment on the monotonic clock, in the nanoseconds of `time.monoNs`,
     // by which each call must be done.
@@ -1205,7 +1236,7 @@ grpc :: scope {
         // The deadline of the caller, on the clock of `time.monoNs`; null
         // where the caller sent none.
         deadline: ?i64;
-        // The metadata of the caller, in `headers`.
+        // The metadata of the caller: `header` and `fields` read it.
         incoming: *Metadata;
     }
 
