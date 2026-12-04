@@ -87,8 +87,16 @@ The script does these steps:
    `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
 5. It runs `./scripts/validate.sh sx`. A failure stops the run.
-6. It runs `./scripts/benchmark.sh <framework> <profiles> --save` for sx and
-   then for each competitor, and `report.py`.
+6. It removes `results/<profile>/*/sx.json` for each profile of the run, so
+   that a profile that sx fails or skips has no sx result. It runs
+   `./scripts/benchmark.sh <framework> <profiles> --save` for sx and then for
+   each competitor, and `report.py`. Before each `benchmark.sh`, it records the
+   image ID of `httparena-<framework>` (`docker image inspect`) in
+   `image-digests.json`, in the parent directory of `HTTPARENA_CACHE`.
+   `benchmark.sh` writes its output to `bench-<framework>.log` of the log
+   directory. Each `PROGRESS_EVERY` seconds the script logs the profile,
+   connection count and run in progress. An image build of step 3 logs the
+   last line of its log in the same way.
 7. With `PUSH_RESULTS=1`, `FORGEJO_TOKEN` and `TARGET_BRANCH`, it pushes
    `results/latest.json` and `results/REPORT.md` to `TARGET_BRANCH`. It makes
    up to 3 attempts. Each attempt fetches `TARGET_BRANCH`, checks out its tip
@@ -106,10 +114,11 @@ The script does these steps:
 The log shows `***` in place of `FORGEJO_TOKEN` and `SAK_TRACKER_TOKEN`.
 
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
-`sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). In
-`sx-only` the report takes the competitor rows from the result files of the
-last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
-`--base-json results/latest.json` (see `report.py` below).
+`sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). `full`
+removes the `results` directory of `HTTPARENA_CACHE` and `image-digests.json`
+before step 6. In `sx-only` the report takes the competitor rows from the
+result files of the last full run in `HTTPARENA_CACHE`, and the script gives
+`report.py` `--base-json results/latest.json` (see `report.py` below).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -120,6 +129,7 @@ last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
 | `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
+| `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. |
 | `PUBLISH_SITE` | `0` | With `1` (and `PUSH_RESULTS=1`), the script starts the publish flow of sx-lang.org. |
 | `SAK_URL` | `https://sak.swipelab.com` | The sak server that gets the flow run. |
 | `SITE_PUBLISH_TASK_ID` | empty | The sak task of the publish flow run. |
@@ -153,6 +163,10 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
   that needs it. The unedited script starts one for each entry that subscribes
   to `async-db` or `fortunes`, whatever profiles run. That start fails on zen,
   where port 5432 is in use, and then the entry gets no result.
+- A result file of `benchmark.sh` holds each valid run of the measurement in
+  `runs`: the RPS, latencies, CPU, memory, bandwidth, status counts, cgroup
+  CPU time, CPU time per request and rate ratio of the run. The unedited script
+  writes only the run that it keeps.
 - `framework_build` uses the image that exists, unless `REBUILD_IMAGES=1`.
 
 ## report.py
