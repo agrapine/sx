@@ -9,6 +9,7 @@ const inst_mod = @import("../inst.zig");
 const mod_mod = @import("../module.zig");
 const imports = @import("../../imports.zig");
 const cpu_features = @import("../../cpu_features.zig");
+const lower_decl = @import("decl.zig");
 const llvm = @import("../../llvm_api.zig");
 const lower = @import("../lower.zig");
 
@@ -47,9 +48,11 @@ fn featureList(set: []const u16, alloc: std.mem.Allocator) []const u8 {
     return out.items;
 }
 
-/// Copies the CPU attributes of `fd` to its IR function: the `@cpu.require`
-/// of an `@intrinsic`, or the `@cpu.enable` of a body.
+/// Copies the attributes of `fd` to its IR function: its `@align` and
+/// `@section`, and the `@cpu.require` of an `@intrinsic` or the `@cpu.enable`
+/// of a body.
 pub fn applyFnDeclAttrs(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    lower_decl.placeFunction(self, fd, fid);
     const set = fd.cpu_enable orelse fd.cpu_require orelse return;
     const func = self.module.getFunctionMut(fid);
     func.cpu_features = set.features;

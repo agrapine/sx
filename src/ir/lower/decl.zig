@@ -3019,9 +3019,9 @@ fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, storage: ast.StorageAttr
 }
 
 /// The `@align` and `@section` of function `fd` onto its function `fid`.
-fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId, name: []const u8) void {
+pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
     const alignment = storageAlignment(self, fd.storage, null);
-    const section = claimSection(self, fd.storage, .code, name);
+    const section = claimSection(self, fd.storage, .code, fd.name);
     const func = self.module.getFunctionMut(fid);
     func.alignment = alignment;
     func.section = section;
@@ -5454,7 +5454,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
         func.is_naked = (fd.abi == .naked);
         func.is_get = fd.is_get;
         func.is_set = fd.is_set;
-        placeFunction(self, fd, fid, name);
+        lower_cpu.applyFnDeclAttrs(self, fd, fid);
         self.extern_name_map.put(name, c_name) catch {};
         self.bindDeclFuncId(fd, fid);
         return;
@@ -5476,7 +5476,6 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     func.is_naked = (fd.abi == .naked);
     func.is_get = fd.is_get;
     func.is_set = fd.is_set;
-    placeFunction(self, fd, fid, name);
     // An intrinsic has no symbol at all — the backend must not declare it.
     if (fd.body.data == .intrinsic_expr) {
         if (intrinsics.find(name, self.current_source_file)) |e| func.intrinsic = e.id;

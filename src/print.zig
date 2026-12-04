@@ -631,6 +631,8 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (c.type_annotation) |ta| {
                 try writer.writeAll(" : ");
                 try emit(ta, Level.open, writer);
+                try printStorage(c.storage, writer);
+                if (c.is_export) try printLinkage("@export", null, c.export_name, writer);
                 try writer.writeAll(" : ");
             } else {
                 try writer.writeAll(" :: ");
@@ -642,11 +644,15 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (v.type_annotation) |ta| {
                 try writer.writeAll(" : ");
                 try emit(ta, Level.open, writer);
+                try printStorage(v.storage, writer);
                 if (v.is_extern) {
                     try printLinkage("@extern", v.extern_lib, v.extern_name, writer);
-                } else if (v.value) |val| {
-                    try writer.writeAll(" = ");
-                    try emit(val, Level.open, writer);
+                } else {
+                    if (v.is_export) try printLinkage("@export", null, v.export_name, writer);
+                    if (v.value) |val| {
+                        try writer.writeAll(" = ");
+                        try emit(val, Level.open, writer);
+                    }
                 }
             } else {
                 try writer.writeAll(" := ");
@@ -1203,6 +1209,15 @@ fn printAbi(abi: ast.ABI, writer: Writer) anyerror!void {
     }
 }
 
+fn printStorage(storage: ast.StorageAttrs, writer: Writer) anyerror!void {
+    if (storage.alignment) |n| {
+        try writer.writeAll(" @align(");
+        try emit(n, Level.open, writer);
+        try writer.writeByte(')');
+    }
+    if (storage.section) |section| try writer.print(" @section(\"{s}\")", .{section});
+}
+
 fn printLinkage(head: []const u8, lib: ?[]const u8, name: ?[]const u8, writer: Writer) anyerror!void {
     try writer.print(" {s}(", .{head});
     if (lib) |l| try writer.writeAll(l);
@@ -1302,6 +1317,7 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
         try printCpuFeatureSet("@cpu.enable", set, writer);
     }
     try printAbi(fd.abi, writer);
+    try printStorage(fd.storage, writer);
     switch (fd.extern_export) {
         .none => {},
         .extern_ => try printLinkage("@extern", fd.extern_lib, fd.extern_name, writer),
