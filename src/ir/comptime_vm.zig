@@ -1243,6 +1243,7 @@ pub const Vm = struct {
                 return .{ .value = switch (rows[@intCast(tag)]) {
                     .boolean => |b| @intFromBool(b),
                     .null_val => 0,
+                    .global_ref => |vt| try self.evalGlobalAddress(vt),
                     else => 1,
                 } };
             },

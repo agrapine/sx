@@ -468,6 +468,12 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
                 .float_literal => |fl| constFloatLeaf(self, -fl.value, expected_ty, expr.span),
                 else => null,
             },
+            .xx => blk: {
+                const src = self.inferExprType(uo.operand);
+                if (src == .unresolved or expected_ty == .unresolved) break :blk null;
+                const value = constNaturalValue(self, uo.operand, src, frame) orelse break :blk null;
+                break :blk self.castConstant(value, src, expected_ty, expr.span);
+            },
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
