@@ -806,20 +806,51 @@ pub const LLVMEmitter = struct {
         return symbol;
     }
 
-    /// Put `value` in `section`. A Mach-O section name is `segment,section`:
-    /// LLVM aborts on any other, so the compiler reports it at `site`.
+    /// Put `value` in `section`. LLVM aborts on a Mach-O section name it
+    /// cannot read, so the compiler reports such a name at `site`.
     fn setSection(self: *LLVMEmitter, value: c.LLVMValueRef, section: StringId, site: ?ir_inst.DeclSite) void {
         const name = self.ir_mod.types.getString(section);
-        if ((self.target_config.isMacOS() or self.target_config.isIOS()) and std.mem.indexOfScalar(u8, name, ',') == null) {
-            self.emission_failed = true;
-            const message = std.fmt.allocPrint(self.alloc, "an Apple target names a section 'segment,section', such as '__DATA,__boot': '{s}' has no ','", .{name}) catch unreachable;
-            defer self.alloc.free(message);
-            self.reportAt(site, .err, message);
-            return;
+        if (self.target_config.isMacOS() or self.target_config.isIOS()) {
+            if (machOSectionDefect(name)) |defect| {
+                self.emission_failed = true;
+                const prefix = "an Apple target names a section 'segment,section', such as '__DATA,__boot'";
+                const message = switch (defect) {
+                    .no_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has no ','", .{name}),
+                    .second_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has more than one ','", .{name}),
+                    .segment_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the segment of '{s}' has {d} characters, and a segment has 1 to 16", .{ name, n }),
+                    .section_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the section of '{s}' has {d} characters, and a section has 1 to 16", .{ name, n }),
+                } catch unreachable;
+                defer self.alloc.free(message);
+                self.reportAt(site, .err, message);
+                return;
+            }
         }
         const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
         defer self.alloc.free(name_z);
         c.LLVMSetSection(value, name_z.ptr);
+    }
+
+    const MachOSectionDefect = union(enum) {
+        no_comma,
+        second_comma,
+        segment_length: usize,
+        section_length: usize,
+    };
+
+    /// What keeps the Mach-O section name `name` from being `segment,section`
+    /// with a segment and a section of 1 to 16 characters each, or null.
+    /// LLVM reads each field without the blanks around it. A field after the
+    /// section (a section type) is refused: LLVM aborts when it differs from
+    /// the type of an existing section of that name, `__TEXT,__text` included.
+    fn machOSectionDefect(name: []const u8) ?MachOSectionDefect {
+        const blanks = " \t\n\x0b\x0c\r";
+        var fields = std.mem.splitScalar(u8, name, ',');
+        const segment = std.mem.trim(u8, fields.first(), blanks);
+        const section = std.mem.trim(u8, fields.next() orelse return .no_comma, blanks);
+        if (fields.next() != null) return .second_comma;
+        if (segment.len < 1 or segment.len > 16) return .{ .segment_length = segment.len };
+        if (section.len < 1 or section.len > 16) return .{ .section_length = section.len };
+        return null;
     }
 
     /// Warn that dead-code elimination drops `what` `name`, which `@section`
