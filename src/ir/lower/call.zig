@@ -3907,7 +3907,10 @@ fn tryLowerMemoryIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call
         }
         args[i] = lowerMemoryOperand(self, c.args[i], void_ptr) orelse return self.poison(.unresolved);
     }
+    const saved_target = self.target_type;
+    self.target_type = null;
     const len = self.lowerExpr(c.args[2]);
+    self.target_type = saved_target;
     const len_ty = self.builder.getRefType(len);
     if (len_ty == .unresolved) return self.poison(.unresolved);
     if (!self.module.types.isIntegerType(len_ty)) {
