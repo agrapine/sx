@@ -5196,7 +5196,12 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             // mangled name the template emits, e.g. a direct `bl %[fn]`). A
             // symbol RHS (a function name) lowers to its address (`ptr @fn`);
             // emit passes it with its own type so the backend prints the symbol.
-            .input => operand_ref = self.lowerExpr(op.payload),
+            // An immediate takes the folded value: a constant with storage
+            // lowers to a load of its global.
+            .input => operand_ref = if (isImmediateConstraint(op.constraint))
+                self.builder.constInt(self.evalComptimeInt(op.payload).?, self.inferExprType(op.payload))
+            else
+                self.lowerExpr(op.payload),
             .out_value => out_ty = self.resolveTypeWithBindings(op.payload),
             .out_place => {
                 // Read-write (`+`) outputs tie an input to the output and seed
