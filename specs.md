@@ -2605,10 +2605,11 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
 ### Alignment and Sections
 
 `@align(N)` and `@section("name")` place storage and code. A typed binding
-takes them after its type, in any order with its `@export(…)` or
-`@extern(…)`, each at most once, and then `= value`, `: value` or `;`. An
-inferred binding (`name := value`) takes no attribute. A function takes them
-among the attributes after its return type.
+takes them after its type, in any order with its `@export(…)`, each at most
+once, and then `= value`, `: value` or `;`. An inferred binding
+(`name := value`) takes no attribute. A function takes them among the
+attributes after its return type. An `@extern` binding or function imports
+its symbol from another object, so it takes neither.
 ```sx
 page_table : [512]u64 @align(4096) @section(".bss.boot");
 boot_info  : BootInfo @section(".data.boot") @export("boot_info") = @run probe();

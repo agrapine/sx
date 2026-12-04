@@ -596,6 +596,10 @@ pub const Parser = struct {
         if (is_extern) {
             // name : type @extern(LIB, "csym");   (extern data global, resolved
             // at link time)
+            if (attrs.storage.section != null or attrs.storage.alignment != null) {
+                const at = if (attrs.storage.alignment) |alignment| alignment.span else attrs.storage.section_span;
+                return self.failAt(at, "'@align' and '@section' place storage: an '@extern' binding has none");
+            }
             if (!self.atStatementEnd())
                 return self.fail("an '@extern' binding has no value: end it with ';'");
             try self.expectStatementEnd();
