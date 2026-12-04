@@ -3149,10 +3149,10 @@ pub const LLVMEmitter = struct {
 
         // Set up basic blocks
         const cur_fn = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(b));
+        const nonempty_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.nonempty");
         const memcmp_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.memcmp");
         const merge_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.merge");
 
-        const nonempty_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.nonempty");
         const cur_bb = c.LLVMGetInsertBlock(b);
         _ = c.LLVMBuildCondBr(b, len_eq, nonempty_bb, merge_bb);
 

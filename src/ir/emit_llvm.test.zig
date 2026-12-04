@@ -1964,3 +1964,79 @@ test "an intrinsic wrapper takes and gives a vector wider than the baseline's ve
         try std.testing.expect(std.mem.indexOf(u8, text, case.wrapper) != null);
     }
 }
+
+/// `f(dst, src, n: i32, m: u16)` holding each byte-memory builtin and a trap,
+/// as LLVM text for `config`.
+fn byteMemoryIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const ptr = module.types.ptrTo(.void);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "f"), &.{
+        .{ .name = str(&module, "dst"), .ty = ptr },
+        .{ .name = str(&module, "src"), .ty = ptr },
+        .{ .name = str(&module, "n"), .ty = .i32 },
+        .{ .name = str(&module, "m"), .ty = .u16 },
+    }, .void);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const dst = Ref.fromIndex(0);
+    const src = Ref.fromIndex(1);
+    const n = Ref.fromIndex(2);
+    const m = Ref.fromIndex(3);
+    _ = b.callBuiltin(.mem_copy, &.{ dst, src, b.constInt(8, .i64) }, .void);
+    _ = b.callBuiltin(.mem_move, &.{ dst, src, n }, .void);
+    _ = b.callBuiltin(.mem_set, &.{ dst, b.constInt(7, .u8), m }, .void);
+    _ = b.callBuiltin(.mem_cmp, &.{ dst, src, b.constInt(4, .i64) }, .i32);
+    _ = b.callBuiltin(.mem_cmp, &.{ dst, src, n }, .i32);
+    _ = b.callBuiltin(.trap, &.{}, .noreturn);
+    b.emitUnreachable();
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_byte_memory", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "the byte-memory builtins take the length at the target size type, and only a variable memcmp length tests for 0" {
+    const alloc = std.testing.allocator;
+    const text = try byteMemoryIr(alloc, .{});
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memcpy.p0.p0.i64(ptr align 1 %0, ptr align 1 %1, i64 8, i1 false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sext i32 %2 to i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memmove.p0.p0.i64(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zext i16 %3 to i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memset.p0.i64(ptr align 1 %0, i8 7,") != null);
+    try std.testing.expectEqual(@as(usize, 2), countOccurrences(text, "call i32 @memcmp("));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(text, "icmp eq"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "call void @llvm.trap()\n  unreachable") != null);
+
+    const wasm = try byteMemoryIr(alloc, .{ .triple = "wasm32-unknown-emscripten" });
+    defer alloc.free(wasm);
+    try std.testing.expect(std.mem.indexOf(u8, wasm, "@llvm.memcpy.p0.p0.i32(ptr align 1 %0, ptr align 1 %1, i32 8, i1 false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wasm, "zext i16 %3 to i32") != null);
+}
+
+test "string equality gives true for two empty strings before it calls memcmp" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "same"), &.{
+        .{ .name = str(&module, "a"), .ty = .string },
+        .{ .name = str(&module, "b"), .ty = .string },
+    }, .bool);
+    module.getFunctionMut(fid).linkage = .external;
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const eq = b.emit(.{ .str_eq = .{ .lhs = Ref.fromIndex(0), .rhs = Ref.fromIndex(1), .elem_size = 1 } }, .bool);
+    b.ret(eq, .bool);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_empty_string_eq", .{});
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const text = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, text, "br i1 %str.len_eq, label %str.nonempty, label %str.merge") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "%str.empty = icmp eq i64 %str.ll, 0\n  br i1 %str.empty, label %str.merge, label %str.memcmp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[ true, %str.nonempty ]") != null);
+}
