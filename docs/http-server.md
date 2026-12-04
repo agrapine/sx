@@ -176,6 +176,42 @@ counters). `stats()` sums the shards.
 
 ---
 
+## Routing and middleware
+
+`http.Router` compiles its patterns into a tree of path segments. A segment
+that starts with `:` is a param. At each segment a static segment wins over
+a param, so `/users/me` and `/users/:id` both route in any order.
+
+```sx
+hUser :: (rc: *http.RouteCtx) {
+    id := rc.param("id") ?? "";
+    rc.text(200, id);
+}
+
+hItems :: (rc: *http.RouteCtx) {
+    limit := strconv.parseInt(i64, rc.query("limit") ?? "10") catch 10;
+    rc.json(200, Items{ limit = limit });
+}
+
+router := http.Router.init(0);
+router.use(logRequests);
+router.get("/users/:id", hUser);
+api := router.group("/api", .{ middleware = .[http.compress()] });
+api.get("/items", hItems);
+srv := try http.Server.init(cfg, *router);
+```
+
+A middleware is a `Closure(*RouteCtx, http.Next) -> void`. It calls
+`next(rc)` to run the rest of the chain, or answers the request without the
+call. `use` adds middleware to every route of the router, and a group adds its
+own after it. A route with no middleware calls its handler directly.
+
+`rc.param`, `rc.query`, `rc.form` and `rc.header` return `?string`: null when
+the request has no such value. `rc.queryEach(f)` calls `f(name, value)` for
+each query pair. A value with no `%` or `+` is a view of the request, and
+costs no allocation. `rc.text(status, s)` and `rc.json(status, value)` write
+the response.
+
 ## Streaming
 
 - **Response streaming** (`resp.stream(producer, ctx)`): emit a large body via
@@ -524,15 +560,18 @@ bodies of megabytes both ways, flow control, and a reset stream. See also
 
 ## Negotiated response compression
 
-Response compression is off by default. Enable it explicitly:
+Response compression is off by default. The `http.compress` middleware
+enables it for the routes it wraps:
 
 ```sx
-cfg : http.Config = .{
-    compressResponses = true,
-    compressMinSize = 1024,
-    compressLevel = 6,
-};
+router.use(http.compress(.{ minSize = 1024, level = 6 }));
+// or for one group of routes:
+api := router.group("/api", .{ middleware = .[http.compress()] });
 ```
+
+The middleware sets `resp.compression`, the policy of one response. A handler
+of a plain `Server` sets the field itself. A response with no policy is sent
+as the handler made it, and the server does not read `Accept-Encoding` for it.
 
 For complete compressible media types (`text/*`, `application/json`,
 `application/javascript`, `application/xml`, and `image/svg+xml`), the server
@@ -870,7 +909,6 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
 | `shutdownTimeoutMs` | graceful-drain bound |
 | `onEvent`, `onEventCtx` | observability hook |
-| `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
 | `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |
 
 `maxConn`, `maxBody`, `requestCount`, `timeoutRequestMs`,
@@ -906,8 +944,9 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 - Graceful shutdown (`stop`), the `Stats` counters + `onEvent` hook, and the
   per-request handler timeout (hard for a handler that parked on a worker
   loop).
-- `http.Router`: method+path routing, path params, query/urlencoded-form
-  parsing, JSON request/response helpers (over `std/json`).
+- `http.Router`: method+path routing on a tree of path segments, path
+  params, query/urlencoded-form parsing, middleware (`use`, `group`,
+  `http.compress`), text and JSON response helpers (over `std/json`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
   handler and the ws:// / wss:// client, text messages only; protocol
   switches in general through `Response.upgrade`.

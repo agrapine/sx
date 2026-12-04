@@ -286,14 +286,6 @@ Config :: struct {
     // Emitted VERBATIM, like contentType/extraHeaders: developer-owned
     // config, so it must not contain CR/LF (that would inject headers).
     serverName: string = "";
-    // Opt-in negotiated response compression. Fixed bodies at or above
-    // `compressMinSize` and every streamed body with a compressible media
-    // type are encoded when Accept-Encoding permits gzip/deflate. The
-    // default stays identity, preserving existing wire behavior. The level
-    // is the shared std.compress level (0...10).
-    compressResponses: bool = false;
-    compressMinSize: i64 = 1024;
-    compressLevel: i64 = 6;
     // dispatch every body-carrying request (Transfer-Encoding, or a
     // Content-Length > 0) at HEADERS-COMPLETE and hand the handler an
     // incremental reader (req.readBody: > 0 bytes / 0 end / -1 fault;
@@ -919,12 +911,11 @@ private bodyJobRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
 }
 
 private addAcceptEncodingVary :: (resp: *Response) {
-    if !hasHeaderToken(resp.extraHeaders, "vary", "accept-encoding")
-        and !hasHeaderToken(resp.extraHeaders, "vary", "*") {
-        // A second Vary field is equivalent to extending the existing field,
-        // and avoids rewriting caller-owned preformatted headers.
-        resp.addHeader("Vary", "Accept-Encoding");
-    }
+    // A second Vary field is equivalent to extending the existing field,
+    // and avoids rewriting caller-owned preformatted headers.
+    resp.varyAcceptEncoding = resp.extraHeaders.len == 0
+        or (!hasHeaderToken(resp.extraHeaders, "vary", "accept-encoding")
+            and !hasHeaderToken(resp.extraHeaders, "vary", "*"));
 }
 
 private hasStrongValidatorOrDigest :: (raw: string) -> bool {
@@ -950,26 +941,33 @@ private hasStrongValidatorOrDigest :: (raw: string) -> bool {
 }
 
 private setNotAcceptable :: (resp: *Response) {
-    resp.* = Response{ status = 406, body = "", allowCompression = false };
-    resp.addHeader("Vary", "Accept-Encoding");
+    resp.* = Response{ status = 406, body = "", allowCompression = false, varyAcceptEncoding = true };
 }
 
-// Apply the server's response-compression policy after the handler returns
-// but before any response bytes are serialized. Fixed bodies are encoded in
-// the current per-request arena. Streamed bodies return the selected coding;
-// startStream drives a bounded incremental encoder.
-private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool, minSize: i64, level: i64, alloc: Allocator) -> Encoding {
-    // Message framing is exclusively server-owned. Reject a handler response
-    // that tries to inject a second delimiter before any bytes are serialized.
-    if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
-        resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-        return .identity;
+// Apply the response's compression policy after the handler returns but
+// before any response bytes are serialized. Fixed bodies are encoded into
+// memory of `alloc`, through `coders` where the caller keeps compressors.
+// Streamed bodies return the selected coding; startStream drives a bounded
+// incremental encoder. A response with no policy and no coding of its own
+// skips Accept-Encoding.
+private prepareContentEncoding :: (req: *Request, resp: *Response, coders: ?*Coders, alloc: Allocator) -> Encoding {
+    existingCoding := false;
+    if resp.extraHeaders.len > 0 {
+        // Message framing is exclusively server-owned. Reject a handler
+        // response that tries to inject a second delimiter before any bytes
+        // are serialized.
+        if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
+            resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            return .identity;
+        }
+        existingCoding = hasHeader(resp.extraHeaders, "content-encoding");
     }
     if resp.status == 204 or resp.status == 304 { return .identity; }
+    policy := resp.compression;
+    if policy == null and !existingCoding { return .identity; }
 
     accept := parseAcceptEncoding(req.headersRaw);
-    existingCoding := hasHeader(resp.extraHeaders, "content-encoding");
-    if enabled or accept.found or existingCoding { addAcceptEncodingVary(resp); }
+    addAcceptEncodingVary(resp);
 
     // Existing/stacked codings belong to the handler. Preserve them byte-for-
     // byte only when every coding is accepted; never automatically re-encode.
@@ -978,7 +976,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
         return .identity;
     }
 
-    eligible := enabled and resp.allowCompression
+    eligible := policy != null and resp.allowCompression
         and !hasHeader(req.headersRaw, "range")
         and resp.status != 206 and resp.status != 416
         and !hasHeader(resp.extraHeaders, "content-range")
@@ -993,20 +991,29 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
     selected := preferredEncoding(*accept);
     if selected == .unacceptable { setNotAcceptable(resp); return .identity; }
     if selected == .identity { return .identity; }
-    if !resp.streamed and resp.body.len < minSize {
+    if !resp.streamed and resp.body.len < policy?!.minSize {
         if !identityAcceptable(*accept) { setNotAcceptable(resp); }
         return .identity;
     }
     if resp.streamed and resp.producer != null {
-        resp.addHeader("Content-Encoding", codingName(selected));
+        resp.coding = contentCodingOf(selected);
         return selected;
     }
 
+    level := policy?!.level;
     failed := false;
-    encoded := encode(resp.body, selected, level, alloc) catch {
-        failed = true;
-        ""
-    };
+    encoded := "";
+    if c := coders {
+        encoded = c.encode(resp.body, selected, level, alloc) catch {
+            failed = true;
+            ""
+        };
+    } else {
+        encoded = encode(resp.body, selected, level, alloc) catch {
+            failed = true;
+            ""
+        };
+    }
     if failed {
         // Compression state could not be built before the head went out: a
         // plain 500 is honest; never advertise an encoding for identity data.
@@ -1014,7 +1021,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
         return .identity;
     }
     resp.body = encoded;
-    resp.addHeader("Content-Encoding", codingName(selected));
+    resp.coding = contentCodingOf(selected);
     selected
 }
 
@@ -1107,7 +1114,9 @@ private runFiberJob :: (job: *FiberJob) {
             if resp.upgrade != null {
                 srv.stageSwitch(job.slot, *resp);
             } else {
-                encoding := prepareContentEncoding(*job.req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                // A fiber of a `.stealing` core can run on another worker
+                // than its shard's: it encodes with compressors of its own.
+                encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
                 srv.serializeResponse(job.slot, *resp, keep, isHead, encoding);
             }
             // The consumed request bytes go: a streamed dispatch consumed its
@@ -1199,7 +1208,7 @@ private newShard :: (srv: *Server, cfg: *Config, oa: Allocator, lfd: i32) -> ?*W
     if dh == null { return null; }
     rps : i64 = if cfg.readBufCap < READ_BUF_INITIAL then cfg.readBufCap else READ_BUF_INITIAL;
     sh := mem.make(oa, WorkerServer{
-        srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps,
+        srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps, coders = .{ alloc = oa },
         slotCap = cfg.maxConn ?? SLOT_LIMIT, requestCap = cfg.requestCount ?? i64.max, bodyCap = bodyCapOf(cfg),
         requestMs = narrowMs(cfg.timeoutRequestMs), keepaliveMs = narrowMs(cfg.timeoutKeepaliveMs), handlerMs = narrowMs(cfg.handlerTimeoutMs),
     });
@@ -1683,9 +1692,6 @@ Server :: struct {
     // outlives the server. A lambda or a nominal value with state is copied
     // into memory of `context.allocator`, which `close` frees.
     init :: (cfg: Config, handler: $H) -> (Server, !HttpErr) {
-        if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
-            raise .Config;
-        }
         if limitBad(cfg.maxConn) or limitBad(cfg.requestCount) or limitBad(cfg.maxBody) or limitBad(cfg.timeoutRequestMs) or limitBad(cfg.timeoutKeepaliveMs) or limitBad(cfg.handlerTimeoutMs) or limitBad(cfg.h2IdleTimeoutMs) or limitBad(cfg.h2WriteTimeoutMs) {
             raise .Config;
         }
@@ -2024,6 +2030,8 @@ Server :: struct {
 WorkerServer :: struct {
     gap0: [park.LINE]u8 = ---;
     srv: *Server = null;
+    // The compressors of the shard's responses.
+    coders: Coders;
     lfd: i32 = -1;
     // The core of the worker loop that watches the descriptors while the
     // shard runs on one of its workers, and that worker. `attachWorker`
@@ -3777,6 +3785,7 @@ WorkerServer :: struct {
         }
         if self.chunks != null { oa.deallocBytes(self.chunks); }
         oa.deallocBytes(self.wheelHeads);
+        self.coders.deinit();
         oa.deallocBytes(self);
     }
 
@@ -5264,9 +5273,7 @@ WorkerServer :: struct {
                 if resp.upgrade != null {
                     self.stageSwitch(slot, *resp);
                 } else {
-                    encoding := prepareContentEncoding(req, *resp,
-                        self.srv.cfg.compressResponses, self.srv.cfg.compressMinSize,
-                        self.srv.cfg.compressLevel, context.allocator);
+                    encoding := prepareContentEncoding(req, *resp, *self.coders, context.allocator);
                     self.serializeResponse(slot, *resp, kp, isHead, encoding);
                 }
             }
@@ -5533,7 +5540,7 @@ WorkerServer :: struct {
         encoded : *EncodedProducer = null;
         if encoding != .identity {
             encoded = createEncodedProducer(encoding,
-                self.srv.cfg.compressLevel, resp.producer, resp.producerCtx,
+                resp.compression?!.level, resp.producer, resp.producerCtx,
                 self.srv.ownAlloc);
             if encoded == null { return false; }
         }
@@ -6363,7 +6370,7 @@ private TaskConn :: struct {
         a := srv.ownAlloc;
         encoded : *EncodedProducer = null;
         if encoding != .identity {
-            encoded = createEncodedProducer(encoding, srv.cfg.compressLevel, resp.producer, resp.producerCtx, a);
+            encoded = createEncodedProducer(encoding, resp.compression?!.level, resp.producer, resp.producerCtx, a);
             if encoded == null {
                 failed : Response = .{ status = 500, body = reasonFor(500), allowCompression = false };
                 return try self.writeResponse(*failed, keep, false, .identity);
@@ -6768,7 +6775,7 @@ private TaskConn :: struct {
                 // A stop that began during the handler ends the connection.
                 if srv.stopping.load(.acquire) { keep = false; }
                 if resp.upgrade == null {
-                    encoding := prepareContentEncoding(*req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                    encoding := prepareContentEncoding(*req, *resp, null, context.allocator);
                     sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
                 }
             }
