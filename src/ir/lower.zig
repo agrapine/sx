@@ -6056,7 +6056,6 @@ pub const Lowering = struct {
     pub const ufcsFunction = lower_call.ufcsFunction;
     pub const selectUfcsGenericByReceiver = lower_call.selectUfcsGenericByReceiver;
     pub const diagnoseMissingContext = lower_call.diagnoseMissingContext;
-    pub const ambientAllocator = lower_call.ambientAllocator;
     pub const prependCtxIfNeeded = lower_call.prependCtxIfNeeded;
     pub const resolveFuncByName = lower_call.resolveFuncByName;
     pub const resolveBuiltin = lower_call.resolveBuiltin;

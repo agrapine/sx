@@ -1303,11 +1303,10 @@ largest :: (xs: []$T/Ord) -> T { … }          // bound: any T conforming to Or
 Into :: constraint(Target: Type) {
     convert :: (self: *Self, alloc: Allocator) -> Target;
 }
-// Dest-inferred `xx val` at a `T` slot, or `val.(T)`, falls through the
-// built-in conversion ladder to an `impl Into(T) for
-// Source` lookup; the compiler monomorphizes `convert` for the (Source, T)
-// pair and emits a direct call. `.(T)` funds from `context.allocator`;
-// `@convert(T, val, alloc)` names another.
+// `@convert(T, val, alloc = context.allocator)` is the one entry to an
+// `impl Into(T) for Source`: the compiler monomorphizes `convert` for the
+// (Source, T) pair and emits a direct call. `xx` and `.(T)` never reach
+// `Into`.
 ```
 
 **A constraint makes no value.** Every value spelling — a
@@ -3395,9 +3394,8 @@ An explicit `xx` in a comparison still takes its target from the OTHER operand:
 `t : <type of a> = xx b; a == t`. A comparison yields `bool`; the surrounding
 context is never the target of an operand.
 
-Only a modeled conversion converts, implicitly or through `.(T)`. When the
-explicit built-in ladder has no conversion, it tries the user `Into` / `@convert`
-implementation; if neither applies, the pair is a compile error
+Only a modeled conversion converts, implicitly or through `.(T)`. A pair the
+built-in ladder does not convert is a compile error
 (`no conversion from 'A' to 'B'`). Equal storage size grants no conversion.
 Dest-inferred `xx` is also an error when the value is already the slot type
 (`already 'i64'`) or an implicit conversion already applies
@@ -5072,7 +5070,7 @@ Available categories: `int`, `signed`, `unsigned`, `float`, `bool`, `string`, `v
 > silently dead arm. Unknown names and value patterns are pointed
 > compile errors.
 
-Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm; `@as(i64, val)` / `@as(f64, val)` in the `int`/`float` arms width-dispatch over the arm's tag set. An EXACT-tag walk asserts with `val.(T)`.
+Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `val.(T)`.
 
 #### Type Switch (`any` subjects)
 
@@ -6131,13 +6129,12 @@ The type-only builtins — `@sizeOf`, `@alignOf`, `@typeName`, `@typeEq`, `@isFl
 An `any` is accepted because it can hold either a value or a `Type`. `@typeName` consults the `any`'s runtime type-tag, not its payload: an `any` holding a *value* reports the type **of that value** (`av : any = 6` → `@typeName(av)` is `"i64"`), while an `any` holding a *`Type` value* (e.g. `@typeOf(x)` stored in an `any`) names the **held type**. This is the same tag the `{}` formatter reads, so `print(av)` and `@typeName(av)` agree on what `av` is. `is` reads that tag rather than peeling it: `at is type` is true for a `Type`-holding `any`, and classifying the held type unboxes first (`at.(?Type)`).
 
 ### Type Conversion
-- Conversions are implicit, or they name the type with `expr.(T)`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion lowers to `@coerce`. Runtime-typed data travels as `any` and comes back through the assertion forms.
-- `@as($T: Type, v: $S) -> T` — the compiler's conversions of `v` to `T`: every arm of the coercion ladder except `Into` and the unchecked unbox. A boxed `v` converts by its runtime type; a pairing with no conversion stops the program naming both types.
+- Conversions are implicit, or they name the type with `expr.(T)`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion is the compiler's conversion ladder. Runtime-typed data travels as `any` and comes back through the assertion forms.
 - `@tag(v: $T)` — an enum value's tag: a typed enum's tag in its tag type; a boxed one as an `any` view typed by its tag type.
 - `@variant($E: Type, index: i64, payload: $P) -> E` — the `E` holding the variant `@typeInfo(E).enum.fields[index]` names, built as its construction `.name{payload}` builds it: the tag is the variant's value and `payload` converts to the variant's payload type. `index` is a compile-time integer, and a payload-free variant takes `{}` — so a variant chosen by reflection is built without spelling its name.
 - `variantIndex(av: any) -> ?i64` — the sequential ordinal of a boxed enum value's variant, null when its tag names none.
-- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`.
-- `@coerce($T: Type, v: $S) -> T` — the ladder `xx` and `.(T)` enter: `@as`, then `@convert` from the context allocator when the compiler's conversions make no progress.
+- `enumTagBits(av: any) -> i64` — the tag of a boxed enum value as an `i64`: a signed tag widens, an unsigned one converts.
+- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`: `convert` runs with `context.allocator` bound to `alloc`. A context with no `allocator` field is not changed.
 - `@reinterpret($T: Type, v: $S) -> T` — `v`'s bytes read as a `T`. No conversion runs on either side: the value's storage is the result, byte for byte. `T` is a type known at compile time, and the pairing is admitted when `@sizeOf(T)` equals `@sizeOf(S)` and that size is not zero — any other pair is a compile-time error naming both sizes. The evaluator reads the same bytes, so a `@run` call folds to the same value compiled code computes.
 - `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`. `p.(Q)` between interfaces is the handle build plus `@assert(<row present>, "re-erasure to 'Q' failed")` at the site.
 

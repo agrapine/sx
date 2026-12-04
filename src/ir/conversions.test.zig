@@ -81,8 +81,8 @@ test "conversions: classify covers the built-in coercion ladder" {
     const fnp = tt.functionType(&.{}, .void);
     try std.testing.expectEqual(Plan.closure_to_fn_reject, cr.classify(clo, fnp));
 
-    // Two unrelated structs: no built-in applies → `.none` (lowerXX then tries
-    // a user `Into`). No silent numeric default.
+    // Two unrelated structs: no built-in applies → `.none`. No silent numeric
+    // default.
     const a = tt.intern(.{ .@"struct" = .{ .name = tt.internString("A"), .fields = &.{} } });
     const b = tt.intern(.{ .@"struct" = .{ .name = tt.internString("B"), .fields = &.{} } });
     try std.testing.expectEqual(Plan.none, cr.classify(a, b));

@@ -2904,15 +2904,6 @@ pub fn diagnoseMissingContext(self: *Lowering, what: []const u8) Ref {
     return self.poison(.unresolved);
 }
 
-/// The `Allocator` value currently installed as `context.allocator`.
-pub fn ambientAllocator(self: *Lowering) ?Ref {
-    if (!self.implicit_ctx_enabled or self.current_ctx_ref == Ref.none) return null;
-    const ctx_ty = self.module.types.findByName(self.module.types.internString("Context")) orelse return null;
-    const af = self.contextFieldByName("allocator") orelse return null;
-    const ctx = self.builder.load(self.current_ctx_ref, ctx_ty);
-    return self.builder.structGet(ctx, af.index, af.ty);
-}
-
 /// Prepend the caller's current `__sx_ctx` to `args` when the callee
 /// has the implicit context param. Returns either the original `args`
 /// (when no prepend is needed) or a newly-allocated slice with ctx at
@@ -3039,9 +3030,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@unbox",
         .@"@tag",
         .@"@variant",
-        .@"@as",
         .@"@convert",
-        .@"@coerce",
         .@"@reinterpret",
         .@"@anyElement",
         .@"@rawAnyData",
@@ -3383,9 +3372,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@unbox",
         .@"@tag",
         .@"@variant",
-        .@"@as",
         .@"@convert",
-        .@"@coerce",
         .@"@reinterpret",
         .@"@anyElement",
         .@"@rawAnyData",
@@ -3717,9 +3704,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@unbox",
         .@"@tag",
         .@"@variant",
-        .@"@as",
         .@"@convert",
-        .@"@coerce",
         .@"@reinterpret",
         .@"@anyElement",
         .@"@rawAnyData",
@@ -4410,9 +4395,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@unbox",
         .@"@tag",
         .@"@variant",
-        .@"@as",
         .@"@convert",
-        .@"@coerce",
         .@"@reinterpret",
         .@"@anyElement",
         .@"@rawAnyData",
@@ -4772,122 +4755,23 @@ fn boxedTagView(self: *Lowering, av: Ref) Ref {
     return b.makeAny(tag_ty, b.anyData(av, self.module.types.ptrTo(.void)));
 }
 
-/// `@as(T, v)` — the compiler's conversions of `v` to `T`: every arm of the
-/// coercion ladder except the user `Into` fallback and the unchecked unbox. A
-/// boxed `v` dispatches on its runtime tag over the scalar sources that
-/// convert to `T`; a pairing with no conversion stops the program.
-fn lowerAsIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
-    if (c.args.len != 2) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@as takes 2 arguments, got {d}", .{c.args.len});
-        return self.poison(.unresolved);
-    }
-    const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
-    if (dst == .unresolved) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@as expects a type known at compile time", .{});
-        return self.poison(.unresolved);
-    }
-    const src = self.inferExprType(c.args[1]);
-    const saved_target = self.target_type;
-    self.target_type = if (src == .any) .any else dst;
-    const val = self.lowerExpr(c.args[1]);
-    self.target_type = saved_target;
-    const src_ty = self.builder.getRefType(val);
-    if (src_ty == .any) return boxedAs(self, val, dst, c.callee.span);
-    // Interface re-erasure is not a conversion: it is the assertion `p.(Q)`.
-    const xx_plan = self.coercionResolver().classifyXX(src_ty, dst);
-    if (xx_plan == .reerase_protocol or xx_plan == .reerase_protocol_wrap) return refuseAs(self, src_ty, dst, c.callee.span);
-    if (!self.conversionAvailable(src_ty, dst, .explicit)) return refuseAs(self, src_ty, dst, c.callee.span);
-    return self.coerceExplicit(val, src_ty, dst);
-}
-
-fn refuseAs(self: *Lowering, src_ty: TypeId, dst: TypeId, span: ast.Span) Ref {
-    if (self.diagnostics) |d| d.addFmt(.err, span, "@as has no conversion from '{s}' to '{s}'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst) });
-    return self.builder.constUndef(dst);
-}
-
-const boxed_as_sources = [_]TypeId{ .bool, .f32, .f64 };
-
-/// Whether a boxed source of type `s` converts to `dst` without a diagnostic:
-/// modeled scalar plans and optional payload conversions.
-fn boxedAsConverts(self: *Lowering, s: TypeId, dst: TypeId) bool {
-    return switch (self.coercionResolver().classify(s, dst)) {
-        .no_op, .integer_retype, .widen, .narrow, .int_to_float, .float_to_int, .bool_to_number, .number_to_bool, .int_to_enum, .enum_to_int, .error_to_int => true,
-        .optional_wrap => boxedAsConverts(self, s, self.module.types.get(dst).optional.child),
-        else => false,
-    };
-}
-
-fn boxedAs(self: *Lowering, av: Ref, dst: TypeId, span: ast.Span) Ref {
-    const b = &self.builder;
-    const type_word = b.structGet(av, 1, .type_value);
-    const slot = b.alloca(dst);
-    const merge_bb = self.freshBlock("as.merge");
-    const refuse_bb = self.freshBlock("as.refuse");
-    var cases = std.ArrayList(inst_mod.SwitchBranch.Case).empty;
-    defer cases.deinit(self.alloc);
-    var srcs = std.ArrayList(TypeId).empty;
-    defer srcs.deinit(self.alloc);
-    var blocks = std.ArrayList(inst_mod.BlockId).empty;
-    defer blocks.deinit(self.alloc);
-    var candidates = std.ArrayList(TypeId).empty;
-    defer candidates.deinit(self.alloc);
-    candidates.append(self.alloc, dst) catch return Ref.none;
-    if (!dst.isBuiltin() and self.module.types.get(dst) == .optional) {
-        const child = self.module.types.get(dst).optional.child;
-        if (child != dst) candidates.append(self.alloc, child) catch return Ref.none;
-    }
-    for (boxed_as_sources) |s| {
-        var seen = false;
-        for (candidates.items) |c| seen = seen or c == s;
-        if (!seen) candidates.append(self.alloc, s) catch return Ref.none;
-    }
-    for (candidates.items) |s| {
-        if (self.module.types.integerLayout(s) != null) continue;
-        if (!boxedAsConverts(self, s, dst)) continue;
-        const bb = self.freshBlock("as.from");
-        cases.append(self.alloc, .{ .value = @intCast(self.module.types.canonicalType(s).index()), .target = bb, .args = &.{} }) catch return Ref.none;
-        srcs.append(self.alloc, s) catch return Ref.none;
-        blocks.append(self.alloc, bb) catch return Ref.none;
-    }
-    var integer_cases = std.ArrayList(inst_mod.SwitchBranch.CategoryCase).empty;
-    defer integer_cases.deinit(self.alloc);
-    for ([_]TypeId{ .i64, .u64 }) |word| {
-        if (!boxedAsConverts(self, word, dst)) continue;
-        const bb = self.freshBlock("as.integer");
-        integer_cases.append(self.alloc, .{ .category = if (word == .i64) .signed else .unsigned, .target = bb }) catch return Ref.none;
-    }
-    b.categorySwitchBr(type_word, cases.items, integer_cases.items, refuse_bb);
-    for (integer_cases.items) |case| {
-        b.switchToBlock(case.target);
-        const args = self.alloc.dupe(Ref, &.{av}) catch return Ref.none;
-        const word: TypeId = if (case.category == .signed) .i64 else .u64;
-        const loaded = b.callBuiltin(.read_integer, args, word);
-        b.store(slot, self.coerceExplicit(loaded, word, dst));
-        b.br(merge_bb, &.{});
-    }
-    for (srcs.items, blocks.items) |s, bb| {
-        b.switchToBlock(bb);
-        const loaded = b.emit(.{ .unbox_any = .{ .operand = av } }, s);
-        b.store(slot, self.coerceExplicit(loaded, s, dst));
-        b.br(merge_bb, &.{});
-    }
-    b.switchToBlock(refuse_bb);
-    if (self.runtimeBinding("asRefused")) |fid| {
-        const callee = self.module.functions.items[@intFromEnum(fid)];
-        var args = [_]Ref{ b.constType(dst), av };
-        _ = b.call(fid, self.prependCtxIfNeeded(&callee, &args), callee.ret);
-    } else if (self.diagnostics) |d| d.addFmt(.err, span, "@as writes its refusal through modules/std/core.sx, which is not in the program", .{});
-    b.emitUnreachable();
-    b.switchToBlock(merge_bb);
-    return b.load(slot, dst);
-}
-
 /// `@convert(T, v, alloc = context.allocator)` — the `impl Into(T) for S`
-/// conversion, funded from `alloc`. An interface or open-set target has no
-/// allocating conversion; a pair with no impl is a diagnostic.
+/// conversion, funded from `alloc` and run with `context.allocator` bound to
+/// it. The call's default fills `alloc`, so a well-formed call arrives with
+/// three arguments, the third possibly spliced. An interface or open-set
+/// target has no allocating conversion; a pair with no impl is a diagnostic.
 fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
-    if (c.args.len < 2 or c.args.len > 3) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{c.args.len});
+    var written: usize = 0;
+    for (c.args) |a| {
+        if (!self.authored_call_defaults.contains(a)) written += 1;
+    }
+    if (written < 2 or written > 3) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert takes 2 or 3 arguments, got {d}", .{written});
+        return self.poison(.unresolved);
+    }
+    // A spread of a runtime width stops the call from filling the default.
+    if (c.args.len != 3) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'", .{});
         return self.poison(.unresolved);
     }
     const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
@@ -4906,56 +4790,24 @@ fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
         }
         return self.builder.constUndef(dst);
     }
-    const val = self.lowerExpr(c.args[1]);
-    const src_ty = self.builder.getRefType(val);
-    var alloc: ?Ref = null;
-    if (c.args.len == 3) {
-        const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator")) orelse {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "@convert's allocator needs the 'Allocator' interface in scope — @import \"modules/std.sx\"", .{});
-            return self.builder.constUndef(dst);
-        };
-        const saved_target = self.target_type;
-        self.target_type = alloc_ty;
-        const av = self.lowerExpr(c.args[2]);
-        self.target_type = saved_target;
-        const avt = self.builder.getRefType(av);
-        alloc = if (avt == alloc_ty) av else self.coerceOrErase(av, avt, alloc_ty, c.args[2]);
-    }
-    if (self.lowerConvert(val, c.args[1], src_ty, dst, alloc)) |converted| return converted;
-    if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "no 'impl Into({s}) for {s}'", .{ self.formatTypeName(dst), self.formatTypeName(src_ty) });
-    return self.builder.constUndef(dst);
-}
-
-/// `@coerce(T, v)` — the ladder `xx` and `.(T)` enter: `@as`, then
-/// `@convert` from the context allocator when the compiler's conversions
-/// make no progress. A boxed `v` converts by its runtime type as `@as` does;
-/// an interface handle at another interface is the assertion `p.(Q)`.
-fn lowerCoerceIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
-    if (c.args.len != 2) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@coerce takes 2 arguments, got {d}", .{c.args.len});
-        return self.poison(.unresolved);
-    }
-    const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
-    if (dst == .unresolved) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@coerce expects a type known at compile time", .{});
-        return self.poison(.unresolved);
-    }
-    const src = self.inferExprType(c.args[1]);
+    // `v` keeps its own type: `Into` picks its impl by the source type.
     const saved_target = self.target_type;
-    self.target_type = if (src == .any) .any else dst;
+    self.target_type = null;
     const val = self.lowerExpr(c.args[1]);
     self.target_type = saved_target;
     const src_ty = self.builder.getRefType(val);
-    if (src_ty == .any) return boxedAs(self, val, dst, c.callee.span);
-    const xx_plan = self.coercionResolver().classifyXX(src_ty, dst);
-    if (xx_plan == .reerase_protocol or xx_plan == .reerase_protocol_wrap) {
-        if (self.diagnostics) |d| {
-            const target = if (!dst.isBuiltin() and self.module.types.get(dst) == .optional) self.module.types.get(dst).optional.child else dst;
-            d.addFmt(.err, c.callee.span, "an interface handle re-erases through the assertion 'p.({s})'", .{self.formatTypeName(target)});
-        }
+    const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator")) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "@convert's allocator needs the 'Allocator' interface in scope — @import \"modules/std.sx\"", .{});
         return self.builder.constUndef(dst);
-    }
-    return self.lowerCoerce(val, c.args[1], src_ty, dst);
+    };
+    self.target_type = alloc_ty;
+    const av = self.lowerExpr(c.args[2]);
+    self.target_type = saved_target;
+    const avt = self.builder.getRefType(av);
+    const alloc = if (avt == alloc_ty) av else self.coerceOrErase(av, avt, alloc_ty, c.args[2]);
+    if (self.lowerConvert(val, c.args[1], src_ty, dst, alloc)) |converted| return converted;
+    if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "no 'impl Into({s}) for {s}'", .{ self.formatTypeName(dst), self.formatTypeName(src_ty) });
+    return self.builder.constUndef(dst);
 }
 
 /// `@reinterpret(T, v)` reads `v`'s bytes as `T` without conversion, through
@@ -5413,9 +5265,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         .@"@unbox" => return lowerUnboxIntrinsic(self, c),
         .@"@tag" => return lowerTagIntrinsic(self, c),
         .@"@variant" => return lowerVariantIntrinsic(self, c),
-        .@"@as" => return lowerAsIntrinsic(self, c),
         .@"@convert" => return lowerConvertIntrinsic(self, c),
-        .@"@coerce" => return lowerCoerceIntrinsic(self, c),
         .@"@reinterpret" => return lowerReinterpretIntrinsic(self, c),
         else => {},
     };

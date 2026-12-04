@@ -5041,7 +5041,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 // `xx av` keeps the unbox meaning for every target
                 // (@Any included) — the assert helpers' generic
                 // `xx av` must stay universal. Name-and-shape gated,
-                // like @Protocol on a protocol receiver.
+                // like @Interface on a protocol receiver.
                 raw_view: {
                     const tname: []const u8 = switch (pc.type_expr.data) {
                         .identifier => |id| id.name,
@@ -5070,7 +5070,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // {ctx, typeId} prefix view — the operand wraps in an
             // `xx …: any` (the modeled protocol_to_any conversion) and the
             // same lowering serves all three temperaments. Recovery /
-            // conversion targets (p.(*T), p.(@Protocol), p.(any),
+            // conversion targets (p.(*T), p.(@Interface), p.(any),
             // re-erasure to another protocol) fall through to lowerXX.
             {
                 const recv_ty = self.inferExprType(pc.operand);

@@ -209,9 +209,7 @@ pub const entries = [_]Contract{
     .{ .name = "@unbox", .module = "modules/std/core.sx" },
     .{ .name = "@tag", .module = "modules/std/core.sx" },
     .{ .name = "@variant", .module = "modules/std/core.sx" },
-    .{ .name = "@as", .module = "modules/std/core.sx" },
     .{ .name = "@convert", .module = "modules/std/core.sx" },
-    .{ .name = "@coerce", .module = "modules/std/core.sx" },
     .{ .name = "@reinterpret", .module = "modules/std/core.sx" },
     .{ .name = "@isComptime", .module = "modules/std/core.sx" },
     .{ .name = "@vaStart", .module = "modules/std/core.sx" },
@@ -289,7 +287,7 @@ pub const entries = [_]Contract{
         },
     },
     .{
-        .name = "@Protocol",
+        .name = "@Interface",
         .module = "modules/std/core.sx",
         .fields = &.{
             .{ .name = "ctx", .type_name = "*void" },
@@ -584,7 +582,7 @@ test "the recognized field spellings are the ones the compiler matches on" {
     const want = [_]struct { name: []const u8, fields: []const []const u8 }{
         .{ .name = "@BuildShape", .fields = &.{ "staticExpressions", "dynamicRegions", "knownBytes", "maxAlignment" } },
         .{ .name = "@Closure", .fields = &.{ "fnPtr", "env" } },
-        .{ .name = "@Protocol", .fields = &.{ "ctx", "typeId" } },
+        .{ .name = "@Interface", .fields = &.{ "ctx", "typeId" } },
         .{ .name = "@Any", .fields = &.{ "data", "typeId" } },
     };
     for (want) |w| {
