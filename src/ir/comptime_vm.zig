@@ -2609,7 +2609,6 @@ pub const Vm = struct {
     /// the compiler via `allocBytes`.
     const max_builtin_alloc: usize = 1 << 28; // 256 MiB
 
-    /// Read call arg `i` as a non-negative byte count (libc size/length arg).
     /// The `len` operand of a byte-memory intrinsic, read at its own integer
     /// type. A negative signed length is a comptime error.
     fn memBuiltinLength(self: *Vm, len: Ref, frame: *Frame, ref_types: []const TypeId) Error!usize {
@@ -2622,6 +2621,7 @@ pub const Vm = struct {
         return std.math.cast(usize, word) orelse self.failMsg("comptime byte-memory intrinsic: the length is too large");
     }
 
+    /// Read call arg `i` as a non-negative byte count (libc size/length arg).
     fn argLen(self: *Vm, args: []const Ref, frame: *Frame, i: usize) Error!usize {
         const w: i64 = @bitCast(frame.get(args[i].index()));
         return std.math.cast(usize, w) orelse self.failMsg("comptime mem builtin: negative/oversized size arg");
