@@ -53,6 +53,19 @@ does.
 ```sx
 [a] "r"     = a      // any general register
 "{rdi}"     = fd     // pinned to a specific register (x86_64 rdi)
+[k] "i"     = 40     // an immediate: the instruction holds the value
+```
+
+### Immediate inputs — `"i"` and `"n"`
+
+An `"i"` or `"n"` input puts its value into the instruction itself, so the
+value is a compile-time integer: a literal or a constant that folds. A runtime
+value is a compile error at the operand. The template prints the immediate in
+the target's syntax (`$40` in x86-64 AT&T, `#40` on aarch64).
+
+```sx
+SHIFT :: 3;
+asm volatile { "shlq %[n], %[v]", [v] "+r" -> *y, [n] "i" = SHIFT };
 ```
 
 ### Symbol inputs — `"s" = fn`

@@ -769,6 +769,26 @@ Vec4 :: struct {
 ```
 Fields are declared as `name1, name2: type` (comma-separated names sharing a type; members are `;`-separated, trailing `;` optional).
 
+#### Layout
+A struct lays out its fields in declaration order, as C does. Each field lies
+at the next offset that is a multiple of its own alignment. The alignment of
+the struct is the largest alignment of its fields, and its size is padded to a
+multiple of that alignment. A struct that C code reads or writes thus needs no
+attribute: declare its fields in the order of the C struct. `@typeInfo(T)`
+gives each field's offset, so a `@run` can pin the layout at compile time:
+```sx
+Header :: struct { tag: u8; length: u32; flags: u16; base: u64; }
+
+pinHeader :: () {
+  offsets :: .[0, 4, 8, 16];
+  inline for field in @typeInfo(Header).struct.fields {
+    if field.offset != offsets[field.index] { @panic("Header is not at its C layout"); }
+  }
+  if @sizeOf(Header) != 24 { @panic("Header is not 24 bytes"); }
+}
+@run pinHeader();
+```
+
 #### Field Defaults
 Fields may have default values. A field without an explicit default takes
 [`@default`](#default) of its type. `---` marks a field as explicitly undefined.
@@ -2528,10 +2548,11 @@ C function or data global resolved at link time; `@export` is its dual —
 **define** a symbol in sx and expose it under the C ABI so C (or asm, or another
 language) can call it. Both imply `@abi(.c)`, carry external linkage, and
 suppress the implicit sx context parameter. A function's attributes follow its
-return type in any order, each at most once: `@abi(…)`, `@extern(…)` or
-`@export(…)`, `@intrinsic(…)`, `@cpu.require(…)` and `@cpu.enable(…)`. An
-attribute keeps its parentheses with no argument (`@extern()`, `@export()`).
-`abi`, `extern` and `export` are ordinary names.
+return type in any order, each at most once: `@abi(…)`, `@align(N)`,
+`@section("…")`, `@extern(…)` or `@export(…)`, `@intrinsic(…)`,
+`@cpu.require(…)` and `@cpu.enable(…)`. An attribute keeps its parentheses
+with no argument (`@extern()`, `@export()`). `abi`, `extern` and `export` are
+ordinary names.
 
 ```sx
 // Declare a named library constant
@@ -2546,8 +2567,10 @@ writeFd   :: (fd: i32, buf: [*]u8, n: u64) -> i64 @extern(libc, "write");  // (L
 sx_square :: (x: i32) -> i32 @export() { x * x }   // define; C can call `sx_square`
 tripleC   :: (x: i32) -> i32 @export("triple_c") { x * 3 }  // export under a C name
 
-// Data globals — `@extern` imports an external global
+// Data globals — `@extern` imports an external global, `@export` defines one
 __stdinp  : *void @extern();
+sx_ticks  : u64 @export() = 0;                    // C reads and writes `sx_ticks`
+SX_ABI    : u32 @export("sx_abi_version") : 3;    // immutable storage under `sx_abi_version`
 
 // Aggregates (Obj-C / JNI runtime classes) — after the directive
 NSObject  :: @ObjcClass("NSObject") @extern() { alloc :: () -> *NSObject; }  // reference
@@ -2573,6 +2596,41 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   rename the binding: the sx name differs from the C symbol. An `@export` names
   no library: it defines its symbol. This avoids name collisions (e.g. POSIX
   `write` vs an sx builtin) and gives an export a stable C-visible name.
+- An `@export` global has external linkage under its exact symbol, and the
+  binary keeps it whether or not sx code reads it. A typed constant
+  `NAME : T @export(…) : value;` is immutable storage, and its value is a
+  compile-time constant.
+
+### Alignment and Sections
+
+`@align(N)` and `@section("name")` place storage and code. A typed binding
+takes them after its type, in any order with its `@export(…)` or
+`@extern(…)`, each at most once, and then `= value`, `: value` or `;`. An
+inferred binding (`name := value`) takes no attribute. A function takes them
+among the attributes after its return type.
+```sx
+page_table : [512]u64 @align(4096) @section(".bss.boot");
+boot_info  : BootInfo @section(".data.boot") @export("boot_info") = @run probe();
+
+vectors :: () @abi(.naked) @align(2048) @section(".text.vectors") { … }   // VBAR_EL1 table
+
+copyBlock :: (src: [*]u8) {
+  buf : [64]u8 @align(16);
+  …
+}
+```
+
+- `N` is a compile-time integer, a power of two, and at least `@alignOf(T)` of
+  the binding's type. Any other `N` is a compile error. The storage, the stack
+  slot or the function's code starts at a multiple of `N`.
+- `@section` puts a module-scope binding or a function into the named section
+  of the object file. A local lives on the stack and takes no section, and a
+  local constant `name : T : value` has no storage, so it takes no attribute.
+- One section holds one kind of item: code, constant data or mutable data. A
+  section that two kinds share is a compile error.
+- The binary drops a `@section` item that nothing uses and nothing exports, and
+  the compiler gives a warning for it. An `@export` item in a section is kept
+  through every pass of the compiler: it enters `@llvm.used`.
 
 ### C Interop Type Mapping
 
