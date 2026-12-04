@@ -220,6 +220,10 @@ grpcHandlerContext :: scope {
         }
     }
 
+    // The caller sends grpc-timeout and does not reset its stream at the
+    // deadline: a reset reaches the handler before the deadline of the
+    // server, which counts from the arrival of the request, and the nested
+    // call then raises Cancelled.
     @test("gRPC handler inherits caller deadline into nested calls without forwarding caller metadata") {
         atlas := Atlas{};
         server := try grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" });
@@ -227,26 +231,52 @@ grpcHandlerContext :: scope {
         guide.registerGuide(*server, *atlas);
         t := try thread.Thread.spawn(serveMain, *server);
 
-        target := format("127.0.0.1:{}", server.port()?!);
-        defer mem.free(context.allocator, target);
-        ch := try grpc.dial(target);
-        client := guide.GuideClient{ channel = *ch };
+        conn := try http.H2Conn.open("127.0.0.1", server.port()?!, .{ ioTimeoutMs = 5000 });
+        p := guide.Point{ latitude = 1 };
+        n := p.size();
+        frame := mem.alloc(context.allocator, u8, 5 + n);
+        defer mem.free(context.allocator, frame);
+        frame[0] = 0; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+        frame[4] = n as u8;
+        w := proto.Writer.init(frame[5 ..]);
+        p.encode(*w);
 
-        callArena := mem.Arena.init(4096);
-        defer callArena.deinit();
         start := time.monoNs();
-        push .{ allocator = callArena } {
-            push .{ grpcDeadline = grpc.within(300), grpcOutgoing = .[.{ name = "x-token", value = "t-1" }] } {
-                _, e := client.getFeature(.{ latitude = 1 });
-                try test.expect(e == .DeadlineExceeded, "outer call raises DeadlineExceeded");
+        s := try conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/GetFeature", headers = .[
+            .{ name = "content-type", value = "application/grpc" },
+            .{ name = "te", value = "trailers" },
+            .{ name = "grpc-timeout", value = "300m" },
+            .{ name = "x-token", value = "t-1" },
+        ] }, true);
+        try s.send(frame, true);
+        deadlineStatus := false;
+        done := false;
+        while !done {
+            part := try s.next();
+            match part {
+                case .head: |h| {
+                    for f in h.fields {
+                        if f.name == "grpc-status" and f.value == "4" { deadlineStatus = true; }
+                    }
+                    done = h.end;
+                }
+                case .data: |d| { done = d.end; }
+                case .trailers: |fields| {
+                    for f in fields {
+                        if f.name == "grpc-status" and f.value == "4" { deadlineStatus = true; }
+                    }
+                    done = true;
+                }
             }
         }
         took := (time.monoNs() - start) / 1000000;
-        ch.close();
+        s.close();
+        conn.close();
         server.stop();
         t.join();
         server.close();
 
+        try test.expect(deadlineStatus, "grpc-status 4 ends the outer call");
         try test.expect(took >= 300 and took < 1000, "outer call ended near deadline");
         try test.expect(atlas.outerToken, "outer saw token");
         try test.expect(atlas.outerDeadline, "outer saw deadline");
