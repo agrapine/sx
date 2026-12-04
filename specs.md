@@ -2749,7 +2749,11 @@ implicit sx context, so its type states `@abi(.win64)`. This is how a System V
 kernel (`x86_64-none`) calls a UEFI Runtime Service. On a target that is not
 x86-64, `@abi(.win64)` is a compile error, and a C-variadic `...` tail and a
 struct layout refuse it. The body of an `@abi(.c)`, `@abi(.win64)` or `@export`
-function runs under `kDefaultContext`.
+function runs under `kDefaultContext`. The body of an `@abi(.naked)` function is
+its assembly alone: it has no frame and no context. An `@extern` takes a slice parameter
+or result as one C pointer, but a call through a function pointer passes the
+whole slice. Such an extern thus has no function-pointer value: call it by its
+name, or from a lambda.
 
 Under the Microsoft x64 convention (`@abi(.win64)`, and the C convention of a
 Windows or UEFI target), an aggregate of 1, 2, 4 or 8 bytes crosses as the
@@ -2760,11 +2764,7 @@ pointer that the caller passes.
 ```sx
 Guid :: struct { data1: u32; data2: u16; data3: u16; data4: [8]u8; }
 Lookup :: (guid: Guid) -> *void @abi(.win64);   // `guid` crosses as a pointer
-``` The body of an `@abi(.naked)` function is
-its assembly alone: it has no frame and no context. An `@extern` takes a slice parameter
-or result as one C pointer, but a call through a function pointer passes the
-whole slice. Such an extern thus has no function-pointer value: call it by its
-name, or from a lambda.
+```
 
 ### Type Aliases
 A name bound to an existing type.

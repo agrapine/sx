@@ -3266,7 +3266,6 @@ pub const Lowering = struct {
         return open orelse table.errorSetType(.empty, members.items);
     }
 
-    /// Resolve a type node, checking type_bindings first for generic type params.
     /// Reports an `@abi(.win64)` at `span` on a target that is not x86-64.
     pub fn refuseWin64OffX86_64(self: *Lowering, span: ast.Span) void {
         const tc = self.target_config orelse return;
@@ -3274,6 +3273,7 @@ pub const Lowering = struct {
         if (self.diagnostics) |d| d.addFmt(.err, span, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64", .{});
     }
 
+    /// Resolve a type node, checking type_bindings first for generic type params.
     pub fn resolveTypeWithBindings(self: *Lowering, node: *const Node) TypeId {
         const saved_context = self.lexicalContext();
         defer self.restoreLexicalContext(saved_context);

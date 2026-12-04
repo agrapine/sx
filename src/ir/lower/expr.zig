@@ -6529,8 +6529,6 @@ fn functionTypeValue(self: *Lowering, fd: *const ast.FnDecl) Ref {
     return self.boxAnyOf(str, .string, null);
 }
 
-/// The function `fid` as a value: a function pointer, or the closure the target
-/// slot takes. A diagnostic names it `name`.
 fn callConvName(cc: types.TypeInfo.CallConv) []const u8 {
     return switch (cc) {
         .default => "default sx convention",
@@ -6539,6 +6537,8 @@ fn callConvName(cc: types.TypeInfo.CallConv) []const u8 {
     };
 }
 
+/// The function `fid` as a value: a function pointer, or the closure the target
+/// slot takes. A diagnostic names it `name`.
 fn functionPointerValue(self: *Lowering, fid: FuncId, name: []const u8, span: ast.Span) Ref {
     if (self.module.getFunction(fid).llvm_intrinsic != null) {
         if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is an LLVM intrinsic and has no address: call it", .{self.module.types.getString(self.module.getFunction(fid).name)});
