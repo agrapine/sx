@@ -178,7 +178,7 @@ pub fn refuseParam(self: *Lowering, ty: TypeId, span: ?ast.Span, is_c: bool) boo
     if (isCursorType(self, ty)) {
         if (is_c) return false;
         if (self.diagnostics) |d|
-            d.addFmt(.err, span, "'{s}' is the C boundary parameter — declare this signature 'abi(.c)', 'extern', or 'export', or take the sx-internal borrow '*{s}'", .{ cursor_name, cursor_name });
+            d.addFmt(.err, span, "'{s}' is the C boundary parameter — declare this signature '@abi(.c)', '@extern(…)', or '@export(…)', or take the sx-internal borrow '*{s}'", .{ cursor_name, cursor_name });
         return true;
     }
     if (isCursorPointer(self, ty)) {
@@ -194,7 +194,7 @@ pub fn refuseParam(self: *Lowering, ty: TypeId, span: ?ast.Span, is_c: bool) boo
 }
 
 /// Refuse a signature that spells a cursor for the wrong side of the boundary,
-/// wherever `ty` carries one. A type carries no linkage slot, so `abi(.c)` is
+/// wherever `ty` carries one. A type carries no linkage slot, so `@abi(.c)` is
 /// the only spelling that makes a signature the C one, and no side returns a
 /// list. Returns true when refused.
 pub fn refuseSignature(self: *Lowering, ty: TypeId, span: ?ast.Span) bool {
@@ -477,7 +477,7 @@ fn requireVariadicDefinition(self: *Lowering, name: []const u8, span: ast.Span) 
         if (fd.is_c_variadic and fd.extern_export != .extern_) return;
     }
     if (self.diagnostics) |d|
-        d.addFmt(.err, span, "'{s}' needs a C-variadic tail to open — end this definition's parameter list in '...' (`(fixed, ...) -> R abi(.c)`)", .{name});
+        d.addFmt(.err, span, "'{s}' needs a C-variadic tail to open — end this definition's parameter list in '...' (`(fixed, ...) -> R @abi(.c)`)", .{name});
 }
 
 /// The address of a cursor this function OWNS: `*name`, where `name` is a local
@@ -541,7 +541,7 @@ fn argumentType(self: *Lowering, node: *const Node) ?TypeId {
     }
     if (!self.tailAdmissible(ty)) {
         if (self.diagnostics) |d|
-            d.addFmt(.err, node.span, "'{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an 'abi(.c)' function value", .{self.formatTypeName(ty)});
+            d.addFmt(.err, node.span, "'{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value", .{self.formatTypeName(ty)});
         return null;
     }
     return ty;

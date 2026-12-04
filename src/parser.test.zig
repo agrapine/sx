@@ -85,14 +85,14 @@ test "parser: comptime type-metaprogramming surface parses" {
     }
 }
 
-// A bare `extern` (no abi annotation) leaves `abi == .default`.
-test "parser: bare extern leaves abi == .default" {
+// An `@extern()` with no `@abi` leaves `abi == .default`.
+test "parser: @extern() alone leaves abi == .default" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     const src =
-        \\puts :: (s: *u8) -> i32 extern;
+        \\puts :: (s: *u8) -> i32 @extern();
         \\
     ;
     var parser = try Parser.init(alloc, src);
@@ -105,16 +105,16 @@ test "parser: bare extern leaves abi == .default" {
     try std.testing.expectEqual(ast.ABI.default, fd.abi);
 }
 
-// `abi(.c)` parses standalone (no extern/export) in the postfix slot of an
-// ordinary function pointer / fn decl. And `abi(.naked)` parses (naked-asm ABI).
-test "parser: abi(.c) and abi(.naked) parse standalone" {
+// `@abi(.c)` parses standalone (no `@extern`/`@export`) on an
+// ordinary function pointer / fn decl. And `@abi(.naked)` parses (naked-asm ABI).
+test "parser: @abi(.c) and @abi(.naked) parse standalone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     const src =
-        \\cb :: () -> i64 abi(.c) { 0; }
-        \\nk :: () -> i64 abi(.naked) { 0; }
+        \\cb :: () -> i64 @abi(.c) { 0; }
+        \\nk :: () -> i64 @abi(.naked) { 0; }
         \\
     ;
     var parser = try Parser.init(alloc, src);
@@ -128,22 +128,38 @@ test "parser: abi(.c) and abi(.naked) parse standalone" {
     try std.testing.expectEqual(ast.ABI.naked, decls[1].data.fn_decl.abi);
 }
 
-test "parser: abi(...) precedes the extern/export linkage keyword" {
+test "parser: a function's @abi and @export come in either order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var ordered = try Parser.init(alloc, "f :: () -> i32 abi(.c) export { 0 }");
-    const fd = (try ordered.parse()).data.root.decls[0].data.fn_decl;
-    try std.testing.expectEqual(ast.ABI.c, fd.abi);
-    try std.testing.expectEqual(ast.ExternExportModifier.export_, fd.extern_export);
-
-    var reversed = try Parser.init(alloc, "f :: () -> i32 export abi(.c) { 0 }");
-    try std.testing.expectError(error.ParseError, reversed.parse());
+    for ([_][:0]const u8{
+        "f :: () -> i32 @abi(.c) @export() { 0 }",
+        "f :: () -> i32 @export() @abi(.c) { 0 }",
+    }) |src| {
+        var p = try Parser.init(alloc, src);
+        const fd = (try p.parse()).data.root.decls[0].data.fn_decl;
+        try std.testing.expectEqual(ast.ABI.c, fd.abi);
+        try std.testing.expectEqual(ast.ExternExportModifier.export_, fd.extern_export);
+    }
 }
 
-// The postfix `abi(...)` slot PARSES on a STRUCT decl — `Name :: struct
-// extern <lib> { … }`. The AST struct_decl carries the abi + the library
+test "parser: a bare extern or export is not a linkage attribute" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    for ([_][:0]const u8{
+        "puts :: (s: *u8) -> i32 extern;",
+        "f :: () -> i32 export { 0 }",
+    }) |src| {
+        var p = try Parser.init(alloc, src);
+        try std.testing.expectError(error.ParseError, p.parse());
+    }
+}
+
+// The `@abi(...)` slot PARSES on a STRUCT decl — `Name :: struct
+// @extern(LIB) { … }`. The AST struct_decl carries the abi + the library
 // handle in `extern_lib`, with the field list intact. Parse-only: the
 // annotation carries no struct semantics (compiler-API types are VM-native).
 
@@ -637,7 +653,7 @@ test "parser: a `;` ends a top-level declaration" {
         \\@import "modules/std.sx";
         \\TAU :: 6;
         \\seed : i64 = 1;
-        \\puts :: (s: *u8) -> i32 extern;
+        \\puts :: (s: *u8) -> i32 @extern();
         \\add :: (a: i64, b: i64) -> i64 => a + b;
         \\main :: () -> i32 { 0 }
     );
@@ -853,19 +869,18 @@ test "parser: a typed declaration without a value holds the type's default" {
     try std.testing.expect(stmts[1].data == .call);
 }
 
-// ---- Linkage tails ----
+// ---- Linkage attributes ----
 //
-// `[LIB] ["csym"]` after `extern` / `export` is two optional bare names, and the
-// declaration's `;` is what closes the tail.
+// `@extern(LIB, "csym")` holds two optional slots, and the declaration's `;`
+// follows the attribute.
 
-// An empty tail is closed by the declaration's own `;`.
-test "parser: an extern tail is closed by its `;`" {
+test "parser: an @extern declaration is closed by its `;`" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     var p = try Parser.init(alloc,
-        \\puts :: (s: *u8) -> i32 extern;
+        \\puts :: (s: *u8) -> i32 @extern();
         \\LIMIT :: 9;
     );
     const decls = (try p.parse()).data.root.decls;
@@ -874,28 +889,27 @@ test "parser: an extern tail is closed by its `;`" {
     try std.testing.expect(decls[0].data.fn_decl.extern_name == null);
     try std.testing.expect(decls[1].data == .const_decl);
 
-    // Without the `;` the declaration below runs into the tail, and the report
-    // names the terminator.
+    // Without the `;` the declaration below runs into the attribute, and the
+    // report names the terminator.
     const merged = try parseErrMsg(alloc,
-        \\puts :: (s: *u8) -> i32 extern
+        \\puts :: (s: *u8) -> i32 @extern()
         \\LIMIT :: 9;
     );
     try std.testing.expect(std.mem.indexOf(u8, merged, "expected ';'") != null);
 
-    var filled = try Parser.init(alloc, "puts :: (s: *u8) -> i32 extern C \"puts\";\n");
+    var filled = try Parser.init(alloc, "puts :: (s: *u8) -> i32 @extern(C, \"puts\");\n");
     const bound = (try filled.parse()).data.root.decls[0].data.fn_decl;
     try std.testing.expectEqualStrings("C", bound.extern_lib.?);
     try std.testing.expectEqualStrings("puts", bound.extern_name.?);
 }
 
-// The data-global `extern` tail is closed the same way.
-test "parser: an extern data tail is closed by its `;`" {
+test "parser: an @extern data global binds its lib and symbol slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     var p = try Parser.init(alloc,
-        \\errno_loc : *i32 extern;
+        \\errno_loc : *i32 @extern();
         \\LIMIT :: 9;
     );
     const decls = (try p.parse()).data.root.decls;
@@ -905,30 +919,33 @@ test "parser: an extern data tail is closed by its `;`" {
     try std.testing.expect(decls[0].data.var_decl.extern_name == null);
     try std.testing.expect(decls[1].data == .const_decl);
 
-    var filled = try Parser.init(alloc, "errno_loc : *i32 extern libc \"__error\";\n");
+    var filled = try Parser.init(alloc, "errno_loc : *i32 @extern(libc, \"__error\");\n");
     const bound = (try filled.parse()).data.root.decls[0].data.var_decl;
     try std.testing.expectEqualStrings("libc", bound.extern_lib.?);
     try std.testing.expectEqualStrings("__error", bound.extern_name.?);
 }
 
-test "parser: an export tail binds its lib and symbol slots" {
+test "parser: @export binds a symbol and names no library" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var p = try Parser.init(alloc, "seven :: () -> i64 export C \"renamed_c\" { 7 }\n");
+    var p = try Parser.init(alloc, "seven :: () -> i64 @export(\"renamed_c\") { 7 }\n");
     const fd = (try p.parse()).data.root.decls[0].data.fn_decl;
-    try std.testing.expectEqualStrings("C", fd.extern_lib.?);
+    try std.testing.expect(fd.extern_lib == null);
     try std.testing.expectEqualStrings("renamed_c", fd.extern_name.?);
     try std.testing.expectEqual(@as(usize, 1), fd.body.data.block.stmts.len);
+
+    const msg = try parseErrMsg(alloc, "seven :: () -> i64 @export(C, \"renamed_c\") { 7 }\n");
+    try std.testing.expect(std.mem.indexOf(u8, msg, "'@export' takes an optional symbol name") != null);
 }
 
-test "parser: a struct linkage tail binds its abi and lib" {
+test "parser: a struct's @abi and @extern bind its abi and lib" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var p = try Parser.init(alloc, "Handle :: struct abi(.c) extern compiler { x: i64; }\n");
+    var p = try Parser.init(alloc, "Handle :: struct @abi(.c) @extern(compiler) { x: i64; }\n");
     const sd = (try p.parse()).data.root.decls[0].data.struct_decl;
     try std.testing.expectEqualStrings("compiler", sd.extern_lib.?);
     try std.testing.expectEqual(ast.ABI.c, sd.abi);
@@ -1100,7 +1117,7 @@ test "parser: a fixed form's list still demands its `;`" {
 
     // Runtime-class members.
     _ = try parseErrMsg(alloc,
-        \\NSString :: @ObjcClass("NSString") extern {
+        \\NSString :: @ObjcClass("NSString") @extern() {
         \\    length :: (self: *Self) -> i32
         \\}
     );
@@ -1219,9 +1236,9 @@ test "parser: an `@` function declaration takes no arrow body, ABI, or linkage" 
     const alloc = arena.allocator();
     for ([_][:0]const u8{
         "@f :: (n: i32) -> i32 => n;",
-        "@f :: (n: i32) -> i32 abi(.c);",
-        "@f :: (n: i32) -> i32 extern;",
-        "@f :: (n: i32) -> i32 export;",
+        "@f :: (n: i32) -> i32 @abi(.c);",
+        "@f :: (n: i32) -> i32 @extern();",
+        "@f :: (n: i32) -> i32 @export();",
     }) |src| {
         var p = try Parser.init(alloc, src);
         try std.testing.expectError(error.ParseError, p.parse());
@@ -1251,9 +1268,9 @@ test "parser: a `...` tail sets the signature flag and binds no parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(),
-        \\one :: (n: i32, ...) -> i64 abi(.c) { 0 }
-        \\zero :: (...) -> i64 abi(.c) { 0 }
-        \\imported :: (fmt: [*:0]u8, ...) -> i32 extern;
+        \\one :: (n: i32, ...) -> i64 @abi(.c) { 0 }
+        \\zero :: (...) -> i64 @abi(.c) { 0 }
+        \\imported :: (fmt: [*:0]u8, ...) -> i32 @extern();
     );
     const root = try parser.parse();
     const decls = root.data.root.decls;
@@ -1276,8 +1293,8 @@ test "parser: a tail takes sx's ordinary trailing comma" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(),
-        \\one :: (n: i32, ...,) -> i64 abi(.c) { 0 }
-        \\zero :: (...,) -> i64 abi(.c) { 0 }
+        \\one :: (n: i32, ...,) -> i64 @abi(.c) { 0 }
+        \\zero :: (...,) -> i64 @abi(.c) { 0 }
     );
     const root = try parser.parse();
     try std.testing.expect(root.data.root.decls[0].data.fn_decl.is_c_variadic);
@@ -1290,9 +1307,9 @@ test "parser: a tail is legal only on an effective-C signature" {
     const alloc = arena.allocator();
     for ([_][:0]const u8{
         "f :: (n: i32, ...) -> i32 { 0 }", // default convention
-        "f :: (n: i32, ...) -> i32 abi(.naked) { 0 }",
-        "f :: (n: i32, ..., x: i32) -> i32 abi(.c) { 0 }", // not the last entry
-        "f :: (n: i32, ..args: []i32, ...) -> i32 abi(.c) { 0 }", // two tails
+        "f :: (n: i32, ...) -> i32 @abi(.naked) { 0 }",
+        "f :: (n: i32, ..., x: i32) -> i32 @abi(.c) { 0 }", // not the last entry
+        "f :: (n: i32, ..args: []i32, ...) -> i32 @abi(.c) { 0 }", // two tails
         "@f :: (n: i32, ...) -> i32;",
     }) |src| {
         var p = try Parser.init(alloc, src);
@@ -1324,7 +1341,7 @@ test "parser: a named variadic form does not set the C-tail flag" {
 test "parser: a two-dot parameter list is not a tail" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var parser = try Parser.init(arena.allocator(), "f :: (n: i32, ..) -> i32 abi(.c) { 0 }");
+    var parser = try Parser.init(arena.allocator(), "f :: (n: i32, ..) -> i32 @abi(.c) { 0 }");
     try std.testing.expectError(error.ParseError, parser.parse());
     try std.testing.expectEqualStrings("expected parameter name", parser.err_msg.?);
 }
@@ -1333,10 +1350,10 @@ test "parser: a function type carries the `...` tail" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(),
-        \\Callback :: (fixed: i32, ...) -> i64 abi(.c);
-        \\Zero :: (...) -> i64 abi(.c);
-        \\Comma :: (fixed: i32, ...,) -> i64 abi(.c);
-        \\Fixed :: (fixed: i32) -> i64 abi(.c);
+        \\Callback :: (fixed: i32, ...) -> i64 @abi(.c);
+        \\Zero :: (...) -> i64 @abi(.c);
+        \\Comma :: (fixed: i32, ...,) -> i64 @abi(.c);
+        \\Fixed :: (fixed: i32) -> i64 @abi(.c);
     );
     const root = try parser.parse();
     const decls = root.data.root.decls;
@@ -1355,15 +1372,15 @@ test "parser: a function type carries the `...` tail" {
     try std.testing.expect(!decls[3].data.const_decl.value.data.function_type_expr.is_c_variadic);
 }
 
-test "parser: a function type's tail requires abi(.c)" {
+test "parser: a function type's tail requires @abi(.c)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     for ([_][:0]const u8{
         "F :: (n: i32, ...) -> i64;",
-        "F :: (n: i32, ...) -> i64 abi(.naked);",
-        "F :: (n: i32, ..., x: i32) -> i64 abi(.c);", // not the last entry
-        "F :: (..., ...) -> i64 abi(.c);", // two tails
+        "F :: (n: i32, ...) -> i64 @abi(.naked);",
+        "F :: (n: i32, ..., x: i32) -> i64 @abi(.c);", // not the last entry
+        "F :: (..., ...) -> i64 @abi(.c);", // two tails
     }) |src| {
         var p = try Parser.init(alloc, src);
         try std.testing.expectError(error.ParseError, p.parse());
@@ -1397,13 +1414,13 @@ test "parser: the tail arm leaves grouping, void and pack spreads alone" {
     try std.testing.expect(spread.param_types[0].data == .spread_expr);
 }
 
-test "parser: abi(...) alone is a convention, not a body" {
+test "parser: @abi(...) alone is a convention, not a body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(),
-        \\Alias :: (n: i32) -> i64 abi(.c);
-        \\defined :: (n: i32) -> i64 abi(.c) { 0 }
-        \\imported :: (n: i32) -> i64 abi(.c) extern;
+        \\Alias :: (n: i32) -> i64 @abi(.c);
+        \\defined :: (n: i32) -> i64 @abi(.c) { 0 }
+        \\imported :: (n: i32) -> i64 @abi(.c) @extern();
     );
     const root = try parser.parse();
     const decls = root.data.root.decls;

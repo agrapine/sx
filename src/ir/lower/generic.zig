@@ -194,7 +194,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     defer scope.deinit();
     self.scope = &scope;
 
-    // `abi(.naked)` (naked): no frame — params arrive in registers, read by the
+    // `@abi(.naked)` (naked): no frame — params arrive in registers, read by the
     // asm body, never spilled to allocas (the LLVM verifier rejects a naked
     // function that uses its arguments). Mirrors the decl-path guard.
     if (fd.abi != .naked) {
@@ -1598,15 +1598,15 @@ pub fn hasComptimeParams(fd: *const ast.FnDecl) bool {
 }
 
 /// A plain free function: no type params (not generic) and an ordinary sx
-/// body (not `extern` / intrinsic / `#compiler`). Only these get
+/// body (not `@extern` / intrinsic / `#compiler`). Only these get
 /// an out-of-line identity-addressable slot — the bare-call disambiguation
 /// and the shadow-author lowering pass leave every other shape
 /// to the existing name-keyed dispatch.
 pub fn isPlainFreeFn(fd: *const ast.FnDecl) bool {
     if (fd.type_params.len > 0) return false;
-    // An `extern` import is an external C symbol with no sx-lowerable body —
-    // name-keyed first-wins dispatch like a `extern` body, never a plain free
-    // fn. `export` DEFINES a real body, so it stays plain-free.
+    // An `@extern` import is an external C symbol with no sx-lowerable body —
+    // name-keyed first-wins dispatch like a `@extern` body, never a plain free
+    // fn. `@export` DEFINES a real body, so it stays plain-free.
     if (fd.extern_export == .extern_) return false;
     return switch (fd.body.data) {
         .intrinsic_expr => false,

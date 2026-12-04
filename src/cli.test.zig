@@ -224,7 +224,7 @@ test "sx build --compile-only writes the relocatable object of a sox program and
     defer tmp.cleanup();
     var dirbuf: [4096]u8 = undefined;
     const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
-    try tmp.dir.writeFile(io, .{ .sub_path = "app.sx", .data = "start :: () -> i64 abi(.c) export \"_start\" { return 7; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sx", .data = "start :: () -> i64 @abi(.c) @export(\"_start\") { return 7; }\n" });
 
     const r = try std.process.run(a, io, .{
         .argv = &.{ corpus_paths.sx_exe, "build", "app.sx", "--target", "aarch64-sox", "--compile-only", "--opt", "2" },

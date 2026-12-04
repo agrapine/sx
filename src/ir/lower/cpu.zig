@@ -63,7 +63,7 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
     const why: ?[]const u8 = if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "JNI_OnLoad") or std.mem.startsWith(u8, name, "Java_"))
         "an entry point that the OS calls"
     else if (fd.extern_export != .none)
-        "an 'extern' or 'export' function"
+        "an '@extern' or '@export' function"
     else if (fd.is_get or fd.is_set)
         "a '@get' or '@set' accessor"
     else if (lower.Lowering.hasComptimeParams(fd))
@@ -82,7 +82,7 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
             if (holdsVectorWiderThan(self, self.resolveParamType(p), limit)) param_wide = true;
         }
         if (ret_wide or param_wide)
-            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an 'abi(.c)' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{limit});
+            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an '@abi(.c)' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{limit});
     };
     if (tc.isWasm()) for (set.features) |index| {
         const f = cpu_features.features[index];

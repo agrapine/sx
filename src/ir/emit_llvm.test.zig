@@ -1703,14 +1703,14 @@ test "emit: reflectArgRepr surfaces .unresolved for an unresolvable reflection a
     try std.testing.expect(emitter.reflectArgRepr(bogus) != .bare);
 }
 
-test "emit: abi(.naked) function gets the naked attribute (no frame-pointer)" {
+test "emit: @abi(.naked) function gets the naked attribute (no frame-pointer)" {
     const alloc = std.testing.allocator;
     var module = Module.init(alloc);
     defer module.deinit();
 
     var b = Builder.init(&module);
 
-    // func answer() -> i64 abi(.naked) { asm volatile { "ret" }; unreachable }
+    // func answer() -> i64 @abi(.naked) { asm volatile { "ret" }; unreachable }
     // The naked attribute is keyed off Function.is_naked in the declaration pass,
     // independent of the body — a minimal asm + unreachable body suffices.
     _ = b.beginFunction(str(&module, "answer"), &.{}, .i64);

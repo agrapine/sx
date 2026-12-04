@@ -528,7 +528,7 @@ pub fn checkRequiredEntryPoints(self: *Lowering) void {
         diags.addFmt(.err, null, "target is Android but no `main = true` Activity declared. " ++
             "The OS launches a Java-side Activity that delegates lifecycle " ++
             "callbacks into sx — declare one like:\n\n" ++
-            "    Bundle :: @JniClass(\"android/os/Bundle\") extern {{ }}\n\n" ++
+            "    Bundle :: @JniClass(\"android/os/Bundle\") @extern() {{ }}\n\n" ++
             "    MyApp :: main = true @JniClass(\"co/example/MyApp\") {{\n" ++
             "        onCreate :: (self: *Self, b: *Bundle) {{ /* ... */ }}\n" ++
             "    }}", .{});
@@ -852,7 +852,7 @@ pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
 pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     if (!self.implicit_ctx_enabled) return false;
     if (fd.abi == .c) return false;
-    // An `abi(.naked)` function has no frame and no synthetic params — its body
+    // An `@abi(.naked)` function has no frame and no synthetic params — its body
     // is a single asm block reading args from ABI registers. No implicit
     // `__sx_ctx` (it would occupy a register slot the asm doesn't expect).
     // See Function.is_naked.
@@ -862,7 +862,7 @@ pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     // and break the handler's arity check. No sx context, like an extern import.
     // (A build callback is an ordinary sx function the VM runs — it gets the
     // normal implicit-ctx treatment.)
-    // `extern` imports and `export` defines are external C symbols —
+    // `@extern` imports and `@export` defines are external C symbols —
     // C ABI, no sx context.
     if (fd.extern_export != .none) return false;
     return switch (fd.body.data) {
@@ -3063,11 +3063,11 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     _ = self.refuseCursorEscape(var_ty, ty_span, "declare a global of type");
     _ = self.refuseCursorSignature(var_ty, ty_span);
     // Extern globals reference a symbol defined in libSystem etc.
-    // (`_NSConcreteStackBlock : *void extern;` or `… : *void extern;`). The C
+    // (`_NSConcreteStackBlock : *void @extern();` or `… : *void @extern();`). The C
     // symbol name is the optional override (`extern_name`) or the sx name itself.
     const sym_name = vd.extern_name orelse vd.name;
     if (vd.is_extern and std.mem.startsWith(u8, sym_name, "llvm.")) {
-        if (self.diagnostics) |d| d.addFmt(.err, vd.name_span, "an 'extern' cannot bind the LLVM symbol '{s}'", .{sym_name});
+        if (self.diagnostics) |d| d.addFmt(.err, vd.name_span, "an '@extern' cannot bind the LLVM symbol '{s}'", .{sym_name});
         return;
     }
     const name_id = self.module.types.internString(sym_name);
@@ -4044,7 +4044,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
         switch (decl.data) {
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
-                    // `export` defines are roots: their purpose is external
+                    // `@export` defines are roots: their purpose is external
                     // consumption (often never called from sx), so force-lower
                     // them like OS-called entry points — else lazy lowering
                     // leaves them as bodiless `declare` stubs.
@@ -5075,10 +5075,10 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
 
 /// The same C SYMBOL declared more than once (two modules binding the same
 /// libc function, or a rename colliding with an existing binding) shares the
-/// first external-linkage registration, an `extern` or an `export`; an sx
+/// first external-linkage registration, an `@extern` or an `@export`; an sx
 /// function of that name is internal and never one. A CONFLICTING signature
 /// is diagnosed, and the later declaration keeps a function of its own
-/// signature: its calls and an `export`'s body lower against the types it
+/// signature: its calls and an `@export`'s body lower against the types it
 /// declares, never against the first registration's. The diagnostic stops
 /// the build, so the two functions of one symbol never reach the backend.
 /// The C-variadic tail is part of that equality: a fixed prototype and a
@@ -5131,7 +5131,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     if (fd.extern_export == .extern_) {
         const symbol = fd.extern_name orelse name;
         if (std.mem.startsWith(u8, symbol, "llvm.")) {
-            if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an 'extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
+            if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an '@extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
             return;
         }
     }
@@ -5162,13 +5162,13 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // Extern declarations with a trailing variadic param map to the C
     // calling convention's `...` tail. Drop the variadic param from the
     // IR signature (it has no C-level slot) and set is_c_variadic.
-    // Bare `extern` import: an external C symbol declared via the `extern`
-    // linkage keyword (empty-block placeholder body). C-ABI promotion +
-    // declareExtern routing below; the optional `extern LIB "csym"` lib/rename
-    // axis is extern_lib/extern_name. (`export` defines take the beginFunction
+    // `@extern` import: an external C symbol declared via the `@extern`
+    // linkage attribute (empty-block placeholder body). C-ABI promotion +
+    // declareExtern routing below; the optional `@extern(LIB, "csym")` lib/rename
+    // axis is extern_lib/extern_name. (`@export` defines take the beginFunction
     // path, not here.) The `@import c` auto-synthesis also produces this shape.
     // An `evaluate`-mode intrinsic is declared-not-defined for the same reason an
-    // `extern` import is: the implementation lives outside the sx body — here, in
+    // `@extern` import is: the implementation lives outside the sx body — here, in
     // the VM handler the registry names.
     const is_extern_decl = fd.extern_export == .extern_ or
         isEvaluateIntrinsic(self, fd, name);
@@ -5211,16 +5211,16 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         }) catch unreachable;
     }
 
-    // `extern` declarations are external C symbols by definition — promote
-    // them to abi(.c) when the user didn't write it explicitly. This keeps
+    // `@extern` declarations are external C symbols by definition — promote
+    // them to @abi(.c) when the user didn't write it explicitly. This keeps
     // fn-ptr coercion type-safe: anything typed by name as `(args) -> ret` of an
-    // `extern` decl can be assigned to / passed as a `abi(.c)` fn-pointer
+    // `@extern` decl can be assigned to / passed as a `@abi(.c)` fn-pointer
     // without a call-convention mismatch.
     const cc: Function.CallingConvention = if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
 
-    // Symbol-name override: `extern … "csym"` / `export … "csym"` (fd.extern_name).
+    // Symbol-name override: `@extern(… "csym")` / `@export("csym")` (fd.extern_name).
     // Declare under the C name and map the sx name → C name so call sites resolve
-    // to the real symbol. For `export` the stub is later promoted to a real
+    // to the real symbol. For `@export` the stub is later promoted to a real
     // definition (the body lowers into this C-named function via lazyLowerFunction).
     const is_export_decl = fd.extern_export == .export_;
     const rename_c_name: ?[]const u8 = if (is_extern_decl or is_export_decl)
@@ -5375,7 +5375,7 @@ fn validateIntrinsicDecl(self: *Lowering, fd: *const ast.FnDecl, name: []const u
 
 /// An `evaluate`-mode intrinsic: a declaration the comptime evaluator services
 /// itself (`Vm.callCompilerFn`) rather than one lowering folds or lowers to ops.
-/// Declared-not-defined, like an `extern` import — the VM handler IS the body.
+/// Declared-not-defined, like an `@extern` import — the VM handler IS the body.
 ///
 /// The registry is the allow-list; `validateIntrinsicDecl` has already diagnosed
 /// an unregistered or misplaced name against its own span, so this only asks
@@ -5399,9 +5399,9 @@ pub fn isVisible(self: *Lowering, name: []const u8, vis: resolver_mod.Visibility
         .impl_transitive => @panic("isVisible: transitive visibility is owned by findVisibleImpls"),
         .c_import_bare => {
             // Extern-C gate: only a lib-less C-import fn_decl is policed; a
-            // library-bound `extern LIB` decl (resolves via the named library,
+            // library-bound `@extern(LIB)` decl (resolves via the named library,
             // not a module edge) or a non-extern body is unconditionally
-            // visible. A lib-less `extern` decl routes to `visibleOverEdges` so
+            // visible. A lib-less `@extern` decl routes to `visibleOverEdges` so
             // a transitive reference gets the "C function not visible"
             // diagnostic, not the generic top-level-name wording (example 1228).
             const fd = self.program_index.lookup(.function, name) orelse return true;
@@ -5492,7 +5492,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
     self.lowered_functions.put(name, {}) catch {};
 
     // The body lowers into the function THIS declaration owns. A renamed
-    // `export … "csym"` fn has no such slot under its sx name — it was declared
+    // `@export("csym")` fn has no such slot under its sx name — it was declared
     // under its C symbol — so the module's symbol index answers for it.
     const search_name = self.extern_name_map.get(name) orelse name;
     const func_id = self.declFuncId(fd) orelse
@@ -5549,7 +5549,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
-    // `extern` imports are pure declarations — never promote the stub to a real
+    // `@extern` imports are pure declarations — never promote the stub to a real
     // function or lower the (empty placeholder) body. Mirrors the declare-only
     // handling in lowerFunction / lazyLowerFunction. An `evaluate` intrinsic is
     // declare-only too — the VM handler is the impl.
@@ -5564,7 +5564,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const stub = func.*;
     self.module.promoteStub(fid);
     func.ret = ret_ty;
-    // `export` defines force external linkage + C ABI.
+    // `@export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) .external else .internal;
     if (ast.takesCConvention(fd)) func.call_conv = .c;
     // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
@@ -5593,7 +5593,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const user_param_base: u32 = if (wants_ctx) 1 else 0;
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // An `abi(.naked)` (naked) function has no frame: its params arrive in ABI
+    // An `@abi(.naked)` (naked) function has no frame: its params arrive in ABI
     // registers and are read directly by the asm body (e.g. `swapContext`'s
     // `from`/`to`). Spilling them to allocas would (a) need a frame and (b) emit
     // `store i64 %0, …` — "cannot use argument of naked function" (LLVM verifier).
@@ -5635,7 +5635,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     }
     if (fd.abi != .naked) self.bindNamedReturnSlots(fd, ret_ty, &scope);
 
-    // Inbound entry points + abi(.c) sx functions: bind current_ctx_ref
+    // Inbound entry points + @abi(.c) sx functions: bind current_ctx_ref
     // to the static default before any user code runs. A naked function's
     // body is its asm alone: it has no context.
     if (fd.abi == .naked) {
@@ -5708,7 +5708,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
 
     // An intrinsic body needs no lowering — the compiler is the implementation.
-    // `extern` imports are declare-only too (empty placeholder body).
+    // `@extern` imports are declare-only too (empty placeholder body).
     if (fd.body.data == .intrinsic_expr or
         fd.extern_export == .extern_ or fd.llvm_intrinsic != null)
     {
@@ -5747,13 +5747,13 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     // matches C `static`). isExportedEntryName lists the names the OS
     // loader calls — `main`, Android NativeActivity hooks — which must
     // stay externally visible.
-    // `export` defines force external linkage alongside
+    // `@export` defines force external linkage alongside
     // the OS-called entry points.
     if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) {
         self.builder.currentFunc().linkage = .external;
     }
 
-    // Set calling convention. `export` defines promote to C ABI (gap ii).
+    // Set calling convention. `@export` defines promote to C ABI (gap ii).
     if (ast.takesCConvention(fd)) {
         self.builder.currentFunc().call_conv = .c;
     }
@@ -5784,7 +5784,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     const user_param_base_lf: u32 = if (wants_ctx_lf) 1 else 0;
     if (wants_ctx_lf) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // `abi(.naked)` (naked): params arrive in registers, read directly by the asm
+    // `@abi(.naked)` (naked): params arrive in registers, read directly by the asm
     // body — no frame, no alloca/store (which the LLVM verifier rejects on a
     // naked function). See the sibling guard in the other body-lowering path.
     if (fd.abi != .naked) for (fd.params, 0..) |p, i| {
@@ -5816,7 +5816,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
     if (fd.abi != .naked) self.bindNamedReturnSlots(fd, ret_ty, &scope);
 
-    // Inbound entry points + abi(.c) sx functions: bind
+    // Inbound entry points + @abi(.c) sx functions: bind
     // current_ctx_ref to &kDefaultContext. See companion comment
     // in `lowerFunction` for the same case.
     if (fd.abi == .naked) {

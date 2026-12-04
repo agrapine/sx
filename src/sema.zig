@@ -1389,7 +1389,7 @@ pub const Analyzer = struct {
             try self.diagnostics.append(self.allocator, .{
                 .level = .warn,
                 .span = span,
-                .message = "`context` is unavailable in an `abi(.c)` function — the C ABI has no implicit context parameter; pass what you need explicitly",
+                .message = "`context` is unavailable in an `@abi(.c)` function — the C ABI has no implicit context parameter; pass what you need explicitly",
             });
             return;
         }
@@ -1843,7 +1843,7 @@ pub const Analyzer = struct {
                 if (fd.is_extern and fd.is_main) {
                     try self.diagnostics.append(self.allocator, .{
                         .level = .err,
-                        .message = "'extern' and 'main = true' / 'main = true' are mutually exclusive — a extern-referenced class can't be the app's main entry",
+                        .message = "'@extern()' and 'main = true' are mutually exclusive — a runtime class that '@extern()' references can't be the app's main entry",
                         .span = node.span,
                     });
                 }
@@ -1852,7 +1852,7 @@ pub const Analyzer = struct {
                         .method => |md| if (md.body != null) {
                             try self.diagnostics.append(self.allocator, .{
                                 .level = .err,
-                                .message = "methods on a 'extern' class can't have bodies — they reference runtime implementations",
+                                .message = "methods on an '@extern()' class can't have bodies — they reference runtime implementations",
                                 .span = node.span,
                             });
                         },
@@ -2590,8 +2590,8 @@ test "sema: a function type carries its C-variadic tail and convention" {
     const parser_mod = @import("parser.zig");
 
     const source =
-        \\take :: (cb: (n: i32, ...) -> i64 abi(.c), fx: (n: i32) -> i64 abi(.c),
-        \\         zero: (...) -> i64 abi(.c), empty: () -> i64 abi(.c),
+        \\take :: (cb: (n: i32, ...) -> i64 @abi(.c), fx: (n: i32) -> i64 @abi(.c),
+        \\         zero: (...) -> i64 @abi(.c), empty: () -> i64 @abi(.c),
         \\         sx: (n: i32) -> i64) { 0; }
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2613,10 +2613,10 @@ test "sema: a function type carries its C-variadic tail and convention" {
     try std.testing.expectEqual(ast.ABI.default, result.symbols[5].ty.?.function_type.abi);
 
     for ([_][]const u8{
-        "(i32, ...) -> i64 abi(.c)",
-        "(i32) -> i64 abi(.c)",
-        "(...) -> i64 abi(.c)",
-        "() -> i64 abi(.c)",
+        "(i32, ...) -> i64 @abi(.c)",
+        "(i32) -> i64 @abi(.c)",
+        "(...) -> i64 @abi(.c)",
+        "() -> i64 @abi(.c)",
         "(i32) -> i64",
     }, 1..) |want, i| {
         try std.testing.expectEqualStrings(want, try result.symbols[i].ty.?.displayName(alloc));
@@ -2957,7 +2957,7 @@ test "sema: member references record fields, methods, and enum variants" {
     try std.testing.expect(red_use);
 }
 
-test "sema: context in an abi(.c) function reports a specific diagnostic" {
+test "sema: context in an @abi(.c) function reports a specific diagnostic" {
     const parser_mod = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2965,7 +2965,7 @@ test "sema: context in an abi(.c) function reports a specific diagnostic" {
 
     const source =
         "Context :: struct { allocator: i64; data: i64; }" ++
-        "cb :: () -> i64 abi(.c) { context; 0; }" ++
+        "cb :: () -> i64 @abi(.c) { context; 0; }" ++
         "ok :: () -> i64 { context; 0; }";
     var parser = try parser_mod.Parser.init(alloc, source);
     const root = try parser.parse();
@@ -2976,7 +2976,7 @@ test "sema: context in an abi(.c) function reports a specific diagnostic" {
     var c_conv_diag = false;
     var undefined_diag = false;
     for (res.diagnostics) |d| {
-        if (std.mem.indexOf(u8, d.message, "abi(.c)") != null) c_conv_diag = true;
+        if (std.mem.indexOf(u8, d.message, "@abi(.c)") != null) c_conv_diag = true;
         if (std.mem.indexOf(u8, d.message, "undefined") != null) undefined_diag = true;
     }
     try std.testing.expect(c_conv_diag); // `cb` accesses context under the C ABI

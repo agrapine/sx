@@ -22,7 +22,7 @@ main :: () {
 - `name :: value` constants, `name := value` variables
 - LLVM native code; `@run` / `@insert` / `@error` at compile time
 - Monomorphized generics, first-class closures, interface polymorphism
-- Pattern matching, C interop (`extern` / `export` / `@import c`), inline `asm`
+- Pattern matching, C interop (`@extern` / `@export` / `@import c`), inline `asm`
 - Colorblind async (cooperative fibers, no function coloring)
 - Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly
 
@@ -254,10 +254,10 @@ FIBONACCI_10 :: @run fib(10);
 @insert @run generateLookupTable();
 
 libc :: @library "c";
-printf :: (fmt: [*:0]u8, args: ..any) -> i32 extern libc;
-abs       :: (x: i32) -> i32 extern;
-sx_square :: (x: i32) -> i32 export { x * x }
-__stdinp  : *void extern;
+printf :: (fmt: [*:0]u8, args: ..any) -> i32 @extern(libc);
+abs       :: (x: i32) -> i32 @extern();
+sx_square :: (x: i32) -> i32 @export() { x * x }
+__stdinp  : *void @extern();
 
 @import c {
     @include "vendors/mylib/api.h";
@@ -630,7 +630,7 @@ While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduce
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
-**C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
+**C-variadic** — a trailing `..` on an `@abi(.c)` / `@extern` / `@export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
 
 **Async** — `io.async` / `io.await` / `io.sleep`, dot-callable after `..io;`. Default `Io` is blocking. A `Scheduler` as `context.io` is fibers (aarch64 and x86-64, M:1):
 

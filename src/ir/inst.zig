@@ -867,7 +867,7 @@ pub const Function = struct {
     call_conv: CallingConvention = .default,
     source_file: ?[]const u8 = null,
     /// The C calling convention's `...` tail at the IR signature level: a `...`
-    /// on an effective-C signature, or an `extern` decl's `..name: []T`.
+    /// on an effective-C signature, or an `@extern` decl's `..name: []T`.
     /// An sx-side `..T` param is slice-packed before lowering and reaches IR as
     /// an ordinary parameter, so it never sets this. emit_llvm passes
     /// `is_var_arg=1` to `LLVMFunctionType`; call sites apply the C default
@@ -879,7 +879,7 @@ pub const Function = struct {
     /// parameter that every default-conv sx function receives. Callers
     /// read this flag to decide whether to prepend their current
     /// `__sx_ctx` value to the args of a call. Extern decls and
-    /// `abi(.c)` functions have it false.
+    /// `@abi(.c)` functions have it false.
     has_implicit_ctx: bool = false,
 
     /// The registry entry of a declaration whose body the compiler provides
@@ -921,7 +921,7 @@ pub const Function = struct {
     /// The image initializes the global with the bytes it builds there.
     builds_in_place: bool = false,
 
-    /// True for an `abi(.naked)` function — no calling-convention
+    /// True for an `@abi(.naked)` function — no calling-convention
     /// prologue/epilogue/frame, no implicit `__sx_ctx`. Its body is a single
     /// inline-asm block that reads args from ABI registers and emits its own
     /// `ret` (the context-switch primitive; design §4.6). emit_llvm lowers this

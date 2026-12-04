@@ -621,7 +621,7 @@ pub const LLVMEmitter = struct {
         // Top-level global asm: append each block verbatim
         // to the module. Multiple blocks concatenate in source order; LLVM emits
         // them as module-level `module asm`. Symbols they define are reached via
-        // lib-less `extern` declarations.
+        // lib-less `@extern` declarations.
         for (self.ir_mod.global_asm.items) |asm_text| {
             c.LLVMAppendModuleInlineAsm(self.llvm_module, asm_text.ptr, asm_text.len);
         }
@@ -667,7 +667,7 @@ pub const LLVMEmitter = struct {
             if (self.reach) |r| {
                 if (!r.emits(ir_inst.FuncId.fromIndex(@intCast(i)))) continue;
             }
-            // `abi(.naked)` functions emit normally — the `naked` attribute (set
+            // `@abi(.naked)` functions emit normally — the `naked` attribute (set
             // in the declaration pass) makes the backend emit the body (inline
             // asm + its own `ret`) with no prologue/epilogue. See Function.is_naked.
             self.emitFunction(&func, @intCast(i));
@@ -765,7 +765,7 @@ pub const LLVMEmitter = struct {
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
     /// absent. The symbol always takes its exact name: a function that is not
-    /// external and holds it (an `export "sx.foo"` after an internal `foo`)
+    /// external and holds it (an `@export("sx.foo")` after an internal `foo`)
     /// yields, renamed to a unique name, and every reference follows because
     /// references hold the function value.
     pub fn cFunction(self: *LLVMEmitter, name: [:0]const u8, fn_ty: c.LLVMTypeRef) c.LLVMValueRef {
@@ -1333,7 +1333,7 @@ pub const LLVMEmitter = struct {
 
             const llvm_global = c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
 
-            // Extern globals (`<name> : <type> extern;`) resolve at link time
+            // Extern globals (`<name> : <type> @extern();`) resolve at link time
             // to a libSystem / framework symbol — no initializer, default linkage.
             if (global.is_extern) {
                 c.LLVMSetLinkage(llvm_global, c.LLVMExternalLinkage);
@@ -1961,7 +1961,7 @@ pub const LLVMEmitter = struct {
         const ret_ty = if (is_main) self.cached_i32 else if (uses_sret) self.cached_void else if (needs_c_abi) self.abiCoerceParamTypeEx(func.ret, raw_ret_ty, func.is_extern) else raw_ret_ty;
 
         // Build parameter types.
-        // C ABI (extern / abi(.c)): full size-bucket coercion (string→ptr, ≤8→i64, …).
+        // C ABI (extern / @abi(.c)): full size-bucket coercion (string→ptr, ≤8→i64, …).
         // Default sx ABI: still pack ≤8-byte non-HFA structs into i64 so AArch64
         // does not expand `{i8×4}` (e.g. Color) into four i8 args that mis-spill
         // when a second such param overflows the integer registers. A
@@ -2037,7 +2037,7 @@ pub const LLVMEmitter = struct {
         {
             const func_idx_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
             if (func.is_naked) {
-                // `abi(.naked)`: emit via LLVM's `naked` attribute — the backend
+                // `@abi(.naked)`: emit via LLVM's `naked` attribute — the backend
                 // emits the body verbatim (our inline asm + its own `ret`) with
                 // NO prologue/epilogue/frame. Do NOT request `frame-pointer`
                 // (incompatible with a frameless function). `noinline` keeps the

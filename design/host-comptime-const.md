@@ -169,12 +169,12 @@ User code, no import required for folding or for a runtime int/bool field:
 inline if @host.os == .linux or @host.os == .android { … }
 
 inline match @host.os {
-    case .macos:  errno_location :: () -> *i32 extern libc "__error";
-    case .ios:    errno_location :: () -> *i32 extern libc "__error";
-    case .linux:  errno_location :: () -> *i32 extern libc "__errno_location";
-    case .android: errno_location :: () -> *i32 extern libc "__errno";
-    case .windows: errno_location :: () -> *i32 extern libc "_errno";
-    case .wasm:   errno_location :: () -> *i32 extern libc "__errno_location";
+    case .macos:  errno_location :: () -> *i32 @extern(libc, "__error");
+    case .ios:    errno_location :: () -> *i32 @extern(libc, "__error");
+    case .linux:  errno_location :: () -> *i32 @extern(libc, "__errno_location");
+    case .android: errno_location :: () -> *i32 @extern(libc, "__errno");
+    case .windows: errno_location :: () -> *i32 @extern(libc, "_errno");
+    case .wasm:   errno_location :: () -> *i32 @extern(libc, "__errno_location");
     else:         @error("errno_location: unsupported target");
 }
 

@@ -440,19 +440,19 @@ q, r := divmod(17, 5);                // q = 3, r = 2
 ATT,
   };
 
-  my_func :: (a: i32, b: i32) -> i32 extern;   // extern, no library
+  my_func :: (a: i32, b: i32) -> i32 @extern();   // extern, no library
   ```
 
   Only the `comptime {}` wrapper is dropped; lowers to `LLVMAppendModuleInlineAsm`.
 
   **Calling the asm symbol reuses the C-FFI *import* path.**
-  A lib-less `extern` fn declaration (its library is optional; used in 50+
-  stdlib sites, e.g. `chdir :: (path: [*]u8) -> i32 extern;`) emits exactly the
+  A lib-less `@extern()` fn declaration (its library is optional; used in 50+
+  stdlib sites, e.g. `chdir :: (path: [*]u8) -> i32 @extern();`) emits exactly the
   artifact needed to *call into* the asm symbol — an external-linkage,
   **C-calling-convention**, raw-named, link-time-resolved declaration — the same
   thing Zig's `extern fn` produces (also C-callconv). The reverse direction (asm
-  calling *back into* an sx function) is handled by `export`, the define-and-expose
-  dual of `extern`.
+  calling *back into* an sx function) is handled by `@export`, the define-and-expose
+  dual of `@extern`.
 
 Everything *semantic* — comptime-known template, register/memory constraints
 verbatim to LLVM, clobber meaning, "no-output ⇒ must be volatile," AT&T default,
@@ -699,7 +699,7 @@ The top-level `asm_global` decl lowers to a one-shot
 rewrite, no volatile; multiple blocks concatenate in source order (as Zig does).
 
 **Calling into an asm-defined symbol takes no dedicated machinery** — declare it with a
-lib-less `extern` (Deviation 6, §II.2): `my_func :: (sig) -> R extern;` emits
+lib-less `@extern()` (Deviation 6, §II.2): `my_func :: (sig) -> R @extern();` emits
 an external-linkage, raw-named, C-ABI extern that the linker resolves against the
 `.global` the asm block defines.
 
@@ -735,7 +735,7 @@ N→tuple multi-return, `-> @place` write-through outputs, read-write
 (`"+r" -> @place`) and indirect-memory (`"=*m"`) outputs, symbol operands
 (`"s"`), the `clobbers(.…)` dot-name list, `%[name]`/`%%`/`%=` substitution,
 the "no-output ⇒ volatile" check, the module-scope `asm { … }` decl, and
-`abi(.naked)` functions whose body is an asm block. AT&T is the only dialect
+`@abi(.naked)` functions whose body is an asm block. AT&T is the only dialect
 emitted (`LLVMInlineAsmDialectATT`), and clobber names reach LLVM unchecked —
 there is no per-architecture `Clobber` enum, so a typo'd register surfaces as an
 LLVM error rather than an sx diagnostic.
@@ -807,7 +807,7 @@ void LLVMAppendModuleInlineAsm(LLVMModuleRef M, const char *Asm, size_t Len);  /
 
 **sx (`~/projects/sx`):** `src/token.zig` · `src/lexer.zig` (`@string`) ·
 `src/ast.zig` (`AsmExpr`/`AsmGlobal`) · `src/parser.zig` (`parseAsmExpr`), the
-optional `extern` library tail · `src/ir/expr_typer.zig` · `src/ir/inst.zig`
+optional `@extern` library slot · `src/ir/expr_typer.zig` · `src/ir/inst.zig`
 (`InlineAsm`) · `src/ir/lower/expr.zig` (`lowerAsmExpr`) · `src/ir/module.zig`
 (`declareExtern`) · `src/backend/llvm/ops.zig` (`emitInlineAsm`) ·
 `src/ir/emit_llvm.zig` (extern⇒C-ABI, raw symbol name, `module asm`) ·
@@ -986,5 +986,5 @@ asm {
       retq
 ATT,
 };
-my_add :: (a: i32, b: i32) -> i32 extern;       // lib-less extern = Zig's `extern fn`
+my_add :: (a: i32, b: i32) -> i32 @extern();     // lib-less extern = Zig's `extern fn`
 ```

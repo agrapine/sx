@@ -237,7 +237,7 @@ pub fn lowerObjcPropertySetter(self: *Lowering, obj_expr: *const ast.Node, field
 
 /// Get a FuncId for an external C-ABI function. If a function
 /// with this exported name already exists in the module (e.g.
-/// declared by stdlib `extern` decl), return it; otherwise
+/// declared by stdlib `@extern` decl), return it; otherwise
 /// declare it fresh with the given signature.
 ///
 /// One helper instead of a `get<Name>Fid` per runtime function —

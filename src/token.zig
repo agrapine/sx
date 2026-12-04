@@ -51,9 +51,6 @@ pub const Tag = enum(u8) {
     kw_impl, // impl
     kw_Self, // Self (in interface/constraint declarations)
     kw_inline, // inline (compile-time if/for/while)
-    kw_abi, // abi (ABI / calling-convention annotation)
-    kw_extern, // extern (import: external linkage, C ABI, no body)
-    kw_export, // export (define + expose: external linkage, C ABI)
     kw_asm, // asm (inline assembly expression / global asm decl)
     kw_private, // private (file-local visibility: module-scope decls and struct fields)
     kw_scope,
@@ -144,6 +141,9 @@ pub const Tag = enum(u8) {
     at_cpu_require, // `@cpu.require(.x86.pclmul)` — the CPU features an `@intrinsic` needs
     at_cpu_enable, // `@cpu.enable(.x86.pclmul)` — the CPU features a function body may use
     at_cpu_has, // `@cpu.has(.x86.pclmul)` — true when the running CPU has the features
+    at_abi, // `@abi(.c)` / `@abi(.naked)` — the calling convention of a function or function type
+    at_extern, // `@extern(LIB, "sym")` — import: external linkage, C ABI, no body
+    at_export, // `@export("sym")` — define and expose: external linkage, C ABI
     triple_minus, // ---
     minus_minus,
 
@@ -278,9 +278,6 @@ pub const Tag = enum(u8) {
             .kw_is,
             .kw_impl,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
             .kw_as,
             .kw_private,
@@ -302,6 +299,9 @@ pub const Tag = enum(u8) {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
             => .directive,
             .plus,
             .minus,
@@ -409,9 +409,6 @@ pub const Tag = enum(u8) {
             .kw_impl,
             .kw_Self,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
             .kw_as,
             .kw_private,
@@ -500,6 +497,9 @@ pub const Tag = enum(u8) {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -564,9 +564,6 @@ pub const keywords = std.StaticStringMap(Tag).initComptime(.{
     .{ "impl", .kw_impl },
     .{ "Self", .kw_Self },
     .{ "inline", .kw_inline },
-    .{ "abi", .kw_abi },
-    .{ "extern", .kw_extern },
-    .{ "export", .kw_export },
     // `asm` is a real keyword; `volatile` / `clobbers` stay OUT of this table
     // (recognized contextually only inside an `asm { … }` body).
     .{ "asm", .kw_asm },

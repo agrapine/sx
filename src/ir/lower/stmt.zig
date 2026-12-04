@@ -324,7 +324,7 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
     // `currentFunc` is the CALLER while an inlined body is being lowered, so a
     // naked caller must not make the inlined callee naked.
     if (self.inline_return_target == null and self.builder.currentFunc().is_naked) {
-        // `abi(.naked)`: the body is a single asm block that emits its own `ret`.
+        // `@abi(.naked)`: the body is a single asm block that emits its own `ret`.
         // There is no sx-level value return — lower the statements and cap the
         // block with `unreachable` (control never falls back into sx). This
         // bypasses the implicit-return machinery, which would otherwise reject

@@ -77,7 +77,7 @@ test "each cursor operation takes the local's address in every statement positio
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\walk :: (n: i32, ...) -> i64 abi(.c) {
+        \\walk :: (n: i32, ...) -> i64 @abi(.c) {
         \\    ap: @VaList = ---;
         \\    @vaStart(*ap);
         \\    dup: @VaList = ---;
@@ -134,8 +134,8 @@ test "an incoming C list is a cursor place, and a boundary argument passes one" 
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\reader :: (n: i32, ap: @VaList) -> i64 extern;
-        \\relay :: (n: i32, ap: @VaList) -> i64 export {
+        \\reader :: (n: i32, ap: @VaList) -> i64 @extern();
+        \\relay :: (n: i32, ap: @VaList) -> i64 @export() {
         \\    return reader(n, ap);
         \\}
         \\main :: () -> i64 { return 0; }
@@ -175,8 +175,8 @@ test "a boundary argument names a place, not a borrow or a value" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\reader :: (n: i32, ap: @VaList) -> i64 extern;
-        \\walk :: (n: i32, ...) -> i64 abi(.c) {
+        \\reader :: (n: i32, ap: @VaList) -> i64 @extern();
+        \\walk :: (n: i32, ...) -> i64 @abi(.c) {
         \\    ap: @VaList = ---;
         \\    @vaStart(*ap);
         \\    defer @vaEnd(*ap);
@@ -193,10 +193,10 @@ test "each list spelling belongs to one side of the C boundary" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\c_by_value  :: (ap: @VaList) -> i64 extern;
+        \\c_by_value  :: (ap: @VaList) -> i64 @extern();
         \\sx_borrow   :: (ap: *@VaList) -> i64 { return 0; }
         \\sx_by_value :: (ap: @VaList) -> i64 { return 0; }
-        \\c_borrow    :: (ap: *@VaList) -> i64 abi(.c) { return 0; }
+        \\c_borrow    :: (ap: *@VaList) -> i64 @abi(.c) { return 0; }
         \\main :: () -> i64 { return 0; }
     , &lowered);
     defer lowered.module.deinit();
@@ -216,7 +216,7 @@ test "a wrapper carrying a cursor is refused wherever the cursor is" {
         \\rows: [1]@VaList = ---;
         \\borrows: []*@VaList = ---;
         \\hands_back :: () -> [1]@VaList { return ---; }
-        \\takes :: (rows: [1]@VaList) -> i64 abi(.c) { return 0; }
+        \\takes :: (rows: [1]@VaList) -> i64 @abi(.c) { return 0; }
         \\takes_borrow :: (rows: []*@VaList) -> i64 { return 0; }
         \\main :: () -> i64 { return 0; }
     , &lowered);
@@ -233,9 +233,9 @@ test "a signature is checked through every wrapper that carries it" {
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
         \\NotC   :: (i32, @VaList) -> i64;
-        \\CRead  :: (i32, @VaList) -> i64 abi(.c);
-        \\Nested :: (i32, NotC) -> i64 abi(.c);
-        \\BadRet :: (i32) -> [1]*@VaList abi(.c);
+        \\CRead  :: (i32, @VaList) -> i64 @abi(.c);
+        \\Nested :: (i32, NotC) -> i64 @abi(.c);
+        \\BadRet :: (i32) -> [1]*@VaList @abi(.c);
         \\Legal  :: struct { read: CRead; }
         \\wrapped: [1]NotC = ---;
         \\behind: *NotC = ---;
@@ -278,9 +278,9 @@ test "a generic template meets the boundary rules without an instantiation" {
         \\bad_return  :: ($T: Type) -> *@VaList { return ---; }
         \\bad_nested  :: ($T: Type, cb: Closure(@VaList) -> i64) -> i64 { return 0; }
         \\bad_nested_ret :: ($T: Type) -> (i32, @VaList) -> i64 { return ---; }
-        \\legal_c     :: ($T: Type, ap: @VaList) -> i64 abi(.c) { return 0; }
+        \\legal_c     :: ($T: Type, ap: @VaList) -> i64 @abi(.c) { return 0; }
         \\legal_borrow :: ($T: Type, ap: *@VaList) -> i64 { return 0; }
-        \\legal_nested_c :: ($T: Type, cb: (i32, @VaList) -> i64 abi(.c)) -> i64 { return 0; }
+        \\legal_nested_c :: ($T: Type, cb: (i32, @VaList) -> i64 @abi(.c)) -> i64 { return 0; }
         \\legal_nested_borrow :: ($T: Type, cb: Closure(*@VaList) -> i64) -> i64 { return 0; }
         \\main :: () -> i64 { return 0; }
     , &lowered);
@@ -325,7 +325,7 @@ test "a named tail refuses what its element type refuses" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\flags :: (n: i32, ..args: []bool) -> i64 extern;
+        \\flags :: (n: i32, ..args: []bool) -> i64 @extern();
         \\main :: () -> i64 {
         \\    p: ?*i32 = null;
         \\    return flags(1, p);
@@ -343,7 +343,7 @@ test "a named tail refuses a string where its element names a terminator" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\joins :: (n: i32, ..args: [][*:0]u8) -> i64 extern;
+        \\joins :: (n: i32, ..args: [][*:0]u8) -> i64 @extern();
         \\relay :: (s: string) -> i64 { return joins(1, s); }
         \\main :: () -> i64 { return relay("ab"); }
     , &lowered);
@@ -357,11 +357,11 @@ test "an unwrapped C boundary and an internal borrow stay legal" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\Reader :: (i32, @VaList) -> i64 abi(.c);
+        \\Reader :: (i32, @VaList) -> i64 @abi(.c);
         \\Api :: struct { read: Reader; }
-        \\c_reader :: (n: i32, ap: @VaList) -> i64 extern;
+        \\c_reader :: (n: i32, ap: @VaList) -> i64 @extern();
         \\borrow :: (n: i32, ap: *@VaList) -> i64 { return c_reader(n, ap.*); }
-        \\own :: (n: i32, ...) -> i64 abi(.c) {
+        \\own :: (n: i32, ...) -> i64 @abi(.c) {
         \\    ap: @VaList = ---;
         \\    @vaStart(*ap);
         \\    defer @vaEnd(*ap);
@@ -378,10 +378,10 @@ test "one C symbol's fixed and variadic views conflict, equal variadic ones shar
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\fixed :: (n: i32) -> i32 extern "same";
-        \\tail  :: (n: i32, ...) -> i32 extern "same";
-        \\first  :: (n: i32, ...) -> i32 extern "other";
-        \\second :: (n: i32, ...) -> i32 extern "other";
+        \\fixed :: (n: i32) -> i32 @extern("same");
+        \\tail  :: (n: i32, ...) -> i32 @extern("same");
+        \\first  :: (n: i32, ...) -> i32 @extern("other");
+        \\second :: (n: i32, ...) -> i32 @extern("other");
         \\main :: () -> i32 { return tail(1, 2) + first(1, 2) + second(1, 2, 3); }
     , &lowered);
     defer lowered.module.deinit();
@@ -395,8 +395,8 @@ test "a named tail converts each argument to its element type" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\joins :: (n: i32, ..args: [][*:0]u8) -> i64 extern;
-        \\sums  :: (n: i32, ..args: []i32) -> i64 extern;
+        \\joins :: (n: i32, ..args: [][*:0]u8) -> i64 @extern();
+        \\sums  :: (n: i32, ..args: []i32) -> i64 @extern();
         \\main :: () -> i64 {
         \\    held: [*:0]u8 = "de";
         \\    return joins(2, "abc", held) + sums(2, 1, 2);
@@ -430,7 +430,7 @@ test "a generic monomorph keeps the declaration's convention and tail" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\read_tail :: ($T: Type, first: $T, ...) -> i64 abi(.c) {
+        \\read_tail :: ($T: Type, first: $T, ...) -> i64 @abi(.c) {
         \\    ap: @VaList = ---;
         \\    @vaStart(*ap);
         \\    defer @vaEnd(*ap);
@@ -471,19 +471,19 @@ test "a function value meets the tail rules by its signature" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\sum_ints :: (n: i32, ..args: []i32) -> i64 extern;
-        \\take :: (n: i32, ...) -> i64 extern;
+        \\sum_ints :: (n: i32, ..args: []i32) -> i64 @extern();
+        \\take :: (n: i32, ...) -> i64 @extern();
         \\sx_cb :: (x: i64) -> i64 { return x; }
-        \\c_cb  :: (x: i64) -> i64 abi(.c) { return x; }
+        \\c_cb  :: (x: i64) -> i64 @abi(.c) { return x; }
         \\is_var :: ($F: Type, f: F) -> i64 { return 0; }
-        \\fixed :: (n: i32) -> i64 abi(.c) { return 0; }
-        \\tail  :: (n: i32, ...) -> i64 abi(.c) { return 0; }
+        \\fixed :: (n: i32) -> i64 @abi(.c) { return 0; }
+        \\tail  :: (n: i32, ...) -> i64 @abi(.c) { return 0; }
         \\main :: () -> i64 {
         \\    f := sum_ints;
         \\    ok := f(3, 10, 20, 12);
         \\    bad := take(1, sx_cb);
         \\    good := take(1, c_cb);
-        \\    return ok + bad + good + is_var((i32) -> i64 abi(.c), fixed) + is_var((i32, ...) -> i64 abi(.c), tail);
+        \\    return ok + bad + good + is_var((i32) -> i64 @abi(.c), fixed) + is_var((i32, ...) -> i64 @abi(.c), tail);
         \\}
     , &lowered);
     defer lowered.module.deinit();
@@ -503,10 +503,10 @@ test "function types monomorphize apart whatever their return names spell" {
         \\R :: struct { x: i64; }
         \\R_cc :: struct { x: i64; }
         \\mk_d :: () -> R_cc { return ---; }
-        \\mk_c :: () -> R abi(.c) { return ---; }
+        \\mk_c :: () -> R @abi(.c) { return ---; }
         \\accept :: ($F: Type, f: F) -> i64 { return 0; }
         \\main :: () -> i64 {
-        \\    return accept(() -> R_cc, mk_d) + accept(() -> R abi(.c), mk_c);
+        \\    return accept(() -> R_cc, mk_d) + accept(() -> R @abi(.c), mk_c);
         \\}
     , &lowered);
     defer lowered.module.deinit();
@@ -518,7 +518,7 @@ test "a bare C-variadic function reflects with its convention and tail" {
     defer arena.deinit();
     var lowered: Lowered = undefined;
     try lower(arena.allocator(),
-        \\cb :: (x: i32, ...) -> i64 abi(.c) { return 0; }
+        \\cb :: (x: i32, ...) -> i64 @abi(.c) { return 0; }
         \\taker :: (v: any) -> i64 { return 0; }
         \\main :: () -> i64 { return taker(cb); }
     , &lowered);
@@ -535,7 +535,7 @@ test "a bare C-variadic function reflects with its convention and tail" {
                 .const_string => |s| s,
                 else => continue,
             };
-            if (std.mem.eql(u8, lowered.module.types.getString(sid), "(i32, ...) -> i64 abi(.c)")) found = true;
+            if (std.mem.eql(u8, lowered.module.types.getString(sid), "(i32, ...) -> i64 @abi(.c)")) found = true;
         }
     }
     try std.testing.expect(found);
