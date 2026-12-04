@@ -12,6 +12,8 @@
 @import "modules/std/io.sx";
 @import "modules/std/sysio.sx";
 @import "modules/std/park.sx";
+@import "modules/std/simd.sx";
+@import "modules/std/bits.sx";
 private evm :: @import "modules/std/evented.sx";
 
 @import "modules/std/http/wire.sx";
@@ -1235,6 +1237,8 @@ private ReqHead :: struct {
     clen: i64;
     pathStaticRoot: bool;
     expectContinue: bool;
+    // The first Connection value, in `Request.headersRaw`.
+    connection: ?Field;
 }
 
 // A head that `parseHead` refuses. `headStatus` gives the status of each.
@@ -1382,75 +1386,65 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
 
     req.headersRaw = string{ ptr = *src[hdrStart], len = he - hdrStart + 2 };
 
-    // Header-block bounds: cap the line count and each line's length
-    // (resource exhaustion / smuggling) → 431. One pass over the raw
-    // block, counting CRLF-delimited lines.
-    {
-        hb := req.headersRaw;
-        lines := 0;
-        ls := 0;
-        k := 0;
-        while k < hb.len {
-            if hb[k] == '\n' {           // ends a line
-                // line length excludes the trailing CR (and the LF)
-                ll := k - ls;
-                if ll > 0 and hb[k - 1] == '\r' { ll -= 1; }
-                if ll > 0 {
-                    lines += 1;
-                    if ll > cfg.maxHeaderLine { raise .HeaderFields; }
+    // One pass over the header block. Each line counts toward maxHeaders
+    // and is at most maxHeaderLine bytes (resource exhaustion / smuggling →
+    // 431, ahead of any 400 of the block). Whitespace before the
+    // field-name's colon is malformed (RFC 9112 §5.1) and a known smuggling
+    // vector: a peer that strips the space and a peer that doesn't disagree
+    // on whether the header exists ("Transfer-Encoding : chunked"). That,
+    // and a line with no ':', fails the whole message → 400. The pass also
+    // notes the fields that frame the request: the first value and the
+    // count of each.
+    hb := req.headersRaw;
+    lines := 0;
+    malformed := false;
+    hostCount := 0;
+    teCount := 0;
+    clCount := 0;
+    exv : ?Field = null;
+    tev : ?Field = null;
+    clv : ?Field = null;
+    cnv : ?Field = null;
+    ls := 0;
+    while ls < hb.len {
+        lf := nextLf(hb, ls);
+        le := lf;
+        if le > ls and hb[le - 1] == '\r' { le -= 1; }
+        if le > ls {
+            lines += 1;
+            if le - ls > cfg.maxHeaderLine { raise .HeaderFields; }
+            colon := ls;
+            while colon < le and hb[colon] != ':' and hb[colon] != ' ' and hb[colon] != '\t' { colon += 1; }
+            if colon == le or hb[colon] != ':' {
+                malformed = true;
+            } else {
+                name := hb[ls .. colon];
+                if name.len == 4 and asciiIeq(name, "host") {
+                    hostCount += 1;
+                } else if name.len == 6 and asciiIeq(name, "expect") {
+                    if exv == null { exv = fieldValue(hb, colon, le); }
+                } else if name.len == 10 and asciiIeq(name, "connection") {
+                    if cnv == null { cnv = fieldValue(hb, colon, le); }
+                } else if name.len == 14 and asciiIeq(name, "content-length") {
+                    clCount += 1;
+                    if clv == null { clv = fieldValue(hb, colon, le); }
+                } else if name.len == 17 and asciiIeq(name, "transfer-encoding") {
+                    teCount += 1;
+                    if tev == null { tev = fieldValue(hb, colon, le); }
                 }
-                ls = k + 1;
             }
-            k += 1;
         }
-        if lines > cfg.maxHeaders { raise .HeaderFields; }
+        ls = lf + 1;
     }
-
-    // Whitespace before the field-name's colon is malformed (RFC 7230
-    // §3.2.4) and a known smuggling vector: a peer that strips the space
-    // and a peer that doesn't disagree on whether the header exists
-    // (e.g. "Transfer-Encoding : chunked" is seen as TE by one and as a
-    // junk name by the other). Reject the whole message → 400. One pass
-    // over the raw block: for each non-empty line, scan to the first ':'
-    // and fail if any space/tab precedes it; a line with no ':' before
-    // its terminator is also malformed.
-    {
-        hb := req.headersRaw;
-        ls := 0;
-        k := 0;
-        while k < hb.len {
-            if hb[k] == '\n' {           // ends a line
-                le := k;
-                if le > ls and hb[le - 1] == '\r' { le -= 1; }   // drop CR
-                if le > ls {           // non-empty line (skip the terminator)
-                    colon := -1;
-                    badWs := false;
-                    m := ls;
-                    while m < le {
-                        ch := hb[m];
-                        if ch == ':' { colon = m; break; }
-                        if ch == ' ' or ch == '\t' { badWs = true; break; }
-                        m += 1;
-                    }
-                    if badWs or colon < 0 {
-                        raise .Bad;
-                    }
-                }
-                ls = k + 1;
-            }
-            k += 1;
-        }
-    }
+    if lines > cfg.maxHeaders { raise .HeaderFields; }
+    if malformed { raise .Bad; }
 
     // (RFC 9112 §3.2): an HTTP/1.1 request MUST carry exactly one
     // Host header — missing or duplicated is malformed (two peers
     // disagreeing on which Host applies is a routing/cache-poisoning
     // vector) → 400. HTTP/1.0 predates Host and stays exempt.
-    if asciiIeq(req.version, "http/1.1") {
-        if countHeader(req, "host") != 1 {
-            raise .Bad;
-        }
-    }
+    http11 := asciiIeq(req.version, "http/1.1");
+    if http11 and hostCount != 1 { raise .Bad; }
 
     // (RFC 9110 §10.1.1): Expect. The only expectation defined is
     // 100-continue: when this 1.1 request declares a body that has NOT
@@ -1461,10 +1455,12 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // needs no interim at all. Any other expectation is unsupported →
     // 417. On HTTP/1.0 the expectation is ignored per the RFC.
     expectContinue := false;
-    if asciiIeq(req.version, "http/1.1") {
-        exv := findHeader(req, "expect");
-        if asciiIeq(exv, "100-continue") { expectContinue = true; }
-        else if exv.len > 0 { raise .Expectation; }
+    if http11 {
+        if e := exv {
+            ev := hb[e.at .. e.at + e.len];
+            if asciiIeq(ev, "100-continue") { expectContinue = true; }
+            else if ev.len > 0 { raise .Expectation; }
+        }
     }
 
     // Treating a TE request as bodyless is a smuggling vector, so an
@@ -1472,23 +1468,13 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // narrowed below). Detection is by header PRESENCE, not value length:
     // an empty or whitespace-only TE value ("TE:\r\n", "TE:   \r\n") still
     // smuggles, so a single present TE line is enough.
-    teCount := countHeader(req, "transfer-encoding");
-
+    //
     // Duplicate / conflicting Transfer-Encoding is a smuggling vector. Two
     // TE lines (e.g. `chunked` then `gzip`) are equivalent to the coding
     // list `chunked, gzip` per RFC 7230 §3.3.1, where chunked is not the
-    // final coding. findHeader sees only the first value, so a downstream
-    // that honors the second would frame the body differently → 400.
-    if teCount > 1 {
-        raise .Bad;
-    }
-
-    // Duplicate / conflicting Content-Length is a smuggling vector
-    // (findHeader sees only the first) → 400.
-    clCount := countHeader(req, "content-length");
-    if clCount > 1 {
-        raise .Bad;
-    }
+    // final coding. A downstream that honors the second would frame the
+    // body differently → 400. A duplicate Content-Length → 400 likewise.
+    if teCount > 1 or clCount > 1 { raise .Bad; }
 
     // Content-Length AND Transfer-Encoding together is the classic
     // CL.TE / TE.CL request-smuggling pair (the two ends disagree on
@@ -1500,9 +1486,8 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // single token `chunked` (e.g. `gzip`, `identity`, or a multi-
     // coding list `gzip, chunked`) is unimplemented → 501. Treating it
     // as bodyless would smuggle, so we never fall through silently.
-    if teCount > 0 {
-        tev := findHeader(req, "transfer-encoding");
-        if !asciiIeq(tev, "chunked") { raise .Unimplemented; }
+    if t := tev {
+        if !asciiIeq(hb[t.at .. t.at + t.len], "chunked") { raise .Unimplemented; }
     }
 
     // Parse a PRESENT Content-Length once, up front — shared by the
@@ -1510,15 +1495,14 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // 1*DIGIT (RFC 9112 §6.3) — a present-but-empty value
     // ("Content-Length:\t") must not parse as 0 and leave the real
     // payload unconsumed in the buffer (a framing disagreement with any
-    // peer that rejects it). "" from an ABSENT header stays a legal
-    // bodyless request, so gate on the count.
+    // peer that rejects it).
     clen : i64 = 0;
-    if teCount == 0 and clCount == 1 {
-        clv := findHeader(req, "content-length");
-        if clv.len == 0 { raise .Bad; }
+    if f := clv {
+        cl := hb[f.at .. f.at + f.len];
+        if cl.len == 0 { raise .Bad; }
         j := 0;
-        while j < clv.len {
-            d := clv[j];
+        while j < cl.len {
+            d := cl[j];
             if d < '0' or d > '9' { raise .Bad; }
             if streaming {
                 // A streamed body may be ANY size — guard only the i64
@@ -1541,7 +1525,57 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     return ReqHead{
         vs = vs, hdrStart = hdrStart, pathOff = pathOff, authOff = authOff, authLen = authLen,
         teCount = teCount, clen = clen, pathStaticRoot = pathStaticRoot, expectContinue = expectContinue,
+        connection = cnv,
     };
+}
+
+// The value of a header field: `len` bytes at `at` of the header block.
+private Field :: struct {
+    at: i64;
+    len: i64;
+}
+
+// The value of the header line whose colon is at `colon` and whose end is
+// `le`, without its surrounding SP and HTAB (RFC 9112 §5.1).
+private fieldValue :: (hb: string, colon: i64, le: i64) -> Field {
+    v := colon + 1;
+    while v < le and (hb[v] == ' ' or hb[v] == '\t') { v += 1; }
+    e := le;
+    while e > v and (hb[e - 1] == ' ' or hb[e - 1] == '\t') { e -= 1; }
+    Field{ at = v, len = e - v }
+}
+
+// The offset of the first '\n' of `s` at or after `from`; `s.len` where
+// none is.
+private nextLf :: (s: string, from: i64) -> i64 {
+    i := from;
+    while i + 16 <= s.len {
+        m := simd.mask(simd.load(@Vector(16, u8), *s.ptr[i]) == '\n');
+        if m != 0 { return i + bits.trailingZeros(m); }
+        i += 16;
+    }
+    while i < s.len and s[i] != '\n' { i += 1; }
+    i
+}
+
+// The offset of the first "\r\n\r\n" of `buf[0 .. len]` at or after
+// `from`.
+private headEnd :: (buf: [*]u8, len: i64, from: i64) -> ?i64 {
+    s := string{ ptr = buf, len = len };
+    i := from + 1;
+    while i + 2 < len {
+        i = nextLf(s, i);
+        if i + 2 >= len { return null; }
+        if s[i - 1] == '\r' and s[i + 1] == '\r' and s[i + 2] == '\n' { return i - 1; }
+        i += 1;
+    }
+    null
+}
+
+// The tokens of the first Connection field of the request that `hd` heads.
+private connectionOf :: (req: *Request, hd: *ReqHead) -> string {
+    f := hd.connection ?? { return ""; };
+    req.headersRaw[f.at .. f.at + f.len]
 }
 
 // (RFC 3986 §2.1, §5.2.4): canonicalize the routable path —
@@ -4920,18 +4954,13 @@ WorkerServer :: struct {
         if h := conn.hdrEnd {
             he = h;
         } else {
-            i := conn.scanPos as i64 - 3;
-            if i < 0 { i = 0; }
-            while true {
-                if i + 3 >= buf.len {
-                    conn.scanPos = buf.len as u32;
-                    return false;
-                }
-                if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { break; }
-                i += 1;
-            }
-            he = i;
-            conn.hdrEnd = i as @int(31, .unsigned);
+            from := conn.scanPos as i64 - 3;
+            if from < 0 { from = 0; }
+            he = headEnd(conn.readBuf, buf.len, from) ?? {
+                conn.scanPos = buf.len as u32;
+                return false;
+            };
+            conn.hdrEnd = he as @int(31, .unsigned);
         }
 
         req : Request = .{};
@@ -4964,7 +4993,7 @@ WorkerServer :: struct {
             // dispatch. (conn.served counts DISPATCHED requests; the accumulate
             // path counts at completion — equivalent, one per request.)
             req.keepAlive = !asciiIeq(req.version, "http/1.0");
-            cnv := findHeader(*req, "connection");
+            cnv := connectionOf(*req, *hd);
             if tokenListHas(cnv, "close") { req.keepAlive = false; }
             else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
             conn.served += 1;
@@ -5141,11 +5170,11 @@ WorkerServer :: struct {
         // (RFC 9110 §7.6.1): Connection is a comma-separated token
         // list ("close, TE" reads as close) — token match, never substring.
         // If both tokens appear (pathological), close wins. KNOWN LIMIT:
-        // findHeader returns the FIRST Connection line only, so a second
+        // only the FIRST Connection line counts, so a second
         // `Connection: close` line is missed — benign (the client FINs and
         // the close is reaped), unlike TE/CL where duplicates are 400'd.
         req.keepAlive = !asciiIeq(req.version, "http/1.0");
-        cnv := findHeader(*req, "connection");
+        cnv := connectionOf(*req, *hd);
         if tokenListHas(cnv, "close") { req.keepAlive = false; }
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
 
@@ -6140,15 +6169,6 @@ private taskCount :: (p: *i64, d: i64) {
     _ = @atomicFetchAdd(i64, p, d, .relaxed);
 }
 
-// The offset of the head terminator of the bytes in `buf`, at or past `from`.
-private headEnd :: (buf: [*]u8, len: i64, from: i64) -> ?i64 {
-    i := from;
-    while i + 3 < len {
-        if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { return i; }
-        i += 1;
-    }
-    return null;
-}
 
 // A connection of Tier 2, on the stack of its task. `Server.taskMu` guards
 // the links: the task unlinks the connection before it closes the descriptor
@@ -6714,7 +6734,7 @@ private TaskConn :: struct {
             return false;
         }
         req.keepAlive = !asciiIeq(req.version, "http/1.0");
-        cnv := findHeader(*req, "connection");
+        cnv := connectionOf(*req, *hd);
         if tokenListHas(cnv, "close") { req.keepAlive = false; }
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
         self.served += 1;
