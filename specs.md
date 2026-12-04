@@ -1305,8 +1305,8 @@ Into :: constraint(Target: Type) {
 }
 // `@convert(T, val, alloc = context.allocator)` is the one entry to an
 // `impl Into(T) for Source`: the compiler monomorphizes `convert` for the
-// (Source, T) pair and emits a direct call, with `context.allocator` bound to
-// `alloc` for the call. `xx` and `.(T)` never reach `Into`.
+// (Source, T) pair and emits a direct call. `xx` and `.(T)` never reach
+// `Into`.
 ```
 
 **A constraint makes no value.** Every value spelling — a
