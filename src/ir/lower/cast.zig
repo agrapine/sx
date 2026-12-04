@@ -37,10 +37,13 @@ fn fail(self: *Lowering, span: ast.Span, comptime fmt: []const u8, args: anytype
     return self.typelessRecovery();
 }
 
-/// The written target, or null when it names no type (already diagnosed).
+/// The written target, or null when it names no type, also under an optional
+/// (already diagnosed).
 fn target(self: *Lowering, c: *const ast.CastExpr) ?TypeId {
     const t = self.resolveTypeArg(c.type_expr);
-    return if (t == .unresolved) null else t;
+    var leaf = t;
+    while (isOptional(self, leaf)) leaf = self.module.types.get(leaf).optional.child;
+    return if (leaf == .unresolved) null else t;
 }
 
 // ── as? ───────────────────────────────────────────────────────────────────
