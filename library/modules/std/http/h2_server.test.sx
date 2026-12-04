@@ -1087,4 +1087,184 @@ h2ResetRaces :: scope {
         c.close(rig.peer);
         c.close(rig.server);
     }
+
+    // The error code of the RST_STREAM that the connection sent on
+    // `stream`; null where it sent none.
+    resetCode :: (rig: *Rig, stream: i64) -> (?i64, !) {
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf : [16384]u8 = ---;
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            id := ((buf[at + 5] & 0x7f) as i64 << 24) | (buf[at + 6] as i64 << 16) | (buf[at + 7] as i64 << 8) | buf[at + 8] as i64;
+            if buf[at + 3] == 3 and id == stream and len == 4 and at + 13 <= got {
+                return (buf[at + 9] as i64 << 24) | (buf[at + 10] as i64 << 16) | (buf[at + 11] as i64 << 8) | buf[at + 12] as i64;
+            }
+            at += 9 + len;
+        }
+        null
+    }
+
+    // A request of `fields` on stream 1 starts no handler, and its stream
+    // ends with RST_STREAM PROTOCOL_ERROR.
+    refused :: (fields: []http.H2Header) -> ! {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        block := http.hpackEncode(fields);
+        frame(*rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(*rig);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 0);
+        try test.expectEqual(rig.h.streams.len, 0);
+        code := (try resetCode(*rig, 1)) ?? { return test.expect(false, "no RST_STREAM on stream 1"); };
+        try test.expectEqual(code, http.H2_PROTOCOL_ERROR);
+        close(*rig);
+    }
+
+    // A request of `fields` on stream 1 starts its handler.
+    served :: (fields: []http.H2Header) -> ! {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        block := http.hpackEncode(fields);
+        frame(*rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(*rig);
+        started := dispatch(*rig);
+        defer started.deinit();
+        try test.expectEqual(started.len, 1);
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 request with no :scheme is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+    }
+
+    @test("an h2 request with a second :method or a second :path is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":method", value = "POST" },
+            .{ name = ":scheme", value = "http" }, .{ name = ":path", value = "/" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = ":path", value = "/admin" },
+        ]);
+    }
+
+    @test("an h2 request with an uppercase field name is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "X-Token", value = "a" },
+        ]);
+    }
+
+    @test("an h2 request with a connection-specific field is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "connection", value = "keep-alive" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "transfer-encoding", value = "chunked" },
+        ]);
+    }
+
+    @test("an h2 request is served with te: trailers and malformed with te: gzip") {
+        try served(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "te", value = "trailers" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "te", value = "gzip" },
+        ]);
+    }
+
+    @test("an h2 request with NUL, CR or LF in a field value is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\x00b" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\rb" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\nx-b: c" },
+        ]);
+    }
+
+    @test("an h2 request with an empty :scheme is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "" },
+            .{ name = ":path", value = "/" },
+        ]);
+    }
+
+    @test("an h2 request with CR or LF in a pseudo-field value is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/a\r\nx-b: c" },
+        ]);
+    }
+
+    // A request on stream 1 whose HEADERS leave the stream open, then the
+    // trailers `fields`, which end it.
+    trailed :: (rig: *Rig, fields: []http.H2Header) -> ! {
+        try begin(rig, false);
+        try open(rig, 1, false);
+        block := http.hpackEncode(fields);
+        frame(rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(rig);
+    }
+
+    @test("h2 trailers with a pseudo-field reset the stream and start no handler") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try trailed(*rig, .[.{ name = ":method", value = "GET" }]);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 0);
+        try test.expectEqual(rig.h.streams.len, 0);
+        code := (try resetCode(*rig, 1)) ?? { return test.expect(false, "no RST_STREAM on stream 1"); };
+        try test.expectEqual(code, http.H2_PROTOCOL_ERROR);
+        close(*rig);
+    }
+
+    @test("h2 trailers of regular fields start the handler") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try trailed(*rig, .[.{ name = "x-sum", value = "7" }]);
+        started := dispatch(*rig);
+        defer started.deinit();
+        try test.expectEqual(started.len, 1);
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 CONNECT names its target in :authority alone") {
+        try served(.[.{ name = ":method", value = "CONNECT" }, .{ name = ":authority", value = "t:443" }]);
+        try refused(.[
+            .{ name = ":method", value = "CONNECT" }, .{ name = ":authority", value = "t:443" },
+            .{ name = ":path", value = "/" },
+        ]);
+    }
 }

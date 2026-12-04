@@ -482,6 +482,26 @@ handler :: (req: *http.Request, resp: *http.Response) {
   whose handler gets no task gets RST_STREAM REFUSED_STREAM. A RST_STREAM
   of the peer cancels the task of the handler of the stream.
 
+A request whose header block RFC 9113 calls malformed gets RST_STREAM
+PROTOCOL_ERROR, and its handler does not run:
+
+- a pseudo-field that comes twice, after a regular field, or that §8.3.1
+  does not define,
+- no `:method`, `:scheme` or `:path`, an empty `:scheme`, or a `CONNECT`
+  with `:scheme` or `:path`, or with no `:authority` (§8.5),
+- a field name that is empty, or that holds a byte other than a lowercase
+  token character (§8.2.1),
+- a value of a field, a pseudo-field too, with NUL, CR or LF, or with a
+  space or a tab at either end,
+- a connection-specific field (`connection`, `keep-alive`,
+  `proxy-connection`, `transfer-encoding`, `upgrade`), or a `te` other than
+  `trailers` (§8.2.2).
+
+Trailers of a request follow the rules of its regular fields and hold no
+pseudo-field (§8.1). Trailers that break them get RST_STREAM
+PROTOCOL_ERROR. The handler of the stream does not start, or gets a cancel
+where `streamRequestBody` started it.
+
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
 so `h2MaxStreams` bounds the fibers that one peer can cause. The connection

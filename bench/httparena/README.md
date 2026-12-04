@@ -22,22 +22,31 @@ sx-lang.org.
 
 ## The server
 
-The server reads `/data/dataset.json` once at startup. It reads each static file
-from `/data/static` when a request asks for it. It runs one `io.Evented` of
+The server reads `/data/dataset.json` once at startup, into typed
+`DatasetItem` values. It reads each static file from `/data/static` when a
+request asks for it. It runs one `io.Evented` of
 `--loops` workers (the Dockerfile passes `nproc`) and one `http.Server` with
 `reusePort` on each port. Each worker serves its own listener of each port.
 
 | Port | Protocol | Routes |
 |---|---|---|
-| 8080 | HTTP/1.1, WebSocket, gRPC over h2c | `GET`/`POST /baseline11`, `GET /pipeline`, `GET /delay/{ms}`, `GET /json/{count}?m=`, `GET /ws`, `POST /benchmark.BenchmarkService/GetSum` |
+| 8080 | HTTP/1.1, WebSocket, gRPC over h2c | `GET`/`POST /baseline11`, `GET /pipeline`, `GET /delay/{ms}`, `GET /json/{count}?m=`, `GET /ws`, `POST /benchmark.BenchmarkService/{method}` |
 | 8081 | HTTP/1.1 over TLS, ALPN `http/1.1` | `GET`/`POST /baseline11`, `GET /json/{count}?m=`, `POST /echo`, `GET /static/{name}` |
 | 8082 | HTTP/2 over h2c | `GET /baseline2`, `GET /json/{count}?m=` |
-| 8443 | HTTP/2 over TLS, ALPN `h2` | `GET /baseline2`, `GET /static/{name}`, `POST /benchmark.BenchmarkService/GetSum` |
+| 8443 | HTTP/2 over TLS, ALPN `h2` | `GET /baseline2`, `GET /static/{name}`, `POST /benchmark.BenchmarkService/{method}` |
 
 The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
-its handlers inline. 8080 compresses with gzip at level 1 when the request
-accepts it (`compressResponses`).
+its handlers inline. 8080 compresses a response at level 1 when the request
+accepts it (`compressResponses`): `Accept-Encoding` selects `br`, `gzip` or
+`deflate`, and `br` at the same weight as another.
+
+`GET /json/{count}?m=` computes `total = price * quantity * m` for each of
+the first `count` items, and serializes the whole response with
+`json.stringify` on each request. `BenchmarkService` is served by one
+`grpc.Server` with no port, which `registerBenchmarkService` of
+`sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
+of `/benchmark.BenchmarkService/{method}`.
 
 ## Profiles
 

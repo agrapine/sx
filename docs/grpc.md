@@ -242,6 +242,13 @@ main :: () -> ! {
   `options.bindAddr` where it is not "". A port of 0 takes a port that the
   kernel chooses, which `port()` gives. A port that the server cannot
   listen on raises `Unavailable`.
+- With `port = null`, the server listens on no port, and `port()` gives
+  null. An `http.Server` hands it its calls: the server is a handler of
+  `http.Server` (`http.Server.init(cfg, *server)`), and a route calls
+  `server.serve(req, resp)`. The config of that `http.Server` gives the
+  listener, the TLS, the stream limit and the keepalive. Without
+  `streamRequestBody` in that config, a call starts once its request ended,
+  and each message of the request is a view of the request body.
 - With `options.tls`, each connection is TLS. The acceptor must offer `h2`
   through ALPN, and must outlive the server. Without it, each connection is
   cleartext HTTP/2 by prior knowledge.
@@ -260,9 +267,11 @@ main :: () -> ! {
 - `options.encoding` sets the default outgoing response encoding (`.identity`
   by default, or `.gzip` when the client advertises `gzip` in
   `grpc-accept-encoding`). A handler can select the response encoding before
-  sending its first message with `grpc.setEncoding`. The server decompresses
-  a request with `grpc-encoding: gzip`. An unsupported `grpc-encoding` ends
-  the call with `Unimplemented` and `grpc-accept-encoding: gzip`.
+  sending its first message with `grpc.setEncoding`. The head of the
+  response holds `grpc-encoding: gzip` only where a message follows it. The
+  server decompresses a request with `grpc-encoding: gzip`. An unsupported
+  `grpc-encoding` ends the call with `Unimplemented` and
+  `grpc-accept-encoding: gzip`.
 - `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
   A connection sends a `PING` after that many milliseconds with no inbound
   traffic, and closes if no `PING ACK` arrives within
@@ -344,8 +353,10 @@ the interface. The impl must outlive the server in both forms.
 
 Before a handler runs, the server pushes the deadline of the caller, from
 its `grpc-timeout`, as `grpcDeadline`, and the metadata of the caller as
-`grpcIncoming`: a `grpc.Metadata` whose `headers` hold the fields of the
-request. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
+`grpcIncoming`: a `grpc.Metadata` that borrows the fields of the request.
+`header(name)` reads them in the request, with no copy, except for a `-bin`
+name. The first `fields()` copies them into `headers` once. The tasks of a
+call can read the metadata at the same time. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
 of `time.monoNs` gives no deadline. A call that the handler makes ends by
 the same deadline. The server does not push `grpcOutgoing`, so a call that
 the handler makes does not send the metadata of the caller on. A call that

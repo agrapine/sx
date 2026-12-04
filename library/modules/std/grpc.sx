@@ -15,9 +15,10 @@
 //
 // A call raises the member of `grpc.Error` for each status other than OK,
 // and a handler raises one to end its call with that status. Each message
-// that a call receives is one copy from context.allocator, and the
-// message's strings are views into that copy. The deadline and the metadata
-// of a call are fields of the implicit context. A channel carries many calls
+// that a call receives is one copy from context.allocator, or a view of the
+// request body where the http.Server of a served call read the whole body,
+// and the message's strings are views into those bytes. The deadline and
+// the metadata of a call are fields of the implicit context. A channel carries many calls
 // at one time, each on a stream of its own, on one thread at a time.
 grpc :: scope {
     @import "modules/std.sx";
@@ -52,22 +53,69 @@ grpc :: scope {
     // The metadata of a response: the fields of its head, and the fields
     // that end it. Neither holds a field that HTTP/2 or gRPC keeps for
     // itself. The names and the values are the allocator's of the list that
-    // holds them.
+    // holds them. The metadata of a call that a server serves borrows the
+    // fields of the request: the first `fields` copies them into `headers`,
+    // and `header` reads them in the request until then.
     Metadata :: struct {
         headers: List(Header) = .{};
         trailers: List(Header) = .{};
+        // The fields of the request of a served call, borrowed from the
+        // request.
+        private request: []Header = .[];
+        // The copy of `request` into `headers`: COPY_NONE, COPY_BUSY,
+        // COPY_WAITED or COPY_DONE.
+        private copied: u32 = COPY_NONE;
 
         deinit :: (self: *Metadata) {
             free(*self.headers);
             free(*self.trailers);
         }
 
-        // The value of the first header that `name` names; null where none does.
-        header :: (self: *Metadata, name: string) -> ?string => first(self.headers.items, name);
+        // The fields of the head: `headers`, after it copied in the fields
+        // of the request. The tasks of a call can call it at the same time.
+        fields :: (self: *Metadata) -> []Header {
+            if self.request.len > 0 and @atomicLoad(u32, *self.copied, .acquire) != COPY_DONE { copyRequest(self); }
+            self.headers.items
+        }
+
+        // The value of the first header that `name` names; null where none
+        // does. Before the copy of the fields of a request, it reads them
+        // in the request, and writes nothing.
+        header :: (self: *Metadata, name: string) -> ?string {
+            if self.request.len == 0 or @atomicLoad(u32, *self.copied, .acquire) == COPY_DONE { return first(self.headers.items, name); }
+            if binary(name) { return first(self.fields(), name); }
+            if reserved(name) { return null; }
+            first(self.request, name)
+        }
 
         // The value of the first trailer that `name` names; null where none does.
         trailer :: (self: *Metadata, name: string) -> ?string => first(self.trailers.items, name);
     }
+
+    // Copies the `request` of `self` into its `headers` once. A task that
+    // finds the copy in progress waits until it is done.
+    private copyRequest :: (self: *Metadata) {
+        seen := @atomicCmpxchg(u32, *self.copied, COPY_NONE, COPY_BUSY, .acquire, .acquire) ?? {
+            keep(*self.headers, self.request);
+            if @atomicSwap(u32, *self.copied, COPY_DONE, .release) == COPY_WAITED {
+                context.io.futexWake(*self.copied, 4294967295);
+            }
+            return;
+        };
+        while seen != COPY_DONE {
+            if seen == COPY_BUSY {
+                seen = @atomicCmpxchg(u32, *self.copied, COPY_BUSY, COPY_WAITED, .acquire, .acquire) ?? COPY_WAITED;
+                continue;
+            }
+            context.io.futexWaitUncancelable(*self.copied, COPY_WAITED);
+            seen = @atomicLoad(u32, *self.copied, .acquire);
+        }
+    }
+
+    private COPY_NONE :u32: 0;
+    private COPY_BUSY :u32: 1;
+    private COPY_WAITED :u32: 2;
+    private COPY_DONE :u32: 3;
 
     // The moment on the monotonic clock, in the nanoseconds of `time.monoNs`,
     // by which each call must be done.
@@ -759,7 +807,10 @@ grpc :: scope {
                     return;
                 }
             }
-            if m := self.incoming { keep(*m.headers, s.headFields()); }
+            if m := self.incoming {
+                _ = m.fields();
+                keep(*m.headers, s.headFields());
+            }
         }
 
         // The response ended: its status, from the fields of the block that
@@ -1185,7 +1236,7 @@ grpc :: scope {
         // The deadline of the caller, on the clock of `time.monoNs`; null
         // where the caller sent none.
         deadline: ?i64;
-        // The metadata of the caller, in `headers`.
+        // The metadata of the caller: `header` and `fields` read it.
         incoming: *Metadata;
     }
 
@@ -1213,8 +1264,12 @@ grpc :: scope {
 
     ServerOptions :: struct {
         // The port to listen on. 0 takes a port that the kernel chooses,
-        // which `Server.port` gives.
-        port: i64 = 50051;
+        // which `Server.port` gives. With null, the server listens on no
+        // port: an http.Server hands it each call through `Server.serve`.
+        // The config of that http.Server then gives what `bindAddr`,
+        // `reusePort`, `tls`, `maxStreams`, `maxConnections` and the
+        // keepalive fields give.
+        port: ?i64 = 50051;
         // The address to listen on, as a numeric literal. With "", the
         // server listens on each IPv4 address.
         bindAddr: string = "";
@@ -1257,14 +1312,17 @@ grpc :: scope {
     private Core :: struct {
         a: Allocator;
         options: ServerOptions;
-        http: http.Server = ---;
+        // The http.Server of the port of `options`; null where it has none.
+        http: ?*http.Server = null;
         methods: List(Method);
     }
 
     // A gRPC server: one http.Server with one loop on one thread, which
     // serves each call as a task of `context.io`. `run` and `close` run under
     // an `Io` whose `async` tasks stay on the calling thread (`io.Evented`
-    // in `.pinned`). See docs/grpc.md.
+    // in `.pinned`). A server with no port serves the calls that another
+    // http.Server hands it: the server is a handler of http.Server, and a
+    // route calls `serve`. See docs/grpc.md.
     Server :: struct {
         core: *Core;
 
@@ -1275,8 +1333,9 @@ grpc :: scope {
             a := context.allocator;
             core := mem.create(a, Core);
             core.* = Core{ a = a, options = options, methods = .{ allocator = a } };
+            port := options.port ?? { return Server{ core = core }; };
             cfg : http.Config = .{
-                port = options.port, bindAddr = options.bindAddr, reusePort = options.reusePort,
+                port = port, bindAddr = options.bindAddr, reusePort = options.reusePort,
                 tls = options.tls, streamRequestBody = true,
                 h2MaxStreams = options.maxStreams, maxConn = options.maxConnections,
                 h2KeepaliveIntervalMs = options.keepaliveIntervalMs,
@@ -1286,14 +1345,26 @@ grpc :: scope {
             if e {
                 core.methods.deinit();
                 a.deallocBytes(core);
-                raise Error.Unavailable{concat("the server cannot listen on port ", intToString(options.port))};
+                raise Error.Unavailable{concat("the server cannot listen on port ", intToString(port))};
             }
-            core.http = srv;
+            core.http = mem.create(a, http.Server);
+            core.http?!.* = srv;
             Server{ core = core }
         }
 
-        // The port that the server listens on.
-        port :: (self: *Server) -> i64 => self.core.http.cfg.port;
+        // The port that the server listens on; null where it has none.
+        port :: (self: *Server) -> ?i64 {
+            h := self.core.http ?? { return null; };
+            h.cfg.port
+        }
+
+        // Serves the call of `req` with the method at its path. The handler
+        // of an http.Server, or a route of it, calls it for a server with no
+        // port. A call starts once its request ended, unless that
+        // http.Server has `streamRequestBody`.
+        serve :: (self: *Server, req: *http.Request, resp: *http.Response) {
+            serveCall(self.core, req, resp);
+        }
 
         // Serves each call to `path` with `run`. The register function that
         // proto.emit writes adds each method of a service.
@@ -1302,22 +1373,25 @@ grpc :: scope {
             core.methods.append(Method{ path = mem.clone(core.a, path), kind = kind, run = mem.closure(run, core.a) });
         }
 
-        // Serves calls until `stop`.
+        // Serves calls until `stop`. A server with no port gives back at once.
         run :: (self: *Server) {
-            self.core.http.run();
+            if h := self.core.http { h.run(); }
         }
 
         // Makes `run` give back once the calls that are open end, or after
         // 5 s, when it closes the calls that remain. Another thread, or a
         // handler, can call it.
         stop :: (self: *Server) {
-            self.core.http.stop();
+            if h := self.core.http { h.stop(); }
         }
 
         // Closes the server and its connections, after `run`.
         close :: (self: *Server) {
             core := self.core;
-            core.http.close();
+            if h := core.http {
+                h.close();
+                core.a.deallocBytes(h);
+            }
             for m in core.methods.items {
                 mem.free(core.a, m.path);
                 mem.free(core.a, m.run);
@@ -1353,8 +1427,6 @@ grpc :: scope {
         recvEncoding: Encoding = .identity;
         sendEncoding: Encoding = .identity;
         clientAcceptsGzip: bool = false;
-        // A message too large for one DATA frame, encoded apart.
-        out: List(u8) = .{};
         // The response holds a message, after its head.
         answered: bool = false;
 
@@ -1373,8 +1445,9 @@ grpc :: scope {
         // A Send of the messages of the response.
         send :: (self: *ServerCall, $T: Type/proto.Message) -> Send(T) => Send(T){ call = self };
 
-        // The bytes of the next message of the request, one copy from
-        // context.allocator, or null at the end of the request.
+        // The bytes of the next message of the request, or null at the end
+        // of the request: one copy from context.allocator, or a view of the
+        // body where the http.Server read the whole body before the call.
         next :: (self: *ServerCall) -> (?[]u8, !Error) {
             got, _ := try self.message();
             got
@@ -1383,7 +1456,7 @@ grpc :: scope {
         // The bytes of the next message of the request, as `next` gives
         // them, and true where the request ended right after the message.
         message :: (self: *ServerCall) -> (?[]u8, bool, !Error) {
-            stream := self.req.stream?!;
+            stream := self.req.stream ?? { return try bodyMessage(self); };
             while true {
                 bytes, ended := stream.peek() catch |e| { try fault(e); return null, true; };
                 if bytes.len >= 5 {
@@ -1424,75 +1497,73 @@ grpc :: scope {
         }
 
         // Sends `m`, after the head of the response where it is the first.
+        // The head announces gzip once a message is in place, so that a
+        // call that fails before ends with no `grpc-encoding`.
         write :: (self: *ServerCall, m: *$T/proto.Message) -> !Error {
+            s := self.resp.stream?!;
             n := m.size();
-            if !self.answered and self.sendEncoding == .gzip {
-                self.resp.h2Headers.append(.{ name = "grpc-encoding", value = "gzip" });
+            gz := self.sendEncoding == .gzip;
+            if self.info.kind == .unary or self.info.kind == .clientStream {
+                // The one message of a unary answer is the body of the
+                // response, which the connection writes once the handler
+                // returned: it comes from the allocator of the response,
+                // which outlives an allocator that an interceptor pushes.
+                // The prefix and the message share one buffer.
+                s.check() catch |e| { try fault(e); return; };
+                a := self.resp.h2Headers.allocator;
+                if gz and n > 0 {
+                    raw := mem.alloc(context.allocator, u8, n);
+                    defer mem.free(context.allocator, raw);
+                    rw := proto.Writer.init(raw);
+                    m.encode(*rw);
+                    room := gzip.bound(n) catch { raise Error.Internal{"the response message does not compress"}; };
+                    p := mem.alloc(a, u8, 5 + room);
+                    comp := gzip.encodeInto(raw, p[5..]) catch {
+                        mem.free(a, p);
+                        raise Error.Internal{"the response message does not compress"};
+                    };
+                    prefixFlag(p, 1, comp.len);
+                    self.resp.body = p[.. 5 + comp.len];
+                } else {
+                    p := mem.alloc(a, u8, 5 + n);
+                    prefix(p, n);
+                    w := proto.Writer.init(p[5 .. 5 + n]);
+                    m.encode(*w);
+                    self.resp.body = p;
+                }
+                if gz { self.resp.h2Headers.append(.{ name = "grpc-encoding", value = "gzip" }); }
+                self.answered = true;
+                return;
             }
-            if self.sendEncoding == .gzip and n > 0 {
+            if gz and n > 0 {
                 raw := mem.alloc(context.allocator, u8, n);
                 defer mem.free(context.allocator, raw);
                 rw := proto.Writer.init(raw);
                 m.encode(*rw);
                 comp := gzip.encode(raw) catch { raise Error.Internal{"the response message does not compress"}; };
                 defer mem.free(context.allocator, comp);
-                if s := self.req.stream {
-                    p := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); return; };
-                    prefixFlag(p, 1, comp.len);
-                    @memcpy(*p[5], comp.ptr, comp.len);
-                    self.answered = true;
-                    s.commit(self.resp) catch |e| { try fault(e); };
-                    return;
-                }
-                self.out.clear();
-                self.out.ensureCapacity(5 + comp.len);
-                p := self.out.items.ptr;
-                prefixFlag(p[0 .. 5 + comp.len], 1, comp.len);
+                p := s.reserve(self.resp, 5 + comp.len) catch |e| { try fault(e); return; };
+                if !self.answered { self.resp.h2Headers.append(.{ name = "grpc-encoding", value = "gzip" }); }
+                prefixFlag(p, 1, comp.len);
                 @memcpy(*p[5], comp.ptr, comp.len);
-                self.out.items.len = 5 + comp.len;
-                self.answered = true;
-                self.resp.write(self.out.items) catch |e| { try fault(e); };
-                return;
-            }
-            // The one message of a unary answer is the body of the
-            // response, which the connection writes once the handler
-            // returned: it comes from the allocator of the response, which
-            // outlives an allocator that an interceptor pushes.
-            if s := self.req.stream {
-                if self.info.kind == .unary or self.info.kind == .clientStream {
-                    s.check() catch |e| { try fault(e); return; };
-                    p := mem.alloc(self.resp.h2Headers.allocator, u8, 5 + n);
-                    prefix(p, n);
-                    w := proto.Writer.init(p[5 .. 5 + n]);
-                    m.encode(*w);
-                    self.answered = true;
-                    self.resp.body = p;
-                    return;
-                }
-                p := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); return; };
-                prefix(p, n);
-                w := proto.Writer.init(p[5 .. 5 + n]);
-                m.encode(*w);
                 self.answered = true;
                 s.commit(self.resp) catch |e| { try fault(e); };
                 return;
             }
-            self.out.clear();
-            self.out.ensureCapacity(5 + n);
-            p := self.out.items.ptr;
-            prefix(p[0 .. 5 + n], n);
+            p := s.reserve(self.resp, 5 + n) catch |e| { try fault(e); return; };
+            if gz and !self.answered { self.resp.h2Headers.append(.{ name = "grpc-encoding", value = "gzip" }); }
+            prefix(p, n);
             w := proto.Writer.init(p[5 .. 5 + n]);
             m.encode(*w);
-            self.out.items.len = 5 + n;
             self.answered = true;
-            self.resp.write(self.out.items) catch |e| { try fault(e); };
+            s.commit(self.resp) catch |e| { try fault(e); };
         }
 
         // Ends the call with `failure`, or with the status OK where it is
         // null: the status goes in the trailers, or in the head where the
         // response holds no message.
         end :: (self: *ServerCall, failure: ?Error) {
-            self.req.setDeadline(null);
+            if s := self.resp.stream { s.setDeadline(null); }
             code := 0;
             message := "";
             if f := failure {
@@ -1512,6 +1583,36 @@ grpc :: scope {
             if message.len > 0 { resp.h2Trailers.append(.{ name = "grpc-message", value = escape(message) }); }
             for t in self.trailers.items { resp.h2Trailers.append(t); }
         }
+    }
+
+    // `message` of a request whose body the http.Server read whole
+    // before the call: a message with no compression is a view of
+    // the body, which lives as long as the call.
+    private bodyMessage :: (self: *ServerCall) -> (?[]u8, bool, !Error) {
+        body := self.req.body;
+        at := self.req.bodyOff;
+        if at == body.len { return null, true; }
+        if body.len - at < 5 { raise Error.Internal{"the request ends inside a message"}; }
+        flag := body[at];
+        if flag != 0 and flag != 1 { raise Error.Internal{"the request holds an invalid compression flag"}; }
+        if flag == 1 and self.recvEncoding == .identity { raise Error.Internal{"the request holds a compressed message with no grpc-encoding"}; }
+        n := endian.read(u32, body[at + 1 ..], .big) as i64;
+        limit := if flag == 1 then wireBound(self.max) else self.max;
+        if n > limit {
+            raise Error.ResourceExhausted{concat("the request holds a message of ", intToString(n), " bytes, more than the ", intToString(self.max), " that the server takes")};
+        }
+        if body.len - at - 5 < n { raise Error.Internal{"the request ends inside a message"}; }
+        payload := body[at + 5 .. at + 5 + n];
+        self.req.bodyOff = at + 5 + n;
+        last := self.req.bodyOff == body.len;
+        if flag == 0 { return payload, last; }
+        msg := gzip.decode(payload, self.max) catch |e| {
+            if e == .OutputLimit {
+                raise Error.ResourceExhausted{concat("the decompressed request message exceeds the ", intToString(self.max), " bytes that the server takes")};
+            }
+            raise Error.Internal{"the compressed request message does not decode"};
+        };
+        return msg, last;
     }
 
     // The call that the fiber serves, for `header` and `trailer`.
@@ -1579,11 +1680,16 @@ grpc :: scope {
     // The handler of the http.Server of a gRPC server: it runs the method
     // at the path of the request on the fiber of its stream.
     impl (*http.Request, *http.Response) -> void for Core {
-        call :: (self: *Core, req: *http.Request, resp: *http.Response) { serve(self, req, resp); }
+        call :: (self: *Core, req: *http.Request, resp: *http.Response) { serveCall(self, req, resp); }
     }
 
-    private serve :: (core: *Core, req: *http.Request, resp: *http.Response) {
-        if req.stream == null {
+    // A server is the handler of an http.Server: `http.Server.init(cfg, *server)`.
+    impl (*http.Request, *http.Response) -> void for Server {
+        call :: (self: *Server, req: *http.Request, resp: *http.Response) { serveCall(self.core, req, resp); }
+    }
+
+    private serveCall :: (core: *Core, req: *http.Request, resp: *http.Response) {
+        if resp.stream == null {
             resp.status = 505;
             resp.body = "gRPC takes HTTP/2";
             return;
@@ -1624,8 +1730,8 @@ grpc :: scope {
                 }
             }
         }
-        keep(*call.incoming.headers, req.headers);
-        req.setDeadline(deadline);
+        call.incoming.request = req.headers;
+        if s := resp.stream { s.setDeadline(deadline); }
         call.info = Info{ path = req.path, kind = .unary, deadline = deadline, incoming = *call.incoming };
         failure : ?Error = null;
         method : ?*Method = null;

@@ -6,12 +6,15 @@
 //   8082  HTTP/2 over h2c prior knowledge
 //   8443  HTTP/2 over TLS (ALPN h2), and gRPC
 // It reads /data/dataset.json, /data/static and /certs/server.{crt,key}.
+// /json serializes each response through std/json, and gRPC goes through
+// grpc.Server.
 @import "modules/std.sx";
 @import "modules/std/strconv.sx";
 @import "modules/std/ascii.sx";
 @import "modules/std/slice.sx";
 @import "modules/std/http.sx";
 @import "modules/std/http/websocket.sx";
+@import "modules/std/grpc.sx";
 tlsp :: @import "modules/std/http/tls_mbedtls.sx";
 pb :: @import "benchmark.pb.sx";
 ..io;
@@ -22,14 +25,52 @@ inline if @run proto.refresh("benchmark.proto", "benchmark.pb.sx") {
 
 USAGE :: "usage: server [--loops n] [--data dir] [--certs dir]";
 
-// One item of the dataset: its JSON text without the closing brace, and
-// price * quantity.
-Item :: struct {
-    head: string;
-    priceQuantity: i64;
+// One item of dataset.json.
+DatasetItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    tags: []string;
+    rating: Rating;
 }
 
-items : List(Item) = .{};
+Rating :: struct {
+    score: i64;
+    count: i64;
+}
+
+// One item of a /json response: the item of the dataset and its total.
+JsonItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    tags: []string;
+    rating: Rating;
+    total: i64;
+}
+
+JsonResponse :: struct {
+    count: i64;
+    items: []JsonItem;
+}
+
+items : []DatasetItem = .[];
+
+// The gRPC server of 8080 and 8443. It has no port: their routers hand it
+// the calls of BenchmarkService.
+rpc : grpc.Server = ---;
+
+Sum :: struct {}
+
+impl pb.BenchmarkService for Sum {
+    getSum :: (self: *Sum, req: pb.SumRequest) -> (pb.SumReply, !grpc.Error) => pb.SumReply{ result = req.a + req.b };
+}
 // The directory that /static/ serves. Each request reads its file again, so
 // a file that changes on disk is served as it is now.
 staticDir : string = "/data/static";
@@ -83,23 +124,21 @@ hJson :: (rc: *http.RouteCtx) {
     if count < 0 { count = 0; }
     if count > items.len { count = items.len; }
     m := strconv.parseInt(i64, rc.queryGet("m")) catch 1;
-    sb := StringBuilder.init();
-    sb.write("{\"count\":");
-    sb.write(intToString(count));
-    sb.write(",\"items\":[");
-    i := 0;
-    while i < count {
-        it := items.items[i];
-        if i > 0 { sb.write(","); }
-        sb.write(it.head);
-        sb.write(",\"total\":");
-        sb.write(intToString(it.priceQuantity * m));
-        sb.write("}");
-        i += 1;
+    out := mem.alloc(context.allocator, JsonItem, count);
+    for it, i in items[.. count], 0.. {
+        out[i] = JsonItem{
+            id = it.id, name = it.name, category = it.category, price = it.price,
+            quantity = it.quantity, active = it.active, tags = it.tags, rating = it.rating,
+            total = it.price * it.quantity * m,
+        };
     }
-    sb.write("]}");
+    body := json.stringify(JsonResponse{ count = count, items = out }) catch {
+        rc.resp.status = 500;
+        rc.resp.body = "the response has no JSON form";
+        return;
+    };
     rc.resp.contentType = "application/json";
-    rc.resp.body = sb.finish();
+    rc.resp.body = body;
 }
 
 hEcho :: (rc: *http.RouteCtx) {
@@ -122,45 +161,7 @@ hStatic :: (rc: *http.RouteCtx) {
     rc.resp.body = "404 Not Found";
 }
 
-// benchmark.BenchmarkService/GetSum: one length-prefixed SumRequest in, one
-// SumReply out, and grpc-status 0 in the trailers.
-hGetSum :: (rc: *http.RouteCtx) {
-    resp := rc.resp;
-    if resp.stream == null {
-        resp.status = 505;
-        resp.body = "gRPC takes HTTP/2";
-        return;
-    }
-    resp.contentType = "application/grpc";
-    resp.allowCompression = false;
-    body := rc.req.body;
-    if body.len < 5 or body[0] != 0 {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the request is not one uncompressed message");
-        return;
-    }
-    n := (body[1] as i64 << 24) | (body[2] as i64 << 16) | (body[3] as i64 << 8) | body[4] as i64;
-    if 5 + n != body.len {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the length prefix does not match the request");
-        return;
-    }
-    req := proto.decode(pb.SumRequest, body[5 ..]) catch {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the request is not a SumRequest");
-        return;
-    };
-    reply := proto.encode(pb.SumReply{ result = req.a + req.b });
-    out := mem.alloc(context.allocator, u8, 5 + reply.len);
-    out[0] = 0;
-    out[1] = ((reply.len >> 24) & 255) as u8;
-    out[2] = ((reply.len >> 16) & 255) as u8;
-    out[3] = ((reply.len >> 8) & 255) as u8;
-    out[4] = (reply.len & 255) as u8;
-    c.memcpy(*out[5], reply.ptr, reply.len);
-    resp.body = out;
-    resp.addTrailer("grpc-status", "0");
-}
+hRpc :: (rc: *http.RouteCtx) { rpc.serve(rc.req, rc.resp); }
 
 onText :: (conn: *websocket.Conn, msg: string, ctx: *void) { conn.sendText(msg) catch {}; }
 
@@ -185,35 +186,7 @@ contentTypeOf :: (name: string) -> string {
 
 loadDataset :: (path: string) -> bool {
     src := fs.readFile(path) catch { return false; };
-    doc := json.parse(json.Value, src) catch { return false; };
-    match doc {
-        case .array: |list| {
-            for v in list.items {
-                match v {
-                    case .object: |o| {
-                        price : i64 = 0;
-                        quantity : i64 = 0;
-                        k := 0;
-                        while k < o.len {
-                            member := o.items[k];
-                            match member.val {
-                                case .int: |n| {
-                                    if member.key == "price" { price = n; }
-                                    if member.key == "quantity" { quantity = n; }
-                                }
-                                else: {}
-                            }
-                            k += 1;
-                        }
-                        text := json.stringify(v) catch { return false; };
-                        items.append(Item{ head = text[.. text.len - 1], priceQuantity = price * quantity });
-                    }
-                    else: return false;
-                }
-            }
-        }
-        else: return false;
-    }
+    items = json.parse([]DatasetItem, src) catch { return false; };
     true
 }
 
@@ -245,6 +218,9 @@ main :: () -> i32 {
         return 1;
     }
     staticDir = concat(data, "/static");
+    rpc = grpc.Server.init(.{ port = null }) catch { print("server: no grpc.Server\n"); return 1; };
+    sum := Sum{};
+    pb.registerBenchmarkService(*rpc, *sum);
 
     cert := concat(certs, "/server.crt");
     key := concat(certs, "/server.key");
@@ -262,7 +238,7 @@ main :: () -> i32 {
     plain.get("/delay/:ms", hDelay);
     plain.get("/json/:count", hJson);
     plain.get("/ws", hWs);
-    plain.post("/benchmark.BenchmarkService/GetSum", hGetSum);
+    plain.post("/benchmark.BenchmarkService/:method", hRpc);
 
     secure := http.Router.init(0);
     secure.get("/baseline11", hBaseline);
@@ -278,7 +254,7 @@ main :: () -> i32 {
     h2 := http.Router.init(0);
     h2.get("/baseline2", hBaseline);
     h2.get("/static/:name", hStatic);
-    h2.post("/benchmark.BenchmarkService/GetSum", hGetSum);
+    h2.post("/benchmark.BenchmarkService/:method", hRpc);
 
     base := http.Config{
         bindAddr = "0.0.0.0", reusePort = true, backlog = 65535, maxConn = 8192,
@@ -332,5 +308,6 @@ main :: () -> i32 {
         for k in 0..started { servers[k].close(); }
     }
     ev.deinit();
+    rpc.close();
     code
 }

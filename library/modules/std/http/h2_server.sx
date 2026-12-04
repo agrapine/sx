@@ -1242,6 +1242,16 @@ H2ServerConn :: struct {
         if t := self.find(id) {
             if t.final { return; }
             if !end or t.recvEnded.load(.relaxed) { raise .Protocol; }
+            // RFC 9113 §8.1: trailers hold no pseudo-field, and `:` is no
+            // token character.
+            for f in fields {
+                if !h2RegularValid(f) {
+                    self.resetStream(id, H2_PROTOCOL_ERROR);
+                    t.reset = true;
+                    self.cancel(t);
+                    return;
+                }
+            }
             t.recvEnded.store(true, .seqCst);
             if !self.opts.streamBody {
                 self.start(t);
@@ -1264,8 +1274,10 @@ H2ServerConn :: struct {
             return;
         }
         s := self.takeStream(id, end);
+        // RFC 9113 §8.3.1: each pseudo-field comes once, before the regular
+        // fields. `seen` holds the bit of each one that came.
+        seen : u8 = 0;
         valid := true;
-        regular := false;
         regStart := fields.len;
         methodOff := 0;
         methodLen := 0;
@@ -1275,33 +1287,47 @@ H2ServerConn :: struct {
         authLen := 0;
         for f, i in fields, 0.. {
             if !h2Pseudo(f.name) {
-                if !regular {
-                    regular = true;
-                    regStart = i;
-                }
-                continue;
+                regStart = i;
+                break;
             }
-            if regular { valid = false; }
-            if f.name == ":method" {
+            bit := h2PseudoBit(f.name) ?? { valid = false; break; };
+            if (seen & bit) != 0 or !h2ValueValid(f.value) or (bit == H2_SEEN_SCHEME and f.value.len == 0) {
+                valid = false;
+                break;
+            }
+            seen = seen | bit;
+            if bit == H2_SEEN_METHOD {
                 methodOff = s.meta.len;
                 methodLen = f.value.len;
                 h2Put(*s.meta, f.value);
-            } else if f.name == ":path" {
+            } else if bit == H2_SEEN_PATH {
                 pathOff = s.meta.len;
                 pathLen = f.value.len;
                 h2Put(*s.meta, f.value);
-            } else if f.name == ":authority" {
+            } else if bit == H2_SEEN_AUTHORITY {
                 authOff = s.meta.len;
                 authLen = f.value.len;
                 h2Put(*s.meta, f.value);
-            } else if f.name != ":scheme" {
-                valid = false;
+            }
+        }
+        if valid {
+            for f in fields[regStart..] {
+                if !h2RegularValid(f) {
+                    valid = false;
+                    break;
+                }
             }
         }
         if methodLen > 0 { s.method = s.meta.items[methodOff .. methodOff + methodLen]; }
         if pathLen > 0 { s.path = s.meta.items[pathOff .. pathOff + pathLen]; }
         if authLen > 0 { s.authority = s.meta.items[authOff .. authOff + authLen]; }
-        if !valid or s.method.len == 0 or s.path.len == 0 {
+        // RFC 9113 §8.5: a CONNECT names its target in :authority alone.
+        if s.method == "CONNECT" {
+            valid = valid and (seen & (H2_SEEN_SCHEME | H2_SEEN_PATH)) == 0 and s.authority.len > 0;
+        } else {
+            valid = valid and (seen & H2_SEEN_SCHEME) != 0 and s.method.len > 0 and s.path.len > 0;
+        }
+        if !valid {
             self.recycleStream(s);
             self.resetStream(id, H2_PROTOCOL_ERROR);
             return;
@@ -2278,6 +2304,78 @@ private decimal :: (n: i64, dst: []u8) -> string {
         if v == 0 { break; }
     }
     string{ ptr = *dst.ptr[at], len = dst.len - at }
+}
+
+// The bits of the pseudo-fields of a request that `headerBlock` saw.
+private H2_SEEN_METHOD :u8: 1;
+private H2_SEEN_SCHEME :u8: 2;
+private H2_SEEN_PATH :u8: 4;
+private H2_SEEN_AUTHORITY :u8: 8;
+
+// The bit of the request pseudo-field `name`; null for a name that RFC 9113
+// §8.3.1 does not define.
+private h2PseudoBit :: (name: string) -> ?u8 {
+    if name == ":method" { return H2_SEEN_METHOD; }
+    if name == ":scheme" { return H2_SEEN_SCHEME; }
+    if name == ":path" { return H2_SEEN_PATH; }
+    if name == ":authority" { return H2_SEEN_AUTHORITY; }
+    null
+}
+
+// The lowercase token characters of RFC 9110 §5.6.2, one bit for each byte:
+// bytes 0 to 63 in the first word, bytes 64 to 127 in the second.
+private H2_NAME_LO : u64 : 0x03ff6cfa00000000;
+private H2_NAME_HI : u64 : 0x57ffffffc0000000;
+
+// The bits of NUL, LF and CR, the bytes that no field value holds.
+private H2_VALUE_BAD : u64 : 0x2401;
+
+// A field value as RFC 9113 §8.2.1 allows it: no NUL, CR or LF, and no
+// space or tab at either end.
+private h2ValueValid :: (value: string) -> bool {
+    for b in value {
+        if b < 14 and ((H2_VALUE_BAD >> b as u64) & 1) != 0 { return false; }
+    }
+    if value.len > 0 {
+        first := value[0];
+        last := value[value.len - 1];
+        if first == ' ' or first == '\t' or last == ' ' or last == '\t' { return false; }
+    }
+    true
+}
+
+// A regular field of a request as RFC 9113 §8.2 allows it: a name of
+// lowercase token characters, a value that `h2ValueValid` allows, no
+// connection-specific field, and a `te` of `trailers` alone.
+private h2RegularValid :: (f: H2Header) -> bool {
+    name := f.name;
+    if name.len == 0 { return false; }
+    for b in name {
+        if b >= 128 { return false; }
+        word := if b < 64 then H2_NAME_LO else H2_NAME_HI;
+        if ((word >> (b & 63) as u64) & 1) == 0 { return false; }
+    }
+    value := f.value;
+    if !h2ValueValid(value) { return false; }
+    match name.len {
+        case 2: { if name == "te" { return h2Trailers(value); } }
+        case 7: return name != "upgrade";
+        case 10: return name != "connection" and name != "keep-alive";
+        case 16: return name != "proxy-connection";
+        case 17: return name != "transfer-encoding";
+        else: {}
+    }
+    true
+}
+
+// `value` is `trailers`, in any case.
+private h2Trailers :: (value: string) -> bool {
+    want := "trailers";
+    if value.len != want.len { return false; }
+    for b, i in value, 0.. {
+        if (b | 0x20) != want[i] { return false; }
+    }
+    true
 }
 
 private H2_INTERNAL_ERROR :: 0x2;
