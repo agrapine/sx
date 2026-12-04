@@ -214,3 +214,68 @@ test "sx test with stderr on a pipe writes no progress line when the compile end
     try std.testing.expect(std.mem.startsWith(u8, r.stderr, "  ✓ Compiled quick.sx  ("));
     try std.testing.expect(secs < 120);
 }
+
+test "sx build --compile-only writes the relocatable object of a sox program and links nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sx", .data = "start :: () -> i64 abi(.c) export \"_start\" { return 7; }\n" });
+
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "build", "app.sx", "--target", "aarch64-sox", "--compile-only", "--opt", "2" },
+        .cwd = .{ .path = dir },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expectEqualStrings("compiled: app.o\n", r.stderr);
+    const bytes = try tmp.dir.readFileAlloc(io, "app.o", a, .limited(1 << 20));
+    const header = std.mem.bytesToValue(std.elf.Elf64.Ehdr, bytes[0..@sizeOf(std.elf.Elf64.Ehdr)]);
+    try std.testing.expectEqual(std.elf.ET.REL, header.type);
+    try std.testing.expectEqual(std.elf.EM.AARCH64, header.machine);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "app", .{}));
+}
+
+test "--code-model kernel on an AArch64 target is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try runSx(arena.allocator(), &.{ "build", "cli-error.sx", "--target", "aarch64-none", "--code-model", "kernel" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'\n", r.stderr);
+}
+
+test "--code-model large on an AArch64 ELF target with PIC is an error that names --reloc-model static" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try runSx(arena.allocator(), &.{ "build", "cli-error.sx", "--target", "aarch64-none", "--code-model", "large" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("error: --code-model large on the target 'aarch64-unknown-none-elf' takes --reloc-model static\n", r.stderr);
+}
+
+test "a linker script on a hosted target is an error at the link, from the flag and from @BuildOptions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "flag.sx", .data = "main :: () { }\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "options.sx",
+        .data = "@import \"modules/build.sx\";\n\nconfigure :: () {\n    opts := @buildOptions();\n    opts.linkerScript = \"kernel.ld\";\n}\n@run configure();\n\nmain :: () { }\n",
+    });
+    const refusal = "error: --linker-script applies to a .none or .sox target alone\n";
+    for ([_][]const []const u8{
+        &.{ corpus_paths.sx_exe, "build", "flag.sx", "--linker-script", "kernel.ld" },
+        &.{ corpus_paths.sx_exe, "build", "options.sx" },
+    }) |argv| {
+        const r = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = dir } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+        try std.testing.expect(std.mem.startsWith(u8, r.stderr, refusal));
+    }
+}

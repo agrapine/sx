@@ -191,7 +191,23 @@ pub fn main(init: std.process.Init) !void {
             enable_cache = true;
         } else if (std.mem.eql(u8, arg, "--emit-obj")) {
             target_config.emit_obj = true;
-        } else if (std.mem.startsWith(u8, arg, "-L")) {
+        } else if (std.mem.eql(u8, arg, "--compile-only")) {
+            target_config.compile_only = true;
+        } else if (std.mem.eql(u8, arg, "--linker-script")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --linker-script requires a path\n", .{});
+                std.process.exit(1);
+            }
+            target_config.linker_script = args[i];
+        } else if (std.mem.eql(u8, arg, "--entry")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --entry requires a symbol\n", .{});
+                std.process.exit(1);
+            }
+            target_config.entry = args[i];
+        } else if (codegenFlag(&target_config, allocator, args, &i) catch std.process.exit(1)) {} else if (std.mem.startsWith(u8, arg, "-L")) {
             if (arg.len > 2) {
                 try lib_paths.append(allocator, arg[2..]);
             } else {
@@ -232,6 +248,7 @@ pub fn main(init: std.process.Init) !void {
     target_config.framework_paths = try framework_paths.toOwnedSlice(allocator);
     target_config.extra_link_flags = try link_flags.toOwnedSlice(allocator);
     resolveCpu(allocator, &target_config) catch std.process.exit(1);
+    checkCodeModel(target_config) catch std.process.exit(1);
 
     // Auto-discover iOS SDK once so both the C compile path and the link
     // path see the same sysroot. Honors any explicit --sysroot.
@@ -266,6 +283,11 @@ pub fn main(init: std.process.Init) !void {
         // `--emit-obj` keeps a debuggable object; DWARF only emits at opt
         // none/less, so default to -O0 unless the user set --opt explicitly.
         if (target_config.emit_obj and !explicit_opt) target_config.opt_level = .none;
+        if (target_config.compile_only) {
+            const object_name = target_config.output_path orelse try std.fmt.allocPrint(allocator, "{s}.o", .{deriveOutputName(path)});
+            compileObject(allocator, io, path, object_name, target_config, show_timing, stdlib_paths) catch std.process.exit(1);
+            return;
+        }
         const output_name = target_config.output_path orelse blk: {
             const base = deriveOutputName(path);
             if (target_config.isEmscripten()) {
@@ -481,6 +503,35 @@ pub fn resolveCpu(allocator: std.mem.Allocator, target_config: *sx.target.Target
     };
 }
 
+/// `sx.target.parseCodegenFlag`, which prints the error of a missing or
+/// unknown value.
+pub fn codegenFlag(target_config: *sx.target.TargetConfig, allocator: std.mem.Allocator, args: []const []const u8, i: *usize) !bool {
+    const flag = args[i.*];
+    return sx.target.parseCodegenFlag(target_config, allocator, args, i) catch |err| {
+        switch (err) {
+            error.MissingFlagValue => std.debug.print("error: {s} requires a value\n", .{flag}),
+            error.UnknownCodeModel => std.debug.print("error: invalid --code-model value '{s}' (expected: default, tiny, small, kernel, large)\n", .{args[i.*]}),
+            error.UnknownRelocModel => std.debug.print("error: invalid --reloc-model value '{s}' (expected: static, pic)\n", .{args[i.*]}),
+            else => return err,
+        }
+        return error.CompileError;
+    };
+}
+
+/// Refuses a `--code-model` that LLVM does not compile the target with.
+pub fn checkCodeModel(target_config: sx.target.TargetConfig) !void {
+    if (target_config.takesCodeModel()) return;
+    const triple = if (target_config.triple) |t| std.mem.span(t) else sx.target.defaultTargetTriple();
+    var static = target_config;
+    static.reloc_model = .static;
+    if (static.takesCodeModel()) {
+        std.debug.print("error: --code-model {s} on the target '{s}' takes --reloc-model static\n", .{ @tagName(target_config.code_model), triple });
+    } else {
+        std.debug.print("error: --code-model {s} is not a code model of the target '{s}'\n", .{ @tagName(target_config.code_model), triple });
+    }
+    return error.CompileError;
+}
+
 fn targetTripleLabel(target_config: sx.target.TargetConfig) []const u8 {
     if (target_config.triple) |t| return std.mem.span(t);
     return "host";
@@ -513,7 +564,14 @@ fn printUsage() void {
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3
         \\  -o <path>           Output path
         \\  -L <path>           Library search path (repeatable)
-        \\  --linker <cmd>      Linker command (default: cc)
+        \\  --features <list>   LLVM target features (e.g. +lse,-neon), after those of --cpu
+        \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
+        \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
+        \\  --no-builtins       Take no call as a call of a C library function LLVM knows
+        \\  --compile-only      Write the object (<name>.o, or -o) and do not link
+        \\  --linker-script <path>  Linker script of a .none or .sox link
+        \\  --entry <symbol>    Entry symbol of a .none, .sox or Windows link
+        \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox)
         \\  --sysroot <path>    Sysroot for cross-compilation
         \\  --lflags <flag>      Extra linker flag (repeatable, e.g. --lflags -sUSE_SDL=2)
         \\  --bundle <Name.app> Wrap the binary in an iOS/macOS .app bundle (after linking)
@@ -675,6 +733,30 @@ fn emitAsm(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, tar
     const asm_path_z = try allocator.dupeZ(u8, asm_path);
     comp.ir_emitter.?.emitAssembly(asm_path_z.ptr) catch return error.CompileError;
     std.debug.print("emitted: {s}\n", .{asm_path});
+}
+
+/// `sx build --compile-only`: writes the object of the program to
+/// `object_path` and links nothing. The build driver does not run, so the
+/// program's `@onBuild` callback and `@BuildOptions` take no part. The object
+/// holds the sx code alone, so a program that compiles C sources is refused.
+fn compileObject(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, object_path: []const u8, target_config: sx.target.TargetConfig, show_timing: bool, stdlib_paths: []const []const u8) !void {
+    var timer = Timing.init(io, show_timing);
+    var comp = try compilePipeline(allocator, io, input_path, target_config, &timer, stdlib_paths);
+    defer comp.deinit();
+    for (try comp.collectCImportSources()) |info| {
+        if (info.sources.len == 0) continue;
+        std.debug.print("error: --compile-only writes the object of the sx code alone, and the program compiles the C source '{s}'\n", .{info.sources[0]});
+        return error.CompileError;
+    }
+    if (std.mem.lastIndexOfScalar(u8, object_path, '/')) |sep| {
+        if (sep > 0) std.Io.Dir.createDirPath(.cwd(), io, object_path[0..sep]) catch {};
+    }
+    const object_path_z = try allocator.dupeZ(u8, object_path);
+    timer.mark();
+    comp.ir_emitter.?.emitObject(object_path_z.ptr) catch return error.CompileError;
+    timer.record("emit");
+    timer.printAll();
+    std.debug.print("compiled: {s}\n", .{object_path});
 }
 
 fn compile(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, output_path: []const u8, target_config: sx.target.TargetConfig, show_timing: bool, enable_cache: bool, stdlib_paths: []const []const u8) !void {
@@ -855,6 +937,16 @@ pub fn emitAndLinkCompilation(
     if (comp.getBuildWasmShell()) |shell| {
         merged_config.wasm_shell_path = shell;
     }
+
+    // `--linker-script` and `--entry` fill the `@BuildOptions` fields that
+    // `@run` left null. The link takes the fields, else the flags when the
+    // program has no `@BuildOptions`.
+    if (comp.ir_module) |mod| {
+        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "linkerScript", target_config.linker_script);
+        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "entry", target_config.entry);
+    }
+    merged_config.linker_script = comp.getBuildOptionalString("linkerScript") orelse target_config.linker_script;
+    merged_config.entry = comp.getBuildOptionalString("entry") orelse target_config.entry;
 
     // Ensure output directory exists
     if (std.mem.lastIndexOfScalar(u8, final_output, '/')) |sep| {

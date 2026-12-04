@@ -2646,7 +2646,9 @@ main :: () { }
 
 The convention is part of the type. An `abi(.c)`, `extern`, `export` or
 `abi(.naked)` function takes its arguments by the C convention with no implicit
-sx context, so its type states `abi(.c)`. An `extern` takes a slice parameter
+sx context, so its type states `abi(.c)`. The body of an `abi(.c)` or `export`
+function runs under `kDefaultContext`. The body of an `abi(.naked)` function is
+its assembly alone: it has no frame and no context. An `extern` takes a slice parameter
 or result as one C pointer, but a call through a function pointer passes the
 whole slice. Such an extern thus has no function-pointer value: call it by its
 name, or from a lambda.
@@ -6917,8 +6919,16 @@ a warnings-only build still exits 0.
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
 | `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: `apple-m1` on macOS `aarch64`, `generic` on other targets). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture. A name that the LLVM target does not know is an error |
+| `--features <list>` | LLVM target features of the sx code and the `@import c` sources (`+lse,-neon`). With `--cpu native` the list follows the host features and wins |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
+| `--code-model <model>` | `default`, `tiny`, `small`, `kernel` or `large` (default: `default`, the choice of the target). A model that LLVM does not compile the target with is an error: AArch64 has no `kernel` model and has `tiny` on ELF alone, and x86-64 has no `tiny` model. `large` on AArch64 ELF takes `--reloc-model static` |
+| `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
+| `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
+| `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error |
+| `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
+| `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `link.exe` or `lld-link` on Windows. On another link it is an error |
+| `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target) |
 
 ### Target Shorthands
 
@@ -6939,7 +6949,15 @@ Full triples are also accepted and passed through as-is.
 
 A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
 target is an EL0 program on sox (`@host.os == .sox`). The two have the same
-LLVM triple, and neither has the error-trace runtime.
+LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
+`@cpu.has` of a feature that the baseline CPU does not have is `false`. Each
+function of an x86-64 `.none` kernel has `noredzone`, and its `@import c`
+sources compile with `-mno-red-zone`.
+
+The link of a `.none` or `.sox` target is
+`ld.lld -static --nostdlib -z max-page-size=4096`, then `-T <linkerScript>` and
+`-e <entry>` when they are set, the objects, the `-L` paths, the libraries and
+the `--lflags`. The output is a static ELF executable with no C library.
 
 ---
 
@@ -7003,6 +7021,7 @@ binary because no runtime root reaches it.
 | `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
+| `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox` or Windows link; `null` leaves them to the linker |
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |

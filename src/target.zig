@@ -47,6 +47,12 @@ pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHa
     key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
     key = Wyhash.hash(key, "\x01opt");
     key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
+    key = Wyhash.hash(key, "\x01codemodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.code_model));
+    key = Wyhash.hash(key, "\x01relocmodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.reloc_model));
+    key = Wyhash.hash(key, "\x01nobuiltins");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.no_builtins));
     key = Wyhash.hash(key, "\x01llvm");
     var llvm_major: c_uint = 0;
     var llvm_minor: c_uint = 0;
@@ -91,6 +97,21 @@ pub const TargetConfig = struct {
     features: ?[*:0]const u8 = null,
     /// Optimization level.
     opt_level: OptLevel = .default,
+    /// The LLVM code model (`--code-model`). `.default` is the choice of the
+    /// target.
+    code_model: CodeModel = .default,
+    /// The relocation model (`--reloc-model`).
+    reloc_model: RelocModel = .pic,
+    /// LLVM takes no call as a call of a C library function that it knows
+    /// (`--no-builtins`): it does not fold, replace or form such calls.
+    no_builtins: bool = false,
+    /// The linker script of a `.none` or `.sox` link (`--linker-script`).
+    linker_script: ?[]const u8 = null,
+    /// The entry symbol of the link (`--entry`).
+    entry: ?[]const u8 = null,
+    /// `sx build` writes the object of the program and does not link
+    /// (`--compile-only`).
+    compile_only: bool = false,
     /// Library search paths (-L flags).
     lib_paths: []const []const u8 = &.{},
     /// Framework search paths (-F flags). Apple-only.
@@ -162,6 +183,77 @@ pub const TargetConfig = struct {
     self_contained: SelfContained = .auto,
 
     pub const SelfContained = enum { auto, on, off };
+
+    pub const CodeModel = enum {
+        default,
+        tiny,
+        small,
+        kernel,
+        large,
+
+        pub fn toLLVM(self: CodeModel) c.LLVMCodeModel {
+            return switch (self) {
+                .default => c.LLVMCodeModelDefault,
+                .tiny => c.LLVMCodeModelTiny,
+                .small => c.LLVMCodeModelSmall,
+                .kernel => c.LLVMCodeModelKernel,
+                .large => c.LLVMCodeModelLarge,
+            };
+        }
+    };
+
+    pub const RelocModel = enum {
+        static,
+        pic,
+
+        pub fn toLLVM(self: RelocModel) c.LLVMRelocMode {
+            return switch (self) {
+                .static => c.LLVMRelocStatic,
+                .pic => c.LLVMRelocPIC,
+            };
+        }
+    };
+
+    /// True when LLVM compiles the target with `code_model`. LLVM stops the
+    /// process on a model that the target does not have: AArch64 has no kernel
+    /// model and has the tiny model on ELF alone, and x86-64 has no tiny model.
+    /// On AArch64 ELF, LLVM gives the code of the small model for the large
+    /// model with PIC.
+    pub fn takesCodeModel(self: TargetConfig) bool {
+        if (self.isAarch64()) {
+            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows();
+            return switch (self.code_model) {
+                .kernel => false,
+                .tiny => elf,
+                .large => !elf or self.reloc_model == .static,
+                else => true,
+            };
+        }
+        if (self.isX86_64()) return self.code_model != .tiny;
+        return true;
+    }
+
+    /// The flags that give `@import c` sources the codegen of the sx code:
+    /// the relocation model, the code model, `--no-builtins`, and no red zone
+    /// on an x86-64 `.none` kernel.
+    pub fn cCodegenFlags(self: TargetConfig, out: *std.ArrayList([:0]const u8), allocator: std.mem.Allocator) !void {
+        if (self.reloc_model == .static) try out.append(allocator, "-fno-pic");
+        if (self.code_model != .default) try out.append(allocator, switch (self.code_model) {
+            .default => unreachable,
+            .tiny => "-mcmodel=tiny",
+            .small => "-mcmodel=small",
+            .kernel => "-mcmodel=kernel",
+            .large => "-mcmodel=large",
+        });
+        if (self.no_builtins) try out.append(allocator, "-fno-builtin");
+        if (self.hasNoRedZone()) try out.append(allocator, "-mno-red-zone");
+    }
+
+    /// An x86-64 `.none` kernel keeps no data below the stack pointer: an
+    /// interrupt writes its frame there.
+    pub fn hasNoRedZone(self: TargetConfig) bool {
+        return self.isX86_64() and self.isNone();
+    }
 
     pub const OptLevel = enum {
         none,
@@ -319,8 +411,9 @@ pub const TargetConfig = struct {
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
-    /// CPU. A host that gives no features (Apple Silicon) leaves `features`
-    /// null. `native` with a target of another architecture is
+    /// CPU, followed by the `--features` list, which wins. A host that gives no
+    /// features (Apple Silicon) leaves the `--features` list alone. `native`
+    /// with a target of another architecture is
     /// `error.NativeCpuForeignArch`, an empty name is `error.EmptyCpu`, and a
     /// name that the LLVM target of the triple does not know is
     /// `error.UnknownCpu`.
@@ -339,7 +432,12 @@ pub const TargetConfig = struct {
             defer c.LLVMDisposeMessage(features);
             self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
             const host_features = std.mem.span(features);
-            self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
+            if (host_features.len > 0) {
+                self.features = if (self.features) |given|
+                    (try std.fmt.allocPrintSentinel(allocator, "{s},{s}", .{ host_features, std.mem.span(given) }, 0)).ptr
+                else
+                    (try allocator.dupeZ(u8, host_features)).ptr;
+            }
         }
         if (std.mem.span(self.cpu.?).len == 0) return error.EmptyCpu;
         if (c.sx_llvm_cpu_is_valid(self.triple, self.cpu.?) == 0) return error.UnknownCpu;
@@ -967,10 +1065,66 @@ fn resolveArchDir(allocator: std.mem.Allocator, io: std.Io, lib_dir: []const u8,
     return error.LinkError;
 }
 
+/// The linker of a `.none` or `.sox` link: the `--linker` command, else the
+/// `ld.lld` of a discovered `zig`, else `ld.lld` on the PATH.
+fn bareMetalLinker(allocator: std.mem.Allocator, tc: TargetConfig) ![]const []const u8 {
+    if (tc.linker) |cmd| return allocator.dupe([]const u8, &.{cmd});
+    if (zig_backend.discoverZig(allocator)) |found| return allocator.dupe([]const u8, &.{ found.path, "ld.lld" });
+    return &.{"ld.lld"};
+}
+
+/// The `ld.lld` argv of a `.none` or `.sox` link: a static ELF with no C
+/// library, its segments aligned to 4 KiB pages, the `--linker-script` and
+/// the `--entry` symbol when given, then the objects, the libraries and the
+/// `--lflags`.
+pub fn bareMetalLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    linker: []const []const u8,
+    output_obj: []const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    libraries: []const []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.appendSlice(allocator, linker);
+    try argv.appendSlice(allocator, &.{ "-static", "--nostdlib", "-z", "max-page-size=4096" });
+    if (tc.linker_script) |script| try argv.appendSlice(allocator, &.{ "-T", script });
+    if (tc.entry) |symbol| try argv.appendSlice(allocator, &.{ "-e", symbol });
+    try argv.append(allocator, output_obj);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    try argv.appendSlice(allocator, &.{ "-o", output_bin });
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
+    }
+    for (libraries) |lib| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-l{s}", .{lib}));
+    }
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
 pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, extra_objects: []const []const u8, output_bin: []const u8, libraries: []const []const u8, frameworks: []const []const u8, target_config: TargetConfig, has_jni_main: bool, tmp_dir: []const u8) !void {
     var argv = std.ArrayList([]const u8).empty;
 
-    if (try selectZigLinker(allocator, target_config)) |zig_path| {
+    const bare_metal = target_config.isNone() or target_config.isSox();
+    const zig_linker = if (bare_metal) null else try selectZigLinker(allocator, target_config);
+    // `link.exe` and `lld-link` take `/entry:`.
+    const msvc_link = !bare_metal and zig_linker == null and target_config.isWindows();
+    if (target_config.linker_script != null and !bare_metal) {
+        std.debug.print("error: --linker-script applies to a .none or .sox target alone\n", .{});
+        return error.LinkError;
+    }
+    if (target_config.entry != null and !bare_metal and !msvc_link) {
+        std.debug.print("error: --entry applies to a .none or .sox target, and to a Windows link through link.exe or lld-link\n", .{});
+        return error.LinkError;
+    }
+
+    if (bare_metal) {
+        try bareMetalLinkArgv(&argv, allocator, try bareMetalLinker(allocator, target_config), output_obj, extra_objects, output_bin, libraries, target_config);
+    } else if (zig_linker) |zig_path| {
         // Bundled-zig backend: macOS/Linux/Windows linked uniformly via
         // `zig cc`, which supplies lld + CRT + libc with no host toolchain.
         try emitZigLinkArgv(&argv, allocator, zig_path, output_obj, extra_objects, output_bin, libraries, frameworks, target_config);
@@ -1143,6 +1297,9 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         try argv.appendSlice(allocator, &.{ linker, output_obj });
         for (extra_objects) |eo| try argv.append(allocator, eo);
         try argv.append(allocator, try std.fmt.allocPrint(allocator, "/OUT:{s}", .{output_bin}));
+        if (target_config.entry) |symbol| {
+            try argv.append(allocator, try std.fmt.allocPrint(allocator, "/entry:{s}", .{symbol}));
+        }
 
         for (target_config.lib_paths) |lp| {
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{lp}));
@@ -1302,6 +1459,30 @@ pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]c
     const os_part = it.next() orelse "";
     const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin20.0.0";
     return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
+}
+
+/// Reads the codegen flag at `args[i.*]` into `tc` and moves `i.*` past its
+/// value: `--features <list>`, `--code-model <model>`, `--reloc-model <model>`
+/// or `--no-builtins`. False when `args[i.*]` is none of them.
+pub fn parseCodegenFlag(tc: *TargetConfig, allocator: std.mem.Allocator, args: []const []const u8, i: *usize) !bool {
+    const arg = args[i.*];
+    if (std.mem.eql(u8, arg, "--no-builtins")) {
+        tc.no_builtins = true;
+        return true;
+    }
+    const takes_value = std.mem.eql(u8, arg, "--features") or std.mem.eql(u8, arg, "--code-model") or std.mem.eql(u8, arg, "--reloc-model");
+    if (!takes_value) return false;
+    i.* += 1;
+    if (i.* >= args.len) return error.MissingFlagValue;
+    const value = args[i.*];
+    if (std.mem.eql(u8, arg, "--features")) {
+        tc.features = (try allocator.dupeZ(u8, value)).ptr;
+    } else if (std.mem.eql(u8, arg, "--code-model")) {
+        tc.code_model = std.meta.stringToEnum(TargetConfig.CodeModel, value) orelse return error.UnknownCodeModel;
+    } else {
+        tc.reloc_model = std.meta.stringToEnum(TargetConfig.RelocModel, value) orelse return error.UnknownRelocModel;
+    }
+    return true;
 }
 
 /// Sets the target of `tc` from a `--target` value: a shorthand alias or a

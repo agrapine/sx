@@ -520,8 +520,8 @@ pub const LLVMEmitter = struct {
                 target_config.getCpu(),
                 target_config.getFeatures(),
                 target_config.opt_level.toLLVM(),
-                c.LLVMRelocPIC,
-                c.LLVMCodeModelDefault,
+                target_config.reloc_model.toLLVM(),
+                target_config.code_model.toLLVM(),
             );
             const dl = c.LLVMCreateTargetDataLayout(tm);
             c.LLVMSetModuleDataLayout(llvm_module, dl);
@@ -700,6 +700,8 @@ pub const LLVMEmitter = struct {
         // Finder/`open` launches the binary with CWD=/.
         self.emitMacosBundleChdir();
 
+        self.addTargetFunctionAttributes();
+
         // Pass 3: Verify typeSizeBytes matches LLVM's ABI sizes, and that
         // memory-resident values never appear first-class.
         self.verifySizes();
@@ -709,6 +711,24 @@ pub const LLVMEmitter = struct {
         // DISubprograms / DILocations are created and before the module
         // is verified or emitted.
         self.debugInfo().finalizeDebugInfo();
+    }
+
+    /// Gives each function that the module defines the attributes of the
+    /// target: `"no-builtins"` with `--no-builtins`, and `noredzone` on an
+    /// x86-64 `.none` kernel.
+    fn addTargetFunctionAttributes(self: *LLVMEmitter) void {
+        const no_builtins = self.target_config.no_builtins;
+        const no_red_zone = self.target_config.hasNoRedZone();
+        if (!no_builtins and !no_red_zone) return;
+        const func_idx_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
+        const no_builtins_key = "no-builtins";
+        const noredzone_id = c.LLVMGetEnumAttributeKindForName("noredzone", 9);
+        var func = c.LLVMGetFirstFunction(self.llvm_module);
+        while (func != null) : (func = c.LLVMGetNextFunction(func)) {
+            if (c.LLVMIsDeclaration(func) != 0) continue;
+            if (no_builtins) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, no_builtins_key.ptr, no_builtins_key.len, "", 0));
+            if (no_red_zone) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateEnumAttribute(self.context, noredzone_id, 0));
+        }
     }
 
     // ── DWARF debug info ──────────────────────────────────

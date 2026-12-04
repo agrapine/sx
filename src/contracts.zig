@@ -160,6 +160,8 @@ pub const entries = [_]Contract{
             .{ .name = "assetDirs", .type_name = "List(AssetDir)" },
             .{ .name = "outputPath", .type_name = "string" },
             .{ .name = "wasmShell", .type_name = "string" },
+            .{ .name = "linkerScript", .type_name = "?string" },
+            .{ .name = "entry", .type_name = "?string" },
             .{ .name = "mainDir", .type_name = "string" },
             .{ .name = "binaryPath", .type_name = "string" },
             .{ .name = "bundlePath", .type_name = "string" },

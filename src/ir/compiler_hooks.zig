@@ -105,6 +105,16 @@ pub const BuildConfig = struct {
         if (self.getString(table, name).len == 0) try self.setString(alloc, table, name, v);
     }
 
+    /// A `?string` field; null when unset, null, or the type is unresolved.
+    pub fn getOptionalString(self: *const BuildConfig, table: *const TypeTable, name: []const u8) ?[]const u8 {
+        const f = self.options orelse return null;
+        const i = self.fieldIndex(table, name) orelse return null;
+        return switch (f[i]) {
+            .string => |s| s,
+            else => null,
+        };
+    }
+
     /// Fill a `?string` field the `@run` configuration left null.
     pub fn setOptionalStringIfNull(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?[]const u8) !void {
         const v = value orelse return;

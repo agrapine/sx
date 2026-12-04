@@ -5636,8 +5636,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     if (fd.abi != .naked) self.bindNamedReturnSlots(fd, ret_ty, &scope);
 
     // Inbound entry points + abi(.c) sx functions: bind current_ctx_ref
-    // to the static default before any user code runs.
-    if (!wants_ctx and self.implicit_ctx_enabled) {
+    // to the static default before any user code runs. A naked function's
+    // body is its asm alone: it has no context.
+    if (fd.abi == .naked) {
+        self.current_ctx_ref = Ref.none;
+    } else if (!wants_ctx and self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }
@@ -5816,7 +5819,9 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     // Inbound entry points + abi(.c) sx functions: bind
     // current_ctx_ref to &kDefaultContext. See companion comment
     // in `lowerFunction` for the same case.
-    if (!wants_ctx_lf and self.implicit_ctx_enabled) {
+    if (fd.abi == .naked) {
+        self.current_ctx_ref = Ref.none;
+    } else if (!wants_ctx_lf and self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }

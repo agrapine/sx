@@ -803,6 +803,8 @@ pub fn compileCToObjects(
     // material: the same source, flags and (absent) `--target` compile against
     // the host libc or against zig's musl depending on how the link resolves.
     const libc_dirs: []const []const u8 = if (selection.use_link_libc) libc.?.dirs else &.{};
+    var codegen_flags = std.ArrayList([:0]const u8).empty;
+    try target_config.cCodegenFlags(&codegen_flags, allocator);
 
     for (infos) |info| {
         if (info.sources.len == 0) continue;
@@ -851,6 +853,7 @@ pub fn compileCToObjects(
         }
         try args_list.append(allocator, opt_flag.ptr);
         try args_list.append(allocator, tls_flag.ptr);
+        for (codegen_flags.items) |flag| try args_list.append(allocator, flag.ptr);
         var inc_dirs = std.ArrayList([]const u8).empty;
         for (info.includes) |inc| {
             const dir = dirName(inc);
@@ -869,6 +872,7 @@ pub fn compileCToObjects(
         var cache_flags = std.ArrayList([]const u8).empty;
         try cache_flags.append(allocator, opt_flag);
         try cache_flags.append(allocator, tls_flag);
+        for (codegen_flags.items) |flag| try cache_flags.append(allocator, flag);
         try cache_flags.appendSlice(allocator, info.flags);
 
         const args_ptr: [*c][*c]const u8 = if (args_list.items.len > 0)
@@ -1133,6 +1137,8 @@ pub fn compileCWithEmcc(
     const triple: []const u8 = if (target_config.isWasm64()) "wasm64-emscripten" else "wasm32-emscripten";
     const opt_flag = target_config.opt_level.toClangFlag();
     var emcc_version: ?[]const u8 = null; // resolved lazily, once, only if a unit exists
+    var codegen_flags = std.ArrayList([:0]const u8).empty;
+    try target_config.cCodegenFlags(&codegen_flags, allocator);
 
     for (infos) |info| {
         if (info.sources.len == 0) continue;
@@ -1160,6 +1166,7 @@ pub fn compileCWithEmcc(
         for (info.sources) |src| {
             var cache_flags = std.ArrayList([]const u8).empty;
             try cache_flags.append(allocator, opt_flag);
+            for (codegen_flags.items) |flag| try cache_flags.append(allocator, flag);
             try cache_flags.appendSlice(allocator, info.flags);
             var cache_path: ?[:0]const u8 = null;
             if (cache_ok) {
@@ -1200,6 +1207,7 @@ pub fn compileCWithEmcc(
             try argv.appendSlice(allocator, &.{ emcc, "-c", opt_flag, src, "-o", out_path });
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "-mcpu={s}", .{target_config.getCpu()}));
             if (target_config.baselineHasFeature("simd128") orelse false) try argv.append(allocator, "-msimd128");
+            for (codegen_flags.items) |flag| try argv.append(allocator, flag);
             // wasm64: compile C sources with memory64 support
             if (target_config.isWasm64()) {
                 try argv.append(allocator, "-sMEMORY64");
