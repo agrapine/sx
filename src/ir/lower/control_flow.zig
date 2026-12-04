@@ -356,7 +356,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
             walk(self, nc.rhs, out);
         },
         .deref_expr => |de| walk(self, de.operand, out),
-        .postfix_cast => |pc| walk(self, pc.operand, out),
+        .cast_expr => |pc| walk(self, pc.operand, out),
         .spread_expr => |se| walk(self, se.operand, out),
         .named_arg => |na| walk(self, na.value, out),
 

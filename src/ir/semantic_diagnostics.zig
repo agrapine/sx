@@ -454,7 +454,7 @@ pub const UnknownTypeChecker = struct {
                 self.checkBindingNames(nc.rhs);
             },
             .deref_expr => |de| self.checkBindingNames(de.operand),
-            .postfix_cast => |pc| self.checkBindingNames(pc.operand),
+            .cast_expr => |pc| self.checkBindingNames(pc.operand),
             .try_expr => |te| self.checkBindingNames(te.operand),
             .comptime_expr => |ce| self.checkBindingNames(ce.expr),
             .insert_expr => |ins| self.checkBindingNames(ins.expr),
@@ -654,7 +654,7 @@ pub const UnknownTypeChecker = struct {
                 self.harvestScopeDecls(nc.rhs, out);
             },
             .deref_expr => |de| self.harvestScopeDecls(de.operand, out),
-            .postfix_cast => |pc| self.harvestScopeDecls(pc.operand, out),
+            .cast_expr => |pc| self.harvestScopeDecls(pc.operand, out),
             .try_expr => |te| self.harvestScopeDecls(te.operand, out),
             .catch_expr => |ce| {
                 self.harvestScopeDecls(ce.operand, out);
@@ -974,7 +974,7 @@ pub const UnknownTypeChecker = struct {
             },
             .deref_expr => |de| self.walkBodyTypes(de.operand, declared, in_scope, type_vals),
             // Postfix cast: the written target is a TYPE position.
-            .postfix_cast => |pc| {
+            .cast_expr => |pc| {
                 self.walkBodyTypes(pc.operand, declared, in_scope, type_vals);
                 self.checkTypeNodeForUnknown(pc.type_expr, declared, in_scope.items, type_vals.items, false);
             },

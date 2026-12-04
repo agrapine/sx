@@ -25,6 +25,7 @@ const Module = mod_mod.Module;
 const lower = @import("../lower.zig");
 const CoerceMode = @import("coerce.zig").CoerceMode;
 const lower_error = @import("error.zig");
+const lower_cast = @import("cast.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -3980,6 +3981,10 @@ pub fn diagProvenUnwrap(self: *Lowering, node: *const Node, level: errors.Level)
 /// storage reaches the optional.
 pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     const fu = &node.data.force_unwrap;
+    // `(x as? T)?!`: a miss names the written target and the type the value
+    // holds.
+    if (fu.operand.data == .cast_expr and fu.operand.data.cast_expr.is_checked)
+        return lower_cast.lowerChecked(self, &fu.operand.data.cast_expr, node, .assert);
     const inner_ty = self.resolveOptionalInner(self.inferExprType(fu.operand));
     if (self.exprHasAddressableStorage(node)) return self.builder.load(forceUnwrapPlace(self, node), inner_ty);
     _ = self.diagProvenUnwrap(node, .err);
@@ -4212,7 +4217,7 @@ pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
     return result;
 }
 
-fn lowerCastOperand(self: *Lowering, operand: *const Node) Ref {
+pub fn lowerCastOperand(self: *Lowering, operand: *const Node) Ref {
     const saved = self.cast_operand;
     const saved_reached = self.cast_reached;
     defer {
@@ -4909,235 +4914,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         .null_coalesce => |nc| self.lowerNullCoalesce(&nc),
         .deref_expr => |de| self.lowerDerefExpr(&de),
 
-        // Postfix cast `expr.(T)`. A statically-typed receiver converts
-        // through the explicit-target `xx` engine — resolve T, lower the
-        // operand under it (literals adopt the target exactly as they do
-        // for `x : T = xx v`), then lowerXX with T as the destination. One
-        // engine, not a fourth cast. A type-erased receiver (`any` /
-        // protocol value) is the CHECKED-assertion regime.
-        .postfix_cast => |pc| blk: {
-            // Optional-chained form `o?.(T)`: chain-null propagates as a
-            // null result, the cast/assertion applies to the payload; the
-            // result is `?T` (an optional TARGET flattens — one null level).
-            if (pc.is_optional_chain) {
-                const recv_ty = self.inferExprType(pc.operand);
-                const recv_child: ?TypeId = if (!recv_ty.isBuiltin()) child_blk: {
-                    const ri = self.module.types.get(recv_ty);
-                    if (ri == .optional) break :child_blk ri.optional.child;
-                    break :child_blk null;
-                } else null;
-                const child = recv_child orelse {
-                    if (self.diagnostics) |d|
-                        d.addFmt(.err, node.span, "'?.(T)' requires an optional receiver; got '{s}' — use '.(T)'", .{self.formatTypeName(recv_ty)});
-                    break :blk self.typelessRecovery();
-                };
-                if (child == .any) {
-                    if (self.refuseProtocolAssertTargetOnAny(pc.type_expr, node.span))
-                        break :blk self.typelessRecovery();
-                    if (lowerAnyAssertAtSet(self, &pc, node.span, true)) |answer| break :blk answer;
-                    break :blk lowerChainedErasedAssert(self, &pc, node);
-                }
-                // Conversion regime mapped over the chain (typed payload).
-                const dst = self.resolveTypeArg(pc.type_expr);
-                if (dst == .unresolved) {
-                    if (self.diagnostics) |d|
-                        d.addFmt(.err, pc.type_expr.span, "unknown type in postfix cast '.(T)'", .{});
-                    break :blk self.typelessRecovery();
-                }
-                const dst_is_opt = !dst.isBuiltin() and self.module.types.get(dst) == .optional;
-                const result_ty = if (dst_is_opt) dst else self.module.types.optionalOf(dst);
-                const opt_val = self.lowerExpr(pc.operand);
-                const has_val = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
-                const some_bb = self.freshBlock("cast.some");
-                const none_bb = self.freshBlock("cast.none");
-                const merge_bb = self.freshBlockWithParams("cast.merge", &.{result_ty});
-                self.builder.condBr(has_val, some_bb, &.{}, none_bb, &.{});
-                self.builder.switchToBlock(some_bb);
-                const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = opt_val } }, child);
-                const saved_target = self.target_type;
-                const saved_postfix = self.xx_is_postfix;
-                self.target_type = dst;
-                self.xx_is_postfix = true;
-                const converted = self.lowerXX(unwrapped, pc.operand);
-                self.target_type = saved_target;
-                self.xx_is_postfix = saved_postfix;
-                const some_result = if (dst_is_opt) converted else self.builder.emit(.{ .optional_wrap = .{ .operand = converted } }, result_ty);
-                self.builder.br(merge_bb, &.{some_result});
-                self.builder.switchToBlock(none_bb);
-                const none_result = self.builder.constNull(result_ty);
-                self.builder.br(merge_bb, &.{none_result});
-                self.builder.switchToBlock(merge_bb);
-                break :blk self.builder.blockParam(merge_bb, 0, result_ty);
-            }
-            // Unchained `.(T)` with an OPTIONAL receiver: refused — the
-            // null case must be handled where the optional is.
-            {
-                const recv_ty = self.inferExprType(pc.operand);
-                if (!recv_ty.isBuiltin() and self.module.types.get(recv_ty) == .optional) {
-                    if (self.diagnostics) |d|
-                        d.addFmt(.err, node.span, "the receiver is optional ('{s}') — chain with '?.(T)' (null propagates) or unwrap first (`if v := x {{ v.(T) }}`)", .{self.formatTypeName(recv_ty)});
-                    break :blk self.typelessRecovery();
-                }
-            }
-            // A set VALUE asked for a member: the tag decides which member the
-            // slot carries, so the answer is that member's own value — and a
-            // target that never declared itself into the set is refused, since
-            // no value of the set is ever one (spec: Open Sets — the downcast).
-            {
-                const recv_ty = self.inferExprType(pc.operand);
-                if (self.isOpenSet(recv_ty)) {
-                    const soft = pc.type_expr.data == .optional_type_expr;
-                    const target_node = if (soft) pc.type_expr.data.optional_type_expr.inner_type else pc.type_expr;
-                    // A bare target name is asked of THIS file: a member's name two
-                    // modules declare must reach the one this file selects, or the
-                    // downcast asks about somebody else's type.
-                    const bare_target: ?[]const u8 = switch (target_node.data) {
-                        .identifier => |id| id.name,
-                        .type_expr => |te| if (te.protocol_constraints.len == 0) te.name else null,
-                        else => null,
-                    };
-                    var target = TypeId.unresolved;
-                    if (bare_target) |nm| {
-                        switch (self.bareTypeVerdict(nm, self.current_source_file)) {
-                            .ty => |t| target = t,
-                            .ambiguous => {
-                                if (self.diagnostics) |d| {
-                                    const amb_id = d.addFmtId(.err, target_node.span, "'{s}' is declared by more than one module here", .{nm});
-                                    d.addHelpFmt(amb_id, target_node.span, null, "name the one this asks about through the module that declares it ('pkg.{s}')", .{nm});
-                                }
-                                break :blk self.typelessRecovery();
-                            },
-                            .not_visible => {
-                                if (self.diagnostics) |d| {
-                                    const nv_id = d.addFmtId(.err, target_node.span, "'{s}' is declared, but not where this module can see it", .{nm});
-                                    d.addHelpFmt(nv_id, target_node.span, null, "import the module that declares it, or name it through one ('pkg.{s}')", .{nm});
-                                }
-                                break :blk self.typelessRecovery();
-                            },
-                            .none => {},
-                        }
-                    }
-                    if (target == .unresolved) target = self.resolveTypeArg(target_node);
-                    if (target != .unresolved and target != .any and target != recv_ty) {
-                        const set_decl = self.openSetOf(recv_ty).?.decl;
-                        if (self.openSetDeclaresMembership(target, set_decl) and self.scope != null) {
-                            const value = self.lowerExpr(pc.operand);
-                            break :blk self.lowerOpenSetDowncast(recv_ty, target, value, pc.operand, target_node, soft, node.span);
-                        }
-                        if (!self.openSetDeclaresMembership(target, set_decl) and
-                            self.refuseOpenSetNonMemberTarget(recv_ty, target, node.span))
-                        {
-                            break :blk self.builder.constUndef(if (soft) self.module.types.optionalOf(target) else target);
-                        }
-                    }
-                }
-            }
-            // An `any` receiver is the checked-assertion regime; the node
-            // carries whether a graceful consumer claimed it.
-            if (self.inferExprType(pc.operand) == .any) {
-                // `av.(@Any)` is the raw-view RETRIEVAL — the view's own
-                // {data, typeId} words, built field-wise; NOT an
-                // assertion about the boxed payload. POSTFIX-only:
-                // `xx av` keeps the unbox meaning for every target
-                // (@Any included) — the assert helpers' generic
-                // `xx av` must stay universal. Name-and-shape gated,
-                // like @Interface on a protocol receiver.
-                raw_view: {
-                    const tname: []const u8 = switch (pc.type_expr.data) {
-                        .identifier => |id| id.name,
-                        .type_expr => |te| te.name,
-                        else => "",
-                    };
-                    if (!std.mem.eql(u8, tname, "@Any")) break :raw_view;
-                    const raw_dst = self.resolveTypeArg(pc.type_expr);
-                    if (raw_dst == .unresolved or !self.coercionResolver().isAnyViewDst(raw_dst))
-                        break :raw_view;
-                    const av_ref = self.lowerExpr(pc.operand);
-                    const void_ptr_ty = self.module.types.ptrTo(.void);
-                    const data_ref = self.builder.emit(.{ .struct_get = .{ .base = av_ref, .field_index = 0 } }, void_ptr_ty);
-                    const tid_ref = self.builder.emit(.{ .struct_get = .{ .base = av_ref, .field_index = 1 } }, .type_value);
-                    var raw_fields = [2]Ref{ data_ref, tid_ref };
-                    break :blk self.builder.structInit(&raw_fields, raw_dst);
-                }
-                if (self.refuseProtocolAssertTargetOnAny(pc.type_expr, node.span))
-                    break :blk self.typelessRecovery();
-                if (lowerAnyAssertAtSet(self, &pc, node.span, false)) |answer| break :blk answer;
-                break :blk lowerErasedAssert(self, &pc, pc.operand, node);
-            }
-            // A PROTOCOL receiver with a concrete (non-recovery) target is
-            // the checked DOWNCAST: with the typeId word
-            // it is exactly the any assertion over the value's
-            // {ctx, typeId} prefix view — the operand wraps in an
-            // `xx …: any` (the modeled protocol_to_any conversion) and the
-            // same lowering serves all three temperaments. Recovery /
-            // conversion targets (p.(*T), p.(@Interface), p.(any),
-            // re-erasure to another protocol) fall through to lowerXX.
-            {
-                const recv_ty = self.inferExprType(pc.operand);
-                const recv_erased = self.getProtocolInfo(recv_ty) != null;
-                if (recv_erased) delegate: {
-                    const full_dst = self.resolveTypeArg(pc.type_expr);
-                    if (full_dst == .unresolved) break :delegate; // diagnosed below
-                    // `p.(?*T)` is the SOFT ctx recovery: a checked `p.(*T)`,
-                    // not a downcast to the POINTER type. The any-view helpers,
-                    // whose type word is the concrete `T`, cannot answer for
-                    // `*T`.
-                    if (self.lowerSoftPointerRecovery(&pc, full_dst)) |answer|
-                        break :blk answer;
-                    switch (self.coercionResolver().classifyXX(recv_ty, full_dst)) {
-                        .protocol_to_pointer, .protocol_to_raw, .protocol_to_any, .no_op, .erase_protocol, .erase_protocol_wrap, .reerase_protocol, .reerase_protocol_wrap => {},
-                        else => {
-                            const xx_node = self.alloc.create(Node) catch unreachable;
-                            xx_node.* = Node{ .data = .{ .unary_op = .{ .op = .xx, .operand = pc.operand } }, .span = pc.operand.span, .source_file = pc.operand.source_file };
-                            break :blk lowerErasedAssert(self, &pc, xx_node, node);
-                        },
-                    }
-                }
-            }
-            const dst = self.resolveTypeArg(pc.type_expr);
-            if (dst == .unresolved) {
-                if (self.diagnostics) |d|
-                    d.addFmt(.err, pc.type_expr.span, "unknown type in postfix cast '.(T)'", .{});
-                break :blk self.typelessRecovery();
-            }
-            // `expr.(I)`: an INTERFACE target over a CONCRETE (or pointer)
-            // receiver builds the handle that borrows that receiver's
-            // storage. Erased receivers (any / handle) were handled above; a
-            // handle reaching here is the recovery/re-erasure family and
-            // stays on lowerXX.
-            {
-                const recv_t = self.inferExprType(pc.operand);
-                const recv_erased = recv_t == .any or self.getProtocolInfo(recv_t) != null;
-                // `x.(?P)` on a concrete receiver is the soft PROBE, not a
-                // conversion: it answers conformance, so a non-conformer is
-                // `null` rather than the erasure's error (§7.9).
-                if (!recv_erased and !dst.isBuiltin()) {
-                    const di = self.module.types.get(dst);
-                    if (di == .optional and self.getProtocolInfo(di.optional.child) != null) {
-                        if (self.lowerProtocolProbe(&pc, di.optional.child, dst)) |answer| break :blk answer;
-                    }
-                }
-                if (!recv_erased and self.getProtocolInfo(dst) != null) {
-                    break :blk self.lowerInterfaceErasure(&pc, dst, node.span);
-                }
-            }
-            // `value.(P)` on an OPEN SET is the explicit spelling of ordinary set
-            // formation, so it accepts exactly what formation accepts: a member of
-            // that set (or a `P` already). Anything else has nothing to lift, and
-            // an explicit cast must not pass the bytes through as if it did.
-            if (self.isOpenSet(dst)) {
-                if (self.refuseOpenSetNonMember(self.inferExprType(pc.operand), dst, node.span))
-                    break :blk self.builder.constUndef(dst);
-            }
-            const saved_target = self.target_type;
-            self.target_type = dst;
-            defer self.target_type = saved_target;
-            const operand = lowerCastOperand(self, pc.operand);
-            const saved_postfix = self.xx_is_postfix;
-            self.xx_is_postfix = true;
-            defer self.xx_is_postfix = saved_postfix;
-            break :blk self.lowerXX(operand, pc.operand);
-        },
+        .cast_expr => lower_cast.lowerCast(self, &node.data.cast_expr, node),
         .enum_literal => self.lowerEnumLiteral(node),
         .comptime_expr => |ct| self.lowerInlineComptime(ct.expr),
         .insert_expr => |ins| blk: {
@@ -5314,162 +5091,6 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         },
         else => self.emitError("unknown_expr", node.span),
     };
-}
-
-/// An assertion on an `any` receiver whose target is a BARE open set, answered
-/// here rather than through the checked-cast helpers: an `any` never holds a set
-/// value, since boxing a set boxes the member it carries, so no box can ever
-/// supply the conversion those helpers would ask for. Each form answers from its
-/// own contract — the soft `.(?P)` is a question whose answer is null for every
-/// box, and an assertion states what cannot hold, so it is refused where it is
-/// written. Null for a target that is not a bare set: the ordinary route stands.
-const AssertRegime = enum { unconsumed, consumed, soft };
-
-fn assertRegime(pc: *const ast.PostfixCast) AssertRegime {
-    if (pc.type_expr.data == .optional_type_expr) return .soft;
-    return if (pc.consumed) .consumed else .unconsumed;
-}
-
-/// The `CastError` set core.sx declares — an error set of that name carrying
-/// `mismatch` — or `.unresolved` when core is not in the program.
-pub fn castErrorSet(self: *Lowering) TypeId {
-    const set = self.module.types.findByName(self.module.types.internString("CastError")) orelse return .unresolved;
-    if (self.module.types.get(set) != .@"error") return .unresolved;
-    return if (self.module.types.errorSetMember(set, "mismatch") == .one) set else .unresolved;
-}
-
-fn mismatchTag(self: *Lowering, set: TypeId) Ref {
-    const member = self.module.types.errorSetMember(set, "mismatch").one;
-    return self.builder.constInt(@intCast(member), set);
-}
-
-fn diagCastErrorMissing(self: *Lowering, span: ast.Span) Ref {
-    if (self.diagnostics) |d|
-        d.addFmt(.err, span, "a consumed assertion needs 'CastError' in scope — @import \"modules/std/core.sx\"", .{});
-    return self.typelessRecovery();
-}
-
-/// A checked assertion whose receiver node `recv` lowers to an `any` view
-/// (an `any`, or a protocol wrapped in `xx`). Unconsumed is the spelled
-/// `@cast` call, so the call site is the panic's site; graceful and soft
-/// lower structurally over the boxed tag.
-fn lowerErasedAssert(self: *Lowering, pc: *const ast.PostfixCast, recv: *Node, node: *const Node) Ref {
-    const regime = assertRegime(pc);
-    if (regime == .unconsumed) {
-        const callee_node = Node{ .data = .{ .identifier = .{ .name = "@cast" } }, .span = node.span, .source_file = node.source_file };
-        const args = self.alloc.dupe(*Node, &.{ pc.type_expr, recv }) catch unreachable;
-        const syn_call = ast.Call{ .callee = @constCast(&callee_node), .args = args };
-        return self.lowerCall(&syn_call);
-    }
-    const target_node = if (regime == .soft) pc.type_expr.data.optional_type_expr.inner_type else pc.type_expr;
-    const target = self.resolveTypeArg(target_node);
-    if (target == .unresolved) {
-        if (self.diagnostics) |d| d.addFmt(.err, target_node.span, "unknown type in postfix cast '.(T)'", .{});
-        return self.typelessRecovery();
-    }
-    const saved_target = self.target_type;
-    self.target_type = .any;
-    const av = self.lowerExpr(recv);
-    self.target_type = saved_target;
-    return lowerAnyAssertView(self, av, target, regime, node.span);
-}
-
-/// The graceful or soft assertion over the `any` view `av`: the boxed tag
-/// against `target`, a typed load on a match. Soft answers `?T`; consumed
-/// answers the failable `(T, !CastError)` tuple.
-fn lowerAnyAssertView(self: *Lowering, av: Ref, target: TypeId, regime: AssertRegime, span: ast.Span) Ref {
-    const soft = regime == .soft;
-    const set = self.castErrorSet();
-    if (!soft and set == .unresolved) return diagCastErrorMissing(self, span);
-    const result_ty = if (soft) self.module.types.optionalOf(target) else self.module.types.internFailable(target, set);
-    const tid = self.builder.emit(.{ .struct_get = .{ .base = av, .field_index = 1 } }, .type_value);
-    const eq_args = self.alloc.dupe(Ref, &.{ tid, self.builder.constType(target) }) catch unreachable;
-    const matches = self.builder.callBuiltin(.rt_type_eq, eq_args, .bool);
-    const ok_bb = self.freshBlock("assert.ok");
-    const miss_bb = self.freshBlock("assert.miss");
-    const merge_bb = self.freshBlockWithParams("assert.merge", &.{result_ty});
-    self.builder.condBr(matches, ok_bb, &.{}, miss_bb, &.{});
-    self.builder.switchToBlock(ok_bb);
-    const value = self.builder.emit(.{ .unbox_any = .{ .operand = av } }, target);
-    const ok_result = if (soft)
-        self.builder.optionalWrap(value, result_ty)
-    else
-        self.buildFailableTuple(result_ty, &.{value}, self.builder.constInt(0, set));
-    self.builder.br(merge_bb, &.{ok_result});
-    self.builder.switchToBlock(miss_bb);
-    const miss_result = if (soft)
-        self.builder.constNull(result_ty)
-    else
-        self.buildFailableTuple(result_ty, &.{self.builder.constUndef(target)}, mismatchTag(self, set));
-    self.builder.br(merge_bb, &.{miss_result});
-    self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, result_ty);
-}
-
-/// `o?.(T)` on a `?any`: the unchained assertion mapped over the optional.
-/// Chain-null is a value in every regime; a present payload runs the
-/// unchained form on a scope-bound temp and its answer is lifted — `?T`
-/// for soft (one null level) and unconsumed, `(?T, !CastError)` for consumed.
-fn lowerChainedErasedAssert(self: *Lowering, pc: *const ast.PostfixCast, node: *const Node) Ref {
-    const regime = assertRegime(pc);
-    const target_node = if (regime == .soft) pc.type_expr.data.optional_type_expr.inner_type else pc.type_expr;
-    const target = self.resolveTypeArg(target_node);
-    if (target == .unresolved) {
-        if (self.diagnostics) |d| d.addFmt(.err, target_node.span, "unknown type in postfix cast '.(T)'", .{});
-        return self.typelessRecovery();
-    }
-    const opt_ty = self.module.types.optionalOf(target);
-    const set = self.castErrorSet();
-    if (regime == .consumed and set == .unresolved) return diagCastErrorMissing(self, node.span);
-    const result_ty = if (regime == .consumed) self.module.types.internFailable(opt_ty, set) else opt_ty;
-
-    const opt_val = self.lowerExpr(pc.operand);
-    const has_val = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
-    const some_bb = self.freshBlock("cast.some");
-    const none_bb = self.freshBlock("cast.none");
-    const merge_bb = self.freshBlockWithParams("cast.merge", &.{result_ty});
-    self.builder.condBr(has_val, some_bb, &.{}, none_bb, &.{});
-
-    self.builder.switchToBlock(some_bb);
-    const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = opt_val } }, .any);
-    const temp_name = std.fmt.allocPrint(self.alloc, "$cast_{d}", .{self.block_counter}) catch @panic("out of memory");
-    self.block_counter += 1;
-    self.scope.?.put(temp_name, .{ .ref = unwrapped, .ty = .any, .is_alloca = false });
-    const recv = self.synthNode(.{ .identifier = .{ .name = temp_name } }, node.span, node.source_file);
-    const inner = lowerErasedAssert(self, pc, recv, node);
-    const some_result = switch (regime) {
-        .soft => inner,
-        .unconsumed => self.builder.optionalWrap(inner, opt_ty),
-        .consumed => lifted: {
-            const inner_ty = self.module.types.internFailable(target, set);
-            const value = self.extractSuccessValue(inner, inner_ty, target);
-            const tag = self.extractErrorSlot(inner, inner_ty, set);
-            break :lifted self.buildFailableTuple(result_ty, &.{self.builder.optionalWrap(value, opt_ty)}, tag);
-        },
-    };
-    self.builder.br(merge_bb, &.{some_result});
-
-    self.builder.switchToBlock(none_bb);
-    const none_result = if (regime == .consumed)
-        self.buildFailableTuple(result_ty, &.{self.builder.constNull(opt_ty)}, self.builder.constInt(0, set))
-    else
-        self.builder.constNull(opt_ty);
-    self.builder.br(merge_bb, &.{none_result});
-
-    self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, result_ty);
-}
-
-fn lowerAnyAssertAtSet(self: *Lowering, pc: *const ast.PostfixCast, span: ast.Span, chained: bool) ?Ref {
-    const soft = pc.type_expr.data == .optional_type_expr;
-    const target_node = if (soft) pc.type_expr.data.optional_type_expr.inner_type else pc.type_expr;
-    const target = self.resolveTypeArg(target_node);
-    if (target == .unresolved or !self.isOpenSet(target)) return null;
-    const optional_ty = self.module.types.optionalOf(target);
-    if (soft) return self.builder.constNull(optional_ty);
-    if (self.refuseSetFromAny(target, span))
-        return self.builder.constUndef(if (chained) optional_ty else target);
-    return null;
 }
 
 /// The single register a constraint pins, or null for a register-class /
@@ -5974,7 +5595,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
             lhs_ty != .void and rhs_ty != .void)
         {
             if (self.diagnostics) |d| {
-                d.addFmt(.err, ast.Span{ .start = bop.lhs.span.start, .end = bop.rhs.span.end }, "cannot compare an 'any' value with '{s}': an 'any' is a type-erased borrow, so only its view address could be compared — unbox it first (checked 'av.(T)' or unchecked '@unbox(T, av)'), or compare '@typeOf(av)' against a type", .{if (bop.op == .eq) "==" else "!="});
+                d.addFmt(.err, ast.Span{ .start = bop.lhs.span.start, .end = bop.rhs.span.end }, "cannot compare an 'any' value with '{s}': an 'any' is a type-erased borrow, so only its view address could be compared — unbox it first (checked 'av as? T' or unchecked '@unbox(T, av)'), or compare '@typeOf(av)' against a type", .{if (bop.op == .eq) "==" else "!="});
             }
             return self.builder.constBool(false);
         }
@@ -6831,7 +6452,7 @@ fn lowerComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, spa
         },
         .bool_number => {
             if (self.diagnostics) |d| {
-                d.addFmt(.err, span, "cannot compare values of type '{s}' and '{s}'; use an explicit cast (`.({s})`)", .{
+                d.addFmt(.err, span, "cannot compare values of type '{s}' and '{s}'; use an explicit cast (`as {s}`)", .{
                     self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty), self.formatTypeName(if (lhs_ty == .bool) rhs_ty else lhs_ty),
                 });
             }

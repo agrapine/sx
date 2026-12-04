@@ -1111,7 +1111,12 @@ pub const Analyzer = struct {
                 if (ptr_ty.isPointer()) return self.pointerType(ptr_ty.pointer_type);
                 return .void_type;
             },
-            .postfix_cast => |pc| return self.resolveTypeNode(pc.type_expr),
+            .cast_expr => |c| {
+                const target = self.resolveTypeNode(c.type_expr);
+                if (!c.is_checked) return target;
+                const name = target.displayName(self.allocator) catch return .void_type;
+                return .{ .optional_type = .{ .child_name = name, .is_raw = typeExprIsRaw(c.type_expr) } };
+            },
             .null_literal => .void_type,
             .array_literal => .void_type,
             .type_expr => |te| .{ .meta_type = .{ .name = te.name } },
@@ -1899,7 +1904,7 @@ pub const Analyzer = struct {
             .deref_expr => |de| {
                 try self.analyzeNode(de.operand);
             },
-            .postfix_cast => |pc| {
+            .cast_expr => |pc| {
                 try self.analyzeNode(pc.operand);
             },
             .namespace_decl => |ns| {
@@ -2367,7 +2372,7 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .deref_expr => |de| {
             if (findNodeAtOffset(de.operand, offset)) |found| return found;
         },
-        .postfix_cast => |pc| {
+        .cast_expr => |pc| {
             if (findNodeAtOffset(pc.operand, offset)) |found| return found;
             if (findNodeAtOffset(pc.type_expr, offset)) |found| return found;
         },

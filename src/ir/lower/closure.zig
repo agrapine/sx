@@ -1573,7 +1573,7 @@ pub fn collectCaptures(self: *Lowering, node: *const Node, param_names: *std.Str
         // The type expression is a type, never a value. Without this arm the
         // operand's names never enter the env and the body reports them
         // unresolved, while the same literal without the cast works.
-        .postfix_cast => |pc| {
+        .cast_expr => |pc| {
             self.collectCaptures(pc.operand, param_names, captures);
         },
         // `f(x = captured)` — the argument value hangs off the named-arg node,

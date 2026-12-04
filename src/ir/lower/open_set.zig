@@ -1350,44 +1350,13 @@ fn anyViewOfSlot(self: *Lowering, set_ty: TypeId, slot: Ref) Ref {
     return self.builder.makeAny(memberTypeId(self, set_ty, slot), data);
 }
 
-/// A set value asked for one of its members: the tag decides. `member` is a member
-/// of `set_ty`, so the question is one compare against that member's constant tag,
-/// and the answer is a COPY of the member read out of the payload. The soft form
-/// answers `null` on the other members; the hard form panics through the same
-/// helper every checked cast panics through, over the view that names the member
-/// actually carried.
-pub fn lowerDowncast(
-    self: *Lowering,
-    set_ty: TypeId,
-    member: TypeId,
-    value: Ref,
-    value_node: *const Node,
-    type_node: *const Node,
-    soft: bool,
-    span: ast.Span,
-) Ref {
-    return lowerNarrowing(self, set_ty, member, value, value_node, type_node, soft, span);
-}
-
-/// Formation from a set slot to one of its declared members: the active tag yields
-/// a payload copy, and another tag takes the assertion panic path — or, `soft`,
-/// answers null.
-pub fn narrowMember(self: *Lowering, set_ty: TypeId, member: TypeId, value: Ref, soft: bool, span: ast.Span) Ref {
-    return lowerNarrowing(self, set_ty, member, value, null, null, soft, span);
-}
-
-fn lowerNarrowing(
-    self: *Lowering,
-    set_ty: TypeId,
-    member: TypeId,
-    value: Ref,
-    value_node: ?*const Node,
-    type_node: ?*const Node,
-    soft: bool,
-    span: ast.Span,
-) Ref {
+/// A set value asked for one of its members (`v as? Member`): the tag decides.
+/// `member` is a member of `set_ty`, so the question is one compare against that
+/// member's constant tag, and the answer is a COPY of the member read out of the
+/// payload, or null on another member.
+pub fn lowerDowncast(self: *Lowering, set_ty: TypeId, member: TypeId, value: Ref, value_node: *const Node) Ref {
     const table = &self.module.types;
-    const result_ty = if (soft) table.optionalOf(member) else member;
+    const result_ty = table.optionalOf(member);
     const slot = slotAddress(self, set_ty, value, value_node);
     const tag_ptr = self.builder.structGepTyped(slot, 0, table.ptrTo(tag_type), set_ty);
     const tag = self.builder.load(tag_ptr, tag_type);
@@ -1401,57 +1370,13 @@ fn lowerNarrowing(
 
     self.builder.switchToBlock(ok_bb);
     const held = self.builder.load(payloadAddress(self, slot, set_ty, member), member);
-    self.builder.br(merge_bb, &.{if (soft) self.builder.optionalWrap(held, result_ty) else held});
+    self.builder.br(merge_bb, &.{self.builder.optionalWrap(held, result_ty)});
 
     self.builder.switchToBlock(fail_bb);
-    if (soft) {
-        self.builder.br(merge_bb, &.{self.builder.constNull(result_ty)});
-    } else {
-        self.builder.br(merge_bb, &.{lowerNarrowingPanic(self, set_ty, member, slot, type_node, span, if (value_node) |n| n.source_file else self.current_source_file)});
-    }
+    self.builder.br(merge_bb, &.{self.builder.constNull(result_ty)});
 
     self.builder.switchToBlock(merge_bb);
     return self.builder.blockParam(merge_bb, 0, result_ty);
-}
-
-fn lowerNarrowingPanic(
-    self: *Lowering,
-    set_ty: TypeId,
-    member: TypeId,
-    slot: Ref,
-    type_node: ?*const Node,
-    span: ast.Span,
-    source_file: ?[]const u8,
-) Ref {
-    const view = anyViewOfSlot(self, set_ty, slot);
-    var buf: [48]u8 = undefined;
-    const nm = std.fmt.bufPrint(&buf, "$setcast_{d}", .{self.block_counter}) catch "$setcast";
-    self.block_counter += 1;
-    const owned = self.alloc.dupe(u8, nm) catch @panic("out of memory");
-    self.scope.?.put(owned, .{ .ref = view, .ty = .any, .is_alloca = false });
-    const recv_id = self.synthNode(.{ .identifier = .{ .name = owned } }, span, source_file);
-    const callee = self.synthNode(.{ .identifier = .{ .name = "@cast" } }, span, source_file);
-
-    if (type_node) |target| {
-        const args = self.alloc.dupe(*Node, &.{ @constCast(target), recv_id }) catch @panic("out of memory");
-        return self.lowerCall(&.{ .callee = callee, .args = args });
-    }
-
-    const type_name = std.fmt.allocPrint(self.alloc, "$setcast_type_{d}", .{self.block_counter}) catch @panic("out of memory");
-    self.block_counter += 1;
-    const target = self.synthNode(.{ .identifier = .{ .name = type_name } }, span, source_file);
-    var bindings = std.StringHashMap(TypeId).init(self.alloc);
-    defer bindings.deinit();
-    if (self.type_bindings) |existing| {
-        var it = existing.iterator();
-        while (it.next()) |entry| bindings.put(entry.key_ptr.*, entry.value_ptr.*) catch @panic("out of memory");
-    }
-    bindings.put(type_name, member) catch @panic("out of memory");
-    const saved = self.type_bindings;
-    self.type_bindings = bindings;
-    defer self.type_bindings = saved;
-    const args = self.alloc.dupe(*Node, &.{ target, recv_id }) catch @panic("out of memory");
-    return self.lowerCall(&.{ .callee = callee, .args = args });
 }
 
 /// Refuse asking a set value for a type that never declared itself into the set —
@@ -1483,7 +1408,7 @@ pub fn refuseSetArm(self: *Lowering, subject_ty: TypeId, arm_ty: TypeId, span: a
 pub fn refuseUntemperedDowncast(self: *Lowering, set_ty: TypeId, member: TypeId, span: ast.Span) bool {
     if (self.diagnostics) |d| {
         const id = d.addFmtId(.err, span, "'{s}' holds one member at a time, so reading a '{s}' out of it can fail, and 'xx' does not say what happens then", .{ self.formatTypeName(set_ty), self.formatTypeName(member) });
-        d.addHelpFmt(id, span, null, "ask with a temperament: '.({s})' panics on another member, '.(?{s})' answers null", .{ self.formatTypeName(member), self.formatTypeName(member) });
+        d.addHelpFmt(id, span, null, "ask for the member: '(v as? {s})?!' stops the program on another member, 'v as? {s}' answers null", .{ self.formatTypeName(member), self.formatTypeName(member) });
         noteInstantiation(self, d, id);
     }
     return true;

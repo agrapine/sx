@@ -571,7 +571,7 @@ pub const Locals = struct {
     /// `of` read at `annotation` when one is written.
     fn annotated(self: *Locals, span: ast.Span, of: ?*Node, annotation: ?*Node) ?*Node {
         const t = annotation orelse return of;
-        return self.node(span, .{ .postfix_cast = .{ .operand = of orelse t, .type_expr = t } });
+        return self.node(span, .{ .cast_expr = .{ .operand = of orelse t, .type_expr = t, .is_checked = false } });
     }
 
     /// Bind what `stmt` declares for the statements after it.

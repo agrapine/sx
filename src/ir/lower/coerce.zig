@@ -74,7 +74,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         .unbox_any => {
             if (self.diagnostics) |d| {
                 const cs = self.builder.current_span;
-                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: 'av.({s})' asserts it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: 'av as? {s}' asks it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
             }
             return self.builder.constUndef(dst_ty);
         },
@@ -138,7 +138,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
                 if (dinfo == .pointer and self.getProtocolInfo(dinfo.pointer.pointee) != null) {
                     if (self.diagnostics) |d| {
                         const cs = self.builder.current_span;
-                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type (e.g. `p.(*YourConcrete)` or `p.(*void)`); to point at the handle itself, take its address with prefix `*`", .{});
+                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type (e.g. `p as? *YourConcrete` or `p as *void`); to point at the handle itself, take its address with prefix `*`", .{});
                     }
                     return self.poison(dst_ty);
                 }
@@ -186,7 +186,7 @@ fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
     if (self.diagnostics) |d| {
         const cs = self.builder.current_span;
         const target = if (!dst_ty.isBuiltin() and self.module.types.get(dst_ty) == .optional) self.module.types.get(dst_ty).optional.child else dst_ty;
-        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface handle re-erases through the assertion 'p.({s})', not 'xx'", .{self.formatTypeName(target)});
+        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface handle re-erases through the query 'p as? {s}', not 'xx'", .{self.formatTypeName(target)});
     }
     return self.builder.constUndef(dst_ty);
 }
@@ -786,7 +786,7 @@ pub fn arrayToSliceView(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeI
 /// and takes the table's vtable-or-null. `on_absent` is what a null row means
 /// here — the unconsumed form panics, the soft form answers the null handle,
 /// whose ctx is the `?Q` absent sentinel.
-fn reeraseHandle(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId, on_absent: enum { panic, absent }) Ref {
+pub fn reeraseHandle(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId, on_absent: enum { panic, absent }) Ref {
     const void_ptr = self.module.types.ptrTo(.void);
     const ctx = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr);
     const tid = self.protocolTypeIdWord(operand);
@@ -1450,7 +1450,7 @@ fn terminatedStruct(self: *Lowering, ty: TypeId, info: types.TypeInfo.StructInfo
 /// global-initializer path.
 pub fn diagNonIntegralNarrow(self: *Lowering, span: ast.Span, value: f64, dst_ty: TypeId) void {
     if (self.diagnostics) |d|
-        d.addFmt(.err, span, "cannot implicitly narrow non-integral float '{d}' to '{s}'; use an explicit cast (`.({s})`)", .{ value, self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+        d.addFmt(.err, span, "cannot implicitly narrow non-integral float '{d}' to '{s}'; use an explicit cast (`as {s}`)", .{ value, self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
 }
 
 /// The integer word an implicit compile-time float `value` folds to at the
@@ -1894,7 +1894,7 @@ fn refuseImplicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: Type
 
 fn diagImplicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, span: ast.Span) void {
     const d = self.diagnostics orelse return;
-    d.addFmt(.err, span, "cannot implicitly convert '{s}' to '{s}'; use an explicit cast (`.({s})`)", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+    d.addFmt(.err, span, "cannot implicitly convert '{s}' to '{s}'; use an explicit cast (`as {s}`)", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
     self.assignability_error_count += 1;
 }
 
@@ -2008,7 +2008,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             if (mode == .implicit) {
                 if (self.diagnostics) |d| {
                     const cs = self.builder.current_span;
-                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or assert the boxed type with `.({s})`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? {s}`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
                 }
                 // Diagnosed — `hasErrors()` aborts the build before run time; the
                 // emitted op is never executed.

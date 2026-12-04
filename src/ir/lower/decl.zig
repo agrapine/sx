@@ -2512,7 +2512,7 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
         if (cd.type_annotation != null) continue;
         self.setDeclarationContext(decl);
         switch (cd.value.data) {
-            .struct_literal, .postfix_cast => {},
+            .struct_literal, .cast_expr => {},
             // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
             .field_access => |fa| {
                 if (self.inferExprType(fa.object) != .type_value) continue;
@@ -2822,7 +2822,7 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
 pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void {
     const ta = cd.type_annotation orelse return;
     switch (cd.value.data) {
-        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .postfix_cast, .identifier, .field_access, .index_expr => {},
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => {},
         .call => if (Lowering.layoutQuery(cd.value) == null) return,
         else => return,
     }
@@ -3379,7 +3379,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
             self.constQualifiedVariant(v, ty, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
         else
             self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .call, .postfix_cast => self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
+        .call, .cast_expr => self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         // Any other initializer shape (an arithmetic expression, …) is not a
         // static constant the compiler can evaluate here. Diagnose loudly rather than emit a null payload that
         // silently zero-initializes the global.
@@ -4260,7 +4260,7 @@ fn valueAuthor(self: *Lowering, author: resolver_mod.RawAuthor) bool {
     return switch (terminal.raw) {
         .var_decl => true,
         .const_decl => |cd| switch (cd.value.data) {
-            .int_literal, .float_literal, .string_literal, .bool_literal, .char_literal, .array_literal, .struct_literal, .tuple_literal, .binary_op, .unary_op, .postfix_cast => true,
+            .int_literal, .float_literal, .string_literal, .bool_literal, .char_literal, .array_literal, .struct_literal, .tuple_literal, .binary_op, .unary_op, .cast_expr => true,
             else => false,
         },
         else => false,
@@ -5849,9 +5849,9 @@ pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeI
 /// float, and the folded integer must fit. Null when the type is not numeric
 /// or the initializer does not fold.
 pub fn numericConstValue(self: *Lowering, ci: ModuleConstInfo, ctx: lower.SourceConstCtx) ?inst_mod.ConstantValue {
-    if (ci.value.data == .postfix_cast) {
+    if (ci.value.data == .cast_expr) {
         if (!self.isIntEx(ci.ty) and !isFloat(ci.ty)) return null;
-        return self.constCastValue(&ci.value.data.postfix_cast, ci.ty, ci.value.span, ctx.frame);
+        return self.constCastValue(&ci.value.data.cast_expr, ci.ty, ci.value.span, ctx.frame);
     }
     if (self.isIntEx(ci.ty)) {
         if (program_index_mod.isFloatValuedExpr(ci.value, ctx)) {
