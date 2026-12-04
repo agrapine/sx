@@ -806,9 +806,13 @@ pub const UnknownTypeChecker = struct {
         type_vals: *std.ArrayList([]const u8),
     ) void {
         switch (node.data) {
-            .block => |b| for (b.stmts) |s| {
-                self.walkBodyTypes(s, declared, in_scope, type_vals);
-                if (self.lowering) |l| if (static_branch.staticallyDiverges(s, l.cpuArch())) break;
+            .block => |b| {
+                const save_l = self.local_values.items.len;
+                defer self.local_values.shrinkRetainingCapacity(save_l);
+                for (b.stmts) |s| {
+                    self.walkBodyTypes(s, declared, in_scope, type_vals);
+                    if (self.lowering) |l| if (static_branch.staticallyDiverges(s, l.cpuArch())) break;
+                }
             },
             .if_expr => |ie| {
                 self.walkBodyTypes(ie.condition, declared, in_scope, type_vals);
