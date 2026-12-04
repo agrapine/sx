@@ -355,6 +355,9 @@ private VEC_MIN :: 4096;
 private PoolBuf :: struct {
     next: ?*PoolBuf = null;
 }
+// The slots of the table of direct descriptors of a worker, which the
+// servers on its ring share, or the most under the descriptor limit.
+private DIRECT_SLOTS :u32: 65536;
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
 private ACCEPT_RETRY_MS :: 50;
@@ -450,6 +453,10 @@ private onConnSentZc :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connSentZc(op.done as i64, res, flags);
 }
 
+private onConnInstall :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).connInstalled(op.done as i64, res);
+}
+
 private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).listenReady(res, flags);
 }
@@ -510,6 +517,9 @@ private ConnExt :: struct {
     // The two slices and the message of a send of `vecBody`.
     vecIov: [2]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
+    // The stream piece of a ring send that was in flight at the close of
+    // the connection: `settleDrain` frees it.
+    heldOut: [*]u8 = null;
 }
 
 // The state bits of a slot (`Conn.bits`).
@@ -640,6 +650,10 @@ private ConnBits :: enum flags u64 {
     zcOff;
     // The response body goes from its own memory (`ConnExt.vecBody`).
     vecOut;
+    // `fd` is a direct descriptor of the ring of the worker (see
+    // `WorkerServer.direct`): only ring operations name it, and the socket
+    // blocks.
+    direct;
 }
 
 private Conn :: struct {
@@ -2398,6 +2412,10 @@ WorkerServer :: struct {
     ringAlloc: ?Allocator = null;
     // The kernel refused a SEND_ZC of the shard: each ring send copies.
     zcRefused: bool = false;
+    // On io_uring with no TLS, where the listener of the shard hands no
+    // connection to another shard, the accept makes each connection a
+    // direct descriptor (`ConnBits.direct`).
+    direct: bool = false;
     gap1: [park.LINE]u8 = ---;
 
     // The current Date header value for a response serialized on the loop
@@ -2441,7 +2459,7 @@ WorkerServer :: struct {
                 if self.srv.cfg.tls == null {
                     if br := evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) {
                         c.rop.handler = onConnRecv;
-                        if !evm.evented.recvMulti(core, c.fd, br, *c.rop) { raise .Register; }
+                        if !evm.evented.recvMulti(core, c.fd, br, *c.rop, c.has(.direct)) { raise .Register; }
                         c.on(.recvRing);
                         c.on(.recvLive);
                         c.on(.watching);
@@ -2639,6 +2657,10 @@ WorkerServer :: struct {
                 c.off(.recvLive);
                 if !c.has(.watching) {
                     c.off(.rdLive);
+                    if c.has(.direct) and (c.has(.h2Wait) or c.has(.takeWait)) {
+                        self.installFd(slot);
+                        return;
+                    }
                     if c.has(.h2Wait) {
                         c.off(.h2Wait);
                         self.openH2(slot);
@@ -2700,7 +2722,7 @@ WorkerServer :: struct {
             c: *Conn = self.slotAt(slot);
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
-            if !evm.evented.recvMulti(core, c.fd, br, *c.rop) {
+            if !evm.evented.recvMulti(core, c.fd, br, *c.rop, c.has(.direct)) {
                 self.emit(EventKind.READ_FAULT, slot, 0);
                 self.connClose(slot);
                 self.redriveAll();
@@ -2798,7 +2820,7 @@ WorkerServer :: struct {
         c.wop.handler = onConnSent;
         inline if @host.os == .linux {
             data := string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
-            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop) {
+            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
                 return;
@@ -2833,13 +2855,13 @@ WorkerServer :: struct {
                 zc := x.vecBody.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff);
                 if zc {
                     c.wop.handler = onConnSentZc;
-                    if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, true) {
+                    if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, true, c.has(.direct)) {
                         self.zcRefused = true;
                         c.wop.handler = onConnSentLarge;
                         zc = false;
                     }
                 }
-                if !zc and !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false) {
+                if !zc and !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false, c.has(.direct)) {
                     self.emit(EventKind.WRITE_FAULT, slot, 0);
                     self.connClose(slot);
                     return;
@@ -2852,7 +2874,7 @@ WorkerServer :: struct {
             data := if c.has(.vecOut) then c.ext?!.vecBody else string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
             if data.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff) {
                 c.wop.handler = onConnSentZc;
-                if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop) {
+                if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                     c.on(.zcSend);
                     c.off(.writeArmed);
                     c.on(.writeInFlight);
@@ -2861,7 +2883,7 @@ WorkerServer :: struct {
                 self.zcRefused = true;
                 c.wop.handler = onConnSentLarge;
             }
-            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop) {
+            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
                 return;
@@ -3036,14 +3058,87 @@ WorkerServer :: struct {
         self.slotAt(slot).on(.writeArmed);
     }
 
+    // Closes the descriptor of `conn`.
+    closeFd :: (self: *WorkerServer, conn: *Conn) {
+        if conn.has(.direct) {
+            inline if @host.os == .linux { _ = evm.evented.closeDirect(self.core?!, conn.fd); }
+            conn.off(.direct);
+        } else {
+            c.close(conn.fd);
+        }
+        conn.fd = -1;
+    }
+
+    // Closes the accepted connection `fd` that no slot took.
+    closeAccepted :: (self: *WorkerServer, fd: i32) {
+        if self.direct {
+            inline if @host.os == .linux { _ = evm.evented.closeDirect(self.core?!, fd); }
+            return;
+        }
+        c.close(fd);
+    }
+
+    // A connection of `slot` that goes to HTTP/2 (`h2Wait`) or to an
+    // `Upgrade.take` (`takeWait`) leaves the ring: a descriptor of the
+    // process takes the place of its direct descriptor first
+    // (`connInstalled`).
+    installFd :: (self: *WorkerServer, slot: i64) {
+        inline if @host.os == .linux {
+            c: *Conn = self.slotAt(slot);
+            c.rop.waiter = self;
+            c.rop.done = slot as u32;
+            c.rop.handler = onConnInstall;
+            if !evm.evented.installDirect(self.core?!, c.fd, *c.rop) {
+                c.off(.h2Wait);
+                c.off(.takeWait);
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
+            c.on(.rdLive);
+        }
+    }
+
+    // The completion of `installFd` for `slot`: the descriptor `res`, or a
+    // negated errno.
+    connInstalled :: (self: *WorkerServer, slot: i64, res: i32) {
+        conn: *Conn = self.slotAt(slot);
+        conn.off(.rdLive);
+        if !conn.has(.h2Wait) and !conn.has(.takeWait) {
+            if res >= 0 { c.close(res); }
+            self.settleDrain(slot);
+            return;
+        }
+        if res < 0 {
+            conn.off(.h2Wait);
+            conn.off(.takeWait);
+            self.emit(EventKind.READ_FAULT, slot, 0);
+            self.connClose(slot);
+            return;
+        }
+        self.closeFd(conn);
+        conn.fd = res;
+        _ = socket.setNonblocking(res);
+        if conn.has(.h2Wait) {
+            conn.off(.h2Wait);
+            self.openH2(slot);
+            return;
+        }
+        conn.off(.takeWait);
+        self.handOver(slot);
+    }
+
     // A closed slot whose ops gave their last events goes back to the free
     // list.
     settleDrain :: (self: *WorkerServer, slot: i64) {
         conn: *Conn = self.slotAt(slot);
         if !conn.has(.draining) or conn.has(.rdLive) or conn.has(.writeInFlight) { return; }
-        if conn.fd >= 0 {
-            c.close(conn.fd);
-            conn.fd = -1;
+        if conn.fd >= 0 { self.closeFd(conn); }
+        if x := conn.ext {
+            if x.heldOut != null {
+                self.srv.ownAlloc.deallocBytes(x.heldOut);
+                x.heldOut = null;
+            }
         }
         self.closedWbuf(conn);
         if conn.has(.vecOut) { self.vecEnd(conn); }
@@ -3256,10 +3351,7 @@ WorkerServer :: struct {
             self.readDrop(slot);
             // A watch whose last event follows holds the file on io_uring:
             // the descriptor closes at that event.
-            if !conn.has(.rdLive) and !conn.has(.writeInFlight) {
-                c.close(conn.fd);
-                conn.fd = -1;
-            }
+            if !conn.has(.rdLive) and !conn.has(.writeInFlight) { self.closeFd(conn); }
             // A slot that is already CONN_FREE (close()'s teardown, or a
             // draining slot) is not counted again.
             countAdd(*self.stClosed, 1);
@@ -3268,7 +3360,12 @@ WorkerServer :: struct {
         if conn.outBuf != null {
             // only per-response allocations are freed here — an
             // outBuf aliasing the persistent wbuf is retained for reuse.
-            if conn.has(.outOwned) { self.srv.ownAlloc.deallocBytes(conn.outBuf); }
+            // A ring send in flight holds a stream piece until
+            // `settleDrain`.
+            if conn.has(.outOwned) {
+                if conn.has(.writeInFlight) { conn.ext?!.heldOut = conn.outBuf; }
+                else { self.srv.ownAlloc.deallocBytes(conn.outBuf); }
+            }
             conn.outBuf = null;
         }
         conn.on(.outOwned);
@@ -3394,6 +3491,11 @@ WorkerServer :: struct {
                 c.on(.h2Wait);
                 return;
             }
+        }
+        if c.has(.direct) {
+            c.on(.h2Wait);
+            self.installFd(slot);
+            return;
         }
         self.openH2(slot);
     }
@@ -3706,7 +3808,11 @@ WorkerServer :: struct {
         }
         inline if @host.os == .linux {
             self.lop.handler = onListenAccept;
-            self.lopMulti = evm.evented.acceptMulti(core, self.lfd, *self.lop);
+            self.direct = self.srv.cfg.tls == null and self.srv.handN <= 1
+                and evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) != null
+                and evm.evented.workerDirect(core, DIRECT_SLOTS)
+                and evm.evented.acceptMultiDirect(core, self.lfd, *self.lop);
+            self.lopMulti = self.direct or evm.evented.acceptMulti(core, self.lfd, *self.lop);
         }
         if !self.lopMulti {
             self.lop.handler = onListenReady;
@@ -3930,7 +4036,7 @@ WorkerServer :: struct {
         inline if @host.os == .linux {
             more := evm.evented.ringMore(flags);
             if !self.lopWatching {
-                if res >= 0 { c.close(res); }
+                if res >= 0 { self.closeAccepted(res); }
                 if !more {
                     self.lopLive = false;
                     if fd := self.lfdClose {
@@ -3978,7 +4084,8 @@ WorkerServer :: struct {
     // Arms the multishot accept of the listener again, or stops the server.
     acceptArm :: (self: *WorkerServer) {
         inline if @host.os == .linux {
-            if evm.evented.acceptMulti(self.core?!, self.lfd, *self.lop) { return; }
+            armed := if self.direct then evm.evented.acceptMultiDirect(self.core?!, self.lfd, *self.lop) else evm.evented.acceptMulti(self.core?!, self.lfd, *self.lop);
+            if armed { return; }
             self.lopWatching = false;
             self.emit(EventKind.LISTEN_ERROR, -1, 0);
             self.srv.stop();
@@ -3990,7 +4097,7 @@ WorkerServer :: struct {
     // this shard serves it. After `stop`, it closes `fd`.
     placeConn :: (self: *WorkerServer, fd: i32) {
         if self.stopBegun or self.srv.stopping.load(.acquire) {
-            c.close(fd);
+            self.closeAccepted(fd);
             return;
         }
         n := self.srv.handN;
@@ -4049,12 +4156,13 @@ WorkerServer :: struct {
     // Gives the accepted connection `fd` a slot and starts its first read.
     takeConn :: (self: *WorkerServer, fd: i32) {
         slot := self.freeSlot() ?? {                 // at maxConn or with no memory: shed
-            c.close(fd);
+            self.closeAccepted(fd);
             self.emit(EventKind.ACCEPT_FAULT, -1, 0);
             return;
         };
         c: *Conn = self.slotAt(slot);
         c.fd = fd;
+        c.put(.direct, self.direct);
         c.state = CONN_READING;
         c.readLen = 0;
         c.served = 0;
@@ -4849,6 +4957,17 @@ WorkerServer :: struct {
         if c.has(.contSent) { return true; }
         c.on(.contSent);
         msg := "HTTP/1.1 100 Continue\r\n\r\n";
+        // On a direct descriptor the interim goes as a ring send of its
+        // own where no send is in flight: a send queued behind another can
+        // pass it, and the interim is left out then.
+        if c.has(.direct) {
+            inline if @host.os == .linux {
+                if !c.has(.writeInFlight) and evm.evented.sendDirectQuiet(self.core?!, c.fd, msg) {
+                    countAdd(*self.stBytesOut, msg.len);
+                }
+            }
+            return true;
+        }
         mp : [*]u8 = msg.ptr;
         off : i64 = 0;
         while off < msg.len {
@@ -5600,9 +5719,11 @@ WorkerServer :: struct {
     // response of the handler goes after them. A TLS write that wants a
     // read goes on after the handler. A write fault closes the slot: the
     // handler finds a new generation when it returns.
+    // On a direct descriptor the responses wait for the response of the
+    // handler: a ring send would hold `wbuf` while that response joins it.
     drainWaiting :: (self: *WorkerServer, slot: i64) {
         c: *Conn = self.slotAt(slot);
-        if c.has(.outOwned) { return; }
+        if c.has(.outOwned) or c.has(.direct) { return; }
         while c.outSent < c.outLen {
             nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
             if we == .WouldBlock {
@@ -5934,7 +6055,12 @@ WorkerServer :: struct {
         }
         while true {
             // A write watch in flight holds `wop`: the write goes
-            // through it.
+            // through it. A direct descriptor takes only ring sends: the
+            // completion of the send in flight goes on.
+            if c.has(.direct) and (c.outSent < c.outLen or c.has(.vecOut)) {
+                if !c.has(.writeInFlight) { self.sendRing(slot, c); }
+                return;
+            }
             if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
                 self.sendRing(slot, c);
                 return;
@@ -6111,6 +6237,13 @@ WorkerServer :: struct {
                 return;
             }
         }
+        if conn.has(.direct) {
+            conn.state = CONN_WRITING;
+            conn.on(.takeWait);
+            self.wheelUnlink(slot);
+            self.installFd(slot);
+            return;
+        }
         // The slot is free before `take`, which can park: the bytes past the
         // request go with a copy.
         pending : []u8 = .[];
@@ -6169,7 +6302,11 @@ WorkerServer :: struct {
         // against the CONN_LINGER arm (which ignores writable) until the
         // linger deadline.
         self.tlsWantDrop(slot);
-        context.io.netShutdown(c.fd, .send) catch {};
+        if c.has(.direct) {
+            inline if @host.os == .linux { _ = evm.evented.shutdownDirect(self.core?!, c.fd); }
+        } else {
+            context.io.netShutdown(c.fd, .send) catch {};
+        }
         are := false;
         self.readOn(slot) catch { are = true; };
         if are {

@@ -137,6 +137,14 @@ once each returned.
   buffer of the pool, and the ring buffer goes back to the kernel. A handler
   that parks keeps the ring buffer's memory until it returns: a spare buffer
   of the shard takes its place in the ring, so the ring keeps all its buffers.
+- On io_uring with no TLS, where each shard has its own listener, the accept
+  makes each connection a direct descriptor: a slot of the file table of the
+  worker's ring, which the file table of the process does not hold. The
+  receives, the sends, the shutdown of an error close and the close name the
+  slot. A connection that goes to HTTP/2 or to an `Upgrade.take` gets a
+  descriptor of the process first (FIXED_FD_INSTALL). The servers on one
+  worker share its table, of up to 65536 slots under the descriptor limit of
+  the process, and an accept that finds it full waits as at that limit.
 - On io_uring, a send of 8 KiB or more goes as a zero-copy send (SEND_ZC or
   SENDMSG_ZC): the connection keeps the bytes until the kernel gives them
   back. A connection whose zero-copy send the kernel copied (a send to a local
