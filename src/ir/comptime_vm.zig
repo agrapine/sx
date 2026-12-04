@@ -2622,6 +2622,13 @@ pub const Vm = struct {
         return std.math.cast(usize, word) orelse self.failMsg("comptime byte-memory intrinsic: the length is too large");
     }
 
+    /// `addr`, when the `len` bytes at it end inside the address space.
+    fn memBuiltinRange(self: *Vm, addr: Addr, len: usize) Error!Addr {
+        _ = std.math.add(Addr, addr, len) catch
+            return self.failMsg("comptime byte-memory intrinsic: the bytes run past the end of the address space");
+        return addr;
+    }
+
     /// Read call arg `i` as a non-negative byte count (libc size/length arg).
     fn argLen(self: *Vm, args: []const Ref, frame: *Frame, i: usize) Error!usize {
         const w: i64 = @bitCast(frame.get(args[i].index()));
@@ -3382,13 +3389,13 @@ pub const Vm = struct {
             .mem_copy, .mem_move, .mem_set, .mem_cmp => {
                 const n = try self.memBuiltinLength(bi.args[2], frame, ref_types);
                 if (n == 0) return @as(Reg, 0);
-                const a = frame.get(bi.args[0].index());
+                const a = try self.memBuiltinRange(frame.get(bi.args[0].index()), n);
                 if (bi.builtin == .mem_set) {
                     try self.touch(a, n, .write);
                     @memset(try self.machine.bytes(a, n), @truncate(frame.get(bi.args[1].index())));
                     return @as(Reg, 0);
                 }
-                const b = frame.get(bi.args[1].index());
+                const b = try self.memBuiltinRange(frame.get(bi.args[1].index()), n);
                 if (bi.builtin == .mem_cmp) {
                     try self.touch(a, n, .read);
                     try self.touch(b, n, .read);
