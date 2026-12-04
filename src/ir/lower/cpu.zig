@@ -78,14 +78,14 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
         return;
     }
     const tc = self.target_config orelse return;
-    if (fd.abi == .c) if (tc.baselineVectorBytes()) |limit| {
+    if (fd.abi == .c or fd.abi == .win64) if (tc.baselineVectorBytes()) |limit| {
         const ret_wide = holdsVectorWiderThan(self, self.resolveReturnType(fd), limit);
         var param_wide = false;
         for (fd.params) |*p| {
             if (holdsVectorWiderThan(self, self.resolveParamType(p), limit)) param_wide = true;
         }
         if (ret_wide or param_wide)
-            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an '@abi(.c)' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{limit});
+            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an '@abi(.{s})' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{ @tagName(fd.abi), limit });
     };
     if (tc.isWasm()) for (set.features) |index| {
         const f = cpu_features.features[index];

@@ -1764,10 +1764,11 @@ pub const Ops = struct {
             self.e.mapRef(self.e.undefOf(instruction.ty));
             return;
         };
-        const callee_needs_c_abi = callee_func.is_extern or callee_func.call_conv == .c;
+        const callee_abi = self.e.cAbiOf(callee_func.call_conv, callee_func.is_extern);
+        const callee_needs_c_abi = callee_abi != null;
         const callee_raw_ret = self.e.toLLVMType(callee_func.ret);
         const callee_uses_sret = !std.mem.eql(u8, self.e.ir_mod.types.getString(callee_func.name), "main") and
-            self.e.returnsThroughSret(callee_func.ret, callee_needs_c_abi, callee_func.is_extern);
+            self.e.returnsThroughSret(callee_func.ret, callee_abi, callee_func.is_extern);
 
         // An argument of a `void` param passes nothing. `param_tys[j]` is the
         // IR type of the param passed argument j fills, null past the params.
@@ -1815,9 +1816,9 @@ pub const Ops = struct {
                 // The sret slot is already a properly-typed pointer; skip coercion.
                 if (callee_uses_sret and j == 0) continue;
                 // Materialize byval args before coercion so we pass a ptr instead of the struct value.
-                if (callee_needs_c_abi) if (param_tys[j - sret_off]) |ir_ty| {
+                if (callee_abi) |abi| if (param_tys[j - sret_off]) |ir_ty| {
                     const raw_struct = self.e.toLLVMType(ir_ty);
-                    const cross = self.e.abiLowering().classifyParam(ir_ty, raw_struct, callee_func.is_extern, &reg_budget);
+                    const cross = abi.classifyParam(ir_ty, raw_struct, callee_func.is_extern, &reg_budget);
                     if (cross == .indirect) {
                         args[j] = self.e.materializeByvalArg(args[j], ir_ty);
                         byval_types[j] = raw_struct;
@@ -1836,7 +1837,8 @@ pub const Ops = struct {
         const call_is_void_like = instruction.ty == .void or instruction.ty == .noreturn;
         const call_label: [*:0]const u8 = if (call_is_void_like or callee_uses_sret) "" else "call";
         var result = c.LLVMBuildCall2(self.e.builder, fn_ty, callee, args.ptr, arg_count, call_label);
-        if (callee_needs_c_abi and self.e.abiLowering().usesLlvmByvalAttr()) {
+        if (callee_func.call_conv.isC()) c.LLVMSetInstructionCallConv(result, LLVMEmitter.llvmCallConv(callee_func.call_conv));
+        if (callee_abi != null and callee_abi.?.usesLlvmByvalAttr()) {
             for (byval_types, 0..) |maybe_raw, j| {
                 const raw_ty = maybe_raw orelse continue;
                 self.e.markByvalCallArg(result, @intCast(j + 1), raw_ty);
@@ -1872,17 +1874,19 @@ pub const Ops = struct {
             break :blk null;
         } else null;
 
-        // Read the fn-pointer type's calling convention. A `.c` fn pointer's
-        // call site must mirror declareFunction's C-ABI signature for an
-        // sx-defined @abi(.c) callee: coerced params, coerced
-        // small-struct return, sret for >16 B non-HFA returns.
-        const fp_is_c_abi: bool = if (callee_ir_ty) |cty| blk: {
+        // Read the fn-pointer type's calling convention. A C-convention fn
+        // pointer's call site must mirror declareFunction's C-ABI signature
+        // for an sx-defined callee of that convention: coerced params, coerced
+        // small-struct return, sret for an indirect return.
+        const fp_cc: ir_types.TypeInfo.CallConv = if (callee_ir_ty) |cty| blk: {
             if (!cty.isBuiltin()) {
                 const ci = self.e.ir_mod.types.get(cty);
-                if (ci == .function and ci.function.call_conv == .c) break :blk true;
+                if (ci == .function) break :blk ci.function.call_conv;
             }
-            break :blk false;
-        } else false;
+            break :blk .default;
+        } else .default;
+        const fp_is_c_abi = fp_cc.isC();
+        const fp_abi = self.e.abiLoweringFor(fp_cc);
 
         // A C-variadic fn-pointer type's call site is built variadic over its
         // FIXED prefix, so the tail arguments land in the ABI's variadic slots
@@ -1903,7 +1907,7 @@ pub const Ops = struct {
             if (cty.isBuiltin()) break :blk 0;
             const ci = self.e.ir_mod.types.get(cty);
             switch (ci) {
-                .function => |f| break :blk if (f.call_conv == .c) @as(usize, 0) else 1,
+                .function => |f| break :blk if (f.call_conv.isC()) @as(usize, 0) else 1,
                 else => break :blk 0,
             }
         } else 0;
@@ -1923,8 +1927,8 @@ pub const Ops = struct {
 
         // Mirror the callee declaration's hidden out-pointer at arg 0.
         const ret_ir = ir_ret orelse instruction.ty;
-        const uses_sret = (fp_is_c_abi and ir_ret != null and self.e.needsByval(ir_ret.?, raw_ret_ty, false)) or
-            (!fp_is_c_abi and self.e.returnsThroughSret(ret_ir, false, false));
+        const uses_sret = (fp_is_c_abi and ir_ret != null and fp_abi.needsByval(ir_ret.?, raw_ret_ty, false)) or
+            (!fp_is_c_abi and self.e.returnsThroughSret(ret_ir, null, false));
         const sret_off: usize = if (uses_sret) 1 else 0;
 
         // An argument of a `void` param passes nothing. `passed_at[j]` is the
@@ -1956,7 +1960,7 @@ pub const Ops = struct {
         const ret_ty = if (uses_sret)
             self.e.cached_void
         else if (fp_is_c_abi and ir_ret != null)
-            self.e.abiCoerceParamTypeEx(ir_ret.?, raw_ret_ty, false)
+            fp_abi.abiCoerceParamTypeEx(ir_ret.?, raw_ret_ty, false)
         else
             raw_ret_ty;
 
@@ -1981,7 +1985,7 @@ pub const Ops = struct {
                 if (fp_idx < fp.len) {
                     const raw_struct = self.e.toLLVMType(fp[fp_idx]);
                     if (fp_is_c_abi) {
-                        const cross = self.e.abiLowering().classifyParam(fp[fp_idx], raw_struct, false, &reg_budget);
+                        const cross = fp_abi.classifyParam(fp[fp_idx], raw_struct, false, &reg_budget);
                         if (cross == .indirect) {
                             args[j] = self.e.materializeByvalArg(args[j], fp[fp_idx]);
                             param_tys[j] = self.e.cached_ptr;
@@ -2016,7 +2020,8 @@ pub const Ops = struct {
         const fn_ty = c.LLVMFunctionType(ret_ty, param_tys.ptr, named_count, if (fp_is_c_variadic) 1 else 0);
         const icall_void_like = instruction.ty == .void or instruction.ty == .noreturn;
         var result = c.LLVMBuildCall2(self.e.builder, fn_ty, callee, args.ptr, arg_count, if (icall_void_like or uses_sret) "" else "icall");
-        if (fp_is_c_abi and self.e.abiLowering().usesLlvmByvalAttr()) {
+        if (fp_is_c_abi) c.LLVMSetInstructionCallConv(result, LLVMEmitter.llvmCallConv(fp_cc));
+        if (fp_is_c_abi and fp_abi.usesLlvmByvalAttr()) {
             for (byval_types, 0..) |maybe_raw, j| {
                 const raw_ty = maybe_raw orelse continue;
                 self.e.markByvalCallArg(result, @intCast(j + 1), raw_ty);
@@ -2669,7 +2674,7 @@ pub const Ops = struct {
             passed_at[user_args_count] = i;
             user_args_count += 1;
         }
-        const uses_sret = self.e.returnsThroughSret(instruction.ty, false, false);
+        const uses_sret = self.e.returnsThroughSret(instruction.ty, null, false);
         const ctx_slots: usize = (if (has_ctx) @as(usize, 1) else 0) + (if (uses_sret) @as(usize, 1) else 0);
         const total_args = ctx_slots + 1 + user_args_count; // [sret?] + [ctx?] + env + user_args
 
@@ -3470,8 +3475,8 @@ pub const Ops = struct {
         // the struct, but the LLVM signature is void with a
         // prepended ptr sret param. Write the value through
         // the sret slot and emit ret void.
-        const needs_c_abi = func.is_extern or func.call_conv == .c;
-        if (!self.e.current_func_is_main and self.e.returnsThroughSret(func.ret, needs_c_abi, func.is_extern)) {
+        const c_abi = self.e.cAbiOf(func.call_conv, func.is_extern);
+        if (!self.e.current_func_is_main and self.e.returnsThroughSret(func.ret, c_abi, func.is_extern)) {
             const llvm_func2 = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(self.e.builder));
             const sret_ptr = c.LLVMGetParam(llvm_func2, 0);
             if (self.e.isMemoryResident(func.ret)) {

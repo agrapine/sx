@@ -486,10 +486,11 @@ pub fn validateMainSignature(self: *Lowering) void {
 }
 
 /// A failable `main` reports an escaping error through the trace runtime,
-/// except on a bare-metal target (`.none`, `.sox`), which has no such runtime.
+/// except on a freestanding target (`.none`, `.sox`, `.uefi`), which has no
+/// such runtime.
 fn reportsUnhandledError(self: *Lowering) bool {
     const tc = self.target_config orelse return true;
-    return !tc.isNone() and !tc.isSox();
+    return !tc.isFreestanding();
 }
 
 /// The JVM calls `JNI_OnLoad(JavaVM*, void*) -> jint`, and the class binding
@@ -565,6 +566,8 @@ pub fn injectComptimeConstants(self: *Lowering) void {
         "sox"
     else if (tc.isNone())
         "none"
+    else if (tc.isUefi())
+        "uefi"
     else
         "unknown";
 
@@ -854,7 +857,7 @@ pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
 /// own `current_ctx_ref`.
 pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     if (!self.implicit_ctx_enabled) return false;
-    if (fd.abi == .c) return false;
+    if (fd.abi == .c or fd.abi == .win64) return false;
     // An `@abi(.naked)` function has no frame and no synthetic params — its body
     // is a single asm block reading args from ABI registers. No implicit
     // `__sx_ctx` (it would occupy a register slot the asm doesn't expect).
@@ -882,7 +885,7 @@ pub fn fnPtrTypeWantsCtx(self: *const Lowering, ty: TypeId) bool {
     if (ty.isBuiltin()) return false;
     const ti = self.module.types.get(ty);
     if (ti != .function) return false;
-    return ti.function.call_conv != .c;
+    return !ti.function.call_conv.isC();
 }
 
 pub fn putTypeAlias(self: *Lowering, id: imports.DeclId, name: []const u8, tid: TypeId) void {
@@ -5433,6 +5436,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
     if (fd.llvm_intrinsic != null) return lower_cpu.declareLlvmIntrinsic(self, fd, name);
     lower_cpu.validateCpuEnable(self, fd, name);
+    if (fd.abi == .win64) self.refuseWin64OffX86_64(if (fd.name_span.end > 0) fd.name_span else fd.body.span);
     if (fd.extern_export == .extern_) {
         const symbol = fd.extern_name orelse name;
         if (std.mem.startsWith(u8, symbol, "llvm.")) {
@@ -5522,7 +5526,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     // fn-ptr coercion type-safe: anything typed by name as `(args) -> ret` of an
     // `@extern` decl can be assigned to / passed as a `@abi(.c)` fn-pointer
     // without a call-convention mismatch.
-    const cc: Function.CallingConvention = if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
+    const cc: Function.CallingConvention = if (fd.abi == .win64) .win64 else if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
 
     // Symbol-name override: `@extern(… "csym")` / `@export("csym")` (fd.extern_name).
     // Declare under the C name and map the sx name → C name so call sites resolve
@@ -5875,7 +5879,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     func.ret = ret_ty;
     // `@export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) .external else .internal;
-    if (ast.takesCConvention(fd)) func.call_conv = .c;
+    if (ast.takesCConvention(fd)) func.call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
@@ -6064,7 +6068,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
 
     // Set calling convention. `@export` defines promote to C ABI (gap ii).
     if (ast.takesCConvention(fd)) {
-        self.builder.currentFunc().call_conv = .c;
+        self.builder.currentFunc().call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     }
 
     // Create entry block

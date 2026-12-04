@@ -352,6 +352,7 @@ pub const Type = union(enum) {
                 switch (info.abi) {
                     .default => {},
                     .c => try buf.appendSlice(allocator, " @abi(.c)"),
+                    .win64 => try buf.appendSlice(allocator, " @abi(.win64)"),
                     .naked => try buf.appendSlice(allocator, " @abi(.naked)"),
                 }
                 return try buf.toOwnedSlice(allocator);

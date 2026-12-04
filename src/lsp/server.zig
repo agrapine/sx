@@ -730,7 +730,7 @@ pub const Server = struct {
             .{ .label = "@memmove", .detail = "(dst: *void, src: *void, len: $T) -> void — copy len bytes, the ranges may overlap" },
             .{ .label = "@memset", .detail = "(dst: *void, val: u8, len: $T) -> void — write val to len bytes" },
             .{ .label = "@memcmp", .detail = "(a: *void, b: *void, len: $T) -> i32 — compare len bytes" },
-            .{ .label = "@abi", .detail = "(.c | .naked) — the calling convention of a function or a function type" },
+            .{ .label = "@abi", .detail = "(.c | .win64 | .naked) — the calling convention of a function or a function type" },
             .{ .label = "@extern", .detail = "(LIB, \"sym\") — import a symbol; each argument is optional" },
             .{ .label = "@export", .detail = "(\"sym\") — define and expose a symbol; the argument is optional" },
             .{ .label = "@align", .detail = "(N) — align a typed binding or a function to N bytes, a power of two" },

@@ -219,13 +219,17 @@ pub const GenericResolver = struct {
             // The convention, the C tail, and a pack shape join a function
             // type's identity, so they join its monomorph key — as a mandatory
             // fixed-position field block BEFORE the parameter and return
-            // fragments: fn + convention (c|d) + tail (v|f) + pack (p<N>|n).
+            // fragments: fn + convention (c|w|d) + tail (v|f) + pack (p<N>|n).
             // Every function type writes every field, so no type-name fragment
             // can absorb a neighbour's metadata.
             .function => |f| blk: {
                 var head = std.ArrayList(u8).empty;
                 head.appendSlice(self.l.alloc, "fn") catch @panic("out of memory while mangling type");
-                head.append(self.l.alloc, if (f.call_conv == .c) 'c' else 'd') catch @panic("out of memory while mangling type");
+                head.append(self.l.alloc, switch (f.call_conv) {
+                    .c => 'c',
+                    .win64 => 'w',
+                    .default => 'd',
+                }) catch @panic("out of memory while mangling type");
                 head.append(self.l.alloc, if (f.is_c_variadic) 'v' else 'f') catch @panic("out of memory while mangling type");
                 if (f.pack_start) |ps| {
                     const tag = std.fmt.allocPrint(self.l.alloc, "p{d}", .{ps}) catch @panic("out of memory while mangling type");

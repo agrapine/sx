@@ -128,6 +128,27 @@ test "parser: @abi(.c) and @abi(.naked) parse standalone" {
     try std.testing.expectEqual(ast.ABI.naked, decls[1].data.fn_decl.abi);
 }
 
+test "parser: @abi(.win64) states a convention of a function and a function type, and no struct layout or C-variadic tail" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, "Reset :: (kind: u32) -> void @abi(.win64);\nf :: () -> i64 @abi(.win64) { 0 }\n");
+    const decls = (try parser.parse()).data.root.decls;
+    try std.testing.expectEqual(ast.ABI.win64, decls[0].data.const_decl.value.data.function_type_expr.abi);
+    try std.testing.expectEqual(ast.ABI.win64, decls[1].data.fn_decl.abi);
+
+    for ([_]struct { src: [:0]const u8, msg: []const u8 }{
+        .{ .src = "Guid :: struct @abi(.win64) { a: u32; }", .msg = "'@abi(.win64)' is a calling convention: a struct takes '@abi(.c)'" },
+        .{ .src = "f :: (n: i32, ...) -> i64 @abi(.win64) @extern();", .msg = "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'" },
+        .{ .src = "F :: (n: i32, ...) -> i64 @abi(.win64);", .msg = "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)'" },
+    }) |case| {
+        var p = try Parser.init(alloc, case.src);
+        try std.testing.expectError(error.ParseError, p.parse());
+        try std.testing.expectEqualStrings(case.msg, p.err_msg.?);
+    }
+}
+
 test "parser: a function's @abi and @export come in either order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

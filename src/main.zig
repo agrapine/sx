@@ -293,6 +293,9 @@ pub fn main(init: std.process.Init) !void {
             if (target_config.isEmscripten()) {
                 break :blk try std.fmt.allocPrint(allocator, "{s}.html", .{base});
             }
+            if (target_config.isUefi()) {
+                break :blk try std.fmt.allocPrint(allocator, "{s}.efi", .{base});
+            }
             break :blk base;
         };
         compile(allocator, io, path, output_name, target_config, show_timing, enable_cache, stdlib_paths) catch std.process.exit(1);
@@ -558,7 +561,7 @@ fn printUsage() void {
         \\  lsp    Start language server (LSP)
         \\
         \\Options:
-        \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim, aarch64-none, aarch64-sox (default: host)
+        \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim, aarch64-none, aarch64-sox, x86_64-uefi (default: host)
         \\  --cpu <name>        LLVM CPU name, or native for the host CPU (default: apple-m1 on
         \\                      macOS aarch64, generic on other targets)
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3
@@ -570,8 +573,8 @@ fn printUsage() void {
         \\  --no-builtins       Take no call as a call of a C library function LLVM knows
         \\  --compile-only      Write the object (<name>.o, or -o) and do not link
         \\  --linker-script <path>  Linker script of a .none or .sox link
-        \\  --entry <symbol>    Entry symbol of a .none, .sox or Windows link
-        \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox)
+        \\  --entry <symbol>    Entry symbol of a .none, .sox, .uefi or Windows link
+        \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox; lld-link for .uefi)
         \\  --sysroot <path>    Sysroot for cross-compilation
         \\  --lflags <flag>      Extra linker flag (repeatable, e.g. --lflags -sUSE_SDL=2)
         \\  --bundle <Name.app> Wrap the binary in an iOS/macOS .app bundle (after linking)

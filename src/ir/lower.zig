@@ -3267,6 +3267,13 @@ pub const Lowering = struct {
     }
 
     /// Resolve a type node, checking type_bindings first for generic type params.
+    /// Reports an `@abi(.win64)` at `span` on a target that is not x86-64.
+    pub fn refuseWin64OffX86_64(self: *Lowering, span: ast.Span) void {
+        const tc = self.target_config orelse return;
+        if (tc.isX86_64()) return;
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64", .{});
+    }
+
     pub fn resolveTypeWithBindings(self: *Lowering, node: *const Node) TypeId {
         const saved_context = self.lexicalContext();
         defer self.restoreLexicalContext(saved_context);
@@ -3407,6 +3414,7 @@ pub const Lowering = struct {
         // the full stateful resolver (`resolveInner` → here) so generic structs
         // / bindings keep their resolution. resolveCompound returns null only
         // for the pack-shaped forms (`Closure(..p)`, spread tuples) below.
+        if (node.data == .function_type_expr and node.data.function_type_expr.abi == .win64) self.refuseWin64OffX86_64(node.span);
         if (TypeResolver.resolveCompound(&self.module.types, node, self)) |t| {
             self.checkTerminatorFits(node, t);
             return t;

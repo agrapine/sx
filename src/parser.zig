@@ -1034,8 +1034,11 @@ pub const Parser = struct {
                 // A type has no linkage slot, so `@abi(.c)` is the only spelling
                 // that gives the tail its C signature.
                 if (is_c_variadic) {
-                    if (abi == .naked) {
-                        return self.failAt(tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)'");
+                    if (abi == .naked or abi == .win64) {
+                        return self.failAt(tail_span, if (abi == .naked)
+                            "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)'"
+                        else
+                            "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)'");
                     }
                     if (abi != .c) {
                         return self.failAt(tail_span, "a C-variadic '...' tail requires '@abi(.c)'");
@@ -1701,7 +1704,10 @@ pub const Parser = struct {
         while (true) switch (self.tokens.tag(self.tok)) {
             .at_abi => {
                 if (struct_abi != null) return self.fail("a struct takes one '@abi(…)'");
+                const abi_start = self.tokens.start(self.tok);
                 struct_abi = try self.parseOptionalAbi();
+                if (struct_abi == .win64)
+                    return self.failAt(.{ .start = abi_start, .end = self.tokens.start(self.tok) }, "'@abi(.win64)' is a calling convention: a struct takes '@abi(.c)'");
             },
             .at_extern, .at_export => {
                 if (struct_linkage != null) return self.fail("a struct takes one '@extern(…)' or '@export(…)'");
@@ -3142,8 +3148,11 @@ pub const Parser = struct {
         // declaration. Every one of those emits the C shape with no implicit
         // sx context.
         if (param_list.is_c_variadic) {
-            if (abi == .naked) {
-                return self.failAt(param_list.tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'");
+            if (abi == .naked or abi == .win64) {
+                return self.failAt(param_list.tail_span, if (abi == .naked)
+                    "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'"
+                else
+                    "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'");
             }
             if (abi != .c and extern_export == .none) {
                 return self.failAt(param_list.tail_span, "a C-variadic '...' tail requires '@abi(.c)', '@extern(…)', or '@export(…)'");
@@ -5507,17 +5516,19 @@ pub const Parser = struct {
         self.advance();
         try self.expect(.l_paren);
         if (self.tokens.tag(self.tok) != .dot)
-            return self.fail("'@abi' takes the ABI name: '@abi(.c)' or '@abi(.naked)'");
+            return self.fail("'@abi' takes the ABI name: '@abi(.c)', '@abi(.win64)' or '@abi(.naked)'");
         self.advance();
         if (self.tokens.tag(self.tok) != .identifier)
-            return self.fail("expected ABI name ('.c' or '.naked') after '.'");
+            return self.fail("expected ABI name ('.c', '.win64' or '.naked') after '.'");
         const abi_name = self.tokens.slice(self.tok);
         const abi: ast.ABI = if (std.mem.eql(u8, abi_name, "c"))
             .c
+        else if (std.mem.eql(u8, abi_name, "win64"))
+            .win64
         else if (std.mem.eql(u8, abi_name, "naked"))
             .naked
         else
-            return self.fail("unknown ABI (expected '.c' or '.naked')");
+            return self.fail("unknown ABI (expected '.c', '.win64' or '.naked')");
         self.advance();
         try self.expect(.r_paren);
         return abi;

@@ -117,6 +117,20 @@ test "setTarget: a none and a sox shorthand give the bare-metal triple, and only
     try std.testing.expect(sox.isSox() and !sox.isNone());
 }
 
+test "setTarget: x86_64-uefi gives the UEFI triple, a freestanding target whose C convention is Microsoft x64" {
+    const a = std.testing.allocator;
+    var uefi: TargetConfig = .{};
+    try target.setTarget(&uefi, a, "x86_64-uefi");
+    defer a.free(std.mem.span(uefi.triple.?));
+    try std.testing.expectEqualStrings("x86_64-unknown-uefi", std.mem.span(uefi.triple.?));
+    try std.testing.expect(uefi.isUefi() and uefi.isFreestanding() and uefi.isWin64());
+    try std.testing.expect(!uefi.isNone() and !uefi.isWindows());
+    try std.testing.expectEqual(@as(u8, 1), uefi.vaListWords());
+
+    const kernel: TargetConfig = .{ .triple = "x86_64-unknown-none-elf" };
+    try std.testing.expect(!kernel.isUefi() and !kernel.isWin64());
+}
+
 test "isNone: the none ABI of a macOS triple is not bare metal" {
     const mac: TargetConfig = .{ .triple = "aarch64-macos-none" };
     try std.testing.expect(mac.isMacOS() and !mac.isNone());
@@ -285,6 +299,27 @@ test "bareMetalLinkArgv: a static ELF with no C library, 4 KiB pages, the linker
         "zig", "ld.lld",     "-static", "--nostdlib", "-z",            "max-page-size=4096",
         "-T",  "kernel.ld",  "-e",      "_start",     "main.o",        "boot.o",
         "-o",  "kernel.elf", "-Llib",   "-lk",        "--gc-sections", "-Map=kernel.map",
+    };
+    try std.testing.expectEqual(want.len, argv.items.len);
+    for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "uefiLinkArgv: an EFI application with no C library and the entry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = std.ArrayList([]const u8).empty;
+    const tc: TargetConfig = .{
+        .triple = "x86_64-unknown-uefi",
+        .entry = "efi_main",
+        .lib_paths = &.{"lib"},
+        .extra_link_flags = &.{"/debug"},
+    };
+    try target.uefiLinkArgv(&argv, a, &.{ "zig", "lld-link" }, "main.o", &.{"boot.o"}, "BOOTX64.EFI", &.{"k"}, tc);
+    const want = [_][]const u8{
+        "zig",              "lld-link", "/subsystem:efi_application", "/nodefaultlib", "/entry:efi_main",
+        "/out:BOOTX64.EFI", "main.o",   "boot.o",                     "/libpath:lib",  "k.lib",
+        "/debug",
     };
     try std.testing.expectEqual(want.len, argv.items.len);
     for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);

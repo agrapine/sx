@@ -166,10 +166,12 @@ pub const Root = struct {
 ///   context, sx ABI). There is no surface spelling for `.default`; it is the
 ///   value when `@abi(...)` is absent.
 /// - `.c` — C ABI / cdecl, no implicit context.
+/// - `.win64` — the Microsoft x64 convention on any x86-64 target, no implicit
+///   context.
 /// - `.naked` — a naked function (inline asm body), no calling-convention
 ///   prologue/epilogue. The body is responsible for its own `ret`; args arrive
 ///   in ABI registers (no frame, no implicit `__sx_ctx`).
-pub const ABI = enum { default, c, naked };
+pub const ABI = enum { default, c, win64, naked };
 
 /// Linkage attribute after the return type:
 /// `name :: (sig) -> Ret [@abi(.x)] [@extern(LIB, "csym") | @export("csym")] [;|{…}];`
@@ -273,18 +275,20 @@ pub const TestDecl = struct {
 };
 
 /// True when `fd` declares an EFFECTIVE-C SIGNATURE: a definition carrying
-/// `@abi(.c)` or `@export`, or an `@extern` declaration. Each emits the C shape
-/// with no implicit sx context, so the C-only signature spellings — the `...`
-/// tail and the by-value `@VaList` parameter — belong exactly here.
+/// `@abi(.c)` or `@export`, or an `@extern` declaration, none of them
+/// `@abi(.win64)`. Each emits the C shape of the target with no implicit sx
+/// context, so the C-only signature spellings — the `...` tail and the
+/// by-value `@VaList` parameter — belong exactly here.
 pub fn isEffectiveCSignature(fd: *const FnDecl) bool {
+    if (fd.abi == .win64) return false;
     return fd.abi == .c or fd.extern_export != .none;
 }
 
-/// True when a call passes `fd` its arguments by the C convention with no
-/// implicit sx context: an effective-C signature, or an `@abi(.naked)` function,
-/// whose asm reads the C argument registers.
+/// True when a call passes `fd` its arguments by a C convention with no
+/// implicit sx context: an effective-C signature, an `@abi(.win64)` function,
+/// or an `@abi(.naked)` function, whose asm reads the C argument registers.
 pub fn takesCConvention(fd: *const FnDecl) bool {
-    return isEffectiveCSignature(fd) or fd.abi == .naked;
+    return isEffectiveCSignature(fd) or fd.abi == .win64 or fd.abi == .naked;
 }
 
 /// The number of fixed parameters a signature declares — the argument index at

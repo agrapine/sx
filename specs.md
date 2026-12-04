@@ -129,8 +129,8 @@ noreturn` that `modules/std/core.sx` adds to the Context
 replaces it. `defaultPanic` writes `file:line: msg` to stderr and raises
 SIGABRT. A site with `line == 0` writes bare `msg`. It renders through an
 `FdWriter` and allocates nothing, so it reaches its message with a broken or
-exhausted allocator behind it. On a target with no OS (`.none`, `.sox`) it
-calls `@trap()`. The comptime evaluator stops a `@run` panic itself: it writes
+exhausted allocator behind it. On a target with no OS (`.none`, `.sox`,
+`.uefi`) it calls `@trap()`. The comptime evaluator stops a `@run` panic itself: it writes
 the same text to stderr, and the COMPILER exits with code 1.
 
 A contract name resolves program-wide, and `modules/std/core.sx` is in every
@@ -2268,7 +2268,7 @@ val := mp[2];             // 30
   its `extends =` and `implements =` declarations reach
 
 `*T` → `[*]T` requires `as [*]T`. Recovering a C-convention function
-from `*void` requires `as (Args) -> Result @abi(.c)`. Other code-pointer
+from `*void` requires `as (Args) -> Result @abi(.c)` (or `@abi(.win64)`). Other code-pointer
 reads and ObjC downcasts use `@reinterpret`. No conversion adds a
 terminator guarantee.
 
@@ -2743,8 +2743,24 @@ main :: () { }
 
 The convention is part of the type. An `@abi(.c)`, `@extern` or `@export` or
 `@abi(.naked)` function takes its arguments by the C convention with no implicit
-sx context, so its type states `@abi(.c)`. The body of an `@abi(.c)` or `@export`
-function runs under `kDefaultContext`. The body of an `@abi(.naked)` function is
+sx context, so its type states `@abi(.c)`. An `@abi(.win64)` function takes its
+arguments by the Microsoft x64 convention on every x86-64 target, with no
+implicit sx context, so its type states `@abi(.win64)`. This is how a System V
+kernel (`x86_64-none`) calls a UEFI Runtime Service. On a target that is not
+x86-64, `@abi(.win64)` is a compile error, and a C-variadic `...` tail and a
+struct layout refuse it. The body of an `@abi(.c)`, `@abi(.win64)` or `@export`
+function runs under `kDefaultContext`.
+
+Under the Microsoft x64 convention (`@abi(.win64)`, and the C convention of a
+Windows or UEFI target), an aggregate of 1, 2, 4 or 8 bytes crosses as the
+integer of its size. An aggregate of any other size crosses as a pointer to a
+copy that the caller owns, and a result of such a size returns through a
+pointer that the caller passes.
+
+```sx
+Guid :: struct { data1: u32; data2: u16; data3: u16; data4: [8]u8; }
+Lookup :: (guid: Guid) -> *void @abi(.win64);   // `guid` crosses as a pointer
+``` The body of an `@abi(.naked)` function is
 its assembly alone: it has no frame and no context. An `@extern` takes a slice parameter
 or result as one C pointer, but a call through a function pointer passes the
 whole slice. Such an extern thus has no function-pointer value: call it by its
@@ -5934,8 +5950,8 @@ mem :: scope {
     @context.extend allocator: Allocator = kAllocator;
 }
 
-// std/io.sx: a hosted target. A target with no OS (`.none`, `.sox`) has
-// `kIo : SystemIo`, whose slots panic.
+// std/io.sx: a hosted target. A target with no OS (`.none`, `.sox`, `.uefi`)
+// has `kIo : SystemIo`, whose slots panic.
 io :: scope {
     threaded : Threaded = .{};
     @context.extend io: Io = threaded;
@@ -6368,7 +6384,7 @@ declares the nested `fs` scope in a block of its own:
   `malloc` gives a block at a multiple of `align`, and null for a negative
   size or an `align` that is not a positive power of two.
   `mem.SystemAllocator` calls them in its `if @comptime.active` arm, so a
-  `@run` allocates on every target, `.none` and `.sox` included.
+  `@run` allocates on every target, `.none`, `.sox` and `.uefi` included.
 - `@comptime.fs.open`, `close`, `read`, `write`, `seek`, `setLength`,
   `modifiedSeconds`, `access`, `createDir`, `deleteFile`, `deleteDir`,
   `rename`, `setMode`, `setModifiedSeconds`, `realPath`, `symLink`, `readLink`,
@@ -6423,11 +6439,11 @@ is an ordinary type reference to that declaration.
 
 | Field | Type | Value |
 |-------|------|-------|
-| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.unknown` |
+| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.uefi`, `.unknown` |
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
-| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`, on a target other than `.none` and `.sox`) |
+| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 | `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
@@ -7058,8 +7074,8 @@ a warnings-only build still exits 0.
 | `-o <path>` | Output path (overrides `outputPath`) |
 | `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error |
 | `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
-| `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `link.exe` or `lld-link` on Windows. On another link it is an error |
-| `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target) |
+| `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `lld-link` on a `.uefi` target and to `link.exe` or `lld-link` on Windows. On another link it is an error |
+| `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target; the `lld-link` of a found `zig`, else `lld-link`, on a `.uefi` target) |
 
 ### Target Shorthands
 
@@ -7075,6 +7091,7 @@ The `--target` flag accepts shorthand aliases for common targets:
 | `windows` | `x86_64-windows-msvc` |
 | `aarch64-none`, `aarch64-sox` | `aarch64-unknown-none-elf` |
 | `x86_64-none`, `x86_64-sox` | `x86_64-unknown-none-elf` |
+| `x86_64-uefi` | `x86_64-unknown-uefi` |
 
 Full triples are also accepted and passed through as-is.
 
@@ -7089,6 +7106,22 @@ The link of a `.none` or `.sox` target is
 `ld.lld -static --nostdlib -z max-page-size=4096`, then `-T <linkerScript>` and
 `-e <entry>` when they are set, the objects, the `-L` paths, the libraries and
 the `--lflags`. The output is a static ELF executable with no C library.
+
+An `x86_64-uefi` target is a UEFI application (`@host.os == .uefi`): a PE32+
+image that the firmware loads. Its C convention is Microsoft x64, and it has
+no C library and no error-trace runtime. No function calls `__chkstk`: each
+has `"no-stack-arg-probe"`. The link is
+`lld-link /subsystem:efi_application /nodefaultlib`, then `/entry:<entry>` when
+it is set, `/out:<output>`, the objects, the `/libpath:` paths, the libraries
+and the `--lflags`. `sx build` names the output `<name>.efi` when no `-o` is
+given.
+
+```sx
+efi_main :: (image: *void, system: *SystemTable) -> u64 @export("efi_main") { … }
+```
+```
+sx build boot.sx --target x86_64-uefi --entry efi_main -o EFI/BOOT/BOOTX64.EFI
+```
 
 ---
 
@@ -7152,7 +7185,7 @@ binary because no runtime root reaches it.
 | `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
-| `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox` or Windows link; `null` leaves them to the linker |
+| `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox`, `.uefi` or Windows link; `null` leaves them to the linker |
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
@@ -7318,7 +7351,7 @@ main :: () {
 The exit code is `0` for void / `-> !` success, the integer return
 truncated to `u8` otherwise. An error that escapes a failable `main`
 prints the unhandled-error header + return trace to stderr and exits `1`.
-On a `.none` or `.sox` target, `main` returns `1` and prints nothing.
+On a `.none`, `.sox` or `.uefi` target, `main` returns `1` and prints nothing.
 See [§12 Error Handling](#12-error-handling).
 
 ---
@@ -7936,7 +7969,7 @@ fn_attr         = abi_attr | extern_attr | export_attr
                   // in any order with `@intrinsic(…)`, `@cpu.require(…)` and
                   // `@cpu.enable(…)`, each at most once; never both
                   // `@extern` and `@export`
-abi_attr        = '@abi' '(' '.' ('c' | 'naked') ')'
+abi_attr        = '@abi' '(' '.' ('c' | 'win64' | 'naked') ')'
 extern_attr     = '@extern' '(' (lib_ref (',' STRING)? | STRING)? ')'
 export_attr     = '@export' '(' STRING? ')'
 lib_ref         = IDENT ('.' IDENT)*
