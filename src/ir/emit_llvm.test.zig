@@ -2040,3 +2040,27 @@ test "string equality gives true for two empty strings before it calls memcmp" {
     try std.testing.expect(std.mem.indexOf(u8, text, "%str.empty = icmp eq i64 %str.ll, 0\n  br i1 %str.empty, label %str.merge, label %str.memcmp") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "[ true, %str.nonempty ]") != null);
 }
+
+test "a memcmp of 0 bytes is the constant 0 and declares no memcmp" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const ptr = module.types.ptrTo(.void);
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "f"), &.{
+        .{ .name = str(&module, "a"), .ty = ptr },
+        .{ .name = str(&module, "b"), .ty = ptr },
+    }, .i32);
+    module.getFunctionMut(fid).linkage = .external;
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const order = b.callBuiltin(.mem_cmp, &.{ Ref.fromIndex(0), Ref.fromIndex(1), b.constInt(0, .i64) }, .i32);
+    b.ret(order, .i32);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_zero_length_compare", .{});
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const text = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, text, "ret i32 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "memcmp") == null);
+}

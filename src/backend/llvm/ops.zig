@@ -2562,9 +2562,13 @@ pub const Ops = struct {
                 self.e.advanceRefCounter();
             },
             .mem_cmp => {
+                const len = self.memLength(bi.args[2]);
+                if (c.LLVMIsAConstantInt(len) != null and c.LLVMConstIntGetZExtValue(len) == 0) {
+                    self.e.mapRef(c.LLVMConstInt(self.e.cached_i32, 0, 0));
+                    return;
+                }
                 const a = self.e.resolveRef(bi.args[0]);
                 const b = self.e.resolveRef(bi.args[1]);
-                const len = self.memLength(bi.args[2]);
                 const memcmp_fn = self.e.getOrDeclareMemcmp();
                 const fn_ty = c.LLVMGlobalGetValueType(memcmp_fn);
                 var args = [_]c.LLVMValueRef{ a, b, len };
