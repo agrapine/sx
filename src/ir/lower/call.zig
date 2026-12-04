@@ -4790,13 +4790,16 @@ fn lowerConvertIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
         }
         return self.builder.constUndef(dst);
     }
+    // `v` keeps its own type: `Into` picks its impl by the source type.
+    const saved_target = self.target_type;
+    self.target_type = null;
     const val = self.lowerExpr(c.args[1]);
+    self.target_type = saved_target;
     const src_ty = self.builder.getRefType(val);
     const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator")) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "@convert's allocator needs the 'Allocator' interface in scope — @import \"modules/std.sx\"", .{});
         return self.builder.constUndef(dst);
     };
-    const saved_target = self.target_type;
     self.target_type = alloc_ty;
     const av = self.lowerExpr(c.args[2]);
     self.target_type = saved_target;
