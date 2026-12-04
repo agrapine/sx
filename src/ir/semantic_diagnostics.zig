@@ -55,6 +55,9 @@ pub const UnknownTypeChecker = struct {
     binding_namespaces: *ast.DeclLists,
     /// Declarations the binding-name walk has already checked.
     checked_binding_decls: *std.AutoHashMap(*const Node, void),
+    /// The value names the scopes being walked bind so far: parameters and
+    /// locals. A type position that names one of them is told it is a value.
+    local_values: *std.ArrayList([]const u8),
     /// Source that authors the declaration currently being checked. This is
     /// semantic lookup authority, kept separate from the diagnostic renderer's
     /// mutable current file so an already-visited facade cannot reclassify a
@@ -751,6 +754,8 @@ pub const UnknownTypeChecker = struct {
         defer in_scope.shrinkRetainingCapacity(save_s);
         defer type_vals.shrinkRetainingCapacity(save_v);
         for (type_params) |tp| in_scope.append(self.alloc, tp) catch {};
+        const save_l = self.local_values.items.len;
+        defer self.local_values.shrinkRetainingCapacity(save_l);
         // Value params declared `: Type` (no `$`) — using one in a type position
         // is the $-prefix-in-cast-position misuse; track them so
         // `checkTypeNodeForUnknown` rejects the reference.
@@ -764,6 +769,7 @@ pub const UnknownTypeChecker = struct {
         }
         for (params) |p| self.checkTypeNodeForUnknown(p.type_expr, declared, in_scope.items, type_vals.items, false);
         for (params) |p| if (p.default_expr) |default| self.walkBodyTypes(default, declared, in_scope, type_vals);
+        for (params) |p| self.local_values.append(self.alloc, p.name) catch {};
         if (return_type) |rt| self.checkTypeNodeForUnknown(rt, declared, in_scope.items, type_vals.items, false);
         self.walkBodyTypes(body, declared, in_scope, type_vals);
     }
@@ -886,10 +892,12 @@ pub const UnknownTypeChecker = struct {
             .var_decl => |vd| {
                 if (vd.type_annotation) |ta| self.checkTypeNodeForUnknown(ta, declared, in_scope.items, type_vals.items, false);
                 if (vd.value) |v| self.walkBodyTypes(v, declared, in_scope, type_vals);
+                self.local_values.append(self.alloc, vd.name) catch {};
             },
             .const_decl => |cd| {
                 if (cd.type_annotation) |ta| self.checkTypeNodeForUnknown(ta, declared, in_scope.items, type_vals.items, false);
                 self.walkBodyTypes(cd.value, declared, in_scope, type_vals);
+                self.local_values.append(self.alloc, cd.name) catch {};
             },
             .struct_decl,
             .union_decl,
@@ -1289,7 +1297,20 @@ pub const UnknownTypeChecker = struct {
                 return;
             }
         }
+        if (self.namesValue(name)) {
+            self.diagnostics.addFmt(.err, span, "'{s}' is not a type", .{name});
+            return;
+        }
         self.diagnostics.addFmt(.err, span, "unknown type '{s}'", .{name});
+    }
+
+    /// TRUE when `name` is bound as a value: a local of a body walked so far,
+    /// a module-scope constant or variable, or a function.
+    fn namesValue(self: UnknownTypeChecker, name: []const u8) bool {
+        for (self.local_values.items) |v| if (std.mem.eql(u8, v, name)) return true;
+        return self.index.lookup(.module_const, name) != null or
+            self.index.lookup(.global, name) != null or
+            self.index.lookup(.function, name) != null;
     }
 
     /// Reject a value binding (local/global `var` or a parameter) spelled as a

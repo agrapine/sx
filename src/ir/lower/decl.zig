@@ -339,6 +339,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
         defer binding_namespaces.deinit();
         var checked_binding_decls = std.AutoHashMap(*const Node, void).init(self.alloc);
         defer checked_binding_decls.deinit();
+        var local_values = std.ArrayList([]const u8).empty;
+        defer local_values.deinit(self.alloc);
         const checker = semantic_diagnostics.UnknownTypeChecker{
             .alloc = self.alloc,
             .diagnostics = diags,
@@ -347,6 +349,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
             .main_file = self.main_file,
             .binding_namespaces = &binding_namespaces,
             .checked_binding_decls = &checked_binding_decls,
+            .local_values = &local_values,
             .lowering = self,
         };
         checker.run(expanded);
@@ -4862,6 +4865,15 @@ pub fn localTypeInAnySource(self: *Lowering, name: []const u8) bool {
     return false;
 }
 
+/// Whether the source `from` sees `name` as a value: a module-scope constant
+/// or variable, or a function.
+fn namesValueIn(self: *Lowering, name: []const u8, from: []const u8) bool {
+    const env = self.environmentForSource(from);
+    return self.program_index.lookupInEnvironment(.module_const, env, name) != null or
+        self.program_index.lookupInEnvironment(.global, env, name) != null or
+        self.program_index.lookupInEnvironment(.function, env, name) != null;
+}
+
 /// Resolve the bare TYPE leaf to a `TypeId` for `resolveTypeWithBindings`.
 /// Routes through the source-aware `selectNominalLeaf`. `.pending` (forward
 /// alias) and `.forward` (a real author not interned yet — self / forward /
@@ -4907,8 +4919,12 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
             if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
-            if (self.diagnostics) |d|
-                d.addFmt(.err, span, "unknown type '{s}'", .{name});
+            if (self.diagnostics) |d| {
+                if (namesValueIn(self, name, from))
+                    d.addFmt(.err, span, "'{s}' is not a type", .{name})
+                else
+                    d.addFmt(.err, span, "unknown type '{s}'", .{name});
+            }
             return .unresolved;
         },
         // Registered, but reachable only through a namespaced import: emit the
