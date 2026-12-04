@@ -1412,6 +1412,7 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
 /// lowers in the local types in view at its latest declaration.
 pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
     lower_cpu.validateCpuEnable(self, fd, name);
+    self.refuseWin64Function(fd);
     recordBodyLocalFn(self, fd, self.captureLocalTypes());
     const scope = self.scope orelse {
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));

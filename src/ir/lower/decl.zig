@@ -5436,7 +5436,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
     if (fd.llvm_intrinsic != null) return lower_cpu.declareLlvmIntrinsic(self, fd, name);
     lower_cpu.validateCpuEnable(self, fd, name);
-    if (fd.abi == .win64) self.refuseWin64OffX86_64(if (fd.name_span.end > 0) fd.name_span else fd.body.span);
+    self.refuseWin64Function(fd);
     if (fd.extern_export == .extern_) {
         const symbol = fd.extern_name orelse name;
         if (std.mem.startsWith(u8, symbol, "llvm.")) {

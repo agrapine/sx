@@ -3273,6 +3273,12 @@ pub const Lowering = struct {
         if (self.diagnostics) |d| d.addFmt(.err, span, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64", .{});
     }
 
+    /// Reports the `@abi(.win64)` of the function `fd` on a target that is not
+    /// x86-64.
+    pub fn refuseWin64Function(self: *Lowering, fd: *const ast.FnDecl) void {
+        if (fd.abi == .win64) self.refuseWin64OffX86_64(if (fd.name_span.end > 0) fd.name_span else fd.body.span);
+    }
+
     /// Resolve a type node, checking type_bindings first for generic type params.
     pub fn resolveTypeWithBindings(self: *Lowering, node: *const Node) TypeId {
         const saved_context = self.lexicalContext();
