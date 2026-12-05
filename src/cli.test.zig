@@ -259,6 +259,48 @@ test "sx test compiles the test binary again after a change to an @source file o
     try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "actual: 3") != null);
 }
 
+test "sx test compiles the test binary again after a change to a header that an @source file includes with angle brackets through an @include directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "value.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\
+        \\lib :: @import c {
+        \\    @include "inc/anchor.h";
+        \\    @source "value.c";
+        \\};
+        \\repro_value :: () -> i32 @extern(lib);
+        \\
+        \\@test("the C source gives 1") {
+        \\    try test.expectEqual(repro_value(), 1);
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.createDirPath(io, "inc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/anchor.h", .data = "int repro_value(void);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/offset.h", .data = "#define REPRO_OFFSET 0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.c", .data = "#include <offset.h>\nint repro_value(void) { return 1 + REPRO_OFFSET; }\n" });
+    const first = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/offset.h", .data = "#define REPRO_OFFSET 1\n" });
+    const header_changed = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, header_changed.term);
+    try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "actual: 2") != null);
+}
+
 test "sx test compiles the test binary again after a change to an @source file of a module that a module-scope inline if imports" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
