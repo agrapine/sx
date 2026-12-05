@@ -8,8 +8,10 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 
 /* A context of a server (`server` 1) or of a client: TLS 1.2 or 1.3, and the
  * TLS 1.3 suites with TLS_AES_128_GCM_SHA256 first. A server picks the suite
@@ -177,6 +179,49 @@ void sx_awslc_ctx_share_store(SSL_CTX *dst, SSL_CTX *src)
     SSL_CTX_set_cert_store(dst, store);
 }
 
+/* The socket BIO of a session: the descriptor in its data, and sends that
+ * raise no SIGPIPE when the peer closed its end (the socket BIO of AWS-LC
+ * writes with write(2)). */
+static int sx_bio_write(BIO *bio, const char *in, int len)
+{
+    int fd = (int) (intptr_t) BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    ssize_t n;
+    do {
+        n = send(fd, in, (size_t) len, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        BIO_set_retry_write(bio);
+    }
+    return (int) n;
+}
+
+static int sx_bio_read(BIO *bio, char *out, int len)
+{
+    int fd = (int) (intptr_t) BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    ssize_t n;
+    do {
+        n = recv(fd, out, (size_t) len, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        BIO_set_retry_read(bio);
+    }
+    return (int) n;
+}
+
+static long sx_bio_ctrl(BIO *bio, int cmd, long num, void *ptr)
+{
+    (void) bio;
+    (void) num;
+    (void) ptr;
+    return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+static const BIO_METHOD sx_bio_method = {
+    BIO_TYPE_SOCKET, "sx socket", sx_bio_write, sx_bio_read, NULL, NULL, sx_bio_ctrl, NULL, NULL, NULL,
+};
+
 /* A session of `ctx` on the socket `fd`, as a server (`server` 1) or as a
  * client. */
 SSL *sx_awslc_new(SSL_CTX *ctx, int fd, int server)
@@ -185,11 +230,15 @@ SSL *sx_awslc_new(SSL_CTX *ctx, int fd, int server)
     if (ssl == NULL) {
         return NULL;
     }
-    if (!SSL_set_fd(ssl, fd)) {
+    BIO *bio = BIO_new(&sx_bio_method);
+    if (bio == NULL) {
         SSL_free(ssl);
         ERR_clear_error();
         return NULL;
     }
+    BIO_set_data(bio, (void *) (intptr_t) fd);
+    BIO_set_init(bio, 1);
+    SSL_set_bio(ssl, bio, bio);
     if (server) {
         SSL_set_accept_state(ssl);
     } else {
