@@ -1412,6 +1412,112 @@ tlsKernelKeyUpdate :: scope {
         try test.expect(tlsKernel.stat("TlsRxRekeyOk")?! >= rxBefore + 2, "both ends take the next receiving key");
         try test.expect(tlsKernel.stat("TlsTxRekeyOk")?! >= txBefore + 2, "both ends take the next sending key");
     }
+
+    // Writes `chunk` on `server` until its socket takes no more bytes, and
+    // gives the bytes written.
+    fillUp :: (server: http.TlsConn, chunk: []u8) -> i64 {
+        sent : i64 = 0;
+        for k in 0..10000 {
+            n, step := server.write(chunk.ptr, chunk.len);
+            sent += n;
+            if step != http.TlsStep.Done { break; }
+        }
+        sent
+    }
+
+    @test("a read that owes the peer a KeyUpdate gives WantWrite while the socket takes no bytes, and its retry sends it") {
+        _ := tlsKernel.stat("TlsTxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        defer c.close(lfd);
+        addr := socket.sockaddrIn(0, 0x0100007F);
+        try test.expectEqual(socket.bind(lfd, *addr, @sizeOf(socket.SockAddr) as u32), 0);
+        try test.expectEqual(socket.listen(lfd, 1), 0);
+        fd := dialNb(socket.localPort(lfd)?!);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sfd := socket.accept(lfd) catch { return test.expect(false, "accept"); };
+        defer c.close(sfd);
+        try test.expect(socket.setNonblocking(sfd), "nonblocking");
+        server := ts.accept(sfd) ?? { return test.expect(false, "session"); };
+        defer server.close();
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
+        defer tlsHttps.clientFree(*cl);
+        srvDone := false;
+        cliDone := false;
+        i := 0;
+        while i < 1000 and !(srvDone and cliDone) {
+            if !srvDone {
+                step := server.handshake();
+                srvDone = step == http.TlsStep.Done;
+                try test.expect(srvDone or step == http.TlsStep.WantRead or step == http.TlsStep.WantWrite, "server step");
+            }
+            if !cliDone {
+                r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+                cliDone = r == 0;
+                try test.expect(cliDone or r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step");
+            }
+            pump(1);
+            i += 1;
+        }
+        try test.expect(srvDone and cliDone, "handshakes");
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, fd), 3);
+
+        chunk := mem.alloc(context.allocator, u8, 65536);
+        defer mem.free(context.allocator, chunk);
+        for k in 0..chunk.len { chunk[k] = ('a' + k % 26) as u8; }
+        sent := fillUp(server, chunk);
+        try test.expectEqual(mbedtls.sx_mbedtls_ktls_key_update(*cl.ssl, fd, 1), 0);
+
+        // The client reads nothing, and the server fills its socket again
+        // before each read.
+        buf : [256]u8 = ---;
+        step := http.TlsStep.WantRead;
+        tries := 0;
+        while step == http.TlsStep.WantRead and tries < 500 {
+            pump(2);
+            sent += fillUp(server, chunk);
+            _, readStep := server.read(*buf[0], 256);
+            step = readStep;
+            tries += 1;
+        }
+        try test.expect(step == http.TlsStep.WantWrite, "the read waits for the socket to take the KeyUpdate");
+
+        last := "done";
+        got : i64 = 0;
+        ending : [4]u8 = .[0, 0, 0, 0];
+        keyUpdateSent := false;
+        rounds := 0;
+        while got < sent + last.len and rounds < 5000 {
+            n := c.read(fd, chunk.ptr, chunk.len);
+            if n > 0 {
+                for b in 0..n { ending[(got + b) % 4] = chunk[b]; }
+                got += n;
+                continue;
+            }
+            try test.expect(n != 0, "the stream stays open");
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                if !keyUpdateSent {
+                    _, retry := server.read(*buf[0], 256);
+                    keyUpdateSent = retry == http.TlsStep.WantRead;
+                    if keyUpdateSent {
+                        w, ws := server.write(last.ptr, last.len);
+                        try test.expect(ws == http.TlsStep.Done and w == last.len, "the write after the KeyUpdate");
+                    }
+                }
+                pump(1);
+                rounds += 1;
+                continue;
+            }
+            try test.expectEqual(e, 5);
+            try test.expectEqual(mbedtls.sx_mbedtls_ktls_control_record(*cl.ssl, fd), 1);
+        }
+        try test.expectEqual(got, sent + last.len);
+        for b in 0..4 { try test.expectEqual(ending[(got + b) % 4], last[b]); }
+    }
 }
 
 tlsServerSession :: scope {
