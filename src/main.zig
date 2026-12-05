@@ -406,6 +406,12 @@ pub fn main(init: std.process.Init) !void {
             break :blk .{ .object = buf, .inputs = inputs };
         };
 
+        if (target_config.compile_only) {
+            comp.renderDiagnostics();
+            timer.printAll();
+            return;
+        }
+
         timer.mark();
         const c_objects = compileCForJIT(allocator, io, program.inputs.c_units, target_config) catch {
             comp.renderDiagnostics();
@@ -459,7 +465,10 @@ pub fn main(init: std.process.Init) !void {
         const exit_code = sx.target.runJITFromObject(program.object, c_objects, priority_dylibs.items) catch {
             // JIT failed — fall back to AOT
             timer.record("jit-fail");
-            runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch std.process.exit(1);
+            runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch {
+                timer.printAll();
+                std.process.exit(1);
+            };
             timer.printAll();
             return;
         };
@@ -592,7 +601,8 @@ fn printUsage() void {
         \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
         \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
         \\  --no-builtins       Take no call as a call of a C library function LLVM knows
-        \\  --compile-only      Write the object (<name>.o, or -o) and do not link
+        \\  --compile-only      Write the object (<name>.o, or -o) and do not link. With
+        \\                      `run`: compile (into the cache with --cache) and do not run
         \\  --linker-script <path>  Linker script of a .none or .sox link
         \\  --entry <symbol>    Entry symbol of a .none, .sox, .uefi or Windows link
         \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox; lld-link for .uefi)
