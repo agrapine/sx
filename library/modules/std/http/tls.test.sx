@@ -314,6 +314,9 @@ tlsCrossWant :: scope {
         }
 
         alpn :: (self: *FakeConn) -> ?string { null }
+        ktls :: (self: *FakeConn) -> bool { false }
+        control :: (self: *FakeConn) -> http.TlsStep { http.TlsStep.Fatal }
+        flush :: (self: *FakeConn) -> http.TlsStep { http.TlsStep.Done }
 
         close :: (self: *FakeConn) {
             a := self.a;
@@ -1167,6 +1170,9 @@ tlsAcceptDrain :: scope {
         write :: (self: *Session, buf: [*]u8, len: i64) -> (i64, http.TlsStep) { _ := self; _ := buf; _ := len; return 0, http.TlsStep.Fatal; }
         writev :: (self: *Session, parts: []string) -> (i64, http.TlsStep) { _ := self; _ := parts; return 0, http.TlsStep.Fatal; }
         alpn :: (self: *Session) -> ?string { _ := self; null }
+        ktls :: (self: *Session) -> bool { false }
+        control :: (self: *Session) -> http.TlsStep { http.TlsStep.Fatal }
+        flush :: (self: *Session) -> http.TlsStep { http.TlsStep.Done }
         close :: (self: *Session) { mem.free(self.a, self); }
     }
 
@@ -1382,6 +1388,111 @@ tlsKernelKeyUpdate :: scope {
     }
 }
 
+tlsKernelRing :: scope {
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "kernel-ring";
+    }
+
+    // The slot of the one live connection of `srv`; null where it has none.
+    liveSlot :: (srv: *http.Server) -> ?i64 {
+        i : i64 = 0;
+        while i < srv.shard.slotHigh {
+            if srv.shard.slotAt(i).state != 0 { return i; }
+            i += 1;
+        }
+        null
+    }
+
+    // Reads from the socket `fd` into `out` until it holds `needle`, and
+    // gives the bytes read. Where `cl` is set, the socket is kTLS: a record
+    // that is no application data goes to sx_mbedtls_ktls_control_record.
+    // Null where the stream ends or a read fails first.
+    readUntil :: (cl: ?*tlsHttps.TlsClient, fd: i32, out: []u8, needle: string) -> ?i64 {
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 and total < out.len {
+            if contains(out[0 .. total], needle) { return total; }
+            n := c.read(fd, *out[total], out.len - total);
+            if n > 0 { total += n; continue; }
+            if n == 0 { return null; }
+            e := socket.errno();
+            if socket.isWouldblock(e) { pump(1); tries += 1; continue; }
+            k := cl ?? { return null; };
+            if e != posix.EIO or mbedtls.sx_mbedtls_ktls_control_record(*k.ssl, fd) != 1 { return null; }
+        }
+        if contains(out[0 .. total], needle) { return total; }
+        null
+    }
+
+    @test("a kTLS connection of a worker loop takes the ring receive of a connection with no TLS, and serves on after a KeyUpdate that ends that receive") {
+        _ := tlsKernel.stat("TlsRxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            out := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, out);
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+
+            plain := try http.Server.init(.{ port = 0, maxConn = 4 }, route);
+            defer plain.close();
+            plainTask : Served = .{ srv = *plain };
+            plainTask.start();
+            defer plainTask.stop();
+            pfd := dialNb(plain.cfg.port);
+            try test.expect(pfd >= 0, "dial the plaintext server");
+            defer c.close(pfd);
+            c.write(pfd, req.ptr, req.len);
+            _ = readUntil(null, pfd, out, "kernel-ring") ?? { return test.expect(false, "the plaintext response"); };
+            plainRing := plain.shard.slotAt(liveSlot(*plain)?!).has(.recvRing);
+
+            ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+            defer ts.deinit();
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            cfg.tls = ts;
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialNb(srv.cfg.port);
+            try test.expect(fd >= 0, "dial the TLS server");
+            defer c.close(fd);
+            cl : tlsHttps.TlsClient = .{};
+            try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
+            defer tlsHttps.clientFree(*cl);
+            done := false;
+            i := 0;
+            while i < 2000 and !done {
+                pump(1);
+                r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+                if r == 0 { done = true; }
+                else { try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step"); }
+                i += 1;
+            }
+            try test.expect(done, "handshake");
+            try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, fd), 3);
+
+            c.write(fd, req.ptr, req.len);
+            _ = readUntil(*cl, fd, out, "kernel-ring") ?? { return test.expect(false, "the first response"); };
+            slot := liveSlot(*srv)?!;
+            try test.expect(srv.shard.slotAt(slot).has(.tls), "the connection runs TLS");
+            try test.expectEqual(srv.shard.slotAt(slot).has(.recvRing), plainRing);
+
+            try test.expectEqual(mbedtls.sx_mbedtls_ktls_key_update(*cl.ssl, fd, 1), 0);
+            c.write(fd, req.ptr, req.len);
+            _ = readUntil(*cl, fd, out, "kernel-ring") ?? { return test.expect(false, "the response after the KeyUpdate"); };
+
+            mbedtls.sx_mbedtls_ktls_close_notify(fd);
+            reap := 0;
+            while reap < 500 and liveSlot(*srv) != null { pump(1); reap += 1; }
+            try test.expect(liveSlot(*srv) == null, "the close_notify closes the connection");
+        }
+    }
+}
+
 tlsServerSession :: scope {
     // A server context of the config of a tls.Server on one end of a socket
     // pair; the client of a test takes the other end.
@@ -1572,6 +1683,9 @@ tlsVecEcho :: scope {
         }
 
         alpn :: (self: *Pass) -> ?string { null }
+        ktls :: (self: *Pass) -> bool { false }
+        control :: (self: *Pass) -> http.TlsStep { http.TlsStep.Fatal }
+        flush :: (self: *Pass) -> http.TlsStep { http.TlsStep.Done }
 
         close :: (self: *Pass) {
             a := self.a;
