@@ -220,6 +220,12 @@ A middleware is a `Closure(*RouteCtx, http.Next) -> void`. It calls
 call. `use` adds middleware to every route of the router, and a group adds its
 own after it. A route with no middleware calls its handler directly.
 
+The router owns the middleware it is given: `deinit` frees the environment of
+each closure once, also when one closure is in several lists. A middleware is
+a function, a lambda with no captures, `http.compress(...)`, or a closure that
+`mem.closure` made from the allocator current at `Router.init`. It is never a
+`*f` borrow or a function-pointer value.
+
 `rc.param`, `rc.query`, `rc.form` and `rc.header` return `?string`: null when
 the request has no such value. `rc.queryEach(f)` calls `f(name, value)` for
 each query pair. A value with no `%` or `+` is a view of the request, and
