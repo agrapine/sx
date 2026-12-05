@@ -85,7 +85,7 @@ test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the
     defer arena.deinit();
     const a = arena.allocator();
     const io = testIo();
-    const dir = try std.fs.path.join(a, &.{ std.fs.path.dirname(corpus_paths.examples_dir).?, ".sx-tmp", "cli-uses-non-exempt-encryption" });
+    const dir = try std.fs.path.join(a, &.{ std.fs.path.dirname(corpus_paths.examples_dir).?, ".sx-tmp", try std.fmt.allocPrint(a, "cli-uses-non-exempt-encryption-{d}", .{std.c.getpid()}) });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     defer cwd.deleteTree(io, dir) catch {};
@@ -142,6 +142,65 @@ fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []
     try argv.appendSlice(a, &.{ corpus_paths.sx_exe, "test" });
     try argv.appendSlice(a, args);
     return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .environ_map = &env });
+}
+
+test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    // The runtime-only file is selected in the test binary, the file with a
+    // comptime stage in the compiler.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runtime.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "both.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    for ([_][]const u8{ "runtime.sx", "both.sx" }) |file| {
+        const none = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test" });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, none.term);
+        try std.testing.expect(std.mem.endsWith(u8, none.stderr, "error: no test matches the filter 'no_such_test' (--allow-empty accepts a run of no test)\n"));
+
+        const allowed = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test", "--allow-empty" });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, allowed.term);
+    }
+}
+
+test "a failed test names the sx test command that runs it alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fails.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"it's wrong\") {\n    try test.expectEqual(1, 2);\n}\n\n@test(\"it's right\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{"fails.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "    run it again: sx test 'fails.sx::it'\\''s wrong' --exact\n") != null);
+
+    const again = try runSxTest(a, io, abs_tmp, &.{ "fails.sx::it's wrong", "--exact" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, again.term);
+    try std.testing.expect(std.mem.indexOf(u8, again.stderr, "0 passed · 1 failed") != null);
 }
 
 test "sx test with stderr on a pipe writes a progress line each interval while the compile runs" {

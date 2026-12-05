@@ -1952,7 +1952,7 @@ fn sweepRoot(
     }
     if (skipped > 0)
         try notes.append(a, try std.fmt.allocPrint(a, "{s}: {d} example(s) skipped", .{ root_base, skipped }));
-    if (not_run > 0)
+    if (not_run > 0 and (report == .progress or corpusVerbose()))
         std.debug.print("[corpus-run] {s}: {d} example(s) not run: -Dfail-fast stopped the sweep at its first failure\n", .{ root_base, not_run });
     if (sweep_opts.timings) try printSlowest(a, items.items, outcomes);
     if (mode == .update)
@@ -2453,6 +2453,44 @@ test "sweepRoot: an example whose JIT fails and that `sx run` builds AOT in its 
     try std.testing.expectEqual(@as(usize, 1), sweep.ran);
     try std.testing.expectEqual(@as(usize, 1), failures.items.len);
     try std.testing.expect(std.mem.indexOf(u8, failures.items[0], "unresolved: the JIT failed and `sx run` fell back to an AOT build\n") != null);
+}
+
+test "sweepRoot: a fail_fast sweep runs no example after its first failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-fail-fast-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    for ([_][]const u8{ "first", "second" }) |name| {
+        const files = [_][2][]const u8{
+            .{ try std.fmt.allocPrint(a, "cat/{s}.sx", .{name}), "main :: () -> i32 { 3 }\n" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.exit", .{name}), "0\n" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.stdout", .{name}), "" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.stderr", .{name}), "" },
+        };
+        for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+            .data = f[1],
+        });
+    }
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{ .jobs = 1, .fail_fast = true });
+    try std.testing.expectEqual(@as(usize, 1), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), sweep.not_run);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
 }
 
 test "sweepRoot: ir_expect and ir_forbid hold the IR of an example to byte strings" {
@@ -2971,6 +3009,41 @@ test "object cache: second identical run hits, source edit invalidates" {
     const r3 = try runFixture(a, io, repo_root, fixture_rel);
     try std.testing.expectEqual(@as(u32, 42), termCode(r3.term));
     try std.testing.expect(timedStageRecorded(r3.stderr, "codegen"));
+}
+
+test "object cache: a --compile-only run stores the object and runs nothing" {
+    const io = test_io();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const fixture = try SandboxPath.own(a, "compile-only-warms.sx", .{});
+    defer fixture.remove(a, io, repo_root);
+
+    // The pid makes the first compile a miss: the cache outlives the run.
+    try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try fixture.abs(a, repo_root),
+        .data = try std.fmt.allocPrint(a, "// pid {d}\nmain :: () -> i32 {{ return 41; }}\n", .{std.c.getpid()}),
+    });
+    const warm = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", fixture.rel, "--time", "--cache", "--compile-only" },
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    });
+    try std.testing.expectEqual(@as(u32, 0), termCode(warm.term));
+    try std.testing.expect(timedStageRecorded(warm.stderr, "codegen"));
+    try std.testing.expect(!timedStageRecorded(warm.stderr, "jit"));
+
+    const ran = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", fixture.rel, "--time", "--cache" },
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    });
+    try std.testing.expectEqual(@as(u32, 41), termCode(ran.term));
+    try std.testing.expect(timedStageRecorded(ran.stderr, "cache"));
 }
 
 test "object cache: a compile that reaches the host is never served" {
