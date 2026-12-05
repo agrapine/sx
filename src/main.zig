@@ -356,19 +356,16 @@ pub fn main(init: std.process.Init) !void {
         const self_hash: ?u64 = if (enable_cache) compilerSelfHash(allocator, io) else null;
         const use_cache = self_hash != null;
         const key = sx.target.computeCacheKey(source, &comp.import_sources, target_config, self_hash orelse 0);
-        const cache_obj = cachePath(allocator, key, "o") catch std.process.exit(1);
+        const cache_entry = cachePath(allocator, key, "run") catch std.process.exit(1);
 
         timer.mark();
-        const obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef = blk: {
+        const program: struct { object: sx.llvm_api.c.LLVMMemoryBufferRef, inputs: sx.run_cache.Inputs } = blk: {
             if (use_cache) {
-                // Try loading cached .o from disk
-                var buf: sx.llvm_api.c.LLVMMemoryBufferRef = null;
-                var err_msg: [*c]u8 = null;
-                if (sx.llvm_api.c.LLVMCreateMemoryBufferWithContentsOfFile(cache_obj.ptr, &buf, &err_msg) == 0) {
+                if (loadRunEntry(allocator, io, cache_entry)) |entry| {
                     timer.record("cache");
-                    break :blk buf;
+                    const object = sx.llvm_api.c.LLVMCreateMemoryBufferWithMemoryRangeCopy(entry.object.ptr, entry.object.len, cache_entry.ptr);
+                    break :blk .{ .object = object, .inputs = entry.inputs };
                 }
-                if (err_msg != null) sx.llvm_api.c.LLVMDisposeMessage(err_msg);
             }
 
             // Cache MISS — codegen (including verification + optimization) and
@@ -383,18 +380,20 @@ pub fn main(init: std.process.Init) !void {
             const buf = comp.ir_emitter.?.emitObjectToMemory() catch std.process.exit(1);
             timer.record("emit");
 
-            // Save .o to cache (extract data before JIT takes ownership).
+            const inputs = jitInputs(allocator, &comp, root) catch std.process.exit(1);
+
+            // Save the entry before the JIT takes ownership of the object.
             // A later hit skips lowering, so a compile whose warnings or
             // compile-time host effects would vanish is never cached.
             if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects) {
-                saveObjectToCache(allocator, buf, io, cache_obj);
+                saveRunEntry(allocator, io, cache_entry, .{ .inputs = inputs, .object = memoryBufferBytes(buf) });
             }
 
-            break :blk buf;
+            break :blk .{ .object = buf, .inputs = inputs };
         };
 
         timer.mark();
-        const c_objects = compileCForJIT(allocator, io, &comp) catch {
+        const c_objects = compileCForJIT(allocator, io, program.inputs.c_units, target_config) catch {
             comp.renderDiagnostics();
             std.process.exit(1);
         };
@@ -406,9 +405,8 @@ pub fn main(init: std.process.Init) !void {
         // They also become PRIORITY search targets for the JIT, in
         // declaration order, consulted before the process-wide fallback.
         // They stay loaded until the process ends, as a built binary's do.
-        const libs = extractLibraries(allocator, root) catch std.process.exit(1);
         var priority_dylibs = std.ArrayList([:0]const u8).empty;
-        for (libs) |lib_name| {
+        for (program.inputs.libraries) |lib_name| {
             if (loadLibrary(allocator, lib_name, target_config.lib_paths)) |loaded_path| {
                 priority_dylibs.append(allocator, loaded_path) catch {};
             } else {
@@ -422,8 +420,7 @@ pub fn main(init: std.process.Init) !void {
         // it, so each `@framework` loads here as a built binary links it. A
         // framework the host does not have (UIKit on macOS) is skipped.
         if (comptime @import("builtin").os.tag == .macos) {
-            const fws = extractFrameworks(allocator, root) catch std.process.exit(1);
-            for (fws) |fw| loadFramework(allocator, fw, target_config.framework_paths);
+            for (program.inputs.frameworks) |fw| loadFramework(allocator, fw, target_config.framework_paths);
         }
 
         // JIT from precompiled object (relocation only, no IR compilation)
@@ -435,7 +432,7 @@ pub fn main(init: std.process.Init) !void {
         // test logs and human-eye reads interleave compile-time and
         // run-time output ambiguously. Only when top-level @run exists —
         // pure-runtime tests keep their current snapshots.
-        if (hasTopLevelRun(root)) {
+        if (program.inputs.has_top_level_run) {
             // Stay on the same stream as the @run output (stdout, via
             // core.flushInterpOutput): the
             // user doesn't distinguish build-time `print` from
@@ -445,7 +442,7 @@ pub fn main(init: std.process.Init) !void {
             const marker = "--- build done ---\n";
             _ = std.c.write(1, marker.ptr, marker.len);
         }
-        const exit_code = sx.target.runJITFromObject(obj_buf, c_objects, priority_dylibs.items) catch {
+        const exit_code = sx.target.runJITFromObject(program.object, c_objects, priority_dylibs.items) catch {
             // JIT failed — fall back to AOT
             timer.record("jit-fail");
             runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch std.process.exit(1);
@@ -462,11 +459,21 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// What `sx run` reads from `root` once lowering spliced the taken branch of
+/// each module-scope `inline if` into it.
+fn jitInputs(allocator: std.mem.Allocator, comp: *sx.core.Compilation, root: *const sx.ast.Node) !sx.run_cache.Inputs {
+    return .{
+        .c_units = try comp.collectCImportSources(),
+        .libraries = try extractLibraries(allocator, root),
+        .frameworks = try extractFrameworks(allocator, root),
+        .has_top_level_run = hasTopLevelRun(root),
+    };
+}
+
 /// Compile C sources from @import c blocks to in-memory objects for the JIT.
-fn compileCForJIT(allocator: std.mem.Allocator, io: std.Io, comp: *sx.core.Compilation) ![]sx.llvm_api.c.LLVMMemoryBufferRef {
-    const c_infos = try comp.collectCImportSources();
-    if (c_infos.len == 0) return &.{};
-    return try sx.c_import.compileCToObjects(allocator, io, c_infos, comp.target_config, .host_jit);
+fn compileCForJIT(allocator: std.mem.Allocator, io: std.Io, c_units: []const sx.c_import.CImportInfo, target_config: sx.target.TargetConfig) ![]sx.llvm_api.c.LLVMMemoryBufferRef {
+    if (c_units.len == 0) return &.{};
+    return try sx.c_import.compileCToObjects(allocator, io, c_units, target_config, .host_jit);
 }
 
 /// Compile C sources from @import c blocks to .o files for linking.
@@ -1256,12 +1263,15 @@ fn cachePath(allocator: std.mem.Allocator, key: u64, ext: []const u8) ![:0]const
     return try std.fmt.allocPrintSentinel(allocator, ".sx-cache/{x:0>16}.{s}", .{ key, ext }, 0);
 }
 
-fn saveObjectToCache(allocator: std.mem.Allocator, obj_buf: sx.llvm_api.c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
-    const c_api = sx.llvm_api.c;
-    const start = c_api.LLVMGetBufferStart(obj_buf);
-    const size = c_api.LLVMGetBufferSize(obj_buf);
-    if (start == null or size == 0) return;
-    const data = @as([*]const u8, @ptrCast(start))[0..size];
+/// The cache entry at `cache_path`, or null when the cache holds none there.
+fn loadRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const u8) ?sx.run_cache.Entry {
+    const bytes = std.Io.Dir.readFileAlloc(.cwd(), io, cache_path, allocator, .unlimited) catch return null;
+    return sx.run_cache.decode(allocator, bytes) catch null;
+}
+
+fn saveRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const u8, entry: sx.run_cache.Entry) void {
+    const data = sx.run_cache.encode(allocator, entry) catch return;
+    defer allocator.free(data);
     const tmp = std.fmt.allocPrint(allocator, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
     defer allocator.free(tmp);
     std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch return;
@@ -1269,6 +1279,11 @@ fn saveObjectToCache(allocator: std.mem.Allocator, obj_buf: sx.llvm_api.c.LLVMMe
     std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
         std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
     };
+}
+
+fn memoryBufferBytes(buf: sx.llvm_api.c.LLVMMemoryBufferRef) []const u8 {
+    const start: [*]const u8 = @ptrCast(sx.llvm_api.c.LLVMGetBufferStart(buf));
+    return start[0..sx.llvm_api.c.LLVMGetBufferSize(buf)];
 }
 
 fn hasTopLevelRun(root: *const sx.ast.Node) bool {

@@ -31,6 +31,7 @@ pub const core = @import("core.zig");
 pub const core_tests = @import("core.test.zig");
 pub const c_import = @import("c_import.zig");
 pub const c_import_tests = @import("c_import.test.zig");
+pub const run_cache = @import("run_cache.zig");
 pub const corpus_run_tests = @import("corpus_run.test.zig");
 pub const cli_tests = @import("cli.test.zig");
 pub const bench_report_tests = @import("bench_report.test.zig");
