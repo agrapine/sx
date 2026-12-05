@@ -7836,6 +7836,8 @@ test "?? binds tighter than * / % and looser than catch and as" {
         .{ "av as? i64 ?? 0", "(?? (as? av i64) 0)" },
         .{ "a ?? b as i64", "(?? a (as b i64))" },
         .{ "a ?? return b + c", "(?? a (return (add b c)))" },
+        .{ "a ?? b * c", "(mul (?? a b) c)" },
+        .{ "a * b ?? c", "(mul a (?? b c))" },
     });
 }
 
@@ -7845,6 +7847,11 @@ test "a bitwise operator binds tighter than a comparison" {
         .{ "a | b == c", "(eq (bit_or a b) c)" },
         .{ "if a & b == 0 then 1 else 2", "(if (eq (bit_and a b) 0))" },
     });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try e02FirstStmt(arena.allocator(), "f :: () { if a & b == 0 { } }");
+    try std.testing.expect(!s.data.if_expr.is_inline);
+    try std.testing.expectEqualStrings("(eq (bit_and a b) 0)", try e02Shape(arena.allocator(), s.data.if_expr.condition));
 }
 
 test "is and in chain with no comparison" {
@@ -8073,6 +8080,10 @@ test "round-trip print: parentheses where the operator tiers regroup" {
         .{ "(a ?? return 1) + 2", "(a ?? return 1) + 2" },
         .{ "if c then (a ?? if d { g(); }) else 2", "if c then (a ?? if d { g(); }) else 2" },
         .{ "(a is i64) == true", "(a is i64) == true" },
+        .{ "(a is i64) as bool", "(a is i64) as bool" },
+        .{ "(a ?? b) ?? c", "(a ?? b) ?? c" },
+        .{ "a & (b == c)", "a & (b == c)" },
+        .{ "(a in s) == true", "(a in s) == true" },
     }) |case| {
         const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
         try e02ExpectPrints(a, try e02FirstValue(a, src), case[1]);
