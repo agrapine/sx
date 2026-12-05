@@ -144,7 +144,6 @@ const RunDir = struct {
 /// deleted.
 const DeclaredOutputs = struct {
     bundle_app: ?SandboxPath = null,
-    apk_out: ?SandboxPath = null,
     escaped: ?[]const u8 = null,
 };
 
@@ -152,9 +151,6 @@ fn declaredOutputs(cfg: BuildConfig) DeclaredOutputs {
     var res: DeclaredOutputs = .{};
     if (cfg.bundle) |bc| {
         res.bundle_app = SandboxPath.parse(bc.app) orelse return .{ .escaped = bc.app };
-    }
-    if (cfg.apk) |ac| {
-        res.apk_out = SandboxPath.parse(ac.out) orelse return .{ .escaped = ac.out };
     }
     return res;
 }
@@ -540,10 +536,9 @@ const FileHolds = struct {
     bytes: []const []const u8,
 };
 
+/// The runner builds the APK at `apk_<name>.apk` in its run directory and
+/// deletes it, plus the bundler's intermediates beside it, after the check.
 const ApkCheck = struct {
-    /// Repo-relative output `.apk` path. Must be under `SANDBOX_DIR` — the
-    /// runner deletes it plus the bundler's intermediates beside it.
-    out: []const u8,
     bundle_id: []const u8,
     /// Zip entries asserted present (substring match against `unzip -l` output).
     expect: []const []const u8,
@@ -792,13 +787,14 @@ fn bundleFailure(
 }
 
 /// Remove the APK, the staged `.so`, and the bundler's intermediates
-/// (`<apk>.stage` dir, `<apk>.unaligned`/`.aligned`) so a smoke test leaves no
-/// litter.
+/// (`<apk>.stage` and `<apk>.assets` dirs, `<apk>.unaligned`/`.aligned`) so a
+/// smoke test leaves no litter.
 fn cleanupApk(a: std.mem.Allocator, io: std.Io, repo_root: []const u8, out_path: SandboxPath, so_path: SandboxPath) void {
     const targets = [_]SandboxPath{
         out_path,
         so_path,
         out_path.suffixed(a, ".stage") catch return,
+        out_path.suffixed(a, ".assets") catch return,
         out_path.suffixed(a, ".unaligned") catch return,
         out_path.suffixed(a, ".aligned") catch return,
         out_path.suffixed(a, ".idsig") catch return, // apksigner sidecar
@@ -1202,7 +1198,7 @@ fn runOne(
     // produced APK's zip entries and then returns, never falling through
     // to the stream snapshot comparison below.
     if (cfg.apk) |ac| {
-        const out_path = outputs.apk_out.?;
+        const out_path = try SandboxPath.own(a, "apk_{s}.apk", .{name});
         const out_abs = try out_path.abs(a, repo_root);
         // Android requires the shared-lib basename to start with `lib`.
         const so_path = try SandboxPath.own(a, "libsxapk_{s}.so", .{name});
@@ -1252,7 +1248,7 @@ fn runOne(
         var missing: std.ArrayList(u8) = .empty;
         for (ac.expect) |entry| {
             if (std.mem.indexOf(u8, list_res.stdout, entry) == null) {
-                try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: apk missing entry '{s}' in {s}\n", .{ name, entry, ac.out }));
+                try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: apk missing entry '{s}' in {s}\n", .{ name, entry, out_path.rel }));
             }
         }
         if (missing.items.len > 0)
@@ -2642,36 +2638,35 @@ test "sandbox: a declared output outside .sx-tmp is refused and never deleted" {
         try std.testing.expect(SandboxPath.parse(bad) == null);
 
         // The runner reports the sidecar and builds nothing — there is no
-        // `SandboxPath` for either output, so nothing can reach `rm -rf`.
+        // `SandboxPath` for the output, so nothing can reach `rm -rf`.
         const bundled = declaredOutputs(.{ .bundle = .{ .app = bad, .expect = &.{} } });
         try std.testing.expectEqualStrings(bad, bundled.escaped.?);
         try std.testing.expect(bundled.bundle_app == null);
 
-        const apked = declaredOutputs(.{ .apk = .{ .out = bad, .bundle_id = "co.example.x", .expect = &.{} } });
-        try std.testing.expectEqualStrings(bad, apked.escaped.?);
-        try std.testing.expect(apked.apk_out == null);
-
-        // Drive the cleanup the runner performs once a check is done. Both
-        // decisions resolve to "nothing to delete" — the deletion the sidecar
-        // asked for is the one that took `assets/` with it.
+        // Drive the cleanup the runner performs once a check is done. It
+        // resolves to "nothing to delete" — the deletion the sidecar asked
+        // for is the one that took `assets/` with it.
         if (bundled.bundle_app) |p| p.remove(a, io, root_abs);
-        if (apked.apk_out) |p| cleanupApk(a, io, root_abs, p, try SandboxPath.own(a, "libsxapk_x.so", .{}));
     }
 
     const after = try std.Io.Dir.readFileAlloc(.cwd(), io, canary_abs, a, .limited(MAX_OUTPUT));
     try std.testing.expectEqualSlices(u8, sentinel, after);
 
-    // A sandbox path is accepted, and cleanup removes it — plus the
-    // intermediates the APK bundler leaves beside it.
-    const good = declaredOutputs(.{ .apk = .{ .out = ".sx-tmp/x.apk", .bundle_id = "co.example.x", .expect = &.{} } });
+    // A sandbox path is accepted, and the cleanup of an APK removes it — plus
+    // the intermediates the APK bundler leaves beside it.
+    const good = declaredOutputs(.{ .bundle = .{ .app = ".sx-tmp/x.app", .expect = &.{} } });
     try std.testing.expect(good.escaped == null);
-    try std.testing.expectEqualStrings(".sx-tmp/x.apk", good.apk_out.?.rel);
+    try std.testing.expectEqualStrings(".sx-tmp/x.app", good.bundle_app.?.rel);
 
-    const litter_abs = try good.apk_out.?.abs(a, root_abs);
-    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, SANDBOX_DIR }));
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = litter_abs, .data = "apk" });
-    cleanupApk(a, io, root_abs, good.apk_out.?, try SandboxPath.own(a, "libsxapk_x.so", .{}));
-    if (std.Io.Dir.access(.cwd(), io, litter_abs, .{})) |_| return error.TestUnexpectedResult else |_| {}
+    const apk = try SandboxPath.own(a, "x.apk", .{});
+    const litter = [_]SandboxPath{ apk, try apk.suffixed(a, ".assets") };
+    for (litter) |p| {
+        const abs = try p.abs(a, root_abs);
+        try std.Io.Dir.createDirPath(.cwd(), io, std.fs.path.dirname(abs).?);
+        try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = abs, .data = "apk" });
+    }
+    cleanupApk(a, io, root_abs, apk, try SandboxPath.own(a, "libsxapk_x.so", .{}));
+    for (litter) |p| if (std.Io.Dir.access(.cwd(), io, try p.abs(a, root_abs), .{})) |_| return error.TestUnexpectedResult else |_| {};
 }
 
 test "parseBuildConfig: defaults, fields, unknown key" {
@@ -2708,9 +2703,8 @@ test "parseBuildConfig: defaults, fields, unknown key" {
     try std.testing.expectEqual(@as(usize, 2), bnd.bundle.?.expect.len);
     try std.testing.expectEqualStrings("Contents/Info.plist", bnd.bundle.?.expect[1]);
 
-    const apk = try parseBuildConfig(a, "{ \"apk\": { \"out\": \".sx-tmp/x.apk\", \"bundle_id\": \"co.example.x\", \"expect\": [\"AndroidManifest.xml\", \"classes.dex\", \"lib/arm64-v8a/\"] } }");
+    const apk = try parseBuildConfig(a, "{ \"apk\": { \"bundle_id\": \"co.example.x\", \"expect\": [\"AndroidManifest.xml\", \"classes.dex\", \"lib/arm64-v8a/\"] } }");
     try std.testing.expect(apk.apk != null);
-    try std.testing.expectEqualStrings(".sx-tmp/x.apk", apk.apk.?.out);
     try std.testing.expectEqualStrings("co.example.x", apk.apk.?.bundle_id);
     try std.testing.expectEqual(@as(usize, 3), apk.apk.?.expect.len);
     try std.testing.expectEqualStrings("lib/arm64-v8a/", apk.apk.?.expect[2]);
