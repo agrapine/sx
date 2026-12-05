@@ -35,8 +35,9 @@ targets above.
 - `ssl`: the C++ sources of libssl, with `-fno-exceptions -fno-rtti` and
   `_GLIBCXX_NO_ASSERTIONS` (libstdc++ 15 asserts in an unoptimized build,
   through a function of its runtime library). It uses no C++ runtime
-  library. Its C++ standard headers come from the host, so it does not
-  compile for a `--self-contained` or a cross target.
+  library. A build that takes its libc headers from the bundled zig (a
+  `--self-contained` or a cross build) gives it the libc++ headers of that
+  zig, and any other build gives it the C++ headers of the host.
 
 The defines are those of the upstream CMake build for a Release build, with
 two left out: `_XOPEN_SOURCE=700` (needed by upstream only under a strict

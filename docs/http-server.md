@@ -779,14 +779,12 @@ main :: () -> i32 {
   through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
   setup failure drops the connection — **it is never served in the clear**.
 - `Server.fromFiles(cert, key, opts)` loads a PEM cert chain + private key from
-  disk; `Server.fromPem(certPem, keyPem, opts)` takes the bytes directly. Both
+  disk. `Server.fromPem(certPem, keyPem, opts)` takes the bytes directly. Both
   take `context.allocator` and give a server that `deinit` frees. A bad
   cert/key raises a `tls.Err` naming the step that failed (`Read`, `Seed`,
   `Cert`, `Key`, `Config`, `Ticket`) with nothing left to `deinit`.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
-  vendored (no system TLS library) and links into the binary. The libssl of
-  AWS-LC is C++: it compiles only in a native build, as `@import c` gives a
-  C++ source no C++ standard header in a `--self-contained` or cross build.
+  vendored (no system TLS library) and links into the binary.
 - **ALPN**: `opts.alpn` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
@@ -805,9 +803,9 @@ main :: () -> i32 {
   AWS-LC session frees its `SSL` object, and an mbedTLS session frees its
   record buffers. A close_notify from the peer is a clean end, a
   NewSessionTicket is passed over, and a KeyUpdate moves the kernel to the
-  next key of the peer; one that asks for an update is answered with a
-  KeyUpdate and the next sending key. Where the kernel takes no keys, the
-  backend keeps the records.
+  next key of the peer. The session answers a KeyUpdate that asks for an
+  update with a KeyUpdate of its own and the next sending key. Where the
+  kernel takes no keys, the backend keeps the records.
 - **Suites**: a TLS 1.3 server picks `TLS_AES_128_GCM_SHA256` first among the
   suites the client offers.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
@@ -928,8 +926,8 @@ ENTRYPOINT ["/sx-app"]
   details.
 - **TLS**: native TLS is vendored (AWS-LC on Linux x86-64 and aarch64,
   mbedTLS elsewhere, compiled via `@import c`), so a build links the crypto
-  with no per-target archive to ship. See *Native TLS (HTTPS)* above; or
-  terminate TLS at a proxy.
+  with no per-target archive to ship. See *Native TLS (HTTPS)* above. A
+  proxy can also terminate TLS.
 
 ### Observability
 
@@ -998,8 +996,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 **Stable subset (cont.):**
 
 - **Native TLS (HTTPS)** — `Config.tls` over vendored AWS-LC or mbedTLS
-  (TLS 1.2 + 1.3), with ALPN, SNI / multi-cert, and client-cert auth (mTLS);
-  see *Native TLS (HTTPS)* above. An explicit min-version pin is future work.
+  (TLS 1.2 + 1.3), with ALPN, SNI / multi-cert, and client-cert auth (mTLS).
+  See *Native TLS (HTTPS)* above. An explicit min-version pin is future work.
 - **Blocking HTTP/1.1 client** (`http.Client`) — sessions
   (`open`/`openAddr`/`sendOn`/`recvOn`/`closeConn` under `ClientOpts`):
   resolver or `Addr` dialing (unix included), connect + per-op I/O
@@ -1008,10 +1006,10 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   and the hostname against the authorities the platform trusts: the
   Security framework on iOS and macOS, the distribution's CA bundle on
   Linux, the system store on Android, and `tls.Err.Store` on any other
-  target; `Client.init(.ca{pem})` and `Client.init(.caFile{path})` verify
-  against an explicit trust anchor and the hostname, the loudly-named
-  `Client.init(.insecure)` verifies nothing; TLS 1.3 session tickets
-  handled), chunked transfer decoding
+  target. `Client.init(.ca{pem})` and `Client.init(.caFile{path})` verify
+  against an explicit trust anchor and the hostname, and the loudly-named
+  `Client.init(.insecure)` verifies nothing. The client takes TLS 1.3
+  session tickets), chunked transfer decoding
   plus bounded transparent gzip/deflate content decoding, and truncated
   responses surfaced as errors — never a padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
@@ -1030,7 +1028,7 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   fresh-dial retry for the stale-keep-alive race.
 - **Blocking HTTP/2 client** (`http.H2Conn`) — one TLS connection to one
   origin that agreed on `h2` through ALPN (`tls.Client.init(trust,
-  .{ alpn = .["h2"] })` offers it; `TlsConn.alpn()` answers what the handshake
+  .{ alpn = .["h2"] })` offers it, and `TlsConn.alpn()` answers what the handshake
   agreed on), carrying one request at a time: HPACK heads with Huffman
   strings and the dynamic table, CONTINUATION, padding, SETTINGS and PING
   answered, flow control in both directions, and `H2Err.Closed` for a
