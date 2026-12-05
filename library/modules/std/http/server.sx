@@ -325,6 +325,10 @@ Config :: struct {
 }
 
 private READ_BUF_INITIAL :: 16384;
+
+// The interim response to a request with `Expect: 100-continue`.
+private CONTINUE_HEAD :: "HTTP/1.1 100 Continue\r\n\r\n";
+
 // The receive buffers of a worker on io_uring, 2 KiB each. Each completion
 // gives its buffer back at once, so the count bounds the bytes between the
 // kernel and the next turn of the worker, not the connections. A receive
@@ -451,6 +455,10 @@ private onConnSentLarge :: (op: *event.RingOp, res: i32, flags: u32) {
 
 private onConnSentZc :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connSentZc(op.done as i64, res, flags);
+}
+
+private onConnContinueSent :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).connContinueSent(op.done as i64, res);
 }
 
 private onConnInstall :: (op: *event.RingOp, res: i32, flags: u32) {
@@ -784,6 +792,17 @@ private Conn :: struct {
         if self.readHead == 0 { return; }
         base := self.readMem();
         if self.readLen > 0 { @memmove(base, self.readBuf, self.readLen); }
+        self.readBuf = base;
+        self.readCap += self.readHead;
+        self.readHead = 0;
+    }
+
+    // The `n` bytes at the cursor are consumed, and the bytes after them go
+    // to the start of the memory of the read buffer.
+    readSlide :: (self: *Conn, n: i64) {
+        base := self.readMem();
+        self.readLen -= n as u32;
+        if self.readLen > 0 { @memmove(base, *self.readBuf[n], self.readLen); }
         self.readBuf = base;
         self.readCap += self.readHead;
         self.readHead = 0;
@@ -1180,9 +1199,7 @@ private runFiberJob :: (job: *FiberJob) {
             }
             // The consumed request bytes go: a streamed dispatch consumed its
             // head at the dispatch.
-            rest := conn.readLen - job.consumed;
-            if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[job.consumed], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(job.consumed);
             conn.resetParse();
             conn.put(.fiberEarly, early);
             conn.deadline = null;
@@ -2540,7 +2557,7 @@ WorkerServer :: struct {
         c.wop.waiter = self;
         c.wop.done = slot as u32;
         c.wop.handler = onConnWrite;
-        if !evm.evented.watchWriteOnce(self.core?!, c.fd, *c.wop) { raise .Register; }
+        if !evm.evented.watchWriteOnce(self.core?!, c.fd, *c.wop, c.has(.direct)) { raise .Register; }
         c.on(.writeInFlight);
     }
 
@@ -2592,13 +2609,20 @@ WorkerServer :: struct {
     }
 
     // The event of the write watch of the connection in `slot`: readiness,
-    // or the cancel of `writeOff` (a negative `res`).
+    // the cancel of `writeOff` (-ECANCELED), or a fault of the watch (another
+    // negative `res`), which closes the connection.
     connWriteReady :: (self: *WorkerServer, slot: i64, res: i32) {
         c: *Conn = self.slotAt(slot);
         c.off(.writeInFlight);
         c.off(.writeCanceling);
         if c.state == CONN_FREE or !c.has(.watching) {
             self.settleDrain(slot);
+            return;
+        }
+        if res < 0 and res != -posix.ECANCELED {
+            self.emit(EventKind.WRITE_FAULT, slot, 0);
+            self.connClose(slot);
+            self.redriveAll();
             return;
         }
         gen := c.gen;
@@ -3058,6 +3082,29 @@ WorkerServer :: struct {
             self.largeSent(slot, c);
             self.redriveAll();
         }
+    }
+
+    // The completion of the ring send of the interim 100 Continue of the
+    // connection in `slot`. An interim that went in part or not at all
+    // closes the connection. A response that its handler staged meanwhile
+    // goes next.
+    connContinueSent :: (self: *WorkerServer, slot: i64, res: i32) {
+        c: *Conn = self.slotAt(slot);
+        c.off(.writeInFlight);
+        c.off(.writeCanceling);
+        if c.state == CONN_FREE or !c.has(.watching) {
+            self.settleDrain(slot);
+            return;
+        }
+        if res as i64 != CONTINUE_HEAD.len {
+            self.emit(EventKind.WRITE_FAULT, slot, 0);
+            self.connClose(slot);
+            self.redriveAll();
+            return;
+        }
+        countAdd(*self.stBytesOut, res as i64);
+        if c.outSent < c.outLen or c.has(.vecOut) { self.writeMore(slot, false); }
+        self.redriveAll();
     }
 
     // A ring send of `slot` gave -EAGAIN with no byte sent: a SENDMSG that
@@ -4640,10 +4687,13 @@ WorkerServer :: struct {
 
     // The read buffer of `conn` holds no byte and no view: a buffer of the
     // pool size goes back to the pool. A buffer of another size stays with
-    // the slot for its next request. A ring buffer (`ringView`) is smaller
-    // than the pool size: the end of `connRecv` gives it back.
+    // the slot for its next request, whole. A ring buffer (`ringView`) is
+    // smaller than the pool size: the end of `connRecv` gives it back.
     idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readMemCap() as i64 != self.readPoolSize { return; }
+        if conn.readMemCap() as i64 != self.readPoolSize {
+            conn.readCompact();
+            return;
+        }
         self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
@@ -4699,9 +4749,14 @@ WorkerServer :: struct {
 
     // The connection of `conn` closed: a read buffer of the pool size goes
     // back to the pool, and a buffer that a receive grew past `readBufCap`
-    // goes to the allocator. A buffer between the two stays with the slot.
+    // goes to the allocator. A buffer between the two stays with the slot,
+    // whole and empty.
     closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap { return; }
+        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap {
+            conn.readLen = 0;
+            conn.readCompact();
+            return;
+        }
         self.giveReadBuf(conn);
     }
 
@@ -4977,15 +5032,21 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         if c.has(.contSent) { return true; }
         c.on(.contSent);
-        msg := "HTTP/1.1 100 Continue\r\n\r\n";
-        // On a direct descriptor the interim goes as a ring send of its
-        // own where no send is in flight: a send queued behind another can
-        // pass it, and the interim is left out then.
+        msg := CONTINUE_HEAD;
+        // On a direct descriptor the interim is the ring send of `wop`: no
+        // response waits before it (`waitingOut`), and a response staged
+        // after it goes at its completion (`connContinueSent`).
         if c.has(.direct) {
             inline if @host.os == .linux {
-                if !c.has(.writeInFlight) and evm.evented.sendDirectQuiet(self.core?!, c.fd, msg) {
-                    countAdd(*self.stBytesOut, msg.len);
+                c.wop.waiter = self;
+                c.wop.done = slot as u32;
+                c.wop.handler = onConnContinueSent;
+                if !evm.evented.sendQueued(self.core?!, c.fd, msg, *c.wop, true) {
+                    self.emit(EventKind.WRITE_FAULT, slot, 0);
+                    self.connClose(slot);
+                    return false;
                 }
+                c.on(.writeInFlight);
             }
             return true;
         }
@@ -5245,9 +5306,7 @@ WorkerServer :: struct {
                     bx.bodyRemaining = hd.clen;
                 }
                 conn.state = CONN_BODY;
-                rest := conn.readLen - hdrTotal;
-                if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
-                conn.readLen = rest as u32;
+                conn.readSlide(hdrTotal);
                 conn.resetParse();
                 self.setDeadline(slot, conn, self.requestMs);
                 return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
@@ -5274,9 +5333,7 @@ WorkerServer :: struct {
             // From here the front of readBuf is body framing. The slot is
             // whole before the task starts: a task with no memory for a
             // fiber runs at once.
-            rest := conn.readLen - hdrTotal;
-            if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(hdrTotal);
             conn.resetParse();
             // The request deadline bounds body progress: pumpBody refreshes
             // it on each piece.
@@ -5580,8 +5637,7 @@ WorkerServer :: struct {
             // cursor: `serveBuffered` compacts once after the burst.
             conn.readTake(consumed);
         } else {
-            if consumed > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(consumed);
         }
         conn.resetParse();
         if detached or streamed {
@@ -6077,9 +6133,12 @@ WorkerServer :: struct {
         while true {
             // A write watch in flight holds `wop`: the write goes
             // through it. A direct descriptor takes only ring sends: the
-            // completion of the send in flight goes on.
+            // completion of the send in flight goes on. That send can be
+            // the interim 100 Continue, which leaves the state as it is:
+            // the staged response holds the slot in CONN_WRITING.
             if c.has(.direct) and (c.outSent < c.outLen or c.has(.vecOut)) {
-                if !c.has(.writeInFlight) { self.sendRing(slot, c); }
+                if c.has(.writeInFlight) { c.state = CONN_WRITING; }
+                else { self.sendRing(slot, c); }
                 return;
             }
             if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {

@@ -5,7 +5,9 @@
 @import "modules/std/test.sx";
 dupSide :: @import "testdata/duplicate_import_side.sx";
 evm :: @import "modules/std/evented.sx";
-ur :: @import "modules/std/net/uring.sx";
+inline if @host.os == .linux {
+    ur :: @import "modules/std/net/uring.sx";
+}
 
 private contains :: (hay: string, needle: string) -> bool {
     if needle.len > hay.len { return false; }
@@ -1899,6 +1901,238 @@ pipelineCursor :: scope {
                 while at + want.len <= text.len and text[at .. at + want.len] != want { at += 1; }
                 try test.expect(at + want.len <= text.len, want);
                 at += want.len;
+            }
+        }
+    }
+}
+
+retainedReadBuf :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = req.path; }
+
+    // A connection that ends in the burst of its requests closes in the
+    // dispatch of the burst where its write takes all bytes at once: on
+    // epoll and kqueue.
+    @test("a connection that closes in a pipelined burst leaves the read buffer that its slot keeps whole, with the cursor at its start") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        inline if @host.os == .linux { ev.backend = .epoll; }
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 1 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            pad : [*]u8 = context.allocator.allocBytes(20000, 1);
+            defer context.allocator.deallocBytes(pad);
+            @memset(pad, 'a', 20000);
+            buf : [4096]u8 = ---;
+            sh := srv.shard;
+            round := 0;
+            while round < 3 {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                total : i64 = 0;
+                if round == 0 {
+                    sendAll(fd, "POST /big HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n");
+                    sendAll(fd, string{ ptr = pad, len = 20000 });
+                    try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/big"), "the large request is served");
+                    total = 0;
+                }
+                sendAll(fd, "GET /one HTTP/1.1\r\nHost: t\r\n\r\nGET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\nGET /three HTTP/1.1\r\nHost: t\r\n\r\n");
+                try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/two"), "the burst is served");
+                c.close(fd);
+                tries := 0;
+                while tries < 500 and sh.slotAt(0).state != 0 {
+                    pump(1);
+                    tries += 1;
+                }
+                slot := sh.slotAt(0);
+                try test.expectEqual(slot.state, 0 as u8);
+                try test.expect(slot.readCap > 16384, "the slot keeps the read buffer of the large request");
+                try test.expectEqual(slot.readHead, 0 as u32);
+                round += 1;
+            }
+        }
+    }
+}
+
+interimContinue :: scope {
+    served : *http.Server = null;
+    sawDirect := false;
+    sawSending := false;
+
+    // Answers with no read of the body. On a direct descriptor the 100
+    // Continue of the request is in flight as the handler runs.
+    route :: (req: *http.Request, resp: *http.Response) {
+        sh := served.shard;
+        i : i64 = 0;
+        while i < sh.slotHigh {
+            if sh.slotAt(i).state != 0 {
+                sawDirect = sh.slotAt(i).has(.direct);
+                sawSending = sh.slotAt(i).has(.writeInFlight);
+            }
+            i += 1;
+        }
+        resp.body = "staged";
+    }
+
+    @test("a response that a handler stages while the 100 Continue of a direct descriptor is in flight goes after the 100 Continue") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, streamRequestBody = true };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            served = *srv;
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            buf : [4096]u8 = ---;
+            total : i64 = 0;
+            sendAll(fd, "POST /up HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n");
+            try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "staged"), "the response is served");
+            try test.expectEqual(sawSending, sawDirect);
+            text := buf[0 .. total];
+            first := "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n";
+            try test.expect(text.len >= first.len and text[0 .. first.len] == first, "the 100 Continue goes first");
+        }
+    }
+
+    // The body goes past the first 2 KiB receive buffer: the 100 Continue
+    // goes after the first receive, and the rest of the body and the end
+    // of the stream come before its completion.
+    @test("a client that ends its stream while the 100 Continue of a direct descriptor is in flight gets the 100 Continue, then the response") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            served = *srv;
+            sawDirect = false;
+            sawSending = false;
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            head := "POST /up HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 3000\r\n\r\n";
+            msg : [*]u8 = context.allocator.allocBytes(head.len + 3000, 1);
+            defer context.allocator.deallocBytes(msg);
+            @memcpy(msg, head.ptr, head.len);
+            @memset(*msg[head.len], 'b', 3000);
+            n, we := socket.writeNb(fd, msg, head.len + 3000);
+            try test.expect(!we and n == head.len + 3000, "the request goes in one write");
+            socket.shutdown(fd, socket.SHUT_WR);
+            buf : [4096]u8 = ---;
+            total : i64 = 0;
+            try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "staged"), "the response is served");
+            try test.expectEqual(sawSending, sawDirect);
+            text := buf[0 .. total];
+            first := "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n";
+            try test.expect(text.len >= first.len and text[0 .. first.len] == first, "the 100 Continue goes first");
+        }
+    }
+}
+
+inline if @host.os == .linux {
+    directWriteWatch :: scope {
+        // The last event of an op.
+        Seen :: struct {
+            op: event.RingOp = .{};
+            res: i32 = 0;
+            count: i64 = 0;
+            ended: bool = false;
+        }
+
+        onSeen :: (op: *event.RingOp, res: i32, flags: u32) {
+            s : *Seen = @reinterpret(*Seen, op);
+            s.res = res;
+            s.count += 1;
+            if (flags & ur.IORING_CQE_F_MORE) == 0 { s.ended = true; }
+        }
+
+        waitFor :: (s: *Seen) -> bool {
+            tries := 0;
+            while s.count == 0 and tries < 2000 {
+                pump(1);
+                tries += 1;
+            }
+            s.count > 0
+        }
+
+        // The slot of the direct descriptor is not a descriptor of the
+        // process: a watch of the process descriptor of its number reports
+        // another file, or -EBADF.
+        @test("a write watch of a direct descriptor reports once the socket of its slot takes bytes") {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                if !evm.evented.registerDirect(*ev, 16) { return; }
+                wild, _ := socket.parseAddr("127.0.0.1", 0);
+                l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+                defer c.close(l);
+                try test.expect(socket.bindTo(l, *wild) == 0 and socket.listen(l, 4) == 0, "listener");
+                port := socket.localPort(l) ?? { return test.expect(false, "port"); };
+                acc : Seen = .{};
+                acc.op.handler = onSeen;
+                try test.expect(evm.evented.acceptMultiDirect(*ev, l, *acc.op), "accept");
+                defer {
+                    _ = evm.evented.cancelMulti(*ev, *acc.op);
+                    while !acc.ended { pump(1); }
+                }
+                peer := dialPort(port);
+                try test.expect(peer >= 0, "dial");
+                defer c.close(peer);
+                try test.expect(waitFor(*acc), "accepted");
+                slot := acc.res;
+                try test.expect(slot >= 0, "a direct descriptor");
+                defer { _ = evm.evented.closeDirect(*ev, slot); }
+
+                // The socket of the slot fills through a descriptor of the
+                // process, which then closes.
+                inst : Seen = .{};
+                inst.op.handler = onSeen;
+                if !evm.evented.installDirect(*ev, slot, *inst.op) { return; }
+                try test.expect(waitFor(*inst) and inst.res >= 0, "install");
+                pfd := inst.res;
+                socket.setNonblocking(pfd);
+                junk : [65536]u8 = ---;
+                @memset(*junk[0], 'j', 65536);
+                while true {
+                    _, we := socket.writeNb(pfd, *junk[0], 65536);
+                    if we { break; }
+                }
+                c.close(pfd);
+
+                w : Seen = .{};
+                w.op.handler = onSeen;
+                try test.expect(evm.evented.watchWriteOnce(*ev, slot, *w.op, true), "watch");
+                pump(50);
+                try test.expectEqual(w.count, 0);
+                tries := 0;
+                while w.count == 0 and tries < 2000 {
+                    while true {
+                        _, re := socket.readNb(peer, *junk[0], 65536);
+                        if re { break; }
+                    }
+                    pump(1);
+                    tries += 1;
+                }
+                try test.expectEqual(w.count, 1);
+                try test.expect(w.res > 0 and (w.res & event.READY_OUT) != 0, "the socket takes bytes");
             }
         }
     }
