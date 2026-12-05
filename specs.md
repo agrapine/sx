@@ -311,6 +311,7 @@ usage := \\usage: sx <file>
 | `-`      | subtraction / negation |
 | `*`      | multiplication   |
 | `/`      | division         |
+| `%`      | remainder        |
 | `==`     | equality         |
 | `!=`     | inequality       |
 | `<`      | less than        |
@@ -327,6 +328,9 @@ usage := \\usage: sx <file>
 | `or`     | logical OR (short-circuit)  |
 | `??`     | default: optional payload |
 | `?!`     | force-unwrap optional |
+| `as`     | cast to a written type (§Casts) |
+| `as?`    | checked query of an erased value (§Casts) |
+| `catch`  | fallback of a failable (§12 Error Handling) |
 | `!`      | logical NOT (prefix) |
 | `in`     | membership test (tuples)    |
 | `is`     | type classification (§The `is` Operator) |
@@ -334,6 +338,7 @@ usage := \\usage: sx <file>
 | `-=`     | sub-assign       |
 | `*=`     | mul-assign       |
 | `/=`     | div-assign       |
+| `%=`     | remainder-assign |
 | `&=`     | bitwise AND assign |
 | `\|=`    | bitwise OR assign  |
 | `^=`     | bitwise XOR assign |
@@ -2422,6 +2427,14 @@ A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`); the
 result is then the payload. The left operand is an optional: a failable takes
 its default with `catch` ([§12 Error Handling](#12-error-handling)).
 
+`??` binds tighter than the arithmetic, bitwise, comparison and logical
+operators, and looser than `as`, `as?`, `catch` and the unary `try`. A
+computed default goes in parentheses:
+```sx
+c := x ?? 1 + 2;       // (x ?? 1) + 2 = 44
+d := y ?? (b + 1);     // a computed default: 100
+```
+
 #### Safe Unwrap (`if val := expr`)
 Binds the payload to a variable if present:
 ```sx
@@ -3534,9 +3547,10 @@ or an `@OpenSet` value — whether it holds a `T`. Its type is `?T`: the
 value on a match, `null` otherwise. The target always takes one optional
 level and never flattens, so `av as? ?i64` is `??i64`.
 
-`as` and `as?` bind tighter than `* / %` and looser than the unary
-operators and the postfix operators, and they chain left to right. A `?`
-glued to `as` makes the query; a spaced `?` opens an optional target.
+`as` and `as?` bind tighter than every other binary operator, `catch` and
+`??` included, and looser than the unary operators and the postfix
+operators. They chain left to right. A `?` glued to `as` makes the query; a
+spaced `?` opens an optional target.
 
 ```sx
 b := a as i8;               // narrow (truncates)
@@ -4865,24 +4879,33 @@ Everything in `sx` is expression-oriented where possible.
 
 | Prec | Operators | Notes |
 |------|-----------|-------|
-| 10 (highest) | `*`, `/`, `%` | multiplication, division, modulo |
-| 9 | `+`, `-` | addition, subtraction |
-| 8 | `<<`, `>>` | shifts |
-| 7 | `<`, `<=`, `>`, `>=`, `==`, `!=` | comparisons (chainable) |
-| 7 | `is`, `in` | type classification / membership; non-chaining |
+| 12 (highest) | `as`, `as?` | cast and checked query ([§Casts](#casts-x-as-t-and-x-as-t)); left-associative |
+| 11 | `catch` | fallback of a failable (`x catch \|e\| fallback`, §12); right-associative |
+| 10 | `??` | default: optional payload (§2); right-associative |
+| 9 | `*`, `/`, `%` | multiplication, division, remainder |
+| 8 | `+`, `-` | addition, subtraction |
+| 7 | `<<`, `>>` | shifts |
 | 6 | `&` | bitwise AND |
 | 5 | `^` | bitwise XOR |
 | 4 | `\|` | bitwise OR |
-| 3 | `and` | logical AND (short-circuit) |
-| 2 | `or` | logical OR (short-circuit) |
-| 1 (lowest) | `??` | default: optional payload (§2); right-associative |
+| 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` | comparisons (chainable) |
+| 3 | `is`, `in` | type classification / membership; non-chaining |
+| 2 | `and` | logical AND (short-circuit) |
+| 1 (lowest) | `or` | logical OR (short-circuit) |
 
-`try` is a unary prefix in the same tier as `xx` / `*` / `-` / `!` / `~`
-(tighter than every binary operator, including `??`), and so is a jump
-([§Jumps](#jumps)); `?!` is postfix
-force-unwrap and `catch` is a postfix attached to a failable expression. So
-`try find(k) ?? 0` parses as `(try find(k)) ?? 0`. See
-[§12 Error Handling](#12-error-handling).
+Tiers 9 to 4, 2 and 1 are left-associative, and tier 3 chains its
+comparisons ([§Chained Comparisons](#chained-comparisons)). The unary
+prefixes `-`, `--`, `*`, `!`, `~`, `xx` and `try` bind tighter than every
+binary operator, and so does a jump ([§Jumps](#jumps)). The postfix forms (a
+call, an index, a `.field`, the force-unwrap `?!`) bind tighter than a
+prefix. So
+`try find(k) ?? 0` is `(try find(k)) ?? 0`, `x & mask == 0` is
+`(x & mask) == 0`, and `a ?? b + c` is `(a ?? b) + c`.
+
+`is` and `in` chain with no operator of their tier: `a is T == b`,
+`a == b is T` and `a in b in c` are parse errors, and parentheses give the
+grouping (`(a is T) == b`). See [§12 Error Handling](#12-error-handling) for
+`catch`.
 
 ### Arithmetic
 Standard infix: `+`, `-`, `*`, `/` with usual precedence (`*`/`/` before `+`/`-`).
@@ -4933,7 +4956,7 @@ Mixed operators are allowed: `a < b <= c > d` means `a < b and b <= c and c > d`
 
 `is` asks whether the left operand's type satisfies the static description on
 the right. It is a reserved infix keyword at comparison precedence, and it does
-**not** chain: `a is int is bool` is a parse error.
+**not** chain: `a is int is bool` and `a is int == true` are parse errors.
 
 ```sx
 n : i64 = 5;
@@ -7601,7 +7624,7 @@ v := try {
 
 Expression form — the fallback of a failable. It handles the
 error inline. `catch` is followed by an optional binding in **pipes**
-(`catch |e|`) — like a match-arm payload capture — and then one expression: a
+(`catch |e|`) — like a match-arm payload capture — and then the fallback: a
 value, a jump, a `match` or a block.
 
 ```sx
@@ -7618,10 +7641,12 @@ conn := dial(addr) catch |e| {
 };
 ```
 
-The body is a whole expression, as the right side of `??` is, so nothing to the
-right of a `catch` is outside it: `open(4) catch 1 + 2` is
-`open(4) catch (1 + 2)`. A `catch` that is an operand is parenthesized:
-`(open(4) catch 1) + 2`.
+`catch` is a binary operator at tier 11
+([§Operator Precedence](#operator-precedence)), and it is right-associative. It
+binds tighter than `??` and the arithmetic, bitwise, comparison and logical
+operators, and looser than `as`, `as?` and the unary `try`. So
+`open(4) catch 1 + 2` is `(open(4) catch 1) + 2`, and a computed fallback goes
+in parentheses or a block: `open(4) catch (1 + 2)`.
 
 After `catch`, a leading `|` opens the binding: `f() catch |x| x` binds the
 error to `x`. A closure literal used as the fallback is parenthesized —
@@ -7660,8 +7685,9 @@ x := mustInit() catch |e| { 0 };              // ERROR: nothing to bind
 Give the callee a value channel (`-> (T, !E)`) where the handled expression
 must produce a result.
 
-**Chains.** As the body is a whole expression, a `catch` in it takes the next
-attempt: `a() catch b() catch 0` is `a() catch (b() catch 0)`. Attempts run
+**Chains.** `catch` is right-associative, so a `catch` after a fallback takes
+that fallback as its attempt: `a() catch b() catch 0` is
+`a() catch (b() catch 0)`. Attempts run
 left to right and stop at the first success. A bare attempt in a body
 hands its failure to the `catch` after it, and the chain ends in a value, a
 jump, or a `try`, which propagates the last failure. A binding takes the error
@@ -7681,7 +7707,7 @@ chain that propagates keeps the frame of each failed attempt
 **Failable optionals.** `??` defaults an optional only (§2 Optional Types). A
 failable whose value is an optional takes each default with its own operator:
 `try find(k) ?? continue` propagates the error and defaults `null`, and
-`(find(k) catch null) ?? continue` turns the error into `null` first.
+`find(k) catch null ?? continue` turns the error into `null` first.
 
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).
@@ -8032,10 +8058,21 @@ for_expr        = 'for' [for_capture (',' for_capture)* 'in'] for_iter (',' for_
 for_iter        = expr [range_op [expr]]
 range_op        = '..' | '..=' | '..<' | '<..' | '<..=' | '<..<' | '=..' | '=..=' | '=..<'
 for_capture     = ['*'] IDENT [':' type]   // the type is the ELEMENT type
-binary          = binop_expr ('??' binary)?         // `??` is right-associative
-binop_expr      = catch_expr (binop catch_expr)*
-catch_expr      = unary ('catch' ('|' IDENT '|')? expr)?
+binary          = and_expr ('or' and_expr)*        // the tiers of §Operator Precedence
+and_expr        = cmp_expr ('and' cmp_expr)*
+cmp_expr        = bor_expr (cmp_op bor_expr (cmp_op bor_expr)* | 'is' type | 'in' bor_expr)?
+                  // a comparison chain is one expression; `is` and `in` chain with nothing
+cmp_op          = '==' | '!=' | '<' | '<=' | '>' | '>='
+bor_expr        = bxor_expr ('|' bxor_expr)*
+bxor_expr       = band_expr ('^' band_expr)*
+band_expr       = shift_expr ('&' shift_expr)*
+shift_expr      = add_expr (('<<' | '>>') add_expr)*
+add_expr        = mul_expr (('+' | '-') mul_expr)*
+mul_expr        = coalesce (('*' | '/' | '%') coalesce)*
+coalesce        = catch_expr ('??' coalesce)?      // right-associative
+catch_expr      = cast_expr ('catch' ('|' IDENT '|')? catch_expr)?   // right-associative
                   // after `catch` a `|` opens the binding, never a closure
+cast_expr       = unary ('as' '?'? type)*          // a `?` glued to `as` makes the query
 unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | jump | postfix
                   // right-recursive, so prefixes stack (`xx try f()`, `!!ok`)
 jump            = 'return' expr? | 'raise' expr | 'break' | 'continue'

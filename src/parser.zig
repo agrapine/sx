@@ -1346,13 +1346,14 @@ pub const Parser = struct {
             // An arg is either a TYPE (`f32`, `*T`, `[]u8`, `List(T)`) or a
             // compile-time integer expression in a value position — a
             // `@Vector` lane count or a generic `$N: u32` arg: `@Vector(N, f32)`,
-            // `@Vector(M + 1, f32)`. Parse the primary as a literal / type,
-            // then continue as a const-int expression iff an arithmetic
-            // operator follows. A complete type arg is always followed by
+            // `@Vector(M + 1, f32)`, `@Vector(1 << 2, f32)`. Parse the primary
+            // as a literal / type, then continue as a const-int expression iff
+            // an operator follows. A complete type arg is always followed by
             // `,` / `)`, so `parseBinaryRhs` is a no-op for plain types and
-            // the continuation is unambiguous; `Prec.additive` bounds it to
-            // `+ - * / %`. The shared evaluator folds the expression; a
-            // non-const value position is diagnosed during lowering.
+            // the continuation is unambiguous; `Prec.bit_or` bounds it to the
+            // arithmetic, shift and bitwise tiers and the ones above them. The
+            // shared evaluator folds the expression; a non-const value
+            // position is diagnosed during lowering.
             var arg: *Node = undefined;
             if (self.tokens.tag(self.tok) == .dot and self.peekTag(1) == .identifier) {
                 // An enum literal is a CHOICE argument — the signedness of
@@ -1390,7 +1391,7 @@ pub const Parser = struct {
             } else {
                 arg = try self.parseTypeExpr();
             }
-            arg = try self.parseBinaryRhs(arg, Prec.additive, .bit_or);
+            arg = try self.parseBinaryRhs(arg, Prec.bit_or, .bit_or);
             try args.append(self.allocator, arg);
         }
         try self.expect(.r_paren);
@@ -3742,40 +3743,8 @@ pub const Parser = struct {
     }
 
     fn parseBinary(self: *Parser, min_prec: u8, pipe: PipeRole) anyerror!*Node {
-        const lhs = try self.parseCatchExpr(pipe);
+        const lhs = try self.parseUnary(pipe);
         return self.parseBinaryRhs(lhs, min_prec, pipe);
-    }
-
-    /// `catch_expr = unary ('catch' ('|' IDENT '|')? expr)?` — the operand
-    /// tier a binary operator takes, so the handler covers the whole unary in
-    /// front of it (`try foo() catch 0` is `(try foo()) catch 0`). The body is
-    /// a whole expression, so nothing to the `catch`'s right is outside it. A
-    /// `|` after `catch` opens the binding, never a closure literal.
-    fn parseCatchExpr(self: *Parser, pipe: PipeRole) anyerror!*Node {
-        const operand = try self.parseUnary(pipe);
-        if (self.tokens.tag(self.tok) != .kw_catch) return operand;
-        self.advance(); // consume 'catch'
-        var binding: ?[]const u8 = null;
-        var binding_span: ?ast.Span = null;
-        var binding_is_raw = false;
-        if (self.tokens.tag(self.tok) == .pipe) {
-            const name = self.tokens.next(self.tok);
-            if (self.tokens.tag(name) != .identifier or self.tokens.tag(self.tokens.next(name)) != .pipe) {
-                return self.fail("after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`");
-            }
-            binding = self.tokens.slice(name);
-            binding_span = .{ .start = self.tokens.start(name), .end = self.tokens.end(name) };
-            binding_is_raw = self.tokens.flagsOf(name).is_raw;
-            self.tok = self.tokens.next(self.tokens.next(name));
-        }
-        const body = try self.parseExprRole(pipe);
-        return try self.createNode(operand.span.start, .{ .catch_expr = .{
-            .operand = operand,
-            .binding = binding,
-            .binding_span = binding_span,
-            .binding_is_raw = binding_is_raw,
-            .body = body,
-        } });
     }
 
     fn parseBinaryRhs(self: *Parser, initial_lhs: *Node, min_prec: u8, pipe: PipeRole) anyerror!*Node {
@@ -3784,7 +3753,37 @@ pub const Parser = struct {
         while (true) {
             if (pipe == .closer and self.tokens.tag(self.tok) == .pipe) break;
 
-            // Null coalescing: expr ?? default
+            // `expr catch (|e|)? fallback`, right-associative: the fallback
+            // takes a following `catch`, and an operator below the tier ends
+            // it. A `|` after `catch` opens the binding, never a closure
+            // literal.
+            if (self.tokens.tag(self.tok) == .kw_catch and Prec.catch_op >= min_prec) {
+                self.advance();
+                var binding: ?[]const u8 = null;
+                var binding_span: ?ast.Span = null;
+                var binding_is_raw = false;
+                if (self.tokens.tag(self.tok) == .pipe) {
+                    const name = self.tokens.next(self.tok);
+                    if (self.tokens.tag(name) != .identifier or self.tokens.tag(self.tokens.next(name)) != .pipe) {
+                        return self.fail("after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`");
+                    }
+                    binding = self.tokens.slice(name);
+                    binding_span = .{ .start = self.tokens.start(name), .end = self.tokens.end(name) };
+                    binding_is_raw = self.tokens.flagsOf(name).is_raw;
+                    self.tok = self.tokens.next(self.tokens.next(name));
+                }
+                const body = try self.parseBinary(Prec.catch_op, pipe);
+                lhs = try self.createNode(lhs.span.start, .{ .catch_expr = .{
+                    .operand = lhs,
+                    .binding = binding,
+                    .binding_span = binding_span,
+                    .binding_is_raw = binding_is_raw,
+                    .body = body,
+                } });
+                continue;
+            }
+
+            // `expr ?? default`, right-associative.
             if (self.tokens.tag(self.tok) == .question_question and Prec.null_coalesce >= min_prec) {
                 self.advance();
                 const rhs = try self.parseBinary(Prec.null_coalesce, pipe);
@@ -3813,16 +3812,17 @@ pub const Parser = struct {
             if (info.prec < min_prec) break;
 
             const op = info.op;
+            var op_tok = self.tok;
             self.advance();
 
-            const rhs = if (op == .is_op)
-                try self.parseIsTarget()
-            else
-                try self.parseBinary(info.prec + 1, pipe);
+            const rhs = if (op == .is_op) blk: {
+                const saved_bounds = self.allow_type_bounds;
+                self.allow_type_bounds = false;
+                defer self.allow_type_bounds = saved_bounds;
+                break :blk try self.parseIsTarget();
+            } else try self.parseBinary(info.prec + 1, pipe);
 
-            // Chained comparison detection: if op is a comparison and the next
-            // token is also a comparison at the same precedence, accumulate
-            // into a ChainedComparison node.
+            // Comparisons at the tier chain into one ChainedComparison node.
             if (isComparisonOp(op) and self.atComparison()) {
                 var operands = std.ArrayList(*Node).empty;
                 var ops = std.ArrayList(ast.BinaryOp.Op).empty;
@@ -3832,6 +3832,7 @@ pub const Parser = struct {
 
                 while (self.atComparison()) {
                     const chain_info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
+                    op_tok = self.tok;
                     self.advance();
                     const chain_rhs = try self.parseBinary(info.prec + 1, pipe);
                     try operands.append(self.allocator, chain_rhs);
@@ -3844,6 +3845,21 @@ pub const Parser = struct {
                 } });
             } else {
                 lhs = try self.createNode(lhs.span.start, .{ .binary_op = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+            }
+
+            // `is` and `in` share the comparison tier but chain with nothing:
+            // the chain above took every comparison that chains.
+            if (info.prec == Prec.comparison) {
+                const next = binaryInfo(self.tokens.tag(self.tok));
+                if (next != null and next.?.prec == Prec.comparison) {
+                    const first = self.tokens.slice(op_tok);
+                    const second = self.tokens.slice(self.tok);
+                    return self.fail(try std.fmt.allocPrint(
+                        self.allocator,
+                        "`{s}` does not chain with `{s}` — put one comparison in parentheses: `(a {s} b) {s} c`",
+                        .{ second, first, first, second },
+                    ));
+                }
             }
         }
 
@@ -4685,44 +4701,9 @@ pub const Parser = struct {
             } });
         }
 
-        // Parse condition above comparison level, leaving comparisons
-        // unconsumed so a chain (`a < b < c`) is collected as one node.
         const saved_if_cond = self.header;
         self.header = .{ .kind = .if_condition, .depth = self.tokens.depth(self.tok) };
-        var condition = try self.parseBinary(Prec.shift, .bit_or);
-
-        // All comparisons (< <= > >= == !=) are at the same precedence.
-        if (self.atComparison()) {
-            var operands = std.ArrayList(*Node).empty;
-            var ops = std.ArrayList(ast.BinaryOp.Op).empty;
-            try operands.append(self.allocator, condition);
-
-            while (self.atComparison()) {
-                const cmp_info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
-                self.advance();
-                const rhs = try self.parseBinary(Prec.shift, .bit_or);
-                try operands.append(self.allocator, rhs);
-                try ops.append(self.allocator, cmp_info.op);
-            }
-
-            if (ops.items.len == 1) {
-                // Single comparison — regular binary_op
-                condition = try self.createNode(condition.span.start, .{ .binary_op = .{
-                    .op = ops.items[0],
-                    .lhs = operands.items[0],
-                    .rhs = operands.items[1],
-                } });
-            } else {
-                // Chained comparison
-                condition = try self.createNode(condition.span.start, .{ .chained_comparison = .{
-                    .operands = try operands.toOwnedSlice(self.allocator),
-                    .ops = try ops.toOwnedSlice(self.allocator),
-                } });
-            }
-        }
-
-        // Handle and/or with proper Pratt precedence
-        condition = try self.parseBinaryRhs(condition, Prec.none, .bit_or);
+        const condition = try self.parseExpr();
         self.header = saved_if_cond;
 
         // Inline form: `if cond then? result (else result)?`. `then` delimits a
@@ -5795,17 +5776,18 @@ pub const Parser = struct {
 
     const Prec = struct {
         const none: u8 = 0;
-        const null_coalesce: u8 = 1; // ??
-        const logical_or: u8 = 2; // or
-        const logical_and: u8 = 3; // and
+        const logical_or: u8 = 1; // or
+        const logical_and: u8 = 2; // and
+        const comparison: u8 = 3; // == != < <= > >= in is
         const bit_or: u8 = 4; // |
         const bit_xor: u8 = 5; // ^
         const bit_and: u8 = 6; // &
-        const comparison: u8 = 7; // == != < <= > >= in is
-        const shift: u8 = 8; // << >>
-        const additive: u8 = 9; // + -
-        const multiplicative: u8 = 10; // * / %
-        const cast: u8 = 11; // as as?
+        const shift: u8 = 7; // << >>
+        const additive: u8 = 8; // + -
+        const multiplicative: u8 = 9; // * / %
+        const null_coalesce: u8 = 10; // ??
+        const catch_op: u8 = 11; // catch
+        const cast: u8 = 12; // as as?
     };
 
     const BinaryInfo = struct { prec: u8, op: ast.BinaryOp.Op, comparison: bool };
@@ -7593,6 +7575,51 @@ fn e02FirstValue(alloc: std.mem.Allocator, src: [:0]const u8) anyerror!*Node {
     return stmt.data.var_decl.value.?;
 }
 
+/// An operator expression's tree in prefix form: `(add a (?? b c))`.
+fn e02Shape(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
+    return switch (node.data) {
+        .identifier => |id| id.name,
+        .type_expr => |t| t.name,
+        .int_literal => |l| try std.fmt.allocPrint(alloc, "{d}", .{l.value}),
+        .bool_literal => |l| if (l.value) "true" else "false",
+        .null_literal => "null",
+        .call => |c| try std.fmt.allocPrint(alloc, "{s}()", .{try e02Shape(alloc, c.callee)}),
+        .binary_op => |b| try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{ @tagName(b.op), try e02Shape(alloc, b.lhs), try e02Shape(alloc, b.rhs) }),
+        .chained_comparison => |c| blk: {
+            var out = std.Io.Writer.Allocating.init(alloc);
+            try out.writer.print("({s} {s}", .{ @tagName(c.ops[0]), try e02Shape(alloc, c.operands[0]) });
+            for (c.operands[1..], 0..) |operand, i| {
+                if (i > 0) try out.writer.print(" {s}", .{@tagName(c.ops[i])});
+                try out.writer.print(" {s}", .{try e02Shape(alloc, operand)});
+            }
+            try out.writer.writeByte(')');
+            break :blk out.writer.toArrayList().items;
+        },
+        .null_coalesce => |n| try std.fmt.allocPrint(alloc, "(?? {s} {s})", .{ try e02Shape(alloc, n.lhs), try e02Shape(alloc, n.rhs) }),
+        .catch_expr => |c| try std.fmt.allocPrint(alloc, "(catch {s} {s})", .{ try e02Shape(alloc, c.operand), try e02Shape(alloc, c.body) }),
+        .cast_expr => |c| try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{ if (c.is_checked) "as?" else "as", try e02Shape(alloc, c.operand), try e02Shape(alloc, c.type_expr) }),
+        .try_expr => |t| try std.fmt.allocPrint(alloc, "(try {s})", .{try e02Shape(alloc, t.operand)}),
+        .return_expr => |r| try std.fmt.allocPrint(alloc, "(return {s})", .{try e02Shape(alloc, r.value.?)}),
+        .if_expr => |ie| try std.fmt.allocPrint(alloc, "(if {s})", .{try e02Shape(alloc, ie.condition)}),
+        else => @tagName(node.data),
+    };
+}
+
+/// Each `.{ expression, shape }` parses as `v := expression;` to the tree
+/// `e02Shape` spells as `shape`.
+fn expectShapes(cases: []const [2][]const u8) !void {
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
+        std.testing.expectEqualStrings(case[1], try e02Shape(a, try e02FirstValue(a, src))) catch |err| {
+            std.debug.print("expression: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 fn e02ExpectPrints(alloc: std.mem.Allocator, node: *const Node, expected: []const u8) !void {
     var aw = std.Io.Writer.Allocating.init(alloc);
     try print.printNode(node, &aw.writer);
@@ -7758,14 +7785,71 @@ test "a `catch` without a binding takes a body without braces" {
     try std.testing.expectEqualStrings("fallback", v.data.catch_expr.body.data.identifier.name);
 }
 
-test "a `catch` body runs to the end of the expression the `catch` stands in" {
+test "catch binds tighter than ?? and the infix tiers below it, and looser than as" {
+    try expectShapes(&.{
+        .{ "a + foo() catch 1 + 2", "(add (add a (catch foo() 1)) 2)" },
+        .{ "a() catch x as i64", "(catch a() (as x i64))" },
+        .{ "a() catch null ?? 0", "(?? (catch a() null) 0)" },
+        .{ "a() catch try b() ?? 0", "(?? (catch a() (try b())) 0)" },
+        .{ "opt ?? a() catch 0", "(?? opt (catch a() 0))" },
+        .{ "a() catch 0 == 1", "(eq (catch a() 0) 1)" },
+        .{ "a() catch false and ok", "(and_op (catch a() false) ok)" },
+    });
+}
+
+test "?? binds tighter than * / % and looser than catch and as" {
+    try expectShapes(&.{
+        .{ "a ?? b + c", "(add (?? a b) c)" },
+        .{ "a + b ?? c", "(add a (?? b c))" },
+        .{ "a ?? b == c", "(eq (?? a b) c)" },
+        .{ "a ?? b and c", "(and_op (?? a b) c)" },
+        .{ "a or b ?? c", "(or_op a (?? b c))" },
+        .{ "av as? i64 ?? 0", "(?? (as? av i64) 0)" },
+        .{ "a ?? b as i64", "(?? a (as b i64))" },
+        .{ "a ?? return b + c", "(?? a (return (add b c)))" },
+    });
+}
+
+test "a bitwise operator binds tighter than a comparison" {
+    try expectShapes(&.{
+        .{ "a & b == c", "(eq (bit_and a b) c)" },
+        .{ "a | b == c", "(eq (bit_or a b) c)" },
+        .{ "if a & b == 0 then 1 else 2", "(if (eq (bit_and a b) 0))" },
+    });
+}
+
+test "is and in chain with no comparison" {
+    for ([_][:0]const u8{
+        "f :: () { v := a is i64 is bool; }",
+        "f :: () { v := a == b is bool; }",
+        "f :: () { v := a < b < c is bool; }",
+        "f :: () { v := a in b in c; }",
+    }) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), src);
+        try std.testing.expectError(error.ParseError, parser.parse());
+    }
+    try expectParseErrorAt(
+        "f :: () { v := a is i64 == true; }",
+        "`==` does not chain with `is` — put one comparison in parentheses: `(a is b) == c`",
+        24,
+    );
+    try expectShapes(&.{
+        .{ "(a is i64) is bool", "(is_op (is_op a i64) bool)" },
+        .{ "(a is i64) == true", "(eq (is_op a i64) true)" },
+        .{ "a is i64 and b is f64", "(and_op (is_op a i64) (is_op b f64))" },
+        .{ "a < b <= c", "(lt a b lte c)" },
+    });
+}
+
+test "a type argument takes a shift" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a + foo() catch 1 + 2; }");
-    try std.testing.expectEqualStrings("a", v.data.binary_op.lhs.data.identifier.name);
-    const body = v.data.binary_op.rhs.data.catch_expr.body;
-    try std.testing.expect(body.data.binary_op.op == .add);
-    try std.testing.expectEqual(@as(i64, 2), body.data.binary_op.rhs.data.int_literal.value);
+    var parser = try Parser.init(arena.allocator(), "f :: (v: @Vector(1 << 2, f32)) {}");
+    const root = try parser.parse();
+    const vector = root.data.root.decls[0].data.fn_decl.params[0].type_expr.data.parameterized_type_expr;
+    try std.testing.expectEqualStrings("(shl 1 2)", try e02Shape(arena.allocator(), vector.args[0]));
 }
 
 test "a `|` after `catch` opens the binding, never a closure literal" {
@@ -7920,6 +8004,28 @@ test "round-trip print: try / or precedence / raise / catch" {
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch |e| bar(); }"), "foo() catch |e| bar()");
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch |e| { bar(); }; }"), "foo() catch |e| { bar(); }");
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch { bar(); }; }"), "foo() catch { bar(); }");
+}
+
+test "round-trip print: parentheses where the operator tiers regroup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "a ?? (b + c)", "a ?? (b + c)" },
+        .{ "foo() catch (1 + 2)", "foo() catch (1 + 2)" },
+        .{ "(a ?? b) + c", "a ?? b + c" },
+        .{ "(a & b) == c", "a & b == c" },
+        .{ "try f() catch 0", "try f() catch 0" },
+        .{ "(a catch b) catch c", "(a catch b) catch c" },
+        .{ "(f() catch 0) as i32", "(f() catch 0) as i32" },
+        .{ "(f() catch return 1) + 2", "(f() catch return 1) + 2" },
+        .{ "(a ?? return 1) + 2", "(a ?? return 1) + 2" },
+        .{ "if c then (a ?? if d { g(); }) else 2", "if c then (a ?? if d { g(); }) else 2" },
+        .{ "(a is i64) == true", "(a is i64) == true" },
+    }) |case| {
+        const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
+        try e02ExpectPrints(a, try e02FirstValue(a, src), case[1]);
+    }
 }
 
 test "round-trip print: a match over the catch binding" {
