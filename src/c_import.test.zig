@@ -241,23 +241,31 @@ test "processCImport: a `va_list` lookalike stays an ordinary parameter" {
     try std.testing.expect(!isCursorParam((try findFn(result, "by_array")).params[0]));
 }
 
-test "scanQuotedIncludes: quoted forms collected in order, angle and noise skipped" {
+test "scanIncludes collects quoted and angle includes in order and skips noise" {
     const src =
         \\#include "a.h"
         \\  #  include   "sub/b.h"
-        \\#include <system.h>
+        \\#include <openssl/ssl.h>
         \\#includex "not_an_include.h"
         \\int f(void); #include "after_code.h"
         \\#include ""
+        \\#include <>
         \\#include "c.h"
     ;
-    var out = std.ArrayList([]const u8).empty;
-    try c_import.scanQuotedIncludes(std.testing.allocator, src, &out);
+    var out = std.ArrayList(c_import.Include).empty;
+    try c_import.scanIncludes(std.testing.allocator, src, &out);
     defer out.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 3), out.items.len);
-    try std.testing.expectEqualStrings("a.h", out.items[0]);
-    try std.testing.expectEqualStrings("sub/b.h", out.items[1]);
-    try std.testing.expectEqualStrings("c.h", out.items[2]);
+    const expected = [_]c_import.Include{
+        .{ .name = "a.h", .kind = .quoted },
+        .{ .name = "sub/b.h", .kind = .quoted },
+        .{ .name = "openssl/ssl.h", .kind = .angle },
+        .{ .name = "c.h", .kind = .quoted },
+    };
+    try std.testing.expectEqual(expected.len, out.items.len);
+    for (expected, out.items) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqual(want.kind, got.kind);
+    }
 }
 
 test "cSourceCacheKey: the CPU and the features vary the key" {
@@ -431,6 +439,37 @@ test "collectIncludeDepBytes tracks a parent header reached through a symlinked 
     try std.testing.expectEqual(@as(usize, 2), deps.len);
     try std.testing.expectEqualStrings(a_header, deps[0]);
     try std.testing.expectEqualStrings(real_shared, deps[1]);
+}
+
+test "collectIncludeDepBytes resolves an angle include in the include dirs only and a quoted include beside its includer first" {
+    const alloc = std.testing.allocator;
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const vendored = "#define LOCAL 1\n";
+    const beside = "#define LOCAL 2\n";
+    const unit_src = "#include <local.h>\n#include \"local.h\"\n";
+
+    try tmp.dir.createDirPath(io, "inc");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/local.h", .data = vendored });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/local.h", .data = beside });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/unit.c", .data = unit_src });
+
+    const unit_path = try tmp.dir.realPathFileAlloc(io, "work/unit.c", alloc);
+    defer alloc.free(unit_path);
+    const inc_dir = try tmp.dir.realPathFileAlloc(io, "inc", alloc);
+    defer alloc.free(inc_dir);
+    var dep_cache = c_import.IncludeDepCache.init(alloc, io);
+    defer dep_cache.deinit();
+
+    const deps = try c_import.collectIncludeDepBytes(alloc, &dep_cache, unit_path, unit_src, &.{inc_dir});
+    defer alloc.free(deps);
+    try std.testing.expectEqual(@as(usize, 2), deps.len);
+    try std.testing.expectEqualStrings(vendored, deps[0]);
+    try std.testing.expectEqualStrings(beside, deps[1]);
 }
 
 test "a compile worker compiles a job into the cache, acknowledges it, and acknowledges a job the cache holds" {
