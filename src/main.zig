@@ -1284,7 +1284,10 @@ fn saveRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const 
     const tmp = std.fmt.allocPrint(allocator, "{s}/.tmp-run-{d}", .{ dir, std.c.getpid() }) catch return;
     defer allocator.free(tmp);
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
-    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch return;
+    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+        return;
+    };
     std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
         std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
     };

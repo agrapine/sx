@@ -64,30 +64,45 @@ pub fn markUsed(io: Io, path: []const u8) void {
     file.setTimestampsNow(io) catch {};
 }
 
-/// The size cap from `SX_CACHE_MAX_MB` (MiB), else `default_cap_mib`.
+/// The size cap from `SX_CACHE_MAX_MB` (MiB).
 pub fn capBytes() u64 {
-    const mib = if (std.c.getenv("SX_CACHE_MAX_MB")) |raw| std.fmt.parseInt(u64, std.mem.span(raw), 10) catch blk: {
-        std.debug.print("warning: SX_CACHE_MAX_MB='{s}' is not a whole number of MiB; the cache cap is {d} MiB\n", .{ std.mem.span(raw), default_cap_mib });
+    const raw = if (std.c.getenv("SX_CACHE_MAX_MB")) |value| std.mem.span(value) else "";
+    const mib = capMib(raw) catch blk: {
+        std.debug.print("warning: SX_CACHE_MAX_MB='{s}' is not a whole number of MiB. The cache cap is {d} MiB.\n", .{ raw, default_cap_mib });
         break :blk default_cap_mib;
-    } else default_cap_mib;
+    };
     return std.math.mul(u64, mib, 1024 * 1024) catch std.math.maxInt(u64);
 }
 
+/// The cap in MiB that the value `raw` of `SX_CACHE_MAX_MB` gives. An empty
+/// value is the same as no value: `default_cap_mib`.
+pub fn capMib(raw: []const u8) std.fmt.ParseIntError!u64 {
+    if (raw.len == 0) return default_cap_mib;
+    return std.fmt.parseInt(u64, raw, 10);
+}
+
 /// Collects `.sx-cache` when it exists and no process started to collect it
-/// within `collect_interval_ns`. One process collects at a time; the others
+/// within `collect_interval_ns`. One process collects at a time. The others
 /// skip. `compilerHash` gives the hash of the running compiler, whose
 /// generation stays.
 pub fn maintain(allocator: std.mem.Allocator, io: Io, compilerHash: *const fn (std.mem.Allocator, Io) ?u64) void {
     var dir = std.Io.Dir.openDir(.cwd(), io, root, .{ .iterate = true }) catch return;
     defer dir.close(io);
     const now = Io.Timestamp.now(io, .real);
-    if (dir.statFile(io, stamp_name, .{})) |st| {
-        if (now.nanoseconds - st.mtime.nanoseconds < collect_interval_ns) return;
-    } else |_| {}
-    const stamp = dir.createFile(io, stamp_name, .{ .truncate = false }) catch return;
+    const seen: ?i96 = if (dir.statFile(io, stamp_name, .{})) |st| st.mtime.nanoseconds else |_| null;
+    if (seen) |started| {
+        if (now.nanoseconds - started < collect_interval_ns) return;
+    }
+    // Of the processes that find no stamp, only the one that creates it collects.
+    const stamp = dir.createFile(io, stamp_name, .{ .truncate = false, .exclusive = seen == null }) catch return;
     defer stamp.close(io);
     if (!(stamp.tryLock(io, .exclusive) catch false)) return;
     defer stamp.unlock(io);
+    if (seen) |started| {
+        // Another process collected between the first read and the lock.
+        const st = stamp.stat(io) catch return;
+        if (st.mtime.nanoseconds != started) return;
+    }
     stamp.setTimestampsNow(io) catch return;
 
     var name_buf: [generation_prefix.len + generation_hex_len]u8 = undefined;
@@ -168,7 +183,7 @@ pub fn scan(arena: std.mem.Allocator, io: Io, dir: std.Io.Dir, opts: CollectOpti
 pub fn evict(io: Io, dir: std.Io.Dir, entries: []Entry, opts: CollectOptions) void {
     const stale_before = opts.staleBefore();
     var total: u64 = 0;
-    for (entries) |entry| total += entry.size;
+    for (entries) |entry| total +|= entry.size;
     if (total <= opts.cap_bytes) return;
     std.mem.sort(Entry, entries, {}, struct {
         fn lt(_: void, a: Entry, b: Entry) bool {
@@ -178,12 +193,12 @@ pub fn evict(io: Io, dir: std.Io.Dir, entries: []Entry, opts: CollectOptions) vo
     for (entries) |entry| {
         if (total <= opts.cap_bytes or entry.used >= stale_before) break;
         const st = dir.statFile(io, entry.path, .{}) catch |err| {
-            if (err == error.FileNotFound) total -= entry.size;
+            if (err == error.FileNotFound) total -|= entry.size;
             continue;
         };
         if (st.mtime.nanoseconds >= stale_before) continue;
         dir.deleteFile(io, entry.path) catch continue;
-        total -= entry.size;
+        total -|= entry.size;
     }
 }
 

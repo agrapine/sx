@@ -7087,7 +7087,7 @@ a warnings-only build still exits 0.
 
 `<hh>` is the first two hex digits of the key. When more than one `@import c` source misses the cache, at most 16 `sx` worker processes (and at most the CPU count minus 2) compile them.
 
-At most once a minute, `sx run`, `sx build` or `sx test` removes from `.sx-cache` the generations of other compilers, the files at its top, stale lock and staging files, and the least recently used entries while the cache is larger than `SX_CACHE_MAX_MB` MiB (default 2048). It keeps each file and generation used in the last 10 minutes, and each lock file that a build holds.
+At most once a minute, `sx run`, `sx build` or `sx test` removes from `.sx-cache` the generations of other compilers, the files at its top, stale lock and staging files, and the least recently used entries while the cache is larger than `SX_CACHE_MAX_MB` MiB (default 2048, also when the variable is empty). It keeps each file and generation used in the last 10 minutes, and each lock file that a build holds.
 
 ### Target Shorthands
 

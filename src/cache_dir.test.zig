@@ -157,3 +157,9 @@ test "collect removes a stale lock file that no build holds, and keeps one that 
     try std.testing.expect(!exists(tmp.dir, "c/ab/ab00000000000000.o.lock"));
     try std.testing.expect(exists(tmp.dir, "c/cd/cd00000000000000.o.lock"));
 }
+
+test "an empty SX_CACHE_MAX_MB gives the default cap, and a value that is not a whole number is an error" {
+    try std.testing.expectEqual(cache_dir.default_cap_mib, try cache_dir.capMib(""));
+    try std.testing.expectEqual(@as(u64, 64), try cache_dir.capMib("64"));
+    try std.testing.expectError(error.InvalidCharacter, cache_dir.capMib("64M"));
+}
