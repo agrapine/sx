@@ -288,10 +288,12 @@ pub fn run(
     //    --verbose, --update-goldens, etc. hits the cached AOT binary).
     const use_cache = !opts.no_cache and target_config.output_path == null and !target_config.emit_obj and !opts.no_run;
     const self_hash: ?u64 = if (use_cache) main.compilerSelfHash(allocator, io) else null;
-    const cache_ready = use_cache and self_hash != null;
-    const cache_key = computeTestCacheKey(synth_src, &comp.import_sources, target_config, self_hash orelse 0);
-    const cache_bin = try std.fmt.allocPrint(allocator, ".sx-cache/test-{x:0>16}", .{cache_key});
-    const binary_cached = cache_ready and fileExists(io, cache_bin);
+    const cache_bin: ?[:0]const u8 = if (self_hash) |h|
+        try sx.cache_dir.compilerEntryPath(allocator, io, h, computeTestCacheKey(synth_src, &comp.import_sources, target_config, h), "test")
+    else
+        null;
+    const binary_cached = if (cache_bin) |p| fileExists(io, p) else false;
+    if (binary_cached) sx.cache_dir.markUsed(io, cache_bin.?);
 
     const target_summary = try formatTargetSummary(allocator, discovered.files);
     const is_tty = std.c.isatty(2) == 1;
@@ -349,7 +351,7 @@ pub fn run(
         if (binary_cached) {
             timer.mark();
             timer.record("cache");
-            bin_path_opt = cache_bin;
+            bin_path_opt = cache_bin.?;
             if (show_status and discovered.has_comptime_stage) {
                 clearTransientLine(compile_line_live);
                 compile_line_live = false;
@@ -371,14 +373,15 @@ pub fn run(
             compile_line_live = false;
             comp.renderDiagnostics();
 
-            const can_cache = cache_ready and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects;
+            const can_cache = cache_bin != null and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects;
             const link_target: []const u8 = if (target_config.output_path) |out|
                 out
             else if (opts.no_run)
                 "sx_test_bin"
             else if (can_cache) cache_stage: {
-                std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch {};
-                break :cache_stage try std.fmt.allocPrint(allocator, ".sx-cache/.tmp-test-{d}", .{std.c.getpid()});
+                const dir = std.fs.path.dirname(cache_bin.?).?;
+                std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
+                break :cache_stage try std.fmt.allocPrint(allocator, "{s}/.tmp-test-{d}", .{ dir, std.c.getpid() });
             } else tmp_bin: {
                 var rand_id: u64 = undefined;
                 io.random(std.mem.asBytes(&rand_id));
@@ -399,11 +402,11 @@ pub fn run(
             );
 
             if (can_cache and target_config.output_path == null and !opts.no_run) {
-                std.Io.Dir.rename(.cwd(), built_path, .cwd(), cache_bin, io) catch {
+                std.Io.Dir.rename(.cwd(), built_path, .cwd(), cache_bin.?, io) catch {
                     cleanup_tmp_bin = built_path;
                     bin_path_opt = built_path;
                 };
-                if (bin_path_opt == null) bin_path_opt = cache_bin;
+                if (bin_path_opt == null) bin_path_opt = cache_bin.?;
             } else {
                 bin_path_opt = built_path;
             }
