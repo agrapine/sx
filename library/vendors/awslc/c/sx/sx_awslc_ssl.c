@@ -38,8 +38,8 @@ SSL_CTX *sx_awslc_ctx_new(int server)
 
 /* Gives `ctx` the PEM certificate chain of the `cert_len` bytes at `cert`
  * (the leaf first) and the PEM private key of the `key_len` bytes at `key`.
- * Gives 0, 1 where the chain does not parse, and 2 where the key does not
- * parse or does not match the leaf. */
+ * Gives 0, 1 where a certificate of the chain does not parse, and 2 where
+ * the key does not parse or does not match the leaf. */
 int sx_awslc_ctx_use_pem(SSL_CTX *ctx, const uint8_t *cert, size_t cert_len, const uint8_t *key, size_t key_len)
 {
     BIO *bio = BIO_new_mem_buf(cert, (ossl_ssize_t) cert_len);
@@ -68,8 +68,14 @@ int sx_awslc_ctx_use_pem(SSL_CTX *ctx, const uint8_t *cert, size_t cert_len, con
             return 1;
         }
     }
+    /* The chain ends where no PEM block starts. Any other error is a block
+     * that does not parse. */
+    uint32_t end = ERR_peek_last_error();
     BIO_free(bio);
     ERR_clear_error();
+    if (ERR_GET_LIB(end) != ERR_LIB_PEM || ERR_GET_REASON(end) != PEM_R_NO_START_LINE) {
+        return 1;
+    }
     bio = BIO_new_mem_buf(key, (ossl_ssize_t) key_len);
     if (bio == NULL) {
         return 2;
@@ -186,6 +192,9 @@ static int sx_bio_write(BIO *bio, const char *in, int len)
 {
     int fd = (int) (intptr_t) BIO_get_data(bio);
     BIO_clear_retry_flags(bio);
+    if (in == NULL || len <= 0) {
+        return 0;
+    }
     ssize_t n;
     do {
         n = send(fd, in, (size_t) len, MSG_NOSIGNAL);
@@ -200,6 +209,9 @@ static int sx_bio_read(BIO *bio, char *out, int len)
 {
     int fd = (int) (intptr_t) BIO_get_data(bio);
     BIO_clear_retry_flags(bio);
+    if (out == NULL || len <= 0) {
+        return 0;
+    }
     ssize_t n;
     do {
         n = recv(fd, out, (size_t) len, 0);
