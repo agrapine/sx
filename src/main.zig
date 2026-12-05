@@ -1123,7 +1123,12 @@ pub fn emitAndLinkCompilation(
 }
 
 fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !void {
-    const tmp_bin = if (comptime @import("builtin").os.tag == .windows) "sx_run_tmp.exe" else "/tmp/sx_run_tmp";
+    var run_id: u64 = undefined;
+    io.random(std.mem.asBytes(&run_id));
+    const tmp_bin = if (comptime @import("builtin").os.tag == .windows)
+        try std.fmt.allocPrint(allocator, "sx-run-{x:0>16}.exe", .{run_id})
+    else
+        try std.fmt.allocPrint(allocator, "{s}/sx-run-{x:0>16}", .{ sx.scratch_dir.path(), run_id });
     var aot_cfg = target_config;
     aot_cfg.is_aot = true;
     try compileWithTimer(allocator, io, input_path, tmp_bin, aot_cfg, timer, enable_cache, stdlib_paths);

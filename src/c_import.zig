@@ -6,6 +6,7 @@ const c = llvm.c;
 const builtin = @import("builtin");
 const cvariadic_cursor = @import("ir/types.zig").cvariadic_cursor;
 const cache_dir = @import("cache_dir.zig");
+const scratch_dir = @import("scratch_dir.zig");
 
 pub const CSourceLocation = struct {
     file: []const u8,
@@ -1385,7 +1386,7 @@ fn compileCObjects(
 // unversioned bucket, which only risks staleness across emsdk
 // upgrades, never wrong content for a fixed toolchain.
 fn emccVersionLine(allocator: std.mem.Allocator, io: std.Io) []const u8 {
-    const tmp = std.fmt.allocPrint(allocator, "/tmp/sx_emcc_ver_{d}", .{std.c.getpid()}) catch return "";
+    const tmp = std.fmt.allocPrint(allocator, "{s}/sx-emcc-ver-{d}", .{ scratch_dir.path(), std.c.getpid() }) catch return "";
     const cmd = std.fmt.allocPrint(allocator, "emcc --version 2>/dev/null | head -1 > {s}", .{tmp}) catch return "";
     var child = std.process.spawn(io, .{ .argv = &.{ "sh", "-c", cmd } }) catch return "";
     const result = child.wait(io) catch return "";

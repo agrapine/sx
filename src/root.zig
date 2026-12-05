@@ -33,6 +33,7 @@ pub const c_import = @import("c_import.zig");
 pub const c_import_tests = @import("c_import.test.zig");
 pub const run_cache = @import("run_cache.zig");
 pub const cache_dir = @import("cache_dir.zig");
+pub const scratch_dir = @import("scratch_dir.zig");
 pub const cache_dir_tests = @import("cache_dir.test.zig");
 pub const corpus_run_tests = @import("corpus_run.test.zig");
 pub const cli_tests = @import("cli.test.zig");

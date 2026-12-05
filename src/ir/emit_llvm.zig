@@ -12,6 +12,7 @@ const TypeInfo = ir_types.TypeInfo;
 const TypeTable = ir_types.TypeTable;
 const StringId = ir_types.StringId;
 const errors = @import("../errors.zig");
+const scratch_dir = @import("../scratch_dir.zig");
 const llvm_types = @import("../backend/llvm/types.zig");
 const llvm_abi = @import("../backend/llvm/abi.zig");
 const llvm_debug = @import("../backend/llvm/debug.zig");
@@ -4147,10 +4148,12 @@ pub const LLVMEmitter = struct {
         if (c.LLVMVerifyModule(self.llvm_module, c.LLVMReturnStatusAction, &err_msg) != 0) {
             if (err_msg != null) {
                 const msg = std.mem.span(err_msg);
-                // Dump IR to /tmp for debugging
-                _ = c.LLVMPrintModuleToFile(self.llvm_module, "/tmp/sx_debug.ll", null);
                 std.debug.print("LLVM verification failed: {s}\n", .{msg});
                 c.LLVMDisposeMessage(err_msg);
+                const dump = try std.fmt.allocPrintSentinel(self.alloc, "{s}/sx-debug-{d}.ll", .{ scratch_dir.path(), std.c.getpid() }, 0);
+                defer self.alloc.free(dump);
+                if (c.LLVMPrintModuleToFile(self.llvm_module, dump.ptr, null) == 0)
+                    std.debug.print("module written to {s}\n", .{dump});
             }
             return error.VerificationFailed;
         }

@@ -7079,7 +7079,8 @@ helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
 `test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
 `test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`,
 `test.printTo`). `test.printTo(out, fmt, ..args)` formats like `print` into the
-`StringBuilder` at `out`.
+`StringBuilder` at `out`. `test.tmpDir()` makes its directory in
+`process.tempDir()`: `$TMPDIR`, else `/tmp`.
 Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
 compiled test table to `modules/test_runner.sx`.
 
