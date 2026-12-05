@@ -164,6 +164,11 @@ pub fn build(b: *std.Build) void {
         cc.addFileArg(b.path("clang_shim.cpp"));
         cc.addArg("-o");
         const shim_obj = cc.addOutputFileArg("clang_shim.o");
+        // The cache hashes the path of the `-I` directory, not the headers in
+        // it: the dependency file is what makes a change to clang_shim.h (or
+        // to an LLVM header) compile the object again.
+        cc.addArgs(&.{ "-MD", "-MF" });
+        _ = cc.addDepFileOutputArg("clang_shim.d");
         mod.addObjectFile(shim_obj);
     }
 
