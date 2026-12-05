@@ -15,6 +15,8 @@ c/generated-src/<platform>/    # perlasm output of linux-x86_64, linux-aarch64, 
 c/generated-src/err_data.c
 c/sx_asm/<arch>/*.S            # sx-added: each includes one assembly source under an arch guard
 c/**/sx_awslc_anchor.h         # sx-added: empty, adds its directory to the include path
+c/sx/sx_awslc_ssl.c            # sx-added: the context setup and session steps of std/http/tls/awslc.sx
+c/sx/sx_awslc_ktls.c           # sx-added: Linux kernel TLS after a TLS 1.3 handshake, with KeyUpdate
 ```
 
 The tree holds only the files that the compiled sources include, for the four
@@ -28,8 +30,11 @@ targets above.
   s2n-bignum, ML-KEM, ML-DSA and HRSS assembly has no guard of its own, so
   each such file is listed through its wrapper in `c/sx_asm/<arch>/`.
 - `jitterentropy`: compiled at `-O0`, as upstream requires.
-- `ssl`: the C++ sources of libssl, with `-fno-exceptions -fno-rtti`. It
-  uses no C++ runtime library.
+- `ssl`: the C++ sources of libssl, with `-fno-exceptions -fno-rtti` and
+  `_GLIBCXX_NO_ASSERTIONS` (libstdc++ 15 asserts in an unoptimized build,
+  through a function of its runtime library). It uses no C++ runtime
+  library. Its C++ standard headers come from the host, so it does not
+  compile for a `--self-contained` or a cross target.
 
 The defines are those of the upstream CMake build for a Release build, with
 two left out: `_XOPEN_SOURCE=700` (needed by upstream only under a strict

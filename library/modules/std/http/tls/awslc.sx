@@ -1,0 +1,525 @@
+// The AWS-LC backend of std/http/tls.sx on Linux: Server (an
+// http.TlsAcceptor) and Client (an http.TlsDialer). After a TLS 1.3
+// handshake, Linux kernel TLS takes the record crypto of each direction that
+// it accepts the keys of.
+// AWS-LC keeps the random generator of each thread apart, and an RSA private
+// key takes no lock for the whole of a signature, so the handshakes of
+// several threads share the context of a Server and run at the same time.
+@import "modules/std/core.sx";          // Allocator
+@import "modules/std/list.sx";          // List
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/c.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/fs.sx";
+@import "vendors/awslc/awslc.sx";
+@import "modules/std/http/tls/common.sx";
+
+// The errno of a read of a kTLS socket that met a record that is no
+// application data (Linux EIO).
+private TLS_KTLS_EIO :i32: 5;
+
+// The most bytes of the parts of a `writev` that go into one record.
+private TLS_RECORD_MAX :: 16384;
+
+// The most bytes of the caller that one write takes.
+private TLS_WRITE_MAX :: 65536;
+
+// Heap-allocated by accept and connect so its address stays fixed for the
+// http.TlsConn that refers to it.
+private TlsSession :: struct {
+    // null once the kernel runs the record crypto of both directions.
+    ssl: ?*void = null;
+    fd:  i32 = -1;
+    a:   Allocator;
+    // The directions whose record crypto the kernel runs, as
+    // sx_awslc_ktls_offload gives them: 0 none, 1 receiving, 3 both.
+    ktls: i32 = 0;
+    keys: awslc.KtlsKeys = .{};
+    // The peer asked for a KeyUpdate, and the socket took no bytes when the
+    // read of that request sent ours: the next write sends it first.
+    keyUpdateOwed: bool = false;
+    // The protocols that the session offers or accepts through ALPN, and the
+    // one of them that the handshake agreed on.
+    protocols: []string = .[];
+    agreed: ?string = null;
+    // The parts of a `writev` that go into one record.
+    joined: List(u8);
+
+    // The step of a call on the session that gave `ret`.
+    step :: (self: *TlsSession, ret: i32) -> http.TlsStep {
+        match awslc.sx_awslc_step(self.ssl?!, ret) {
+            case 1: http.TlsStep.WantRead;
+            case 2: http.TlsStep.WantWrite;
+            case 3: http.TlsStep.Closed;
+            else: http.TlsStep.Fatal;
+        }
+    }
+
+    // The protocol of `protocols` that the handshake agreed on.
+    takeAgreed :: (self: *TlsSession) {
+        p : ?[*]u8 = null;
+        n := awslc.sx_awslc_alpn(self.ssl?!, *p) as i64;
+        bytes := p ?? { return; };
+        for proto in self.protocols {
+            if proto.len != n { continue; }
+            same := true;
+            for i in 0..n { if proto[i] != bytes[i] { same = false; } }
+            if same {
+                self.agreed = proto;
+                return;
+            }
+        }
+    }
+
+    // A read of plaintext from the socket whose receiving direction the
+    // kernel decrypts. A record that is no application data fails the read
+    // with EIO: a close_notify is a clean end, a NewSessionTicket is passed
+    // over, a KeyUpdate moves the kernel to the next key of the peer, and
+    // any other record is Fatal. A KeyUpdate that asks for one of ours
+    // sends it, and moves the kernel to our next sending key; where the
+    // kernel does not run the sending direction, the request is Fatal.
+    kernelRead :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+        while true {
+            n := c.read(self.fd, buf, cap);
+            if n > 0 { return n, http.TlsStep.Done; }
+            if n == 0 { return 0, http.TlsStep.Closed; }
+            e := socket.errno();
+            if e == posix.EINTR { continue; }
+            if socket.isWouldblock(e) { return 0, http.TlsStep.WantRead; }
+            if e != TLS_KTLS_EIO { return 0, http.TlsStep.Fatal; }
+            record := awslc.sx_awslc_ktls_control_record(*self.keys, self.fd);
+            if record == 0 { return 0, http.TlsStep.Closed; }
+            if record == 2 { return 0, http.TlsStep.WantRead; }
+            if record == 3 {
+                if self.ktls != 3 { return 0, http.TlsStep.Fatal; }
+                self.keyUpdateOwed = true;
+                if self.sendKeyUpdate() == http.TlsStep.Fatal { return 0, http.TlsStep.Fatal; }
+                continue;
+            }
+            if record != 1 { return 0, http.TlsStep.Fatal; }
+        }
+        return 0, http.TlsStep.Fatal;
+    }
+
+    // Sends the KeyUpdate that the session owes the peer. Done when none is
+    // owed after the call, WantWrite where the socket takes no bytes.
+    sendKeyUpdate :: (self: *TlsSession) -> http.TlsStep {
+        if !self.keyUpdateOwed { return http.TlsStep.Done; }
+        r := awslc.sx_awslc_ktls_key_update(*self.keys, self.fd, 0);
+        if r == 2 { return http.TlsStep.WantWrite; }
+        if r != 0 { return http.TlsStep.Fatal; }
+        self.keyUpdateOwed = false;
+        http.TlsStep.Done
+    }
+
+    // A write of plaintext to the socket whose sending direction the kernel
+    // encrypts: the bytes of `parts` in one sendmsg, after the KeyUpdate
+    // that the session owes the peer.
+    kernelWrite :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        owed := self.sendKeyUpdate();
+        if owed != http.TlsStep.Done { return 0, owed; }
+        n := awslc.sx_awslc_ktls_writev(self.fd, parts.ptr, parts.len as i32);
+        if n >= 0 { return n, http.TlsStep.Done; }
+        if socket.isWouldblock(socket.errno()) { return 0, http.TlsStep.WantWrite; }
+        return 0, http.TlsStep.Fatal;
+    }
+}
+
+impl http.TlsConn for TlsSession {
+    // AWS-LC sends the records of one flight in one write.
+    handshake :: (self: *TlsSession) -> http.TlsStep {
+        ssl := self.ssl?!;
+        r := awslc.SSL_do_handshake(ssl);
+        if r != 1 { return self.step(r); }
+        self.takeAgreed();
+        self.ktls = awslc.sx_awslc_ktls_offload(ssl, self.fd, *self.keys);
+        if self.ktls == 3 {
+            awslc.SSL_free(ssl);
+            self.ssl = null;
+        }
+        http.TlsStep.Done
+    }
+
+    read :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+        if self.ktls != 0 { return self.kernelRead(buf, cap); }
+        n := cap;
+        if n > 0x7fffffff { n = 0x7fffffff; }
+        r := awslc.SSL_read(self.ssl?!, buf, n as i32);
+        if r > 0 { return r, http.TlsStep.Done; }
+        return 0, self.step(r);
+    }
+
+    // A write takes at most `TLS_WRITE_MAX` bytes. AWS-LC sends each record
+    // of them before it gives their count, and a retry after WantWrite
+    // passes the same bytes.
+    write :: (self: *TlsSession, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+        if self.ktls == 3 {
+            part : [1]string = .[ string{ ptr = buf, len = len } ];
+            return self.kernelWrite(part[..]);
+        }
+        n := len;
+        if n > TLS_WRITE_MAX { n = TLS_WRITE_MAX; }
+        r := awslc.SSL_write(self.ssl?!, buf, n as i32);
+        if r > 0 { return r, http.TlsStep.Done; }
+        return 0, self.step(r);
+    }
+
+    // Parts that fit in one record together go in one record; each larger
+    // part goes in records of its own. A retry after WantRead or WantWrite
+    // passes the same parts from the first one not written.
+    writev :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        if self.ktls == 3 { return self.kernelWrite(parts); }
+        total : i64 = 0;
+        for p in parts { total += p.len; }
+        if total == 0 { return 0, http.TlsStep.Done; }
+        if parts.len > 1 and total <= TLS_RECORD_MAX {
+            self.joined.clear();
+            for p in parts { pushBytes(*self.joined, p); }
+            return self.write(self.joined.items.ptr, total);
+        }
+        written : i64 = 0;
+        for p in parts {
+            if p.len == 0 { continue; }
+            n, step := self.write(p.ptr, p.len);
+            written += n;
+            if step != http.TlsStep.Done {
+                if written > 0 { return written, http.TlsStep.Done; }
+                return 0, step;
+            }
+            if n < p.len { break; }
+        }
+        return written, http.TlsStep.Done;
+    }
+
+    alpn :: (self: *TlsSession) -> ?string { self.agreed }
+
+    close :: (self: *TlsSession) {
+        if ssl := self.ssl {
+            awslc.sx_awslc_close_notify(ssl);
+            awslc.SSL_free(ssl);
+        } else if self.ktls == 3 {
+            awslc.sx_awslc_ktls_close_notify(self.fd);
+        }
+        self.keys = .{};
+        self.joined.deinit();
+        a := self.a;
+        mem.free(a, self);
+    }
+}
+
+// Appends the bytes of `s` to `list`.
+private pushBytes :: (list: *List(u8), s: string) {
+    n := list.len;
+    list.ensureCapacity(n + s.len);
+    if s.len > 0 { @memcpy(*list.items.ptr[n], s.ptr, s.len); }
+    list.items.len = n + s.len;
+}
+
+// A session of the context `ctx` on `fd`, or null where AWS-LC makes none.
+private newSession :: (ctx: *void, fd: i32, server: bool, protocols: []string, a: Allocator) -> ?*TlsSession {
+    role : i32 = 0;
+    if server { role = 1; }
+    ssl := awslc.sx_awslc_new(ctx, fd, role) ?? { return null; };
+    s := mem.create(a, TlsSession);
+    s.* = .{ ssl = ssl, fd = fd, a = a, protocols = protocols, joined = .{ allocator = a } };
+    s
+}
+
+// The protocols of `alpn`, each copied from `a`, and their ALPN wire format
+// after its 2-byte big-endian length. Raises Config for a protocol that is
+// empty or longer than 255 bytes.
+private alpnSetup :: (alpn: []string, a: Allocator, protocols: *List(string), wire: *List(u8)) -> !Err {
+    total : i64 = 0;
+    for proto in alpn {
+        if proto.len == 0 or proto.len > 255 { raise .Config; }
+        total += 1 + proto.len;
+    }
+    if total > 0xffff { raise .Config; }
+    wire.append((total >> 8) as u8);
+    wire.append((total & 0xff) as u8);
+    for proto in alpn {
+        copy := mem.alloc(a, u8, proto.len);
+        @memcpy(copy.ptr, proto.ptr, proto.len);
+        protocols.append(string{ ptr = copy.ptr, len = proto.len });
+        wire.append(proto.len as u8);
+        pushBytes(wire, proto);
+    }
+}
+
+// Frees the protocols that alpnSetup copied.
+private alpnFree :: (protocols: *List(string), wire: *List(u8), a: Allocator) {
+    for proto in protocols.items { a.deallocBytes(proto.ptr); }
+    protocols.deinit();
+    wire.deinit();
+}
+
+// One SNI table entry: an extra identity served when the client's
+// server_name matches. Its context holds the certificate and the key.
+private SniEntry :: struct {
+    name: [*]u8 = null;   // lowercased at add; DNS names match case-insensitively
+    nameLen: i64 = 0;
+    ctx: *void;
+}
+
+// The server_name callback of each ClientHello: a session whose server_name
+// names an SNI entry takes the certificate and the key of that entry. A name
+// that no entry has is not refused, as clients connect by IP or by other
+// names.
+private tlsServerName :: (ssl: *void, alert: *i32, arg: *void) -> i32 @abi(.c) {
+    ts := arg as *Server;
+    name := awslc.sx_awslc_servername(ssl) ?? { return 0; };
+    n : i64 = 0;
+    while name[n] != 0 { n += 1; }
+    if e := ts.sniFind(name, n) {
+        if awslc.SSL_set_SSL_CTX(ssl, e.ctx) == null { return 2; }
+    }
+    0
+}
+
+// A Server holds the context that every session it mints shares. It MUST
+// outlive the http.Server (Config.tls borrows it) and every session it
+// minted: one an Upgrade took lives until its taker closes it. A server
+// exists only set up, so it never serves in the clear.
+// Several threads may accept through one Server once `fromPem` and every
+// setter (addSniCert*, requireClientCert*) have returned, when the allocator
+// of `fromPem` is thread-safe (`mem.kAllocator`): accept and close allocate
+// and free each session through it. Each session is used by one thread at a
+// time.
+Server :: struct {
+    ctx: *void = ---;
+    // The allocator of `fromPem`, which the server and each session it mints
+    // use.
+    a: Allocator = ---;
+    protocols: List(string);
+    wire: List(u8);
+    sni: List(*SniEntry);
+    caSet: bool = false;
+
+    // A server of the PEM certificate chain `certPem` and the private key
+    // `keyPem`, from `context.allocator`, which must outlive the server and
+    // each session it mints. The server keeps no copy of the PEM bytes.
+    fromPem :: (certPem: []u8, keyPem: []u8, opts: ServerOptions = .{}) -> (*Server, !Err) {
+        a := context.allocator;
+        s := mem.create(a, Server);
+        s.* = .{ a = a, protocols = .{ allocator = a }, wire = .{ allocator = a }, sni = .{ allocator = a } };
+        s.ctx = awslc.sx_awslc_ctx_new(1) ?? {
+            mem.free(a, s);
+            raise .Config;
+        };
+        done := false;
+        defer if !done s.deinit();
+        rc := awslc.sx_awslc_ctx_use_pem(s.ctx, certPem.ptr, certPem.len as usize, keyPem.ptr, keyPem.len as usize);
+        if rc == 1 { raise .Cert; }
+        if rc != 0 { raise .Key; }
+        if opts.alpn.len > 0 {
+            try alpnSetup(opts.alpn, a, *s.protocols, *s.wire);
+            awslc.sx_awslc_ctx_alpn_select(s.ctx, s.wire.items.ptr);
+        }
+        awslc.sx_awslc_ctx_sni(s.ctx, tlsServerName, s);
+        done = true;
+        return s;
+    }
+
+    // `fromPem` of the PEM files at `certPath` and `keyPath`.
+    fromFiles :: (certPath: string, keyPath: string, opts: ServerOptions = .{}) -> (*Server, !Err) {
+        cert := fs.readFile(certPath) catch { raise .Read; };
+        defer mem.free(context.allocator, cert);
+        key := fs.readFile(keyPath) catch { raise .Read; };
+        defer mem.free(context.allocator, key);
+        return Server.fromPem(.{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len }, opts);
+    }
+
+    // ── SNI multi-cert ─────────────────────────────────────────
+    // Serve an extra cert/key when the client's SNI names `name` (exact,
+    // ASCII-case-insensitive). No match → the cert of `fromPem` stands.
+    // Entries live until deinit. Call before serving.
+    addSniCert :: (self: *Server, name: string, certPem: []u8, keyPem: []u8) -> !Err {
+        if name.len == 0 { raise .Name; }
+        ctx := awslc.sx_awslc_ctx_new(1) ?? { raise .Config; };
+        rc := awslc.sx_awslc_ctx_use_pem(ctx, certPem.ptr, certPem.len as usize, keyPem.ptr, keyPem.len as usize);
+        if rc != 0 {
+            awslc.SSL_CTX_free(ctx);
+            if rc == 1 { raise .Cert; }
+            raise .Key;
+        }
+        // A session that the server_name callback moves to `ctx` verifies a
+        // client and picks its protocol by `ctx`.
+        awslc.sx_awslc_ctx_share_store(ctx, self.ctx);
+        if self.wire.len > 0 { awslc.sx_awslc_ctx_alpn_select(ctx, self.wire.items.ptr); }
+        nm : [*]u8 = mem.alloc(self.a, u8, name.len).ptr;
+        for i in 0..name.len {
+            ch := name[i];
+            if ch >= 'A' and ch <= 'Z' { ch = ch + ' '; }
+            nm[i] = ch;
+        }
+        e := mem.create(self.a, SniEntry);
+        e.* = .{ name = nm, nameLen = name.len, ctx = ctx };
+        self.sni.append(e);
+    }
+
+    // `addSniCert` of the PEM files at `certPath` and `keyPath`.
+    addSniCertFiles :: (self: *Server, name: string, certPath: string, keyPath: string) -> !Err {
+        cert := fs.readFile(certPath) catch { raise .Read; };
+        defer mem.free(context.allocator, cert);
+        key := fs.readFile(keyPath) catch { raise .Read; };
+        defer mem.free(context.allocator, key);
+        try self.addSniCert(name, .{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len });
+    }
+
+    // ── client-cert auth (mTLS) ────────────────────────────────
+    // Require every client to present a certificate that verifies against
+    // `caPem` (a CA chain, or the client cert itself when self-signed). A
+    // client that presents none, or an untrusted one, fails the handshake
+    // and is dropped by the server (never served). One-shot: a second call
+    // raises Config. Call before serving.
+    requireClientCert :: (self: *Server, caPem: []u8) -> !Err {
+        if self.caSet { raise .Config; }
+        if awslc.sx_awslc_ctx_trust_pem(self.ctx, caPem.ptr, caPem.len as usize) == 0 { raise .Cert; }
+        awslc.sx_awslc_ctx_verify(self.ctx, 2);
+        self.caSet = true;
+    }
+
+    // `requireClientCert` of the PEM file at `caPath`.
+    requireClientCertFiles :: (self: *Server, caPath: string) -> !Err {
+        data := fs.readFile(caPath) catch { raise .Read; };
+        defer mem.free(context.allocator, data);
+        try self.requireClientCert(.{ ptr = data.ptr, len = data.len });
+    }
+
+    // Frees the server. Call after the http.Server is torn down and every
+    // session it minted is closed.
+    deinit :: (self: *Server) {
+        a := self.a;
+        awslc.SSL_CTX_free(self.ctx);
+        for e in self.sni.items {
+            awslc.SSL_CTX_free(e.ctx);
+            a.deallocBytes(e.name);
+            mem.free(a, e);
+        }
+        self.sni.deinit();
+        alpnFree(*self.protocols, *self.wire, a);
+        mem.free(a, self);
+    }
+
+    // The SNI entry whose name is the `n` bytes at `name`, ASCII
+    // case-insensitive; null when none is.
+    sniFind :: (self: *Server, name: [*]u8, n: i64) -> ?*SniEntry {
+        for e in self.sni.items {
+            if e.nameLen != n { continue; }
+            m : i64 = 0;
+            while m < n {
+                ch := name[m];
+                if ch >= 'A' and ch <= 'Z' { ch = ch + ' '; }
+                if ch != e.name[m] { break; }
+                m += 1;
+            }
+            if m == n { return e; }
+        }
+        return null;
+    }
+}
+
+impl http.TlsAcceptor for Server {
+    // Mint a per-connection TLS session bound to `fd`. null = AWS-LC made no
+    // session → the caller drops the connection.
+    accept :: (self: *Server, fd: i32) -> ?http.TlsConn {
+        s := newSession(self.ctx, fd, true, self.protocols.items, self.a) ?? { return null; };
+        return s;
+    }
+}
+
+// Adds the PEM certificates of the file at `path` to the trust store of
+// `ctx`; false when it added none.
+private tlsTrustFile :: (ctx: *void, path: string) -> bool {
+    pem := fs.readFile(path) catch { return false; };
+    defer mem.free(context.allocator, pem);
+    awslc.sx_awslc_ctx_trust_pem(ctx, pem.ptr, pem.len as usize) > 0
+}
+
+// The shared client TLS state: the context with its trust store. MUST
+// outlive every connection it minted (ClientOpts.tls borrows it).
+// Several threads may connect through one client once `init` has returned,
+// when the allocator of `init` is thread-safe (`mem.kAllocator`): connect and
+// close allocate and free each session through it. Each connection is used
+// by one thread at a time.
+Client :: struct {
+    ctx: *void = ---;
+    a: Allocator = ---;
+    protocols: List(string);
+    wire: List(u8);
+
+    // A client that checks each server against `trust`, from
+    // `context.allocator`, which must outlive the client and each session
+    // it mints.
+    init :: (trust: Trust, opts: ClientOptions = .{}) -> (*Client, !Err) {
+        a := context.allocator;
+        s := mem.create(a, Client);
+        s.* = .{ a = a, protocols = .{ allocator = a }, wire = .{ allocator = a } };
+        s.ctx = awslc.sx_awslc_ctx_new(0) ?? {
+            mem.free(a, s);
+            raise .Config;
+        };
+        done := false;
+        defer if !done s.deinit();
+        match trust {
+            case .system: {
+                found := false;
+                for path in TLS_LINUX_BUNDLES {
+                    if !found and tlsTrustFile(s.ctx, path) { found = true; }
+                }
+                if !found { raise .Store; }
+                awslc.sx_awslc_ctx_verify(s.ctx, 1);
+            }
+            case .ca: |caPem| {
+                if awslc.sx_awslc_ctx_trust_pem(s.ctx, caPem.ptr, caPem.len as usize) == 0 { raise .Cert; }
+                awslc.sx_awslc_ctx_verify(s.ctx, 1);
+            }
+            case .caFile: |path| {
+                data := fs.readFile(path) catch { raise .Read; };
+                defer mem.free(context.allocator, data);
+                if awslc.sx_awslc_ctx_trust_pem(s.ctx, data.ptr, data.len as usize) == 0 { raise .Cert; }
+                awslc.sx_awslc_ctx_verify(s.ctx, 1);
+            }
+            case .insecure: awslc.sx_awslc_ctx_verify(s.ctx, 0);
+        }
+        if opts.alpn.len > 0 {
+            try alpnSetup(opts.alpn, a, *s.protocols, *s.wire);
+            if awslc.sx_awslc_ctx_alpn_offer(s.ctx, *s.wire.items.ptr[2], (s.wire.len - 2) as usize) != 0 { raise .Config; }
+        }
+        done = true;
+        return s;
+    }
+
+    // Frees the client. Call after every connection it minted is closed.
+    deinit :: (self: *Client) {
+        a := self.a;
+        awslc.SSL_CTX_free(self.ctx);
+        alpnFree(*self.protocols, *self.wire, a);
+        mem.free(a, self);
+    }
+}
+
+impl http.TlsDialer for Client {
+    // Mint a session over the CONNECTED socket `handle`; the caller drives
+    // its handshake. null = session setup failure. `host` drives both the SNI
+    // extension and certificate verification.
+    connect :: (self: *Client, handle: i64, host: string) -> ?http.TlsConn {
+        if host.len == 0 or host.len > 254 { return null; }
+        hb : [256]u8 = ---;
+        for i in 0..host.len {
+            if host[i] == 0 { return null; }
+            hb[i] = host[i];
+        }
+        hb[host.len] = 0;
+        s := newSession(self.ctx, handle as i32, false, self.protocols.items, self.a) ?? { return null; };
+        if awslc.sx_awslc_client_host(s.ssl?!, *hb[0]) != 0 {
+            awslc.SSL_free(s.ssl?!);
+            s.joined.deinit();
+            mem.free(self.a, s);
+            return null;
+        }
+        return s;
+    }
+}

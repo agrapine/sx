@@ -1,0 +1,263 @@
+/*
+ * sx-added: the setup and the steps of an AWS-LC session that
+ * std/http/tls/awslc.sx calls, over the SSL API of AWS-LC.
+ */
+#include <openssl/ssl.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <stdint.h>
+#include <string.h>
+
+/* A context of a server (`server` 1) or of a client: TLS 1.2 or 1.3, and the
+ * TLS 1.3 suites with TLS_AES_128_GCM_SHA256 first. A server picks the suite
+ * in its own order, and keeps no session cache: a TLS 1.3 client resumes by a
+ * session ticket, which the server sends after each handshake. */
+SSL_CTX *sx_awslc_ctx_new(int server)
+{
+    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    if (ctx == NULL) {
+        return NULL;
+    }
+    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
+        !SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256")) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    if (server) {
+        SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    }
+    return ctx;
+}
+
+/* Gives `ctx` the PEM certificate chain of the `cert_len` bytes at `cert`
+ * (the leaf first) and the PEM private key of the `key_len` bytes at `key`.
+ * Gives 0, 1 where the chain does not parse, and 2 where the key does not
+ * parse or does not match the leaf. */
+int sx_awslc_ctx_use_pem(SSL_CTX *ctx, const uint8_t *cert, size_t cert_len, const uint8_t *key, size_t key_len)
+{
+    BIO *bio = BIO_new_mem_buf(cert, (ossl_ssize_t) cert_len);
+    if (bio == NULL) {
+        return 1;
+    }
+    X509 *leaf = PEM_read_bio_X509_AUX(bio, NULL, NULL, NULL);
+    if (leaf == NULL) {
+        BIO_free(bio);
+        ERR_clear_error();
+        return 1;
+    }
+    int ok = SSL_CTX_use_certificate(ctx, leaf);
+    X509_free(leaf);
+    if (!ok || !SSL_CTX_clear_chain_certs(ctx)) {
+        BIO_free(bio);
+        ERR_clear_error();
+        return 1;
+    }
+    X509 *above;
+    while ((above = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+        if (!SSL_CTX_add0_chain_cert(ctx, above)) {
+            X509_free(above);
+            BIO_free(bio);
+            ERR_clear_error();
+            return 1;
+        }
+    }
+    BIO_free(bio);
+    ERR_clear_error();
+    bio = BIO_new_mem_buf(key, (ossl_ssize_t) key_len);
+    if (bio == NULL) {
+        return 2;
+    }
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (pkey == NULL) {
+        ERR_clear_error();
+        return 2;
+    }
+    ok = SSL_CTX_use_PrivateKey(ctx, pkey) && SSL_CTX_check_private_key(ctx);
+    EVP_PKEY_free(pkey);
+    ERR_clear_error();
+    return ok ? 0 : 2;
+}
+
+/* Adds the PEM certificates of the `len` bytes at `pem` to the trust store of
+ * `ctx`. Gives the count of certificates added. */
+int sx_awslc_ctx_trust_pem(SSL_CTX *ctx, const uint8_t *pem, size_t len)
+{
+    BIO *bio = BIO_new_mem_buf(pem, (ossl_ssize_t) len);
+    if (bio == NULL) {
+        return 0;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    int added = 0;
+    X509 *cert;
+    while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+        if (X509_STORE_add_cert(store, cert)) {
+            added++;
+        }
+        X509_free(cert);
+    }
+    BIO_free(bio);
+    ERR_clear_error();
+    return added;
+}
+
+/* Sets what `ctx` checks of the peer: 0 nothing, 1 a chain that its trust
+ * store and the name of the session verify, 2 a client certificate that its
+ * trust store verifies (a client with none fails the handshake). */
+void sx_awslc_ctx_verify(SSL_CTX *ctx, int mode)
+{
+    if (mode == 0) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    } else if (mode == 1) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    } else {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    }
+}
+
+/* The protocol of the server's list (ALPN wire format, after its 2-byte
+ * big-endian length) that comes first in that list and is in the client's
+ * list. A client whose list has none of them fails the handshake with
+ * no_application_protocol. */
+static int sx_awslc_alpn_select_cb(SSL *ssl, const uint8_t **out, uint8_t *out_len, const uint8_t *in,
+                                   unsigned in_len, void *arg)
+{
+    (void) ssl;
+    const uint8_t *ours = (const uint8_t *) arg;
+    size_t ours_len = ((size_t) ours[0] << 8) | ours[1];
+    ours += 2;
+    for (size_t at = 0; at < ours_len; at += 1 + (size_t) ours[at]) {
+        uint8_t n = ours[at];
+        for (size_t p = 0; p < in_len; p += 1 + (size_t) in[p]) {
+            if (in[p] == n && p + 1 + n <= in_len && memcmp(in + p + 1, ours + at + 1, n) == 0) {
+                *out = ours + at + 1;
+                *out_len = n;
+                return SSL_TLSEXT_ERR_OK;
+            }
+        }
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* Makes the server context `ctx` agree on a protocol of the list at
+ * `prefixed` (a 2-byte big-endian length, then the ALPN wire format), which
+ * must outlive `ctx`. */
+void sx_awslc_ctx_alpn_select(SSL_CTX *ctx, const uint8_t *prefixed)
+{
+    SSL_CTX_set_alpn_select_cb(ctx, sx_awslc_alpn_select_cb, (void *) prefixed);
+}
+
+/* Makes the client context `ctx` offer the protocols of the `len` bytes of
+ * ALPN wire format at `wire`. Gives 0 when `ctx` takes them. */
+int sx_awslc_ctx_alpn_offer(SSL_CTX *ctx, const uint8_t *wire, size_t len)
+{
+    return SSL_CTX_set_alpn_protos(ctx, wire, len) == 0 ? 0 : -1;
+}
+
+/* Makes the server context `ctx` call `cb` with `arg` for the server_name of
+ * each ClientHello. */
+void sx_awslc_ctx_sni(SSL_CTX *ctx, int (*cb)(SSL *, int *, void *), void *arg)
+{
+    SSL_CTX_set_tlsext_servername_callback(ctx, cb);
+    SSL_CTX_set_tlsext_servername_arg(ctx, arg);
+}
+
+/* Makes the context `dst` verify peers against the trust store of `src`:
+ * after a server_name callback moves a session to `dst`, the session verifies
+ * against the store of `dst`. */
+void sx_awslc_ctx_share_store(SSL_CTX *dst, SSL_CTX *src)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(src);
+    X509_STORE_up_ref(store);
+    SSL_CTX_set_cert_store(dst, store);
+}
+
+/* A session of `ctx` on the socket `fd`, as a server (`server` 1) or as a
+ * client. */
+SSL *sx_awslc_new(SSL_CTX *ctx, int fd, int server)
+{
+    SSL *ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+        return NULL;
+    }
+    if (!SSL_set_fd(ssl, fd)) {
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+    if (server) {
+        SSL_set_accept_state(ssl);
+    } else {
+        SSL_set_connect_state(ssl);
+    }
+    SSL_set_shed_handshake_config(ssl, 1);
+    return ssl;
+}
+
+/* Sets the name that the client session `ssl` sends as its server_name and
+ * verifies the server's certificate against: a DNS name, or an IP address,
+ * which the session does not send. Gives 0 when `ssl` takes the name. */
+int sx_awslc_client_host(SSL *ssl, const char *host)
+{
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    if (X509_VERIFY_PARAM_set1_ip_asc(param, host)) {
+        return 0;
+    }
+    ERR_clear_error();
+    if (!SSL_set_tlsext_host_name(ssl, host) || !X509_VERIFY_PARAM_set1_host(param, host, strlen(host))) {
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
+}
+
+/* What the call on `ssl` that gave `ret` needs: 1 the socket readable, 2 the
+ * socket writable, 3 the peer closed the session (a close_notify, or the end
+ * of the stream), 4 the session failed. */
+int sx_awslc_step(SSL *ssl, int ret)
+{
+    int err = SSL_get_error(ssl, ret);
+    switch (err) {
+        case SSL_ERROR_WANT_READ: return 1;
+        case SSL_ERROR_WANT_WRITE: return 2;
+        case SSL_ERROR_ZERO_RETURN: return 3;
+        case SSL_ERROR_SYSCALL:
+            if (ret == 0 && ERR_peek_error() == 0) {
+                return 3;
+            }
+            break;
+        default: break;
+    }
+    ERR_clear_error();
+    return 4;
+}
+
+/* The server_name of the ClientHello of the server session `ssl`, or NULL. */
+const char *sx_awslc_servername(const SSL *ssl)
+{
+    return SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+}
+
+/* The protocol that `ssl` agreed on through ALPN: its length, with its bytes
+ * at `*out`. 0 when the session agreed on none. */
+size_t sx_awslc_alpn(const SSL *ssl, const uint8_t **out)
+{
+    unsigned len = 0;
+    *out = NULL;
+    SSL_get0_alpn_selected(ssl, out, &len);
+    return len;
+}
+
+/* Sends the close_notify of `ssl`; best effort. */
+void sx_awslc_close_notify(SSL *ssl)
+{
+    if (!SSL_in_init(ssl)) {
+        (void) SSL_shutdown(ssl);
+    }
+    ERR_clear_error();
+}
