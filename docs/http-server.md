@@ -109,11 +109,13 @@ once each returned.
   response is sent.
 - The handler runs under a **per-request arena**: everything it allocates
   through the implicit context dies with the request. On a worker loop, a
-  plaintext response body of 4 KiB or more that the write buffer of the
-  connection cannot hold goes to the socket from its own memory, after the
-  head in the write buffer. A body in the request arena keeps the arena until
-  the send ends. Another body, a TLS body and a body that views the request
-  bytes are copied into the write buffer of the connection.
+  response body of 4 KiB or more that the write buffer of the connection
+  cannot hold goes to the socket from its own memory, after the head in the
+  write buffer: one `sendmsg` of the two, or one `TlsConn.writev`. A body in
+  the request arena keeps the arena until the send ends, and a body that
+  views the request bytes (an echo of `req.body`) keeps the read buffer.
+  Another body, and a body of a handler that parked, are copied into the
+  write buffer of the connection.
 
 ### Allocator and thread-safety rules
 
@@ -135,6 +137,18 @@ once each returned.
   buffer of the pool, and the ring buffer goes back to the kernel. A handler
   that parks keeps the ring buffer's memory until it returns: a spare buffer
   of the shard takes its place in the ring, so the ring keeps all its buffers.
+- On io_uring with no TLS, where each shard has its own listener and the
+  kernel runs READV_FIXED (Linux 6.15), the accept makes each connection a
+  direct descriptor: a slot of the file table of the
+  worker's ring, which the file table of the process does not hold. The
+  receives, the sends, the shutdown of an error close and the close name the
+  slot. A connection that goes to HTTP/2 or to an `Upgrade.take` gets a
+  descriptor of the process first (FIXED_FD_INSTALL). The servers on one
+  worker share its table, of up to 65536 slots under the descriptor limit of
+  the process, and an accept that finds it full waits as at that limit. An
+  older kernel frees the file of a closed direct descriptor only once each
+  earlier request on a direct descriptor ended, and its connections keep
+  descriptors of the process.
 - On io_uring, a send of 8 KiB or more goes as a zero-copy send (SEND_ZC or
   SENDMSG_ZC): the connection keeps the bytes until the kernel gives them
   back. A connection whose zero-copy send the kernel copied (a send to a local
@@ -144,7 +158,7 @@ once each returned.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected
-  gzip/zlib codec state. Its memory does not grow with the representation.
+  Brotli, gzip or zlib codec state. Its memory does not grow with the representation.
 
 ### Scaling across cores
 
@@ -175,6 +189,48 @@ counters). `stats()` sums the shards.
   connections of its worker. Split the work, or wait through `context.io`.
 
 ---
+
+## Routing and middleware
+
+`http.Router` compiles its patterns into a tree of path segments. A segment
+that starts with `:` is a param. At each segment a static segment wins over
+a param, so `/users/me` and `/users/:id` both route in any order.
+
+```sx
+hUser :: (rc: *http.RouteCtx) {
+    id := rc.param("id") ?? "";
+    rc.text(200, id);
+}
+
+hItems :: (rc: *http.RouteCtx) {
+    limit := strconv.parseInt(i64, rc.query("limit") ?? "10") catch 10;
+    rc.json(200, Items{ limit = limit });
+}
+
+router := http.Router.init(0);
+router.use(logRequests);
+router.get("/users/:id", hUser);
+api := router.group("/api", .{ middleware = .[http.compress()] });
+api.get("/items", hItems);
+srv := try http.Server.init(cfg, *router);
+```
+
+A middleware is a `Closure(*RouteCtx, http.Next) -> void`. It calls
+`next(rc)` to run the rest of the chain, or answers the request without the
+call. `use` adds middleware to every route of the router, and a group adds its
+own after it. A route with no middleware calls its handler directly.
+
+The router owns the middleware it is given: `deinit` frees the environment of
+each closure once, also when one closure is in several lists. A middleware is
+a function, a lambda with no captures, `http.compress(...)`, or a closure that
+`mem.closure` made from the allocator current at `Router.init`. It is never a
+`*f` borrow or a function-pointer value.
+
+`rc.param`, `rc.query`, `rc.form` and `rc.header` return `?string`: null when
+the request has no such value. `rc.queryEach(f)` calls `f(name, value)` for
+each query pair. A value with no `%` or `+` is a view of the request, and
+costs no allocation. `rc.text(status, s)` and `rc.json(status, value)` write
+the response.
 
 ## Streaming
 
@@ -460,9 +516,14 @@ handler :: (req: *http.Request, resp: *http.Response) {
   stream and of the connection. It parks the fiber while 256 KiB of the bytes
   of the stream wait for a window or for the socket. After the handler
   returns, the server sends `resp.body`, then the trailers of
-  `resp.addTrailer`, and ends the stream.
-  Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
-  sends no trailers.
+  `resp.addTrailer`, and ends the stream. Where the handler returns before
+  the head went out, the head carries the `content-length` of all the bytes,
+  and the last DATA frame ends the stream. To a HEAD request, `resp.write`
+  sends the head and no bytes.
+  Over HTTP/1.x, `resp.write` adds the bytes to the body, and the server
+  sends no trailers. A body of up to 64 bytes stays in the Response, with
+  no allocation: `resp.content()` reads it. `resp.writeInt(n)` writes the
+  decimal of `n`.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
   sets it and wakes the fiber. The next `req.read` or `resp.write` raises
   `BodyErr.Canceled`, and so does a wait through `context.io` (a sleep, a
@@ -524,20 +585,27 @@ bodies of megabytes both ways, flow control, and a reset stream. See also
 
 ## Negotiated response compression
 
-Response compression is off by default. Enable it explicitly:
+Response compression is off by default. The `http.compress` middleware
+enables it for the routes it wraps:
 
 ```sx
-cfg : http.Config = .{
-    compressResponses = true,
-    compressMinSize = 1024,
-    compressLevel = 6,
-};
+router.use(http.compress(.{ minSize = 1024, level = 6 }));
+// or for one group of routes:
+api := router.group("/api", .{ middleware = .[http.compress()] });
 ```
+
+The middleware sets `resp.compression`, the policy of one response. A handler
+of a plain `Server` sets the field itself. A response with no policy is sent
+as the handler made it, and the server does not read `Accept-Encoding` for it.
+`level` is 0...10 and `minSize` is 0 or more: the server answers 500 to a
+response whose policy is outside them, whatever the coding. The HTTP/1.x
+server applies the policy. The HTTP/2 server sends the body as it is.
 
 For complete compressible media types (`text/*`, `application/json`,
 `application/javascript`, `application/xml`, and `image/svg+xml`), the server
 parses every `Accept-Encoding` field and selects the highest-quality supported
-representation: gzip, RFC 9110 `deflate` (zlib framing), or identity. Wildcards,
+representation: `br` (Brotli), gzip, RFC 9110 `deflate` (zlib framing), or
+identity. Wildcards,
 duplicate entries, qvalues, and an explicit identity refusal are handled
 independently. A policy or size-floor exit may use identity only when identity
 is acceptable; otherwise the response is 406. Streams are encoded
@@ -870,7 +938,6 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
 | `shutdownTimeoutMs` | graceful-drain bound |
 | `onEvent`, `onEventCtx` | observability hook |
-| `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
 | `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |
 
 `maxConn`, `maxBody`, `requestCount`, `timeoutRequestMs`,
@@ -899,15 +966,16 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   resource caps), keep-alive + pipelining, handlers on a worker loop and on a
   task of each connection.
 - Response: fixed body (`Content-Length`) and chunked streaming
-  (`resp.stream`); bounded negotiated gzip/deflate; the `setStatus` /
+  (`resp.stream`); bounded negotiated br/gzip/deflate on HTTP/1.x; the `setStatus` /
   `setContentType` / `addHeader` / `disableCompression` helpers.
 - Request bodies: `Content-Length` and inbound chunked decode, bounded by
   `maxBody`.
 - Graceful shutdown (`stop`), the `Stats` counters + `onEvent` hook, and the
   per-request handler timeout (hard for a handler that parked on a worker
   loop).
-- `http.Router`: method+path routing, path params, query/urlencoded-form
-  parsing, JSON request/response helpers (over `std/json`).
+- `http.Router`: method+path routing on a tree of path segments, path
+  params, query/urlencoded-form parsing, middleware (`use`, `group`,
+  `http.compress`), text and JSON response helpers (over `std/json`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
   handler and the ws:// / wss:// client, text messages only; protocol
   switches in general through `Response.upgrade`.

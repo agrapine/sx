@@ -1,15 +1,15 @@
-// MEMORY: the route table keeps the allocator current at `init` and grows
-// through it, whatever per-request allocator is current at a registration;
-// `deinit` returns it. Path params, query pairs, form pairs and decoded query/form
-// tokens (percent/`+` decoding needs fresh bytes) live in the RouteCtx's
-// lists, grown through the allocator current at dispatch (the server's
-// per-request arena) and returned to it when the handler returns.
+// MEMORY: the route tree keeps the allocator current at `init` and grows
+// through it, whatever allocator is current at a registration; `deinit`
+// returns it. The first 8 path params of a request live in the RouteCtx
+// itself. More params, and the query/form tokens that percent/`+` decoding
+// writes, grow through the allocator current at dispatch (the server's
+// per-request arena) and return to it when the handler returns.
 //
-// ROUTING ORDER: matching is FIRST-REGISTERED-WINS over the route table, NOT
-// static-preferred. If a param route (`/users/:id`) is registered before a
-// static one (`/users/me`), the param route shadows the static — `/users/me`
-// binds `:id="me"` and the static handler never runs. REGISTER STATIC ROUTES
-// BEFORE PARAM ROUTES on the same prefix.
+// ROUTING ORDER: the router compiles its patterns into a tree of path
+// segments. At each segment a static segment wins over a param segment,
+// and the match goes back to the param segment when the static branch has
+// no route for the rest of the path and the method. `/users/me` and
+// `/users/:id` thus both route, in any registration order.
 //
 // DECODING: percent-decoding is permissive — a malformed `%` sequence
 // (trailing `%`, `%G…`) is left literal, never an error or an OOB read. `%00`
@@ -37,158 +37,125 @@ KV :: struct {
     value: string = "";
 }
 
-// One registered route: (method, pattern) → handler. The pattern is the
-// raw "/users/:id" string; matching splits it on '/' each dispatch (cheap,
-// no per-route preprocessing).
 RouteHandler :: (rc: *RouteCtx) -> void;
 
-Route :: struct {
-    method: string = "";    // "GET", "POST", … (compared case-insensitively)
-    pattern: string = "";   // "/users/:id"
+// A middleware runs around the handler of each route it applies to. It calls
+// `next(rc)` to run the rest of the chain, or returns without the call to
+// answer the request itself.
+Middleware :: Closure(*RouteCtx, Next) -> void;
+
+// The rest of a middleware chain: the router's middleware, then the route's,
+// then the handler.
+Next :: struct {
+    global: []Middleware = .[];
+    local: []Middleware = .[];
     handler: RouteHandler = null;
+    at: i64 = 0;
+}
+
+impl (*RouteCtx) -> void for Next {
+    call :: (self: *Next, rc: *RouteCtx) {
+        at := self.at;
+        rest := Next{ global = self.global, local = self.local, handler = self.handler, at = at + 1 };
+        if at < self.global.len {
+            m := self.global[at];
+            m(rc, rest);
+            return;
+        }
+        if at - self.global.len < self.local.len {
+            m := self.local[at - self.global.len];
+            m(rc, rest);
+            return;
+        }
+        h := self.handler;
+        h(rc);
+    }
+}
+
+// A middleware that lets the server compress the responses of its routes,
+// as `options` and the request's Accept-Encoding select. The closure's
+// environment comes from `context.allocator`, and the router it is given to
+// frees it.
+compress :: (options: Compression = .{}) -> Middleware {
+    mem.closure(|rc: *RouteCtx, next: Next|_{ options } {
+        rc.resp.compression = options;
+        n := next;
+        n(rc);
+    })
+}
+
+// The options of `Router.group`.
+GroupOptions :: struct {
+    // The middleware of each route of the group, after the router's own.
+    middleware: []Middleware = .[];
 }
 
 // The handler-facing context. Built fresh (on the stack) per dispatch by
-// the router; carries the live request/response, the matched path
-// params, and the app's own ctx word. Query/form pairs are parsed LAZILY
-// on first access and cached here, so a handler that never asks pays
-// nothing. Every list grows through `a`, and `deinit` returns them.
+// the router; carries the live request/response, the matched path params,
+// and the app's own ctx word.
 RouteCtx :: struct {
     req: *Request = null;
     resp: *Response = null;
     appCtx: usize = 0;          // the word the app gave Router.init
     a: Allocator;
 
-    // path params (filled by the match)
-    params: List(KV) = .{};
+    // The path params of the match: the first 8 inline, the rest in `spill`.
+    inlineParams: [8]KV = ---;
+    paramCount: i64 = 0;
+    spill: List(KV) = .{};
 
-    // query cache (lazy)
-    queryParsed: bool = false;
-    query: List(KV) = .{};
-
-    // form cache (lazy)
-    formParsed: bool = false;
-    form: List(KV) = .{};
-
-    // decoded query/form tokens the pairs view
+    // decoded query/form tokens the values view
     decoded: List(string) = .{};
 
     deinit :: (self: *RouteCtx) {
         for t in self.decoded.items { mem.free(self.a, t); }
         self.decoded.deinit();
-        self.params.deinit();
-        self.query.deinit();
-        self.form.deinit();
+        self.spill.deinit();
     }
 
     // ── path params ──────────────────────────────────────────────────
-    // Look up a path param by name: its value, borrowed from the request
-    // path; "" when absent. Names come straight from the pattern's ":name"
-    // segments.
-    param :: (self: *RouteCtx, name: string) -> string {
-        for kv in self.params.items {
+    // The value of the path param `name`, borrowed from the request path;
+    // null when the route has no such param.
+    param :: (self: *RouteCtx, name: string) -> ?string {
+        i := 0;
+        while i < self.paramCount {
+            kv := paramAt(self, i);
             if strEq(kv.name, name) { return kv.value; }
+            i += 1;
         }
-        return "";
+        null
     }
 
     // ── query string ─────────────────────────────────────────────────
-    // Value of query key `name` from the request path's `?...` portion;
-    // "" when the key is absent. A bare flag (`?x`) yields "". Decoded
-    // (percent + '+') on first call. The value is borrowed as `decodeToken`
-    // gives it.
-    queryGet :: (self: *RouteCtx, name: string) -> string {
-        if !self.queryParsed {
-            self.parsePairs(queryStringOf(self.req.path), *self.query);
-            self.queryParsed = true;
-        }
-        for kv in self.query.items {
-            if strEq(kv.name, name) { return kv.value; }
-        }
-        return "";
+    // The decoded value of the first query pair whose decoded key is
+    // `name`; null when no pair has it. A bare flag (`?x`) has the value "".
+    query :: (self: *RouteCtx, name: string) -> ?string {
+        pairValue(self, queryStringOf(self.req.path), name)
     }
 
-    // True if the query key is present at all (distinguishes a flag with
-    // no value, `?x`, whose queryGet is "", from a missing key).
-    queryHas :: (self: *RouteCtx, name: string) -> bool {
-        if !self.queryParsed {
-            self.parsePairs(queryStringOf(self.req.path), *self.query);
-            self.queryParsed = true;
+    // Calls `f(key, value)` for each query pair, in order, both decoded. A
+    // pair with no escape costs no allocation.
+    queryEach :: (self: *RouteCtx, f: $F/(string, string) -> void) {
+        s := queryStringOf(self.req.path);
+        at := 0;
+        while at < s.len {
+            kv := nextPair(s, *at) ?? { continue; };
+            f(decodeToken(self, kv.name), decodeToken(self, kv.value));
         }
-        for kv in self.query.items {
-            if strEq(kv.name, name) { return true; }
-        }
-        return false;
     }
 
     // ── urlencoded form body ─────────────────────────────────────────
-    // Value of form field `name` from an application/x-www-form-urlencoded
-    // request body; "" when absent. Same percent/'+' decoding as the query.
-    // The value is borrowed as `decodeToken` gives it.
-    formGet :: (self: *RouteCtx, name: string) -> string {
-        if !self.formParsed {
-            self.parsePairs(self.req.body, *self.form);
-            self.formParsed = true;
-        }
-        for kv in self.form.items {
-            if strEq(kv.name, name) { return kv.value; }
-        }
-        return "";
+    // The decoded value of form field `name` of an
+    // application/x-www-form-urlencoded request body; null when absent.
+    form :: (self: *RouteCtx, name: string) -> ?string {
+        pairValue(self, self.req.body, name)
     }
 
-    formHas :: (self: *RouteCtx, name: string) -> bool {
-        if !self.formParsed {
-            self.parsePairs(self.req.body, *self.form);
-            self.formParsed = true;
-        }
-        for kv in self.form.items {
-            if strEq(kv.name, name) { return true; }
-        }
-        return false;
-    }
-
-    // Decode a token. The result is borrowed: a clean token is `s` itself;
-    // one with escapes is decoded into a token from `a` that the ctx keeps
-    // until `deinit`.
-    decodeToken :: (self: *RouteCtx, s: string) -> string {
-        if !needsDecode(s) { return s; }
-        buf := mem.alloc(self.a, u8, s.len);
-        n := urlDecodeInto(s, buf);
-        self.decoded.append(buf);
-        return buf[0 .. n];
-    }
-
-    // Parse `a=1&b=two&flag` into decoded KV pairs appended to `out`.
-    // A pair with no '=' (`flag`) has value "". Keys AND values are decoded
-    // (percent + '+').
-    parsePairs :: (self: *RouteCtx, s: string, out: *List(KV)) {
-        i := 0;
-        while i < s.len {
-            // one segment runs to the next '&'
-            segStart := i;
-            while i < s.len and s[i] != '&' { i += 1; }
-            seg := string{ ptr = *s[segStart], len = i - segStart };
-            if i < s.len { i += 1; }   // skip '&'
-
-            if seg.len == 0 { continue; }   // empty segment ("&&")
-
-            // split on the first '='
-            eq := -1;
-            k := 0;
-            while k < seg.len {
-                if seg[k] == '=' { eq = k; break; }
-                k += 1;
-            }
-            key := "";
-            val := "";
-            if eq < 0 {
-                key = seg;
-            } else {
-                key = string{ ptr = seg.ptr, len = eq };
-                val = string{ ptr = *seg[eq + 1], len = seg.len - eq - 1 };
-            }
-            out.append(KV{ name = self.decodeToken(key), value = self.decodeToken(val) });
-        }
+    // ── request headers ──────────────────────────────────────────────
+    // The value of the first request header `name` (any case), without
+    // its surrounding whitespace; null when the request has none.
+    header :: (self: *RouteCtx, name: string) -> ?string {
+        headerValue(self.req, name)
     }
 
     // ── JSON request body ────────────────────────────────────────────
@@ -204,20 +171,70 @@ RouteCtx :: struct {
         return v, true;
     }
 
-    // ── JSON response ────────────────────────────────────────────────
-    // Send `v` as the response body: sets Content-Type application/json
-    // and serializes via std/json into a `StringBuilder` on the
-    // per-request arena. `status` sets the response status. Returns
-    // false if serialization raises (`json.Error.NonFinite`).
-    jsonSend :: (self: *RouteCtx, status: i64, v: json.Value) -> bool {
-        sb := StringBuilder.init();
-        jw := json.Writer.init(sb);
-        jw.write(v) catch { return false; };
+    // ── responses ────────────────────────────────────────────────────
+    // Answers `status` with the plain text `s`.
+    text :: (self: *RouteCtx, status: i64, s: string) {
+        self.resp.status = status;
+        self.resp.contentType = "text/plain; charset=utf-8";
+        self.resp.body = s;
+    }
+
+    // Answers `status` with `value` as a JSON document, which std/json
+    // writes into a buffer of `context.allocator`. A value with no JSON form
+    // (a NaN or an infinity) gives a 500.
+    json :: (self: *RouteCtx, status: i64, value: $T) {
+        body, e := stringifyJson(value);
+        if e {
+            self.text(500, "the response has no JSON form");
+            return;
+        }
         self.resp.status = status;
         self.resp.contentType = "application/json";
-        self.resp.body = sb.finish();
-        return true;
+        self.resp.body = body;
     }
+}
+
+private stringifyJson :: (value: $T) -> (string, !json.Error) {
+    json.stringify(value)
+}
+
+// Path param `i` of the match.
+private paramAt :: (rc: *RouteCtx, i: i64) -> *KV {
+    if i < 8 { return *rc.inlineParams[i]; }
+    *rc.spill.items[i - 8]
+}
+
+// Adds a path param of value `value`; the route names it once it matches.
+private pushParam :: (rc: *RouteCtx, value: string) {
+    if rc.paramCount < 8 {
+        rc.inlineParams[rc.paramCount] = KV{ value = value };
+    } else if rc.paramCount - 8 < rc.spill.len {
+        rc.spill.items[rc.paramCount - 8] = KV{ value = value };
+    } else {
+        rc.spill.append(KV{ value = value });
+    }
+    rc.paramCount += 1;
+}
+
+// The decoded value of the first pair of `s` whose decoded key is `name`.
+private pairValue :: (rc: *RouteCtx, s: string, name: string) -> ?string {
+    at := 0;
+    while at < s.len {
+        kv := nextPair(s, *at) ?? { continue; };
+        if strEq(decodeToken(rc, kv.name), name) { return decodeToken(rc, kv.value); }
+    }
+    null
+}
+
+// Decode a token. The result is borrowed: a clean token is `s` itself;
+// one with escapes is decoded into a token from `rc.a` that the ctx keeps
+// until `deinit`.
+private decodeToken :: (rc: *RouteCtx, s: string) -> string {
+    if !needsDecode(s) { return s; }
+    buf := mem.alloc(rc.a, u8, s.len);
+    n := urlDecodeInto(s, buf);
+    rc.decoded.append(buf);
+    return buf[0 .. n];
 }
 
 // ── string helpers ───────────────────────────────────────────────────
@@ -247,16 +264,6 @@ private ciEq :: (a: string, b: string) -> bool {
     return true;
 }
 
-// The portion of a request path before any '?': "/users/42?x=1" → "/users/42".
-private pathOnly :: (path: string) -> string {
-    i := 0;
-    while i < path.len {
-        if path[i] == '?' { return string{ ptr = path.ptr, len = i }; }
-        i += 1;
-    }
-    return path;
-}
-
 // The query string AFTER the '?': "/s?a=1&b=2" → "a=1&b=2"; "" when none.
 private queryStringOf :: (path: string) -> string {
     i := 0;
@@ -267,6 +274,58 @@ private queryStringOf :: (path: string) -> string {
         i += 1;
     }
     return "";
+}
+
+// The raw pair of `a=1&b=two&flag` that starts at `at.*`, which moves past
+// it and its '&'. A pair with no '=' (`flag`) has value "". An empty
+// segment ("&&") gives null.
+private nextPair :: (s: string, at: *i64) -> ?KV {
+    start := at.*;
+    i := start;
+    eq := -1;
+    while i < s.len and s[i] != '&' {
+        if eq < 0 and s[i] == '=' { eq = i; }
+        i += 1;
+    }
+    at.* = if i < s.len then i + 1 else i;
+    if i == start { return null; }
+    if eq < 0 { return KV{ name = s[start .. i] }; }
+    KV{ name = s[start .. eq], value = s[eq + 1 .. i] }
+}
+
+// The value of the first header `name` of `req`, compared in any case,
+// with its OWS trimmed (RFC 9112 §5.1); null when absent.
+private headerValue :: (req: *Request, name: string) -> ?string {
+    if req.headers.len > 0 {
+        for h in req.headers {
+            if ciEq(h.name, name) { return h.value; }
+        }
+        return null;
+    }
+    h := req.headersRaw;
+    i := 0;
+    while i < h.len {
+        j := 0;
+        while j < name.len and i + j < h.len {
+            c := h[i + j];
+            d := name[j];
+            if c >= 'A' and c <= 'Z' { c = c + ' '; }
+            if d >= 'A' and d <= 'Z' { d = d + ' '; }
+            if c != d { break; }
+            j += 1;
+        }
+        if j == name.len and i + j < h.len and h[i + j] == ':' {
+            v := i + j + 1;
+            while v < h.len and (h[v] == ' ' or h[v] == '\t') { v += 1; }
+            e := v;
+            while e < h.len and h[e] != '\r' and h[e] != '\n' { e += 1; }
+            while e > v and (h[e - 1] == ' ' or h[e - 1] == '\t') { e -= 1; }
+            return h[v .. e];
+        }
+        while i < h.len and h[i] != '\n' { i += 1; }
+        i += 1;
+    }
+    null
 }
 
 // ── percent / '+' decoding ───────────────────────────────────────────
@@ -309,65 +368,84 @@ private needsDecode :: (s: string) -> bool {
     return false;
 }
 
-// ── pattern matching ─────────────────────────────────────────────────
+// ── the route tree ───────────────────────────────────────────────────
 
-// Match `path` (already stripped of any query) against `pattern`,
-// appending its ":name" segments to `rc.params`. Both are split on '/'. On
-// a mismatch `rc.params` is left empty.
-// Trailing-slash insensitive: "/users" matches "/users/" (empty trailing
-// segments are ignored on both sides).
-private matchPattern :: (pattern: string, path: string, rc: *RouteCtx) -> bool {
-    rc.params.clear();
-    pi := 0;   // pattern cursor
-    xi := 0;   // path cursor
-    while true {
-        // advance past leading '/'
-        while pi < pattern.len and pattern[pi] == '/' { pi += 1; }
-        while xi < path.len and path[xi] == '/' { xi += 1; }
-        patEnd := pi >= pattern.len;
-        pathEnd := xi >= path.len;
-        if patEnd and pathEnd { return true; }
-        if patEnd or pathEnd { rc.params.clear(); return false; }
-        // grab one segment from each
-        ps := pi;
-        while pi < pattern.len and pattern[pi] != '/' { pi += 1; }
-        pseg := string{ ptr = *pattern[ps], len = pi - ps };
-        xs := xi;
-        while xi < path.len and path[xi] != '/' { xi += 1; }
-        xseg := string{ ptr = *path[xs], len = xi - xs };
-        if pseg.len > 0 and pseg[0] == ':' {   // param segment
-            name := string{ ptr = *pseg[1], len = pseg.len - 1 };
-            rc.params.append(KV{ name = name, value = xseg });
-        } else {
-            if !strEq(pseg, xseg) { rc.params.clear(); return false; }
-        }
+// One registered route: a method and its handler at a node of the tree.
+private Route :: struct {
+    method: string = "";        // "GET", "POST", … (compared case-insensitively)
+    handler: RouteHandler = null;
+    middleware: []Middleware = .[];
+    // The names of the route's params, in path order: `names[nameAt ..
+    // nameAt + nameCount]` of the router.
+    nameAt: i64 = 0;
+    nameCount: i64 = 0;
+}
+
+// One path segment of the tree. The root is node 0.
+private Node :: struct {
+    seg: string = "";           // the text of a static segment
+    statics: List(i64) = .{};   // the static children
+    param: ?i64 = null;         // the param child
+    routes: List(i64) = .{};    // the routes that end here, in registration order
+}
+
+// The next segment of `path` at or after `at.*`, past any '/', and moves
+// `at.*` past it; null at the end of the path or at its query. Empty
+// segments do not exist: "/users", "/users/" and "/users/?a=1" give the
+// same segments.
+private nextSeg :: (path: string, at: *i64) -> ?string {
+    i := at.*;
+    while i < path.len and path[i] == '/' { i += 1; }
+    if i >= path.len or path[i] == '?' {
+        at.* = path.len;
+        return null;
     }
-    return false;
+    s := i;
+    while i < path.len and path[i] != '/' and path[i] != '?' { i += 1; }
+    at.* = if i < path.len and path[i] == '?' then path.len else i;
+    path[s .. i]
 }
 
 // ── the Router ───────────────────────────────────────────────────────
 
 Router :: struct {
+    nodes: List(Node) = .{};
     routes: List(Route) = .{};
+    names: List(string) = .{};
+    uses: List(Middleware) = .{};
+    groups: List([]Middleware) = .{};
+    alloc: Allocator = context.allocator;
     appCtx: usize = 0;             // the word route handlers see (RouteCtx.appCtx)
     notFound: RouteHandler = null; // optional custom 404 handler
 
     // Initialize with the app's own ctx word (whatever route handlers want
-    // — a store handle, config). The route table grows through the
+    // — a store handle, config). The route tree grows through the
     // `context.allocator` current here, which must outlive the Router. Bind
     // the result to a local and give `*router` to `Server.init`.
     init :: (appCtx: usize) -> Router {
-        Router{ appCtx = appCtx }
+        r := Router{ appCtx = appCtx };
+        r.nodes.append(Node{});
+        r
     }
 
     deinit :: (self: *Router) {
+        for *n in self.nodes.items {
+            n.statics.deinit();
+            n.routes.deinit();
+        }
+        freeMiddleware(self);
+        for g in self.groups.items { mem.free(self.alloc, g); }
+        self.nodes.deinit();
         self.routes.deinit();
+        self.names.deinit();
+        self.uses.deinit();
+        self.groups.deinit();
     }
 
     // Register (method, pattern) → handler. Method is matched case-
     // insensitively; pattern segments beginning ':' are path params.
     route :: (self: *Router, method: string, pattern: string, h: RouteHandler) {
-        self.routes.append(Route{ method = method, pattern = pattern, handler = h });
+        addRoute(self, method, "", pattern, h, .[]);
     }
 
     get  :: (self: *Router, pattern: string, h: RouteHandler) { self.route("GET",  pattern, h); }
@@ -375,8 +453,179 @@ Router :: struct {
     put  :: (self: *Router, pattern: string, h: RouteHandler) { self.route("PUT",  pattern, h); }
     del  :: (self: *Router, pattern: string, h: RouteHandler) { self.route("DELETE", pattern, h); }
 
+    // Adds `m` to the middleware of every route of the router, whenever the
+    // route was registered. The router's middleware runs before a group's,
+    // in the order of the `use` calls. The router owns `m`, as a group owns
+    // its middleware: `deinit` frees each closure environment once. A
+    // middleware is thus a function, a lambda with no captures, or a closure
+    // that `mem.closure` made from the router's allocator, never a `*f`
+    // borrow or a function-pointer value.
+    use :: (self: *Router, m: Middleware) {
+        self.uses.append(m);
+    }
+
+    // The routes under `prefix` that `options.middleware` wraps. The group
+    // keeps its own copy of the middleware list, and the router owns each
+    // middleware of it (see `use`).
+    group :: (self: *Router, prefix: string, options: GroupOptions = .{}) -> Group {
+        own := mem.clone(self.alloc, options.middleware);
+        self.groups.append(own);
+        Group{ router = self, prefix = prefix, middleware = own }
+    }
+
     // Set a custom 404 handler (else a plain "404 Not Found" text body).
     setNotFound :: (self: *Router, h: RouteHandler) { self.notFound = h; }
+}
+
+// The routes of a `Router.group`: each pattern goes under the group's
+// prefix, and the group's middleware wraps each handler.
+Group :: struct {
+    router: *Router;
+    prefix: string = "";
+    middleware: []Middleware = .[];
+
+    route :: (self: *Group, method: string, pattern: string, h: RouteHandler) {
+        addRoute(self.router, method, self.prefix, pattern, h, self.middleware);
+    }
+
+    get  :: (self: *Group, pattern: string, h: RouteHandler) { self.route("GET",  pattern, h); }
+    post :: (self: *Group, pattern: string, h: RouteHandler) { self.route("POST", pattern, h); }
+    put  :: (self: *Group, pattern: string, h: RouteHandler) { self.route("PUT",  pattern, h); }
+    del  :: (self: *Group, pattern: string, h: RouteHandler) { self.route("DELETE", pattern, h); }
+}
+
+// Frees the environment of each middleware of the router once: one closure
+// can be in `uses` and in several groups.
+private freeMiddleware :: (self: *Router) {
+    push .{ allocator = self.alloc } {
+        freed : List(*void) = .{};
+        for m in self.uses.items { freeEnvOnce(self.alloc, *freed, m); }
+        for g in self.groups.items {
+            for m in g { freeEnvOnce(self.alloc, *freed, m); }
+        }
+        freed.deinit();
+    }
+}
+
+private freeEnvOnce :: (a: Allocator, freed: *List(*void), m: Middleware) {
+    env := @reinterpret(@Closure, m).env;
+    if env == null { return; }
+    for e in freed.items {
+        if e == env { return; }
+    }
+    freed.append(env);
+    mem.free(a, m);
+}
+
+// Registers `h` for `method` at `prefix` then `pattern`, in the middleware
+// `middleware`.
+private addRoute :: (self: *Router, method: string, prefix: string, pattern: string, h: RouteHandler, middleware: []Middleware) {
+    push .{ allocator = self.alloc } {
+        nameAt := self.names.len;
+        node := descend(self, 0, prefix);
+        node = descend(self, node, pattern);
+        ri := self.routes.len;
+        self.routes.append(Route{
+            method = method, handler = h, middleware = middleware,
+            nameAt = nameAt, nameCount = self.names.len - nameAt,
+        });
+        self.nodes.items[node].routes.append(ri);
+    }
+}
+
+// The node at the end of `pattern` from `node`, made where missing. Each
+// param of `pattern` adds its name to `names`.
+private descend :: (self: *Router, node: i64, pattern: string) -> i64 {
+    at := 0;
+    cur := node;
+    while true {
+        seg := nextSeg(pattern, *at) ?? { break; };
+        if seg[0] == ':' {
+            self.names.append(seg[1 ..]);
+            if p := self.nodes.items[cur].param {
+                cur = p;
+            } else {
+                child := self.nodes.len;
+                self.nodes.append(Node{});
+                self.nodes.items[cur].param = child;
+                cur = child;
+            }
+            continue;
+        }
+        found : ?i64 = null;
+        for c in self.nodes.items[cur].statics.items {
+            if strEq(self.nodes.items[c].seg, seg) { found = c; break; }
+        }
+        if f := found {
+            cur = f;
+        } else {
+            child := self.nodes.len;
+            self.nodes.append(Node{ seg = seg });
+            self.nodes.items[cur].statics.append(child);
+            cur = child;
+        }
+    }
+    cur
+}
+
+// The route of `method` that `path` reaches from `node`, whose params
+// `rc` holds; null when none. A static child is tried before the param
+// child.
+private findRoute :: (self: *Router, node: i64, path: string, at: i64, method: string, rc: *RouteCtx) -> ?i64 {
+    next := at;
+    seg := nextSeg(path, *next) ?? {
+        for ri in self.nodes.items[node].routes.items {
+            if ciEq(self.routes.items[ri].method, method) { return ri; }
+        }
+        return null;
+    };
+    for c in self.nodes.items[node].statics.items {
+        if strEq(self.nodes.items[c].seg, seg) {
+            if ri := findRoute(self, c, path, next, method, rc) { return ri; }
+            break;
+        }
+    }
+    p := self.nodes.items[node].param ?? { return null; };
+    mark := rc.paramCount;
+    pushParam(rc, seg);
+    if ri := findRoute(self, p, path, next, method, rc) { return ri; }
+    rc.paramCount = mark;
+    null
+}
+
+// Adds to `seen` each route of any method that `path` reaches from
+// `node`.
+private reach :: (self: *Router, node: i64, path: string, at: i64, seen: *List(i64)) {
+    next := at;
+    seg := nextSeg(path, *next) ?? {
+        for ri in self.nodes.items[node].routes.items { seen.append(ri); }
+        return;
+    };
+    for c in self.nodes.items[node].statics.items {
+        if strEq(self.nodes.items[c].seg, seg) {
+            reach(self, c, path, next, seen);
+            break;
+        }
+    }
+    if p := self.nodes.items[node].param { reach(self, p, path, next, seen); }
+}
+
+// Runs route `ri` on `rc`: through its middleware chain where the
+// router or the route has middleware, else straight to the handler.
+private runRoute :: (self: *Router, ri: i64, rc: *RouteCtx) {
+    r := self.routes.items[ri];
+    i := 0;
+    while i < r.nameCount {
+        paramAt(rc, i).name = self.names.items[r.nameAt + i];
+        i += 1;
+    }
+    if self.uses.len == 0 and r.middleware.len == 0 {
+        h := r.handler;
+        h(rc);
+        return;
+    }
+    n := Next{ global = self.uses.items, local = r.middleware, handler = r.handler };
+    n(rc);
 }
 
 // A router is a handler: `Server.init(cfg, *router)`. It matches the
@@ -387,58 +636,68 @@ impl (*Request, *Response) -> void for Router {
     call :: (self: *Router, req: *Request, resp: *Response) { dispatchRoute(self, req, resp); }
 }
 
-private dispatchRoute :: (self: *Router, req: *Request, resp: *Response) {
-    path := pathOnly(req.path);
+// True when a route of `earlier` has the method `m`, in any case.
+private listedBefore :: (self: *Router, earlier: []i64, m: string) -> bool {
+    for ri in earlier {
+        if ciEq(self.routes.items[ri].method, m) { return true; }
+    }
+    false
+}
 
+private dispatchRoute :: (self: *Router, req: *Request, resp: *Response) {
     rc : RouteCtx = .{ req = req, resp = resp, appCtx = self.appCtx, a = context.allocator };
     defer rc.deinit();
 
-    // First pass: find an exact (method, pattern) match.
-    for r in self.routes.items {
-        if ciEq(r.method, req.method) and matchPattern(r.pattern, path, *rc) {
-            h := r.handler;
-            h(*rc);
+    if ri := findRoute(self, 0, req.path, 0, req.method, *rc) {
+        runRoute(self, ri, *rc);
+        return;
+    }
+
+    // (RFC 9110 §9.3.2): HEAD must be supported wherever GET is — a HEAD
+    // request with no HEAD route of its own dispatches the matching GET
+    // route. The SERVER layer suppresses the response body (automatic
+    // HEAD), so the handler needs no HEAD awareness.
+    if ciEq(req.method, "HEAD") {
+        rc.paramCount = 0;
+        if ri := findRoute(self, 0, req.path, 0, "GET", *rc) {
+            runRoute(self, ri, *rc);
             return;
         }
     }
 
-    // (RFC 9110 §9.3.2): HEAD must be supported wherever GET is —
-    // a HEAD request with no HEAD route of its own (the exact pass above
-    // found nothing, so an explicitly registered HEAD route still wins)
-    // dispatches the matching GET route. The SERVER layer suppresses the
-    // response body (automatic HEAD), so the handler needs no HEAD
-    // awareness.
-    if ciEq(req.method, "HEAD") {
-        for r in self.routes.items {
-            if ciEq(r.method, "GET") and matchPattern(r.pattern, path, *rc) {
-                h := r.handler;
-                h(*rc);
-                return;
-            }
-        }
-    }
-
-    // No method+path match. Does the PATH match any route (wrong method)
+    // No method+path match. Does the PATH reach any route (wrong method)
     // → 405 + Allow; else → 404.
-    pathMatched := false;
-    allow := "";
-    hasGet := false;
-    hasHead := false;
-    for r in self.routes.items {
-        if matchPattern(r.pattern, path, *rc) {
-            pathMatched = true;
-            if allow.len == 0 { allow = r.method; }
-            else { allow = concat(allow, concat(", ", r.method)); }
-            if ciEq(r.method, "GET") { hasGet = true; }
-            if ciEq(r.method, "HEAD") { hasHead = true; }
+    seen : List(i64) = .{};
+    defer seen.deinit();
+    reach(self, 0, req.path, 0, *seen);
+    if seen.len > 0 {
+        // Allow lists the methods in registration order.
+        i := 1;
+        while i < seen.len {
+            j := i;
+            while j > 0 and seen.items[j - 1] > seen.items[j] {
+                t := seen.items[j - 1];
+                seen.items[j - 1] = seen.items[j];
+                seen.items[j] = t;
+                j -= 1;
+            }
+            i += 1;
         }
-    }
-    // (RFC 9110 §10.2.1): HEAD is implicitly supported wherever GET
-    // is (the fallback pass above dispatches it), so Allow must say so —
-    // unless an explicit HEAD route already put it in the list.
-    if hasGet and !hasHead { allow = concat(allow, ", HEAD"); }
-
-    if pathMatched {
+        allow := "";
+        hasGet := false;
+        hasHead := false;
+        for ri, k in seen.items, 0.. {
+            m := self.routes.items[ri].method;
+            if listedBefore(self, seen.items[0 .. k], m) { continue; }
+            if allow.len == 0 { allow = m; }
+            else { allow = concat(allow, concat(", ", m)); }
+            if ciEq(m, "GET") { hasGet = true; }
+            if ciEq(m, "HEAD") { hasHead = true; }
+        }
+        // (RFC 9110 §10.2.1): HEAD is implicitly supported wherever GET is
+        // (the fallback above dispatches it), so Allow says so — unless an
+        // explicit HEAD route already put it in the list.
+        if hasGet and !hasHead { allow = concat(allow, ", HEAD"); }
         resp.status = 405;
         resp.body = "405 Method Not Allowed";
         resp.addHeader("Allow", allow);
@@ -446,6 +705,7 @@ private dispatchRoute :: (self: *Router, req: *Request, resp: *Response) {
     }
 
     if self.notFound != null {
+        rc.paramCount = 0;
         h := self.notFound;
         h(*rc);
         return;

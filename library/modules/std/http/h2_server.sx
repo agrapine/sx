@@ -380,6 +380,9 @@ H2ServerStream :: struct {
     // first bytes.
     headGiven: atomic.Atomic(bool);
     given: H2GivenHead = .{};
+    // The handler's: the body bytes that `write` and `commit` of a HEAD
+    // request dropped.
+    dropped: i64 = 0;
     // The fields that the start and the end of the stream use.
     // The handler is the one task of the group.
     group: io.Group = .{};
@@ -1404,6 +1407,7 @@ H2ServerConn :: struct {
         s.blocked = false;
         s.headGiven.store(false, .relaxed);
         s.given = .{};
+        s.dropped = 0;
         s
     }
 
@@ -1585,15 +1589,23 @@ H2ServerConn :: struct {
         self.respond(s);
     }
 
-    // Takes the work that the handlers gave: the read bytes and the given
-    // bytes of running handlers, then the streams whose handler returned,
-    // oldest first. A handler puts its stream on `attention` before it puts
-    // it on `done`: `done` is taken first, so no stream that ends here is
-    // still on `attention`.
+    // Takes the work that the handlers gave: the read bytes of each handler
+    // and the given bytes of each running handler, then the streams whose
+    // handler returned, oldest first. `respond` sends the given bytes of a
+    // stream whose handler returned, after a head that counts them. A handler
+    // puts its stream on `attention` before it puts it on `done`: `done` is
+    // taken first, so no stream that ends here is still on `attention`.
     takeWork :: (self: *H2ServerConn) {
         newest : ?*H2ServerStream = null;
         if self.done.load(.relaxed) != null { newest = self.done.swap(null, .acqRel); }
-        g : ?*H2ServerStream = null;
+        oldest : ?*H2ServerStream = null;
+        g := newest;
+        while t := g {
+            g = t.doneNext;
+            t.doneNext = oldest;
+            oldest = t;
+            t.final = true;
+        }
         if self.attention.load(.relaxed) != null { g = self.attention.swap(null, .acqRel); }
         while t := g {
             g = t.attnNext;
@@ -1608,15 +1620,7 @@ H2ServerConn :: struct {
                 t.inCounted += n;
                 self.handBack(t, n);
             }
-            self.pumpLive(t);
-        }
-        if newest == null { return; }
-        oldest : ?*H2ServerStream = null;
-        g = newest;
-        while t := g {
-            g = t.doneNext;
-            t.doneNext = oldest;
-            oldest = t;
+            if !t.final { self.pumpLive(t); }
         }
         while t := oldest {
             oldest = t.doneNext;
@@ -1647,12 +1651,20 @@ H2ServerConn :: struct {
         }
         r := *s.resp;
         s.trailersDue = r.trailers.len > 0 or r.h2Trailers.len > 0;
-        if s.method != "HEAD" { s.tail = r.body; }
-        if !s.headSent and !s.headGiven.load(.relaxed) {
-            if s.trailersDue or r.streamed {
+        body := r.content();
+        if s.method != "HEAD" { s.tail = body; }
+        if !s.headSent {
+            if s.headGiven.load(.relaxed) {
+                // The whole body is known: the given bytes, then `tail`.
+                h := s.given;
+                _, _, given := s.outRing.view();
+                length : ?i64 = null;
+                if !s.trailersDue { length = given + s.dropped + body.len; }
+                self.sendHead(s, h.status, h.contentType, h.fields, h.extra, length, !s.trailersDue and given + s.tail.len == 0);
+            } else if s.trailersDue or r.streamed {
                 self.sendHead(s, r.status, r.contentType, r.h2Headers.items, r.extraHeaders, null, false);
             } else {
-                self.sendHead(s, r.status, r.contentType, r.h2Headers.items, r.extraHeaders, r.body.len, s.tail.len == 0);
+                self.sendHead(s, r.status, r.contentType, r.h2Headers.items, r.extraHeaders, body.len, s.tail.len == 0);
             }
         }
         self.pump(s);
@@ -2034,13 +2046,19 @@ impl BodyStream for H2ServerStream {
         try self.check();
     }
 
+    // A HEAD request gives the head and drops the bytes.
     write :: (self: *H2ServerStream, resp: *Response, bytes: []u8) -> !BodyErr {
         try self.check();
+        if self.method == "HEAD" {
+            try self.drop(resp, bytes.len);
+            return;
+        }
         try self.give(resp, bytes, null);
     }
 
     // The bytes stay the handler's until `commit`. They are in `outRing`
-    // where they fit in one piece of it, and else in `stage`.
+    // where they fit in one piece of it, and else, or for a HEAD request,
+    // in `stage`.
     reserve :: (self: *H2ServerStream, resp: *Response, n: i64) -> ([]u8, !BodyErr) {
         try self.check();
         if n <= 0 {
@@ -2048,9 +2066,11 @@ impl BodyStream for H2ServerStream {
             self.stage.clear();
             return self.stage.items;
         }
-        if p := self.outRing.reserveSpan(n) {
-            self.reserved = n;
-            return string{ ptr = p, len = n };
+        if self.method != "HEAD" {
+            if p := self.outRing.reserveSpan(n) {
+                self.reserved = n;
+                return string{ ptr = p, len = n };
+            }
         }
         self.reserved = null;
         self.stage.clear();
@@ -2059,8 +2079,14 @@ impl BodyStream for H2ServerStream {
         return self.stage.items;
     }
 
+    // A HEAD request gives the head and drops the bytes.
     commit :: (self: *H2ServerStream, resp: *Response) -> !BodyErr {
         try self.check();
+        if self.method == "HEAD" {
+            defer self.stage.clear();
+            try self.drop(resp, self.stage.len);
+            return;
+        }
         if n := self.reserved {
             self.reserved = null;
             try self.give(resp, .[], n);
@@ -2202,6 +2228,13 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, reser
     }
     if canceled { raise .Canceled; }
     try self.check();
+}
+
+// A HEAD request: counts the `n` body bytes of `resp` that the handler
+// gave, and gives the head of `resp` where it is the first.
+private drop :: ufcs (self: *H2ServerStream, resp: *Response, n: i64) -> !BodyErr {
+    self.dropped += n;
+    if !self.headGiven.load(.relaxed) { try self.give(resp, .[], null); }
 }
 
 private put16 :: (dst: []u8, at: i64, v: i64) {

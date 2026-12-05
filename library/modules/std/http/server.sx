@@ -12,6 +12,8 @@
 @import "modules/std/io.sx";
 @import "modules/std/sysio.sx";
 @import "modules/std/park.sx";
+@import "modules/std/simd.sx";
+@import "modules/std/bits.sx";
 private evm :: @import "modules/std/evented.sx";
 
 @import "modules/std/http/wire.sx";
@@ -286,14 +288,6 @@ Config :: struct {
     // Emitted VERBATIM, like contentType/extraHeaders: developer-owned
     // config, so it must not contain CR/LF (that would inject headers).
     serverName: string = "";
-    // Opt-in negotiated response compression. Fixed bodies at or above
-    // `compressMinSize` and every streamed body with a compressible media
-    // type are encoded when Accept-Encoding permits gzip/deflate. The
-    // default stays identity, preserving existing wire behavior. The level
-    // is the shared std.compress level (0...10).
-    compressResponses: bool = false;
-    compressMinSize: i64 = 1024;
-    compressLevel: i64 = 6;
     // dispatch every body-carrying request (Transfer-Encoding, or a
     // Content-Length > 0) at HEADERS-COMPLETE and hand the handler an
     // incremental reader (req.readBody: > 0 bytes / 0 end / -1 fault;
@@ -361,6 +355,9 @@ private VEC_MIN :: 4096;
 private PoolBuf :: struct {
     next: ?*PoolBuf = null;
 }
+// The slots of the table of direct descriptors of a worker, which the
+// servers on its ring share, or the most under the descriptor limit.
+private DIRECT_SLOTS :u32: 65536;
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
 private ACCEPT_RETRY_MS :: 50;
@@ -456,6 +453,10 @@ private onConnSentZc :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connSentZc(op.done as i64, res, flags);
 }
 
+private onConnInstall :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).connInstalled(op.done as i64, res);
+}
+
 private onListenReady :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).listenReady(res, flags);
 }
@@ -507,9 +508,18 @@ private ConnExt :: struct {
     // ends, where the body is in it.
     vecBody: string = "";
     vecArena: ?*ReqArena = null;
+    // `vecBody` views the read buffer of the request (`vecPin`): from the
+    // end of the request, the send holds that buffer (`vecReadBuf`, of
+    // `vecReadCap` bytes) until it ends.
+    vecPin: bool = false;
+    vecReadBuf: [*]u8 = null;
+    vecReadCap: u32 = 0;
     // The two slices and the message of a send of `vecBody`.
     vecIov: [2]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
+    // The stream piece of a ring send that was in flight at the close of
+    // the connection: `settleDrain` frees it.
+    heldOut: [*]u8 = null;
 }
 
 // The state bits of a slot (`Conn.bits`).
@@ -640,6 +650,10 @@ private ConnBits :: enum flags u64 {
     zcOff;
     // The response body goes from its own memory (`ConnExt.vecBody`).
     vecOut;
+    // `fd` is a direct descriptor of the ring of the worker (see
+    // `WorkerServer.direct`): only ring operations name it, and the socket
+    // blocks.
+    direct;
 }
 
 private Conn :: struct {
@@ -665,10 +679,15 @@ private Conn :: struct {
     bits: ConnBits = .outOwned;
     // The read buffer, rented from the pool of the shard at the first read
     // of a request and given back where the connection waits for its next
-    // request. It grows toward config.readBufCap.
+    // request. It grows toward config.readBufCap. `readBuf` is a cursor
+    // `readHead` bytes into the memory of the buffer (`readMem`): the
+    // requests of a pipelined burst that the reactor served are behind it,
+    // and `readCompact` moves the bytes after them to the front once, at the
+    // end of the burst. `readLen` and `readCap` count from the cursor.
     readBuf: [*]u8 = null;
     readLen: u32 = 0;
     readCap: u32 = 0;
+    readHead: u32 = 0;
     // The parse progress of the request at the front of `readBuf`, reset
     // when that request is consumed or the bytes are discarded (see
     // resetParse). `hdrEnd`: the index of the \r\n\r\n terminator, once
@@ -742,6 +761,32 @@ private Conn :: struct {
     h2Conn :: (self: *Conn) -> ?*H2ServerConn {
         if x := self.ext { return x.h2; }
         null
+    }
+
+    // The memory of the read buffer, and its size.
+    readMem :: (self: *Conn) -> [*]u8 {
+        if self.readBuf == null { return null; }
+        *self.readBuf[0 - (self.readHead as i64)]
+    }
+    readMemCap :: (self: *Conn) -> u32 { self.readCap + self.readHead }
+
+    // The `n` bytes at the cursor are consumed: the cursor moves past them.
+    readTake :: (self: *Conn, n: i64) {
+        self.readBuf = *self.readBuf[n];
+        self.readCap -= n as u32;
+        self.readHead += n as u32;
+        self.readLen -= n as u32;
+    }
+
+    // The cursor goes back to the start of the memory of the read buffer,
+    // with the `readLen` bytes after it.
+    readCompact :: (self: *Conn) {
+        if self.readHead == 0 { return; }
+        base := self.readMem();
+        if self.readLen > 0 { @memmove(base, self.readBuf, self.readLen); }
+        self.readBuf = base;
+        self.readCap += self.readHead;
+        self.readHead = 0;
     }
 
     // forget the incremental parse progress. Call whenever the
@@ -919,12 +964,11 @@ private bodyJobRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
 }
 
 private addAcceptEncodingVary :: (resp: *Response) {
-    if !hasHeaderToken(resp.extraHeaders, "vary", "accept-encoding")
-        and !hasHeaderToken(resp.extraHeaders, "vary", "*") {
-        // A second Vary field is equivalent to extending the existing field,
-        // and avoids rewriting caller-owned preformatted headers.
-        resp.addHeader("Vary", "Accept-Encoding");
-    }
+    // A second Vary field is equivalent to extending the existing field,
+    // and avoids rewriting caller-owned preformatted headers.
+    resp.varyAcceptEncoding = resp.extraHeaders.len == 0
+        or (!hasHeaderToken(resp.extraHeaders, "vary", "accept-encoding")
+            and !hasHeaderToken(resp.extraHeaders, "vary", "*"));
 }
 
 private hasStrongValidatorOrDigest :: (raw: string) -> bool {
@@ -950,26 +994,39 @@ private hasStrongValidatorOrDigest :: (raw: string) -> bool {
 }
 
 private setNotAcceptable :: (resp: *Response) {
-    resp.* = Response{ status = 406, body = "", allowCompression = false };
-    resp.addHeader("Vary", "Accept-Encoding");
+    resp.* = Response{ status = 406, body = "", allowCompression = false, varyAcceptEncoding = true };
 }
 
-// Apply the server's response-compression policy after the handler returns
-// but before any response bytes are serialized. Fixed bodies are encoded in
-// the current per-request arena. Streamed bodies return the selected coding;
-// startStream drives a bounded incremental encoder.
-private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool, minSize: i64, level: i64, alloc: Allocator) -> Encoding {
-    // Message framing is exclusively server-owned. Reject a handler response
-    // that tries to inject a second delimiter before any bytes are serialized.
-    if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
-        resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-        return .identity;
+// Apply the response's compression policy after the handler returns but
+// before any response bytes are serialized. Fixed bodies are encoded into
+// memory of `alloc`, through `coders` where the caller keeps compressors.
+// Streamed bodies return the selected coding; startStream drives a bounded
+// incremental encoder. A response with no policy and no coding of its own
+// skips Accept-Encoding.
+private prepareContentEncoding :: (req: *Request, resp: *Response, coders: ?*Coders, alloc: Allocator) -> Encoding {
+    existingCoding := false;
+    if resp.extraHeaders.len > 0 {
+        // Message framing is exclusively server-owned. Reject a handler
+        // response that tries to inject a second delimiter before any bytes
+        // are serialized.
+        if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
+            resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            return .identity;
+        }
+        existingCoding = hasHeader(resp.extraHeaders, "content-encoding");
     }
     if resp.status == 204 or resp.status == 304 { return .identity; }
+    policy := resp.compression;
+    if policy == null and !existingCoding { return .identity; }
+    if p := policy {
+        if p.level < 0 or p.level > 10 or p.minSize < 0 {
+            resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            return .identity;
+        }
+    }
 
     accept := parseAcceptEncoding(req.headersRaw);
-    existingCoding := hasHeader(resp.extraHeaders, "content-encoding");
-    if enabled or accept.found or existingCoding { addAcceptEncodingVary(resp); }
+    addAcceptEncodingVary(resp);
 
     // Existing/stacked codings belong to the handler. Preserve them byte-for-
     // byte only when every coding is accepted; never automatically re-encode.
@@ -978,7 +1035,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
         return .identity;
     }
 
-    eligible := enabled and resp.allowCompression
+    eligible := policy != null and resp.allowCompression
         and !hasHeader(req.headersRaw, "range")
         and resp.status != 206 and resp.status != 416
         and !hasHeader(resp.extraHeaders, "content-range")
@@ -993,20 +1050,29 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
     selected := preferredEncoding(*accept);
     if selected == .unacceptable { setNotAcceptable(resp); return .identity; }
     if selected == .identity { return .identity; }
-    if !resp.streamed and resp.body.len < minSize {
+    if !resp.streamed and resp.content().len < policy?!.minSize {
         if !identityAcceptable(*accept) { setNotAcceptable(resp); }
         return .identity;
     }
     if resp.streamed and resp.producer != null {
-        resp.addHeader("Content-Encoding", codingName(selected));
+        resp.coding = contentCodingOf(selected);
         return selected;
     }
 
+    level := policy?!.level;
     failed := false;
-    encoded := encode(resp.body, selected, level, alloc) catch {
-        failed = true;
-        ""
-    };
+    encoded := "";
+    if c := coders {
+        encoded = c.encode(resp.content(), selected, level, alloc) catch {
+            failed = true;
+            ""
+        };
+    } else {
+        encoded = encode(resp.content(), selected, level, alloc) catch {
+            failed = true;
+            ""
+        };
+    }
     if failed {
         // Compression state could not be built before the head went out: a
         // plain 500 is honest; never advertise an encoding for identity data.
@@ -1014,7 +1080,7 @@ private prepareContentEncoding :: (req: *Request, resp: *Response, enabled: bool
         return .identity;
     }
     resp.body = encoded;
-    resp.addHeader("Content-Encoding", codingName(selected));
+    resp.coding = contentCodingOf(selected);
     selected
 }
 
@@ -1107,7 +1173,9 @@ private runFiberJob :: (job: *FiberJob) {
             if resp.upgrade != null {
                 srv.stageSwitch(job.slot, *resp);
             } else {
-                encoding := prepareContentEncoding(*job.req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                // A fiber of a `.stealing` core can run on another worker
+                // than its shard's: it encodes with compressors of its own.
+                encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
                 srv.serializeResponse(job.slot, *resp, keep, isHead, encoding);
             }
             // The consumed request bytes go: a streamed dispatch consumed its
@@ -1199,7 +1267,7 @@ private newShard :: (srv: *Server, cfg: *Config, oa: Allocator, lfd: i32) -> ?*W
     if dh == null { return null; }
     rps : i64 = if cfg.readBufCap < READ_BUF_INITIAL then cfg.readBufCap else READ_BUF_INITIAL;
     sh := mem.make(oa, WorkerServer{
-        srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps,
+        srv = srv, lfd = lfd, wheelHeads = dh, readPoolSize = rps, coders = .{ alloc = oa },
         slotCap = cfg.maxConn ?? SLOT_LIMIT, requestCap = cfg.requestCount ?? i64.max, bodyCap = bodyCapOf(cfg),
         requestMs = narrowMs(cfg.timeoutRequestMs), keepaliveMs = narrowMs(cfg.timeoutKeepaliveMs), handlerMs = narrowMs(cfg.handlerTimeoutMs),
     });
@@ -1226,6 +1294,8 @@ private ReqHead :: struct {
     clen: i64;
     pathStaticRoot: bool;
     expectContinue: bool;
+    // The first Connection value, in `Request.headersRaw`.
+    connection: ?Field;
 }
 
 // A head that `parseHead` refuses. `headStatus` gives the status of each.
@@ -1373,75 +1443,66 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
 
     req.headersRaw = string{ ptr = *src[hdrStart], len = he - hdrStart + 2 };
 
-    // Header-block bounds: cap the line count and each line's length
-    // (resource exhaustion / smuggling) → 431. One pass over the raw
-    // block, counting CRLF-delimited lines.
-    {
-        hb := req.headersRaw;
-        lines := 0;
-        ls := 0;
-        k := 0;
-        while k < hb.len {
-            if hb[k] == '\n' {           // ends a line
-                // line length excludes the trailing CR (and the LF)
-                ll := k - ls;
-                if ll > 0 and hb[k - 1] == '\r' { ll -= 1; }
-                if ll > 0 {
-                    lines += 1;
-                    if ll > cfg.maxHeaderLine { raise .HeaderFields; }
+    // One pass over the header block. Each line counts toward maxHeaders
+    // and is at most maxHeaderLine bytes (resource exhaustion / smuggling →
+    // 431, ahead of any 400 of the block). Whitespace before the
+    // field-name's colon is malformed (RFC 9112 §5.1) and a known smuggling
+    // vector: a peer that strips the space and a peer that doesn't disagree
+    // on whether the header exists ("Transfer-Encoding : chunked"). That,
+    // a line with no ':' and an empty field-name fail the whole message →
+    // 400. The pass also
+    // notes the fields that frame the request: the first value and the
+    // count of each.
+    hb := req.headersRaw;
+    lines := 0;
+    malformed := false;
+    hostCount := 0;
+    teCount := 0;
+    clCount := 0;
+    exv : ?Field = null;
+    tev : ?Field = null;
+    clv : ?Field = null;
+    cnv : ?Field = null;
+    ls := 0;
+    while ls < hb.len {
+        lf := nextLf(hb, ls);
+        le := lf;
+        if le > ls and hb[le - 1] == '\r' { le -= 1; }
+        if le > ls {
+            lines += 1;
+            if le - ls > cfg.maxHeaderLine { raise .HeaderFields; }
+            colon := ls;
+            while colon < le and hb[colon] != ':' and hb[colon] != ' ' and hb[colon] != '\t' { colon += 1; }
+            if colon == le or colon == ls or hb[colon] != ':' {
+                malformed = true;
+            } else {
+                name := hb[ls .. colon];
+                if name.len == 4 and asciiIeq(name, "host") {
+                    hostCount += 1;
+                } else if name.len == 6 and asciiIeq(name, "expect") {
+                    if exv == null { exv = fieldValue(hb, colon, le); }
+                } else if name.len == 10 and asciiIeq(name, "connection") {
+                    if cnv == null { cnv = fieldValue(hb, colon, le); }
+                } else if name.len == 14 and asciiIeq(name, "content-length") {
+                    clCount += 1;
+                    if clv == null { clv = fieldValue(hb, colon, le); }
+                } else if name.len == 17 and asciiIeq(name, "transfer-encoding") {
+                    teCount += 1;
+                    if tev == null { tev = fieldValue(hb, colon, le); }
                 }
-                ls = k + 1;
             }
-            k += 1;
         }
-        if lines > cfg.maxHeaders { raise .HeaderFields; }
+        ls = lf + 1;
     }
-
-    // Whitespace before the field-name's colon is malformed (RFC 7230
-    // §3.2.4) and a known smuggling vector: a peer that strips the space
-    // and a peer that doesn't disagree on whether the header exists
-    // (e.g. "Transfer-Encoding : chunked" is seen as TE by one and as a
-    // junk name by the other). Reject the whole message → 400. One pass
-    // over the raw block: for each non-empty line, scan to the first ':'
-    // and fail if any space/tab precedes it; a line with no ':' before
-    // its terminator is also malformed.
-    {
-        hb := req.headersRaw;
-        ls := 0;
-        k := 0;
-        while k < hb.len {
-            if hb[k] == '\n' {           // ends a line
-                le := k;
-                if le > ls and hb[le - 1] == '\r' { le -= 1; }   // drop CR
-                if le > ls {           // non-empty line (skip the terminator)
-                    colon := -1;
-                    badWs := false;
-                    m := ls;
-                    while m < le {
-                        ch := hb[m];
-                        if ch == ':' { colon = m; break; }
-                        if ch == ' ' or ch == '\t' { badWs = true; break; }
-                        m += 1;
-                    }
-                    if badWs or colon < 0 {
-                        raise .Bad;
-                    }
-                }
-                ls = k + 1;
-            }
-            k += 1;
-        }
-    }
+    if lines > cfg.maxHeaders { raise .HeaderFields; }
+    if malformed { raise .Bad; }
 
     // (RFC 9112 §3.2): an HTTP/1.1 request MUST carry exactly one
     // Host header — missing or duplicated is malformed (two peers
     // disagreeing on which Host applies is a routing/cache-poisoning
     // vector) → 400. HTTP/1.0 predates Host and stays exempt.
-    if asciiIeq(req.version, "http/1.1") {
-        if countHeader(req, "host") != 1 {
-            raise .Bad;
-        }
-    }
+    http11 := asciiIeq(req.version, "http/1.1");
+    if http11 and hostCount != 1 { raise .Bad; }
 
     // (RFC 9110 §10.1.1): Expect. The only expectation defined is
     // 100-continue: when this 1.1 request declares a body that has NOT
@@ -1452,10 +1513,12 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // needs no interim at all. Any other expectation is unsupported →
     // 417. On HTTP/1.0 the expectation is ignored per the RFC.
     expectContinue := false;
-    if asciiIeq(req.version, "http/1.1") {
-        exv := findHeader(req, "expect");
-        if asciiIeq(exv, "100-continue") { expectContinue = true; }
-        else if exv.len > 0 { raise .Expectation; }
+    if http11 {
+        if e := exv {
+            ev := hb[e.at .. e.at + e.len];
+            if asciiIeq(ev, "100-continue") { expectContinue = true; }
+            else if ev.len > 0 { raise .Expectation; }
+        }
     }
 
     // Treating a TE request as bodyless is a smuggling vector, so an
@@ -1463,23 +1526,13 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // narrowed below). Detection is by header PRESENCE, not value length:
     // an empty or whitespace-only TE value ("TE:\r\n", "TE:   \r\n") still
     // smuggles, so a single present TE line is enough.
-    teCount := countHeader(req, "transfer-encoding");
-
+    //
     // Duplicate / conflicting Transfer-Encoding is a smuggling vector. Two
     // TE lines (e.g. `chunked` then `gzip`) are equivalent to the coding
     // list `chunked, gzip` per RFC 7230 §3.3.1, where chunked is not the
-    // final coding. findHeader sees only the first value, so a downstream
-    // that honors the second would frame the body differently → 400.
-    if teCount > 1 {
-        raise .Bad;
-    }
-
-    // Duplicate / conflicting Content-Length is a smuggling vector
-    // (findHeader sees only the first) → 400.
-    clCount := countHeader(req, "content-length");
-    if clCount > 1 {
-        raise .Bad;
-    }
+    // final coding. A downstream that honors the second would frame the
+    // body differently → 400. A duplicate Content-Length → 400 likewise.
+    if teCount > 1 or clCount > 1 { raise .Bad; }
 
     // Content-Length AND Transfer-Encoding together is the classic
     // CL.TE / TE.CL request-smuggling pair (the two ends disagree on
@@ -1491,9 +1544,8 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // single token `chunked` (e.g. `gzip`, `identity`, or a multi-
     // coding list `gzip, chunked`) is unimplemented → 501. Treating it
     // as bodyless would smuggle, so we never fall through silently.
-    if teCount > 0 {
-        tev := findHeader(req, "transfer-encoding");
-        if !asciiIeq(tev, "chunked") { raise .Unimplemented; }
+    if t := tev {
+        if !asciiIeq(hb[t.at .. t.at + t.len], "chunked") { raise .Unimplemented; }
     }
 
     // Parse a PRESENT Content-Length once, up front — shared by the
@@ -1501,15 +1553,14 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     // 1*DIGIT (RFC 9112 §6.3) — a present-but-empty value
     // ("Content-Length:\t") must not parse as 0 and leave the real
     // payload unconsumed in the buffer (a framing disagreement with any
-    // peer that rejects it). "" from an ABSENT header stays a legal
-    // bodyless request, so gate on the count.
+    // peer that rejects it).
     clen : i64 = 0;
-    if teCount == 0 and clCount == 1 {
-        clv := findHeader(req, "content-length");
-        if clv.len == 0 { raise .Bad; }
+    if f := clv {
+        cl := hb[f.at .. f.at + f.len];
+        if cl.len == 0 { raise .Bad; }
         j := 0;
-        while j < clv.len {
-            d := clv[j];
+        while j < cl.len {
+            d := cl[j];
             if d < '0' or d > '9' { raise .Bad; }
             if streaming {
                 // A streamed body may be ANY size — guard only the i64
@@ -1532,7 +1583,57 @@ private parseHead :: ($Caller: Type, src: [*]u8, he: i64, cfg: *Config, streamin
     return ReqHead{
         vs = vs, hdrStart = hdrStart, pathOff = pathOff, authOff = authOff, authLen = authLen,
         teCount = teCount, clen = clen, pathStaticRoot = pathStaticRoot, expectContinue = expectContinue,
+        connection = cnv,
     };
+}
+
+// The value of a header field: `len` bytes at `at` of the header block.
+private Field :: struct {
+    at: i64;
+    len: i64;
+}
+
+// The value of the header line whose colon is at `colon` and whose end is
+// `le`, without its surrounding SP and HTAB (RFC 9112 §5.1).
+private fieldValue :: (hb: string, colon: i64, le: i64) -> Field {
+    v := colon + 1;
+    while v < le and (hb[v] == ' ' or hb[v] == '\t') { v += 1; }
+    e := le;
+    while e > v and (hb[e - 1] == ' ' or hb[e - 1] == '\t') { e -= 1; }
+    Field{ at = v, len = e - v }
+}
+
+// The offset of the first '\n' of `s` at or after `from`; `s.len` where
+// none is.
+private nextLf :: (s: string, from: i64) -> i64 {
+    i := from;
+    while i + 16 <= s.len {
+        m := simd.mask(simd.load(@Vector(16, u8), *s.ptr[i]) == '\n');
+        if m != 0 { return i + bits.trailingZeros(m); }
+        i += 16;
+    }
+    while i < s.len and s[i] != '\n' { i += 1; }
+    i
+}
+
+// The offset of the first "\r\n\r\n" of `buf[0 .. len]` at or after
+// `from`.
+private headEnd :: (buf: [*]u8, len: i64, from: i64) -> ?i64 {
+    s := string{ ptr = buf, len = len };
+    i := from + 1;
+    while i + 2 < len {
+        i = nextLf(s, i);
+        if i + 2 >= len { return null; }
+        if s[i - 1] == '\r' and s[i + 1] == '\r' and s[i + 2] == '\n' { return i - 1; }
+        i += 1;
+    }
+    null
+}
+
+// The tokens of the first Connection field of the request that `hd` heads.
+private connectionOf :: (req: *Request, hd: *ReqHead) -> string {
+    f := hd.connection ?? { return ""; };
+    req.headersRaw[f.at .. f.at + f.len]
 }
 
 // (RFC 3986 §2.1, §5.2.4): canonicalize the routable path —
@@ -1683,9 +1784,6 @@ Server :: struct {
     // outlives the server. A lambda or a nominal value with state is copied
     // into memory of `context.allocator`, which `close` frees.
     init :: (cfg: Config, handler: $H) -> (Server, !HttpErr) {
-        if cfg.compressLevel < 0 or cfg.compressLevel > 10 or cfg.compressMinSize < 0 {
-            raise .Config;
-        }
         if limitBad(cfg.maxConn) or limitBad(cfg.requestCount) or limitBad(cfg.maxBody) or limitBad(cfg.timeoutRequestMs) or limitBad(cfg.timeoutKeepaliveMs) or limitBad(cfg.handlerTimeoutMs) or limitBad(cfg.h2IdleTimeoutMs) or limitBad(cfg.h2WriteTimeoutMs) {
             raise .Config;
         }
@@ -2024,6 +2122,8 @@ Server :: struct {
 WorkerServer :: struct {
     gap0: [park.LINE]u8 = ---;
     srv: *Server = null;
+    // The compressors of the shard's responses.
+    coders: Coders;
     lfd: i32 = -1;
     // The core of the worker loop that watches the descriptors while the
     // shard runs on one of its workers, and that worker. `attachWorker`
@@ -2319,6 +2419,10 @@ WorkerServer :: struct {
     ringAlloc: ?Allocator = null;
     // The kernel refused a SEND_ZC of the shard: each ring send copies.
     zcRefused: bool = false;
+    // On io_uring with no TLS, where the listener of the shard hands no
+    // connection to another shard, the accept makes each connection a
+    // direct descriptor (`ConnBits.direct`).
+    direct: bool = false;
     gap1: [park.LINE]u8 = ---;
 
     // The current Date header value for a response serialized on the loop
@@ -2362,7 +2466,7 @@ WorkerServer :: struct {
                 if self.srv.cfg.tls == null {
                     if br := evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) {
                         c.rop.handler = onConnRecv;
-                        if !evm.evented.recvMulti(core, c.fd, br, *c.rop) { raise .Register; }
+                        if !evm.evented.recvMulti(core, c.fd, br, *c.rop, c.has(.direct)) { raise .Register; }
                         c.on(.recvRing);
                         c.on(.recvLive);
                         c.on(.watching);
@@ -2560,6 +2664,10 @@ WorkerServer :: struct {
                 c.off(.recvLive);
                 if !c.has(.watching) {
                     c.off(.rdLive);
+                    if c.has(.direct) and (c.has(.h2Wait) or c.has(.takeWait)) {
+                        self.installFd(slot);
+                        return;
+                    }
                     if c.has(.h2Wait) {
                         c.off(.h2Wait);
                         self.openH2(slot);
@@ -2601,6 +2709,7 @@ WorkerServer :: struct {
                     vb := c.ringBid?!;
                     c.readBuf = null;
                     c.readCap = 0;
+                    c.readHead = 0;
                     c.ringBid = null;
                     c.off(.ringView);
                     br.recycle(vb as u16);
@@ -2620,7 +2729,7 @@ WorkerServer :: struct {
             c: *Conn = self.slotAt(slot);
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
-            if !evm.evented.recvMulti(core, c.fd, br, *c.rop) {
+            if !evm.evented.recvMulti(core, c.fd, br, *c.rop, c.has(.direct)) {
                 self.emit(EventKind.READ_FAULT, slot, 0);
                 self.connClose(slot);
                 self.redriveAll();
@@ -2718,7 +2827,7 @@ WorkerServer :: struct {
         c.wop.handler = onConnSent;
         inline if @host.os == .linux {
             data := string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
-            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop) {
+            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
                 return;
@@ -2753,13 +2862,13 @@ WorkerServer :: struct {
                 zc := x.vecBody.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff);
                 if zc {
                     c.wop.handler = onConnSentZc;
-                    if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, true) {
+                    if !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, true, c.has(.direct)) {
                         self.zcRefused = true;
                         c.wop.handler = onConnSentLarge;
                         zc = false;
                     }
                 }
-                if !zc and !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false) {
+                if !zc and !evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false, c.has(.direct)) {
                     self.emit(EventKind.WRITE_FAULT, slot, 0);
                     self.connClose(slot);
                     return;
@@ -2772,7 +2881,7 @@ WorkerServer :: struct {
             data := if c.has(.vecOut) then c.ext?!.vecBody else string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
             if data.len >= ZC_MIN and !self.zcRefused and !c.has(.zcOff) {
                 c.wop.handler = onConnSentZc;
-                if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop) {
+                if evm.evented.sendZc(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                     c.on(.zcSend);
                     c.off(.writeArmed);
                     c.on(.writeInFlight);
@@ -2781,7 +2890,7 @@ WorkerServer :: struct {
                 self.zcRefused = true;
                 c.wop.handler = onConnSentLarge;
             }
-            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop) {
+            if !evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop, c.has(.direct)) {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
                 return;
@@ -2874,6 +2983,10 @@ WorkerServer :: struct {
         x := conn.ext?!;
         if ra := x.vecArena { self.dropArena(ra); }
         x.vecArena = null;
+        self.putReadBuf(x.vecReadBuf, x.vecReadCap);
+        x.vecReadBuf = null;
+        x.vecReadCap = 0;
+        x.vecPin = false;
         x.vecBody = "";
         conn.off(.vecOut);
     }
@@ -2952,14 +3065,87 @@ WorkerServer :: struct {
         self.slotAt(slot).on(.writeArmed);
     }
 
+    // Closes the descriptor of `conn`.
+    closeFd :: (self: *WorkerServer, conn: *Conn) {
+        if conn.has(.direct) {
+            inline if @host.os == .linux { _ = evm.evented.closeDirect(self.core?!, conn.fd); }
+            conn.off(.direct);
+        } else {
+            c.close(conn.fd);
+        }
+        conn.fd = -1;
+    }
+
+    // Closes the accepted connection `fd` that no slot took.
+    closeAccepted :: (self: *WorkerServer, fd: i32) {
+        if self.direct {
+            inline if @host.os == .linux { _ = evm.evented.closeDirect(self.core?!, fd); }
+            return;
+        }
+        c.close(fd);
+    }
+
+    // A connection of `slot` that goes to HTTP/2 (`h2Wait`) or to an
+    // `Upgrade.take` (`takeWait`) leaves the ring: a descriptor of the
+    // process takes the place of its direct descriptor first
+    // (`connInstalled`).
+    installFd :: (self: *WorkerServer, slot: i64) {
+        inline if @host.os == .linux {
+            c: *Conn = self.slotAt(slot);
+            c.rop.waiter = self;
+            c.rop.done = slot as u32;
+            c.rop.handler = onConnInstall;
+            if !evm.evented.installDirect(self.core?!, c.fd, *c.rop) {
+                c.off(.h2Wait);
+                c.off(.takeWait);
+                self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
+            }
+            c.on(.rdLive);
+        }
+    }
+
+    // The completion of `installFd` for `slot`: the descriptor `res`, or a
+    // negated errno.
+    connInstalled :: (self: *WorkerServer, slot: i64, res: i32) {
+        conn: *Conn = self.slotAt(slot);
+        conn.off(.rdLive);
+        if !conn.has(.h2Wait) and !conn.has(.takeWait) {
+            if res >= 0 { c.close(res); }
+            self.settleDrain(slot);
+            return;
+        }
+        if res < 0 {
+            conn.off(.h2Wait);
+            conn.off(.takeWait);
+            self.emit(EventKind.READ_FAULT, slot, 0);
+            self.connClose(slot);
+            return;
+        }
+        self.closeFd(conn);
+        conn.fd = res;
+        _ = socket.setNonblocking(res);
+        if conn.has(.h2Wait) {
+            conn.off(.h2Wait);
+            self.openH2(slot);
+            return;
+        }
+        conn.off(.takeWait);
+        self.handOver(slot);
+    }
+
     // A closed slot whose ops gave their last events goes back to the free
     // list.
     settleDrain :: (self: *WorkerServer, slot: i64) {
         conn: *Conn = self.slotAt(slot);
         if !conn.has(.draining) or conn.has(.rdLive) or conn.has(.writeInFlight) { return; }
-        if conn.fd >= 0 {
-            c.close(conn.fd);
-            conn.fd = -1;
+        if conn.fd >= 0 { self.closeFd(conn); }
+        if x := conn.ext {
+            if x.heldOut != null {
+                self.srv.ownAlloc.deallocBytes(x.heldOut);
+                x.heldOut = null;
+            }
         }
         self.closedWbuf(conn);
         if conn.has(.vecOut) { self.vecEnd(conn); }
@@ -3172,10 +3358,7 @@ WorkerServer :: struct {
             self.readDrop(slot);
             // A watch whose last event follows holds the file on io_uring:
             // the descriptor closes at that event.
-            if !conn.has(.rdLive) and !conn.has(.writeInFlight) {
-                c.close(conn.fd);
-                conn.fd = -1;
-            }
+            if !conn.has(.rdLive) and !conn.has(.writeInFlight) { self.closeFd(conn); }
             // A slot that is already CONN_FREE (close()'s teardown, or a
             // draining slot) is not counted again.
             countAdd(*self.stClosed, 1);
@@ -3184,7 +3367,12 @@ WorkerServer :: struct {
         if conn.outBuf != null {
             // only per-response allocations are freed here — an
             // outBuf aliasing the persistent wbuf is retained for reuse.
-            if conn.has(.outOwned) { self.srv.ownAlloc.deallocBytes(conn.outBuf); }
+            // A ring send in flight holds a stream piece until
+            // `settleDrain`.
+            if conn.has(.outOwned) {
+                if conn.has(.writeInFlight) { conn.ext?!.heldOut = conn.outBuf; }
+                else { self.srv.ownAlloc.deallocBytes(conn.outBuf); }
+            }
             conn.outBuf = null;
         }
         conn.on(.outOwned);
@@ -3310,6 +3498,11 @@ WorkerServer :: struct {
                 c.on(.h2Wait);
                 return;
             }
+        }
+        if c.has(.direct) {
+            c.on(.h2Wait);
+            self.installFd(slot);
+            return;
         }
         self.openH2(slot);
     }
@@ -3622,7 +3815,11 @@ WorkerServer :: struct {
         }
         inline if @host.os == .linux {
             self.lop.handler = onListenAccept;
-            self.lopMulti = evm.evented.acceptMulti(core, self.lfd, *self.lop);
+            self.direct = self.srv.cfg.tls == null and self.srv.handN <= 1
+                and evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) != null
+                and evm.evented.workerDirect(core, DIRECT_SLOTS)
+                and evm.evented.acceptMultiDirect(core, self.lfd, *self.lop);
+            self.lopMulti = self.direct or evm.evented.acceptMulti(core, self.lfd, *self.lop);
         }
         if !self.lopMulti {
             self.lop.handler = onListenReady;
@@ -3729,10 +3926,11 @@ WorkerServer :: struct {
                 }
             }
             if c.readBuf != null {
-                if ringHeldIn { self.ringAlloc?!.deallocBytes(c.readBuf); }
-                else { oa.deallocBytes(c.readBuf); }
+                if ringHeldIn { self.ringAlloc?!.deallocBytes(c.readMem()); }
+                else { oa.deallocBytes(c.readMem()); }
                 c.readBuf = null;
                 c.readCap = 0;
+                c.readHead = 0;
             }
             c.off(.ringHeld);
             if c.wbuf != null {   // the persistent write buffer
@@ -3777,6 +3975,7 @@ WorkerServer :: struct {
         }
         if self.chunks != null { oa.deallocBytes(self.chunks); }
         oa.deallocBytes(self.wheelHeads);
+        self.coders.deinit();
         oa.deallocBytes(self);
     }
 
@@ -3844,7 +4043,7 @@ WorkerServer :: struct {
         inline if @host.os == .linux {
             more := evm.evented.ringMore(flags);
             if !self.lopWatching {
-                if res >= 0 { c.close(res); }
+                if res >= 0 { self.closeAccepted(res); }
                 if !more {
                     self.lopLive = false;
                     if fd := self.lfdClose {
@@ -3892,7 +4091,8 @@ WorkerServer :: struct {
     // Arms the multishot accept of the listener again, or stops the server.
     acceptArm :: (self: *WorkerServer) {
         inline if @host.os == .linux {
-            if evm.evented.acceptMulti(self.core?!, self.lfd, *self.lop) { return; }
+            armed := if self.direct then evm.evented.acceptMultiDirect(self.core?!, self.lfd, *self.lop) else evm.evented.acceptMulti(self.core?!, self.lfd, *self.lop);
+            if armed { return; }
             self.lopWatching = false;
             self.emit(EventKind.LISTEN_ERROR, -1, 0);
             self.srv.stop();
@@ -3904,7 +4104,7 @@ WorkerServer :: struct {
     // this shard serves it. After `stop`, it closes `fd`.
     placeConn :: (self: *WorkerServer, fd: i32) {
         if self.stopBegun or self.srv.stopping.load(.acquire) {
-            c.close(fd);
+            self.closeAccepted(fd);
             return;
         }
         n := self.srv.handN;
@@ -3963,12 +4163,13 @@ WorkerServer :: struct {
     // Gives the accepted connection `fd` a slot and starts its first read.
     takeConn :: (self: *WorkerServer, fd: i32) {
         slot := self.freeSlot() ?? {                 // at maxConn or with no memory: shed
-            c.close(fd);
+            self.closeAccepted(fd);
             self.emit(EventKind.ACCEPT_FAULT, -1, 0);
             return;
         };
         c: *Conn = self.slotAt(slot);
         c.fd = fd;
+        c.put(.direct, self.direct);
         c.state = CONN_READING;
         c.readLen = 0;
         c.served = 0;
@@ -4139,7 +4340,7 @@ WorkerServer :: struct {
             // Chunked framing, one element per iteration.
             if conn.bchState == 0 {
                 // Size line: hex size [;ext] CRLF. Same validation rules as
-                // decodeChunkedPass (first non-hex byte must be ';' or CR;
+                // decodeChunked (first non-hex byte must be ';' or CR;
                 // i64-wrap guard on the shift; the line ends at its FIRST
                 // CR, which must be part of a CRLF — a bare CR inside the
                 // extension is malformed there too).
@@ -4233,7 +4434,7 @@ WorkerServer :: struct {
             }
             // A trailer line also ends at its FIRST CR, which must be part
             // of a CRLF — a bare CR inside the line is malformed (parity
-            // with decodeChunkedPass's trailer scan).
+            // with the trailer scan of decodeChunked).
             te : i64 = -1;
             tk : i64 = 0;
             while tk < conn.readLen {
@@ -4393,13 +4594,14 @@ WorkerServer :: struct {
         if conn.inlineFiber != null and conn.readBuf != null {
             x := self.ensureExt(conn) ?? { return false; };
             if x.heldReadBuf == null {
-                x.heldReadBuf = conn.readBuf;
+                x.heldReadBuf = conn.readMem();
                 held = true;
             }
         }
-        if !held { self.putReadBuf(conn.readBuf, conn.readCap); }
+        if !held { self.putReadBuf(conn.readMem(), conn.readMemCap()); }
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
         return true;
     }
 
@@ -4418,6 +4620,7 @@ WorkerServer :: struct {
             conn.readBuf = nb;
         }
         conn.readCap = self.readPoolSize as u32;
+        conn.readHead = 0;
         return true;
     }
 
@@ -4426,10 +4629,11 @@ WorkerServer :: struct {
     // the slot for its next request. A ring buffer (`ringView`) is smaller
     // than the pool size: the end of `connRecv` gives it back.
     idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readCap as i64 != self.readPoolSize { return; }
-        self.putReadBuf(conn.readBuf, conn.readCap);
+        if conn.readMemCap() as i64 != self.readPoolSize { return; }
+        self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
     }
 
     giveReadBuf :: (self: *WorkerServer, conn: *Conn) {
@@ -4437,9 +4641,10 @@ WorkerServer :: struct {
             self.ringRelease(conn, false);
             return;
         }
-        self.putReadBuf(conn.readBuf, conn.readCap);
+        self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
+        conn.readHead = 0;
     }
 
     // Puts the read buffer `b` of `cap` bytes on the pool, or gives it to
@@ -4482,7 +4687,7 @@ WorkerServer :: struct {
     // back to the pool, and a buffer that a receive grew past `readBufCap`
     // goes to the allocator. A buffer between the two stays with the slot.
     closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if !conn.has(.ringView) and conn.readCap as i64 != self.readPoolSize and conn.readCap as i64 <= self.srv.cfg.readBufCap { return; }
+        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap { return; }
         self.giveReadBuf(conn);
     }
 
@@ -4502,6 +4707,7 @@ WorkerServer :: struct {
                 @memcpy(conn.readBuf, src, conn.readLen);
             } else {
                 conn.readCap = 0;
+                conn.readHead = 0;
             }
             br := evm.evented.workerBufRing(self.core?!, 0, 0)?!;
             br.recycle((conn.ringBid?!) as u16);
@@ -4683,31 +4889,7 @@ WorkerServer :: struct {
     connWrite :: (self: *WorkerServer, slot: i64, c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         if c.has(.tls) {
             n, step := c.ext?!.tls.write(buf, len);
-            if step == TlsStep.Done {
-                c.off(.tlsWrWantRead);
-                if n > 0 { return n; }
-                raise socket.Error.WouldBlock;              // 0 written → retry on writable
-            }
-            if step == TlsStep.WantRead {
-                // the write needs READABILITY. Drop the write watch —
-                // a level-triggered writable with nothing to act on would
-                // spin the loop; the read watch delivers the retry. (Unless
-                // a blocked TLS READ cross-armed it — that retry still
-                // needs writability, and its routing does real work.)
-                c.on(.tlsWrWantRead);
-                c.off(.readPending);
-                if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
-                    self.writeOff(slot);
-                    c.off(.writeArmed);
-                }
-                raise socket.Error.WouldBlock;
-            }
-            if step == TlsStep.WantWrite {
-                c.off(.tlsWrWantRead);
-                raise socket.Error.WouldBlock;
-            }
-            c.off(.tlsWrWantRead);
-            raise socket.Error.Closed;                      // Closed / Fatal → drop
+            return try self.tlsWrote(slot, c, n, step);
         }
         nq, we := socket.writeNb(c.fd, buf, len);
         if we == .WouldBlock { raise socket.Error.WouldBlock; }
@@ -4715,10 +4897,44 @@ WorkerServer :: struct {
         return nq;
     }
 
+    // The bytes of a TLS write that gave `n` and `step`.
+    tlsWrote :: (self: *WorkerServer, slot: i64, c: *Conn, n: i64, step: TlsStep) -> (i64, !) {
+        if step == TlsStep.Done {
+            c.off(.tlsWrWantRead);
+            if n > 0 { return n; }
+            raise socket.Error.WouldBlock;              // 0 written → retry on writable
+        }
+        if step == TlsStep.WantRead {
+            // the write needs READABILITY. Drop the write watch —
+            // a level-triggered writable with nothing to act on would
+            // spin the loop; the read watch delivers the retry. (Unless
+            // a blocked TLS READ cross-armed it — that retry still
+            // needs writability, and its routing does real work.)
+            c.on(.tlsWrWantRead);
+            c.off(.readPending);
+            if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
+                self.writeOff(slot);
+                c.off(.writeArmed);
+            }
+            raise socket.Error.WouldBlock;
+        }
+        if step == TlsStep.WantWrite {
+            c.off(.tlsWrWantRead);
+            raise socket.Error.WouldBlock;
+        }
+        c.off(.tlsWrWantRead);
+        raise socket.Error.Closed;                      // Closed / Fatal → drop
+    }
+
     // One write of the `len` head bytes at `buf` and the bytes of `vecBody`
-    // of `c`, through `ConnExt.vecMsg`.
-    vecWrite :: (c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
+    // of `c`: through `ConnExt.vecMsg`, or one `writev` of the TLS session.
+    vecWrite :: (self: *WorkerServer, slot: i64, c: *Conn, buf: [*]u8, len: i64) -> (i64, !) {
         x := c.ext?!;
+        if c.has(.tls) {
+            parts : [2]string = .[ string{ ptr = buf, len = len }, x.vecBody ];
+            n, step := x.tls.writev(if len > 0 then parts[..] else parts[1 ..]);
+            return try self.tlsWrote(slot, c, n, step);
+        }
         n : i32 = 1;
         if len > 0 {
             x.vecIov[0] = .{ base = buf, len = len };
@@ -4748,6 +4964,17 @@ WorkerServer :: struct {
         if c.has(.contSent) { return true; }
         c.on(.contSent);
         msg := "HTTP/1.1 100 Continue\r\n\r\n";
+        // On a direct descriptor the interim goes as a ring send of its
+        // own where no send is in flight: a send queued behind another can
+        // pass it, and the interim is left out then.
+        if c.has(.direct) {
+            inline if @host.os == .linux {
+                if !c.has(.writeInFlight) and evm.evented.sendDirectQuiet(self.core?!, c.fd, msg) {
+                    countAdd(*self.stBytesOut, msg.len);
+                }
+            }
+            return true;
+        }
         mp : [*]u8 = msg.ptr;
         off : i64 = 0;
         while off < msg.len {
@@ -4876,6 +5103,9 @@ WorkerServer :: struct {
         while c.gen == gen and c.state == CONN_READING {
             if !self.tryServeOne(slot) { break; }
         }
+        // A handler that parked, a `FiberJob` and a ring buffer that a
+        // handler holds view the bytes at the cursor.
+        if c.gen == gen and c.readHead > 0 and c.inlineFiber == null and !c.has(.fiberOn) and !c.has(.ringHeld) { c.readCompact(); }
         if c.gen == gen and c.state == CONN_READING and c.outSent < c.outLen { self.writeMore(slot, false); }
     }
 
@@ -4911,18 +5141,13 @@ WorkerServer :: struct {
         if h := conn.hdrEnd {
             he = h;
         } else {
-            i := conn.scanPos as i64 - 3;
-            if i < 0 { i = 0; }
-            while true {
-                if i + 3 >= buf.len {
-                    conn.scanPos = buf.len as u32;
-                    return false;
-                }
-                if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { break; }
-                i += 1;
-            }
-            he = i;
-            conn.hdrEnd = i as @int(31, .unsigned);
+            from := conn.scanPos as i64 - 3;
+            if from < 0 { from = 0; }
+            he = headEnd(conn.readBuf, buf.len, from) ?? {
+                conn.scanPos = buf.len as u32;
+                return false;
+            };
+            conn.hdrEnd = he as @int(31, .unsigned);
         }
 
         req : Request = .{};
@@ -4955,7 +5180,7 @@ WorkerServer :: struct {
             // dispatch. (conn.served counts DISPATCHED requests; the accumulate
             // path counts at completion — equivalent, one per request.)
             req.keepAlive = !asciiIeq(req.version, "http/1.0");
-            cnv := findHeader(*req, "connection");
+            cnv := connectionOf(*req, *hd);
             if tokenListHas(cnv, "close") { req.keepAlive = false; }
             else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
             conn.served += 1;
@@ -5054,13 +5279,10 @@ WorkerServer :: struct {
         total : i64 = 0;
 
         if hd.teCount > 0 {
-            // Decode the chunked body in place. Validation RESUMES at
-            // the checkpoint from the previous NEED_MORE (a chunk boundary),
-            // so each raw byte is scanned once regardless of how many partial
-            // reads deliver the body. The compaction still runs exactly once,
-            // over the whole framing, only after validation proves it
-            // complete — semantics (early 413, BAD/OVERFLOW, commit-only-
-            // when-complete) unchanged.
+            // Decode the chunked body in place, in one pass. The decode
+            // RESUMES at the checkpoint from the previous NEED_MORE (a chunk
+            // boundary), so each raw byte is scanned once regardless of how
+            // many partial reads deliver the body.
             bodyStart := he + 4;
             resume : ChunkScan = .{};
             if conn.has(.chunkActive) {
@@ -5069,13 +5291,15 @@ WorkerServer :: struct {
             }
             cr := decodeChunked(*conn.readBuf[bodyStart], conn.readLen - bodyStart, maxBody, resume);
             if cr.status == ChunkStatus.NEED_MORE {
-                // With no memory for the checkpoint the next read scans
-                // the framing from the start of the body.
-                if x := self.ensureExt(conn) {
-                    conn.on(.chunkActive);
-                    x.chunkRp = cr.resumeRp;
-                    x.chunkDecoded = cr.resumeDecoded;
-                }
+                // The chunks before the checkpoint are decoded already: the
+                // next read goes on from the checkpoint alone.
+                x := self.ensureExt(conn) ?? {
+                    self.respondErrorClose(slot, 503);
+                    return false;
+                };
+                conn.on(.chunkActive);
+                x.chunkRp = cr.resumeRp;
+                x.chunkDecoded = cr.resumeDecoded;
                 // Not all framing has arrived. Make sure the buffer can grow
                 // to admit more bytes; if it's already at the cap with no
                 // complete body, that's an over-cap body → 413.
@@ -5132,11 +5356,11 @@ WorkerServer :: struct {
         // (RFC 9110 §7.6.1): Connection is a comma-separated token
         // list ("close, TE" reads as close) — token match, never substring.
         // If both tokens appear (pathological), close wins. KNOWN LIMIT:
-        // findHeader returns the FIRST Connection line only, so a second
+        // only the FIRST Connection line counts, so a second
         // `Connection: close` line is missed — benign (the client FINs and
         // the close is reaped), unlike TE/CL where duplicates are 400'd.
         req.keepAlive = !asciiIeq(req.version, "http/1.0");
-        cnv := findHeader(*req, "connection");
+        cnv := connectionOf(*req, *hd);
         if tokenListHas(cnv, "close") { req.keepAlive = false; }
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
 
@@ -5264,9 +5488,7 @@ WorkerServer :: struct {
                 if resp.upgrade != null {
                     self.stageSwitch(slot, *resp);
                 } else {
-                    encoding := prepareContentEncoding(req, *resp,
-                        self.srv.cfg.compressResponses, self.srv.cfg.compressMinSize,
-                        self.srv.cfg.compressLevel, context.allocator);
+                    encoding := prepareContentEncoding(req, *resp, *self.coders, context.allocator);
                     self.serializeResponse(slot, *resp, kp, isHead, encoding);
                 }
             }
@@ -5307,9 +5529,10 @@ WorkerServer :: struct {
                     }
                 }
                 if conn.has(.ringHeld) and !live {
-                    self.ringGive(conn.readBuf);
+                    self.ringGive(conn.readMem());
                     conn.readBuf = null;
                     conn.readCap = 0;
+                    conn.readHead = 0;
                     conn.readLen = 0;
                     conn.off(.ringHeld);
                 }
@@ -5332,14 +5555,28 @@ WorkerServer :: struct {
         }
         countAdd(*self.stRequests, 1);
         rest := conn.readLen - consumed;
-        if consumed > 0 and rest > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
-        conn.readLen = rest as u32;
+        if conn.has(.vecOut) and conn.ext?!.vecPin {
+            rest = self.pinReadBuf(conn, consumed, rest);
+            conn.readLen = rest as u32;
+        } else if rest == 0 {
+            conn.readLen = 0;
+            conn.readCompact();
+        } else if !detached and !streamed {
+            // The reactor serves the next request of the burst at the
+            // cursor: `serveBuffered` compacts once after the burst.
+            conn.readTake(consumed);
+        } else {
+            if consumed > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
+            conn.readLen = rest as u32;
+        }
         conn.resetParse();
         if detached or streamed {
             if conn.has(.ringHeld) {
                 ring := conn.readBuf;
+                ringMem := conn.readMem();
                 conn.readBuf = null;
                 conn.readCap = 0;
+                conn.readHead = 0;
                 if rest > 0 {
                     if self.rentReadBuf(conn) {
                         @memcpy(conn.readBuf, ring, rest);
@@ -5348,7 +5585,7 @@ WorkerServer :: struct {
                         conn.on(.closeAfter);
                     }
                 }
-                self.ringGive(ring);
+                self.ringGive(ringMem);
                 conn.off(.ringHeld);
             }
             conn.state = CONN_READING;
@@ -5489,9 +5726,11 @@ WorkerServer :: struct {
     // response of the handler goes after them. A TLS write that wants a
     // read goes on after the handler. A write fault closes the slot: the
     // handler finds a new generation when it returns.
+    // On a direct descriptor the responses wait for the response of the
+    // handler: a ring send would hold `wbuf` while that response joins it.
     drainWaiting :: (self: *WorkerServer, slot: i64) {
         c: *Conn = self.slotAt(slot);
-        if c.has(.outOwned) { return; }
+        if c.has(.outOwned) or c.has(.direct) { return; }
         while c.outSent < c.outLen {
             nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
             if we == .WouldBlock {
@@ -5533,7 +5772,7 @@ WorkerServer :: struct {
         encoded : *EncodedProducer = null;
         if encoding != .identity {
             encoded = createEncodedProducer(encoding,
-                self.srv.cfg.compressLevel, resp.producer, resp.producerCtx,
+                resp.compression?!.level, resp.producer, resp.producerCtx,
                 self.srv.ownAlloc);
             if encoded == null { return false; }
         }
@@ -5545,7 +5784,7 @@ WorkerServer :: struct {
         // allocation — freed at stream end — NOT the persistent wbuf, whose
         // cap would otherwise be held hostage by streamRefill's layout.
         date := self.dateNow();
-        hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
+        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
         // The responses that wait in `wbuf` go before the head.
         waiting := if c.has(.outOwned) then 0 else c.outLen - c.outSent;
         cap := STREAM_BUF_CAP;
@@ -5592,7 +5831,7 @@ WorkerServer :: struct {
             // HEAD of a streamed response: the chunked head ALONE is the
             // whole response — the producer is never pulled, no chunk and
             // no terminator is emitted (conn.has(.streaming) stays false).
-            hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, true);
+            hl := respHeadCap(resp, date, self.srv.cfg.serverName);
             base := conn.waitingOut();
             if !self.ensureWbuf(conn, base + hl, base) {
                 WorkerServer.noWbuf(conn, base);
@@ -5606,8 +5845,9 @@ WorkerServer :: struct {
             conn.off(.streaming);
             return;
         }
-        hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, noBody, false);
-        bodyLen : i64 = if headOnly or noBody then 0 else resp.body.len;
+        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
+        body := resp.content();
+        bodyLen : i64 = if headOnly or noBody then 0 else body.len;
         base := conn.waitingOut();
         need := base + hl + bodyLen;
         if conn.wbufCap < need and !self.popWbuf(conn, need) {
@@ -5620,7 +5860,7 @@ WorkerServer :: struct {
             }
         }
         w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
-        if bodyLen > 0 { @memcpy(*conn.wbuf[w], resp.body.ptr, bodyLen); }
+        if bodyLen > 0 { @memcpy(*conn.wbuf[w], body.ptr, bodyLen); }
         conn.outBuf = conn.wbuf;
         conn.outLen = w + bodyLen;
         if base == 0 { conn.outSent = 0; }
@@ -5641,17 +5881,19 @@ WorkerServer :: struct {
 
     // Stages the head of `resp` after the bytes that wait in the write
     // buffer of `conn`: its body goes to the socket from its own memory
-    // (`vecOut`). False where the connection runs TLS, the response
-    // streams, the body views the read buffer, the response is of a
-    // `FiberJob` (its task frees its arena and its request copy before the
-    // send), or the allocator has no memory for the sidecar: the body is
-    // copied then.
+    // (`vecOut`). A body that views the read buffer pins it (`vecPin`).
+    // False where the response streams, the body views a ring buffer or the
+    // read buffer of a detached handler, the response is of a `FiberJob`
+    // (its task frees its arena and its request copy before the send), or
+    // the allocator has no memory for the sidecar: the body is copied then.
     stageVec :: (self: *WorkerServer, conn: *Conn, resp: *Response, keep: bool) -> bool {
-        if conn.has(.tls) or conn.has(.fiberOn) or resp.streamed or WorkerServer.viewsReadBuf(conn, resp.body) { return false; }
+        if conn.has(.fiberOn) or resp.streamed { return false; }
+        pin := WorkerServer.viewsReadBuf(conn, resp.body);
+        if pin and (conn.has(.ringView) or conn.has(.ringHeld) or conn.inlineFiber != null) { return false; }
         x := self.ensureExt(conn) ?? { return false; };
         date := self.dateNow();
         base := conn.waitingOut();
-        hl := respHeadLen(resp, keep, date, self.srv.cfg.serverName, false, false);
+        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
         // No memory for the head: the responses before it go out, and the
         // connection closes.
         if !self.ensureWbuf(conn, base + hl, base) {
@@ -5665,8 +5907,42 @@ WorkerServer :: struct {
         conn.put(.closeAfter, !keep);
         conn.off(.streaming);
         x.vecBody = resp.body;
+        x.vecPin = pin;
         conn.on(.vecOut);
         return true;
+    }
+
+    // The request of `conn` ends at `consumed`, and its `vecOut` body views
+    // the read buffer: the send holds the buffer until `vecEnd`, and the
+    // `rest` bytes after the request go to a new read buffer: the count of
+    // bytes it holds. Where the allocator has no memory for it, they go,
+    // and the response is the last one.
+    pinReadBuf :: (self: *WorkerServer, conn: *Conn, consumed: i64, rest: i64) -> i64 {
+        x := conn.ext?!;
+        from : [*]u8 = *conn.readBuf[consumed];
+        cap := conn.readMemCap();
+        x.vecReadBuf = conn.readMem();
+        x.vecReadCap = cap;
+        conn.readBuf = null;
+        conn.readCap = 0;
+        conn.readHead = 0;
+        if rest <= 0 { return 0; }
+        if rest <= self.readPoolSize {
+            if self.rentReadBuf(conn) {
+                @memcpy(conn.readBuf, from, rest);
+                return rest;
+            }
+        } else {
+            nb := self.srv.ownAlloc.allocBytes(cap, @alignOf(PoolBuf)) as [*]u8;
+            if nb != null {
+                @memcpy(nb, from, rest);
+                conn.readBuf = nb;
+                conn.readCap = cap;
+                return rest;
+            }
+        }
+        conn.on(.closeAfter);
+        0
     }
 
     // True where `s` holds bytes of the read buffer of `conn`, or where a
@@ -5786,7 +6062,12 @@ WorkerServer :: struct {
         }
         while true {
             // A write watch in flight holds `wop`: the write goes
-            // through it.
+            // through it. A direct descriptor takes only ring sends: the
+            // completion of the send in flight goes on.
+            if c.has(.direct) and (c.outSent < c.outLen or c.has(.vecOut)) {
+                if !c.has(.writeInFlight) { self.sendRing(slot, c); }
+                return;
+            }
             if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
                 self.sendRing(slot, c);
                 return;
@@ -5919,9 +6200,9 @@ WorkerServer :: struct {
     writeVec :: (self: *WorkerServer, slot: i64, c: *Conn) -> bool {
         x := c.ext?!;
         while c.outSent < c.outLen or x.vecBody.len > 0 {
-            nq, we := WorkerServer.vecWrite(c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            nq, we := self.vecWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
             if we == .WouldBlock {
-                if !c.has(.writeArmed) {
+                if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
                     awe := false;
                     self.writeOn(slot) catch { awe = true; };
                     if awe {
@@ -5962,6 +6243,13 @@ WorkerServer :: struct {
                 self.wheelUnlink(slot);
                 return;
             }
+        }
+        if conn.has(.direct) {
+            conn.state = CONN_WRITING;
+            conn.on(.takeWait);
+            self.wheelUnlink(slot);
+            self.installFd(slot);
+            return;
         }
         // The slot is free before `take`, which can park: the bytes past the
         // request go with a copy.
@@ -6021,7 +6309,11 @@ WorkerServer :: struct {
         // against the CONN_LINGER arm (which ignores writable) until the
         // linger deadline.
         self.tlsWantDrop(slot);
-        context.io.netShutdown(c.fd, .send) catch {};
+        if c.has(.direct) {
+            inline if @host.os == .linux { _ = evm.evented.shutdownDirect(self.core?!, c.fd); }
+        } else {
+            context.io.netShutdown(c.fd, .send) catch {};
+        }
         are := false;
         self.readOn(slot) catch { are = true; };
         if are {
@@ -6133,15 +6425,6 @@ private taskCount :: (p: *i64, d: i64) {
     _ = @atomicFetchAdd(i64, p, d, .relaxed);
 }
 
-// The offset of the head terminator of the bytes in `buf`, at or past `from`.
-private headEnd :: (buf: [*]u8, len: i64, from: i64) -> ?i64 {
-    i := from;
-    while i + 3 < len {
-        if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { return i; }
-        i += 1;
-    }
-    return null;
-}
 
 // A connection of Tier 2, on the stack of its task. `Server.taskMu` guards
 // the links: the task unlinks the connection before it closes the descriptor
@@ -6339,10 +6622,10 @@ private TaskConn :: struct {
         if streamed and !headOnly {
             return try self.writeStream(resp, keep, encoding);
         }
-        hl := respHeadLen(resp, keep, date, srv.cfg.serverName, noBody, streamed);
+        hl := respHeadCap(resp, date, srv.cfg.serverName);
         if !self.wbufFor(hl) { raise .Closed; }
         w := respHeadWrite(resp, keep, date, srv.cfg.serverName, noBody, streamed, self.wbuf);
-        body : []u8 = if headOnly or noBody or streamed then "" else resp.body;
+        body : []u8 = if headOnly or noBody or streamed then "" else resp.content();
         try self.writeAll(string{ ptr = self.wbuf, len = w }, body);
         return true;
     }
@@ -6363,14 +6646,14 @@ private TaskConn :: struct {
         a := srv.ownAlloc;
         encoded : *EncodedProducer = null;
         if encoding != .identity {
-            encoded = createEncodedProducer(encoding, srv.cfg.compressLevel, resp.producer, resp.producerCtx, a);
+            encoded = createEncodedProducer(encoding, resp.compression?!.level, resp.producer, resp.producerCtx, a);
             if encoded == null {
                 failed : Response = .{ status = 500, body = reasonFor(500), allowCompression = false };
                 return try self.writeResponse(*failed, keep, false, .identity);
             }
         }
         date := self.dateNow();
-        hl := respHeadLen(resp, keep, date, srv.cfg.serverName, false, true);
+        hl := respHeadCap(resp, date, srv.cfg.serverName);
         need := if hl > STREAM_BUF_CAP then hl else STREAM_BUF_CAP;
         if !self.wbufFor(need) {
             destroyEncodedProducer(encoded, a);
@@ -6707,7 +6990,7 @@ private TaskConn :: struct {
             return false;
         }
         req.keepAlive = !asciiIeq(req.version, "http/1.0");
-        cnv := findHeader(*req, "connection");
+        cnv := connectionOf(*req, *hd);
         if tokenListHas(cnv, "close") { req.keepAlive = false; }
         else if tokenListHas(cnv, "keep-alive") { req.keepAlive = true; }
         self.served += 1;
@@ -6768,7 +7051,7 @@ private TaskConn :: struct {
                 // A stop that began during the handler ends the connection.
                 if srv.stopping.load(.acquire) { keep = false; }
                 if resp.upgrade == null {
-                    encoding := prepareContentEncoding(*req, *resp, cfg.compressResponses, cfg.compressMinSize, cfg.compressLevel, context.allocator);
+                    encoding := prepareContentEncoding(*req, *resp, null, context.allocator);
                     sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
                 }
             }

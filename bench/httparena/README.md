@@ -39,11 +39,11 @@ The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
 its handlers inline.
 
-8080 compresses a JSON or text response of 1024 bytes or more when the
-request accepts it (`compressResponses`, `compressLevel = 1` of `http.Config`).
+The `/json` routes of 8080 compress a response of 1024 bytes or more when the
+request accepts it, through the `http.compress()` middleware of their group.
 `Accept-Encoding` selects the coding of the highest weight among `br`, `gzip`
-and `deflate`, and `br` when it has the same weight as another. Level 1 of the
-`std.compress` scale is Brotli quality 1, and gzip and deflate level 1. The
+and `deflate`, and `br` when it has the same weight as another. Level 6 of the
+`std.compress` scale is Brotli quality 4, and gzip and deflate level 6. The
 `json-comp` requests of HttpArena send `Accept-Encoding: gzip, br`, so sx
 answers them with Brotli.
 

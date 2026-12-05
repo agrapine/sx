@@ -134,15 +134,15 @@ private roundtripClose :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64)
 routingSuite :: scope {
     hRoot :: (rc: *http.RouteCtx) { rc.resp.body = "root"; }
     hHello :: (rc: *http.RouteCtx) { rc.resp.body = "hello"; }
-    hUser :: (rc: *http.RouteCtx) { rc.resp.body = concat("user:", rc.param("id")); }
+    hUser :: (rc: *http.RouteCtx) { rc.resp.body = concat("user:", rc.param("id") ?? ""); }
     hSearch :: (rc: *http.RouteCtx) {
-        q := rc.queryGet("q");
-        n := rc.queryGet("n");
+        q := rc.query("q") ?? "";
+        n := rc.query("n") ?? "";
         rc.resp.body = concat("q=[", concat(q, concat("] n=[", concat(n, "]"))));
     }
     hForm :: (rc: *http.RouteCtx) {
-        a := rc.formGet("a");
-        b := rc.formGet("b");
+        a := rc.form("a") ?? "";
+        b := rc.form("b") ?? "";
         rc.resp.body = concat("a=[", concat(a, concat("] b=[", concat(b, "]"))));
     }
     hJson :: (rc: *http.RouteCtx) {
@@ -150,7 +150,7 @@ routingSuite :: scope {
         obj.put("name", .str("sx"));
         obj.put("n", .int(7));
         root : json.Value = .object(obj);
-        if !rc.jsonSend(200, root) { rc.resp.status = 500; rc.resp.body = "json fail"; }
+        rc.json(200, root);
     }
     hEchojson :: (rc: *http.RouteCtx) {
         v, ok := rc.jsonBody();
@@ -246,7 +246,7 @@ headFallback :: scope {
     hello :: (rc: *http.RouteCtx) { rc.resp.body = "hello world"; }
     submit :: (rc: *http.RouteCtx) { rc.resp.body = "posted"; }
     user :: (rc: *http.RouteCtx) {
-        rc.resp.addHeader("X-Id", rc.param("id"));
+        rc.resp.addHeader("X-Id", rc.param("id") ?? "");
         rc.resp.body = "user:x";
     }
     hdGet :: (rc: *http.RouteCtx) { rc.resp.body = "hd get"; }
@@ -325,9 +325,9 @@ routerAlloc :: scope {
 
     deep :: (rc: *http.RouteCtx) {
         seen.called = true;
-        seen.lastParam = rc.param("p16") == "x16";
-        seen.lastPair = rc.queryGet("k39") == "v39";
-        seen.decoded = rc.queryGet("sp") == "a b";
+        seen.lastParam = (rc.param("p16") ?? "") == "x16";
+        seen.lastPair = (rc.query("k39") ?? "") == "v39";
+        seen.decoded = (rc.query("sp") ?? "") == "a b";
     }
 
     @test("router holds every route param and pair in allocator storage") {
@@ -385,5 +385,224 @@ routerAlloc :: scope {
         try test.expectEqual(tableTracker.leakCount(), 0);
         try test.expect(requestTracker.allocCount.load(.relaxed) > 0, "request lists allocated");
         try test.expectEqual(requestTracker.leakCount(), 0);
+    }
+}
+
+routerTree :: scope {
+    trace : StringBuilder = ---;
+
+    outer :: (rc: *http.RouteCtx, next: http.Next) {
+        trace.write("outer>");
+        n := next;
+        n(rc);
+        trace.write("<outer");
+    }
+
+    inner :: (rc: *http.RouteCtx, next: http.Next) {
+        trace.write("inner>");
+        n := next;
+        n(rc);
+        trace.write("<inner");
+    }
+
+    deny :: (rc: *http.RouteCtx, next: http.Next) {
+        trace.write("deny");
+        rc.text(403, "denied");
+    }
+
+    me :: (rc: *http.RouteCtx) { rc.text(200, "me"); }
+    root :: (rc: *http.RouteCtx) { rc.text(200, "root"); }
+    users :: (rc: *http.RouteCtx) { rc.text(200, "users"); }
+    user :: (rc: *http.RouteCtx) { rc.text(200, concat("user:", rc.param("id") ?? "")); }
+    post :: (rc: *http.RouteCtx) {
+        trace.write("post");
+        rc.text(200, concat(rc.param("id") ?? "", concat("/", rc.param("pid") ?? "")));
+    }
+
+    pairs :: (rc: *http.RouteCtx) {
+        out := StringBuilder.init();
+        seen := *out;
+        rc.queryEach(|name: string, value: string|_{ seen } {
+            seen.write(name);
+            seen.write("=");
+            seen.write(value);
+            seen.write(";");
+        });
+        missing := if rc.query("none") == null then "absent" else "present";
+        flag := rc.query("flag") ?? "absent";
+        host := rc.header("HOST") ?? "";
+        rc.text(200, format("{}{} flag[{}] host[{}] x[{}]", out.finish(), missing, flag, host, rc.header("x-none") ?? "absent"));
+    }
+
+    send :: (router: *http.Router, method: string, path: string) -> http.Response {
+        req : http.Request = .{ method = method, path = path, headersRaw = "Host: example.test\r\n" };
+        resp : http.Response = .{};
+        r := router;
+        r(*req, *resp);
+        resp
+    }
+
+    @test("router prefers a static segment to a param in any registration order") {
+        arena := mem.Arena.init(4096);
+        defer arena.deinit();
+        push .{ allocator = arena } { try staticFirst(); }
+    }
+
+    staticFirst :: () -> !test.TestError {
+        trace = StringBuilder.init();
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/users/:id", user);
+        router.get("/users/me", me);
+        router.post("/users/me/posts", me);
+        router.get("/users/:id/posts/:pid", post);
+
+        try test.expectEqual(send(*router, "GET", "/users/me").body, "me");
+        try test.expectEqual(send(*router, "GET", "/users/42").body, "user:42");
+        try test.expectEqual(send(*router, "GET", "/users/me/posts/7/").body, "me/7");
+        try test.expectEqual(send(*router, "GET", "/users/me/posts").status, 405);
+
+        denied := send(*router, "DELETE", "/users/me");
+        try test.expectEqual(denied.status, 405);
+        try test.expectEqual(denied.extraHeaders, "Allow: GET, HEAD\r\n");
+    }
+
+    @test("router ends the path at a query that directly follows a slash") {
+        arena := mem.Arena.init(4096);
+        defer arena.deinit();
+        push .{ allocator = arena } { try slashQuery(); }
+    }
+
+    slashQuery :: () -> !test.TestError {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/", root);
+        router.get("/users", users);
+        router.get("/users/:id", user);
+
+        try test.expectEqual(send(*router, "GET", "/?x=1").body, "root");
+        try test.expectEqual(send(*router, "GET", "/users/?x=1").body, "users");
+    }
+
+    @test("router runs its middleware, then the group's, around the handler") {
+        arena := mem.Arena.init(4096);
+        defer arena.deinit();
+        push .{ allocator = arena } { try chains(); }
+    }
+
+    chains :: () -> !test.TestError {
+        trace = StringBuilder.init();
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.use(outer);
+        api := router.group("/api", .{ middleware = .[inner] });
+        api.get("/users/:id/posts/:pid", post);
+        closed := router.group("/closed", .{ middleware = .[deny] });
+        closed.get("/users/:id/posts/:pid", post);
+        router.get("/plain/:id/:pid", post);
+
+        try test.expectEqual(send(*router, "GET", "/api/users/1/posts/2").body, "1/2");
+        try test.expectEqual(trace.finish(), "outer>inner>post<inner<outer");
+
+        trace = StringBuilder.init();
+        denied := send(*router, "GET", "/closed/users/1/posts/2");
+        try test.expectEqual(denied.status, 403);
+        try test.expectEqual(trace.finish(), "outer>deny<outer");
+    }
+
+    @test("router reads query pairs and headers as optionals") {
+        arena := mem.Arena.init(4096);
+        defer arena.deinit();
+        push .{ allocator = arena } { try optionals(); }
+    }
+
+    optionals :: () -> !test.TestError {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/q", pairs);
+        r := send(*router, "GET", "/q?a=1&&sp=a+b&flag");
+        try test.expectEqual(r.body, "a=1;sp=a b;flag=;absent flag[] host[example.test] x[absent]");
+
+        req : http.Request = .{ method = "GET", path = "/q", headersRaw = "Host: t\nX-None: one\nX-B: two\r\n" };
+        resp : http.Response = .{};
+        router(*req, *resp);
+        try test.expectEqual(resp.body, "absent flag[absent] host[t] x[one]");
+    }
+}
+
+compressMiddleware :: scope {
+    big :: (rc: *http.RouteCtx) {
+        sb := StringBuilder.init();
+        i := 0;
+        while i < 200 { sb.write("{\"k\":\"compressible\"},"); i += 1; }
+        rc.resp.contentType = "application/json";
+        rc.resp.body = sb.finish();
+    }
+
+    @test("http.compress encodes only the routes of its group") {
+        cap : i64 = 65536;
+        scratch : [*]u8 = context.allocator.allocBytes(cap, 1);
+        defer context.allocator.deallocBytes(scratch);
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/plain", big);
+        zipped := router.group("/zip", .{ middleware = .[http.compress()] });
+        zipped.get("/big", big);
+        over := router.group("/over", .{ middleware = .[http.compress(.{ level = 11 })] });
+        over.get("/big", big);
+        under := router.group("/under", .{ middleware = .[http.compress(.{ minSize = -1 })] });
+        under.get("/big", big);
+
+        cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            srv := try http.Server.init(cfg, *router);
+            defer srv.close();
+            sv : Served = .{ srv = *srv };
+            sv.start();
+            defer sv.stop();
+
+            dialed := dialPort(srv.cfg.port);
+            try test.expect(dialed != null, "dial failed");
+            h := dialed?!;
+            defer {
+                socks : [1]i64 = .[h];
+                context.io.netClose(socks[0 .. 1]);
+            }
+
+            r := roundtripKeepalive(h, "GET /zip/big HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "Content-Encoding: gzip") and contains(r, "Vary: Accept-Encoding"), "group route compresses");
+
+            r = roundtripKeepalive(h, "GET /plain HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "Content-Length: 4200"), "plain route sends identity");
+            try test.expect(!contains(r, "Content-Encoding") and !contains(r, "Vary"), "plain route has no coding fields");
+
+            r = roundtripKeepalive(h, "GET /over/big HTTP/1.1\r\nHost: t\r\nAccept-Encoding: br\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 500"), "level 11 with br");
+            r = roundtripKeepalive(h, "GET /over/big HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 500"), "level 11 with gzip");
+            r = roundtripKeepalive(h, "GET /under/big HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 500"), "minSize below 0");
+        }
+    }
+
+    pass :: (rc: *http.RouteCtx, next: http.Next) { next(rc); }
+
+    @test("the router frees each middleware it holds once, inline or shared") {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            router := http.Router.init(0);
+            shared := http.compress(.{ minSize = 0 });
+            router.use(shared);
+            router.use(pass);
+            api := router.group("/api", .{ middleware = .[http.compress(), shared] });
+            api.get("/big", big);
+            router.deinit();
+        }
+        try test.expect(tracker.allocCount.load(.relaxed) > 0, "router allocated");
+        try test.expectEqual(tracker.leakCount(), 0);
     }
 }

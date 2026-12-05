@@ -302,6 +302,9 @@ evented :: scope {
         // kernel refused it.
         bufRing: *void = null;
         bufRingRefused: bool = false;
+        // The ring has the file table of `workerDirect`, or refused it.
+        directTable: bool = false;
+        directRefused: bool = false;
         // The watches held on the loop of this worker (`holdWatch`). Only
         // its thread touches the list while the core runs.
         holds: *WatchHold = null;
@@ -508,6 +511,8 @@ evented :: scope {
                 w.activeReqArena = null;
                 w.bufRing = null;
                 w.bufRingRefused = false;
+                w.directTable = false;
+                w.directRefused = false;
                 w.evAt = 0;
                 w.evCount = 0;
                 w.tickStale = true;
@@ -2552,13 +2557,60 @@ evented :: scope {
             return ur.registerSparseFiles(w.loop.ring?!.fd, count);
         }
 
+        // `registerDirect` once for the ring of the worker of the calling
+        // fiber, of `count` slots or of the most under the descriptor limit
+        // of the process: each caller after the first shares the table of
+        // the first. False where the ring has no table.
+        // A kernel before the rework of its resource nodes (Linux 6.13)
+        // frees the file of a closed direct descriptor only once each
+        // request on a direct descriptor that began before the close ended:
+        // under connection churn the closes lag, and a server serves fewer
+        // connections than with descriptors of the process. The table goes
+        // only to a kernel that runs READV_FIXED (Linux 6.15).
+        workerDirect :: (core: *Core, count: u32) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            if w.directTable { return true; }
+            if w.directRefused { return false; }
+            if !w.loop.runs(ur.IORING_OP_READV_FIXED) {
+                w.directRefused = true;
+                return false;
+            }
+            n := count;
+            while n >= DIRECT_MIN and !w.directTable {
+                w.directTable = ur.registerSparseFiles(w.loop.ring?!.fd, n);
+                n = n / 2;
+            }
+            w.directRefused = !w.directTable;
+            return w.directTable;
+        }
+
+        // The fewest slots of the table of `workerDirect`.
+        DIRECT_MIN :: 64;
+
         // `acceptMulti` that makes each new connection a direct descriptor in
         // a free slot of the table of `registerDirect`. Each completion gives
         // the index of its slot, or a negated errno (-ENFILE where the table
         // is full). The kernel refuses SOCK_CLOEXEC on a direct descriptor.
+        // The socket blocks: a ring operation on it waits for the socket
+        // in the kernel, and gives no -EAGAIN.
         acceptMultiDirect :: (core: *Core, fd: i32, op: *event.RingOp) -> bool {
             w := tierWorker(core) ?? { return false; };
-            return w.loop.pushOp(.{ opcode = ur.IORING_OP_ACCEPT, ioprio = ur.IORING_ACCEPT_MULTISHOT, fd = fd, opFlags = SOCK_NONBLOCK_UR, spliceFdIn = ur.IORING_FILE_INDEX_ALLOC }, op);
+            return w.loop.pushOp(.{ opcode = ur.IORING_OP_ACCEPT, ioprio = ur.IORING_ACCEPT_MULTISHOT, fd = fd, spliceFdIn = ur.IORING_FILE_INDEX_ALLOC }, op);
+        }
+
+        // A send of `data` on the direct descriptor `slot` with no
+        // completion where it sends all of `data`. The kernel reads `data`
+        // until it ran the send.
+        sendDirectQuiet :: (core: *Core, slot: i32, data: []u8) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushQuiet(.{ opcode = ur.IORING_OP_SEND, flags = ur.IOSQE_FIXED_FILE | ur.IOSQE_CQE_SKIP_SUCCESS, fd = slot, addr = @reinterpret(usize, data.ptr) as u64, len = ringLen(data.len), opFlags = MSG_NOSIGNAL_UR });
+        }
+
+        // Shuts the send side of the direct descriptor `slot`, with no
+        // completion.
+        shutdownDirect :: (core: *Core, slot: i32) -> bool {
+            w := tierWorker(core) ?? { return false; };
+            return w.loop.pushQuiet(.{ opcode = ur.IORING_OP_SHUTDOWN, flags = ur.IOSQE_FIXED_FILE | ur.IOSQE_CQE_SKIP_SUCCESS, fd = slot, len = socket.SHUT_WR as u32 });
         }
 
         // Closes the direct descriptor `slot`, with no completion. The ring

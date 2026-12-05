@@ -4,6 +4,8 @@
 @import "modules/std/http.sx";
 @import "modules/std/test.sx";
 dupSide :: @import "testdata/duplicate_import_side.sx";
+evm :: @import "modules/std/evented.sx";
+ur :: @import "modules/std/net/uring.sx";
 
 private contains :: (hay: string, needle: string) -> bool {
     if needle.len > hay.len { return false; }
@@ -820,7 +822,7 @@ nodelayCloexec :: scope {
 
     route :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
-    @test("accepted connections set TCP_NODELAY, FD_CLOEXEC, and O_NONBLOCK and listener sets FD_CLOEXEC") {
+    @test("a connection with a ring receive on a kernel that runs READV_FIXED is a direct descriptor, another sets TCP_NODELAY, FD_CLOEXEC, and O_NONBLOCK, and the listener sets FD_CLOEXEC") {
         // The connections of the shard of a worker loop.
         ev : io.Evented = .{ threadLimit = 0 };
         ev.setup() catch { @panic("no setup of io.Evented"); };
@@ -864,14 +866,22 @@ nodelayCloexec :: scope {
                 i += 1;
             }
             try test.expect(cfd >= 0, "live conn slot");
-            nd : i32 = 0;
-            ndlen : u32 = 4;
-            try test.expectEqual(getsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, *nd, *ndlen), 0 as i32);
-            try test.expect(nd != 0, "TCP_NODELAY set");
-            fdf := c.fcntl(cfd, F_GETFD);
-            try test.expect(fdf >= 0 and (fdf & FD_CLOEXEC) != 0, "FD_CLOEXEC on conn");
-            fl := c.fcntl(cfd, socket.F_GETFL);
-            try test.expect(fl >= 0 and (fl & socket.O_NONBLOCK) != 0, "O_NONBLOCK on conn");
+            live := srv.shard.slotAt(i);
+            inline if @host.os == .linux {
+                try test.expectEqual(live.has(.direct), live.has(.recvRing) and evm.evented.ringReady(*ev, ur.IORING_OP_READV_FIXED));
+            } else {
+                try test.expect(!live.has(.direct), "no direct descriptor off io_uring");
+            }
+            if !live.has(.direct) {
+                nd : i32 = 0;
+                ndlen : u32 = 4;
+                try test.expectEqual(getsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, *nd, *ndlen), 0 as i32);
+                try test.expect(nd != 0, "TCP_NODELAY set");
+                fdf := c.fcntl(cfd, F_GETFD);
+                try test.expect(fdf >= 0 and (fdf & FD_CLOEXEC) != 0, "FD_CLOEXEC on conn");
+                fl := c.fcntl(cfd, socket.F_GETFL);
+                try test.expect(fl >= 0 and (fl & socket.O_NONBLOCK) != 0, "O_NONBLOCK on conn");
+            }
 
             lff := c.fcntl(srv.shard.lfd, F_GETFD);
             try test.expect(lff >= 0 and (lff & FD_CLOEXEC) != 0, "FD_CLOEXEC on listener");
@@ -1841,6 +1851,55 @@ handlerForms :: scope {
                 try test.expect(err == .Memory, "no memory for the copy of the handler");
             }
             try test.expectEqual(refuse.live, 0);
+        }
+    }
+}
+
+pipelineCursor :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = req.path; }
+
+    // Reads from `fd` until `buf[0 .. total]` holds `needle`.
+    readUntil :: (fd: i32, buf: [*]u8, cap: i64, total: *i64, needle: string) -> bool {
+        tries := 0;
+        while tries < 2000 {
+            if contains(string{ ptr = buf, len = total.* }, needle) { return true; }
+            pump(1);
+            n, re := socket.readNb(fd, *buf[total.*], cap - total.*);
+            if !re { total.* += n; } else if re == .Closed { return false; }
+            tries += 1;
+        }
+        false
+    }
+
+    @test("a pipelined burst that ends in part of a request serves each whole request, then the rest of the last one") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            buf : [4096]u8 = ---;
+            total : i64 = 0;
+            sendAll(fd, "GET /one HTTP/1.1\r\nHost: t\r\n\r\nGET /two HTTP/1.1\r\nHost: t\r\n\r\nGET /three HTTP/1.1\r\nHost: t\r\n\r\nGET /four HTTP/1.1\r\nHo");
+            try test.expect(readUntil(fd, *buf[0], 4096, *total, "/three"), "the whole requests are served");
+            try test.expect(!contains(buf[0 .. total], "/four"), "the part of a request waits");
+            sendAll(fd, "st: t\r\n\r\nGET /five HTTP/1.1\r\nHost: t\r\n\r\n");
+            try test.expect(readUntil(fd, *buf[0], 4096, *total, "/five"), "the rest of the burst is served");
+            text := buf[0 .. total];
+            at := 0;
+            for want in .["/one", "/two", "/three", "/four", "/five"] {
+                while at + want.len <= text.len and text[at .. at + want.len] != want { at += 1; }
+                try test.expect(at + want.len <= text.len, want);
+                at += want.len;
+            }
         }
     }
 }

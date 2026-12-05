@@ -301,6 +301,20 @@ tlsCrossWant :: scope {
             return n, http.TlsStep.Done;
         }
 
+        writev :: (self: *FakeConn, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p in parts {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
         alpn :: (self: *FakeConn) -> ?string { null }
 
         close :: (self: *FakeConn) {
@@ -1194,4 +1208,139 @@ tlsHeldKey :: scope {
         caPath = ECDSA_CERT, sendCert = false }), "client init");
     defer tlsAlpnSniMtls.clientFree(*cl);
     try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
+}
+
+tlsVecEcho :: scope {
+    Pass :: struct {
+        fd: i32 = -1;
+        a: Allocator;
+        acc: *PassAcceptor = null;
+    }
+
+    // `vecBytes`: the bytes that writev calls took from their last part.
+    PassAcceptor :: struct {
+        a: Allocator;
+        vecBytes: i64 = 0;
+    }
+
+    impl http.TlsAcceptor for PassAcceptor {
+        accept :: (self: *PassAcceptor, fd: i32) -> ?http.TlsConn {
+            s := mem.create(self.a, Pass);
+            s.* = .{ fd = fd, a = self.a, acc = self };
+            return s;
+        }
+    }
+
+    impl http.TlsConn for Pass {
+        handshake :: (self: *Pass) -> http.TlsStep { http.TlsStep.Done }
+
+        read :: (self: *Pass, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+            n, re := socket.readNb(self.fd, buf, cap);
+            if re == .WouldBlock { return 0, http.TlsStep.WantRead; }
+            if re == .Closed { return 0, http.TlsStep.Closed; }
+            if re { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        write :: (self: *Pass, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+            n, we := socket.writeNb(self.fd, buf, len);
+            if we == .WouldBlock { return 0, http.TlsStep.WantWrite; }
+            if we { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        writev :: (self: *Pass, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p, i in parts, 0.. {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                if i == parts.len - 1 { self.acc.vecBytes += n; }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
+        alpn :: (self: *Pass) -> ?string { null }
+
+        close :: (self: *Pass) {
+            a := self.a;
+            mem.free(a, self);
+        }
+    }
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        if req.method == "POST" {
+            resp.body = req.body;
+            return;
+        }
+        resp.body = "after";
+    }
+
+    @test("a TLS response body that views the read buffer goes out through writev with the next request intact") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : PassAcceptor = .{ a = context.allocator };
+            cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, echo);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            BODY :: 20000;
+            data := mem.Arena.init(131072);
+            defer data.deinit();
+            body := mem.alloc(data, u8, BODY);
+            for i in 0..BODY { body[i] = ('a' + i % 23) as u8; }
+            out := StringBuilder.init(data);
+            out.write("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n");
+            out.write(body);
+            out.write("GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+            wire := out.finish();
+
+            fd := dialNb(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            at : i64 = 0;
+            t : i64 = 0;
+            while at < wire.len and t < 2000 {
+                n, we := socket.writeNb(fd, *wire.ptr[at], wire.len - at);
+                if !we { at += n; } else { pump(1); }
+                t += 1;
+            }
+            try test.expectEqual(at, wire.len);
+
+            got := mem.alloc(data, u8, 32768);
+            total : i64 = 0;
+            t = 0;
+            while t < 3000 and !contains(got[0 .. total], "after") {
+                n, re := socket.readNb(fd, *got.ptr[total], got.len - total);
+                if !re { total += n; } else if re == .Closed { break; } else { pump(1); }
+                t += 1;
+            }
+            text := got[0 .. total];
+            head := "Content-Length: 20000\r\n";
+            try test.expect(contains(text, head), "echo head");
+            start : i64 = 0;
+            while start + 4 <= text.len and text[start .. start + 4] != "\r\n\r\n" { start += 1; }
+            start += 4;
+            same := start + BODY <= text.len;
+            if same {
+                for i in 0..BODY {
+                    if text[start + i] != ('a' + i % 23) as u8 { same = false; break; }
+                }
+            }
+            try test.expect(same, "the echo body is the request body");
+            try test.expect(contains(text[start + BODY ..], "HTTP/1.1 200 OK"), "second response");
+            try test.expect(contains(text, "after"), "the pipelined request is served");
+            try test.expectEqual(acc.vecBytes, BODY);
+        }
+    }
 }
