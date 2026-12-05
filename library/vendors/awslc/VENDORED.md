@@ -29,6 +29,8 @@ targets above.
   and object format, so the units list the sources of every platform. The
   s2n-bignum, ML-KEM, ML-DSA and HRSS assembly has no guard of its own, so
   each such file is listed through its wrapper in `c/sx_asm/<arch>/`.
+  `-Wa,--noexecstack` marks the stack of each object not executable, as
+  some s2n-bignum files have no `.note.GNU-stack` section.
 - `jitterentropy`: compiled at `-O0`, as upstream requires.
 - `ssl`: the C++ sources of libssl, with `-fno-exceptions -fno-rtti` and
   `_GLIBCXX_NO_ASSERTIONS` (libstdc++ 15 asserts in an unoptimized build,
