@@ -311,6 +311,19 @@ build_sx() {
     log "image httparena-sx: built"
 }
 
+# sx gives the record crypto of a TLS 1.3 connection to the kernel only where
+# the tls module is loaded. A TCP_ULP setsockopt loads no module without
+# CAP_NET_ADMIN, and the module is gone after a reboot of zen.
+load_ktls() {
+    if grep -qw tls /proc/sys/net/ipv4/tcp_available_ulp; then return 0; fi
+    log "loading the tls kernel module"
+    docker run --rm --privileged -v /lib/modules:/lib/modules:ro alpine modprobe tls
+    if ! grep -qw tls /proc/sys/net/ipv4/tcp_available_ulp; then
+        log "the tls kernel module did not load: tcp_available_ulp is '$(cat /proc/sys/net/ipv4/tcp_available_ulp)'"
+        exit 1
+    fi
+}
+
 # HttpArena's scripts run in the toolbox, and each container of the run joins
 # its network namespace.
 start_toolbox() {
@@ -500,6 +513,7 @@ if [ "$MODE" = full ] || [ "$MODE" = images-only ]; then build_competitor_images
 if [ "$MODE" = images-only ]; then log "images ready"; exit 0; fi
 
 if [ "$SKIP_SX" = 0 ]; then build_sx; fi
+load_ktls
 start_toolbox
 if [ "$SKIP_SX" = 0 ]; then
     validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
