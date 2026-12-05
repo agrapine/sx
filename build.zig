@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const build_opts_mod = build_opts.createModule();
 
     const static_llvm = b.option(bool, "static-llvm", "Statically link LLVM (self-contained binary, no LLVM needed at runtime)") orelse false;
-    const llvm_prefix = b.option([]const u8, "llvm-prefix", "Path to LLVM installation") orelse "/opt/homebrew/opt/llvm@22";
+    const llvm_prefix = b.option([]const u8, "llvm-prefix", "Path to the LLVM 22 installation (default: found from the host OS and CPU)") orelse defaultLlvmPrefix(b.graph.io);
 
     const include_dir = b.fmt("{s}/include", .{llvm_prefix});
     const lib_dir = b.fmt("{s}/lib", .{llvm_prefix});
@@ -174,23 +174,8 @@ pub fn build(b: *std.Build) void {
 
     if (static_llvm) {
         if (target_os == .windows) {
-            // Windows target: enumerate LLVM .lib files in prefix.
-            // Use the host-appropriate command to list files.
-            const libs_raw = if (builtin.os.tag == .windows) blk: {
-                const dir_cmd = b.fmt("dir /b {s}\\lib\\LLVM*.lib", .{llvm_prefix});
-                break :blk std.mem.trim(u8, b.run(&.{ "cmd.exe", "/c", dir_cmd }), " \t\n\r");
-            } else blk: {
-                break :blk std.mem.trim(u8, b.run(&.{ "ls", lib_dir }), " \t\n\r");
-            };
-            var libs_it = std.mem.tokenizeAny(u8, libs_raw, "\r\n");
-            while (libs_it.next()) |filename| {
-                const trimmed = std.mem.trim(u8, filename, " \t");
-                if (std.mem.endsWith(u8, trimmed, ".lib") and std.mem.startsWith(u8, trimmed, "LLVM")) {
-                    mod.linkSystemLibrary(
-                        trimmed[0 .. trimmed.len - 4],
-                        .{ .preferred_link_mode = .static },
-                    );
-                }
+            for (libFileNames(b, lib_dir, "LLVM", ".lib")) |file| {
+                mod.linkSystemLibrary(file[0 .. file.len - ".lib".len], .{ .preferred_link_mode = .static });
             }
             // Windows system libraries LLVM depends on
             const win_syslibs = [_][]const u8{
@@ -212,13 +197,8 @@ pub fn build(b: *std.Build) void {
             }
 
             // Clang static libraries (for clang_shim: header parsing + C compilation)
-            const clang_libs_raw = std.mem.trim(u8, b.run(&.{ "sh", "-c", b.fmt("ls {s}/lib/libclang*.a | xargs -n1 basename | sed 's/^lib//;s/\\.a$//'", .{llvm_prefix}) }), " \t\n\r");
-            var clang_libs_it = std.mem.tokenizeAny(u8, clang_libs_raw, "\n");
-            while (clang_libs_it.next()) |lib_name| {
-                const trimmed = std.mem.trim(u8, lib_name, " \t\r");
-                if (trimmed.len > 0) {
-                    mod.linkSystemLibrary(trimmed, .{ .preferred_link_mode = .static });
-                }
+            for (libFileNames(b, lib_dir, "libclang", ".a")) |file| {
+                mod.linkSystemLibrary(file["lib".len .. file.len - ".a".len], .{ .preferred_link_mode = .static });
             }
 
             // System libraries LLVM depends on — link statically where possible.
@@ -470,4 +450,46 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
     }
+}
+
+/// The LLVM 22 prefix of the host's package manager: Homebrew on macOS, whose
+/// prefix differs per CPU, the LLVM installer on Windows, and apt.llvm.org on
+/// Linux. A Linux host without the apt layout can hold a Homebrew layout at
+/// /opt/homebrew/opt/llvm@22.
+fn defaultLlvmPrefix(io: std.Io) []const u8 {
+    const candidates: []const []const u8 = switch (builtin.os.tag) {
+        .macos => switch (builtin.cpu.arch) {
+            .aarch64 => &.{"/opt/homebrew/opt/llvm@22"},
+            else => &.{"/usr/local/opt/llvm@22"},
+        },
+        .windows => &.{"C:\\Program Files\\LLVM"},
+        else => &.{ "/usr/lib/llvm-22", "/opt/homebrew/opt/llvm@22" },
+    };
+    for (candidates) |prefix| {
+        std.Io.Dir.accessAbsolute(io, prefix, .{}) catch continue;
+        return prefix;
+    }
+    return candidates[0];
+}
+
+/// The names of the entries of `dir_path` that start with `prefix` and end
+/// with `suffix`, sorted.
+fn libFileNames(b: *std.Build, dir_path: []const u8, prefix: []const u8, suffix: []const u8) []const []const u8 {
+    const io = b.graph.io;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err|
+        std.process.fatal("unable to open the LLVM library directory '{s}': {t}", .{ dir_path, err });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch |err| std.process.fatal("unable to read the LLVM library directory '{s}': {t}", .{ dir_path, err })) |entry| {
+        if (entry.kind == .directory) continue;
+        if (!std.mem.startsWith(u8, entry.name, prefix) or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThanBytes);
+    return names.items;
+}
+
+fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
 }
