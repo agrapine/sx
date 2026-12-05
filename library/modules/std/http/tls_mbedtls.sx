@@ -8,9 +8,10 @@
 @import "modules/std/socket.sx";
 @import "modules/std/posix.sx";
 @import "modules/std/fs.sx";
-@import "modules/std/thread.sx";
+@import "modules/std/atomic.sx";
 @import "vendors/mbedtls/mbedtls.sx";
 @import "modules/ffi/corefoundation.sx";
+private evm :: @import "modules/std/evented.sx";
 
 inline if @host.os == .ios {
     @framework "Security";
@@ -24,7 +25,7 @@ TlsErr :: error {
     Cert;     // the certificate chain or trust anchor did not parse
     Key;      // the private key did not parse
     Config;   // mbedTLS refused the config defaults or the own-cert binding
-    Lock;     // the lock of the copies of the private keys did not set up
+    Ticket;   // the key of the session tickets did not set up
     Store;    // the platform's trust store holds no certificate, or the target has none
 }
 
@@ -32,8 +33,8 @@ TlsErr :: error {
 // thunk reads its fd and issues one raw nonblocking read/write, translating
 // the result into the byte count OR an mbedTLS WANT_* sentinel. EINTR is
 // retried in-thunk (a readiness loop has nothing else to do with it).
-// A record of a gathered write goes to `held`, and the records held go out
-// before any other record.
+// A record of a gathered write or of a handshake flight goes to `held`, and
+// the records held go out before any other record, and before a read.
 
 private tlsBioSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
     s : *TlsSession = ctx as *TlsSession;
@@ -60,6 +61,11 @@ private tlsBioSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
 
 private tlsBioRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
     s : *TlsSession = ctx as *TlsSession;
+    // The flight that the read answers goes out first: a blocking socket
+    // would wait for the answer to records that it holds.
+    step := s.sendHeld();
+    if step == http.TlsStep.WantWrite { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
+    if step != http.TlsStep.Done { return -1; }
     while true {
         n := c.read(s.fd, buf, len as i64);
         if n > 0 { return n as i32; }
@@ -89,20 +95,6 @@ private TlsSession :: struct {
     gather: bool = false;
     // Security framework bindings when TlsTrust.system verifies this session.
     sec: ?TlsSecApi = null;
-    // The copy of an RSA key that the certificate callback of the running
-    // `handshake` call took. It goes back to its identity when that call
-    // returns, or when the callback runs again for a later ClientHello.
-    lease: ?TlsKeyLease = null;
-
-    // Gives the key copy of the `handshake` call back to its identity.
-    endLease :: (self: *TlsSession) {
-        if l := self.lease {
-            l.mu.lock();
-            l.spare.append(l.key);
-            l.mu.unlock();
-            self.lease = null;
-        }
-    }
 
     // The bytes of `parts`, at most `TLS_GATHER_MAX`, as one gathered
     // write: each record goes to `held`, and one send takes the records
@@ -165,19 +157,22 @@ private TLS_GATHER_MAX :: 65536;
 // which the records of `TLS_GATHER_MAX` bytes grow it.
 private TLS_HELD_KEPT :: 131072;
 
-// A copy of an RSA key that one `handshake` call holds, the spare copies of
-// its identity that it goes back to, and their lock.
-private TlsKeyLease :: struct {
-    key: *mbedtls.PkContext;
-    spare: *List(*mbedtls.PkContext);
-    mu: *thread.Mutex;
-}
-
 impl http.TlsConn for TlsSession {
+    // The records of one flight go to `held`, and one send takes them. Where
+    // the socket takes less, the call gives WantWrite, and its retry sends
+    // the records left before the handshake goes on.
     handshake :: (self: *TlsSession) -> http.TlsStep {
+        before := self.sendHeld();
+        if before != http.TlsStep.Done { return before; }
+        self.gather = true;
         r := mbedtls.mbedtls_ssl_handshake(*self.ssl);
-        self.endLease();
-        if r == 0 { return http.TlsStep.Done; }
+        self.gather = false;
+        sent := self.sendHeld();
+        if sent != http.TlsStep.Done { return sent; }
+        if r == 0 {
+            self.held.deinit();
+            return http.TlsStep.Done;
+        }
         if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return http.TlsStep.WantRead; }
         if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return http.TlsStep.WantWrite; }
         return http.TlsStep.Fatal;
@@ -264,9 +259,10 @@ impl http.TlsConn for TlsSession {
 // mutator (setAlpn, addSniCert*, requireClientCert*) have returned, when the
 // setup allocator is thread-safe (`mem.kAllocator`): accept and close allocate and free
 // each session through it. Each session is used by one thread at a time.
-// mbedTLS locks an RSA key for the whole of each private-key operation, so the
-// handshakes of an RSA identity use copies of its key, and those of these
-// threads can sign at the same time (tlsCertSelect).
+// mbedTLS locks a DRBG for each output and an RSA key for the whole of each
+// private-key operation, so each worker thread has a DRBG and a copy of each
+// RSA key of its own (TlsWorker), and the handshakes of the workers take no
+// lock of one another.
 
 // one SNI table entry — an extra identity served when the client's
 // serverName matches. Heap-created via the TlsServer's allocator (stable
@@ -276,7 +272,60 @@ private SniEntry :: struct {
     nameLen: i64 = 0;
     cert: mbedtls.X509Crt;
     pkey: mbedtls.PkContext;
-    spare: List(*mbedtls.PkContext);   // see TlsServer.spare
+    // The index of the key copies of this entry in TlsWorker.keys.
+    index: i64 = 0;
+}
+
+// The most worker threads that have a TlsWorker of their own: the
+// handshakes of a worker with a higher index use the shared state.
+private TLS_WORKERS :: 256;
+
+// The TLS state of one worker thread. Only its owner uses it.
+private TlsWorker :: struct {
+    owner: *evm.evented.Worker;
+    drbg: mbedtls.CtrDrbg;
+    entropy: mbedtls.Entropy;
+    // A copy of each RSA key of the server: the key of `setup` at 0, that of
+    // each SNI entry at its index; null until a handshake of the worker
+    // signs with it.
+    keys: List(?*mbedtls.PkContext);
+
+    // The copy of the RSA key `key` at `index`, made at its first use.
+    // null when mbedTLS cannot copy it.
+    keyAt :: (self: *TlsWorker, index: i64, key: *mbedtls.PkContext, a: Allocator) -> ?*mbedtls.PkContext {
+        while self.keys.len <= index { self.keys.append(null); }
+        if k := self.keys.items[index] { return k; }
+        k := mem.create(a, mbedtls.PkContext);
+        mbedtls.mbedtls_pk_init(k);
+        if mbedtls.sx_mbedtls_pk_rsa_copy(k, key) != 0 {
+            mbedtls.mbedtls_pk_free(k);
+            mem.free(a, k);
+            return null;
+        }
+        self.keys.items[index] = k;
+        return k;
+    }
+
+    free :: (self: *TlsWorker, a: Allocator) {
+        for held in self.keys.items {
+            if k := held {
+                mbedtls.mbedtls_pk_free(k);
+                mem.free(a, k);
+            }
+        }
+        self.keys.deinit();
+        mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
+        mbedtls.mbedtls_entropy_free(*self.entropy);
+        mem.free(a, self);
+    }
+}
+
+// The output of the DRBG of the calling worker, else of the shared DRBG of
+// the TlsServer at `ctx`: the RNG of the server config and of its tickets.
+private tlsServerRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 @abi(.c) {
+    ts : *TlsServer = ctx as *TlsServer;
+    if w := ts.worker() { return mbedtls.mbedtls_ctr_drbg_random(*w.drbg, out, len); }
+    mbedtls.mbedtls_ctr_drbg_random(*ts.drbg, out, len)
 }
 
 // One retired ALPN list (see TlsServer.alpnOld).
@@ -308,28 +357,32 @@ TlsServer :: struct {
     sni:     List(*SniEntry);
     ca:    mbedtls.X509Crt;   // client-cert trust anchor (mTLS)
     caSet: bool = false;      // a trust anchor was parsed into `ca`
-    // The copies of an RSA `pkey` that no handshake holds now, from `a`, and
-    // the lock of these copies and of those of each SNI entry. A handshake
-    // signs with a copy (tlsCertSelect), so `pkey` itself never signs.
-    spare:  List(*mbedtls.PkContext);
-    keysMu: thread.Mutex;
+    // The key that seals the session tickets the server gives.
+    ticket: mbedtls.SslTicket;
+    // The suites of `conf`, ended by 0: TLS_AES_128_GCM_SHA256 first, then
+    // mbedTLS's own order.
+    suites: [*]i32 = null;
+    // The TlsWorker of each worker index, made at the first handshake of
+    // that worker (tlsCertSelect, tlsServerRng).
+    workers: [TLS_WORKERS]?*TlsWorker = ---;
 
     // Build the shared server TLS state from a PEM cert chain + private key,
-    // writing every field. A failed step — lock, RNG seed, cert/key parse,
-    // config defaults, own-cert bind — raises with everything setup built already
+    // writing every field. A failed step — RNG seed, cert/key parse, config
+    // defaults, own-cert bind, ticket key — raises with everything setup built already
     // freed, so a bad cert/key is a loud "server won't accept TLS", never a
     // silent plaintext fallthrough. `a` must outlive the TlsServer (it owns no
     // copy of cert/key bytes after this returns; the parsed forms live in the
     // mbedTLS contexts).
     setup :: (self: *TlsServer, certPem: []u8, keyPem: []u8, a: Allocator) -> !TlsErr {
-        self.* = .{ a = a, alpnOld = .{ allocator = a }, sni = .{ allocator = a }, spare = .{ allocator = a } };
-        self.keysMu.setup() catch { raise .Lock; };
+        self.* = .{ a = a, alpnOld = .{ allocator = a }, sni = .{ allocator = a } };
+        for i in 0..TLS_WORKERS { self.workers[i] = null; }
         mbedtls.mbedtls_ssl_config_init(*self.conf);
         mbedtls.mbedtls_x509_crt_init(*self.cert);
         mbedtls.mbedtls_pk_init(*self.pkey);
         mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
         mbedtls.mbedtls_entropy_init(*self.entropy);
         mbedtls.mbedtls_x509_crt_init(*self.ca);   // parsed by requireClientCert; freed by deinit either way
+        mbedtls.mbedtls_ssl_ticket_init(*self.ticket);
         defer if !self.ok self.deinit();
 
         // Seed the DRBG from the platform entropy source.
@@ -353,12 +406,33 @@ TlsServer :: struct {
         if mbedtls.mbedtls_ssl_config_defaults(*self.conf, mbedtls.MBEDTLS_SSL_IS_SERVER, mbedtls.MBEDTLS_SSL_TRANSPORT_STREAM, mbedtls.MBEDTLS_SSL_PRESET_DEFAULT) != 0 {
             raise .Config;
         }
-        mbedtls.mbedtls_ssl_conf_rng(*self.conf, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
+        mbedtls.mbedtls_ssl_conf_rng(*self.conf, tlsServerRng, self);
         if mbedtls.mbedtls_ssl_conf_own_cert(*self.conf, *self.cert, *self.pkey) != 0 {
             raise .Config;
         }
         mbedtls.sx_mbedtls_ssl_conf_set_user_data_p(*self.conf, self);
         mbedtls.sx_mbedtls_ssl_conf_cert_cb(*self.conf, tlsCertSelect);
+
+        // TLS_AES_128_GCM_SHA256 takes 10 AES rounds where AES-256 takes 14.
+        all := mbedtls.mbedtls_ssl_list_ciphersuites();
+        n : i64 = 0;
+        while all[n] != 0 { n += 1; }
+        self.suites = mem.alloc(a, i32, n + 2).ptr;
+        self.suites[0] = mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256;
+        m : i64 = 1;
+        for i in 0..n {
+            if all[i] != mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256 {
+                self.suites[m] = all[i];
+                m += 1;
+            }
+        }
+        self.suites[m] = 0;
+        mbedtls.mbedtls_ssl_conf_ciphersuites(*self.conf, self.suites);
+
+        if mbedtls.mbedtls_ssl_ticket_setup(*self.ticket, tlsServerRng, self, mbedtls.MBEDTLS_CIPHER_AES_256_GCM, TLS_TICKET_LIFETIME) != 0 {
+            raise .Ticket;
+        }
+        mbedtls.mbedtls_ssl_conf_session_tickets_cb(*self.conf, mbedtls.mbedtls_ssl_ticket_write, mbedtls.mbedtls_ssl_ticket_parse, *self.ticket);
 
         self.ok = true;
     }
@@ -440,7 +514,7 @@ TlsServer :: struct {
         mbedtls.mbedtls_pk_init(*e.pkey);
         e.name = null;
         e.nameLen = 0;
-        e.spare = .{ allocator = self.a };
+        e.index = self.sni.len + 1;
 
         ok := false;
         cbuf, cn := nulDup(self.a, certPem);
@@ -537,7 +611,17 @@ TlsServer :: struct {
         mbedtls.mbedtls_ssl_config_free(*self.conf);
         mbedtls.mbedtls_x509_crt_free(*self.cert);
         mbedtls.mbedtls_pk_free(*self.pkey);
-        freeKeys(self.a, *self.spare);
+        for i in 0..TLS_WORKERS {
+            if w := self.workers[i] {
+                w.free(self.a);
+                self.workers[i] = null;
+            }
+        }
+        mbedtls.mbedtls_ssl_ticket_free(*self.ticket);
+        if self.suites != null {
+            self.a.deallocBytes(self.suites);
+            self.suites = null;
+        }
         mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
         mbedtls.mbedtls_entropy_free(*self.entropy);
         if self.alpnVec != null {
@@ -557,7 +641,6 @@ TlsServer :: struct {
             e := self.sni.items[i];
             mbedtls.mbedtls_x509_crt_free(*e.cert);
             mbedtls.mbedtls_pk_free(*e.pkey);
-            freeKeys(self.a, *e.spare);
             self.a.deallocBytes(e.name);
             mem.free(self.a, e);
             i += 1;
@@ -565,7 +648,6 @@ TlsServer :: struct {
         self.sni.deinit();
         mbedtls.mbedtls_x509_crt_free(*self.ca);
         self.caSet = false;
-        self.keysMu.deinit();
         self.ok = false;
     }
 
@@ -586,32 +668,42 @@ TlsServer :: struct {
         return null;
     }
 
-    // A copy of the RSA key `key` that no handshake holds: one of `spare`,
-    // else a new one. null when mbedTLS cannot copy it.
-    takeKey :: (self: *TlsServer, key: *mbedtls.PkContext, spare: *List(*mbedtls.PkContext)) -> ?*mbedtls.PkContext {
-        self.keysMu.lock();
-        held := spare.pop();
-        self.keysMu.unlock();
-        if k := held { return k; }
-        k := mem.create(self.a, mbedtls.PkContext);
-        mbedtls.mbedtls_pk_init(k);
-        if mbedtls.sx_mbedtls_pk_rsa_copy(k, key) != 0 {
-            mbedtls.mbedtls_pk_free(k);
-            mem.free(self.a, k);
+    // The TlsWorker of the calling worker thread, made at its first call.
+    // null on a thread that is no worker, on a worker whose index has no
+    // TlsWorker, and where a worker of another core owns the TlsWorker of
+    // the index: these threads use the shared state.
+    worker :: (self: *TlsServer) -> ?*TlsWorker {
+        index := evm.evented.currentWorkerIndex() ?? { return null; };
+        if index >= TLS_WORKERS { return null; }
+        me := evm.evented.currentWorker();
+        slot := *self.workers[index];
+        if w := @atomicLoad(?*TlsWorker, slot, .acquire) {
+            if w.owner == me { return w; }
             return null;
         }
-        return k;
+        w := mem.create(self.a, TlsWorker);
+        w.owner = me;
+        w.keys = .{ allocator = self.a };
+        mbedtls.mbedtls_ctr_drbg_init(*w.drbg);
+        mbedtls.mbedtls_entropy_init(*w.entropy);
+        if mbedtls.mbedtls_ctr_drbg_seed(*w.drbg, mbedtls.mbedtls_entropy_func, *w.entropy, null, 0) != 0 {
+            w.free(self.a);
+            return null;
+        }
+        if other := @atomicCmpxchg(?*TlsWorker, slot, null, w, .acqRel, .acquire) {
+            w.free(self.a);
+            if o := other {
+                if o.owner == me { return o; }
+            }
+            return null;
+        }
+        return w;
     }
 }
 
-// Free each key copy of `spare`, and `spare`.
-private freeKeys :: (a: Allocator, spare: *List(*mbedtls.PkContext)) {
-    for k in spare.items {
-        mbedtls.mbedtls_pk_free(k);
-        mem.free(a, k);
-    }
-    spare.deinit();
-}
+// The lifetime of a session ticket, and of each key that seals tickets, in
+// seconds.
+private TLS_TICKET_LIFETIME :u32: 86400;
 
 // Free an ALPN pointer array + its owned strings (n live entries + the NULL
 // terminator slot).
@@ -629,38 +721,35 @@ private freeAlpn :: (a: Allocator, vec: [*][*]u8, n: i64) {
 // run it again. It presents the SNI entry that the client's server_name names,
 // else the identity of `setup`: a name that no entry has is not refused, as
 // clients connect by IP or by other names.
-// For an RSA key, it gives the handshake a copy that no other `handshake` call
-// holds until this call returns. A private-key operation of the handshake runs
-// at the same time as those of other handshakes when it runs in the call that
-// gave its copy, as the signature of a TLS 1.3 or ECDHE handshake does unless
-// that call stops before it. In a later call, such as the decryption of a
-// TLS 1.2 RSA key exchange, another call can hold the copy, and the lock of the
-// copy then makes the operations of the two calls run one after the other.
+// For an RSA key, a handshake on a worker thread signs with the copy of the
+// key of its TlsWorker, so the handshakes of the workers sign at the same
+// time.
 private tlsCertSelect :: (ssl: *mbedtls.SslContext) -> i32 @abi(.c) {
     ts : *TlsServer = mbedtls.sx_mbedtls_ssl_get_conf_user_data_p(ssl) as *TlsServer;
-    s : *TlsSession = mbedtls.sx_mbedtls_ssl_get_user_data_p(ssl) as *TlsSession;
     // mbedTLS adds each cert of the handshake to those of an earlier
     // ClientHello, and presents the first that the client takes.
-    s.endLease();
     _ := mbedtls.mbedtls_ssl_set_hs_own_cert(ssl, null, null);
     cert := *ts.cert;
     key := *ts.pkey;
-    spare := *ts.spare;
+    index : i64 = 0;
     named := false;
     n : usize = 0;
     if name := mbedtls.mbedtls_ssl_get_hs_sni(ssl, *n) {
         if e := ts.sniFind(name, n as i64) {
             cert = *e.cert;
             key = *e.pkey;
-            spare = *e.spare;
+            index = e.index;
             named = true;
         }
     }
+    copied := false;
     if mbedtls.mbedtls_pk_get_type(key) == mbedtls.MBEDTLS_PK_RSA {
-        copy := ts.takeKey(key, spare) ?? { return -1; };
-        s.lease = TlsKeyLease{ key = copy, spare = spare, mu = *ts.keysMu };
-        key = copy;
-    } else if !named {
+        if w := ts.worker() {
+            key = w.keyAt(index, key, ts.a) ?? { return -1; };
+            copied = true;
+        }
+    }
+    if !copied and !named {
         // A handshake with no cert of its own presents that of the config.
         return 0;
     }
@@ -699,7 +788,6 @@ impl http.TlsAcceptor for TlsServer {
         s.heldBytes = null;
         s.gather = false;
         s.sec = null;
-        s.lease = null;
         mbedtls.sx_mbedtls_ssl_set_user_data_p(*s.ssl, s);
         mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
         return s;
@@ -1050,7 +1138,6 @@ impl http.TlsDialer for TlsClientConfig {
         s.heldBytes = null;
         s.gather = false;
         s.sec = null;
-        s.lease = null;
         inline if @host.os == .macos or @host.os == .ios {
             if api := self.sec {
                 s.sec = api;

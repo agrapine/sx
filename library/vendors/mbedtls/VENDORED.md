@@ -81,6 +81,18 @@ call: its global mutexes are static `PTHREAD_MUTEX_INITIALIZER`s, and each
 context's own mutex is created and destroyed by that context's
 `_init`/`_seed` and `_free`.
 
+`MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH` is **enabled**: a session resizes its
+record buffers to the maximum fragment length once its handshake is over.
+
+## Source changes (`sx:` in the upstream sources)
+
+`c/library/ssl_tls13_server.c` carries two changes:
+
+- A TLS 1.3 server session frees its handshake state when its handshake is
+  over. Upstream keeps that state until `mbedtls_ssl_free`.
+- The order of the server's suite list picks the TLS 1.3 suite, among those
+  that the client offers. Upstream takes the client's order.
+
 ## Status
 
 - **Host (macOS) compiles + links + runs** — `bench/tls-probe.sx` prints `3.6.6`.
