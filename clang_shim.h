@@ -117,6 +117,13 @@ char *sx_llvm_check_intrinsic(const char *name, const char *ret,
                               const char *const *params, int count,
                               unsigned long long *imm_mask);
 
+/* --- Unwind records of the JIT --- */
+
+/* Makes the JITLink linker of `jit` map each Mach-O compact unwind record to
+   the function at its pc-begin address and to the FDE that starts there.
+   Call it right after the JIT is created, before other plugins are added. */
+void sx_jit_prepare_compact_unwind_by_address(LLVMOrcLLJITRef jit);
+
 /* --- Lifecycle of JIT-linked C objects --- */
 
 typedef struct SxJitCLifecycle SxJitCLifecycle;

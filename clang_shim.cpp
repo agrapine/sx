@@ -925,7 +925,7 @@ extern "C" void sx_clang_free_symbol_list(SxCSymbolList *list)
 }
 
 /* ------------------------------------------------------------------ */
-/* Lifecycle of JIT-linked C objects                                   */
+/* JIT linking: unwind records, lifecycle of C objects                 */
 /* ------------------------------------------------------------------ */
 
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
@@ -933,6 +933,9 @@ extern "C" void sx_clang_free_symbol_list(SxCSymbolList *list)
 #include <llvm/ExecutionEngine/Orc/ObjectFileInterface.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/ObjectTransformLayer.h>
+#include <llvm/ExecutionEngine/Orc/Shared/MachOObjectFormat.h>
+#include <llvm/Support/Endian.h>
+#include <llvm/Support/FormatVariadic.h>
 
 #include <algorithm>
 
@@ -1005,6 +1008,163 @@ public:
     void notifyTransferringResources(JITDylib &, ResourceKey, ResourceKey) override {}
 };
 
+/* LLVM prepares a `__LD,__compact_unwind` record by the block of its function.
+   The record takes the first FDE keep-alive edge of that block. A pc-begin of
+   symbol + addend counts as the symbol. An object without
+   `.subsections_via_symbols` keeps `__text` as one block, where an assembly
+   function at a local label has no symbol. Its record then takes the FDE or
+   the start of another function. This plugin takes the records out of that
+   pass and prepares each record by the address of its function. */
+class CompactUnwindByAddress : public ObjectLinkingLayer::Plugin {
+public:
+    void modifyPassConfig(MaterializationResponsibility &, jitlink::LinkGraph &G,
+                          jitlink::PassConfiguration &config) override {
+        const Triple &triple = G.getTargetTriple();
+        if (!triple.isOSBinFormatMachO() || !G.findSectionByName(MachOCompactUnwindSectionName))
+            return;
+        uint32_t dwarfMode;
+        switch (triple.getArch()) {
+        case Triple::aarch64: dwarfMode = 0x03000000; break;
+        case Triple::x86_64: dwarfMode = 0x04000000; break;
+        default: return;
+        }
+        // The layer appends the pass that makes a weak definition external
+        // when another object defines it first, and then asks the plugins.
+        // The pairing goes after the eh-frame passes and in front of that
+        // pass: an FDE whose pc-begin is that symbol plus an offset has no
+        // start after it.
+        config.PrePrunePasses.insert(std::prev(config.PrePrunePasses.end()),
+                                     [dwarfMode](jitlink::LinkGraph &G) { return pairRecords(G, dwarfMode); });
+        // First of all: the compact unwind pass of LLVM then finds no
+        // records, and the eh-frame passes find a symbol at the start of
+        // each function that has a record.
+        config.PrePrunePasses.insert(config.PrePrunePasses.begin(), takeRecords);
+    }
+
+    Error notifyFailed(MaterializationResponsibility &) override { return Error::success(); }
+    Error notifyRemovingResources(JITDylib &, ResourceKey) override { return Error::success(); }
+    void notifyTransferringResources(JITDylib &, ResourceKey, ResourceKey) override {}
+
+private:
+    static constexpr const char *heldRecords = "sx,__compact_unwind";
+
+    // A record is pc-begin, pc-range, encoding, personality and LSDA.
+    static size_t recordSize(const jitlink::LinkGraph &G) { return 3 * G.getPointerSize() + 2 * 4; }
+
+    static uint32_t recordField(const jitlink::LinkGraph &G, const jitlink::Block &record, size_t offset) {
+        return support::endian::read32(record.getContent().data() + offset, G.getEndianness());
+    }
+
+    static Error recordError(const jitlink::LinkGraph &G, const jitlink::Block &record,
+                             const Twine &what) {
+        return make_error<jitlink::JITLinkError>("In " + G.getName() + ", compact unwind record at " +
+                                                 formatv("{0:x}", record.getAddress()) + " " + what);
+    }
+
+    // Splits the records into a held section and points the pc-begin of each
+    // record at a new symbol at the start of its function.
+    static Error takeRecords(jitlink::LinkGraph &G) {
+        using namespace jitlink;
+        auto &held = G.createSection(heldRecords, MemProt::Read);
+        G.mergeSections(held, *G.findSectionByName(MachOCompactUnwindSectionName),
+                        /*PreserveSrcSection=*/true);
+
+        struct Function {
+            Edge *pcBegin;
+            Block *code;
+            ExecutorAddrDiff start;
+        };
+        std::vector<Function> functions;
+        DenseMap<Block *, ExecutorAddrDiff> lastEnd;
+        const size_t size = recordSize(G);
+        std::vector<Block *> whole(held.blocks().begin(), held.blocks().end());
+        for (Block *block : whole) {
+            if (block->getSize() == 0) continue;
+            if (block->getSize() % size)
+                return recordError(G, *block, "has a size that is not a multiple of " + Twine(size));
+            SmallVector<Edge::OffsetT> splits;
+            for (size_t at = size; at < block->getSize(); at += size) splits.push_back(at);
+            for (Block *record : G.splitBlock(*block, splits)) {
+                auto atStart = record->edges_at(0);
+                if (atStart.begin() == atStart.end()) return recordError(G, *record, "has no pc-begin edge");
+                Edge &pcBegin = *atStart.begin();
+                Symbol &target = pcBegin.getTarget();
+                if (!target.isDefined())
+                    return recordError(G, *record, "points at external symbol " + *target.getName());
+                Block &code = target.getBlock();
+                ExecutorAddr start = target.getAddress() + pcBegin.getAddend();
+                uint32_t range = recordField(G, *record, G.getPointerSize());
+                if (start < code.getAddress() || start + range > code.getRange().End)
+                    return recordError(G, *record, "covers addresses outside the block of its function");
+                ExecutorAddrDiff offset = start - code.getAddress();
+                functions.push_back({&pcBegin, &code, offset});
+                auto &end = lastEnd[&code];
+                end = std::max(end, offset + range);
+            }
+        }
+        // LLVM merges records of equal encoding, and its unwind index ends
+        // where the symbol of the last record that it keeps ends. Thus each
+        // symbol ends where the last record function of its block ends.
+        for (Function &f : functions) {
+            f.pcBegin->setTarget(G.addAnonymousSymbol(*f.code, f.start, lastEnd[f.code] - f.start, false, false));
+            f.pcBegin->setAddend(0);
+        }
+        return Error::success();
+    }
+
+    // The start of the function an FDE covers, from the pc-begin edge the
+    // eh-frame pass made, when this graph defines that function.
+    static std::optional<ExecutorAddr> fdeStart(const jitlink::LinkGraph &G, const jitlink::Block &fde) {
+        uint32_t length = support::endian::read32(fde.getContent().data(), G.getEndianness());
+        jitlink::Edge::OffsetT pcBegin = (length == 0xffffffff ? 12 : 4) + 4;
+        for (const jitlink::Edge &e : fde.edges_at(pcBegin))
+            if (e.getTarget().isDefined()) return e.getTarget().getAddress() + e.getAddend();
+        return std::nullopt;
+    }
+
+    // The function keeps its record alive, and a record whose encoding names
+    // DWARF keeps the FDE that starts at its function alive. Then the records
+    // go back to `__LD,__compact_unwind`.
+    static Error pairRecords(jitlink::LinkGraph &G, uint32_t dwarfMode) {
+        using namespace jitlink;
+        Section &held = *G.findSectionByName(heldRecords);
+        Section *records = G.findSectionByName(MachOCompactUnwindSectionName);
+        // The eh-frame registration plugin of LLVM removes the records, and
+        // the FDEs alone then describe the functions.
+        if (!records) {
+            G.removeSection(held);
+            return Error::success();
+        }
+        Section *ehFrame = G.findSectionByName(MachOEHFrameSectionName);
+        const size_t size = recordSize(G);
+        for (Block *record : held.blocks()) {
+            if (record->getSize() == 0) continue;
+            Symbol &function = record->edges_at(0).begin()->getTarget();
+            Block &code = function.getBlock();
+            Symbol &recordSym = G.addAnonymousSymbol(*record, 0, size, false, false);
+            Symbol *fde = nullptr;
+            if (ehFrame)
+                for (Edge &e : code.edges_at(0))
+                    if (e.getKind() == Edge::KeepAlive && e.getTarget().isDefined() &&
+                        &e.getTarget().getSection() == ehFrame &&
+                        fdeStart(G, e.getTarget().getBlock()) == function.getAddress()) {
+                        fde = &e.getTarget();
+                        e.setTarget(recordSym);
+                        break;
+                    }
+            if (!fde) code.addEdge(Edge::KeepAlive, 0, recordSym, 0);
+            if ((recordField(G, *record, G.getPointerSize() + 4) & 0x0f000000) == dwarfMode) {
+                if (!fde)
+                    return recordError(G, *record,
+                                       formatv("needs DWARF, but no FDE starts at {0:x}", function.getAddress()));
+                record->addEdge(Edge::KeepAlive, 0, *fde, 0);
+            }
+        }
+        G.mergeSections(*records, held);
+        return Error::success();
+    }
+};
+
 // Numbered sections by ascending priority, then the unnumbered ones in object
 // order, as a static link lays them out.
 std::vector<ArrayEntry> linkOrder(const std::vector<std::vector<ArrayEntry>> &perObject) {
@@ -1016,6 +1176,13 @@ std::vector<ArrayEntry> linkOrder(const std::vector<std::vector<ArrayEntry>> &pe
 }
 
 } // namespace
+
+extern "C" void sx_jit_prepare_compact_unwind_by_address(LLVMOrcLLJITRef jit)
+{
+    auto &J = *reinterpret_cast<LLJIT *>(jit);
+    if (auto *layer = dyn_cast<ObjectLinkingLayer>(&J.getObjLinkingLayer()))
+        layer->addPlugin(std::make_shared<CompactUnwindByAddress>());
+}
 
 extern "C" LLVMErrorRef sx_jit_add_c_objects(
     LLVMOrcLLJITRef jit, const LLVMMemoryBufferRef *objects, size_t count,
