@@ -1,7 +1,8 @@
 const std = @import("std");
 const corpus_paths = @import("corpus_paths");
-const doc_mod = @import("document.zig");
-const imports = @import("../imports.zig");
+const sx = @import("sx");
+const doc_mod = sx.lsp.document;
+const imports = sx.imports;
 
 // Drives `DocumentStore.analyzeDocument` over every `.sx` file in the example
 // corpus in process. Analysis must complete without panicking; clean parse or

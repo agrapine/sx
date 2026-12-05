@@ -316,7 +316,10 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addRPathSpecial("@loader_path/../lib");
     }
 
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+    const sx_step = b.step("sx", "Build and install zig-out/bin/sx only");
+    sx_step.dependOn(&install_exe.step);
 
     // Install the stdlib alongside the binary so `<prefix>/bin/sx` finds
     // `<prefix>/library/modules/...` via the install-layout fallback in
@@ -350,7 +353,10 @@ pub fn build(b: *std.Build) void {
     // example. The runner test depends on the install step (below) so this
     // exists — and so the sibling library/ tree the binary loads is in place.
     corpus_opts.addOption([]const u8, "sx_exe", b.getInstallPath(.bin, "sx"));
-    mod.addOptions("corpus_paths", corpus_opts);
+    // One module for every importer: the LSP sweep imports it next to `sx`,
+    // and a compilation rejects one file in two modules.
+    const corpus_paths_mod = corpus_opts.createModule();
+    mod.addImport("corpus_paths", corpus_paths_mod);
 
     // Passed to `run_corpus` as runtime argv rather than `corpus_paths` so
     // toggling them does not recompile `sx`, `mod_tests`, or `corpus`.
@@ -364,9 +370,15 @@ pub fn build(b: *std.Build) void {
         "name",
         "Run only the named example(s): comma-separated repo-relative .sx paths (e.g. examples/0213-foo.sx)",
     );
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only the lexer and compiler unit tests whose names contain a filter",
+    ) orelse &.{};
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
+        .filters = test_filters,
     });
     for (jit_dlsym_symbols) |sym| {
         mod_tests.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
@@ -379,6 +391,46 @@ pub fn build(b: *std.Build) void {
     // binary must not run until `zig-out/bin/sx` + `zig-out/library` are
     // installed.
     run_mod_tests.step.dependOn(b.getInstallStep());
+
+    const lex_tests = b.addTest(.{
+        .root_module = lexmod,
+        .filters = test_filters,
+    });
+    const run_lex_tests = b.addRunArtifact(lex_tests);
+
+    const fmt_check = b.addFmt(.{
+        .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },
+        .check = true,
+    });
+
+    const unit_step = b.step("test-unit", "Install sx, run the lexer and compiler unit tests and check the Zig formatting");
+    unit_step.dependOn(b.getInstallStep());
+    unit_step.dependOn(&run_lex_tests.step);
+    unit_step.dependOn(&run_mod_tests.step);
+    unit_step.dependOn(&fmt_check.step);
+
+    const fmt_step = b.step("test-fmt", "Check the Zig formatting");
+    fmt_step.dependOn(&fmt_check.step);
+
+    const lsp_sweep_tests = b.addTest(.{
+        .name = "lsp-sweep",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lsp/corpus_sweep.test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "sx", .module = mod },
+                .{ .name = "corpus_paths", .module = corpus_paths_mod },
+            },
+        }),
+    });
+    const run_lsp_sweep = b.addRunArtifact(lsp_sweep_tests);
+    // The sweep reads examples/ and library/, and the build cache does not
+    // track them: the run must not be a cache hit.
+    run_lsp_sweep.has_side_effects = true;
+    const lsp_step = b.step("test-lsp", "Analyze every example with the LSP document store");
+    lsp_step.dependOn(&run_lsp_sweep.step);
 
     // The example sweep is the `main` of src/corpus_run.test.zig, built as its
     // own executable, and its run inherits stdio. The build runner shows the
@@ -396,13 +448,15 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    corpus.root_module.addOptions("corpus_paths", corpus_opts);
+    corpus.root_module.addImport("corpus_paths", corpus_paths_mod);
     const run_corpus = b.addRunArtifact(corpus);
     if (update_goldens) run_corpus.addArg("--update-goldens");
     if (name_filter) |filter| run_corpus.addArgs(&.{ "--name", filter });
     run_corpus.stdio = .inherit;
     run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_corpus.step.dependOn(b.getInstallStep());
+    const corpus_step = b.step("test-corpus", "Run every example and compare it with its snapshots");
+    corpus_step.dependOn(&run_corpus.step);
 
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
@@ -423,23 +477,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-
-    const lex_tests = b.addTest(.{ .root_module = lexmod });
-    const run_lex_tests = b.addRunArtifact(lex_tests);
-
-    const test_step = b.step("test", "Run unit tests + the example regression suite");
-    test_step.dependOn(&run_lex_tests.step);
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_corpus.step);
-    test_step.dependOn(&imports_linux_check.step);
-    test_step.dependOn(&b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },
-        .check = true,
-    }).step);
+    const cross_step = b.step("test-cross", "Analyze the path layer against x86_64 Linux");
+    cross_step.dependOn(&imports_linux_check.step);
 
     // The comptime-evaluation suspension substrate switches stacks under a full
     // register clobber, so its correctness is a CODEGEN property: a Debug build
     // spills everything and can never observe a register the switch destroys.
+    const async_step = b.step("test-async", "Run the comptime suspension tests in ReleaseFast and ReleaseSmall");
     for ([_]std.builtin.OptimizeMode{ .ReleaseFast, .ReleaseSmall }) |mode| {
         const async_substrate_tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -448,7 +492,18 @@ pub fn build(b: *std.Build) void {
                 .optimize = mode,
             }),
         });
-        test_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
+        async_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
+    }
+
+    const run_library_tests = b.addSystemCommand(&.{ b.getInstallPath(.bin, "sx"), "test", library_dir });
+    run_library_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_library_tests.step.dependOn(b.getInstallStep());
+    const lib_step = b.step("test-lib", "Run `sx test library` with the installed sx");
+    lib_step.dependOn(&run_library_tests.step);
+
+    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-cross, test-async and test-fmt");
+    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, cross_step, async_step, fmt_step }) |step| {
+        test_step.dependOn(step);
     }
 }
 
