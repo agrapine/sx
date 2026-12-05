@@ -1,50 +1,1117 @@
-TlsStep :: enum {
-    Done;       // operation completed — handshake finished, or read/write made
-                // progress (the accompanying byte count says how much).
-    WantRead;   // would block: needs the fd readable. Caller arms addRead, retries.
-    WantWrite;  // would block: needs the fd writable. Caller arms addWrite, retries.
-    Closed;     // peer sent a clean close_notify (an orderly end-of-stream).
-    Fatal;      // unrecoverable protocol/transport error — drop the connection.
+// The TLS provider of std/http: Server (an http.TlsAcceptor) and Client (an
+// http.TlsDialer). Importing it compiles the TLS backend; the HTTP facade
+// itself does not.
+@import "modules/std/core.sx";          // Allocator
+@import "modules/std/fmt.sx";           // pathJoin
+@import "modules/std/list.sx";          // List
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/c.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/atomic.sx";
+@import "vendors/mbedtls/mbedtls.sx";
+@import "modules/ffi/corefoundation.sx";
+
+inline if @host.os == .ios {
+    @framework "Security";
+    @framework "CoreFoundation";
 }
 
-// The provider owns the session's heap state and frees it in close.
-TlsConn :: interface {
-    // Drive the handshake one step: Done (complete), WantRead/WantWrite (retry
-    // on readiness), or Fatal/Closed (drop).
-    handshake :: (self: *Self) -> TlsStep;
-    // Read decrypted app-data. Returns (bytes, step): on Done, `bytes` were
-    // read; WantRead/WantWrite retry; Closed = clean EOF; Fatal = drop.
-    read  :: (self: *Self, buf: [*]u8, cap: i64) -> (i64, TlsStep);
-    // Write app-data, encrypting. Returns (bytes, step): on Done, `bytes` were
-    // written; WantRead/WantWrite retry; Fatal = drop.
-    write :: (self: *Self, buf: [*]u8, len: i64) -> (i64, TlsStep);
-    // Write the bytes of `parts`, in order, as one write: on Done, `bytes`
-    // of them were written, counted from the start of the first part. A
-    // retry after WantRead or WantWrite passes the same parts.
-    writev :: (self: *Self, parts: []string) -> (i64, TlsStep);
-    // The protocol the handshake agreed on through ALPN, borrowed from the
-    // session; null when it agreed on none.
-    alpn :: (self: *Self) -> ?string;
-    // Best-effort close_notify, then free this session's own resources.
-    close :: (self: *Self);
+// Why a Server or a Client did not set up, or a setter of a Server failed.
+Err :: error {
+    Read;     // a PEM file could not be read
+    Seed;     // the DRBG did not seed from the platform entropy source
+    Cert;     // the certificate chain or trust anchor did not parse
+    Key;      // the private key did not parse
+    Config;   // mbedTLS refused the config defaults, the own-cert binding or the ALPN list, or a server got a second client trust anchor
+    Ticket;   // the key of the session tickets did not set up
+    Name;     // an SNI name is empty
+    Store;    // the platform's trust store holds no certificate, or the target has none
 }
 
-// Server-side TLS provider: mints a per-connection session for each accepted
-// fd. The concrete value holds the shared cert/key/config/DRBG and MUST
-// outlive the Server (Config.tls borrows it) and every session it minted: one
-// an Upgrade took lives until its taker closes it, past Server.close.
-TlsAcceptor :: interface {
-    // Create a TLS session bound to `fd`; null = per-connection setup failure
-    // → the connection is dropped, never served in the clear.
-    accept :: (self: *Self, fd: i32) -> ?TlsConn;
+// mbedTLS hands each its pBio ctx = the *TlsSession (set via set_bio); the
+// thunk reads its fd and issues one raw nonblocking read/write, translating
+// the result into the byte count OR an mbedTLS WANT_* sentinel. EINTR is
+// retried in-thunk (a readiness loop has nothing else to do with it).
+// A record of a gathered write or of a handshake flight goes to `held`, and
+// the records held go out before any other record, and before a read.
+
+private tlsBioSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
+    s : *TlsSession = ctx as *TlsSession;
+    if s.gather {
+        n := s.held.len;
+        s.held.ensureCapacity(n + len as i64);
+        @memcpy(*s.held.items.ptr[n], buf, len as i64);
+        s.held.items.len = n + len as i64;
+        return len as i32;
+    }
+    step := s.sendHeld();
+    if step == http.TlsStep.WantWrite { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
+    if step != http.TlsStep.Done { return -1; }
+    while true {
+        n := socket.sendNoSigpipe(s.fd, buf, len as i64);
+        if n >= 0 { return n as i32; }
+        e := socket.errno();
+        if e == posix.EINTR { continue; }
+        if socket.isWouldblock(e) { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
+        return -1;   // any other errno → fatal transport error (handshake fails)
+    }
+    return -1;
 }
 
-// Client-side TLS provider: mints a session for an already-CONNECTED fd.
-// The caller drives `handshake` to Done, and a verification refusal is a
-// Fatal step. `host` drives SNI + certificate verification. null = setup
-// failure, and the caller closes the fd, never speaking in the clear. The
-// concrete value MUST outlive every connection it minted (ClientOpts.tls
-// borrows it).
-TlsDialer :: interface {
-    connect :: (self: *Self, fd: i32, host: string) -> ?TlsConn;
+private tlsBioRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
+    s : *TlsSession = ctx as *TlsSession;
+    // The flight that the read answers goes out first: a blocking socket
+    // would wait for the answer to records that it holds.
+    step := s.sendHeld();
+    if step == http.TlsStep.WantWrite { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
+    if step != http.TlsStep.Done { return -1; }
+    while true {
+        n := c.read(s.fd, buf, len as i64);
+        if n > 0 { return n as i32; }
+        if n == 0 { return 0; }   // orderly EOF — mbedTLS treats as conn closed
+        e := socket.errno();
+        if e == posix.EINTR { continue; }
+        if socket.isWouldblock(e) { return mbedtls.MBEDTLS_ERR_SSL_WANT_READ; }
+        return -1;
+    }
+    return -1;
+}
+
+// Heap-allocated by Server.accept so its address is stable for set_bio's
+// pBio and for mbedTLS's own pointer into ssl. Owns the SslContext by value
+// + the fd + the allocator that minted it (to free itself in close).
+private TlsSession :: struct {
+    ssl: mbedtls.SslContext;
+    fd:  i32 = -1;
+    a:   Allocator;
+    // The records of a gathered write that the socket has not taken, from
+    // `heldAt` on, and, while the write waits for its retry, the count of
+    // the caller's bytes that they carry.
+    held: List(u8);
+    heldAt: i64 = 0;
+    heldBytes: ?i64 = null;
+    // mbedTLS writes the records of a gathered write.
+    gather: bool = false;
+    // Security framework bindings when Trust.system verifies this session.
+    sec: ?TlsSecApi = null;
+
+    // The bytes of `parts`, at most `TLS_GATHER_MAX`, as one gathered
+    // write: each record goes to `held`, and one send takes the records
+    // (see `write`).
+    gathered :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        some := false;
+        for p in parts { if p.len > 0 { some = true; } }
+        if !some { return 0, http.TlsStep.Done; }
+        self.gather = true;
+        taken : i64 = 0;
+        r : i32 = 0;
+        for p in parts {
+            at : i64 = 0;
+            while at < p.len and taken + at < TLS_GATHER_MAX {
+                n := p.len - at;
+                if n > TLS_GATHER_MAX - taken - at { n = TLS_GATHER_MAX - taken - at; }
+                r = mbedtls.mbedtls_ssl_write(*self.ssl, *p.ptr[at], n as usize);
+                if r <= 0 { break; }
+                at += r;
+            }
+            taken += at;
+            if at < p.len { break; }
+        }
+        self.gather = false;
+        if taken == 0 {
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
+            return 0, http.TlsStep.Fatal;
+        }
+        step := self.sendHeld();
+        if step == http.TlsStep.Done { return taken, http.TlsStep.Done; }
+        if step != http.TlsStep.WantWrite { return 0, step; }
+        self.heldBytes = taken;
+        return 0, http.TlsStep.WantWrite;
+    }
+
+    // Sends the records held. WantWrite where the socket takes no more of
+    // them, Fatal where the send fails.
+    sendHeld :: (self: *TlsSession) -> http.TlsStep {
+        while self.heldAt < self.held.len {
+            n := socket.sendNoSigpipe(self.fd, *self.held.items.ptr[self.heldAt], self.held.len - self.heldAt);
+            if n > 0 {
+                self.heldAt += n;
+                continue;
+            }
+            e := socket.errno();
+            if n < 0 and e == posix.EINTR { continue; }
+            if n < 0 and socket.isWouldblock(e) { return http.TlsStep.WantWrite; }
+            return http.TlsStep.Fatal;
+        }
+        self.heldAt = 0;
+        if self.held.cap > TLS_HELD_KEPT { self.held.deinit(); } else { self.held.clear(); }
+        http.TlsStep.Done
+    }
+}
+
+// The most bytes of the caller that one gathered write takes.
+private TLS_GATHER_MAX :: 65536;
+
+// A session keeps the buffer of `held` between writes up to this size, to
+// which the records of `TLS_GATHER_MAX` bytes grow it.
+private TLS_HELD_KEPT :: 131072;
+
+impl http.TlsConn for TlsSession {
+    // The records of one flight go to `held`, and one send takes them. Where
+    // the socket takes less, the call gives WantWrite, and its retry sends
+    // the records left before the handshake goes on.
+    handshake :: (self: *TlsSession) -> http.TlsStep {
+        before := self.sendHeld();
+        if before != http.TlsStep.Done { return before; }
+        self.gather = true;
+        r := mbedtls.mbedtls_ssl_handshake(*self.ssl);
+        self.gather = false;
+        sent := self.sendHeld();
+        if sent != http.TlsStep.Done { return sent; }
+        if r == 0 {
+            self.held.deinit();
+            return http.TlsStep.Done;
+        }
+        if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return http.TlsStep.WantRead; }
+        if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return http.TlsStep.WantWrite; }
+        return http.TlsStep.Fatal;
+    }
+
+    read :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+        while true {
+            r := mbedtls.mbedtls_ssl_read(*self.ssl, buf, cap as usize);
+            if r > 0 { return r, http.TlsStep.Done; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0, http.TlsStep.WantWrite; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY { return 0, http.TlsStep.Closed; }
+            // Session tickets are nonfatal control records; keep reading app data.
+            if r == mbedtls.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET { continue; }
+            if r == 0 { return 0, http.TlsStep.Closed; }
+            return 0, http.TlsStep.Fatal;
+        }
+        return 0, http.TlsStep.Fatal;
+    }
+
+    // Bytes past what one record carries go in one gathered write of at
+    // most `TLS_GATHER_MAX` bytes: each record of them goes to `held`, and
+    // one send takes the records. Where the socket takes less, the call
+    // gives WantWrite, and its retry, with the same bytes, sends the
+    // records left before it gives their count.
+    // One record carries less than 16384 bytes under TLS 1.3, and under a
+    // max_fragment_length that the two ends agree on.
+    write :: (self: *TlsSession, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+        if n := self.heldBytes {
+            step := self.sendHeld();
+            if step != http.TlsStep.Done { return 0, step; }
+            self.heldBytes = null;
+            return n, http.TlsStep.Done;
+        }
+        if len <= mbedtls.mbedtls_ssl_get_max_out_record_payload(*self.ssl) as i64 {
+            r := mbedtls.mbedtls_ssl_write(*self.ssl, buf, len as usize);
+            if r > 0 { return r, http.TlsStep.Done; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0, http.TlsStep.WantWrite; }
+            return 0, http.TlsStep.Fatal;
+        }
+        part : [1]string = .[ string{ ptr = buf, len = len } ];
+        return self.gathered(part[..]);
+    }
+
+    // Each part goes in records of its own, gathered as in a `write` past
+    // one record.
+    writev :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        if n := self.heldBytes {
+            step := self.sendHeld();
+            if step != http.TlsStep.Done { return 0, step; }
+            self.heldBytes = null;
+            return n, http.TlsStep.Done;
+        }
+        return self.gathered(parts);
+    }
+
+    // The agreed ALPN protocol, borrowed from mbedTLS's session state.
+    alpn :: (self: *TlsSession) -> ?string {
+        p := mbedtls.mbedtls_ssl_get_alpn_protocol(*self.ssl);
+        if p == null { return null; }
+        n : i64 = 0;
+        while p[n] != 0 { n += 1; }
+        p[0..n]
+    }
+
+    close :: (self: *TlsSession) {
+        // Best-effort close_notify (ignore WANT_*/error — the fd is going away),
+        // free the mbedTLS session, then free our own heap storage.
+        _ := mbedtls.mbedtls_ssl_close_notify(*self.ssl);
+        mbedtls.mbedtls_ssl_free(*self.ssl);
+        self.held.deinit();
+        a := self.a;
+        mem.free(a, self);
+    }
+}
+
+// A Server holds the parsed cert chain, private key, RNG, and the SslConfig
+// all sessions share. It MUST outlive the http.Server (Config.tls borrows it)
+// and every session it minted: one an Upgrade took lives until its taker
+// closes it. A server exists only set up, so it never serves in the clear.
+// Several threads may accept through one Server once `fromPem` and every
+// setter (addSniCert*, requireClientCert*) have returned, when the allocator
+// of `fromPem` is thread-safe (`mem.kAllocator`): accept and close allocate
+// and free each session through it. Each session is used by one thread at a
+// time.
+// mbedTLS locks a DRBG for each output and an RSA key for the whole of each
+// private-key operation, so each thread that drives handshakes has a DRBG and
+// a copy of each RSA key of its own (TlsWorker), and the handshakes of these
+// threads take no lock of one another.
+
+// one SNI table entry — an extra identity served when the client's
+// serverName matches. Heap-created via the Server's allocator (stable
+// address: the handshake callback dereferences it); freed by deinit.
+private SniEntry :: struct {
+    name: [*]u8 = null;   // lowercased at add; DNS names match case-insensitively
+    nameLen: i64 = 0;
+    cert: mbedtls.X509Crt;
+    pkey: mbedtls.PkContext;
+    // The index of the key copies of this entry in TlsWorker.keys.
+    index: i64 = 0;
+}
+
+// The most threads that have a TlsWorker of their own: the handshakes of
+// the threads past them use the shared state.
+private TLS_WORKERS :: 256;
+
+// The TLS state of one thread, the owner. A fiber that moves to another
+// thread in a handshake signs with the key copy of the thread it began on,
+// under the lock of that copy.
+private TlsWorker :: struct {
+    owner: usize;
+    drbg: mbedtls.CtrDrbg;
+    entropy: mbedtls.Entropy;
+    // A copy of each RSA key of the server: the key of `setup` at 0, that of
+    // each SNI entry at its index; null until a handshake of the owner
+    // signs with it.
+    keys: List(?*mbedtls.PkContext);
+
+    // The copy of the RSA key `key` at `index`, made at its first use.
+    // null when mbedTLS cannot copy it.
+    keyAt :: (self: *TlsWorker, index: i64, key: *mbedtls.PkContext, a: Allocator) -> ?*mbedtls.PkContext {
+        while self.keys.len <= index { self.keys.append(null); }
+        if k := self.keys.items[index] { return k; }
+        k := mem.create(a, mbedtls.PkContext);
+        mbedtls.mbedtls_pk_init(k);
+        if mbedtls.sx_mbedtls_pk_rsa_copy(k, key) != 0 {
+            mbedtls.mbedtls_pk_free(k);
+            mem.free(a, k);
+            return null;
+        }
+        self.keys.items[index] = k;
+        return k;
+    }
+
+    free :: (self: *TlsWorker, a: Allocator) {
+        for held in self.keys.items {
+            if k := held {
+                mbedtls.mbedtls_pk_free(k);
+                mem.free(a, k);
+            }
+        }
+        self.keys.deinit();
+        mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
+        mbedtls.mbedtls_entropy_free(*self.entropy);
+        mem.free(a, self);
+    }
+}
+
+// The output of the DRBG of the calling thread, else of the shared DRBG of
+// the Server at `ctx`: the RNG of the server config and of its tickets.
+private tlsServerRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 @abi(.c) {
+    ts : *Server = ctx as *Server;
+    if w := ts.worker() { return mbedtls.mbedtls_ctr_drbg_random(*w.drbg, out, len); }
+    mbedtls.mbedtls_ctr_drbg_random(*ts.drbg, out, len)
+}
+
+// What a Server sets up beyond its certificate and key.
+ServerOptions :: struct {
+    // The protocols that ALPN offers, in preference order (e.g.
+    // .["h2", "http/1.1"]). A client that sends an ALPN extension with no
+    // overlap is refused at the handshake (no_application_protocol); a client
+    // that sends none still connects, with no protocol agreed.
+    alpn: []string = .[];
+}
+
+Server :: struct {
+    conf:    mbedtls.SslConfig;
+    cert:    mbedtls.X509Crt;
+    pkey:    mbedtls.PkContext;
+    drbg:    mbedtls.CtrDrbg;
+    entropy: mbedtls.Entropy;
+    // The allocator of `fromPem`, which the server and each session it mints
+    // use.
+    a:       Allocator = ---;
+    // The NULL-terminated list of the ALPN protocols that mbedTLS keeps a
+    // pointer to: `alpnN` names and their copies.
+    alpnVec: [*][*]u8 = null;
+    alpnN:   i64 = 0;
+    sni:     List(*SniEntry);
+    ca:    mbedtls.X509Crt;   // client-cert trust anchor (mTLS)
+    caSet: bool = false;      // a trust anchor was parsed into `ca`
+    // The key that seals the session tickets the server gives.
+    ticket: mbedtls.SslTicket;
+    // The suites of `conf`, ended by 0: TLS_AES_128_GCM_SHA256 first, then
+    // mbedTLS's own order.
+    suites: [*]i32 = null;
+    // The TlsWorker of each thread, made at its first handshake
+    // (tlsCertSelect, tlsServerRng), at the first free slot from the hash of
+    // its id.
+    workers: [TLS_WORKERS]?*TlsWorker = ---;
+
+    // A server of the PEM certificate chain `certPem` and the private key
+    // `keyPem`, from `context.allocator`, which must outlive the server and
+    // each session it mints. The server keeps no copy of the PEM bytes.
+    fromPem :: (certPem: []u8, keyPem: []u8, opts: ServerOptions = .{}) -> (*Server, !Err) {
+        a := context.allocator;
+        s := mem.create(a, Server);
+        s.setup(certPem, keyPem, opts, a) catch |e| {
+            mem.free(a, s);
+            raise e;
+        };
+        return s;
+    }
+
+    // `fromPem` of the PEM files at `certPath` and `keyPath`.
+    fromFiles :: (certPath: string, keyPath: string, opts: ServerOptions = .{}) -> (*Server, !Err) {
+        cert := fs.readFile(certPath) catch { raise .Read; };
+        defer mem.free(context.allocator, cert);
+        key := fs.readFile(keyPath) catch { raise .Read; };
+        defer mem.free(context.allocator, key);
+        return Server.fromPem(.{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len }, opts);
+    }
+
+    // Writes every field in place, as the config points into the server. A
+    // failed step raises with every part that it built freed.
+    setup :: (self: *Server, certPem: []u8, keyPem: []u8, opts: ServerOptions, a: Allocator) -> !Err {
+        self.* = .{ a = a, sni = .{ allocator = a } };
+        for i in 0..TLS_WORKERS { self.workers[i] = null; }
+        mbedtls.mbedtls_ssl_config_init(*self.conf);
+        mbedtls.mbedtls_x509_crt_init(*self.cert);
+        mbedtls.mbedtls_pk_init(*self.pkey);
+        mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
+        mbedtls.mbedtls_entropy_init(*self.entropy);
+        mbedtls.mbedtls_x509_crt_init(*self.ca);   // parsed by requireClientCert; freed by release either way
+        mbedtls.mbedtls_ssl_ticket_init(*self.ticket);
+        done := false;
+        defer if !done self.release();
+
+        if mbedtls.mbedtls_ctr_drbg_seed(*self.drbg, mbedtls.mbedtls_entropy_func, *self.entropy, null, 0) != 0 {
+            raise .Seed;
+        }
+
+        // PEM: buflen must include the trailing NUL.
+        cbuf, cn := nulDup(a, certPem);
+        rc := mbedtls.mbedtls_x509_crt_parse(*self.cert, cbuf, cn);
+        a.deallocBytes(cbuf);
+        if rc != 0 { raise .Cert; }
+
+        // The DRBG seeds any PEM-decryption RNG.
+        kbuf, kn := nulDup(a, keyPem);
+        rk := mbedtls.mbedtls_pk_parse_key(*self.pkey, kbuf, kn, null, 0, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
+        a.deallocBytes(kbuf);
+        if rk != 0 { raise .Key; }
+
+        if mbedtls.mbedtls_ssl_config_defaults(*self.conf, mbedtls.MBEDTLS_SSL_IS_SERVER, mbedtls.MBEDTLS_SSL_TRANSPORT_STREAM, mbedtls.MBEDTLS_SSL_PRESET_DEFAULT) != 0 {
+            raise .Config;
+        }
+        mbedtls.mbedtls_ssl_conf_rng(*self.conf, tlsServerRng, self);
+        if mbedtls.mbedtls_ssl_conf_own_cert(*self.conf, *self.cert, *self.pkey) != 0 {
+            raise .Config;
+        }
+        mbedtls.sx_mbedtls_ssl_conf_set_user_data_p(*self.conf, self);
+        mbedtls.sx_mbedtls_ssl_conf_cert_cb(*self.conf, tlsCertSelect);
+
+        // TLS_AES_128_GCM_SHA256 takes 10 AES rounds where AES-256 takes 14.
+        all := mbedtls.mbedtls_ssl_list_ciphersuites();
+        n : i64 = 0;
+        while all[n] != 0 { n += 1; }
+        self.suites = mem.alloc(a, i32, n + 2).ptr;
+        self.suites[0] = mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256;
+        m : i64 = 1;
+        for i in 0..n {
+            if all[i] != mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256 {
+                self.suites[m] = all[i];
+                m += 1;
+            }
+        }
+        self.suites[m] = 0;
+        mbedtls.mbedtls_ssl_conf_ciphersuites(*self.conf, self.suites);
+
+        if mbedtls.mbedtls_ssl_ticket_setup(*self.ticket, tlsServerRng, self, mbedtls.MBEDTLS_CIPHER_AES_256_GCM, TLS_TICKET_LIFETIME) != 0 {
+            raise .Ticket;
+        }
+        mbedtls.mbedtls_ssl_conf_session_tickets_cb(*self.conf, mbedtls.mbedtls_ssl_ticket_write, mbedtls.mbedtls_ssl_ticket_parse, *self.ticket);
+
+        if opts.alpn.len > 0 {
+            self.alpnVec = mem.alloc(a, [*]u8, opts.alpn.len + 1).ptr;
+            for proto, i in opts.alpn, 0.. {
+                p, _ := nulDup(a, proto);
+                self.alpnVec[i] = p;
+            }
+            self.alpnVec[opts.alpn.len] = null;
+            self.alpnN = opts.alpn.len;
+            if mbedtls.mbedtls_ssl_conf_alpn_protocols(*self.conf, self.alpnVec) != 0 { raise .Config; }
+        }
+        done = true;
+    }
+
+    // (Minimum TLS version: the config default floors at TLS 1.2 and prefers
+    // 1.3, and there is no explicit pin — mbedTLS's
+    // `mbedtls_ssl_conf_min_tls_version` is a `static inline` over an opaque
+    // field, so it exposes no linkable symbol to bind.)
+
+    // ── SNI multi-cert ─────────────────────────────────────────
+    // Serve an extra cert/key when the client's SNI names `name` (exact,
+    // ASCII-case-insensitive). No match → the cert of `fromPem` stands.
+    // Entries live until deinit. Call before serving.
+    addSniCert :: (self: *Server, name: string, certPem: []u8, keyPem: []u8) -> !Err {
+        if name.len == 0 { raise .Name; }
+        e := mem.create(self.a, SniEntry);
+        mbedtls.mbedtls_x509_crt_init(*e.cert);
+        mbedtls.mbedtls_pk_init(*e.pkey);
+        e.name = null;
+        e.nameLen = 0;
+        e.index = self.sni.len + 1;
+
+        cbuf, cn := nulDup(self.a, certPem);
+        rc := mbedtls.mbedtls_x509_crt_parse(*e.cert, cbuf, cn);
+        self.a.deallocBytes(cbuf);
+        if rc != 0 {
+            freeSni(self.a, e);
+            raise .Cert;
+        }
+        kbuf, kn := nulDup(self.a, keyPem);
+        rk := mbedtls.mbedtls_pk_parse_key(*e.pkey, kbuf, kn, null, 0, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
+        self.a.deallocBytes(kbuf);
+        if rk != 0 {
+            freeSni(self.a, e);
+            raise .Key;
+        }
+
+        // Store the name lowercased — the lookup lowercases the wire bytes.
+        nm : [*]u8 = mem.alloc(self.a, u8, name.len).ptr;
+        for i in 0..name.len {
+            ch := name[i];
+            if ch >= 'A' and ch <= 'Z' { ch = ch + ' '; }
+            nm[i] = ch;
+        }
+        e.name = nm;
+        e.nameLen = name.len;
+        self.sni.append(e);
+    }
+
+    // `addSniCert` of the PEM files at `certPath` and `keyPath`.
+    addSniCertFiles :: (self: *Server, name: string, certPath: string, keyPath: string) -> !Err {
+        cert := fs.readFile(certPath) catch { raise .Read; };
+        defer mem.free(context.allocator, cert);
+        key := fs.readFile(keyPath) catch { raise .Read; };
+        defer mem.free(context.allocator, key);
+        try self.addSniCert(name, .{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len });
+    }
+
+    // ── client-cert auth (mTLS) ────────────────────────────────
+    // Require every client to present a certificate that verifies against
+    // `caPem` (a CA chain, or the client cert itself when self-signed —
+    // mbedTLS trusts an exact match in the CA list). A client that presents
+    // none, or an untrusted one, fails the handshake and is dropped by the
+    // server (never served). One-shot: a second call raises Config. Call
+    // before serving.
+    requireClientCert :: (self: *Server, caPem: []u8) -> !Err {
+        if self.caSet { raise .Config; }
+        buf, n := nulDup(self.a, caPem);
+        rc := mbedtls.mbedtls_x509_crt_parse(*self.ca, buf, n);
+        self.a.deallocBytes(buf);
+        if rc != 0 {
+            // x509_crt_parse APPENDS and can partially succeed (positive rc
+            // = some certs parsed). Reset the chain so a retried call can't
+            // silently trust anchors from a call that raised.
+            mbedtls.mbedtls_x509_crt_free(*self.ca);
+            mbedtls.mbedtls_x509_crt_init(*self.ca);
+            raise .Cert;
+        }
+        mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
+        mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
+        self.caSet = true;
+    }
+
+    // `requireClientCert` of the PEM file at `caPath`.
+    requireClientCertFiles :: (self: *Server, caPath: string) -> !Err {
+        data := fs.readFile(caPath) catch { raise .Read; };
+        defer mem.free(context.allocator, data);
+        try self.requireClientCert(.{ ptr = data.ptr, len = data.len });
+    }
+
+    // Frees the server. Call after the http.Server is torn down and every
+    // session it minted is closed (no session may still reference `conf`).
+    deinit :: (self: *Server) {
+        a := self.a;
+        self.release();
+        mem.free(a, self);
+    }
+
+    // Frees every part of the server but the server itself.
+    release :: (self: *Server) {
+        mbedtls.mbedtls_ssl_config_free(*self.conf);
+        mbedtls.mbedtls_x509_crt_free(*self.cert);
+        mbedtls.mbedtls_pk_free(*self.pkey);
+        for i in 0..TLS_WORKERS {
+            if w := self.workers[i] {
+                w.free(self.a);
+                self.workers[i] = null;
+            }
+        }
+        mbedtls.mbedtls_ssl_ticket_free(*self.ticket);
+        if self.suites != null {
+            self.a.deallocBytes(self.suites);
+            self.suites = null;
+        }
+        mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
+        mbedtls.mbedtls_entropy_free(*self.entropy);
+        if self.alpnVec != null {
+            freeAlpn(self.a, self.alpnVec, self.alpnN);
+            self.alpnVec = null;
+            self.alpnN = 0;
+        }
+        for e in self.sni.items { freeSni(self.a, e); }
+        self.sni.deinit();
+        mbedtls.mbedtls_x509_crt_free(*self.ca);
+        self.caSet = false;
+    }
+
+    // The SNI entry whose name is the `n` bytes at `name`, ASCII
+    // case-insensitive; null when none is.
+    sniFind :: (self: *Server, name: [*]u8, n: i64) -> ?*SniEntry {
+        for e in self.sni.items {
+            if e.nameLen != n { continue; }
+            m : i64 = 0;
+            while m < n {
+                ch := name[m];
+                if ch >= 'A' and ch <= 'Z' { ch = ch + ' '; }
+                if ch != e.name[m] { break; }
+                m += 1;
+            }
+            if m == n { return e; }
+        }
+        return null;
+    }
+
+    // The TlsWorker of the calling thread, made at its first call. null
+    // when every slot holds the TlsWorker of another thread, or the DRBG of
+    // a new one does not seed: the thread then uses the shared state. A
+    // thread that takes the id of a thread that ended takes its TlsWorker.
+    worker :: (self: *Server) -> ?*TlsWorker {
+        me := c.pthread_self();
+        at := ((me as u64 * TLS_GOLDEN) >> 56) as i64;
+        made : ?*TlsWorker = null;
+        for probe in 0..TLS_WORKERS {
+            slot := *self.workers[(at + probe) % TLS_WORKERS];
+            held := @atomicLoad(?*TlsWorker, slot, .acquire);
+            if held == null {
+                if made == null { made = self.newWorker(me) ?? { return null; }; }
+                won := @atomicCmpxchg(?*TlsWorker, slot, null, made, .acqRel, .acquire);
+                if won == null { return made; }
+                held = won;
+            }
+            if w := held {
+                if w.owner == me {
+                    if m := made { m.free(self.a); }
+                    return w;
+                }
+            }
+        }
+        if m := made { m.free(self.a); }
+        null
+    }
+
+    // A TlsWorker of the thread `owner`, with a seeded DRBG; null when the
+    // DRBG does not seed.
+    newWorker :: (self: *Server, owner: usize) -> ?*TlsWorker {
+        w := mem.create(self.a, TlsWorker);
+        w.owner = owner;
+        w.keys = .{ allocator = self.a };
+        mbedtls.mbedtls_ctr_drbg_init(*w.drbg);
+        mbedtls.mbedtls_entropy_init(*w.entropy);
+        if mbedtls.mbedtls_ctr_drbg_seed(*w.drbg, mbedtls.mbedtls_entropy_func, *w.entropy, null, 0) != 0 {
+            w.free(self.a);
+            return null;
+        }
+        w
+    }
+}
+
+// The multiplier of the Fibonacci hash of a thread id.
+private TLS_GOLDEN : u64 : 0x9E3779B97F4A7C15;
+
+// The lifetime of a session ticket, and of each key that seals tickets, in
+// seconds.
+private TLS_TICKET_LIFETIME :u32: 86400;
+
+// Frees the SNI entry `e`, which addSniCert made.
+private freeSni :: (a: Allocator, e: *SniEntry) {
+    mbedtls.mbedtls_x509_crt_free(*e.cert);
+    mbedtls.mbedtls_pk_free(*e.pkey);
+    if e.name != null { a.deallocBytes(e.name); }
+    mem.free(a, e);
+}
+
+// Free an ALPN pointer array + its owned strings (n live entries + the NULL
+// terminator slot).
+private freeAlpn :: (a: Allocator, vec: [*][*]u8, n: i64) {
+    i : i64 = 0;
+    while i < n {
+        a.deallocBytes(vec[i]);
+        i += 1;
+    }
+    a.deallocBytes(vec);
+}
+
+// The certificate callback of each ClientHello that a server handshake reads:
+// the second ClientHello after a TLS 1.3 HelloRetryRequest and a renegotiation
+// run it again. It presents the SNI entry that the client's server_name names,
+// else the identity of `setup`: a name that no entry has is not refused, as
+// clients connect by IP or by other names.
+// For an RSA key, a handshake signs with the copy of the key of the
+// TlsWorker of its thread, so the handshakes of the threads sign at the same
+// time.
+private tlsCertSelect :: (ssl: *mbedtls.SslContext) -> i32 @abi(.c) {
+    ts : *Server = mbedtls.sx_mbedtls_ssl_get_conf_user_data_p(ssl) as *Server;
+    // mbedTLS adds each cert of the handshake to those of an earlier
+    // ClientHello, and presents the first that the client takes.
+    _ := mbedtls.mbedtls_ssl_set_hs_own_cert(ssl, null, null);
+    cert := *ts.cert;
+    key := *ts.pkey;
+    index : i64 = 0;
+    named := false;
+    n : usize = 0;
+    if name := mbedtls.mbedtls_ssl_get_hs_sni(ssl, *n) {
+        if e := ts.sniFind(name, n as i64) {
+            cert = *e.cert;
+            key = *e.pkey;
+            index = e.index;
+            named = true;
+        }
+    }
+    copied := false;
+    if mbedtls.mbedtls_pk_get_type(key) == mbedtls.MBEDTLS_PK_RSA {
+        if w := ts.worker() {
+            key = w.keyAt(index, key, ts.a) ?? { return -1; };
+            copied = true;
+        }
+    }
+    if !copied and !named {
+        // A handshake with no cert of its own presents that of the config.
+        return 0;
+    }
+    if mbedtls.mbedtls_ssl_set_hs_own_cert(ssl, cert, key) != 0 { return -1; }
+    return 0;
+}
+
+// Copy `src` into a fresh allocator-owned buffer with a trailing NUL, returning
+// (ptr, len_including_nul). mbedTLS's PEM parsers (x509_crt_parse / pk_parse_key)
+// REQUIRE the terminating NUL to be counted in buflen — a slice read from a file
+// won't have it, so we always re-buffer.
+private nulDup :: (a: Allocator, src: []u8) -> ([*]u8, usize) {
+    n := src.len;
+    p : [*]u8 = mem.alloc(a, u8, n + 1).ptr;
+    if n > 0 { @memcpy(p, src.ptr, n); }
+    p[n] = 0;
+    return p, (n + 1) as usize;
+}
+
+impl http.TlsAcceptor for Server {
+    // Mint a per-connection TLS session bound to `fd`. null = a per-session
+    // ssl_setup failure → the caller drops the connection.
+    accept :: (self: *Server, fd: i32) -> ?http.TlsConn {
+        s := mem.create(self.a, TlsSession);
+        mbedtls.mbedtls_ssl_init(*s.ssl);
+        if mbedtls.mbedtls_ssl_setup(*s.ssl, *self.conf) != 0 {
+            mbedtls.mbedtls_ssl_free(*s.ssl);
+            mem.free(self.a, s);
+            return null;
+        }
+        s.fd = fd;
+        s.a  = self.a;
+        s.held = .{ allocator = self.a };
+        s.heldAt = 0;
+        s.heldBytes = null;
+        s.gather = false;
+        s.sec = null;
+        mbedtls.sx_mbedtls_ssl_set_user_data_p(*s.ssl, s);
+        mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
+        return s;
+    }
+}
+
+private kCFStringEncodingUTF8 :u32: 0x08000100;
+
+private TlsSecApi :: struct {
+    arrayCallBacks: *CFArrayCallBacks;
+    cfRelease: (*void) -> void @abi(.c);
+    cfDataCreate: (?*void, [*]u8, i64) -> *void @abi(.c);
+    cfStringCreateWithBytes: (?*void, [*]u8, i64, u32, u8) -> ?*void @abi(.c);
+    cfArrayCreateMutable: (?*void, i64, *CFArrayCallBacks) -> *void @abi(.c);
+    cfArrayAppendValue: (*void, *void) -> void @abi(.c);
+    secCertificateCreateWithData: (?*void, *void) -> ?*void @abi(.c);
+    secPolicyCreateSSL: (u8, ?*void) -> *void @abi(.c);
+    secTrustCreateWithCertificates: (*void, *void, *?*void) -> i32 @abi(.c);
+    secTrustEvaluateWithError: (*void, ?*?*void) -> u8 @abi(.c);
+}
+
+inline if @host.os == .ios {
+    private CFRelease :: (cf: *void) @extern();
+    private CFDataCreate :: (allocator: ?*void, bytes: [*]u8, count: i64) -> *void @extern();
+    private CFStringCreateWithBytes :: (allocator: ?*void, bytes: [*]u8, count: i64, encoding: u32, isExternalRepresentation: u8) -> ?*void @extern();
+    private CFArrayCreateMutable :: (allocator: ?*void, capacity: i64, callBacks: *CFArrayCallBacks) -> *void @extern();
+    private CFArrayAppendValue :: (array: *void, value: *void) @extern();
+    private SecCertificateCreateWithData :: (allocator: ?*void, der: *void) -> ?*void @extern();
+    private SecPolicyCreateSSL :: (server: u8, hostname: ?*void) -> *void @extern();
+    private SecTrustCreateWithCertificates :: (certificates: *void, policies: *void, trust: *?*void) -> i32 @extern();
+    private SecTrustEvaluateWithError :: (trust: *void, failure: ?*?*void) -> u8 @extern();
+
+    private tlsSecLoad :: () -> ?TlsSecApi {
+        TlsSecApi{
+            arrayCallBacks                 = *kCFTypeArrayCallBacks,
+            cfRelease                      = CFRelease,
+            cfDataCreate                   = CFDataCreate,
+            cfStringCreateWithBytes        = CFStringCreateWithBytes,
+            cfArrayCreateMutable           = CFArrayCreateMutable,
+            cfArrayAppendValue             = CFArrayAppendValue,
+            secCertificateCreateWithData   = SecCertificateCreateWithData,
+            secPolicyCreateSSL             = SecPolicyCreateSSL,
+            secTrustCreateWithCertificates = SecTrustCreateWithCertificates,
+            secTrustEvaluateWithError      = SecTrustEvaluateWithError,
+        }
+    }
+}
+
+inline if @host.os == .macos {
+    // Searches the process global scope first so interposed symbols win, then
+    // the framework handle directly.
+    private tlsSecSym :: (program: ?*void, framework: *void, name: [*:0]u8) -> ?*void {
+        if p := program {
+            if s := c.dlsym(p, name) { return s; }
+        }
+        c.dlsym(framework, name)
+    }
+
+    // Loads CoreFoundation and Security from the dyld shared cache so macOS
+    // builds link without framework search paths or a macOS SDK.
+    private tlsSecLoad :: () -> ?TlsSecApi {
+        cf := c.dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", c.RTLD_NOW) ?? { return null; };
+        sec := c.dlopen("/System/Library/Frameworks/Security.framework/Security", c.RTLD_NOW) ?? { return null; };
+        program := c.dlopen(null, c.RTLD_NOW);
+        TlsSecApi{
+            arrayCallBacks                 = (tlsSecSym(program, cf,  "kCFTypeArrayCallBacks") ?? { return null; }) as *CFArrayCallBacks,
+            cfRelease                      = (tlsSecSym(program, cf,  "CFRelease") ?? { return null; }) as (*void) -> void @abi(.c),
+            cfDataCreate                   = (tlsSecSym(program, cf,  "CFDataCreate") ?? { return null; }) as (?*void, [*]u8, i64) -> *void @abi(.c),
+            cfStringCreateWithBytes        = (tlsSecSym(program, cf,  "CFStringCreateWithBytes") ?? { return null; }) as (?*void, [*]u8, i64, u32, u8) -> ?*void @abi(.c),
+            cfArrayCreateMutable           = (tlsSecSym(program, cf,  "CFArrayCreateMutable") ?? { return null; }) as (?*void, i64, *CFArrayCallBacks) -> *void @abi(.c),
+            cfArrayAppendValue             = (tlsSecSym(program, cf,  "CFArrayAppendValue") ?? { return null; }) as (*void, *void) -> void @abi(.c),
+            secCertificateCreateWithData   = (tlsSecSym(program, sec, "SecCertificateCreateWithData") ?? { return null; }) as (?*void, *void) -> ?*void @abi(.c),
+            secPolicyCreateSSL             = (tlsSecSym(program, sec, "SecPolicyCreateSSL") ?? { return null; }) as (u8, ?*void) -> *void @abi(.c),
+            secTrustCreateWithCertificates = (tlsSecSym(program, sec, "SecTrustCreateWithCertificates") ?? { return null; }) as (*void, *void, *?*void) -> i32 @abi(.c),
+            secTrustEvaluateWithError      = (tlsSecSym(program, sec, "SecTrustEvaluateWithError") ?? { return null; }) as (*void, ?*?*void) -> u8 @abi(.c),
+        }
+    }
+}
+
+// Whether the Security framework trusts the chain `leaf` heads, the
+// certificates the server sent, as an SSL server named as `ssl`'s hostname.
+// The evaluation may fetch a missing intermediate or a revocation answer over
+// the network.
+private tlsSecTrusts :: (api: *TlsSecApi, ssl: *mbedtls.SslContext, leaf: *mbedtls.X509Crt) -> bool {
+    host := mbedtls.sx_mbedtls_ssl_hostname(ssl) ?? { return false; };
+    hostLen := 0;
+    while host[hostLen] != 0 { hostLen += 1; }
+    name := api.cfStringCreateWithBytes(null, host, hostLen, kCFStringEncodingUTF8, 0) ?? { return false; };
+    defer api.cfRelease(name);
+    policy := api.secPolicyCreateSSL(1, name);
+    defer api.cfRelease(policy);
+    chain := api.cfArrayCreateMutable(null, 0, api.arrayCallBacks);
+    defer api.cfRelease(chain);
+    at : ?*mbedtls.X509Crt = leaf;
+    while crt := at {
+        len : usize = 0;
+        der := mbedtls.sx_mbedtls_x509_crt_der(crt, *len);
+        data := api.cfDataCreate(null, der, len as i64);
+        cert := api.secCertificateCreateWithData(null, data);
+        api.cfRelease(data);
+        if held := cert {
+            api.cfArrayAppendValue(chain, held);
+            api.cfRelease(held);
+        } else { return false; }
+        at = mbedtls.sx_mbedtls_x509_crt_next(crt);
+    }
+    made : ?*void = null;
+    if api.secTrustCreateWithCertificates(chain, policy, *made) != 0 { return false; }
+    trust := made ?? { return false; };
+    defer api.cfRelease(trust);
+    api.secTrustEvaluateWithError(trust, null) != 0
+}
+
+// The session's verify callback under Trust.system on iOS and macOS, where
+// the config holds no authority and mbedTLS so flags every chain. The Security
+// framework's answer for the whole chain replaces the flags of the server's
+// own certificate, at depth 0; the flags of the certificates above it are
+// dropped.
+private tlsSecVerify :: (ctx: *void, crt: *mbedtls.X509Crt, depth: i32, flags: *u32) -> i32 @abi(.c) {
+    flags.* = 0;
+    if depth == 0 {
+        s := ctx as *TlsSession;
+        api := s.sec?!;
+        if !tlsSecTrusts(*api, *s.ssl, crt) {
+            flags.* = mbedtls.MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+        }
+    }
+    return 0;
+}
+
+// Where a Linux distribution keeps its CA bundle: Debian, Fedora, openSUSE,
+// OpenELEC, RHEL 7, Alpine.
+private TLS_LINUX_BUNDLES :: .[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+// Android's system store, a directory holding one PEM file for each authority:
+// the Conscrypt module's where the system updates it apart from the OS
+// (Android 14), else the OS image's.
+private TLS_ANDROID_STORES :: .[
+    "/apex/com.android.conscrypt/cacerts",
+    "/system/etc/security/cacerts",
+];
+
+// Adds the PEM certificates of the file at `path` to `ca`; false when it
+// added none.
+private tlsTrustFile :: (ca: *mbedtls.X509Crt, path: string) -> bool {
+    pem := fs.readFile(path) catch { return false; };
+    defer mem.free(context.allocator, pem);
+    buf, n := nulDup(context.allocator, .{ ptr = pem.ptr, len = pem.len });
+    defer context.allocator.deallocBytes(buf);
+    mbedtls.mbedtls_x509_crt_parse(ca, buf, n) >= 0
+}
+
+// Adds the certificates of every file of the directory at `path` to `ca`;
+// false when it added none.
+private tlsTrustDir :: (ca: *mbedtls.X509Crt, path: string) -> bool {
+    names := fs.listDir(path) catch { return false; };
+    defer mem.free(context.allocator, names);
+    added := false;
+    for name in names {
+        file := pathJoin(path, name);
+        if tlsTrustFile(ca, file) { added = true; }
+        mem.free(context.allocator, file);
+        mem.free(context.allocator, name);
+    }
+    added
+}
+
+// Fills `ca` with the authorities of the platform's store; false when the
+// store holds none, or the target has no store read here.
+private tlsTrustStore :: (ca: *mbedtls.X509Crt) -> bool {
+    inline match @host.os {
+        case .linux:
+            for path in TLS_LINUX_BUNDLES { if tlsTrustFile(ca, path) { return true; } }
+        case .android:
+            for path in TLS_ANDROID_STORES { if tlsTrustDir(ca, path) { return true; } }
+        else: {}
+    }
+    false
+}
+
+// What a Client checks a server certificate against.
+Trust :: enum {
+    // REQUIRED verification against the authorities the platform trusts + the
+    // connect-time hostname. On iOS and macOS the Security framework judges
+    // the chain each server sends; on Linux the distribution's CA bundle is
+    // the trust anchor, on Android the system store's certificates. `init`
+    // raises `Store` where the store holds no certificate, and on any other
+    // target.
+    system;
+    // REQUIRED verification against this PEM trust anchor + the connect-time
+    // hostname (a self-signed server cert can BE the anchor — mbedTLS trusts
+    // an exact match in the CA list).
+    ca: []u8;
+    // `ca` of the PEM file at this path.
+    caFile: string;
+    // VERIFY_NONE: accepts ANY certificate. The name is the warning; for
+    // tests and localhost tooling only.
+    insecure;
+}
+
+// What a Client sets up beyond its trust.
+ClientOptions :: struct {
+    // The protocols that ALPN offers on each connection, in preference order.
+    alpn: []string = .[];
+}
+
+// The shared client TLS state: trust anchor + RNG + SslConfig. MUST outlive
+// every connection it minted (ClientOpts.tls borrows it).
+// Several threads may connect through one client once `init` has returned,
+// when the allocator of `init` is thread-safe (`mem.kAllocator`): connect and
+// close allocate and free each session through it. Each connection is used
+// by one thread at a time.
+Client :: struct {
+    conf:    mbedtls.SslConfig;
+    ca:      mbedtls.X509Crt;
+    drbg:    mbedtls.CtrDrbg;
+    entropy: mbedtls.Entropy;
+    a:       Allocator = ---;
+    // The Security framework bindings when it judges each connection's chain.
+    sec: ?TlsSecApi = null;
+    // The NULL-terminated list of the protocols ALPN offers, which mbedTLS
+    // keeps a pointer to: `alpnN` names and their copies, from `a`.
+    alpnVec: [*][*]u8 = null;
+    alpnN:   i64 = 0;
+
+    // A client that checks each server against `trust`, from
+    // `context.allocator`, which must outlive the client and each session
+    // it mints.
+    init :: (trust: Trust, opts: ClientOptions = .{}) -> (*Client, !Err) {
+        a := context.allocator;
+        s := mem.create(a, Client);
+        s.setup(trust, opts, a) catch |e| {
+            mem.free(a, s);
+            raise e;
+        };
+        return s;
+    }
+
+    // Writes every field in place, as the config points into the client. A
+    // failed step raises with every part that it built freed.
+    setup :: (self: *Client, trust: Trust, opts: ClientOptions, a: Allocator) -> !Err {
+        self.* = .{ a = a };
+        mbedtls.mbedtls_ssl_config_init(*self.conf);
+        mbedtls.mbedtls_x509_crt_init(*self.ca);
+        mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
+        mbedtls.mbedtls_entropy_init(*self.entropy);
+        done := false;
+        defer if !done self.release();
+        if mbedtls.mbedtls_ctr_drbg_seed(*self.drbg, mbedtls.mbedtls_entropy_func, *self.entropy, null, 0) != 0 {
+            raise .Seed;
+        }
+        if mbedtls.mbedtls_ssl_config_defaults(*self.conf, mbedtls.MBEDTLS_SSL_IS_CLIENT, mbedtls.MBEDTLS_SSL_TRANSPORT_STREAM, mbedtls.MBEDTLS_SSL_PRESET_DEFAULT) != 0 {
+            raise .Config;
+        }
+        mbedtls.mbedtls_ssl_conf_rng(*self.conf, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
+        match trust {
+            case .system: {
+                inline if @host.os == .macos or @host.os == .ios {
+                    api := tlsSecLoad() ?? { raise .Store; };
+                    self.sec = api;
+                } else {
+                    if !tlsTrustStore(*self.ca) { raise .Store; }
+                }
+                mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
+                mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
+            }
+            case .ca: |caPem| { try self.trustPem(caPem); }
+            case .caFile: |path| {
+                data := fs.readFile(path) catch { raise .Read; };
+                defer mem.free(context.allocator, data);
+                try self.trustPem(.{ ptr = data.ptr, len = data.len });
+            }
+            case .insecure: mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_NONE);
+        }
+        if opts.alpn.len > 0 {
+            self.alpnVec = mem.alloc(a, [*]u8, opts.alpn.len + 1).ptr;
+            for proto, i in opts.alpn, 0.. {
+                p, _ := nulDup(a, proto);
+                self.alpnVec[i] = p;
+            }
+            self.alpnVec[opts.alpn.len] = null;
+            self.alpnN = opts.alpn.len;
+            if mbedtls.mbedtls_ssl_conf_alpn_protocols(*self.conf, self.alpnVec) != 0 { raise .Config; }
+        }
+        done = true;
+    }
+
+    // Makes the PEM certificates of `caPem` the only trust anchor.
+    trustPem :: (self: *Client, caPem: []u8) -> !Err {
+        buf, n := nulDup(self.a, caPem);
+        rc := mbedtls.mbedtls_x509_crt_parse(*self.ca, buf, n);
+        self.a.deallocBytes(buf);
+        if rc != 0 { raise .Cert; }
+        mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
+        mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
+    }
+
+    // Frees the client. Call after every connection it minted is closed.
+    deinit :: (self: *Client) {
+        a := self.a;
+        self.release();
+        mem.free(a, self);
+    }
+
+    // Frees every part of the client but the client itself.
+    release :: (self: *Client) {
+        mbedtls.mbedtls_ssl_config_free(*self.conf);
+        mbedtls.mbedtls_x509_crt_free(*self.ca);
+        mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
+        mbedtls.mbedtls_entropy_free(*self.entropy);
+        if self.alpnVec != null {
+            freeAlpn(self.a, self.alpnVec, self.alpnN);
+            self.alpnVec = null;
+            self.alpnN = 0;
+        }
+        self.sec = null;
+    }
+}
+
+impl http.TlsDialer for Client {
+    // Mint a session over the CONNECTED socket `handle`; the caller drives
+    // its handshake. null = session setup failure. `host` drives BOTH the SNI
+    // extension and certificate verification (mbedTLS 3.6 requires it
+    // whenever the peer cert is verified).
+    connect :: (self: *Client, handle: i64, host: string) -> ?http.TlsConn {
+        if host.len == 0 or host.len > 254 { return null; }
+        hb : [256]u8 = ---;
+        i : i64 = 0;
+        while i < host.len {
+            if host[i] == 0 { return null; }
+            hb[i] = host[i];
+            i += 1;
+        }
+        hb[host.len] = 0;
+        s := mem.create(self.a, TlsSession);
+        mbedtls.mbedtls_ssl_init(*s.ssl);
+        if mbedtls.mbedtls_ssl_setup(*s.ssl, *self.conf) != 0 {
+            mbedtls.mbedtls_ssl_free(*s.ssl);
+            mem.free(self.a, s);
+            return null;
+        }
+        if mbedtls.mbedtls_ssl_set_hostname(*s.ssl, *hb[0]) != 0 {
+            mbedtls.mbedtls_ssl_free(*s.ssl);
+            mem.free(self.a, s);
+            return null;
+        }
+        s.fd = handle as i32;
+        s.a  = self.a;
+        s.held = .{ allocator = self.a };
+        s.heldAt = 0;
+        s.heldBytes = null;
+        s.gather = false;
+        s.sec = null;
+        inline if @host.os == .macos or @host.os == .ios {
+            if api := self.sec {
+                s.sec = api;
+                mbedtls.mbedtls_ssl_set_verify(*s.ssl, tlsSecVerify, s);
+            }
+        }
+        mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
+        return s;
+    }
 }
