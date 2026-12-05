@@ -325,6 +325,10 @@ Config :: struct {
 }
 
 private READ_BUF_INITIAL :: 16384;
+
+// The interim response to a request with `Expect: 100-continue`.
+private CONTINUE_HEAD :: "HTTP/1.1 100 Continue\r\n\r\n";
+
 // The receive buffers of a worker on io_uring, 2 KiB each. Each completion
 // gives its buffer back at once, so the count bounds the bytes between the
 // kernel and the next turn of the worker, not the connections. A receive
@@ -451,6 +455,10 @@ private onConnSentLarge :: (op: *event.RingOp, res: i32, flags: u32) {
 
 private onConnSentZc :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connSentZc(op.done as i64, res, flags);
+}
+
+private onConnContinueSent :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).connContinueSent(op.done as i64, res);
 }
 
 private onConnInstall :: (op: *event.RingOp, res: i32, flags: u32) {
@@ -3065,6 +3073,29 @@ WorkerServer :: struct {
         }
     }
 
+    // The completion of the ring send of the interim 100 Continue of the
+    // connection in `slot`. An interim that went in part or not at all
+    // closes the connection. A response that its handler staged meanwhile
+    // goes next.
+    connContinueSent :: (self: *WorkerServer, slot: i64, res: i32) {
+        c: *Conn = self.slotAt(slot);
+        c.off(.writeInFlight);
+        c.off(.writeCanceling);
+        if c.state == CONN_FREE or !c.has(.watching) {
+            self.settleDrain(slot);
+            return;
+        }
+        if res as i64 != CONTINUE_HEAD.len {
+            self.emit(EventKind.WRITE_FAULT, slot, 0);
+            self.connClose(slot);
+            self.redriveAll();
+            return;
+        }
+        countAdd(*self.stBytesOut, res as i64);
+        if c.outSent < c.outLen or c.has(.vecOut) { self.writeMore(slot, false); }
+        self.redriveAll();
+    }
+
     // A ring send of `slot` gave -EAGAIN with no byte sent: a SENDMSG that
     // the kernel ran in its worker pool takes the non-blocking flag of the
     // socket. The write watch calls `writeMore` once the socket takes bytes,
@@ -4987,15 +5018,21 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         if c.has(.contSent) { return true; }
         c.on(.contSent);
-        msg := "HTTP/1.1 100 Continue\r\n\r\n";
-        // On a direct descriptor the interim goes as a ring send of its
-        // own where no send is in flight: a send queued behind another can
-        // pass it, and the interim is left out then.
+        msg := CONTINUE_HEAD;
+        // On a direct descriptor the interim is the ring send of `wop`: no
+        // response waits before it (`waitingOut`), and a response staged
+        // after it goes at its completion (`connContinueSent`).
         if c.has(.direct) {
             inline if @host.os == .linux {
-                if !c.has(.writeInFlight) and evm.evented.sendDirectQuiet(self.core?!, c.fd, msg) {
-                    countAdd(*self.stBytesOut, msg.len);
+                c.wop.waiter = self;
+                c.wop.done = slot as u32;
+                c.wop.handler = onConnContinueSent;
+                if !evm.evented.sendQueued(self.core?!, c.fd, msg, *c.wop, true) {
+                    self.emit(EventKind.WRITE_FAULT, slot, 0);
+                    self.connClose(slot);
+                    return false;
                 }
+                c.on(.writeInFlight);
             }
             return true;
         }
