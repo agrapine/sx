@@ -578,7 +578,9 @@ pub fn objectMagicOk(data: []const u8) bool {
     return false;
 }
 
-fn loadCachedObject(path: [:0]const u8) ?c.LLVMMemoryBufferRef {
+/// The object of the cache entry at `path`, which a hit marks used. Null
+/// when the entry is missing, unreadable or no object.
+fn loadCachedObject(io: std.Io, path: [:0]const u8) ?c.LLVMMemoryBufferRef {
     var buf: c.LLVMMemoryBufferRef = null;
     var err_msg: [*c]u8 = null;
     if (c.LLVMCreateMemoryBufferWithContentsOfFile(path.ptr, &buf, &err_msg) != 0) {
@@ -596,6 +598,7 @@ fn loadCachedObject(path: [:0]const u8) ?c.LLVMMemoryBufferRef {
         c.LLVMDisposeMemoryBuffer(buf);
         return null;
     }
+    cache_dir.markUsed(io, path);
     return buf;
 }
 
@@ -633,31 +636,47 @@ fn saveCachedObject(allocator: std.mem.Allocator, obj_buf: c.LLVMMemoryBufferRef
 
 /// Exclusive per-key advisory lock on `<cache_path>.lock` so concurrent `sx`
 /// processes compiling the same cold C unit compile it once and reuse the
-/// cached object. Best-effort: returns null fd on any OS error.
-const CacheLock = struct {
-    fd: ?std.c.fd_t = null,
+/// cached object. Best-effort: after an OS error it holds no lock.
+pub const CacheLock = struct {
+    file: ?std.Io.File = null,
 
-    fn acquire(allocator: std.mem.Allocator, cache_path: [:0]const u8) CacheLock {
+    /// Waits for the lock, then sets the last use of the lock file to now.
+    pub fn acquire(allocator: std.mem.Allocator, io: std.Io, cache_path: []const u8) CacheLock {
         if (comptime builtin.os.tag == .windows) return .{};
-        const lock_path = std.fmt.allocPrintSentinel(allocator, "{s}.lock", .{cache_path}, 0) catch return .{};
+        const lock_path = std.fmt.allocPrint(allocator, "{s}.lock", .{cache_path}) catch return .{};
         defer allocator.free(lock_path);
-        const fd = std.c.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(c_uint, 0o644));
-        if (fd < 0) return .{};
         while (true) {
-            const rc = std.c.flock(fd, std.posix.LOCK.EX);
-            if (rc == 0) return .{ .fd = fd };
-            if (std.c.errno(rc) == .INTR) continue;
-            _ = std.c.close(fd);
-            return .{};
+            const file = std.Io.Dir.createFile(.cwd(), io, lock_path, .{ .truncate = false }) catch return .{};
+            const named = lockNamed(io, file, lock_path) catch {
+                file.close(io);
+                return .{};
+            };
+            if (named) {
+                file.setTimestampsNow(io) catch {};
+                return .{ .file = file };
+            }
+            file.close(io);
         }
     }
 
-    fn release(self: *CacheLock) void {
-        if (comptime builtin.os.tag == .windows) return;
-        if (self.fd) |fd| {
-            _ = std.c.flock(fd, std.posix.LOCK.UN);
-            _ = std.c.close(fd);
-            self.fd = null;
+    /// Locks `file`, then tells whether `path` still names it. The collector
+    /// removes a lock file only while it holds the lock (`cache_dir`): a lock
+    /// that waited on the removed file locks a file that no build opens again.
+    fn lockNamed(io: std.Io, file: std.Io.File, path: []const u8) !bool {
+        try file.lock(io, .exclusive);
+        const held = try file.stat(io);
+        const named = std.Io.Dir.statFile(.cwd(), io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => |e| return e,
+        };
+        return held.inode == named.inode;
+    }
+
+    pub fn release(self: *CacheLock, io: std.Io) void {
+        if (self.file) |file| {
+            file.unlock(io);
+            file.close(io);
+            self.file = null;
         }
     }
 };
@@ -733,9 +752,9 @@ fn compileWorkerJob(allocator: std.mem.Allocator, io: std.Io, job: WorkerJob) !v
         std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
     }
     const cache_path = try allocator.dupeZ(u8, job.cache_path);
-    var lock = CacheLock.acquire(allocator, cache_path);
-    defer lock.release();
-    if (loadCachedObject(cache_path)) |existing| {
+    var lock = CacheLock.acquire(allocator, io, cache_path);
+    defer lock.release(io);
+    if (loadCachedObject(io, cache_path)) |existing| {
         c.LLVMDisposeMemoryBuffer(existing);
         return;
     }
@@ -1075,8 +1094,7 @@ fn compileCObjects(
                         std.mem.span(target_config.getFeatures()),
                     );
                     cache_path = try cache_dir.cEntryPath(allocator, key, "o");
-                    cached_obj = loadCachedObject(cache_path.?);
-                    if (cached_obj != null) cache_dir.markUsed(io, cache_path.?);
+                    cached_obj = loadCachedObject(io, cache_path.?);
                 } else |_| {}
             }
 
@@ -1130,7 +1148,7 @@ fn compileCObjects(
         var in_cache = job.obj_buf != null;
         if (job.obj_buf == null) {
             if (job.cache_path) |cp| {
-                job.obj_buf = loadCachedObject(cp);
+                job.obj_buf = loadCachedObject(io, cp);
                 in_cache = job.obj_buf != null;
             }
         }
@@ -1138,10 +1156,10 @@ fn compileCObjects(
             if (job.cache_path) |cp| {
                 if (std.fs.path.dirname(cp)) |dir| std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
             }
-            var lock: CacheLock = if (job.cache_path) |cp| CacheLock.acquire(allocator, cp) else .{};
-            defer lock.release();
+            var lock: CacheLock = if (job.cache_path) |cp| CacheLock.acquire(allocator, io, cp) else .{};
+            defer lock.release(io);
             if (job.cache_path) |cp| {
-                job.obj_buf = loadCachedObject(cp);
+                job.obj_buf = loadCachedObject(io, cp);
                 in_cache = job.obj_buf != null;
             }
             if (job.obj_buf == null) {
@@ -1302,9 +1320,8 @@ pub fn compileCWithEmcc(
                         std.mem.span(target_config.getFeatures()),
                     );
                     cache_path = try cache_dir.cEntryPath(allocator, key, "o");
-                    if (loadCachedObject(cache_path.?)) |cached| {
+                    if (loadCachedObject(io, cache_path.?)) |cached| {
                         c.LLVMDisposeMemoryBuffer(cached);
-                        cache_dir.markUsed(io, cache_path.?);
                         try paths.append(allocator, cache_path.?);
                         continue;
                     }
