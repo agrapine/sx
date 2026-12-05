@@ -18,6 +18,8 @@ const TestOpts = struct {
     no_run: bool = false,
     no_cache: bool = false,
     show_timing: bool = false,
+    allow_empty: bool = false,
+    slowest: ?[]const u8 = null,
     explicit_opt: bool = false,
     progress_interval_s: i64 = 30,
     extra_args: std.ArrayList([]const u8) = .empty,
@@ -104,6 +106,14 @@ pub fn run(
             };
         } else if (std.mem.eql(u8, arg, "--fail-fast")) {
             opts.fail_fast = true;
+        } else if (std.mem.eql(u8, arg, "--allow-empty")) {
+            opts.allow_empty = true;
+        } else if (std.mem.eql(u8, arg, "--slowest")) {
+            opts.slowest = "10";
+            if (i + 1 < raw_args.len and positiveInt(raw_args[i + 1]) != null) {
+                i += 1;
+                opts.slowest = raw_args[i];
+            }
         } else if (std.mem.eql(u8, arg, "--update-goldens")) {
             opts.update_goldens = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
@@ -252,6 +262,10 @@ pub fn run(
     timer.record("discover");
 
     if (discovered.files.len == 0) {
+        if (opts.filters.items.len > 0 and !opts.allow_empty) {
+            printNoTestMatches(opts.filters.items);
+            std.process.exit(1);
+        }
         if (!opts.list_only) {
             writeStderr("0 passed (0.0ms)\n");
         }
@@ -294,6 +308,23 @@ pub fn run(
     } else null;
     const binary_cached = if (cache_bin) |p| fileExists(io, p) else false;
     if (binary_cached) sx.cache_dir.markUsed(io, cache_bin.?);
+    if (opts.show_timing) {
+        const lookup: []const u8 = if (opts.no_cache)
+            "off (--no-cache)"
+        else if (target_config.output_path != null)
+            "off (-o names the binary)"
+        else if (target_config.emit_obj)
+            "off (--emit-obj)"
+        else if (opts.no_run)
+            "off (--no-run)"
+        else if (self_hash == null)
+            "off (the compiler hash is unavailable)"
+        else if (binary_cached)
+            "hit"
+        else
+            "miss";
+        std.debug.print("cache: {s}\n", .{lookup});
+    }
 
     const target_summary = try formatTargetSummary(allocator, discovered.files);
     const is_tty = std.c.isatty(2) == 1;
@@ -337,6 +368,12 @@ pub fn run(
             if (ct.stage != .runtime) comptime_selected += 1;
             if (ct.stage != .comptime_) runtime_selected += 1;
         }
+        if (comptime_selected + runtime_selected == 0 and opts.filters.items.len > 0 and !opts.allow_empty) {
+            clearTransientLine(compile_line_live);
+            stopCompileProgress(allocator, io, &compile_progress);
+            printNoTestMatches(opts.filters.items);
+            std.process.exit(1);
+        }
     }
 
     const need_runtime_binary = opts.list_only or opts.no_run or !discovered.has_comptime_stage or runtime_selected > 0;
@@ -374,6 +411,13 @@ pub fn run(
             comp.renderDiagnostics();
 
             const can_cache = cache_bin != null and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects;
+            if (opts.show_timing and cache_bin != null and !can_cache) {
+                const why: []const u8 = if (comp.ir_module.?.comptime_host_effects)
+                    "a compile-time step reached the host"
+                else
+                    "the compile gave a warning";
+                std.debug.print("cache: the binary is not stored: {s}\n", .{why});
+            }
             const link_target: []const u8 = if (target_config.output_path) |out|
                 out
             else if (opts.no_run)
@@ -548,6 +592,9 @@ pub fn run(
     if (opts.verbose) try argv.append(allocator, "--verbose");
     if (opts.nocapture) try argv.append(allocator, "--nocapture");
     if (opts.direct) try argv.append(allocator, "--direct");
+    if (opts.allow_empty) try argv.append(allocator, "--allow-empty");
+    if (opts.slowest) |n| try argv.appendSlice(allocator, &.{ "--slowest", n });
+    try argv.appendSlice(allocator, &.{ "--progress-interval", try std.fmt.allocPrint(allocator, "{d}", .{opts.progress_interval_s}) });
     if (header_printed) try argv.append(allocator, "--header-printed");
     if (comptime_passed > 0 or comptime_failed > 0 or comptime_skipped > 0) {
         try argv.append(allocator, "--comptime-summary");
@@ -578,9 +625,22 @@ pub fn run(
 
     switch (term) {
         .exited => |code| if (code != 0) std.process.exit(code),
-        .signal => std.process.exit(1),
-        .stopped, .unknown => std.process.exit(1),
+        .signal, .stopped => |sig| {
+            std.debug.print("error: the test binary {s} on signal {s} ({d})\n", .{
+                if (term == .signal) "ended" else "stopped",
+                std.enums.tagName(std.posix.SIG, sig) orelse "unknown",
+                @intFromEnum(sig),
+            });
+            std.process.exit(1);
+        },
+        .unknown => std.process.exit(1),
     }
+}
+
+fn printNoTestMatches(filters: []const []const u8) void {
+    std.debug.print("error: no test matches the filter", .{});
+    for (filters) |f| std.debug.print(" '{s}'", .{f});
+    std.debug.print(" (--allow-empty accepts a run of no test)\n", .{});
 }
 
 const DiscoveryResult = struct {
@@ -1184,15 +1244,18 @@ fn printTestUsage() void {
         \\  --exclude <pattern>  Exclude tests matching pattern (repeatable)
         \\  --exact              Match filter/exclude patterns against exact test names
         \\  --list               List matching tests without running them
+        \\  --allow-empty        Exit 0 when no test matches --filter
         \\
         \\Execution:
-        \\  --jobs <N>           Parallel worker processes (default: CPU count, capped at 8)
+        \\  --jobs <N>           Parallel worker processes (default: CPU count, capped at 16)
         \\  --timeout <secs>     Per-test timeout in seconds (default: 60)
         \\  --fail-fast          Stop scheduling new tests after the first failure
         \\  --update-goldens     Update/create golden files instead of failing on diff
         \\  --verbose            Show passing and skipped tests plus captured output
         \\  --nocapture          Stream test stdout/stderr directly to the terminal
-        \\  --direct             Run tests directly in-process (for lldb/gdb debugging)
+        \\  --direct             Run tests directly in-process (for lldb/gdb debugging),
+        \\                       naming each test before it runs
+        \\  --slowest [N]        List the N slowest runtime tests after the run (default: 10)
         \\
         \\Build:
         \\  --opt <level>        Optimization: none/0 (default), less/1, default/2, aggressive/3
@@ -1210,10 +1273,11 @@ fn printTestUsage() void {
         \\  -L <path>            Library search path (repeatable)
         \\  -F <path>            Framework search path (repeatable)
         \\  --lflags <flag>      Extra linker flag (repeatable)
-        \\  --time               Show compilation and execution timing breakdown
+        \\  --time               Show compilation and execution timing breakdown and the
+        \\                       cache decision
         \\  --progress-interval <secs>
-        \\                       Seconds between compile progress lines when stderr is
-        \\                       not a terminal (default: 30)
+        \\                       Seconds between compile and test progress lines when
+        \\                       stderr is not a terminal (default: 30)
         \\
     , .{});
 }

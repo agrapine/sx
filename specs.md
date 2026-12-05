@@ -7064,14 +7064,25 @@ error. Named options (all optional, at most once each):
 dependencies do not contribute tests). Composable flags:
 
 - `path.sx::pattern` — target a file and add a filter pattern
-- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
-- `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
+- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`, `--allow-empty`
+- `--jobs <N>` (default: the CPU count, at most 16), `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`, `--slowest [N]` (default 10)
 - `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+
+A `--filter` that matches no test exits 1 with an error that names the
+filters. `--allow-empty` makes such a run exit 0. A failed test names the
+command that runs it alone: `sx test '<file>::<name>' --exact`. `--direct`
+names each test before it runs it, so a crash shows which test it is in.
+`--slowest [N]` lists the N runtime tests of the longest run after the
+summary. `--time` also names the decision about the cached test binary: a
+hit, a miss, or why the cache is off or does not store the binary. A test
+binary that ends on a signal gives the name of the signal.
 
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
 `--progress-interval` seconds (default 30) until the compile completes. A
-compile that ends within the interval writes no such line.
+compile that ends within the interval writes no such line. The run of the
+tests then writes a `⋯ Testing <done>/<total> done (<N>s)` line each
+interval in the same way.
 
 Assertion, allocation-stats, temporary-directory, golden-file, and formatting
 helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
