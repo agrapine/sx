@@ -1070,8 +1070,8 @@ pub fn compileCToObjects(
         try labels.append(allocator, job.src);
     }
 
-    // Cross-object duplicate exports are diagnosed HERE, before they
-    // surface as an opaque dylib/binary link failure: every `@import c`
+    // Cross-object duplicate strong definitions are diagnosed here, before
+    // they surface as an opaque dylib/binary link failure: every `@import c`
     // unit shares one link namespace — there is no per-unit symbol
     // isolation. Scan failures are non-fatal — the linker
     // remains the backstop.
@@ -1079,7 +1079,7 @@ pub fn compileCToObjects(
     defer sym_owner.deinit();
     for (obj_bufs.items, 0..) |buf, i| {
         var err_msg: [*c]u8 = null;
-        const list = c.sx_clang_object_exported_symbols(buf, &err_msg);
+        const list = c.sx_clang_object_strong_definitions(buf, &err_msg);
         if (list == null) {
             if (err_msg != null) c.LLVMDisposeMessage(err_msg);
             continue;

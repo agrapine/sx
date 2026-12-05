@@ -292,9 +292,9 @@ fn compilesForCpu(triple: [*:0]const u8, source: []const u8, cpu: ?[*:0]const u8
     return true;
 }
 
-fn exportsSymbol(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
+fn definesStrongSymbol(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
     var err_msg: [*c]u8 = null;
-    const list = llvm.c.sx_clang_object_exported_symbols(obj, &err_msg);
+    const list = llvm.c.sx_clang_object_strong_definitions(obj, &err_msg);
     if (list == null) {
         std.c.free(err_msg);
         return error.NotAnObject;
@@ -358,13 +358,25 @@ test "a .S source goes through the preprocessor and a .s source does not" {
     const preprocessed = try compileSource("entry.S", source, args, null);
     try std.testing.expect(preprocessed != null);
     defer llvm.c.LLVMDisposeMemoryBuffer(preprocessed);
-    try std.testing.expect(try exportsSymbol(preprocessed, "sx_entry"));
-    try std.testing.expect(!try exportsSymbol(preprocessed, "ENTRY"));
+    try std.testing.expect(try definesStrongSymbol(preprocessed, "sx_entry"));
+    try std.testing.expect(!try definesStrongSymbol(preprocessed, "ENTRY"));
 
     const as_written = try compileSource("entry.s", source, args, null);
     try std.testing.expect(as_written != null);
     defer llvm.c.LLVMDisposeMemoryBuffer(as_written);
-    try std.testing.expect(try exportsSymbol(as_written, "ENTRY"));
+    try std.testing.expect(try definesStrongSymbol(as_written, "ENTRY"));
+}
+
+test "a COFF COMDAT of selection any defines no strong symbol, and a COMDAT of no duplicates does" {
+    const source =
+        \\inline __attribute__((noinline)) int shared() { return 1; }
+        \\extern "C" int use_shared(void) { return shared(); }
+    ;
+    const obj = try compileSource("unit.cc", source, &.{ "-target", "x86_64-windows-msvc", "-ffunction-sections" }, null);
+    try std.testing.expect(obj != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(obj);
+    try std.testing.expect(!try definesStrongSymbol(obj, "?shared@@YAHXZ"));
+    try std.testing.expect(try definesStrongSymbol(obj, "use_shared"));
 }
 
 test "an assembly source with --noexecstack marks the stack not executable" {

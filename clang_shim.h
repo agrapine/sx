@@ -64,14 +64,17 @@ LLVMMemoryBufferRef sx_clang_compile_to_object(
     const char *cpu, const char *features,
     char **out_error);
 
-/* --- Exported (defined, global) symbols of an object buffer --- */
+/* --- Strong definitions of an object buffer --- */
 
 typedef struct {
     const char **names;
     int num_names;
 } SxCSymbolList;
 
-SxCSymbolList *sx_clang_object_exported_symbols(
+/* The global symbols that `obj` defines, less those whose copies in several
+   objects the linker merges into one: weak symbols, and the symbols of a COFF
+   COMDAT section of any selection but IMAGE_COMDAT_SELECT_NODUPLICATES. */
+SxCSymbolList *sx_clang_object_strong_definitions(
     LLVMMemoryBufferRef obj,
     char **out_error);
 

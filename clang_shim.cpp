@@ -845,12 +845,35 @@ extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
 }
 
 /* ------------------------------------------------------------------ */
-/* Exported-symbol scan over a compiled object buffer                  */
+/* Strong-definition scan over a compiled object buffer                */
 /* ------------------------------------------------------------------ */
 
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/Object/COFF.h>
 #include <llvm/Object/ObjectFile.h>
 
-extern "C" SxCSymbolList *sx_clang_object_exported_symbols(
+/* A COFF object marks an inline C++ function or a template instance with
+   COMDAT selection IMAGE_COMDAT_SELECT_ANY, not as a weak symbol. */
+static llvm::DenseSet<int32_t> coffMergedComdatSections(const llvm::object::COFFObjectFile &coff)
+{
+    using namespace llvm;
+    DenseSet<int32_t> merged;
+    for (const object::SymbolRef &sym : coff.symbols()) {
+        object::COFFSymbolRef cs = coff.getCOFFSymbol(sym);
+        if (!cs.isSectionDefinition()) continue;
+        const object::coff_aux_section_definition *def = cs.getSectionDefinition();
+        if (!def) continue;
+        auto secOrErr = coff.getSection(cs.getSectionNumber());
+        if (!secOrErr) { consumeError(secOrErr.takeError()); continue; }
+        const object::coff_section *sec = *secOrErr;
+        if (!sec || !(sec->Characteristics & COFF::IMAGE_SCN_LNK_COMDAT)) continue;
+        if (def->Selection == COFF::IMAGE_COMDAT_SELECT_NODUPLICATES) continue;
+        merged.insert(cs.getSectionNumber());
+    }
+    return merged;
+}
+
+extern "C" SxCSymbolList *sx_clang_object_strong_definitions(
     LLVMMemoryBufferRef obj,
     char **out_error)
 {
@@ -864,15 +887,20 @@ extern "C" SxCSymbolList *sx_clang_object_exported_symbols(
             *out_error = strdup(toString(objOrErr.takeError()).c_str());
         return nullptr;
     }
+    const object::ObjectFile &file = **objOrErr;
+    const auto *coff = dyn_cast<object::COFFObjectFile>(&file);
+    const DenseSet<int32_t> comdats = coff ? coffMergedComdatSections(*coff) : DenseSet<int32_t>();
 
     std::vector<std::string> names;
-    for (const object::SymbolRef &sym : (*objOrErr)->symbols()) {
+    for (const object::SymbolRef &sym : file.symbols()) {
         auto flagsOrErr = sym.getFlags();
         if (!flagsOrErr) { consumeError(flagsOrErr.takeError()); continue; }
         uint32_t flags = *flagsOrErr;
         if (flags & object::SymbolRef::SF_Undefined) continue;
         if (!(flags & object::SymbolRef::SF_Global)) continue;
         if (flags & object::SymbolRef::SF_FormatSpecific) continue;
+        if (flags & object::SymbolRef::SF_Weak) continue;
+        if (coff && comdats.contains(coff->getCOFFSymbol(sym).getSectionNumber())) continue;
         auto nameOrErr = sym.getName();
         if (!nameOrErr) { consumeError(nameOrErr.takeError()); continue; }
         names.push_back(nameOrErr->str());
