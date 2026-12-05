@@ -2447,6 +2447,27 @@ test "object cache: a compile that reaches the host is never served" {
     }
 }
 
+test "object cache: a hit runs the C unit and the @run of a taken module-scope inline if branch" {
+    const io = test_io();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    var r: std.process.RunResult = undefined;
+    for (0..2) |_| {
+        r = try std.process.run(a, io, .{
+            .argv = &.{ corpus_paths.sx_exe, "run", "examples/cimport/a-cached-run-takes-the-c-unit-and-the-run-of-a-taken-inline-if-branch.sx", "--time", "--cache" },
+            .cwd = .{ .path = repo_root },
+            .timeout = deadline(io),
+        });
+        try std.testing.expectEqual(@as(u32, 0), termCode(r.term));
+        try std.testing.expectEqualStrings("--- build done ---\n3\n", r.stdout);
+        try std.testing.expectEqualStrings("", splitTimedStderr(r.stderr).body);
+    }
+    try std.testing.expect(timedStageRecorded(r.stderr, "cache"));
+}
+
 test "splitTimedStderr: table stripped, jit stage parsed, body preserved" {
     // Program stderr + timing table suffix (the `sx run --time` shape).
     const with_table = "warning: something\n\n--- timing ---\n  read          0.2 ms\n  parse         1.0 ms\n  jit          42.5 ms\n  total        43.7 ms\n";
