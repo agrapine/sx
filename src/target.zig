@@ -24,7 +24,9 @@ pub fn defaultTargetTriple() []const u8 {
     return triple;
 }
 
-pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: TargetConfig, compiler_hash: u64) u64 {
+/// `c_files` is the key of the C files that the cached entry depends on
+/// (`c_import.cFilesKey`).
+pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), c_files: u64, target_config: TargetConfig, compiler_hash: u64) u64 {
     const Wyhash = std.hash.Wyhash;
     var key = Wyhash.hash(compiler_hash, source);
 
@@ -36,6 +38,8 @@ pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHa
         import_hash ^= h;
     }
     key = Wyhash.hash(key, std.mem.asBytes(&import_hash));
+    key = Wyhash.hash(key, "\x01cfiles");
+    key = Wyhash.hash(key, std.mem.asBytes(&c_files));
 
     key = Wyhash.hash(key, "\x01triple");
     if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));

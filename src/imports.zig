@@ -672,6 +672,11 @@ pub const ModuleCache = struct {
     modules: std.StringHashMap(ResolvedModule),
     declarations: DeclTable,
     paths: ImportPaths,
+    /// Each `@import c` unit that resolution processed, with resolved paths.
+    /// Resolution reaches the modules that each module-scope `inline if` /
+    /// `match` / `for` group imports, selected or not: a cache key reads this
+    /// list before lowering selects a group.
+    c_imports: std.ArrayList(c_import.CImportInfo) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, stdlib_paths: []const []const u8) ModuleCache {
         return .{
@@ -1613,7 +1618,7 @@ fn resolveBlockImports(
             continue;
         }
         if (decl.data == .c_import_decl) {
-            const result = try processCImport(allocator, decl, base_dir, &cache.paths, diagnostics);
+            const result = try resolveCImport(allocator, decl, base_dir, cache, diagnostics);
             const ci = decl.data.c_import_decl;
 
             if (ci.name) |ns_name| {
@@ -1726,6 +1731,25 @@ pub fn processCImport(
     };
 }
 
+/// `processCImport`, recording the unit in `cache.c_imports`.
+fn resolveCImport(
+    allocator: std.mem.Allocator,
+    node: *Node,
+    base_dir: []const u8,
+    cache: *ModuleCache,
+    diagnostics: ?*errors.DiagnosticList,
+) !c_import.CImportResult {
+    const result = try processCImport(allocator, node, base_dir, &cache.paths, diagnostics);
+    const ci = (if (node.data == .spread_decl) node.data.spread_decl.source else node).data.c_import_decl;
+    try cache.c_imports.append(allocator, .{
+        .sources = ci.sources,
+        .includes = ci.includes,
+        .defines = ci.defines,
+        .flags = ci.flags,
+    });
+    return result;
+}
+
 fn resolveSpreadSource(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1744,7 +1768,7 @@ fn resolveSpreadSource(
             _ = try loadImport(allocator, io, imp.path, node, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
         },
         .c_import_decl => {
-            const result = try processCImport(allocator, node, base_dir, &cache.paths, diagnostics);
+            const result = try resolveCImport(allocator, node, base_dir, cache, diagnostics);
             node.data.spread_decl.c_decls = result.fn_decls;
         },
         else => {},

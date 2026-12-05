@@ -7082,7 +7082,7 @@ a warnings-only build still exits 0.
 `sx` keeps compiled artifacts in `.sx-cache` in the working directory:
 
 - `c/<hh>/<key>.o`: the object of each `@import c` source. It does not depend on the `sx` compiler. A linked build gives the linker each such object at this path.
-- `sx-<compiler>/<hh>/<key>.run` and `<key>.test`: the `sx run --cache` objects and the `sx test` binaries of one compiler.
+- `sx-<compiler>/<hh>/<key>.run` and `<key>.test`: the `sx run --cache` objects and the `sx test` binaries of one compiler. The key of a `.test` binary includes the content of the headers and the sources of each `@import c` unit, and of each file that they reach through a quoted `#include`. The key of a `.run` object includes the content of the headers and of the files that they reach: `sx run` compiles the sources through `c/` on each run.
 - `sx-<compiler>/used`: its modification time is the last use of the generation of that compiler.
 
 `<hh>` is the first two hex digits of the key. When more than one `@import c` source misses the cache, at most 16 `sx` worker processes (and at most the CPU count minus 2) compile them.

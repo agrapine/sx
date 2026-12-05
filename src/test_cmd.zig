@@ -288,10 +288,10 @@ pub fn run(
     //    --verbose, --update-goldens, etc. hits the cached AOT binary).
     const use_cache = !opts.no_cache and target_config.output_path == null and !target_config.emit_obj and !opts.no_run;
     const self_hash: ?u64 = if (use_cache) main.compilerSelfHash(allocator, io) else null;
-    const cache_bin: ?[:0]const u8 = if (self_hash) |h|
-        try sx.cache_dir.compilerEntryPath(allocator, io, h, computeTestCacheKey(synth_src, &comp.import_sources, target_config, h), "test")
-    else
-        null;
+    const cache_bin: ?[:0]const u8 = if (self_hash) |h| entry: {
+        const c_files = try sx.c_import.cFilesKey(allocator, io, try comp.linkableCUnits(), .headers_and_sources);
+        break :entry try sx.cache_dir.compilerEntryPath(allocator, io, h, computeTestCacheKey(synth_src, &comp.import_sources, c_files, target_config, h), "test");
+    } else null;
     const binary_cached = if (cache_bin) |p| fileExists(io, p) else false;
     if (binary_cached) sx.cache_dir.markUsed(io, cache_bin.?);
 
@@ -723,11 +723,12 @@ fn synthesizeTestRoot(allocator: std.mem.Allocator, files: []const []const u8) !
 fn computeTestCacheKey(
     source: [:0]const u8,
     import_sources: *const std.StringHashMap([:0]const u8),
+    c_files: u64,
     target_config: sx.target.TargetConfig,
     compiler_hash: u64,
 ) u64 {
     const Wyhash = std.hash.Wyhash;
-    var key = sx.target.computeCacheKey(source, import_sources, target_config, compiler_hash);
+    var key = sx.target.computeCacheKey(source, import_sources, c_files, target_config, compiler_hash);
     key = Wyhash.hash(key, "sx-test-v2");
     key = Wyhash.hash(key, "\x01linker");
     if (target_config.linker) |l| key = Wyhash.hash(key, l);

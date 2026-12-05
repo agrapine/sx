@@ -353,6 +353,63 @@ pub fn collectIncludeDepBytes(
     return try dep_bytes.toOwnedSlice(allocator);
 }
 
+pub const KeyedCFiles = enum {
+    /// The declared headers: they give the declarations that the sx compile reads.
+    headers,
+    /// The declared headers and the `@source` files: a linked binary holds the
+    /// objects of the sources.
+    headers_and_sources,
+};
+
+/// A key of the C files of `infos`, for the cache key of a compile that reads
+/// them. Each unit's defines and flags participate in order. Each keyed file
+/// participates by path and content, and each file that the unit's keyed files
+/// reach through quoted includes by content (`IncludeWalk`, with the include
+/// dirs that the compile gives). A file that cannot be read participates as
+/// absent.
+pub fn cFilesKey(allocator: std.mem.Allocator, io: std.Io, infos: []const CImportInfo, files: KeyedCFiles) !u64 {
+    const Wyhash = std.hash.Wyhash;
+    var dep_cache = IncludeDepCache.init(allocator, io);
+    defer dep_cache.deinit();
+    var key = Wyhash.hash(0, "sx-c-files-v1");
+    for (infos) |info| {
+        key = Wyhash.hash(key, "\x01unit");
+        for (info.defines) |d| {
+            key = Wyhash.hash(key, "\x01define");
+            key = Wyhash.hash(key, d);
+        }
+        for (info.flags) |f| {
+            key = Wyhash.hash(key, "\x01flag");
+            key = Wyhash.hash(key, f);
+        }
+        const inc_dirs = try allocator.alloc([]const u8, info.includes.len);
+        defer allocator.free(inc_dirs);
+        for (info.includes, inc_dirs) |inc, *dir| dir.* = dirName(inc);
+        var walk = IncludeWalk.init(allocator, &dep_cache, inc_dirs);
+        defer walk.deinit();
+        const keyed: []const []const []const u8 = switch (files) {
+            .headers => &.{info.includes},
+            .headers_and_sources => &.{ info.includes, info.sources },
+        };
+        for (keyed) |paths| for (paths) |path| {
+            key = Wyhash.hash(key, "\x01file");
+            key = Wyhash.hash(key, path);
+            const file = (try dep_cache.load(path)) orelse {
+                key = Wyhash.hash(key, "\x01absent");
+                continue;
+            };
+            key = Wyhash.hash(key, "\x01bytes");
+            key = Wyhash.hash(key, file.bytes);
+            try walk.addRoot(path, file.canonical_path, file.quoted_includes);
+        };
+        while (try walk.next()) |dep| {
+            key = Wyhash.hash(key, "\x01dep");
+            key = Wyhash.hash(key, dep.bytes);
+        }
+    }
+    return key;
+}
+
 var clang_parse_lock: std.atomic.Mutex = .unlocked;
 
 /// Parse C headers to extract function declarations as synthetic AST nodes.

@@ -215,6 +215,130 @@ test "sx test with stderr on a pipe writes no progress line when the compile end
     try std.testing.expect(secs < 120);
 }
 
+test "sx test compiles the test binary again after a change to an @source file or to a header that it includes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "value.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\
+        \\lib :: @import c {
+        \\    @source "value.c";
+        \\};
+        \\repro_value :: () -> i32 @extern(lib);
+        \\
+        \\@test("the C source gives 1") {
+        \\    try test.expectEqual(repro_value(), 1);
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "offset.h", .data = "#define REPRO_OFFSET 0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.c", .data = "#include \"offset.h\"\nint repro_value(void) { return 1 + REPRO_OFFSET; }\n" });
+    const first = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.c", .data = "#include \"offset.h\"\nint repro_value(void) { return 2 + REPRO_OFFSET; }\n" });
+    const source_changed = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, source_changed.term);
+    try std.testing.expect(std.mem.indexOf(u8, source_changed.stderr, "actual: 2") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "offset.h", .data = "#define REPRO_OFFSET 1\n" });
+    const header_changed = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, header_changed.term);
+    try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "actual: 3") != null);
+}
+
+test "sx test compiles the test binary again after a change to an @source file of a module that a module-scope inline if imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "value.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\
+        \\inline if true {
+        \\    @import "unit.sx";
+        \\}
+        \\
+        \\@test("the C source gives 1") {
+        \\    try test.expectEqual(repro_value(), 1);
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "unit.sx", .data = "lib :: @import c {\n    @source \"value.c\";\n};\nrepro_value :: () -> i32 @extern(lib);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.c", .data = "int repro_value(void) { return 1; }\n" });
+    const first = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.c", .data = "int repro_value(void) { return 2; }\n" });
+    const source_changed = try runSxTest(a, io, abs_tmp, &.{"value.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, source_changed.term);
+    try std.testing.expect(std.mem.indexOf(u8, source_changed.stderr, "actual: 2") != null);
+}
+
+test "sx run --cache lowers the program again after a change to a header that it declares" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\
+        \\lib :: @import c {
+        \\    @include "scale.h";
+        \\    @source "scale.c";
+        \\};
+        \\
+        \\main :: () {
+        \\    print("{}\n", lib.repro_scale(21));
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scale.h", .data = "int repro_scale(int x);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scale.c", .data = "#include \"scale.h\"\nint repro_scale(int x) { return x * 2; }\n" });
+    const argv: []const []const u8 = &.{ corpus_paths.sx_exe, "run", "--cache", "main.sx" };
+    const first = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+    try std.testing.expectEqualStrings("42\n", first.stdout);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "scale.h", .data = "int repro_scale(int x, int y);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scale.c", .data = "#include \"scale.h\"\nint repro_scale(int x, int y) { return x * y; }\n" });
+    const header_changed = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, header_changed.term);
+    try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "'repro_scale' expects 2 arguments, but 1 was given") != null);
+}
+
 test "sx build --compile-only writes the relocatable object of a sox program and links nothing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

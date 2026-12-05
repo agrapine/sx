@@ -362,10 +362,12 @@ pub fn main(init: std.process.Init) !void {
         // (slower, never stale) — the key must always carry the compiler's
         // identity.
         const self_hash: ?u64 = if (enable_cache) compilerSelfHash(allocator, io) else null;
-        const cache_entry: ?[:0]const u8 = if (self_hash) |h|
-            sx.cache_dir.compilerEntryPath(allocator, io, h, sx.target.computeCacheKey(source, &comp.import_sources, target_config, h), "run") catch std.process.exit(1)
-        else
-            null;
+        // The C object cache compiles the `@source` files on each run: only
+        // the declared headers shape the cached object.
+        const cache_entry: ?[:0]const u8 = if (self_hash) |h| entry: {
+            const c_files = sx.c_import.cFilesKey(allocator, io, comp.module_cache.c_imports.items, .headers) catch std.process.exit(1);
+            break :entry sx.cache_dir.compilerEntryPath(allocator, io, h, sx.target.computeCacheKey(source, &comp.import_sources, c_files, target_config, h), "run") catch std.process.exit(1);
+        } else null;
 
         timer.mark();
         const program: struct { object: sx.llvm_api.c.LLVMMemoryBufferRef, inputs: sx.run_cache.Inputs } = blk: {
