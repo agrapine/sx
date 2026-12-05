@@ -69,11 +69,11 @@ pub fn selectCCompile(
 /// unit's declared `@include` headers BY CONTENT, the source's
 /// TRANSITIVE quoted includes BY CONTENT (`dep_bytes` — editing any
 /// header the compile actually reads invalidates), defines / flags /
-/// include dirs in declaration order, the libc header dirs the unit
-/// compiles against, the toolchain version, the Clang target, the
-/// sysroot, and the `--cpu` CPU and features. Section tags keep equal
-/// strings in different roles distinct (a define never aliases a flag,
-/// an absent triple never aliases an empty one).
+/// include dirs in declaration order, the arguments that point the unit
+/// at the zig libc and libc++ headers, the toolchain version, the Clang
+/// target, the sysroot, and the `--cpu` CPU and features. Section tags
+/// keep equal strings in different roles distinct (a define never aliases
+/// a flag, an absent triple never aliases an empty one).
 pub fn cSourceCacheKey(
     source_bytes: []const u8,
     header_bytes: []const []const u8,
@@ -81,7 +81,7 @@ pub fn cSourceCacheKey(
     defines: []const []const u8,
     flags: []const []const u8,
     include_dirs: []const []const u8,
-    libc_dirs: []const []const u8,
+    libc_args: []const []const u8,
     llvm_version: []const u8,
     triple: ?[]const u8,
     sysroot: ?[]const u8,
@@ -101,8 +101,8 @@ pub fn cSourceCacheKey(
     for (flags) |f| key = Wyhash.hash(key, f);
     key = Wyhash.hash(key, "\x01incdirs");
     for (include_dirs) |inc| key = Wyhash.hash(key, inc);
-    key = Wyhash.hash(key, "\x01libcdirs");
-    for (libc_dirs) |dir| key = Wyhash.hash(key, dir);
+    key = Wyhash.hash(key, "\x01libcargs");
+    for (libc_args) |arg| key = Wyhash.hash(key, arg);
     key = Wyhash.hash(key, "\x01llvm");
     key = Wyhash.hash(key, llvm_version);
     if (triple) |t| {
@@ -799,10 +799,37 @@ pub fn compileCToObjects(
         configured_triple,
         if (libc) |lh| lh.triple else null,
     );
+    // Target linked by the zig backend: the embedded clang has no libc
+    // headers for it. Point it at the bundled-zig libc include set
+    // (musl/glibc/darwin, mirroring `zig cc`) so `<string.h>`/`<stdio.h>`
+    // resolve, and a C++ source at the libc++ headers and macros of that zig,
+    // as `zig c++` does (a C source reads none of the macros). `-nostdlibinc`
+    // drops the standard system dirs (keeping clang's own builtin headers)
+    // so a host's `/usr/include` cannot supply a second libc behind these —
+    // the link resolves exactly one. See target.libcIncludeDirs.
+    // libc++'s C headers (`<stdlib.h>`, …) `#include_next` the libc ones, so
+    // the libc dirs come after the `-stdlib++-isystem` dirs, which the driver
+    // puts after every `-isystem` dir: they go in as `-idirafter`. The order
+    // is zig's: libc++, clang's builtin headers, libc, all after a user `-I`.
     // The libc the unit compiles against is not implied by the other key
     // material: the same source, flags and (absent) `--target` compile against
     // the host libc or against zig's musl depending on how the link resolves.
-    const libc_dirs: []const []const u8 = if (selection.use_link_libc) libc.?.dirs else &.{};
+    var libc_args = std.ArrayList([:0]const u8).empty;
+    if (selection.use_link_libc) {
+        const lh = libc.?;
+        try libc_args.append(allocator, "-nostdlibinc");
+        for (lh.cxx_dirs) |dir| {
+            try libc_args.append(allocator, "-stdlib++-isystem");
+            try libc_args.append(allocator, try allocator.dupeZ(u8, dir));
+        }
+        for (lh.dirs) |dir| {
+            try libc_args.append(allocator, "-idirafter");
+            try libc_args.append(allocator, try allocator.dupeZ(u8, dir));
+        }
+        for (lh.cxx_defines) |def| {
+            try libc_args.append(allocator, try allocPrintZ(allocator, "-D{s}", .{def}));
+        }
+    }
     var codegen_flags = std.ArrayList([:0]const u8).empty;
     try target_config.cCodegenFlags(&codegen_flags, allocator);
 
@@ -834,23 +861,7 @@ pub fn compileCToObjects(
                 try args_list.append(allocator, sysroot.ptr);
             }
         }
-        // Target linked by the zig backend: the embedded clang has no libc
-        // headers for it. Point it at the bundled-zig libc include set
-        // (musl/glibc/darwin, mirroring `zig cc`) so `<string.h>`/`<stdio.h>`
-        // resolve.
-        // `-isystem` (not `-I`) so user `-I` anchors still win and these are
-        // searched as system headers (warnings suppressed). `-nostdlibinc`
-        // drops the standard system dirs (keeping clang's own builtin headers)
-        // so a host's `/usr/include` cannot supply a second libc behind
-        // these — the link resolves exactly one. See target.libcIncludeDirs.
-        if (selection.use_link_libc) {
-            const lh = libc.?;
-            try args_list.append(allocator, "-nostdlibinc");
-            for (lh.dirs) |dir| {
-                try args_list.append(allocator, "-isystem");
-                try args_list.append(allocator, (try allocator.dupeZ(u8, dir)).ptr);
-            }
-        }
+        for (libc_args.items) |arg| try args_list.append(allocator, arg.ptr);
         try args_list.append(allocator, opt_flag.ptr);
         try args_list.append(allocator, tls_flag.ptr);
         for (codegen_flags.items) |flag| try args_list.append(allocator, flag.ptr);
@@ -908,7 +919,7 @@ pub fn compileCToObjects(
                         info.defines,
                         cache_flags.items,
                         inc_dirs.items,
-                        libc_dirs,
+                        libc_args.items,
                         llvm_version,
                         selection.clang_triple,
                         target_config.sysroot,

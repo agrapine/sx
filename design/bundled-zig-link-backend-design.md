@@ -130,7 +130,10 @@ portable static output is the entire point.
 - `@import c` units compile against the libc headers zig carries for the
   link target (`target.libcIncludeDirs`): musl/glibc for Linux, and
   `any-darwin-any` for macOS off a Mac. On a Mac, or with `--sysroot`, macOS
-  units compile against the SDK.
+  units compile against the SDK. A C++ source of such a unit also compiles
+  against zig's libc++ headers (`lib/libcxx/include`, `lib/libcxxabi/include`)
+  with the `_LIBCPP_*` macros of `zig c++`, searched in zig's order: libc++,
+  clang's builtin headers, libc.
 
 ### 3.5 Activation truth table
 

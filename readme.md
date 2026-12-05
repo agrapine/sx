@@ -265,7 +265,7 @@ __stdinp  : *void @extern();
 };
 ```
 
-An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler.
+An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler. Where a build takes its libc headers from the bundled zig (a build that links through zig, such as `--self-contained`), a C++ source also takes the libc++ headers of that zig. sx adds no C++ runtime library to the link, so a C++ source uses no exceptions, no RTTI and no symbol of that library.
 
 ### Inline assembly
 
