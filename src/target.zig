@@ -1008,21 +1008,58 @@ pub const LibcHeaders = struct {
     /// The link target these headers belong to; the C compile targets it too.
     triple: []const u8,
     dirs: []const []const u8,
+    /// The libc++ and libc++abi header dirs of the same zig, for a C++ source.
+    cxx_dirs: []const []const u8,
+    /// The libc++ configuration macros (`NAME` or `NAME=VALUE`) of `zig c++`.
+    cxx_defines: []const []const u8,
 };
+
+/// The macros that `zig c++` defines for its libc++ headers: zig ships them no
+/// `__config_site`. The hardening mode is `NONE` because any other mode calls
+/// `std::__libcpp_verbose_abort` of the libc++ runtime, which the link does not
+/// add.
+pub fn libcxxDefines(layout: LibcHeaderLayout) []const []const u8 {
+    const common = [_][]const u8{
+        "_LIBCPP_ABI_VERSION=1",
+        "_LIBCPP_ABI_NAMESPACE=__1",
+        "_LIBCPP_HAS_THREADS=1",
+        "_LIBCPP_HAS_MONOTONIC_CLOCK",
+        "_LIBCPP_HAS_TERMINAL",
+        "_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS",
+        "_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
+        "_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0",
+        "_LIBCPP_HAS_FILESYSTEM=1",
+        "_LIBCPP_HAS_RANDOM_DEVICE",
+        "_LIBCPP_HAS_LOCALIZATION",
+        "_LIBCPP_HAS_UNICODE",
+        "_LIBCPP_HAS_WIDE_CHARACTERS",
+        "_LIBCPP_HAS_NO_STD_MODULES",
+        "_LIBCPP_PSTL_BACKEND_SERIAL",
+        "_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+    };
+    const linux_gnu = common ++ [_][]const u8{ "_LIBCPP_HAS_MUSL_LIBC=0", "_LIBCPP_HAS_TIME_ZONE_DATABASE" };
+    const linux_musl = common ++ [_][]const u8{ "_LIBCPP_HAS_MUSL_LIBC=1", "_LIBCPP_HAS_TIME_ZONE_DATABASE" };
+    const darwin = common ++ [_][]const u8{"_LIBCPP_HAS_MUSL_LIBC=0"};
+    return switch (layout) {
+        .linux => |plan| if (std.mem.eql(u8, plan.abi_suffix, "musl")) &linux_musl else &linux_gnu,
+        .darwin => &darwin,
+    };
+}
 
 /// The libc headers a `@import c` unit compiles against, plus the target they
 /// belong to. sx's embedded clang carries no target libc headers, so a
 /// `@import c` unit (sqlite, mbedTLS, …) needs these to find `string.h` /
 /// `stdio.h` at all; the dirs mirror the set `zig cc` searches (Linux:
 /// arch-abi, generic-libc, arch-any, any-linux-any; darwin: any-darwin-any)
-/// and come from the bundled/discovered zig's `lib/zig/libc/include`.
+/// and come from the bundled/discovered zig's `lib/zig/libc/include`. A C++
+/// source also takes the libc++ headers of that zig, as `zig c++` does.
 ///
 /// Returns null when the link does not go through the zig backend, or when it
 /// does but `libcHeaderTarget` names no zig header set — a system-cc link
 /// keeps the embedded clang's own header search (headers and linker then agree
 /// on the host libc).
 /// Errors loudly when zig or the expected header dirs can't be located.
-/// Caller owns the returned slice and each element.
+/// Caller owns `triple`, `dirs`, `cxx_dirs` and each of their elements.
 pub fn libcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfig) !?LibcHeaders {
     // The bundled-zig headers are correct only when the link goes
     // through the zig backend, so mirror selectZigLinker's decision exactly —
@@ -1057,17 +1094,29 @@ pub fn libcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfi
         },
         .darwin => try dirs.append(allocator, try requireDir(allocator, io, lib_dir, "any-darwin-any", zig_path)),
     }
-    return .{ .triple = header_target.triple, .dirs = try dirs.toOwnedSlice(allocator) };
+    const cxx_dirs = try allocator.alloc([]const u8, 2);
+    cxx_dirs[0] = try requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libcxx", "include" }), zig_path);
+    cxx_dirs[1] = try requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libcxxabi", "include" }), zig_path);
+    return .{
+        .triple = header_target.triple,
+        .dirs = try dirs.toOwnedSlice(allocator),
+        .cxx_dirs = cxx_dirs,
+        .cxx_defines = libcxxDefines(header_target.layout),
+    };
 }
 
 /// `<lib_dir>/libc/include/<sub>`, asserting it exists. Caller owns the slice.
 fn requireDir(allocator: std.mem.Allocator, io: std.Io, lib_dir: []const u8, sub: []const u8, zig_path: []const u8) ![]const u8 {
-    const d = try std.fs.path.join(allocator, &.{ lib_dir, "libc", "include", sub });
-    std.Io.Dir.access(.cwd(), io, d, .{}) catch {
-        std.debug.print("error: expected libc headers at '{s}' (from zig at '{s}') but the directory is missing\n", .{ d, zig_path });
+    return requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libc", "include", sub }), zig_path);
+}
+
+/// `dir`, a header dir of the zig at `zig_path`, asserting it exists.
+fn requireZigDir(io: std.Io, dir: []const u8, zig_path: []const u8) ![]const u8 {
+    std.Io.Dir.access(.cwd(), io, dir, .{}) catch {
+        std.debug.print("error: expected headers at '{s}' (from zig at '{s}') but the directory is missing\n", .{ dir, zig_path });
         return error.LinkError;
     };
-    return d;
+    return dir;
 }
 
 /// Resolve `<arch>-linux-<suffix>`, preferring the full arch spelling
