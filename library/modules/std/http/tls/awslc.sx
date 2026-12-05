@@ -1,7 +1,7 @@
-// The AWS-LC backend of std/http/tls.sx on Linux: Server (an
-// http.TlsAcceptor) and Client (an http.TlsDialer). After a TLS 1.3
-// handshake, Linux kernel TLS takes the record crypto of each direction that
-// it accepts the keys of.
+// The AWS-LC backend of std/http/tls.sx on Linux and macOS: Server (an
+// http.TlsAcceptor) and Client (an http.TlsDialer). On Linux, after a TLS 1.3
+// handshake, kernel TLS takes the record crypto of each direction that it
+// accepts the keys of.
 // AWS-LC keeps the random generator of each thread apart, and an RSA private
 // key takes no lock for the whole of a signature, so the handshakes of
 // several threads share the context of a Server and run at the same time.
@@ -15,6 +15,7 @@
 @import "modules/std/fs.sx";
 @import "vendors/awslc/awslc.sx";
 @import "modules/std/http/tls/common.sx";
+@import "modules/std/http/tls/sectrust.sx";
 
 // The errno of a read of a kTLS socket that met a record that is no
 // application data (Linux EIO).
@@ -49,6 +50,10 @@ private TlsSession :: struct {
     agreed: ?string = null;
     // The parts of a `writev` that go into one record.
     joined: List(u8);
+    // The client whose Security framework judges the server's chain as that
+    // of `host`, a copy from `a`.
+    judge: ?*Client = null;
+    host: string = "";
 
     // The step of a call on the session that gave `ret`.
     step :: (self: *TlsSession, ret: i32) -> http.TlsStep {
@@ -220,6 +225,7 @@ impl http.TlsConn for TlsSession {
         awslc.sx_awslc_ktls_clear(*self.keys);
         self.joined.deinit();
         a := self.a;
+        if self.host.len > 0 { a.deallocBytes(self.host.ptr); }
         mem.free(a, self);
     }
 }
@@ -442,6 +448,25 @@ impl http.TlsAcceptor for Server {
     }
 }
 
+// The answer of the Security framework on the chain that the server of the
+// client session `ssl` sent, under Trust.system on macOS: 0 trusted, 1 not.
+private tlsSecVerify :: (ssl: *void, alert: *u8) -> i32 @abi(.c) {
+    s := awslc.sx_awslc_verify_arg(ssl) as *TlsSession;
+    api := s.judge?!.sec?!;
+    chain := SecChain.open(*api);
+    defer chain.close();
+    i : usize = 0;
+    while true {
+        len : usize = 0;
+        der := awslc.sx_awslc_peer_cert(ssl, i, *len) ?? { break; };
+        if !chain.add(der, len as i64) { return 1; }
+        i += 1;
+    }
+    if i == 0 { return 1; }
+    if chain.trusts(s.host.ptr, s.host.len) { return 0; }
+    1
+}
+
 // Adds the PEM certificates of the file at `path` to the trust store of
 // `ctx`; false when it added none.
 private tlsTrustFile :: (ctx: *void, path: string) -> bool {
@@ -460,6 +485,8 @@ Client :: struct {
     ctx: *void = ---;
     a: Allocator = ---;
     alpn: Alpn;
+    // The Security framework under Trust.system on macOS.
+    sec: ?SecApi = null;
 
     // A client that checks each server against `trust`, from
     // `context.allocator`, which must outlive the client and each session
@@ -476,12 +503,16 @@ Client :: struct {
         defer if !done s.deinit();
         match trust {
             case .system: {
-                found := false;
-                for path in TLS_LINUX_BUNDLES {
-                    if !found and tlsTrustFile(s.ctx, path) { found = true; }
+                inline if @host.os == .macos {
+                    s.sec = secLoad() ?? { raise .Store; };
+                } else {
+                    found := false;
+                    for path in TLS_LINUX_BUNDLES {
+                        if !found and tlsTrustFile(s.ctx, path) { found = true; }
+                    }
+                    if !found { raise .Store; }
+                    awslc.sx_awslc_ctx_verify(s.ctx, 1);
                 }
-                if !found { raise .Store; }
-                awslc.sx_awslc_ctx_verify(s.ctx, 1);
             }
             case .ca: |caPem| {
                 if awslc.sx_awslc_ctx_trust_pem(s.ctx, caPem.ptr, caPem.len as usize) == 0 { raise .Cert; }
@@ -531,6 +562,15 @@ impl http.TlsDialer for Client {
         }
         s := mem.create(self.a, TlsSession);
         s.* = .{ ssl = ssl, fd = handle as i32, a = self.a, protocols = self.alpn.protocols.items, joined = .{ allocator = self.a } };
+        inline if @host.os == .macos {
+            if self.sec != null {
+                name := mem.alloc(self.a, u8, host.len);
+                @memcpy(name.ptr, host.ptr, host.len);
+                s.host = string{ ptr = name.ptr, len = host.len };
+                s.judge = self;
+                awslc.sx_awslc_verify_with(ssl, tlsSecVerify, s);
+            }
+        }
         return s;
     }
 }

@@ -46,10 +46,12 @@ two left out: `_XOPEN_SOURCE=700` (needed by upstream only under a strict
 
 ## Source changes (`sx:` in the upstream sources)
 
-`c/ssl/tls13_server.cc` carries one change: with
-`SSL_OP_CIPHER_SERVER_PREFERENCE`, the order of the server's TLS 1.3 suite
-list picks the suite, among those that the client offers. Upstream takes the
-client's order in TLS 1.3.
+- `c/ssl/tls13_server.cc`: with `SSL_OP_CIPHER_SERVER_PREFERENCE`, the order
+  of the server's TLS 1.3 suite list picks the suite, among those that the
+  client offers. Upstream takes the client's order in TLS 1.3.
+- `c/third_party/jitterentropy/jitterentropy-library/jitterentropy-base-user.h`:
+  no `#include <CoreServices/CoreServices.h>` on darwin. The file uses none
+  of it, and a macOS build with no SDK (`--self-contained`) does not have it.
 
 ## Updating
 

@@ -87,7 +87,8 @@
 
 #ifdef __MACH__
 #include <assert.h>
-#include <CoreServices/CoreServices.h>
+/* sx: no <CoreServices/CoreServices.h>, which a build with no macOS SDK does
+ * not have. The file uses none of it. */
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <unistd.h>

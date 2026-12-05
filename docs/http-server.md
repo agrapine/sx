@@ -773,9 +773,9 @@ main :: () -> i32 {
 ```
 
 - `std/http/tls.sx` implements the `TlsConn` / `TlsAcceptor` / `TlsDialer`
-  seam (TLS 1.2 + 1.3) over vendored AWS-LC 5.15.0 on Linux x86-64 and
-  aarch64, and over vendored mbedTLS v3.6.6 on each other target. The
-  caller does not select the backend. A connection is negotiated
+  seam (TLS 1.2 + 1.3) over vendored AWS-LC 5.15.0 on Linux and macOS,
+  x86-64 and aarch64, and over vendored mbedTLS v3.6.6 on each other target.
+  The caller does not select the backend. A connection is negotiated
   through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
   setup failure drops the connection — **it is never served in the clear**.
 - `Server.fromFiles(cert, key, opts)` loads a PEM cert chain + private key from
@@ -924,9 +924,9 @@ ENTRYPOINT ["/sx-app"]
 - **Cross-compile**: `sx build --target <triple>` (e.g. `x86_64-linux`,
   `aarch64-linux`). See [readme.md](../readme.md) for the cross-compilation
   details.
-- **TLS**: native TLS is vendored (AWS-LC on Linux x86-64 and aarch64,
-  mbedTLS elsewhere, compiled via `@import c`), so a build links the crypto
-  with no per-target archive to ship. See *Native TLS (HTTPS)* above. A
+- **TLS**: native TLS is vendored (AWS-LC on Linux and macOS, x86-64 and
+  aarch64, mbedTLS elsewhere, compiled via `@import c`), so a build links the
+  crypto with no per-target archive to ship. See *Native TLS (HTTPS)* above. A
   proxy can also terminate TLS.
 
 ### Observability

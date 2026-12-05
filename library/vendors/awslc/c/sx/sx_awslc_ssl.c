@@ -6,6 +6,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/pool.h>
 #include <openssl/x509.h>
 
 #include <errno.h>
@@ -275,6 +276,34 @@ int sx_awslc_client_host(SSL *ssl, const char *host)
         return -1;
     }
     return 0;
+}
+
+/* Makes the client session `ssl` take the answer of `cb` on the chain that the
+ * server sends, in place of a check against its trust store. `cb` finds `arg`
+ * by sx_awslc_verify_arg. */
+void sx_awslc_verify_with(SSL *ssl, enum ssl_verify_result_t (*cb)(SSL *, uint8_t *), void *arg)
+{
+    SSL_set_ex_data(ssl, 0, arg);
+    SSL_set_custom_verify(ssl, SSL_VERIFY_PEER, cb);
+}
+
+/* The `arg` of sx_awslc_verify_with on `ssl`. */
+void *sx_awslc_verify_arg(const SSL *ssl)
+{
+    return SSL_get_ex_data(ssl, 0);
+}
+
+/* The DER bytes of certificate `i` of the chain that the peer of `ssl` sent,
+ * the peer's own at 0, with their count at `*len`. NULL past the end. */
+const uint8_t *sx_awslc_peer_cert(const SSL *ssl, size_t i, size_t *len)
+{
+    const STACK_OF(CRYPTO_BUFFER) *chain = SSL_get0_peer_certificates(ssl);
+    if (chain == NULL || i >= sk_CRYPTO_BUFFER_num(chain)) {
+        return NULL;
+    }
+    const CRYPTO_BUFFER *cert = sk_CRYPTO_BUFFER_value(chain, i);
+    *len = CRYPTO_BUFFER_len(cert);
+    return CRYPTO_BUFFER_data(cert);
 }
 
 /* What the call on `ssl` that gave `ret` needs: 1 the socket readable, 2 the
