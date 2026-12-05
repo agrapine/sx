@@ -29,7 +29,6 @@ RUN printf 'int sx_cc_probe(void) { return 0; }\n' > /tmp/probe.c \
     && rm /tmp/probe.c /tmp/probe.so
 COPY --from=build /opt/sx /opt/sx
 COPY --from=build /opt/zig /opt/zig
-COPY --from=build /src/library /opt/sx/library
 # Forgejo actions (checkout, upload-artifact) and the npm builds of jobs run on
 # this bare binary; a job that runs npm brings its own.
 COPY --from=node:26.3.0-bookworm-slim@sha256:3fe807a03a4436e7bc76b7e84e6861899cd75c9028ae99bc00581940141ae150 /usr/local/bin/node /usr/local/bin/node
