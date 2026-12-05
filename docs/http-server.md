@@ -470,8 +470,8 @@ preface of HTTP/2 (prior knowledge). Every other connection is HTTP/1.x.
 Over TLS, offer both protocols:
 
 ```sx
-ts.setAlpn(.["h2", "http/1.1"]);
-cfg : http.Config = .{ …, tls = *ts, streamRequestBody = true };
+ts := try tls.Server.fromFiles("cert.pem", "key.pem", .{ alpn = .["h2", "http/1.1"] });
+cfg : http.Config = .{ …, tls = ts, streamRequestBody = true };
 ```
 
 On a worker loop, the loop drives an HTTP/2 connection on the read and write
@@ -750,59 +750,69 @@ The listener is configured entirely from `Config`:
 
 ### Native TLS (HTTPS)
 
-Serve HTTPS in-process — no reverse proxy required — by handing `Config.tls` an
-mbedTLS-backed acceptor. Only a program that imports the provider compiles the
+Serve HTTPS in-process — no reverse proxy required — by handing `Config.tls` a
+`tls.Server`. Only a program that imports `std/http/tls.sx` compiles the
 crypto; plaintext servers link none of it.
 
 ```sx
 @import "modules/std/http.sx";
-tls  :: @import "modules/std/http/tls_mbedtls.sx";
+tls :: @import "modules/std/http/tls.sx";
 
 main :: () -> i32 {
-    server : tls.TlsServer = .{};
-    server.setupFiles("cert.pem", "key.pem", context.allocator) catch |err| {
+    server := tls.Server.fromFiles("cert.pem", "key.pem", .{ alpn = .["h2", "http/1.1"] }) catch |err| {
         print("TLS setup failed: {}\n", err); return 1;
     };
+    defer server.deinit();
     cfg : http.Config = .{ port = 443 };
-    cfg.tls = xx @server;                       // null (the default) = plaintext
+    cfg.tls = server;                           // null (the default) = plaintext
     srv, e := http.Server.init(cfg, handler);
     if e { return 1; }
     srv.run();
-    server.deinit();
     0
 }
 ```
 
-- The provider (`std/http/tls_mbedtls.sx`) implements the `TlsConn` / `TlsAcceptor`
-  seam over vendored mbedTLS v3.6.6 (TLS 1.2 + 1.3). A connection is negotiated
+- `std/http/tls.sx` implements the `TlsConn` / `TlsAcceptor` / `TlsDialer`
+  seam (TLS 1.2 + 1.3) over vendored AWS-LC 5.15.0 on Linux and macOS,
+  x86-64 and aarch64, and over vendored mbedTLS v3.6.6 on each other target.
+  The caller does not select the backend. A connection is negotiated
   through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
   setup failure drops the connection — **it is never served in the clear**.
-- `setupFiles(cert, key, alloc)` loads a PEM cert chain + private key from disk;
-  `setup(certPem, keyPem, alloc)` takes the bytes directly. Both set the
-  server up in place, since its config points into it. A bad cert/key raises
-  a `TlsErr` naming the step that failed (`Read`, `Lock`, `Seed`, `Cert`,
-  `Key`, `Config`) with nothing left to `deinit`, and the server accepts **no**
-  TLS, never plaintext.
+- `Server.fromFiles(cert, key, opts)` loads a PEM cert chain + private key from
+  disk. `Server.fromPem(certPem, keyPem, opts)` takes the bytes directly. Both
+  take `context.allocator` and give a server that `deinit` frees. A bad
+  cert/key raises a `tls.Err` naming the step that failed (`Read`, `Seed`,
+  `Cert`, `Key`, `Config`, `Ticket`) with nothing left to `deinit`.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
-  vendored + cross-compiled (no system mbedTLS); a `--self-contained` build
-  links it statically into the binary — no per-target archive to ship.
-- **ALPN**: `server.setAlpn(protos)` advertises protocols in preference order
+  vendored (no system TLS library) and links into the binary.
+- **ALPN**: `opts.alpn` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
 - **Several loops**: the loops of the SO_REUSEPORT pattern may share one
-  `TlsServer`. mbedTLS locks an RSA key for the whole of each private-key
-  operation. Thus a call of a session's `handshake` that selects an RSA
-  identity gives the handshake a copy of its key that no other call holds until
-  this call returns. A private-key operation of the handshake runs at the same
-  time as those of other handshakes when it runs in the call that gave its
-  copy, as the signature of a TLS 1.3 or ECDHE handshake does unless that call
-  stops before it. In a later call, such as the decryption of a TLS 1.2 RSA key
-  exchange, another call can hold the copy, and the lock of the copy then makes
-  the operations of the two calls run one after the other.
+  `tls.Server`, and the handshakes of their threads take no lock of one
+  another. AWS-LC keeps a random generator for each thread, and an RSA
+  signature holds no lock. mbedTLS locks a DRBG for each output and an RSA
+  key for the whole of each private-key operation, so under mbedTLS each
+  thread that drives handshakes has a DRBG and a copy of each RSA key of its
+  own.
+- **Resumption**: the server sends a TLS 1.3 session ticket after each full
+  handshake, and resumes the session of a ticket a client offers.
+- **Kernel TLS**: on Linux, once a TLS 1.3 handshake is over, the session
+  gives the record crypto of each direction to the kernel (kTLS) where the
+  kernel has the `tls` module. With both directions in the kernel, an
+  AWS-LC session frees its `SSL` object, and an mbedTLS session frees its
+  record buffers. A close_notify from the peer is a clean end, a
+  NewSessionTicket is passed over, and a KeyUpdate moves the kernel to the
+  next key of the peer. The session answers a KeyUpdate that asks for an
+  update with a KeyUpdate of its own and the next sending key. Where the
+  kernel takes no keys, the backend keeps the records.
+- **Suites**: a TLS 1.3 server picks `TLS_AES_128_GCM_SHA256` first among the
+  suites the client offers.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
   `addSniCert` for bytes) serves an extra identity when the client's SNI
-  names `name` (exact, case-insensitive). No match falls back to the `setup`
-  cert — unknown/IP connections get the default identity, never a refusal.
+  names `name` (exact, case-insensitive). No match falls back to the cert of
+  `fromFiles` — unknown/IP connections get the default identity, never a
+  refusal.
 - **Client-cert auth (mTLS)**: `server.requireClientCertFiles(ca)` makes
   every handshake require a client certificate verifying against the CA chain
   (a self-signed client cert can BE the anchor). A cert-less or untrusted
@@ -914,9 +924,10 @@ ENTRYPOINT ["/sx-app"]
 - **Cross-compile**: `sx build --target <triple>` (e.g. `x86_64-linux`,
   `aarch64-linux`). See [readme.md](../readme.md) for the cross-compilation
   details.
-- **TLS**: native TLS is vendored (mbedTLS, compiled via `@import c`), so a
-  `--self-contained` build links the crypto statically with no per-target
-  archive to ship. See *Native TLS (HTTPS)* above; or terminate TLS at a proxy.
+- **TLS**: native TLS is vendored (AWS-LC on Linux and macOS, x86-64 and
+  aarch64, mbedTLS elsewhere, compiled via `@import c`), so a build links the
+  crypto with no per-target archive to ship. See *Native TLS (HTTPS)* above. A
+  proxy can also terminate TLS.
 
 ### Observability
 
@@ -984,21 +995,21 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Stable subset (cont.):**
 
-- **Native TLS (HTTPS)** — `Config.tls` over vendored mbedTLS (TLS 1.2 + 1.3),
-  with ALPN, SNI / multi-cert, and client-cert auth (mTLS); see *Native TLS
-  (HTTPS)* above. An explicit min-version pin is future work (needs a small C
-  shim — the mbedTLS setter is `static inline`).
+- **Native TLS (HTTPS)** — `Config.tls` over vendored AWS-LC or mbedTLS
+  (TLS 1.2 + 1.3), with ALPN, SNI / multi-cert, and client-cert auth (mTLS).
+  See *Native TLS (HTTPS)* above. An explicit min-version pin is future work.
 - **Blocking HTTP/1.1 client** (`http.Client`) — sessions
   (`open`/`openAddr`/`sendOn`/`recvOn`/`closeConn` under `ClientOpts`):
   resolver or `Addr` dialing (unix included), connect + per-op I/O
   timeouts, HTTPS through the `TlsDialer` seam
-  (`tls_mbedtls.TlsClientConfig` — `setup(.system)` verifies the chain
+  (`tls.Client` — `Client.init(.system)` verifies the chain
   and the hostname against the authorities the platform trusts: the
   Security framework on iOS and macOS, the distribution's CA bundle on
-  Linux, the system store on Android, and `TlsErr.Store` on any other
-  target; `setup(.ca{pem})` verifies against an explicit trust anchor
-  and the hostname, the loudly-named `setup(.insecure)` verifies
-  nothing; TLS 1.3 session tickets handled), chunked transfer decoding
+  Linux, the system store on Android, and `tls.Err.Store` on any other
+  target. `Client.init(.ca{pem})` and `Client.init(.caFile{path})` verify
+  against an explicit trust anchor and the hostname, and the loudly-named
+  `Client.init(.insecure)` verifies nothing. The client takes TLS 1.3
+  session tickets), chunked transfer decoding
   plus bounded transparent gzip/deflate content decoding, and truncated
   responses surfaced as errors — never a padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
@@ -1016,8 +1027,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   `ClientPool` adds single-threaded keep-alive reuse with a one-shot
   fresh-dial retry for the stale-keep-alive race.
 - **Blocking HTTP/2 client** (`http.H2Conn`) — one TLS connection to one
-  origin that agreed on `h2` through ALPN (`TlsClientConfig.setup(trust,
-  alpn = .["h2"])` offers it; `TlsConn.alpn()` answers what the handshake
+  origin that agreed on `h2` through ALPN (`tls.Client.init(trust,
+  .{ alpn = .["h2"] })` offers it, and `TlsConn.alpn()` answers what the handshake
   agreed on), carrying one request at a time: HPACK heads with Huffman
   strings and the dynamic table, CONTINUATION, padding, SETTINGS and PING
   answered, flow control in both directions, and `H2Err.Closed` for a

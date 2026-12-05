@@ -86,7 +86,12 @@ The script does these steps:
    compiler that `SX` names), compiles `sx/server.sx` with
    `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
-5. It runs `./scripts/validate.sh sx`. A failure stops the run.
+5. When `/proc/sys/net/ipv4/tcp_available_ulp` has no `tls`, it loads the
+   kernel module that sx needs for Linux kTLS: it runs `modprobe tls` in a
+   privileged container of the pinned `alpine` image `MODPROBE_IMAGE`.
+   When the kernel has no `tcp_available_ulp` or the module does not load,
+   the run stops. Then it runs `./scripts/validate.sh sx`. A failure stops
+   the run. With `SKIP_SX=1`, the run does neither step.
 6. It removes `results/<profile>/*/sx.json` for each profile of the run, so
    that a profile that sx fails or skips has no sx result. It writes the sx
    commit to `sx-commit`, in the parent directory of `HTTPARENA_CACHE`. It runs

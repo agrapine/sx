@@ -6,7 +6,8 @@
 // through the `mbedtls` scope (`mbedtls.mbedtls_ssl_init`,
 // `mbedtls.SslContext`), with NO system dependency and NO build flags:
 // the `@import c` unit below compiles c/library/*.c (109 upstream files,
-// sx_mbedtls_pk.c, sx_mbedtls_ssl.c and sx_mbedtls_x509.c) against the
+// sx_mbedtls_ktls.c, sx_mbedtls_pk.c, sx_mbedtls_ssl.c and sx_mbedtls_x509.c)
+// against the
 // sx-owned trimmed config
 // (c/include/mbedtls/mbedtls_config.h, in place of the stock one), and
 // every `@extern(mbedtls)` decl binds
@@ -24,9 +25,10 @@
 // Under the threading layer ctr_drbg and entropy each embed a
 // pthread_mutex_t, whose size is the libc's (Apple's 64 bytes is the
 // largest); no other context's size depends on the libc. Measured sizeof
-// (v3.6.6, the trimmed config, Apple): ssl_context 448 · ssl_config 352 ·
-// x509_crt 744 · pk_context 16 · ctr_drbg 416 · entropy 904. Re-probe after
-// any mbedTLS bump or config change.
+// (v3.6.6, the trimmed config, Apple): ssl_context 464 · ssl_config 352 ·
+// x509_crt 744 · pk_context 16 · ctr_drbg 416 · entropy 904 ·
+// ssl_ticket_context 336 · ssl_session 496. Re-probe after any mbedTLS bump or config change;
+// sx_mbedtls_ssl.c fails to compile where an SSL blob is too small.
 // =====================================================================
 
 mbedtls :: scope {
@@ -146,6 +148,7 @@ mbedtls :: scope {
         @source "c/library/x509write_csr.c";
         @source "c/library/sx_mbedtls_pk.c";
         @source "c/library/sx_mbedtls_ssl.c";
+        @source "c/library/sx_mbedtls_ktls.c";
         @source "c/library/sx_mbedtls_x509.c";
     };
 
@@ -161,6 +164,10 @@ mbedtls :: scope {
     PkContext   :: struct { slots: [6]i64; }
     // ctr_drbg     416 → 448 (56 slots)
     CtrDrbg     :: struct { slots: [56]i64; }
+    // ssl_ticket_context 336 → 368 (46 slots)
+    SslTicket   :: struct { slots: [46]i64; }
+    // ssl_session  496 → 528 (66 slots)
+    SslSession  :: struct { slots: [66]i64; }
     // entropy      904 → 936 (117 slots)
     Entropy     :: struct { slots: [117]i64; }
 
@@ -183,6 +190,54 @@ mbedtls :: scope {
         fRecvTimeout: *void,
     ) @extern(mbedtls);
 
+    // 1 while `ssl` holds the state of a handshake, 0 when it holds none
+    // (sx_mbedtls_ssl.c).
+    sx_mbedtls_ssl_handshake_held :: (ssl: *SslContext) -> i32 @extern(mbedtls);
+    // 1 when the TLS 1.3 handshake that the client `ssl` finished took a PSK
+    // key exchange, as the resumption of a ticket's session does
+    // (sx_mbedtls_ssl.c).
+    sx_mbedtls_ssl_tls13_client_resumed :: (ssl: *SslContext) -> i32 @extern(mbedtls);
+
+    // ── Sessions (client resumption) ────────────────────────────────────
+    mbedtls_ssl_session_init :: (session: *SslSession) @extern(mbedtls);
+    mbedtls_ssl_session_free :: (session: *SslSession) @extern(mbedtls);
+    // Copies the session of `ssl`, with the ticket a TLS 1.3 server gave it,
+    // into `session`.
+    mbedtls_ssl_get_session  :: (ssl: *SslContext, session: *SslSession) -> i32 @extern(mbedtls);
+    // The session that the next handshake of `ssl` offers to resume.
+    mbedtls_ssl_set_session  :: (ssl: *SslContext, session: *SslSession) -> i32 @extern(mbedtls);
+    // A nonzero `signal` makes mbedtls_ssl_read of a TLS 1.3 client keep each
+    // NewSessionTicket and give MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET.
+    mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets :: (conf: *SslConfig, signal: i32) @extern(mbedtls);
+
+    // ── Linux kernel TLS (sx_mbedtls_ktls.c) ────────────────────────────
+    // Gives the kernel the record crypto of the TLS 1.3 session `ssl` on
+    // its socket `fd` once the handshake is over: 0 where it takes neither
+    // direction (no tls module, TLS 1.2, another target), 1 where it takes
+    // the receiving direction alone, 3 where it takes both. With 3 the
+    // session holds no record buffer, and only mbedtls_ssl_free,
+    // mbedtls_ssl_get_alpn_protocol and the sx_mbedtls_ktls functions may
+    // take it.
+    sx_mbedtls_ssl_ktls_offload :: (ssl: *SslContext, fd: i32) -> i32 @extern(mbedtls);
+    // Reads the record that is no application data that a read of the kTLS
+    // socket `fd` of `ssl` failed on with EIO: 0 for close_notify, 1 for a
+    // NewSessionTicket or a KeyUpdate that asks for no update, 2 where the
+    // read would block, 3 for a KeyUpdate that asks for an update (the
+    // session owes the peer a KeyUpdate before its next application data),
+    // -1 for any other. After a KeyUpdate the kernel decrypts with the next
+    // key of the peer.
+    sx_mbedtls_ktls_control_record :: (ssl: *SslContext, fd: i32) -> i32 @extern(mbedtls);
+    // Sends a KeyUpdate whose request_update is `request` on the kTLS socket
+    // `fd` of `ssl`, and gives the kernel the next sending key: 0 when both
+    // are done, 2 where the socket takes no bytes (nothing is sent), -1
+    // where either fails.
+    sx_mbedtls_ktls_key_update :: (ssl: *SslContext, fd: i32, request: i32) -> i32 @extern(mbedtls);
+    // Sends a close_notify alert on a kTLS socket; best effort.
+    sx_mbedtls_ktls_close_notify :: (fd: i32) @extern(mbedtls);
+    // Writes the `n` strings at `parts` on a kTLS socket as one sendmsg:
+    // the bytes written, or -1 with errno.
+    sx_mbedtls_ktls_writev :: (fd: i32, parts: [*]string, n: i32) -> i64 @extern(mbedtls);
+
     // ── SSL config lifecycle ────────────────────────────────────────────
     mbedtls_ssl_config_init     :: (conf: *SslConfig) @extern(mbedtls);
     mbedtls_ssl_config_free     :: (conf: *SslConfig) @extern(mbedtls);
@@ -196,6 +251,43 @@ mbedtls :: scope {
     ) @extern(mbedtls);
 
     mbedtls_ssl_conf_own_cert :: (conf: *SslConfig, ownCert: *X509Crt, pkKey: *PkContext) -> i32 @extern(mbedtls);
+
+    // The suites of `conf`: IANA ids in preference order, ended by 0.
+    // mbedTLS stores the POINTER, so the list must outlive the config. A
+    // TLS 1.3 server picks the first suite of this list that the client
+    // offers (an sx change to ssl_tls13_server.c).
+    mbedtls_ssl_conf_ciphersuites :: (conf: *SslConfig, ciphersuites: [*]i32) @extern(mbedtls);
+    // Every suite of the build in mbedTLS's preference order, ended by 0.
+    mbedtls_ssl_list_ciphersuites :: () -> [*]i32 @extern(mbedtls);
+    MBEDTLS_TLS1_3_AES_128_GCM_SHA256 :i32: 0x1301;
+    // The IANA id of the suite that the handshake of `ssl` agreed on.
+    mbedtls_ssl_get_ciphersuite_id_from_ssl :: (ssl: *SslContext) -> i32 @extern(mbedtls);
+
+    // ── Session tickets ─────────────────────────────────────────────────
+    // A ticket context seals the state of each session that a server gives
+    // a client in a ticket, with a key of `cipher` that it makes with fRng
+    // and renews each `lifetime` seconds; a ticket expires after `lifetime`.
+    mbedtls_ssl_ticket_init  :: (ctx: *SslTicket) @extern(mbedtls);
+    mbedtls_ssl_ticket_free  :: (ctx: *SslTicket) @extern(mbedtls);
+    mbedtls_ssl_ticket_setup :: (
+        ctx: *SslTicket,
+        fRng: (*void, [*]u8, usize) -> i32 @abi(.c),
+        pRng: *void,
+        cipher: i32,
+        lifetime: u32,
+    ) -> i32 @extern(mbedtls);
+    // The ticket callbacks of a ticket context, for
+    // mbedtls_ssl_conf_session_tickets_cb.
+    mbedtls_ssl_ticket_write :: (pTicket: *void, session: *void, start: [*]u8, end: [*]u8, tlen: *usize, lifetime: *u32) -> i32 @abi(.c) @extern(mbedtls);
+    mbedtls_ssl_ticket_parse :: (pTicket: *void, session: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) @extern(mbedtls);
+    mbedtls_ssl_conf_session_tickets_cb :: (
+        conf: *SslConfig,
+        fTicketWrite: (*void, *void, [*]u8, [*]u8, *usize, *u32) -> i32 @abi(.c),
+        fTicketParse: (*void, *void, [*]u8, usize) -> i32 @abi(.c),
+        pTicket: *void,
+    ) @extern(mbedtls);
+    // mbedtls_cipher_type_t.
+    MBEDTLS_CIPHER_AES_256_GCM :i32: 16;
     // mbedtls_ssl_conf_min/max_tls_version are `static inline` in ssl.h (they
     // assign an opaque config field), so they expose NO linkable symbol and cannot
     // be bound here as extern. Pinning a min version needs a small C wrapper.

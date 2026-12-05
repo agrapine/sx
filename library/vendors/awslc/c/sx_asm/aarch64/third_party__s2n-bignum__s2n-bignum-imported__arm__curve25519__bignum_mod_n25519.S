@@ -1,0 +1,3 @@
+#if defined(__aarch64__)
+#include "../../third_party/s2n-bignum/s2n-bignum-imported/arm/curve25519/bignum_mod_n25519.S"
+#endif
