@@ -48,6 +48,7 @@ echo "  -> ok"
 run_check "tests + corpus (only progress on success)" ./tests/no_build_noise.sh
 run_check "corpus ignores an ambient stdlib"  ./tests/stdlib_pairing.sh
 run_check "shim compile carries the target"   ./tests/shim_target_flags.sh
+run_check "shim header change rebuilds"       ./tests/shim_header_rebuild.sh
 run_check "macOS build reads no SDK header"   ./tests/macos_bundled_libc.sh
 run_check "std file as the entry"             ./tests/std_file_as_entry.sh
 run_check "resolver-target xfail set"         ./tests/resolver-target/run_resolver_target.sh

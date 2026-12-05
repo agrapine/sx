@@ -44,7 +44,6 @@ pub const lsp = struct {
     pub const types = @import("lsp/types.zig");
     pub const document = @import("lsp/document.zig");
     pub const document_tests = @import("lsp/document.test.zig");
-    pub const corpus_sweep_tests = @import("lsp/corpus_sweep.test.zig");
 };
 
 test {
@@ -59,7 +58,6 @@ test {
     _ = lsp.server;
     _ = lsp.document;
     _ = lsp.document_tests;
-    _ = lsp.corpus_sweep_tests;
     _ = lsp.types;
     _ = lsp.transport;
 }

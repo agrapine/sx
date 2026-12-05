@@ -1383,7 +1383,7 @@ fn execAotPhaseCaught(
 /// Pool size: `SX_CORPUS_JOBS=<n>` wins; else `cores - 2`, never below 1.
 /// The subtraction leaves room for the build runner and the spawned `sx`
 /// processes' own threads.
-fn workerCount() usize {
+pub fn workerCount() usize {
     if (std.c.getenv("SX_CORPUS_JOBS")) |raw| {
         const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
         if (n > 0) return n;

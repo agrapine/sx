@@ -1,7 +1,8 @@
 const std = @import("std");
 const corpus_paths = @import("corpus_paths");
-const doc_mod = @import("document.zig");
-const imports = @import("../imports.zig");
+const sx = @import("sx");
+const doc_mod = sx.lsp.document;
+const imports = sx.imports;
 
 // Drives `DocumentStore.analyzeDocument` over every `.sx` file in the example
 // corpus in process. Analysis must complete without panicking; clean parse or
@@ -48,7 +49,6 @@ fn collectCorpusFiles(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) ![]
     return files.toOwnedSlice(alloc);
 }
 
-const max_workers: usize = 4;
 const batch_size: usize = 32;
 
 const SweepWorkerCtx = struct {
@@ -56,7 +56,7 @@ const SweepWorkerCtx = struct {
     next: *std.atomic.Value(usize),
     root_path: []const u8,
     verbose: bool,
-    errors: *[max_workers]?anyerror,
+    errors: []?anyerror,
 };
 
 fn sweepWorker(ctx: *const SweepWorkerCtx, slot: usize) void {
@@ -66,18 +66,21 @@ fn sweepWorker(ctx: *const SweepWorkerCtx, slot: usize) void {
 }
 
 fn sweepWorkerRun(ctx: *const SweepWorkerCtx) !void {
-    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    // `smp_allocator` reuses freed memory. On `page_allocator` each arena
+    // chunk is an mmap and an munmap, and the munmaps of many workers
+    // serialize in the kernel: the sweep then gets slower as workers are added.
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
-    var store_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var store_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer store_arena.deinit();
 
-    var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var file_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer file_arena.deinit();
 
     const lib_paths = [_][]const u8{corpus_paths.library_dir};
-    var store = doc_mod.DocumentStore.init(store_arena.allocator(), io, &lib_paths, std.heap.page_allocator);
+    var store = doc_mod.DocumentStore.init(store_arena.allocator(), io, &lib_paths, std.heap.smp_allocator);
     defer store.deinit();
     store.root_path = ctx.root_path;
 
@@ -106,21 +109,19 @@ fn sweepDirectory(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) !usize 
     // `heap.allocator`; initialize it on the main thread before spawning workers.
     _ = imports.canonicalizePath(alloc, ".") catch {};
 
-    const cores = std.Thread.getCpuCount() catch 4;
-    const desired = @max(@as(usize, 1), @min(max_workers, cores -| 2));
-    const worker_count = @min(desired, files.len);
-
-    var worker_errors: [max_workers]?anyerror = @splat(null);
+    const worker_count = @min(sx.corpus_run_tests.workerCount(), files.len);
+    const worker_errors = try alloc.alloc(?anyerror, worker_count);
+    @memset(worker_errors, null);
     var next = std.atomic.Value(usize).init(0);
     const ctx = SweepWorkerCtx{
         .files = files,
         .next = &next,
         .root_path = std.fs.path.dirname(corpus_paths.examples_dir) orelse "",
         .verbose = sweepVerbose(),
-        .errors = &worker_errors,
+        .errors = worker_errors,
     };
 
-    var threads: [max_workers]std.Thread = undefined;
+    const threads = try alloc.alloc(std.Thread, worker_count - 1);
     var spawned: usize = 0;
     for (1..worker_count) |slot| {
         threads[spawned] = std.Thread.spawn(.{}, sweepWorker, .{ &ctx, slot }) catch break;
@@ -129,7 +130,7 @@ fn sweepDirectory(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) !usize 
     sweepWorker(&ctx, 0);
     for (threads[0..spawned]) |t| t.join();
 
-    for (worker_errors[0..worker_count]) |maybe_err| {
+    for (worker_errors) |maybe_err| {
         if (maybe_err) |err| return err;
     }
     return files.len;

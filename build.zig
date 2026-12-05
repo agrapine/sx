@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const build_opts_mod = build_opts.createModule();
 
     const static_llvm = b.option(bool, "static-llvm", "Statically link LLVM (self-contained binary, no LLVM needed at runtime)") orelse false;
-    const llvm_prefix = b.option([]const u8, "llvm-prefix", "Path to LLVM installation") orelse "/opt/homebrew/opt/llvm@22";
+    const llvm_prefix = b.option([]const u8, "llvm-prefix", "Path to the LLVM 22 installation (default: found from the host OS and CPU)") orelse defaultLlvmPrefix(b.graph.io);
 
     const include_dir = b.fmt("{s}/include", .{llvm_prefix});
     const lib_dir = b.fmt("{s}/lib", .{llvm_prefix});
@@ -164,28 +164,18 @@ pub fn build(b: *std.Build) void {
         cc.addFileArg(b.path("clang_shim.cpp"));
         cc.addArg("-o");
         const shim_obj = cc.addOutputFileArg("clang_shim.o");
+        // The cache hashes the path of the `-I` directory, not the headers in
+        // it: the dependency file is what makes a change to clang_shim.h (or
+        // to an LLVM header) compile the object again.
+        cc.addArgs(&.{ "-MD", "-MF" });
+        _ = cc.addDepFileOutputArg("clang_shim.d");
         mod.addObjectFile(shim_obj);
     }
 
     if (static_llvm) {
         if (target_os == .windows) {
-            // Windows target: enumerate LLVM .lib files in prefix.
-            // Use the host-appropriate command to list files.
-            const libs_raw = if (builtin.os.tag == .windows) blk: {
-                const dir_cmd = b.fmt("dir /b {s}\\lib\\LLVM*.lib", .{llvm_prefix});
-                break :blk std.mem.trim(u8, b.run(&.{ "cmd.exe", "/c", dir_cmd }), " \t\n\r");
-            } else blk: {
-                break :blk std.mem.trim(u8, b.run(&.{ "ls", lib_dir }), " \t\n\r");
-            };
-            var libs_it = std.mem.tokenizeAny(u8, libs_raw, "\r\n");
-            while (libs_it.next()) |filename| {
-                const trimmed = std.mem.trim(u8, filename, " \t");
-                if (std.mem.endsWith(u8, trimmed, ".lib") and std.mem.startsWith(u8, trimmed, "LLVM")) {
-                    mod.linkSystemLibrary(
-                        trimmed[0 .. trimmed.len - 4],
-                        .{ .preferred_link_mode = .static },
-                    );
-                }
+            for (libFileNames(b, lib_dir, "LLVM", ".lib")) |file| {
+                mod.linkSystemLibrary(file[0 .. file.len - ".lib".len], .{ .preferred_link_mode = .static });
             }
             // Windows system libraries LLVM depends on
             const win_syslibs = [_][]const u8{
@@ -207,13 +197,8 @@ pub fn build(b: *std.Build) void {
             }
 
             // Clang static libraries (for clang_shim: header parsing + C compilation)
-            const clang_libs_raw = std.mem.trim(u8, b.run(&.{ "sh", "-c", b.fmt("ls {s}/lib/libclang*.a | xargs -n1 basename | sed 's/^lib//;s/\\.a$//'", .{llvm_prefix}) }), " \t\n\r");
-            var clang_libs_it = std.mem.tokenizeAny(u8, clang_libs_raw, "\n");
-            while (clang_libs_it.next()) |lib_name| {
-                const trimmed = std.mem.trim(u8, lib_name, " \t\r");
-                if (trimmed.len > 0) {
-                    mod.linkSystemLibrary(trimmed, .{ .preferred_link_mode = .static });
-                }
+            for (libFileNames(b, lib_dir, "libclang", ".a")) |file| {
+                mod.linkSystemLibrary(file["lib".len .. file.len - ".a".len], .{ .preferred_link_mode = .static });
             }
 
             // System libraries LLVM depends on — link statically where possible.
@@ -331,7 +316,10 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addRPathSpecial("@loader_path/../lib");
     }
 
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+    const sx_step = b.step("sx", "Build and install zig-out/bin/sx only");
+    sx_step.dependOn(&install_exe.step);
 
     // Install the stdlib alongside the binary so `<prefix>/bin/sx` finds
     // `<prefix>/library/modules/...` via the install-layout fallback in
@@ -365,7 +353,10 @@ pub fn build(b: *std.Build) void {
     // example. The runner test depends on the install step (below) so this
     // exists — and so the sibling library/ tree the binary loads is in place.
     corpus_opts.addOption([]const u8, "sx_exe", b.getInstallPath(.bin, "sx"));
-    mod.addOptions("corpus_paths", corpus_opts);
+    // One module for every importer: the LSP sweep imports it next to `sx`,
+    // and a compilation rejects one file in two modules.
+    const corpus_paths_mod = corpus_opts.createModule();
+    mod.addImport("corpus_paths", corpus_paths_mod);
 
     // Passed to `run_corpus` as runtime argv rather than `corpus_paths` so
     // toggling them does not recompile `sx`, `mod_tests`, or `corpus`.
@@ -379,9 +370,15 @@ pub fn build(b: *std.Build) void {
         "name",
         "Run only the named example(s): comma-separated repo-relative .sx paths (e.g. examples/0213-foo.sx)",
     );
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only the lexer and compiler unit tests whose names contain a filter",
+    ) orelse &.{};
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
+        .filters = test_filters,
     });
     for (jit_dlsym_symbols) |sym| {
         mod_tests.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
@@ -394,6 +391,46 @@ pub fn build(b: *std.Build) void {
     // binary must not run until `zig-out/bin/sx` + `zig-out/library` are
     // installed.
     run_mod_tests.step.dependOn(b.getInstallStep());
+
+    const lex_tests = b.addTest(.{
+        .root_module = lexmod,
+        .filters = test_filters,
+    });
+    const run_lex_tests = b.addRunArtifact(lex_tests);
+
+    const fmt_check = b.addFmt(.{
+        .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },
+        .check = true,
+    });
+
+    const unit_step = b.step("test-unit", "Install sx, run the lexer and compiler unit tests and check the Zig formatting");
+    unit_step.dependOn(b.getInstallStep());
+    unit_step.dependOn(&run_lex_tests.step);
+    unit_step.dependOn(&run_mod_tests.step);
+    unit_step.dependOn(&fmt_check.step);
+
+    const fmt_step = b.step("test-fmt", "Check the Zig formatting");
+    fmt_step.dependOn(&fmt_check.step);
+
+    const lsp_sweep_tests = b.addTest(.{
+        .name = "lsp-sweep",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lsp/corpus_sweep.test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "sx", .module = mod },
+                .{ .name = "corpus_paths", .module = corpus_paths_mod },
+            },
+        }),
+    });
+    const run_lsp_sweep = b.addRunArtifact(lsp_sweep_tests);
+    // The sweep reads examples/ and library/, and the build cache does not
+    // track them: the run must not be a cache hit.
+    run_lsp_sweep.has_side_effects = true;
+    const lsp_step = b.step("test-lsp", "Analyze every example with the LSP document store");
+    lsp_step.dependOn(&run_lsp_sweep.step);
 
     // The example sweep is the `main` of src/corpus_run.test.zig, built as its
     // own executable, and its run inherits stdio. The build runner shows the
@@ -411,13 +448,15 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    corpus.root_module.addOptions("corpus_paths", corpus_opts);
+    corpus.root_module.addImport("corpus_paths", corpus_paths_mod);
     const run_corpus = b.addRunArtifact(corpus);
     if (update_goldens) run_corpus.addArg("--update-goldens");
     if (name_filter) |filter| run_corpus.addArgs(&.{ "--name", filter });
     run_corpus.stdio = .inherit;
     run_corpus.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_corpus.step.dependOn(b.getInstallStep());
+    const corpus_step = b.step("test-corpus", "Run every example and compare it with its snapshots");
+    corpus_step.dependOn(&run_corpus.step);
 
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
@@ -438,23 +477,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-
-    const lex_tests = b.addTest(.{ .root_module = lexmod });
-    const run_lex_tests = b.addRunArtifact(lex_tests);
-
-    const test_step = b.step("test", "Run unit tests + the example regression suite");
-    test_step.dependOn(&run_lex_tests.step);
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_corpus.step);
-    test_step.dependOn(&imports_linux_check.step);
-    test_step.dependOn(&b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },
-        .check = true,
-    }).step);
+    const cross_step = b.step("test-cross", "Analyze the path layer against x86_64 Linux");
+    cross_step.dependOn(&imports_linux_check.step);
 
     // The comptime-evaluation suspension substrate switches stacks under a full
     // register clobber, so its correctness is a CODEGEN property: a Debug build
     // spills everything and can never observe a register the switch destroys.
+    const async_step = b.step("test-async", "Run the comptime suspension tests in ReleaseFast and ReleaseSmall");
     for ([_]std.builtin.OptimizeMode{ .ReleaseFast, .ReleaseSmall }) |mode| {
         const async_substrate_tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -463,6 +492,59 @@ pub fn build(b: *std.Build) void {
                 .optimize = mode,
             }),
         });
-        test_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
+        async_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
     }
+
+    const run_library_tests = b.addSystemCommand(&.{ b.getInstallPath(.bin, "sx"), "test", library_dir });
+    run_library_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_library_tests.step.dependOn(b.getInstallStep());
+    const lib_step = b.step("test-lib", "Run `sx test library` with the installed sx");
+    lib_step.dependOn(&run_library_tests.step);
+
+    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-cross, test-async and test-fmt");
+    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, cross_step, async_step, fmt_step }) |step| {
+        test_step.dependOn(step);
+    }
+}
+
+/// The LLVM 22 prefix of the host's package manager: Homebrew on macOS, whose
+/// prefix differs per CPU, the LLVM installer on Windows, and apt.llvm.org on
+/// Linux. A Linux host without the apt layout can hold a Homebrew layout at
+/// /opt/homebrew/opt/llvm@22.
+fn defaultLlvmPrefix(io: std.Io) []const u8 {
+    const candidates: []const []const u8 = switch (builtin.os.tag) {
+        .macos => switch (builtin.cpu.arch) {
+            .aarch64 => &.{"/opt/homebrew/opt/llvm@22"},
+            else => &.{"/usr/local/opt/llvm@22"},
+        },
+        .windows => &.{"C:\\Program Files\\LLVM"},
+        else => &.{ "/usr/lib/llvm-22", "/opt/homebrew/opt/llvm@22" },
+    };
+    for (candidates) |prefix| {
+        std.Io.Dir.accessAbsolute(io, prefix, .{}) catch continue;
+        return prefix;
+    }
+    return candidates[0];
+}
+
+/// The names of the entries of `dir_path` that start with `prefix` and end
+/// with `suffix`, sorted.
+fn libFileNames(b: *std.Build, dir_path: []const u8, prefix: []const u8, suffix: []const u8) []const []const u8 {
+    const io = b.graph.io;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err|
+        std.process.fatal("unable to open the LLVM library directory '{s}': {t}", .{ dir_path, err });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch |err| std.process.fatal("unable to read the LLVM library directory '{s}': {t}", .{ dir_path, err })) |entry| {
+        if (entry.kind == .directory) continue;
+        if (!std.mem.startsWith(u8, entry.name, prefix) or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThanBytes);
+    return names.items;
+}
+
+fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
 }
