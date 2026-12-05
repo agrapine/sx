@@ -4904,7 +4904,9 @@ prefix. So
 
 `is` and `in` chain with no operator of their tier: `a is T == b`,
 `a == b is T` and `a in b in c` are parse errors, and parentheses give the
-grouping (`(a is T) == b`). See [§12 Error Handling](#12-error-handling) for
+grouping (`(a is T) == b`). The right of `is` is a type, so an operator of
+tiers 4 to 12 directly after it is a parse error as well: `a is T & b` is
+written `(a is T) & b`. See [§12 Error Handling](#12-error-handling) for
 `catch`.
 
 ### Arithmetic
