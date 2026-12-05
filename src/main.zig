@@ -7,8 +7,12 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
 
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "__compile-c-object")) {
-        sx.c_import.runCompileWorker(allocator, io, args[2..]) catch std.process.exit(1);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "__compile-c-objects")) {
+        var jobs_buf: [64 * 1024]u8 = undefined;
+        var acks_buf: [1]u8 = undefined;
+        var jobs = std.Io.File.stdin().readerStreaming(io, &jobs_buf);
+        var acks = std.Io.File.stdout().writerStreaming(io, &acks_buf);
+        sx.c_import.runCompileWorker(allocator, io, &jobs.interface, &acks.interface) catch std.process.exit(1);
         return;
     }
 
@@ -37,6 +41,10 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "lsp")) {
         runLsp(allocator, io, stdlib_paths);
         return;
+    }
+
+    if (std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "build") or std.mem.eql(u8, command, "test")) {
+        sx.cache_dir.maintain(allocator, io, &compilerSelfHash);
     }
 
     // Test subcommand has its own path/filter/runner flag grammar
@@ -354,16 +362,18 @@ pub fn main(init: std.process.Init) !void {
         // (slower, never stale) — the key must always carry the compiler's
         // identity.
         const self_hash: ?u64 = if (enable_cache) compilerSelfHash(allocator, io) else null;
-        const use_cache = self_hash != null;
-        const key = sx.target.computeCacheKey(source, &comp.import_sources, target_config, self_hash orelse 0);
-        const cache_entry = cachePath(allocator, key, "run") catch std.process.exit(1);
+        const cache_entry: ?[:0]const u8 = if (self_hash) |h|
+            sx.cache_dir.compilerEntryPath(allocator, io, h, sx.target.computeCacheKey(source, &comp.import_sources, target_config, h), "run") catch std.process.exit(1)
+        else
+            null;
 
         timer.mark();
         const program: struct { object: sx.llvm_api.c.LLVMMemoryBufferRef, inputs: sx.run_cache.Inputs } = blk: {
-            if (use_cache) {
-                if (loadRunEntry(allocator, io, cache_entry)) |entry| {
+            if (cache_entry) |entry_path| {
+                if (loadRunEntry(allocator, io, entry_path)) |entry| {
+                    sx.cache_dir.markUsed(io, entry_path);
                     timer.record("cache");
-                    const object = sx.llvm_api.c.LLVMCreateMemoryBufferWithMemoryRangeCopy(entry.object.ptr, entry.object.len, cache_entry.ptr);
+                    const object = sx.llvm_api.c.LLVMCreateMemoryBufferWithMemoryRangeCopy(entry.object.ptr, entry.object.len, entry_path.ptr);
                     break :blk .{ .object = object, .inputs = entry.inputs };
                 }
             }
@@ -385,8 +395,10 @@ pub fn main(init: std.process.Init) !void {
             // Save the entry before the JIT takes ownership of the object.
             // A later hit skips lowering, so a compile whose warnings or
             // compile-time host effects would vanish is never cached.
-            if (use_cache and !comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects) {
-                saveRunEntry(allocator, io, cache_entry, .{ .inputs = inputs, .object = memoryBufferBytes(buf) });
+            if (cache_entry) |entry_path| {
+                if (!comp.diagnostics.hasWarnings() and !comp.ir_emitter.?.warned and !comp.ir_module.?.comptime_host_effects) {
+                    saveRunEntry(allocator, io, entry_path, .{ .inputs = inputs, .object = memoryBufferBytes(buf) });
+                }
             }
 
             break :blk .{ .object = buf, .inputs = inputs };
@@ -473,7 +485,7 @@ fn jitInputs(allocator: std.mem.Allocator, comp: *sx.core.Compilation, root: *co
 /// Compile C sources from @import c blocks to in-memory objects for the JIT.
 fn compileCForJIT(allocator: std.mem.Allocator, io: std.Io, c_units: []const sx.c_import.CImportInfo, target_config: sx.target.TargetConfig) ![]sx.llvm_api.c.LLVMMemoryBufferRef {
     if (c_units.len == 0) return &.{};
-    return try sx.c_import.compileCToObjects(allocator, io, c_units, target_config, .host_jit);
+    return try sx.c_import.compileCToObjects(allocator, io, c_units, target_config);
 }
 
 /// Compile C sources from @import c blocks to .o files for linking.
@@ -486,8 +498,8 @@ fn compileCForBuild(allocator: std.mem.Allocator, io: std.Io, comp: *sx.core.Com
         return try sx.c_import.compileCWithEmcc(allocator, io, c_infos, comp.target_config, tmp_dir);
     }
 
-    const obj_bufs = try sx.c_import.compileCToObjects(allocator, io, c_infos, comp.target_config, .linked_build);
-    return try sx.c_import.writeCObjectFiles(allocator, io, obj_bufs, tmp_dir);
+    const objects = try sx.c_import.compileCForLink(allocator, io, c_infos, comp.target_config);
+    return try sx.c_import.writeCObjectFiles(allocator, io, objects, tmp_dir);
 }
 
 /// Resolves `--cpu` (`TargetConfig.resolveCpu`) once `--target` is known.
@@ -1259,10 +1271,6 @@ pub fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
     return g_compiler_hash;
 }
 
-fn cachePath(allocator: std.mem.Allocator, key: u64, ext: []const u8) ![:0]const u8 {
-    return try std.fmt.allocPrintSentinel(allocator, ".sx-cache/{x:0>16}.{s}", .{ key, ext }, 0);
-}
-
 /// The cache entry at `cache_path`, or null when the cache holds none there.
 fn loadRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const u8) ?sx.run_cache.Entry {
     const bytes = std.Io.Dir.readFileAlloc(.cwd(), io, cache_path, allocator, .unlimited) catch return null;
@@ -1272,9 +1280,10 @@ fn loadRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const 
 fn saveRunEntry(allocator: std.mem.Allocator, io: std.Io, cache_path: [:0]const u8, entry: sx.run_cache.Entry) void {
     const data = sx.run_cache.encode(allocator, entry) catch return;
     defer allocator.free(data);
-    const tmp = std.fmt.allocPrint(allocator, ".sx-cache/.tmp-{d}", .{std.c.getpid()}) catch return;
+    const dir = std.fs.path.dirname(cache_path) orelse return;
+    const tmp = std.fmt.allocPrint(allocator, "{s}/.tmp-run-{d}", .{ dir, std.c.getpid() }) catch return;
     defer allocator.free(tmp);
-    std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch return;
+    std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
     std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch return;
     std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
         std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};

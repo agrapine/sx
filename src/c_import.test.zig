@@ -3,6 +3,7 @@ const ast = @import("ast.zig");
 const c_import = @import("c_import.zig");
 const target = @import("target.zig");
 const llvm = @import("llvm_api.zig");
+const corpus_paths = @import("corpus_paths");
 
 const SRC = "int f(void) { return 1; }";
 const HDR = "int f(void);";
@@ -432,26 +433,97 @@ test "collectIncludeDepBytes tracks a parent header reached through a symlinked 
     try std.testing.expectEqualStrings(real_shared, deps[1]);
 }
 
-test "runCompileWorker writes a valid cached object and reuses it on repeat invocation" {
+test "a compile worker compiles a job into the cache, acknowledges it, and acknowledges a job the cache holds" {
     const alloc = std.testing.allocator;
     const io = testIo();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.c", .data = "int sx_worker_fn(void) { return 7; }\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+    const good = try std.fs.path.join(alloc, &.{ dir_path, "good.c" });
+    defer alloc.free(good);
+    const good_obj = try std.fs.path.join(alloc, &.{ dir_path, "cache/good.o" });
+    defer alloc.free(good_obj);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "unit.c", .data = "int sx_worker_fn(void) { return 7; }\n" });
-    const src_path = try tmp.dir.realPathFileAlloc(io, "unit.c", alloc);
-    defer alloc.free(src_path);
-    const cache_path = try std.fmt.allocPrint(alloc, "{s}/cached.o", .{std.fs.path.dirname(src_path).?});
-    defer alloc.free(cache_path);
+    var records = std.ArrayList(u8).empty;
+    defer records.deinit(alloc);
+    try c_import.appendWorkerJob(alloc, &records, &.{ good_obj, good, "--", "-target", "x86_64-linux-gnu" });
+    try c_import.appendWorkerJob(alloc, &records, &.{ good_obj, good, "--", "-target", "x86_64-linux-gnu" });
 
-    try std.testing.expectError(error.InvalidArguments, c_import.runCompileWorker(alloc, io, &.{ cache_path, src_path, "--cpu" }));
+    var jobs: std.Io.Reader = .fixed(records.items);
+    var ack_buf: [8]u8 = undefined;
+    var acks: std.Io.Writer = .fixed(&ack_buf);
+    try c_import.runCompileWorker(alloc, io, &jobs, &acks);
+    try std.testing.expectEqualStrings("11", acks.buffered());
 
-    const args: []const []const u8 = &.{ cache_path, src_path, "--", "-target", "x86_64-linux-gnu" };
-    try c_import.runCompileWorker(alloc, io, args);
-    const obj_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, cache_path, alloc, .limited(1024 * 1024));
+    const obj_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, good_obj, alloc, .limited(1024 * 1024));
     defer alloc.free(obj_bytes);
     try std.testing.expect(c_import.objectMagicOk(obj_bytes));
+}
 
-    try c_import.runCompileWorker(alloc, io, args);
+test "a job record with an option and no value stops the compile worker" {
+    const alloc = std.testing.allocator;
+    var records = std.ArrayList(u8).empty;
+    defer records.deinit(alloc);
+    try c_import.appendWorkerJob(alloc, &records, &.{ "unit.o", "unit.c", "--cpu" });
+
+    var jobs: std.Io.Reader = .fixed(records.items);
+    var ack_buf: [8]u8 = undefined;
+    var acks: std.Io.Writer = .fixed(&ack_buf);
+    try std.testing.expectError(error.InvalidArguments, c_import.runCompileWorker(alloc, testIo(), &jobs, &acks));
+}
+
+test "a cold build of 20 C sources starts at most 16 compile workers, and a linked build reads each object at its cache path" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // A new key for each run: the cache in the working directory outlives it.
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const files = 20;
+    var sources: [files][]const u8 = undefined;
+    for (&sources, 0..) |*src, i| {
+        const name = try std.fmt.allocPrint(a, "f{d}.c", .{i});
+        const text = try std.fmt.allocPrint(a, "int sx_batch_{d}(void) {{ return {d}; }} /* {x} */\n", .{ i, i, nonce });
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = text });
+        src.* = try std.fs.path.join(a, &.{ dir_path, name });
+    }
+    const log_path = try std.fs.path.join(a, &.{ dir_path, "workers.log" });
+    const worker = try std.fmt.allocPrint(a, "#!/bin/sh\necho launch >> '{s}'\n'{s}' \"$@\"\necho \"exit $?\" >> '{s}'\n", .{ log_path, corpus_paths.sx_exe, log_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker.sh", .data = worker, .flags = .{ .permissions = .executable_file } });
+
+    c_import.setWorkerExe(try std.fs.path.join(a, &.{ dir_path, "worker.sh" }));
+    defer c_import.setWorkerExe(null);
+    const infos = [_]c_import.CImportInfo{.{ .sources = &sources, .includes = &.{}, .defines = &.{}, .flags = &.{} }};
+    const objects = try c_import.compileCForLink(a, io, &infos, .{ .self_contained = .off });
+    defer for (objects) |object| switch (object) {
+        .cached => |path| {
+            std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
+            std.Io.Dir.deleteFile(.cwd(), io, std.fmt.allocPrint(a, "{s}.lock", .{path}) catch continue) catch {};
+        },
+        .memory => |buf| llvm.c.LLVMDisposeMemoryBuffer(buf),
+    };
+
+    const log = std.Io.Dir.readFileAlloc(.cwd(), io, log_path, a, .limited(64 * 1024)) catch "";
+    const launches = std.mem.count(u8, log, "launch\n");
+    try std.testing.expect(launches <= 16);
+    if ((std.Thread.getCpuCount() catch 1) >= 4) try std.testing.expect(launches >= 2);
+    try std.testing.expectEqual(launches, std.mem.count(u8, log, "exit 0\n"));
+
+    try std.testing.expectEqual(@as(usize, files), objects.len);
+    for (objects) |object| {
+        try std.testing.expect(object == .cached);
+        const name = std.fs.path.basename(object.cached);
+        try std.testing.expect(std.mem.startsWith(u8, object.cached, ".sx-cache/c/"));
+        try std.testing.expectEqualStrings(name[0..2], std.fs.path.basename(std.fs.path.dirname(object.cached).?));
+    }
 }

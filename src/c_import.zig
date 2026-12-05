@@ -5,6 +5,7 @@ const Node = ast.Node;
 const c = llvm.c;
 const builtin = @import("builtin");
 const cvariadic_cursor = @import("ir/types.zig").cvariadic_cursor;
+const cache_dir = @import("cache_dir.zig");
 
 pub const CSourceLocation = struct {
     file: []const u8,
@@ -601,9 +602,10 @@ fn loadCachedObject(path: [:0]const u8) ?c.LLVMMemoryBufferRef {
 var g_cache_tmp_seq: std.atomic.Value(u64) = .init(0);
 var g_worker_exe: ?[]const u8 = null;
 
-/// Registers the `sx` executable path used to spawn parallel C compile workers.
-/// Leaves subprocess workers disabled when unset (such as in unit test binaries).
-pub fn setWorkerExe(path: []const u8) void {
+/// Registers the `sx` executable that runs the `__compile-c-objects` workers.
+/// With none registered (such as in unit test binaries), the build process
+/// compiles every C unit.
+pub fn setWorkerExe(path: ?[]const u8) void {
     g_worker_exe = path;
 }
 
@@ -660,46 +662,77 @@ const CacheLock = struct {
     }
 };
 
-/// Subprocess worker for `sx __compile-c-object <cache_path> <src> [--cpu <cpu>] [--features <features>] [-- <clang_args...>]`.
-pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    if (args.len < 2) return error.InvalidArguments;
-    const cache_path_arg = args[0];
-    const src_arg = args[1];
-    var cpu_arg: ?[]const u8 = null;
-    var features_arg: ?[]const u8 = null;
-    var clang_args: []const []const u8 = &.{};
+/// One job of a `sx __compile-c-objects` worker, from the fields
+/// `<cache_path> <src> [--cpu <cpu>] [--features <features>] [-- <clang_args...>]`.
+const WorkerJob = struct {
+    cache_path: []const u8,
+    src: []const u8,
+    cpu: ?[]const u8 = null,
+    features: ?[]const u8 = null,
+    clang_args: []const []const u8 = &.{},
 
-    var arg_i: usize = 2;
-    while (arg_i < args.len) : (arg_i += 1) {
-        if (std.mem.eql(u8, args[arg_i], "--")) {
-            clang_args = args[arg_i + 1 ..];
-            break;
-        } else if (std.mem.eql(u8, args[arg_i], "--cpu")) {
-            arg_i += 1;
-            if (arg_i >= args.len) return error.InvalidArguments;
-            cpu_arg = args[arg_i];
-        } else if (std.mem.eql(u8, args[arg_i], "--features")) {
-            arg_i += 1;
-            if (arg_i >= args.len) return error.InvalidArguments;
-            features_arg = args[arg_i];
-        } else {
-            return error.InvalidArguments;
+    fn parse(fields: []const []const u8) !WorkerJob {
+        if (fields.len < 2) return error.InvalidArguments;
+        var job: WorkerJob = .{ .cache_path = fields[0], .src = fields[1] };
+        var i: usize = 2;
+        while (i < fields.len) : (i += 1) {
+            if (std.mem.eql(u8, fields[i], "--")) {
+                job.clang_args = fields[i + 1 ..];
+                break;
+            } else if (std.mem.eql(u8, fields[i], "--cpu")) {
+                i += 1;
+                if (i >= fields.len) return error.InvalidArguments;
+                job.cpu = fields[i];
+            } else if (std.mem.eql(u8, fields[i], "--features")) {
+                i += 1;
+                if (i >= fields.len) return error.InvalidArguments;
+                job.features = fields[i];
+            } else {
+                return error.InvalidArguments;
+            }
         }
+        return job;
     }
+};
 
-    if (std.fs.path.dirname(cache_path_arg)) |dir| {
+/// Appends the record of one worker job to `out`: the field count, then each
+/// field, each ended by a NUL byte.
+pub fn appendWorkerJob(allocator: std.mem.Allocator, out: *std.ArrayList(u8), fields: []const []const u8) !void {
+    try out.print(allocator, "{d}\x00", .{fields.len});
+    for (fields) |field| {
+        try out.appendSlice(allocator, field);
+        try out.append(allocator, 0);
+    }
+}
+
+/// The `sx __compile-c-objects` worker. For each job record of `jobs` (see
+/// `appendWorkerJob`), it compiles the source into the cache unless the cache
+/// holds it, then writes `1` to `acks`, or `0` when the compile failed. It
+/// returns at the end of `jobs`.
+pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, jobs: *std.Io.Reader, acks: *std.Io.Writer) !void {
+    while (true) {
+        const count_field = jobs.takeSentinel(0) catch |err| switch (err) {
+            error.EndOfStream => if (jobs.bufferedLen() == 0) return else return error.InvalidArguments,
+            else => |e| return e,
+        };
+        const count = std.fmt.parseInt(usize, count_field, 10) catch return error.InvalidArguments;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const fields = try arena.alloc([]const u8, count);
+        for (fields) |*field| field.* = try arena.dupe(u8, try jobs.takeSentinel(0));
+        const job = try WorkerJob.parse(fields);
+        const compiled = if (compileWorkerJob(arena, io, job)) |_| true else |_| false;
+        try acks.writeByte(if (compiled) '1' else '0');
+        try acks.flush();
+    }
+}
+
+fn compileWorkerJob(allocator: std.mem.Allocator, io: std.Io, job: WorkerJob) !void {
+    if (std.fs.path.dirname(job.cache_path)) |dir| {
         std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
     }
-
-    const cache_path = try allocator.dupeZ(u8, cache_path_arg);
-    defer allocator.free(cache_path);
-    const src_z = try allocator.dupeZ(u8, src_arg);
-    defer allocator.free(src_z);
-    const cpu_z: ?[:0]u8 = if (cpu_arg) |cpu| try allocator.dupeZ(u8, cpu) else null;
-    defer if (cpu_z) |p| allocator.free(p);
-    const features_z: ?[:0]u8 = if (features_arg) |feat| try allocator.dupeZ(u8, feat) else null;
-    defer if (features_z) |p| allocator.free(p);
-
+    const cache_path = try allocator.dupeZ(u8, job.cache_path);
     var lock = CacheLock.acquire(allocator, cache_path);
     defer lock.release();
     if (loadCachedObject(cache_path)) |existing| {
@@ -707,36 +740,25 @@ pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, args: []const 
         return;
     }
 
-    const c_args_owned = try allocator.alloc([:0]u8, clang_args.len);
-    var duped: usize = 0;
-    defer {
-        for (c_args_owned[0..duped]) |s| allocator.free(s);
-        allocator.free(c_args_owned);
-    }
-    const c_args_ptrs = try allocator.alloc([*c]const u8, clang_args.len);
-    defer allocator.free(c_args_ptrs);
-    for (clang_args, 0..) |a, idx| {
-        c_args_owned[idx] = try allocator.dupeZ(u8, a);
-        duped += 1;
-        c_args_ptrs[idx] = c_args_owned[idx].ptr;
-    }
+    const src_z = try allocator.dupeZ(u8, job.src);
+    const cpu_z: ?[:0]u8 = if (job.cpu) |cpu| try allocator.dupeZ(u8, cpu) else null;
+    const features_z: ?[:0]u8 = if (job.features) |feat| try allocator.dupeZ(u8, feat) else null;
+    const c_args = try allocator.alloc([*c]const u8, job.clang_args.len);
+    for (job.clang_args, c_args) |arg, *c_arg| c_arg.* = (try allocator.dupeZ(u8, arg)).ptr;
 
-    const args_ptr: [*c][*c]const u8 = if (c_args_ptrs.len > 0) @ptrCast(c_args_ptrs.ptr) else null;
-    const cpu_ptr: ?[*:0]const u8 = if (cpu_z) |p| p.ptr else null;
-    const features_ptr: ?[*:0]const u8 = if (features_z) |p| p.ptr else null;
     var err_msg: [*c]u8 = null;
     const obj_buf = c.sx_clang_compile_to_object(
         src_z.ptr,
-        args_ptr,
-        @intCast(c_args_ptrs.len),
-        cpu_ptr,
-        features_ptr,
+        if (c_args.len > 0) @ptrCast(c_args.ptr) else null,
+        @intCast(c_args.len),
+        if (cpu_z) |p| p.ptr else null,
+        if (features_z) |p| p.ptr else null,
         &err_msg,
     );
     if (obj_buf == null) {
         if (err_msg) |e| {
             defer std.c.free(err_msg);
-            std.debug.print("clang compile error for '{s}': {s}\n", .{ src_arg, std.mem.span(e) });
+            std.debug.print("clang compile error for '{s}': {s}\n", .{ job.src, std.mem.span(e) });
         }
         return error.CompileError;
     }
@@ -745,31 +767,157 @@ pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, args: []const 
     if (!saveCachedObject(allocator, obj_buf, io, cache_path)) return error.CacheWriteFailed;
 }
 
-/// Compile C sources to native object files (in memory), through a
-/// persistent content-addressed cache (`.sx-cache/c-<key>.o`, default
-/// on). A `@source` unit recompiles only when its cache key changes —
-/// see `cSourceCacheKey` for what participates. Any cache-machinery
-/// failure (unreadable input for hashing, corrupt entry) falls back to
-/// a fresh compile; the cache can never fail a build.
-/// Returns list of LLVMMemoryBufferRef (each containing a .o file).
+/// The most processes that compile `jobs` jobs at one time: at most 16, and
+/// at most the CPU count minus 2.
+fn workerLimit(jobs: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @min(jobs, 16, @max(1, cpus -| 2));
+}
+
+/// Runs `Pool.run(pool)` on `count` threads and waits for them. `Pool.run`
+/// must not allocate: `sx.heap.allocator` serves one thread.
+fn runOnThreads(allocator: std.mem.Allocator, comptime Pool: type, pool: *Pool, count: usize) !void {
+    const threads = try allocator.alloc(std.Thread, count);
+    defer allocator.free(threads);
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, Pool.run, .{pool}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) Pool.run(pool);
+    for (threads[0..spawned]) |t| t.join();
+}
+
+/// `sx __compile-c-objects` workers: each thread starts one worker and gives
+/// it the next job record each time the worker acknowledges one.
+const CompileWorkers = struct {
+    io: std.Io,
+    argv: []const []const u8,
+    records: []const []const u8,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *CompileWorkers) void {
+        var child = std.process.spawn(self.io, .{
+            .argv = self.argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch return;
+        self.feed(child.stdin.?, child.stdout.?);
+        child.stdin.?.close(self.io);
+        child.stdin = null;
+        _ = child.wait(self.io) catch {};
+    }
+
+    /// Returns when no job is left or the worker stops answering. The build
+    /// process compiles each job that no worker put in the cache.
+    fn feed(self: *CompileWorkers, jobs: std.Io.File, acks: std.Io.File) void {
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.records.len) return;
+            jobs.writeStreamingAll(self.io, self.records[idx]) catch return;
+            var ack: [1]u8 = undefined;
+            while ((acks.readStreaming(self.io, &.{&ack}) catch return) == 0) {}
+        }
+    }
+};
+
+/// Runs each argv as one process, at most `workerLimit` at one time.
+const ProcessPool = struct {
+    io: std.Io,
+    argvs: []const []const []const u8,
+    results: []Result,
+    next: std.atomic.Value(usize) = .init(0),
+
+    const Result = enum { not_started, failed, succeeded };
+
+    fn run(self: *ProcessPool) void {
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.argvs.len) return;
+            var child = std.process.spawn(self.io, .{ .argv = self.argvs[idx] }) catch continue;
+            const term = child.wait(self.io) catch {
+                self.results[idx] = .failed;
+                continue;
+            };
+            self.results[idx] = if (term == .exited and term.exited == 0) .succeeded else .failed;
+        }
+    }
+};
+
+/// An object of an `@import c` source for a linker.
+pub const CObject = union(enum) {
+    /// An object in the cache, which the linker reads at this path.
+    cached: [:0]const u8,
+    /// An object in memory only.
+    memory: c.LLVMMemoryBufferRef,
+};
+
+const CompiledObject = struct {
+    src: []const u8,
+    buf: c.LLVMMemoryBufferRef,
+    /// The cache entry that holds the bytes of `buf`.
+    cached: ?[:0]const u8,
+};
+
+/// Compiles the C sources of `infos` for the JIT, each to an object in memory.
 pub fn compileCToObjects(
     allocator: std.mem.Allocator,
     io: std.Io,
     infos: []const CImportInfo,
     target_config: @import("target.zig").TargetConfig,
-    purpose: CCompilePurpose,
 ) ![]c.LLVMMemoryBufferRef {
+    const compiled = try compileCObjects(allocator, io, infos, target_config, .host_jit);
+    const bufs = try allocator.alloc(c.LLVMMemoryBufferRef, compiled.len);
+    for (compiled, bufs) |obj, *buf| buf.* = obj.buf;
+    return bufs;
+}
+
+/// Compiles the C sources of `infos` for a linker. A linker reads each cached
+/// object at its cache path, with no copy.
+pub fn compileCForLink(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    infos: []const CImportInfo,
+    target_config: @import("target.zig").TargetConfig,
+) ![]CObject {
+    const compiled = try compileCObjects(allocator, io, infos, target_config, .linked_build);
+    const objects = try allocator.alloc(CObject, compiled.len);
+    for (compiled, objects) |obj, *object| {
+        if (obj.cached) |path| {
+            c.LLVMDisposeMemoryBuffer(obj.buf);
+            object.* = .{ .cached = path };
+        } else {
+            object.* = .{ .memory = obj.buf };
+        }
+    }
+    return objects;
+}
+
+/// Compiles C sources to native objects through the persistent
+/// content-addressed cache (`.sx-cache/c/<hh>/<key>.o`, see `cache_dir`).
+/// A `@source` unit recompiles only when its cache key changes; see
+/// `cSourceCacheKey` for what participates. When two or more units miss,
+/// at most `workerLimit` `sx __compile-c-objects` workers compile them, each
+/// many units. Any cache-machinery failure (unreadable input for hashing,
+/// corrupt entry, a worker that stops) falls back to a compile in this
+/// process; the cache can never fail a build.
+fn compileCObjects(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    infos: []const CImportInfo,
+    target_config: @import("target.zig").TargetConfig,
+    purpose: CCompilePurpose,
+) ![]CompiledObject {
     const CompileJob = struct {
         src: []const u8,
-        src_z: ?[:0]const u8,
+        src_z: [:0]const u8,
         args_ptr: [*c][*c]const u8,
         args_len: c_int,
         cache_path: ?[:0]const u8,
         obj_buf: ?c.LLVMMemoryBufferRef = null,
     };
 
-    var obj_bufs = std.ArrayList(c.LLVMMemoryBufferRef).empty;
-    var labels = std.ArrayList([]const u8).empty; // source path per buffer, for diagnostics
     var jobs = std.ArrayList(CompileJob).empty;
     defer jobs.deinit(allocator);
     var cacheable_misses = std.ArrayList(usize).empty;
@@ -926,16 +1074,16 @@ pub fn compileCToObjects(
                         std.mem.span(target_config.getCpu()),
                         std.mem.span(target_config.getFeatures()),
                     );
-                    cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
+                    cache_path = try cache_dir.cEntryPath(allocator, key, "o");
                     cached_obj = loadCachedObject(cache_path.?);
+                    if (cached_obj != null) cache_dir.markUsed(io, cache_path.?);
                 } else |_| {}
             }
 
             const job_idx = jobs.items.len;
-            const src_z: ?[:0]const u8 = if (cached_obj == null) try allocator.dupeZ(u8, src) else null;
             try jobs.append(allocator, .{
                 .src = src,
-                .src_z = src_z,
+                .src_z = try allocator.dupeZ(u8, src),
                 .args_ptr = args_ptr,
                 .args_len = args_len,
                 .cache_path = cache_path,
@@ -947,117 +1095,59 @@ pub fn compileCToObjects(
         }
     }
 
-    if (cacheable_misses.items.len > 0) {
-        std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch {};
-    }
-
     if (g_worker_exe) |worker_exe| {
-        if (cacheable_misses.items.len >= 2) {
-            const cpus = std.Thread.getCpuCount() catch 1;
-            const max_workers: usize = @min(16, @max(1, cpus -| 2));
-            const worker_count: usize = @min(cacheable_misses.items.len, max_workers);
-            if (worker_count >= 2) {
-                const cpu_str = std.mem.span(target_config.getCpu());
-                const features_opt: ?[]const u8 = if (target_config.features) |f| std.mem.span(f) else null;
-                // Build every child argv on the main thread: `sx.heap.allocator`
-                // serves one thread, so worker threads only spawn and wait via `io`.
-                const worker_argvs = try allocator.alloc([]const []const u8, cacheable_misses.items.len);
-                var built_argvs: usize = 0;
-                defer {
-                    for (worker_argvs[0..built_argvs]) |argv| allocator.free(argv);
-                    allocator.free(worker_argvs);
+        const worker_count = workerLimit(cacheable_misses.items.len);
+        if (cacheable_misses.items.len >= 2 and worker_count >= 2) {
+            const cpu_str = std.mem.span(target_config.getCpu());
+            // Built on this thread: the worker threads do not allocate.
+            const records = try allocator.alloc([]const u8, cacheable_misses.items.len);
+            var fields = std.ArrayList([]const u8).empty;
+            for (cacheable_misses.items, records) |job_idx, *record| {
+                const job = jobs.items[job_idx];
+                fields.clearRetainingCapacity();
+                try fields.appendSlice(allocator, &.{ job.cache_path.?, job.src, "--cpu", cpu_str });
+                if (target_config.features) |f| try fields.appendSlice(allocator, &.{ "--features", std.mem.span(f) });
+                const c_argc: usize = @intCast(job.args_len);
+                if (c_argc > 0) {
+                    try fields.append(allocator, "--");
+                    for (job.args_ptr[0..c_argc]) |arg| try fields.append(allocator, std.mem.span(arg));
                 }
-                for (cacheable_misses.items, 0..) |job_idx, m_idx| {
-                    const job = jobs.items[job_idx];
-                    const c_argc: usize = @intCast(job.args_len);
-                    const feat_len: usize = if (features_opt != null) 2 else 0;
-                    const clang_len: usize = if (c_argc > 0) 1 + c_argc else 0;
-                    const argv = try allocator.alloc([]const u8, 6 + feat_len + clang_len);
-                    var k: usize = 0;
-                    argv[k] = worker_exe;
-                    k += 1;
-                    argv[k] = "__compile-c-object";
-                    k += 1;
-                    argv[k] = job.cache_path.?;
-                    k += 1;
-                    argv[k] = job.src;
-                    k += 1;
-                    argv[k] = "--cpu";
-                    k += 1;
-                    argv[k] = cpu_str;
-                    k += 1;
-                    if (features_opt) |feat| {
-                        argv[k] = "--features";
-                        k += 1;
-                        argv[k] = feat;
-                        k += 1;
-                    }
-                    if (c_argc > 0) {
-                        argv[k] = "--";
-                        k += 1;
-                        for (0..c_argc) |arg_i| {
-                            argv[k] = std.mem.span(job.args_ptr[arg_i]);
-                            k += 1;
-                        }
-                    }
-                    std.debug.assert(k == argv.len);
-                    worker_argvs[m_idx] = argv;
-                    built_argvs += 1;
-                }
-
-                const WorkerCtx = struct {
-                    io: std.Io,
-                    argvs: []const []const []const u8,
-                    next_idx: std.atomic.Value(usize),
-
-                    fn run(ctx: *@This()) void {
-                        while (true) {
-                            const m_idx = ctx.next_idx.fetchAdd(1, .monotonic);
-                            if (m_idx >= ctx.argvs.len) return;
-                            var child = std.process.spawn(ctx.io, .{
-                                .argv = ctx.argvs[m_idx],
-                                .stdin = .ignore,
-                                .stdout = .ignore,
-                                .stderr = .ignore,
-                            }) catch continue;
-                            _ = child.wait(ctx.io) catch {};
-                        }
-                    }
-                };
-
-                var worker_ctx: WorkerCtx = .{
-                    .io = io,
-                    .argvs = worker_argvs,
-                    .next_idx = .init(0),
-                };
-                const threads = try allocator.alloc(std.Thread, worker_count);
-                defer allocator.free(threads);
-                var spawned: usize = 0;
-                for (0..worker_count) |_| {
-                    threads[spawned] = std.Thread.spawn(.{}, WorkerCtx.run, .{&worker_ctx}) catch break;
-                    spawned += 1;
-                }
-                for (threads[0..spawned]) |t| t.join();
+                var bytes = std.ArrayList(u8).empty;
+                try appendWorkerJob(allocator, &bytes, fields.items);
+                record.* = try bytes.toOwnedSlice(allocator);
             }
+            var workers: CompileWorkers = .{
+                .io = io,
+                .argv = &.{ worker_exe, "__compile-c-objects" },
+                .records = records,
+            };
+            try runOnThreads(allocator, CompileWorkers, &workers, worker_count);
         }
     }
 
+    var compiled = std.ArrayList(CompiledObject).empty;
     for (jobs.items) |*job| {
+        var in_cache = job.obj_buf != null;
         if (job.obj_buf == null) {
             if (job.cache_path) |cp| {
                 job.obj_buf = loadCachedObject(cp);
+                in_cache = job.obj_buf != null;
             }
         }
         if (job.obj_buf == null) {
+            if (job.cache_path) |cp| {
+                if (std.fs.path.dirname(cp)) |dir| std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
+            }
             var lock: CacheLock = if (job.cache_path) |cp| CacheLock.acquire(allocator, cp) else .{};
             defer lock.release();
             if (job.cache_path) |cp| {
                 job.obj_buf = loadCachedObject(cp);
+                in_cache = job.obj_buf != null;
             }
             if (job.obj_buf == null) {
                 var err_msg: [*c]u8 = null;
                 const obj_buf = c.sx_clang_compile_to_object(
-                    job.src_z.?.ptr,
+                    job.src_z.ptr,
                     job.args_ptr,
                     job.args_len,
                     target_config.getCpu(),
@@ -1073,12 +1163,15 @@ pub fn compileCToObjects(
                     return error.CompileError;
                 }
 
-                if (job.cache_path) |cp| _ = saveCachedObject(allocator, obj_buf, io, cp);
+                if (job.cache_path) |cp| in_cache = saveCachedObject(allocator, obj_buf, io, cp);
                 job.obj_buf = obj_buf;
             }
         }
-        try obj_bufs.append(allocator, job.obj_buf.?);
-        try labels.append(allocator, job.src);
+        try compiled.append(allocator, .{
+            .src = job.src,
+            .buf = job.obj_buf.?,
+            .cached = if (in_cache) job.cache_path.? else null,
+        });
     }
 
     // Cross-object duplicate strong definitions are diagnosed here, before
@@ -1088,9 +1181,9 @@ pub fn compileCToObjects(
     // remains the backstop.
     var sym_owner = std.StringHashMap(usize).init(allocator);
     defer sym_owner.deinit();
-    for (obj_bufs.items, 0..) |buf, i| {
+    for (compiled.items, 0..) |obj, i| {
         var err_msg: [*c]u8 = null;
-        const list = c.sx_clang_object_strong_definitions(buf, &err_msg);
+        const list = c.sx_clang_object_strong_definitions(obj.buf, &err_msg);
         if (list == null) {
             if (err_msg != null) c.LLVMDisposeMessage(err_msg);
             continue;
@@ -1104,7 +1197,7 @@ pub fn compileCToObjects(
             if (gop.found_existing) {
                 if (gop.value_ptr.* != i) {
                     const disp = if (std.mem.startsWith(u8, nm, prefix)) nm[prefix.len..] else nm;
-                    std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, labels.items[gop.value_ptr.*], labels.items[i] });
+                    std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, compiled.items[gop.value_ptr.*].src, obj.src });
                     return error.CompileError;
                 }
             } else {
@@ -1113,11 +1206,9 @@ pub fn compileCToObjects(
         }
     }
 
-    return try obj_bufs.toOwnedSlice(allocator);
+    return try compiled.toOwnedSlice(allocator);
 }
 
-/// Compile C sources using emcc for Emscripten/WASM targets.
-/// Shells out to `emcc -c` for each source file, returns temp object file paths.
 // First line of `emcc --version` (the toolchain component of emcc
 // cache keys); "" when it cannot be determined — keys then share one
 // unversioned bucket, which only risks staleness across emsdk
@@ -1133,6 +1224,9 @@ fn emccVersionLine(allocator: std.mem.Allocator, io: std.Io) []const u8 {
     return std.mem.trim(u8, line, " \t\r\n");
 }
 
+/// Compiles C sources with `emcc -c` for Emscripten/WASM targets, at most
+/// `workerLimit` at one time, and returns the object paths for the linker: a
+/// cached object at its cache path, a new object in `tmp_dir`.
 pub fn compileCWithEmcc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1140,8 +1234,14 @@ pub fn compileCWithEmcc(
     target_config: @import("target.zig").TargetConfig,
     tmp_dir: []const u8,
 ) ![]const []const u8 {
+    const EmccJob = struct {
+        src: []const u8,
+        out_path: []const u8,
+        cache_path: ?[:0]const u8,
+    };
     var paths = std.ArrayList([]const u8).empty;
-    var obj_idx: usize = 0;
+    var jobs = std.ArrayList(EmccJob).empty;
+    var argvs = std.ArrayList([]const []const u8).empty;
     var dep_cache = IncludeDepCache.init(allocator, io);
     defer dep_cache.deinit();
 
@@ -1201,19 +1301,17 @@ pub fn compileCWithEmcc(
                         std.mem.span(target_config.getCpu()),
                         std.mem.span(target_config.getFeatures()),
                     );
-                    cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
+                    cache_path = try cache_dir.cEntryPath(allocator, key, "o");
                     if (loadCachedObject(cache_path.?)) |cached| {
-                        // The linker only reads it — hand the cache path over
-                        // directly, no copy into tmp_dir.
                         c.LLVMDisposeMemoryBuffer(cached);
+                        cache_dir.markUsed(io, cache_path.?);
                         try paths.append(allocator, cache_path.?);
                         continue;
                     }
                 } else |_| {}
             }
 
-            const out_path = try std.fmt.allocPrint(allocator, "{s}/sx_emcc_{d}.o", .{ tmp_dir, obj_idx });
-            obj_idx += 1;
+            const out_path = try std.fmt.allocPrint(allocator, "{s}/sx_emcc_{d}.o", .{ tmp_dir, jobs.items.len });
 
             var argv = std.ArrayList([]const u8).empty;
             try argv.appendSlice(allocator, &.{ emcc, "-c", opt_flag, src, "-o", out_path });
@@ -1234,59 +1332,74 @@ pub fn compileCWithEmcc(
                 try argv.append(allocator, flag);
             }
 
-            const argv_slice = try argv.toOwnedSlice(allocator);
-            var child = std.process.spawn(io, .{ .argv = argv_slice }) catch {
-                std.debug.print("error: failed to spawn emcc for '{s}'\n", .{src});
-                return error.CompileError;
-            };
-            const result = child.wait(io) catch return error.CompileError;
-            if (result != .exited or result.exited != 0) {
-                std.debug.print("error: emcc failed for '{s}'\n", .{src});
-                return error.CompileError;
-            }
-
-            if (cache_path) |cp| {
-                const seq = g_cache_tmp_seq.fetchAdd(1, .monotonic);
-                if (std.fmt.allocPrint(allocator, ".sx-cache/.tmp-c-{d}-{d}", .{ std.c.getpid(), seq })) |tmp| {
-                    defer allocator.free(tmp);
-                    std.Io.Dir.createDirPath(.cwd(), io, ".sx-cache") catch {};
-                    if (std.Io.Dir.copyFile(.cwd(), out_path, .cwd(), tmp, io, .{})) |_| {
-                        std.Io.Dir.rename(.cwd(), tmp, .cwd(), cp, io) catch {
-                            std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
-                        };
-                    } else |_| {}
-                } else |_| {}
-            }
+            try argvs.append(allocator, try argv.toOwnedSlice(allocator));
+            try jobs.append(allocator, .{ .src = src, .out_path = out_path, .cache_path = cache_path });
             try paths.append(allocator, out_path);
         }
     }
 
+    if (jobs.items.len == 0) return try paths.toOwnedSlice(allocator);
+
+    const results = try allocator.alloc(ProcessPool.Result, jobs.items.len);
+    @memset(results, .not_started);
+    var pool: ProcessPool = .{ .io = io, .argvs = argvs.items, .results = results };
+    try runOnThreads(allocator, ProcessPool, &pool, workerLimit(jobs.items.len));
+
+    var failed = false;
+    for (jobs.items, results) |job, result| switch (result) {
+        .not_started => {
+            std.debug.print("error: failed to spawn emcc for '{s}'\n", .{job.src});
+            failed = true;
+        },
+        .failed => {
+            std.debug.print("error: emcc failed for '{s}'\n", .{job.src});
+            failed = true;
+        },
+        .succeeded => if (job.cache_path) |cp| copyIntoCache(allocator, io, job.out_path, cp),
+    };
+    if (failed) return error.CompileError;
+
     return try paths.toOwnedSlice(allocator);
 }
 
-/// For build mode: write .o buffers to temp files, return paths for the linker.
+/// Copies the object at `path` to the cache entry `cache_path`. A failure
+/// leaves the cache without the entry.
+fn copyIntoCache(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cache_path: [:0]const u8) void {
+    const dir = std.fs.path.dirname(cache_path) orelse ".";
+    const seq = g_cache_tmp_seq.fetchAdd(1, .monotonic);
+    const tmp = std.fmt.allocPrint(allocator, "{s}/.tmp-c-{d}-{d}", .{ dir, std.c.getpid(), seq }) catch return;
+    defer allocator.free(tmp);
+    std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
+    std.Io.Dir.copyFile(.cwd(), path, .cwd(), tmp, io, .{}) catch return;
+    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+    };
+}
+
+/// The paths a linker reads `objects` from: a cached object at its cache
+/// path, an object in memory written to `tmp_dir`.
 pub fn writeCObjectFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
-    obj_bufs: []c.LLVMMemoryBufferRef,
+    objects: []const CObject,
     tmp_dir: []const u8,
 ) ![]const []const u8 {
-    var paths = std.ArrayList([]const u8).empty;
-
-    for (obj_bufs, 0..) |buf, i| {
-        const path = try std.fmt.allocPrint(allocator, "{s}/sx_c_{d}.o", .{ tmp_dir, i });
-        const start = c.LLVMGetBufferStart(buf);
-        const size = c.LLVMGetBufferSize(buf);
-        const data = @as([*]const u8, @ptrCast(start))[0..size];
-        std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = data }) catch {
-            std.debug.print("failed to write temp object: {s}\n", .{path});
-            return error.CompileError;
-        };
-        try paths.append(allocator, path);
-        c.LLVMDisposeMemoryBuffer(buf);
-    }
-
-    return try paths.toOwnedSlice(allocator);
+    const paths = try allocator.alloc([]const u8, objects.len);
+    for (objects, paths, 0..) |object, *path, i| switch (object) {
+        .cached => |cache_path| path.* = cache_path,
+        .memory => |buf| {
+            path.* = try std.fmt.allocPrint(allocator, "{s}/sx_c_{d}.o", .{ tmp_dir, i });
+            const start = c.LLVMGetBufferStart(buf);
+            const size = c.LLVMGetBufferSize(buf);
+            const data = @as([*]const u8, @ptrCast(start))[0..size];
+            std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path.*, .data = data }) catch {
+                std.debug.print("failed to write temp object: {s}\n", .{path.*});
+                return error.CompileError;
+            };
+            c.LLVMDisposeMemoryBuffer(buf);
+        },
+    };
+    return paths;
 }
 
 /// Walk the resolved AST and collect CImportInfo from all c_import_decl nodes.
