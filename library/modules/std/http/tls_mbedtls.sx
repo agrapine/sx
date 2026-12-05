@@ -11,7 +11,6 @@
 @import "modules/std/atomic.sx";
 @import "vendors/mbedtls/mbedtls.sx";
 @import "modules/ffi/corefoundation.sx";
-private evm :: @import "modules/std/evented.sx";
 
 inline if @host.os == .ios {
     @framework "Security";
@@ -260,9 +259,9 @@ impl http.TlsConn for TlsSession {
 // setup allocator is thread-safe (`mem.kAllocator`): accept and close allocate and free
 // each session through it. Each session is used by one thread at a time.
 // mbedTLS locks a DRBG for each output and an RSA key for the whole of each
-// private-key operation, so each worker thread has a DRBG and a copy of each
-// RSA key of its own (TlsWorker), and the handshakes of the workers take no
-// lock of one another.
+// private-key operation, so each thread that drives handshakes has a DRBG and
+// a copy of each RSA key of its own (TlsWorker), and the handshakes of these
+// threads take no lock of one another.
 
 // one SNI table entry — an extra identity served when the client's
 // serverName matches. Heap-created via the TlsServer's allocator (stable
@@ -276,17 +275,19 @@ private SniEntry :: struct {
     index: i64 = 0;
 }
 
-// The most worker threads that have a TlsWorker of their own: the
-// handshakes of a worker with a higher index use the shared state.
+// The most threads that have a TlsWorker of their own: the handshakes of
+// the threads past them use the shared state.
 private TLS_WORKERS :: 256;
 
-// The TLS state of one worker thread. Only its owner uses it.
+// The TLS state of one thread, the owner. A fiber that moves to another
+// thread in a handshake signs with the key copy of the thread it began on,
+// under the lock of that copy.
 private TlsWorker :: struct {
-    owner: *evm.evented.Worker;
+    owner: usize;
     drbg: mbedtls.CtrDrbg;
     entropy: mbedtls.Entropy;
     // A copy of each RSA key of the server: the key of `setup` at 0, that of
-    // each SNI entry at its index; null until a handshake of the worker
+    // each SNI entry at its index; null until a handshake of the owner
     // signs with it.
     keys: List(?*mbedtls.PkContext);
 
@@ -320,7 +321,7 @@ private TlsWorker :: struct {
     }
 }
 
-// The output of the DRBG of the calling worker, else of the shared DRBG of
+// The output of the DRBG of the calling thread, else of the shared DRBG of
 // the TlsServer at `ctx`: the RNG of the server config and of its tickets.
 private tlsServerRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 @abi(.c) {
     ts : *TlsServer = ctx as *TlsServer;
@@ -362,8 +363,9 @@ TlsServer :: struct {
     // The suites of `conf`, ended by 0: TLS_AES_128_GCM_SHA256 first, then
     // mbedTLS's own order.
     suites: [*]i32 = null;
-    // The TlsWorker of each worker index, made at the first handshake of
-    // that worker (tlsCertSelect, tlsServerRng).
+    // The TlsWorker of each thread, made at its first handshake
+    // (tlsCertSelect, tlsServerRng), at the first free slot from the hash of
+    // its id.
     workers: [TLS_WORKERS]?*TlsWorker = ---;
 
     // Build the shared server TLS state from a PEM cert chain + private key,
@@ -668,21 +670,39 @@ TlsServer :: struct {
         return null;
     }
 
-    // The TlsWorker of the calling worker thread, made at its first call.
-    // null on a thread that is no worker, on a worker whose index has no
-    // TlsWorker, and where a worker of another core owns the TlsWorker of
-    // the index: these threads use the shared state.
+    // The TlsWorker of the calling thread, made at its first call. null
+    // when every slot holds the TlsWorker of another thread, or the DRBG of
+    // a new one does not seed: the thread then uses the shared state. A
+    // thread that takes the id of a thread that ended takes its TlsWorker.
     worker :: (self: *TlsServer) -> ?*TlsWorker {
-        index := evm.evented.currentWorkerIndex() ?? { return null; };
-        if index >= TLS_WORKERS { return null; }
-        me := evm.evented.currentWorker();
-        slot := *self.workers[index];
-        if w := @atomicLoad(?*TlsWorker, slot, .acquire) {
-            if w.owner == me { return w; }
-            return null;
+        me := c.pthread_self();
+        at := ((me as u64 * TLS_GOLDEN) >> 56) as i64;
+        made : ?*TlsWorker = null;
+        for probe in 0..TLS_WORKERS {
+            slot := *self.workers[(at + probe) % TLS_WORKERS];
+            held := @atomicLoad(?*TlsWorker, slot, .acquire);
+            if held == null {
+                if made == null { made = self.newWorker(me) ?? { return null; }; }
+                won := @atomicCmpxchg(?*TlsWorker, slot, null, made, .acqRel, .acquire);
+                if won == null { return made; }
+                held = won;
+            }
+            if w := held {
+                if w.owner == me {
+                    if m := made { m.free(self.a); }
+                    return w;
+                }
+            }
         }
+        if m := made { m.free(self.a); }
+        null
+    }
+
+    // A TlsWorker of the thread `owner`, with a seeded DRBG; null when the
+    // DRBG does not seed.
+    newWorker :: (self: *TlsServer, owner: usize) -> ?*TlsWorker {
         w := mem.create(self.a, TlsWorker);
-        w.owner = me;
+        w.owner = owner;
         w.keys = .{ allocator = self.a };
         mbedtls.mbedtls_ctr_drbg_init(*w.drbg);
         mbedtls.mbedtls_entropy_init(*w.entropy);
@@ -690,16 +710,12 @@ TlsServer :: struct {
             w.free(self.a);
             return null;
         }
-        if other := @atomicCmpxchg(?*TlsWorker, slot, null, w, .acqRel, .acquire) {
-            w.free(self.a);
-            if o := other {
-                if o.owner == me { return o; }
-            }
-            return null;
-        }
-        return w;
+        w
     }
 }
+
+// The multiplier of the Fibonacci hash of a thread id.
+private TLS_GOLDEN : u64 : 0x9E3779B97F4A7C15;
 
 // The lifetime of a session ticket, and of each key that seals tickets, in
 // seconds.
@@ -721,8 +737,8 @@ private freeAlpn :: (a: Allocator, vec: [*][*]u8, n: i64) {
 // run it again. It presents the SNI entry that the client's server_name names,
 // else the identity of `setup`: a name that no entry has is not refused, as
 // clients connect by IP or by other names.
-// For an RSA key, a handshake on a worker thread signs with the copy of the
-// key of its TlsWorker, so the handshakes of the workers sign at the same
+// For an RSA key, a handshake signs with the copy of the key of the
+// TlsWorker of its thread, so the handshakes of the threads sign at the same
 // time.
 private tlsCertSelect :: (ssl: *mbedtls.SslContext) -> i32 @abi(.c) {
     ts : *TlsServer = mbedtls.sx_mbedtls_ssl_get_conf_user_data_p(ssl) as *TlsServer;
