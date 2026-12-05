@@ -44,6 +44,13 @@ two left out: `_XOPEN_SOURCE=700` (needed by upstream only under a strict
 `-std=c11`; the units compile with `-std=gnu11`) and `HAVE_LINUX_RANDOM_H`
 (it gives no feature that the units use).
 
+## Source changes (`sx:` in the upstream sources)
+
+`c/ssl/tls13_server.cc` carries one change: with
+`SSL_OP_CIPHER_SERVER_PREFERENCE`, the order of the server's TLS 1.3 suite
+list picks the suite, among those that the client offers. Upstream takes the
+client's order in TLS 1.3.
+
 ## Updating
 
 1. Configure upstream with CMake for linux-x86_64 and linux-aarch64, with
@@ -57,3 +64,4 @@ two left out: `_XOPEN_SOURCE=700` (needed by upstream only under a strict
 3. Copy the sources, then keep only the files that `clang -MM` lists for
    each source on the four targets.
 4. Write the wrappers and refresh the `@source` lists of awslc.sx.
+5. Apply the source changes above again.

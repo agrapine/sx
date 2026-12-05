@@ -109,6 +109,44 @@ static const SSL_CIPHER *choose_tls13_cipher(const SSL *ssl) {
   const STACK_OF(SSL_CIPHER) *tls13_ciphers =
       list != nullptr ? list->ciphers.get() : nullptr;
 
+  // sx: with SSL_OP_CIPHER_SERVER_PREFERENCE, the order of the server's list
+  // picks the suite among those that the client offers. Without AES
+  // hardware, a ChaCha20 suite comes first, as upstream picks it.
+  if ((SSL_get_options(ssl) & SSL_OP_CIPHER_SERVER_PREFERENCE) &&
+      tls13_ciphers != nullptr) {
+    const bool has_aes_hw = ssl->config->aes_hw_override
+                                ? ssl->config->aes_hw_override_value
+                                : EVP_has_aes_hardware();
+    const uint16_t version = ssl_protocol_version(ssl);
+    const STACK_OF(SSL_CIPHER) *offered = ssl->client_cipher_suites.get();
+    const SSL_CIPHER *best = nullptr;
+    bool best_fine = false;
+    for (size_t j = 0; j < sk_SSL_CIPHER_num(tls13_ciphers); j++) {
+      const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(tls13_ciphers, j);
+      if (cipher == nullptr || SSL_CIPHER_get_min_version(cipher) > version ||
+          SSL_CIPHER_get_max_version(cipher) < version) {
+        continue;
+      }
+      bool in_offer = false;
+      for (size_t i = 0; i < sk_SSL_CIPHER_num(offered); i++) {
+        if (sk_SSL_CIPHER_value(offered, i)->id == cipher->id) {
+          in_offer = true;
+          break;
+        }
+      }
+      if (!in_offer) {
+        continue;
+      }
+      const bool fine =
+          has_aes_hw || cipher->algorithm_enc == SSL_CHACHA20POLY1305;
+      if (best == nullptr || (fine && !best_fine)) {
+        best = cipher;
+        best_fine = fine;
+      }
+    }
+    return best;
+  }
+
   return ssl_choose_tls13_cipher(ssl->client_cipher_suites.get(),
                                  ssl->config->aes_hw_override
                                      ? ssl->config->aes_hw_override_value
