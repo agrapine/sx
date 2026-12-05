@@ -101,6 +101,9 @@ private TlsSession :: struct {
     // sx_mbedtls_ssl_ktls_offload gives them: 0 none, 1 receiving, 3 both.
     // With 3 the SslContext holds no record buffer.
     ktls: i32 = 0;
+    // The peer asked for a KeyUpdate, and the socket took no bytes when the
+    // read of that request sent ours: the next write sends it first.
+    keyUpdateOwed: bool = false;
 
     // The bytes of `parts`, at most `TLS_GATHER_MAX`, as one gathered
     // write: each record goes to `held`, and one send takes the records
@@ -139,7 +142,10 @@ private TlsSession :: struct {
     // A read of plaintext from the socket whose receiving direction the
     // kernel decrypts. A record that is no application data fails the read
     // with EIO: a close_notify is a clean end, a NewSessionTicket is passed
-    // over, and any other record (another alert, a KeyUpdate) is Fatal.
+    // over, a KeyUpdate moves the kernel to the next key of the peer, and
+    // any other record is Fatal. A KeyUpdate that asks for one of ours
+    // sends it, and moves the kernel to our next sending key; where the
+    // kernel does not run the sending direction, the request is Fatal.
     kernelRead :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
         while true {
             n := c.read(self.fd, buf, cap);
@@ -149,17 +155,37 @@ private TlsSession :: struct {
             if e == posix.EINTR { continue; }
             if socket.isWouldblock(e) { return 0, http.TlsStep.WantRead; }
             if e != TLS_KTLS_EIO { return 0, http.TlsStep.Fatal; }
-            record := mbedtls.sx_mbedtls_ktls_control_record(self.fd);
+            record := mbedtls.sx_mbedtls_ktls_control_record(*self.ssl, self.fd);
             if record == 0 { return 0, http.TlsStep.Closed; }
             if record == 2 { return 0, http.TlsStep.WantRead; }
+            if record == 3 {
+                if self.ktls != 3 { return 0, http.TlsStep.Fatal; }
+                self.keyUpdateOwed = true;
+                if self.sendKeyUpdate() == http.TlsStep.Fatal { return 0, http.TlsStep.Fatal; }
+                continue;
+            }
             if record != 1 { return 0, http.TlsStep.Fatal; }
         }
         return 0, http.TlsStep.Fatal;
     }
 
+    // Sends the KeyUpdate that the session owes the peer. Done when none is
+    // owed after the call, WantWrite where the socket takes no bytes.
+    sendKeyUpdate :: (self: *TlsSession) -> http.TlsStep {
+        if !self.keyUpdateOwed { return http.TlsStep.Done; }
+        r := mbedtls.sx_mbedtls_ktls_key_update(*self.ssl, self.fd, 0);
+        if r == 2 { return http.TlsStep.WantWrite; }
+        if r != 0 { return http.TlsStep.Fatal; }
+        self.keyUpdateOwed = false;
+        http.TlsStep.Done
+    }
+
     // A write of plaintext to the socket whose sending direction the kernel
-    // encrypts: the bytes of `parts` in one sendmsg.
+    // encrypts: the bytes of `parts` in one sendmsg, after the KeyUpdate
+    // that the session owes the peer.
     kernelWrite :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        owed := self.sendKeyUpdate();
+        if owed != http.TlsStep.Done { return 0, owed; }
         n := mbedtls.sx_mbedtls_ktls_writev(self.fd, parts.ptr, parts.len as i32);
         if n >= 0 { return n, http.TlsStep.Done; }
         if socket.isWouldblock(socket.errno()) { return 0, http.TlsStep.WantWrite; }
@@ -795,6 +821,7 @@ impl http.TlsAcceptor for Server {
         s.gather = false;
         s.sec = null;
         s.ktls = 0;
+        s.keyUpdateOwed = false;
         mbedtls.sx_mbedtls_ssl_set_user_data_p(*s.ssl, s);
         mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
         return s;
@@ -1156,6 +1183,7 @@ impl http.TlsDialer for Client {
         s.gather = false;
         s.sec = null;
         s.ktls = 0;
+        s.keyUpdateOwed = false;
         inline if @host.os == .macos or @host.os == .ios {
             if api := self.sec {
                 s.sec = api;

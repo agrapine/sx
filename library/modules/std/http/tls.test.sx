@@ -1238,9 +1238,22 @@ tlsKernel :: scope {
         null
     }
 
+    SOL_TLS :i32: 282;
+    TLS_TX :i32: 1;
+    TLS_RX :i32: 2;
+
+    // The kernel holds the key of the direction `dir` (TLS_TX or TLS_RX) of
+    // the socket `fd`. A length of 4 asks for the version and the cipher of
+    // the key alone, any other length but the size of the whole key fails.
+    kernelRuns :: (fd: i32, dir: i32) -> bool {
+        info : i32 = 0;
+        len : u32 = 4;
+        socket.getsockopt(fd, SOL_TLS, dir, *info, *len) == 0 and info != 0
+    }
+
     @test("the kernel takes both record directions of each end of a TLS 1.3 connection where Linux offers kTLS") {
-        before := stat("TlsCurrTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
-        rxBefore := stat("TlsCurrRxSw")?!;
+        before := stat("TlsTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
+        rxBefore := stat("TlsRxSw")?!;
         buf := mem.alloc(context.allocator, u8, BODY_LEN);
         defer mem.free(context.allocator, buf);
         for i in 0..BODY_LEN { buf[i] = ('a' + i % 26) as u8; }
@@ -1275,9 +1288,97 @@ tlsKernel :: scope {
             try test.expectEqual(resp.status, 200);
             try test.expect(resp.body == want, "the body round-trips");
         }
-        try test.expectEqual(stat("TlsCurrTxSw")?!, before + 2);
-        try test.expectEqual(stat("TlsCurrRxSw")?!, rxBefore + 2);
+        try test.expect(kernelRuns(conn.fd, TLS_TX) and kernelRuns(conn.fd, TLS_RX), "the kernel runs both directions of the client");
+        try test.expect(stat("TlsTxSw")?! >= before + 2, "the kernel takes the sending direction of both ends");
+        try test.expect(stat("TlsRxSw")?! >= rxBefore + 2, "the kernel takes the receiving direction of both ends");
         try test.expectEqual(stat("TlsDecryptError")?!, 0);
+    }
+}
+
+tlsKernelKeyUpdate :: scope {
+    BODY_LEN :: 50000;
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        resp.body = req.body;
+    }
+
+    // Reads from the kTLS socket `fd` of `cl` into `out` until the peer
+    // ends the stream, and gives the bytes read; null where a read fails.
+    readAll :: (cl: *tlsHttps.TlsClient, fd: i32, out: []u8) -> ?i64 {
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 and total < out.len {
+            n := c.read(fd, *out[total], out.len - total);
+            if n > 0 { total += n; continue; }
+            if n == 0 { return total; }
+            e := socket.errno();
+            if socket.isWouldblock(e) { pump(2); tries += 1; continue; }
+            if e != 5 { return null; }
+            record := mbedtls.sx_mbedtls_ktls_control_record(*cl.ssl, fd);
+            if record == 0 { return total; }
+            if record == 2 { pump(2); tries += 1; continue; }
+            if record != 1 { return null; }
+        }
+        null
+    }
+
+    @test("a KeyUpdate that asks for an update moves both directions of a kTLS connection to their next keys") {
+        rxBefore := tlsKernel.stat("TlsRxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
+        txBefore := tlsKernel.stat("TlsTxRekeyOk")?!;
+
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        cfg : http.Config = .{ port = 0, maxConn = 8 };
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, echo);
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+
+        fd := dialNb(srv.cfg.port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
+        defer tlsHttps.clientFree(*cl);
+        done := false;
+        i := 0;
+        while i < 1000 and !done {
+            pump(2);
+            r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+            if r == 0 { done = true; }
+            else { try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step"); }
+            i += 1;
+        }
+        try test.expect(done, "handshake");
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, fd), 3);
+        try test.expectEqual(mbedtls.sx_mbedtls_ktls_key_update(*cl.ssl, fd, 1), 0);
+
+        body := mem.alloc(context.allocator, u8, BODY_LEN);
+        defer mem.free(context.allocator, body);
+        for k in 0..BODY_LEN { body[k] = ('a' + k % 26) as u8; }
+        head := "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 50000\r\n\r\n";
+        parts : [2]string = .[ head, string{ ptr = body.ptr, len = BODY_LEN } ];
+        sent : i64 = 0;
+        tries := 0;
+        while sent < head.len + BODY_LEN and tries < 2000 {
+            at := sent;
+            rest : [2]string = parts;
+            if at < head.len { rest[0] = head[at ..]; } else { rest[0] = ""; rest[1] = body[at - head.len ..]; }
+            n := mbedtls.sx_mbedtls_ktls_writev(fd, *rest[0], 2);
+            if n > 0 { sent += n; } else { pump(2); tries += 1; }
+        }
+        try test.expectEqual(sent, head.len + BODY_LEN);
+
+        out := mem.alloc(context.allocator, u8, 2 * BODY_LEN);
+        defer mem.free(context.allocator, out);
+        got := readAll(*cl, fd, out) ?? { return test.expect(false, "the response reads"); };
+        resp : string = out[0 .. got];
+        try test.expect(contains(resp, "HTTP/1.1 200 OK"), "200 OK");
+        try test.expect(got > BODY_LEN and resp[got - BODY_LEN ..] == string{ ptr = body.ptr, len = BODY_LEN }, "the body round-trips");
+        try test.expect(tlsKernel.stat("TlsRxRekeyOk")?! >= rxBefore + 2, "both ends take the next receiving key");
+        try test.expect(tlsKernel.stat("TlsTxRekeyOk")?! >= txBefore + 2, "both ends take the next sending key");
     }
 }
 
