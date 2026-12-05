@@ -158,7 +158,7 @@ once each returned.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
   freed at stream end (or on abort).
 - A content-encoded stream retains one 16 KiB source window plus the selected
-  gzip/zlib codec state. Its memory does not grow with the representation.
+  Brotli, gzip or zlib codec state. Its memory does not grow with the representation.
 
 ### Scaling across cores
 
@@ -588,11 +588,15 @@ api := router.group("/api", .{ middleware = .[http.compress()] });
 The middleware sets `resp.compression`, the policy of one response. A handler
 of a plain `Server` sets the field itself. A response with no policy is sent
 as the handler made it, and the server does not read `Accept-Encoding` for it.
+`level` is 0...10 and `minSize` is 0 or more: the server answers 500 to a
+response whose policy is outside them, whatever the coding. The HTTP/1.x
+server applies the policy. The HTTP/2 server sends the body as it is.
 
 For complete compressible media types (`text/*`, `application/json`,
 `application/javascript`, `application/xml`, and `image/svg+xml`), the server
 parses every `Accept-Encoding` field and selects the highest-quality supported
-representation: gzip, RFC 9110 `deflate` (zlib framing), or identity. Wildcards,
+representation: `br` (Brotli), gzip, RFC 9110 `deflate` (zlib framing), or
+identity. Wildcards,
 duplicate entries, qvalues, and an explicit identity refusal are handled
 independently. A policy or size-floor exit may use identity only when identity
 is acceptable; otherwise the response is 406. Streams are encoded
@@ -953,7 +957,7 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   resource caps), keep-alive + pipelining, handlers on a worker loop and on a
   task of each connection.
 - Response: fixed body (`Content-Length`) and chunked streaming
-  (`resp.stream`); bounded negotiated gzip/deflate; the `setStatus` /
+  (`resp.stream`); bounded negotiated br/gzip/deflate on HTTP/1.x; the `setStatus` /
   `setContentType` / `addHeader` / `disableCompression` helpers.
 - Request bodies: `Content-Length` and inbound chunked decode, bounded by
   `maxBody`.
