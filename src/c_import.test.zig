@@ -79,19 +79,19 @@ test "cSourceCacheKey: include dirs vary the key" {
     try std.testing.expect(baseKey() != other);
 }
 
-test "cSourceCacheKey: libc dirs vary the key" {
+test "cSourceCacheKey: libc args vary the key" {
     // Same source, same flags, same (absent) --target: only the libc differs.
     // A native Linux build varies it by how the link resolves, so an object
     // compiled against glibc must never be served to a musl link.
-    const musl = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86_64-linux-musl"}, VER, null, null, null, null);
-    const glibc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86-linux-gnu"}, VER, null, null, null, null);
+    const musl = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{ "-idirafter", "/zig/libc/include/x86_64-linux-musl" }, VER, null, null, null, null);
+    const glibc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{ "-idirafter", "/zig/libc/include/x86-linux-gnu" }, VER, null, null, null, null);
     const host = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, null, null, null, null);
     try std.testing.expect(musl != glibc);
     try std.testing.expect(musl != host);
     try std.testing.expect(glibc != host);
 }
 
-test "cSourceCacheKey: a libc dir is not an include dir (same string, different role)" {
+test "cSourceCacheKey: a libc arg is not an include dir (same string, different role)" {
     const as_inc = c_import.cSourceCacheKey(SRC, none, none, none, none, &.{"X"}, none, VER, null, null, null, null);
     const as_libc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"X"}, VER, null, null, null, null);
     try std.testing.expect(as_inc != as_libc);

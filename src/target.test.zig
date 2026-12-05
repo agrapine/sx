@@ -79,6 +79,22 @@ test "libcHeaderTarget: macOS takes zig's darwin headers only where no SDK serve
     try std.testing.expect(try target.libcHeaderTarget(with_sdk, a, .linux) == null);
 }
 
+test "libcxxDefines: the libc++ macros follow the libc and the OS of the link target" {
+    const has = struct {
+        fn f(defines: []const []const u8, want: []const u8) bool {
+            for (defines) |d| if (std.mem.eql(u8, d, want)) return true;
+            return false;
+        }
+    }.f;
+    const gnu = target.libcxxDefines((try target.libcHeaderLayout("x86_64-linux-gnu")).?);
+    const musl = target.libcxxDefines((try target.libcHeaderLayout("aarch64-linux-musl")).?);
+    const darwin = target.libcxxDefines(.darwin);
+    try std.testing.expect(has(gnu, "_LIBCPP_HAS_MUSL_LIBC=0"));
+    try std.testing.expect(has(musl, "_LIBCPP_HAS_MUSL_LIBC=1"));
+    try std.testing.expect(has(gnu, "_LIBCPP_HAS_TIME_ZONE_DATABASE"));
+    try std.testing.expect(!has(darwin, "_LIBCPP_HAS_TIME_ZONE_DATABASE"));
+}
+
 test "expandTargetTriple expands shorthands and passes full triples through" {
     const a = std.testing.allocator;
 
