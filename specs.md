@@ -3549,8 +3549,8 @@ level and never flattens, so `av as? ?i64` is `??i64`.
 
 `as` and `as?` bind tighter than every other binary operator, `catch` and
 `??` included, and looser than the unary operators and the postfix
-operators. They chain left to right. A `?` glued to `as` makes the query; a
-spaced `?` opens an optional target.
+operators. They chain left to right. A `?` glued to `as` makes the query, and
+a spaced `?` opens an optional target.
 
 ```sx
 b := a as i8;               // narrow (truncates)
@@ -4879,9 +4879,9 @@ Everything in `sx` is expression-oriented where possible.
 
 | Prec | Operators | Notes |
 |------|-----------|-------|
-| 12 (highest) | `as`, `as?` | cast and checked query ([§Casts](#casts-x-as-t-and-x-as-t)); left-associative |
-| 11 | `catch` | fallback of a failable (`x catch \|e\| fallback`, §12); right-associative |
-| 10 | `??` | default: optional payload (§2); right-associative |
+| 12 (highest) | `as`, `as?` | cast and checked query ([§Casts](#casts-x-as-t-and-x-as-t)), left-associative |
+| 11 | `catch` | fallback of a failable (`x catch \|e\| fallback`, §12), right-associative |
+| 10 | `??` | default: optional payload (§2), right-associative |
 | 9 | `*`, `/`, `%` | multiplication, division, remainder |
 | 8 | `+`, `-` | addition, subtraction |
 | 7 | `<<`, `>>` | shifts |
@@ -4889,22 +4889,25 @@ Everything in `sx` is expression-oriented where possible.
 | 5 | `^` | bitwise XOR |
 | 4 | `\|` | bitwise OR |
 | 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` | comparisons (chainable) |
-| 3 | `is`, `in` | type classification / membership; non-chaining |
+| 3 | `is`, `in` | type classification / membership, non-chaining |
 | 2 | `and` | logical AND (short-circuit) |
 | 1 (lowest) | `or` | logical OR (short-circuit) |
 
 Tiers 9 to 4, 2 and 1 are left-associative, and tier 3 chains its
 comparisons ([§Chained Comparisons](#chained-comparisons)). The unary
 prefixes `-`, `--`, `*`, `!`, `~`, `xx` and `try` bind tighter than every
-binary operator, and so does a jump ([§Jumps](#jumps)). The postfix forms (a
-call, an index, a `.field`, the force-unwrap `?!`) bind tighter than a
-prefix. So
-`try find(k) ?? 0` is `(try find(k)) ?? 0`, `x & mask == 0` is
-`(x & mask) == 0`, and `a ?? b + c` is `(a ?? b) + c`.
+binary operator. A jump ([§Jumps](#jumps)) stands at unary position on the
+right of a binary operator, and the operand of `return` or `raise` is a whole
+expression. The postfix forms (a call, an index, a `.field`, the force-unwrap
+`?!`) bind tighter than a prefix. So `try find(k) ?? 0` is
+`(try find(k)) ?? 0`, `x & mask == 0` is `(x & mask) == 0`, and `a ?? b + c`
+is `(a ?? b) + c`.
 
 `is` and `in` chain with no operator of their tier: `a is T == b`,
 `a == b is T` and `a in b in c` are parse errors, and parentheses give the
-grouping (`(a is T) == b`). See [§12 Error Handling](#12-error-handling) for
+grouping (`(a is T) == b`). The right of `is` is a type, so an operator of
+tiers 4 to 12 directly after it is a parse error as well: `a is T & b` is
+written `(a is T) & b`. See [§12 Error Handling](#12-error-handling) for
 `catch`.
 
 ### Arithmetic
@@ -8063,7 +8066,7 @@ for_capture     = ['*'] IDENT [':' type]   // the type is the ELEMENT type
 binary          = and_expr ('or' and_expr)*        // the tiers of §Operator Precedence
 and_expr        = cmp_expr ('and' cmp_expr)*
 cmp_expr        = bor_expr (cmp_op bor_expr (cmp_op bor_expr)* | 'is' type | 'in' bor_expr)?
-                  // a comparison chain is one expression; `is` and `in` chain with nothing
+                  // a comparison chain is one expression. `is` and `in` chain with nothing
 cmp_op          = '==' | '!=' | '<' | '<=' | '>' | '>='
 bor_expr        = bxor_expr ('|' bxor_expr)*
 bxor_expr       = band_expr ('^' band_expr)*

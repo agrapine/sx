@@ -3819,7 +3819,9 @@ pub const Parser = struct {
                 const saved_bounds = self.allow_type_bounds;
                 self.allow_type_bounds = false;
                 defer self.allow_type_bounds = saved_bounds;
-                break :blk try self.parseIsTarget();
+                const target = try self.parseIsTarget();
+                try self.rejectTighterAfterIs(pipe);
+                break :blk target;
             } else try self.parseBinary(info.prec + 1, pipe);
 
             // Comparisons at the tier chain into one ChainedComparison node.
@@ -3864,6 +3866,25 @@ pub const Parser = struct {
         }
 
         return lhs;
+    }
+
+    /// The right of `is` is a type, and a type is no operand of an operator
+    /// that binds tighter than `is`. Such an operator needs the test in
+    /// parentheses.
+    fn rejectTighterAfterIs(self: *Parser, pipe: PipeRole) error{ ParseError, OutOfMemory }!void {
+        const tag = self.tokens.tag(self.tok);
+        if (tag == .pipe and pipe == .closer) return;
+        const tighter = switch (tag) {
+            .kw_catch, .question_question, .kw_as => true,
+            else => if (binaryInfo(tag)) |next| next.prec > Prec.comparison else false,
+        };
+        if (!tighter) return;
+        const op = self.tokens.slice(self.tok);
+        return self.fail(try std.fmt.allocPrint(
+            self.allocator,
+            "`{s}` binds tighter than `is` — put the `is` test in parentheses: `(a is T) {s} b`",
+            .{ op, op },
+        ));
     }
 
     fn parseUnary(self: *Parser, pipe: PipeRole) anyerror!*Node {
@@ -6801,6 +6822,14 @@ test "the first `|` on a pipe-parameter default's own spine closes the list" {
     try expectBitOr(lam.body, "b", "x");
 }
 
+test "a `|` after the type of an `is` default closes the list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lam = try pipeLambda(arena.allocator(), "|x: bool = a is i64| x");
+    try std.testing.expectEqual(ast.BinaryOp.Op.is_op, lam.params[0].default_expr.?.data.binary_op.op);
+    try std.testing.expectEqualStrings("x", lam.body.data.identifier.name);
+}
+
 test "an inline `if` is a pipe-parameter default" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7807,6 +7836,8 @@ test "?? binds tighter than * / % and looser than catch and as" {
         .{ "av as? i64 ?? 0", "(?? (as? av i64) 0)" },
         .{ "a ?? b as i64", "(?? a (as b i64))" },
         .{ "a ?? return b + c", "(?? a (return (add b c)))" },
+        .{ "a ?? b * c", "(mul (?? a b) c)" },
+        .{ "a * b ?? c", "(mul a (?? b c))" },
     });
 }
 
@@ -7816,6 +7847,11 @@ test "a bitwise operator binds tighter than a comparison" {
         .{ "a | b == c", "(eq (bit_or a b) c)" },
         .{ "if a & b == 0 then 1 else 2", "(if (eq (bit_and a b) 0))" },
     });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try e02FirstStmt(arena.allocator(), "f :: () { if a & b == 0 { } }");
+    try std.testing.expect(!s.data.if_expr.is_inline);
+    try std.testing.expectEqualStrings("(eq (bit_and a b) 0)", try e02Shape(arena.allocator(), s.data.if_expr.condition));
 }
 
 test "is and in chain with no comparison" {
@@ -7840,6 +7876,28 @@ test "is and in chain with no comparison" {
         .{ "(a is i64) == true", "(eq (is_op a i64) true)" },
         .{ "a is i64 and b is f64", "(and_op (is_op a i64) (is_op b f64))" },
         .{ "a < b <= c", "(lt a b lte c)" },
+    });
+}
+
+test "an operator that binds tighter than `is` takes no `is` test on its left" {
+    for ([_][:0]const u8{
+        "f :: () { v := a is i64 & true; }",
+        "f :: () { v := a is i64 + 1; }",
+        "f :: () { v := a is i64 & true == false; }",
+    }) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), src);
+        try std.testing.expectError(error.ParseError, parser.parse());
+    }
+    try expectParseErrorAt(
+        "f :: () { v := a is i64 as bool; }",
+        "`as` binds tighter than `is` — put the `is` test in parentheses: `(a is T) as b`",
+        24,
+    );
+    try expectShapes(&.{
+        .{ "(a is i64) as bool", "(as (is_op a i64) bool)" },
+        .{ "a is i64 and b", "(and_op (is_op a i64) b)" },
     });
 }
 
@@ -8022,6 +8080,10 @@ test "round-trip print: parentheses where the operator tiers regroup" {
         .{ "(a ?? return 1) + 2", "(a ?? return 1) + 2" },
         .{ "if c then (a ?? if d { g(); }) else 2", "if c then (a ?? if d { g(); }) else 2" },
         .{ "(a is i64) == true", "(a is i64) == true" },
+        .{ "(a is i64) as bool", "(a is i64) as bool" },
+        .{ "(a ?? b) ?? c", "(a ?? b) ?? c" },
+        .{ "a & (b == c)", "a & (b == c)" },
+        .{ "(a in s) == true", "(a in s) == true" },
     }) |case| {
         const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
         try e02ExpectPrints(a, try e02FirstValue(a, src), case[1]);

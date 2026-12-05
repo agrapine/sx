@@ -113,8 +113,8 @@ fn opensRight(node: *const Node) bool {
 }
 
 /// The right operand of a `catch` or `??`. A braced form ends at its `}`, and
-/// an operand that opens right makes the whole node open, so both print bare;
-/// any other operand binds at `min`.
+/// an operand that opens right makes the whole node open, so both print bare.
+/// Any other operand binds at `min`.
 fn emitRight(node: *const Node, min: u8, writer: Writer) anyerror!void {
     switch (node.data) {
         .block, .match_expr, .if_expr, .return_expr, .raise_expr => try emitBare(node, writer),
