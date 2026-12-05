@@ -516,7 +516,10 @@ handler :: (req: *http.Request, resp: *http.Response) {
   stream and of the connection. It parks the fiber while 256 KiB of the bytes
   of the stream wait for a window or for the socket. After the handler
   returns, the server sends `resp.body`, then the trailers of
-  `resp.addTrailer`, and ends the stream.
+  `resp.addTrailer`, and ends the stream. Where the handler returns before
+  the head went out, the head carries the `content-length` of all the bytes,
+  and the last DATA frame ends the stream. To a HEAD request, `resp.write`
+  sends the head and no bytes.
   Over HTTP/1.x, `resp.write` adds the bytes to the body, and the server
   sends no trailers. A body of up to 64 bytes stays in the Response, with
   no allocation: `resp.content()` reads it. `resp.writeInt(n)` writes the
