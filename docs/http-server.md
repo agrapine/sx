@@ -773,7 +773,9 @@ main :: () -> i32 {
 ```
 
 - `std/http/tls.sx` implements the `TlsConn` / `TlsAcceptor` / `TlsDialer`
-  seam over vendored mbedTLS v3.6.6 (TLS 1.2 + 1.3). A connection is negotiated
+  seam (TLS 1.2 + 1.3) over vendored AWS-LC 5.15.0 on Linux x86-64 and
+  aarch64, and over vendored mbedTLS v3.6.6 on each other target. The
+  caller does not select the backend. A connection is negotiated
   through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
   setup failure drops the connection — **it is never served in the clear**.
 - `Server.fromFiles(cert, key, opts)` loads a PEM cert chain + private key from
@@ -782,24 +784,30 @@ main :: () -> i32 {
   cert/key raises a `tls.Err` naming the step that failed (`Read`, `Seed`,
   `Cert`, `Key`, `Config`, `Ticket`) with nothing left to `deinit`.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
-  vendored + cross-compiled (no system mbedTLS); a `--self-contained` build
-  links it statically into the binary — no per-target archive to ship.
+  vendored (no system TLS library) and links into the binary. The libssl of
+  AWS-LC is C++: it compiles only in a native build, as `@import c` gives a
+  C++ source no C++ standard header in a `--self-contained` or cross build.
 - **ALPN**: `opts.alpn` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
 - **Several loops**: the loops of the SO_REUSEPORT pattern may share one
-  `tls.Server`. mbedTLS locks a DRBG for each output and an RSA key for the
-  whole of each private-key operation, so each thread that drives handshakes
-  has a DRBG and a copy of each RSA key of its own, and the handshakes of the
-  threads take no lock of one another.
+  `tls.Server`, and the handshakes of their threads take no lock of one
+  another. AWS-LC keeps a random generator for each thread, and an RSA
+  signature holds no lock. mbedTLS locks a DRBG for each output and an RSA
+  key for the whole of each private-key operation, so under mbedTLS each
+  thread that drives handshakes has a DRBG and a copy of each RSA key of its
+  own.
 - **Resumption**: the server sends a TLS 1.3 session ticket after each full
   handshake, and resumes the session of a ticket a client offers.
 - **Kernel TLS**: on Linux, once a TLS 1.3 handshake is over, the session
   gives the record crypto of each direction to the kernel (kTLS) where the
-  kernel has the `tls` module, and then frees its record buffers. A
-  close_notify from the peer is a clean end, a NewSessionTicket is passed
-  over, and a KeyUpdate drops the connection. Where the kernel takes no
-  keys, mbedTLS keeps the records.
+  kernel has the `tls` module. With both directions in the kernel, an
+  AWS-LC session frees its `SSL` object, and an mbedTLS session frees its
+  record buffers. A close_notify from the peer is a clean end, a
+  NewSessionTicket is passed over, and a KeyUpdate moves the kernel to the
+  next key of the peer; one that asks for an update is answered with a
+  KeyUpdate and the next sending key. Where the kernel takes no keys, the
+  backend keeps the records.
 - **Suites**: a TLS 1.3 server picks `TLS_AES_128_GCM_SHA256` first among the
   suites the client offers.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
@@ -918,9 +926,10 @@ ENTRYPOINT ["/sx-app"]
 - **Cross-compile**: `sx build --target <triple>` (e.g. `x86_64-linux`,
   `aarch64-linux`). See [readme.md](../readme.md) for the cross-compilation
   details.
-- **TLS**: native TLS is vendored (mbedTLS, compiled via `@import c`), so a
-  `--self-contained` build links the crypto statically with no per-target
-  archive to ship. See *Native TLS (HTTPS)* above; or terminate TLS at a proxy.
+- **TLS**: native TLS is vendored (AWS-LC on Linux x86-64 and aarch64,
+  mbedTLS elsewhere, compiled via `@import c`), so a build links the crypto
+  with no per-target archive to ship. See *Native TLS (HTTPS)* above; or
+  terminate TLS at a proxy.
 
 ### Observability
 
@@ -988,10 +997,9 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Stable subset (cont.):**
 
-- **Native TLS (HTTPS)** — `Config.tls` over vendored mbedTLS (TLS 1.2 + 1.3),
-  with ALPN, SNI / multi-cert, and client-cert auth (mTLS); see *Native TLS
-  (HTTPS)* above. An explicit min-version pin is future work (needs a small C
-  shim — the mbedTLS setter is `static inline`).
+- **Native TLS (HTTPS)** — `Config.tls` over vendored AWS-LC or mbedTLS
+  (TLS 1.2 + 1.3), with ALPN, SNI / multi-cert, and client-cert auth (mTLS);
+  see *Native TLS (HTTPS)* above. An explicit min-version pin is future work.
 - **Blocking HTTP/1.1 client** (`http.Client`) — sessions
   (`open`/`openAddr`/`sendOn`/`recvOn`/`closeConn` under `ClientOpts`):
   resolver or `Addr` dialing (unix included), connect + per-op I/O
