@@ -527,3 +527,61 @@ test "a cold build of 20 C sources starts at most 16 compile workers, and a link
         try std.testing.expectEqualStrings(name[0..2], std.fs.path.basename(std.fs.path.dirname(object.cached).?));
     }
 }
+
+test "a cache lock sets the last use of its lock file to now" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const now = std.Io.Timestamp.now(io, .real);
+    const hour_ago: std.Io.Timestamp = .{ .nanoseconds = now.nanoseconds - std.time.ns_per_hour };
+    {
+        const file = try tmp.dir.createFile(io, "unit.o.lock", .{});
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .access_timestamp = .{ .new = hour_ago }, .modify_timestamp = .{ .new = hour_ago } });
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const cache_path = try std.fs.path.join(a, &.{ dir_path, "unit.o" });
+    defer a.free(cache_path);
+
+    var lock = c_import.CacheLock.acquire(a, io, cache_path);
+    defer lock.release(io);
+    try std.testing.expect(lock.file != null);
+    try std.testing.expect((try tmp.dir.statFile(io, "unit.o.lock", .{})).mtime.nanoseconds >= now.nanoseconds - std.time.ns_per_s);
+}
+
+test "a cache lock that waited on a lock file that the collector removed locks the file at the path" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const cache_path = try std.fs.path.join(a, &.{ dir_path, "unit.o" });
+    defer a.free(cache_path);
+
+    const collector = try tmp.dir.createFile(io, "unit.o.lock", .{});
+    try collector.lock(io, .exclusive);
+    const Build = struct {
+        fn run(build_io: std.Io, path: []const u8, held: *?std.Io.File.INode) void {
+            var lock = c_import.CacheLock.acquire(std.testing.allocator, build_io, path);
+            defer lock.release(build_io);
+            const file = lock.file orelse return;
+            held.* = (file.stat(build_io) catch return).inode;
+        }
+    };
+    var held: ?std.Io.File.INode = null;
+    const build = try std.Thread.spawn(.{}, Build.run, .{ io, cache_path, &held });
+    // The build opens the lock file and waits on its lock in this time.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try tmp.dir.deleteFile(io, "unit.o.lock");
+    collector.unlock(io);
+    collector.close(io);
+    build.join();
+
+    const named = try tmp.dir.statFile(io, "unit.o.lock", .{});
+    try std.testing.expectEqual(@as(?std.Io.File.INode, named.inode), held);
+}
