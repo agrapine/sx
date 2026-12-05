@@ -1,9 +1,7 @@
-/* Lasm_saves is at a local label, after the frameless _asm_seven, and its
-   CFI needs DWARF. It calls unwinds_to with its own return address. */
-#if !defined(__aarch64__)
-#error "unit.S has bodies for aarch64 only"
-#endif
-
+/* Lasm_saves is at a local label, after _asm_seven, whose record needs no
+   DWARF. The CFI of Lasm_saves needs DWARF. It calls unwinds_to with its own
+   return address. */
+#if defined(__aarch64__)
         .text
         .globl _asm_seven
         .p2align 2
@@ -38,3 +36,46 @@ _asm_unwinds:
         ldp x29, x30, [sp], #16
         ret
         .cfi_endproc
+#elif defined(__x86_64__)
+        .text
+        .globl _asm_seven
+        .p2align 4
+_asm_seven:
+        .cfi_startproc
+        pushq %rbp
+        .cfi_def_cfa_offset 16
+        .cfi_offset %rbp, -16
+        movq %rsp, %rbp
+        .cfi_def_cfa_register %rbp
+        movl $7, %eax
+        popq %rbp
+        retq
+        .cfi_endproc
+Lasm_saves:
+        .cfi_startproc
+        pushq %rbx
+        .cfi_adjust_cfa_offset 8
+        .cfi_rel_offset %rbx, 0
+        movq 8(%rsp), %rdi
+        callq _unwinds_to
+        popq %rbx
+        .cfi_adjust_cfa_offset -8
+        retq
+        .cfi_endproc
+
+        .globl _asm_unwinds
+        .p2align 4
+_asm_unwinds:
+        .cfi_startproc
+        pushq %rbp
+        .cfi_def_cfa_offset 16
+        .cfi_offset %rbp, -16
+        movq %rsp, %rbp
+        .cfi_def_cfa_register %rbp
+        callq Lasm_saves
+        popq %rbp
+        retq
+        .cfi_endproc
+#else
+#error "unit.S has bodies for aarch64 and x86_64 only"
+#endif
