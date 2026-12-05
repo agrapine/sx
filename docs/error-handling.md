@@ -268,7 +268,7 @@ conn := dial(addr) catch return;   // or leave
 logical operators, and looser than `as`: `parsePort(s) catch 80 + 1` is
 `(parsePort(s) catch 80) + 1`, and a computed fallback goes in parentheses,
 `parsePort(s) catch (80 + 1)`. After `catch` a leading `|` opens the
-binding; a closure literal used as the fallback is parenthesized:
+binding. A closure literal used as the fallback is parenthesized:
 `handler() catch (|x| x)`.
 
 ### Dispatch on the member — `catch |e| match e { }`
