@@ -717,6 +717,7 @@ fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBuffer
         return error.CompileError;
     }
     errdefer _ = c.LLVMOrcDisposeLLJIT(jit);
+    c.sx_jit_prepare_compact_unwind_by_address(jit);
 
     const jd = c.LLVMOrcLLJITGetMainJITDylib(jit);
     const prefix = c.LLVMOrcLLJITGetGlobalPrefix(jit);
