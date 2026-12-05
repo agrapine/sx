@@ -5,6 +5,7 @@
 @import "modules/std/http/websocket.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/test.sx";
+@import "modules/std/sysio.sx";
 tls :: @import "modules/std/http/tls.sx";
 tlsm :: @import "modules/std/http/tls/mbedtls.sx";
 
@@ -1451,6 +1452,42 @@ tlsKernelKeyUpdate :: scope {
         try test.expect(tlsKernel.stat("TlsTxRekeyOk")?! >= txBefore + 2, "both ends take the next sending key");
     }
 
+    // A loopback TCP connection: the nonblocking client end and the accepted
+    // server end, also nonblocking.
+    Tcp :: struct {
+        lfd: i32 = -1;
+        client: i32 = -1;
+        server: i32 = -1;
+    }
+
+    tcpOpen :: (t: *Tcp, site: @SourceSite = @caller) -> !test.TestError {
+        t.lfd = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        addr := socket.sockaddrIn(0, 0x0100007F);
+        try test.expectEqual(socket.bind(t.lfd, *addr, @sizeOf(socket.SockAddr) as u32), 0, site);
+        try test.expectEqual(socket.listen(t.lfd, 1), 0, site);
+        t.client = dialNb(socket.localPort(t.lfd)?!);
+        try test.expect(t.client >= 0, "dial", site);
+        t.server = socket.accept(t.lfd) catch { return test.expect(false, "accept", site); };
+        try test.expect(socket.setNonblocking(t.server), "nonblocking", site);
+    }
+
+    tcpClose :: (t: *Tcp) {
+        c.close(t.server);
+        c.close(t.client);
+        c.close(t.lfd);
+    }
+
+    // Sends `body` as one record of the type `kind` on the kTLS socket `fd`,
+    // and gives the bytes sent.
+    sendRecord :: (fd: i32, kind: u8, body: []u8) -> i64 {
+        // A cmsghdr of SOL_TLS (282) and TLS_SET_RECORD_TYPE (1), with
+        // cmsg_len CMSG_LEN(1), then its byte: CMSG_SPACE(1) bytes.
+        ctl : [3]u64 = .[17, (1 << 32) | 282, kind as u64];
+        iov : sysio.IoVec = .{ base = body.ptr, len = body.len };
+        msg : sysio.MsgHdr = .{ iov = *iov, iovLen = 1, control = *ctl[0], controlLen = 24 };
+        socket.sendMsgNoSigpipe(fd, *msg) as i64
+    }
+
     // Writes `chunk` on `server` until its socket takes no more bytes, and
     // gives the bytes written.
     fillUp :: (server: http.TlsConn, chunk: []u8) -> i64 {
@@ -1467,18 +1504,11 @@ tlsKernelKeyUpdate :: scope {
         _ := tlsKernel.stat("TlsTxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
         ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
         defer ts.deinit();
-        lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
-        defer c.close(lfd);
-        addr := socket.sockaddrIn(0, 0x0100007F);
-        try test.expectEqual(socket.bind(lfd, *addr, @sizeOf(socket.SockAddr) as u32), 0);
-        try test.expectEqual(socket.listen(lfd, 1), 0);
-        fd := dialNb(socket.localPort(lfd)?!);
-        try test.expect(fd >= 0, "dial");
-        defer c.close(fd);
-        sfd := socket.accept(lfd) catch { return test.expect(false, "accept"); };
-        defer c.close(sfd);
-        try test.expect(socket.setNonblocking(sfd), "nonblocking");
-        server := ts.accept(sfd) ?? { return test.expect(false, "session"); };
+        tcp : Tcp = .{};
+        defer tcpClose(*tcp);
+        try tcpOpen(*tcp);
+        fd := tcp.client;
+        server := ts.accept(tcp.server) ?? { return test.expect(false, "session"); };
         defer server.close();
         cl : tlsHttps.TlsClient = .{};
         try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
@@ -1538,6 +1568,48 @@ tlsKernelKeyUpdate :: scope {
         }
         try test.expectEqual(got, sent + last.len);
         for b in 0..4 { try test.expectEqual(ending[(got + b) % 4], last[b]); }
+    }
+
+    @test("a kTLS read passes over a NewSessionTicket record of more than 4096 bytes") {
+        _ := tlsKernel.stat("TlsTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tcp : Tcp = .{};
+        defer tcpClose(*tcp);
+        try tcpOpen(*tcp);
+        server := ts.accept(tcp.server) ?? { return test.expect(false, "session"); };
+        defer server.close();
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, tcp.client), "client init");
+        defer tlsHttps.clientFree(*cl);
+        try handshakeBoth(server, *cl.ssl);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, tcp.client), 3);
+
+        // A NewSessionTicket message of 8000 bytes, whose body the read
+        // does not parse.
+        ticket := mem.alloc(context.allocator, u8, 8004);
+        defer mem.free(context.allocator, ticket);
+        @memset(ticket.ptr, 0, 8004);
+        ticket[0] = 4;
+        ticket[2] = (8000 >> 8) as u8;
+        ticket[3] = (8000 & 0xff) as u8;
+        try test.expectEqual(sendRecord(tcp.client, 22, ticket), 8004);
+        ping := "ping";
+        try test.expectEqual(c.write(tcp.client, ping.ptr, ping.len), ping.len);
+
+        buf : [64]u8 = ---;
+        n : i64 = 0;
+        step := http.TlsStep.WantRead;
+        tries := 0;
+        while step == http.TlsStep.WantRead and tries < 500 {
+            pump(2);
+            got, readStep := server.read(*buf[0], 64);
+            n = got;
+            step = readStep;
+            tries += 1;
+        }
+        try test.expect(step == http.TlsStep.Done, "the read after the ticket");
+        try test.expect(string{ ptr = *buf[0], len = n } == ping, "the data after the ticket");
     }
 }
 
