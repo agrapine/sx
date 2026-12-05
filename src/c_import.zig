@@ -1085,13 +1085,14 @@ pub fn compileCToObjects(
             continue;
         }
         defer c.sx_clang_free_symbol_list(list);
+        const prefix = std.mem.span(list.*.global_prefix);
         const n: usize = @intCast(list.*.num_names);
         for (0..n) |j| {
             const nm = std.mem.span(list.*.names[j]);
             const gop = try sym_owner.getOrPut(try allocator.dupe(u8, nm));
             if (gop.found_existing) {
                 if (gop.value_ptr.* != i) {
-                    const disp = if (nm.len > 1 and nm[0] == '_') nm[1..] else nm;
+                    const disp = if (std.mem.startsWith(u8, nm, prefix)) nm[prefix.len..] else nm;
                     std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, labels.items[gop.value_ptr.*], labels.items[i] });
                     return error.CompileError;
                 }

@@ -911,6 +911,7 @@ extern "C" SxCSymbolList *sx_clang_object_strong_definitions(
     list->names = (const char **)malloc(sizeof(char *) * (names.empty() ? 1 : names.size()));
     for (size_t i = 0; i < names.size(); i++)
         list->names[i] = strdup(names[i].c_str());
+    list->global_prefix = file.isMachO() ? "_" : "";
     return list;
 }
 

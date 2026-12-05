@@ -66,9 +66,12 @@ LLVMMemoryBufferRef sx_clang_compile_to_object(
 
 /* --- Strong definitions of an object buffer --- */
 
+/* `global_prefix` is what the object format puts before a C name: "_" on
+   Mach-O, "" elsewhere. */
 typedef struct {
     const char **names;
     int num_names;
+    const char *global_prefix;
 } SxCSymbolList;
 
 /* The global symbols that `obj` defines, less those whose copies in several
