@@ -7077,6 +7077,17 @@ a warnings-only build still exits 0.
 | `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `lld-link` on a `.uefi` target and to `link.exe` or `lld-link` on Windows. On another link it is an error |
 | `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target; the `lld-link` of a found `zig`, else `lld-link`, on a `.uefi` target) |
 
+### Cache
+
+`sx` keeps compiled artifacts in `.sx-cache` in the working directory:
+
+- `c/<hh>/<key>.o`: the object of each `@import c` source. It does not depend on the `sx` compiler. A linked build gives the linker each such object at this path.
+- `sx-<compiler>/<hh>/<key>.run` and `<key>.test`: the `sx run --cache` objects and the `sx test` binaries of one compiler.
+
+`<hh>` is the first two hex digits of the key. When more than one `@import c` source misses the cache, at most 16 `sx` worker processes (and at most the CPU count minus 2) compile them.
+
+At most once a minute, `sx run`, `sx build` or `sx test` removes from `.sx-cache` the generations of other compilers, the files at its top, stale lock and staging files, and the least recently used entries while the cache is larger than `SX_CACHE_MAX_MB` MiB (default 2048). It keeps each file and generation used in the last 10 minutes.
+
 ### Target Shorthands
 
 The `--target` flag accepts shorthand aliases for common targets:
