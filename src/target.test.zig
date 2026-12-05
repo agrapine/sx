@@ -227,15 +227,15 @@ test "computeCacheKey: the resolved CPU and the features vary the key" {
     var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
     defer imports.deinit();
     const src: [:0]const u8 = "main :: () { }";
-    const mac_default = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin" }, 1);
-    const mac_m1 = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "apple-m1" }, 1);
-    const mac_generic = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-apple-darwin", .cpu = "generic" }, 1);
+    const mac_default = target.computeCacheKey(src, &imports, 0, .{ .triple = "aarch64-apple-darwin" }, 1);
+    const mac_m1 = target.computeCacheKey(src, &imports, 0, .{ .triple = "aarch64-apple-darwin", .cpu = "apple-m1" }, 1);
+    const mac_generic = target.computeCacheKey(src, &imports, 0, .{ .triple = "aarch64-apple-darwin", .cpu = "generic" }, 1);
     try std.testing.expectEqual(mac_default, mac_m1);
     try std.testing.expect(mac_default != mac_generic);
 
-    const linux_default = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu" }, 1);
-    const linux_generic = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, 1);
-    const linux_avx2 = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
+    const linux_default = target.computeCacheKey(src, &imports, 0, .{ .triple = "x86_64-linux-gnu" }, 1);
+    const linux_generic = target.computeCacheKey(src, &imports, 0, .{ .triple = "x86_64-linux-gnu", .cpu = "generic" }, 1);
+    const linux_avx2 = target.computeCacheKey(src, &imports, 0, .{ .triple = "x86_64-linux-gnu", .features = "+avx2" }, 1);
     try std.testing.expectEqual(linux_default, linux_generic);
     try std.testing.expect(linux_default != linux_avx2);
 }
@@ -244,8 +244,8 @@ test "computeCacheKey: a sox target and a none target of one triple vary the key
     var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
     defer imports.deinit();
     const src: [:0]const u8 = "main :: () { }";
-    const none = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-unknown-none-elf" }, 1);
-    const sox = target.computeCacheKey(src, &imports, .{ .triple = "aarch64-unknown-none-elf", .sox = true }, 1);
+    const none = target.computeCacheKey(src, &imports, 0, .{ .triple = "aarch64-unknown-none-elf" }, 1);
+    const sox = target.computeCacheKey(src, &imports, 0, .{ .triple = "aarch64-unknown-none-elf", .sox = true }, 1);
     try std.testing.expect(none != sox);
 }
 
@@ -254,10 +254,10 @@ test "computeCacheKey: the code model, the relocation model and --no-builtins va
     defer imports.deinit();
     const src: [:0]const u8 = "main :: () { }";
     const triple = "x86_64-unknown-none-elf";
-    const plain = target.computeCacheKey(src, &imports, .{ .triple = triple }, 1);
-    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .code_model = .kernel }, 1));
-    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .reloc_model = .static }, 1));
-    try std.testing.expect(plain != target.computeCacheKey(src, &imports, .{ .triple = triple, .no_builtins = true }, 1));
+    const plain = target.computeCacheKey(src, &imports, 0, .{ .triple = triple }, 1);
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, 0, .{ .triple = triple, .code_model = .kernel }, 1));
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, 0, .{ .triple = triple, .reloc_model = .static }, 1));
+    try std.testing.expect(plain != target.computeCacheKey(src, &imports, 0, .{ .triple = triple, .no_builtins = true }, 1));
 }
 
 test "takesCodeModel: AArch64 has no kernel model and has the tiny model on ELF alone, and x86-64 has no tiny model" {
@@ -376,8 +376,8 @@ test "computeCacheKey: a field value does not stand for the next field" {
     var imports = std.StringHashMap([:0]const u8).init(std.testing.allocator);
     defer imports.deinit();
     const src: [:0]const u8 = "main :: () { }";
-    const cpu_x = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3", .features = "" }, 1);
-    const features_x = target.computeCacheKey(src, &imports, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
+    const cpu_x = target.computeCacheKey(src, &imports, 0, .{ .triple = "x86_64-linux-gnu", .cpu = "x86-64-v3", .features = "" }, 1);
+    const features_x = target.computeCacheKey(src, &imports, 0, .{ .triple = "x86_64-linux-gnu", .cpu = "", .features = "x86-64-v3" }, 1);
     try std.testing.expect(cpu_x != features_x);
 }
 
