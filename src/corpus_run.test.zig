@@ -2451,6 +2451,45 @@ test "sweepRoot: an example whose JIT fails and that `sx run` builds AOT in its 
     try std.testing.expect(std.mem.indexOf(u8, failures.items[0], "unresolved: the JIT failed and `sx run` fell back to an AOT build\n") != null);
 }
 
+test "sweepRoot: an example whose JIT fails and whose AOT build exits non-zero fails" {
+    // libc.so.6 exports pthread_atfork only as a non-default version, which
+    // the JIT does not find. The link takes it from libc_nonshared.a.
+    if (!@import("builtin").target.isGnuLibC()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-jit-fail-exit-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const files = [_][2][]const u8{
+        .{ "cat/atfork.sx", "libc :: @library \"c\";\npthread_atfork :: (prepare: *void, parent: *void, child: *void) -> i32 @extern(libc);\n\nmain :: () -> i32 {\n    _ = pthread_atfork(null, null, null);\n    3\n}\n" },
+        .{ "cat/expected/atfork.exit", "3\n" },
+        .{ "cat/expected/atfork.stdout", "" },
+        .{ "cat/expected/atfork.stderr", "" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 1), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, failures.items[0], "atfork: the JIT failed and `sx run` fell back to an AOT build\n") != null);
+}
+
 test "sweepRoot: a fail_fast sweep runs no example after its first failure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

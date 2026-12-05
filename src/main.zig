@@ -465,11 +465,15 @@ pub fn main(init: std.process.Init) !void {
         const exit_code = sx.target.runJITFromObject(program.object, c_objects, priority_dylibs.items) catch {
             // JIT failed — fall back to AOT
             timer.record("jit-fail");
-            runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch {
+            const term = runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch {
                 timer.printAll();
                 std.process.exit(1);
             };
             timer.printAll();
+            switch (term) {
+                .exited => |code| if (code != 0) std.process.exit(code),
+                .signal, .stopped, .unknown => std.process.exit(1),
+            }
             return;
         };
         timer.record("jit");
@@ -1132,7 +1136,7 @@ pub fn emitAndLinkCompilation(
     return final_output;
 }
 
-fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !void {
+fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !std.process.Child.Term {
     var run_id: u64 = undefined;
     io.random(std.mem.asBytes(&run_id));
     const tmp_bin = if (comptime @import("builtin").os.tag == .windows)
@@ -1158,12 +1162,7 @@ fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, targ
         return error.CompileError;
     };
     timer.record("exec");
-
-    switch (term) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        .signal => std.process.exit(1),
-        .stopped, .unknown => std.process.exit(1),
-    }
+    return term;
 }
 
 const compiler_hash_seed: u64 = 0x5158_0336;

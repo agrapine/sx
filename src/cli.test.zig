@@ -440,6 +440,55 @@ test "sx run --cache lowers the program again after a change to a header that it
     try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "'repro_scale' expects 2 arguments, but 1 was given") != null);
 }
 
+test "sx run of a program whose JIT fails and whose AOT build exits non-zero exits with its code and leaves no file in $TMPDIR" {
+    // libc.so.6 exports pthread_atfork only as a non-default version, which
+    // the JIT does not find. The link takes it from libc_nonshared.a.
+    if (!@import("builtin").target.isGnuLibC()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "atfork.sx",
+        .data =
+        \\libc :: @library "c";
+        \\pthread_atfork :: (prepare: *void, parent: *void, child: *void) -> i32 @extern(libc);
+        \\
+        \\main :: () -> i32 {
+        \\    _ = pthread_atfork(null, null, null);
+        \\    3
+        \\}
+        \\
+        ,
+    });
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const host: std.process.Environ = .{ .block = .{ .slice = std.mem.span(raw) } };
+    var env = try host.createMap(a);
+    try env.put("TMPDIR", try std.fs.path.join(a, &.{ abs_tmp, "scratch" }));
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", "atfork.sx" },
+        .cwd = .{ .path = abs_tmp },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 3 }, r.term);
+
+    const scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    defer scratch.close(io);
+    var it = scratch.iterate();
+    if (try it.next(io)) |entry| {
+        std.debug.print("left in $TMPDIR: {s}\n", .{entry.name});
+        return error.TestExpectedEmptyTmpdir;
+    }
+}
+
 test "sx build --compile-only writes the relocatable object of a sox program and links nothing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
