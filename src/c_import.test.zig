@@ -247,7 +247,7 @@ test "scanQuotedIncludes: quoted forms collected in order, angle and noise skipp
         \\  #  include   "sub/b.h"
         \\#include <system.h>
         \\#includex "not_an_include.h"
-        \\int f(void);
+        \\int f(void); #include "after_code.h"
         \\#include ""
         \\#include "c.h"
     ;

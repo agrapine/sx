@@ -131,11 +131,12 @@ pub fn cSourceCacheKey(
 /// inside an inactive `#if` branch) is harmless: an extra existing
 /// file gets hashed, a missing one is skipped at resolution.
 pub fn scanQuotedIncludes(allocator: std.mem.Allocator, source: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var it = std.mem.splitScalar(u8, source, '\n');
-    while (it.next()) |line| {
-        var s = std.mem.trimStart(u8, line, " \t");
-        if (s.len == 0 or s[0] != '#') continue;
-        s = std.mem.trimStart(u8, s[1..], " \t");
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, source, pos, '#')) |hash| {
+        pos = hash + 1;
+        if (!onlyBlanksBefore(source, hash)) continue;
+        const line_end = std.mem.indexOfScalarPos(u8, source, hash, '\n') orelse source.len;
+        var s = std.mem.trimStart(u8, source[hash + 1 .. line_end], " \t");
         if (!std.mem.startsWith(u8, s, "include")) continue;
         s = std.mem.trimStart(u8, s["include".len..], " \t");
         if (s.len < 2 or s[0] != '"') continue;
@@ -144,6 +145,18 @@ pub fn scanQuotedIncludes(allocator: std.mem.Allocator, source: []const u8, out:
         if (end == 0) continue;
         try out.append(allocator, rest[0..end]);
     }
+}
+
+/// Whether only spaces and tabs stand between the start of its line and
+/// `source[idx]`.
+fn onlyBlanksBefore(source: []const u8, idx: usize) bool {
+    var i = idx;
+    while (i > 0) : (i -= 1) switch (source[i - 1]) {
+        '\n' => return true,
+        ' ', '\t' => {},
+        else => return false,
+    };
+    return true;
 }
 
 pub const CachedHeader = struct {
@@ -214,13 +227,107 @@ pub const IncludeDepCache = struct {
     }
 };
 
-/// The transitive closure of quoted includes reachable from
-/// `root_path`/`root_bytes`, each include resolved against its
-/// includer's directory first and the unit's include dirs second;
-/// unresolvable names (system or conditionally-absent includes) are
-/// skipped. Returns the file CONTENTS of every dependency for
-/// cache-key participation — editing any header the compile actually
-/// reads must change the key.
+/// A walk of the quoted includes that its roots reach, each include resolved
+/// against its includer's directory first and the include dirs second;
+/// unresolvable names (system or conditionally-absent includes) are skipped.
+/// The walk reaches each file once, a root included.
+const IncludeWalk = struct {
+    allocator: std.mem.Allocator,
+    cache: *IncludeDepCache,
+    include_dirs: []const []const u8,
+    /// Borrows the paths that `addRoot` gets, the canonical paths of `cache`
+    /// and `owned_paths`.
+    visited: std.StringHashMap(void),
+    owned_paths: std.ArrayList([]u8) = .empty,
+    queue: std.ArrayList(Pending) = .empty,
+    item_idx: usize = 0,
+    include_idx: usize = 0,
+
+    const Pending = struct {
+        path: []const u8,
+        quoted_includes: []const []const u8,
+    };
+
+    fn init(allocator: std.mem.Allocator, cache: *IncludeDepCache, include_dirs: []const []const u8) IncludeWalk {
+        return .{
+            .allocator = allocator,
+            .cache = cache,
+            .include_dirs = include_dirs,
+            .visited = std.StringHashMap(void).init(allocator),
+        };
+    }
+
+    fn deinit(walk: *IncludeWalk) void {
+        walk.visited.deinit();
+        walk.queue.deinit(walk.allocator);
+        for (walk.owned_paths.items) |p| walk.allocator.free(p);
+        walk.owned_paths.deinit(walk.allocator);
+    }
+
+    /// Adds the file at `path`, whose canonical path is `canonical_path`
+    /// when it resolves, and walks its `quoted_includes`.
+    fn addRoot(walk: *IncludeWalk, path: []const u8, canonical_path: ?[]const u8, quoted_includes: []const []const u8) !void {
+        if (walk.visited.contains(path)) return;
+        if (canonical_path) |canonical| {
+            if (walk.visited.contains(canonical)) return;
+            try walk.visited.put(canonical, {});
+        }
+        try walk.visited.put(path, {});
+        try walk.queue.append(walk.allocator, .{ .path = path, .quoted_includes = quoted_includes });
+    }
+
+    /// The next file that an include reaches, or null at the end of the walk.
+    fn next(walk: *IncludeWalk) !?CachedHeader {
+        while (walk.item_idx < walk.queue.items.len) {
+            const item = walk.queue.items[walk.item_idx];
+            if (walk.include_idx == item.quoted_includes.len) {
+                walk.item_idx += 1;
+                walk.include_idx = 0;
+                continue;
+            }
+            const inc = item.quoted_includes[walk.include_idx];
+            walk.include_idx += 1;
+            if (try walk.resolve(item.path, inc)) |hdr| return hdr;
+        }
+        return null;
+    }
+
+    fn resolve(walk: *IncludeWalk, includer: []const u8, inc: []const u8) !?CachedHeader {
+        if (std.fs.path.isAbsolute(inc)) {
+            if (walk.visited.contains(inc)) return null;
+            const hdr = (try walk.cache.load(inc)) orelse return null;
+            if (walk.visited.contains(hdr.canonical_path)) return null;
+            try walk.reach(inc, hdr);
+            return hdr;
+        }
+        var dir_idx: usize = 0;
+        while (dir_idx <= walk.include_dirs.len) : (dir_idx += 1) {
+            const dir = if (dir_idx == 0) dirName(includer) else walk.include_dirs[dir_idx - 1];
+            const cand = try std.fs.path.join(walk.allocator, &.{ dir, inc });
+            var kept = false;
+            defer if (!kept) walk.allocator.free(cand);
+            if (walk.visited.contains(cand)) return null;
+            const hdr = (try walk.cache.load(cand)) orelse continue;
+            if (walk.visited.contains(hdr.canonical_path)) return null;
+            try walk.owned_paths.append(walk.allocator, cand);
+            kept = true;
+            try walk.reach(cand, hdr);
+            return hdr;
+        }
+        return null;
+    }
+
+    fn reach(walk: *IncludeWalk, path: []const u8, hdr: CachedHeader) !void {
+        try walk.visited.put(path, {});
+        try walk.visited.put(hdr.canonical_path, {});
+        try walk.queue.append(walk.allocator, .{ .path = path, .quoted_includes = hdr.quoted_includes });
+    }
+};
+
+/// The CONTENTS of every file in the transitive closure of quoted includes
+/// reachable from `root_path`/`root_bytes` (see `IncludeWalk`), for
+/// cache-key participation — editing any header the compile actually reads
+/// must change the key.
 pub fn collectIncludeDepBytes(
     allocator: std.mem.Allocator,
     cache: *IncludeDepCache,
@@ -228,73 +335,21 @@ pub fn collectIncludeDepBytes(
     root_bytes: []const u8,
     include_dirs: []const []const u8,
 ) ![]const []const u8 {
-    const Pending = struct {
-        path: []const u8,
-        owned_path: ?[]u8 = null,
-        quoted_includes: []const []const u8,
-    };
-
     var root_incs = std.ArrayList([]const u8).empty;
     defer root_incs.deinit(allocator);
     try scanQuotedIncludes(allocator, root_bytes, &root_incs);
 
-    var dep_bytes = std.ArrayList([]const u8).empty;
-    errdefer dep_bytes.deinit(allocator);
-
     const real_root_owned: ?[:0]u8 = std.Io.Dir.realPathFileAlloc(.cwd(), cache.io, root_path, allocator) catch null;
     defer if (real_root_owned) |p| allocator.free(p);
 
-    var queue = std.ArrayList(Pending).empty;
-    defer {
-        for (queue.items) |item| {
-            if (item.owned_path) |p| allocator.free(p);
-        }
-        queue.deinit(allocator);
-    }
+    // The walk borrows `real_root_owned` and `root_incs`, so it deinits first.
+    var walk = IncludeWalk.init(allocator, cache, include_dirs);
+    defer walk.deinit();
+    try walk.addRoot(root_path, real_root_owned, root_incs.items);
 
-    // `visited` borrows `real_root_owned` and `queue` paths, so it deinits first.
-    var visited = std.StringHashMap(void).init(allocator);
-    defer visited.deinit();
-    try visited.put(root_path, {});
-    if (real_root_owned) |real_root| {
-        try visited.put(real_root, {});
-    }
-
-    try queue.append(allocator, .{ .path = root_path, .quoted_includes = root_incs.items });
-
-    var idx: usize = 0;
-    while (idx < queue.items.len) : (idx += 1) {
-        const item = queue.items[idx];
-        const base = dirName(item.path);
-        for (item.quoted_includes) |inc| {
-            if (std.fs.path.isAbsolute(inc)) {
-                if (visited.contains(inc)) continue;
-                const hdr = (try cache.load(inc)) orelse continue;
-                if (visited.contains(hdr.canonical_path)) continue;
-                try visited.put(inc, {});
-                try visited.put(hdr.canonical_path, {});
-                try dep_bytes.append(allocator, hdr.bytes);
-                try queue.append(allocator, .{ .path = inc, .quoted_includes = hdr.quoted_includes });
-                continue;
-            }
-            var dir_idx: usize = 0;
-            while (dir_idx <= include_dirs.len) : (dir_idx += 1) {
-                const dir = if (dir_idx == 0) base else include_dirs[dir_idx - 1];
-                const cand = try std.fs.path.join(allocator, &.{ dir, inc });
-                var kept = false;
-                defer if (!kept) allocator.free(cand);
-                if (visited.contains(cand)) break;
-                const hdr = (try cache.load(cand)) orelse continue;
-                if (visited.contains(hdr.canonical_path)) break;
-                try queue.append(allocator, .{ .path = cand, .owned_path = cand, .quoted_includes = hdr.quoted_includes });
-                kept = true;
-                try visited.put(cand, {});
-                try visited.put(hdr.canonical_path, {});
-                try dep_bytes.append(allocator, hdr.bytes);
-                break;
-            }
-        }
-    }
+    var dep_bytes = std.ArrayList([]const u8).empty;
+    errdefer dep_bytes.deinit(allocator);
+    while (try walk.next()) |hdr| try dep_bytes.append(allocator, hdr.bytes);
     return try dep_bytes.toOwnedSlice(allocator);
 }
 
