@@ -1903,3 +1903,56 @@ pipelineCursor :: scope {
         }
     }
 }
+
+retainedReadBuf :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = req.path; }
+
+    // A connection that ends in the burst of its requests closes in the
+    // dispatch of the burst where its write takes all bytes at once: on
+    // epoll and kqueue.
+    @test("a connection that closes in a pipelined burst leaves the read buffer that its slot keeps whole, with the cursor at its start") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        inline if @host.os == .linux { ev.backend = .epoll; }
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 1 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            pad : [*]u8 = context.allocator.allocBytes(20000, 1);
+            defer context.allocator.deallocBytes(pad);
+            @memset(pad, 'a', 20000);
+            buf : [4096]u8 = ---;
+            sh := srv.shard;
+            round := 0;
+            while round < 3 {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                total : i64 = 0;
+                if round == 0 {
+                    sendAll(fd, "POST /big HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n");
+                    sendAll(fd, string{ ptr = pad, len = 20000 });
+                    try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/big"), "the large request is served");
+                    total = 0;
+                }
+                sendAll(fd, "GET /one HTTP/1.1\r\nHost: t\r\n\r\nGET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\nGET /three HTTP/1.1\r\nHost: t\r\n\r\n");
+                try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/two"), "the burst is served");
+                c.close(fd);
+                tries := 0;
+                while tries < 500 and sh.slotAt(0).state != 0 {
+                    pump(1);
+                    tries += 1;
+                }
+                slot := sh.slotAt(0);
+                try test.expectEqual(slot.state, 0 as u8);
+                try test.expect(slot.readCap > 16384, "the slot keeps the read buffer of the large request");
+                try test.expectEqual(slot.readHead, 0 as u32);
+                round += 1;
+            }
+        }
+    }
+}

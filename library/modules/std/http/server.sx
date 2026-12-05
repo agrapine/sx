@@ -789,6 +789,17 @@ private Conn :: struct {
         self.readHead = 0;
     }
 
+    // The `n` bytes at the cursor are consumed, and the bytes after them go
+    // to the start of the memory of the read buffer.
+    readSlide :: (self: *Conn, n: i64) {
+        base := self.readMem();
+        self.readLen -= n as u32;
+        if self.readLen > 0 { @memmove(base, *self.readBuf[n], self.readLen); }
+        self.readBuf = base;
+        self.readCap += self.readHead;
+        self.readHead = 0;
+    }
+
     // forget the incremental parse progress. Call whenever the
     // request at the front of readBuf is consumed (compaction slides the
     // next pipelined request to offset 0) or the buffered bytes are
@@ -1180,9 +1191,7 @@ private runFiberJob :: (job: *FiberJob) {
             }
             // The consumed request bytes go: a streamed dispatch consumed its
             // head at the dispatch.
-            rest := conn.readLen - job.consumed;
-            if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[job.consumed], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(job.consumed);
             conn.resetParse();
             conn.put(.fiberEarly, early);
             conn.deadline = null;
@@ -4626,10 +4635,13 @@ WorkerServer :: struct {
 
     // The read buffer of `conn` holds no byte and no view: a buffer of the
     // pool size goes back to the pool. A buffer of another size stays with
-    // the slot for its next request. A ring buffer (`ringView`) is smaller
-    // than the pool size: the end of `connRecv` gives it back.
+    // the slot for its next request, whole. A ring buffer (`ringView`) is
+    // smaller than the pool size: the end of `connRecv` gives it back.
     idleReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if conn.readMemCap() as i64 != self.readPoolSize { return; }
+        if conn.readMemCap() as i64 != self.readPoolSize {
+            conn.readCompact();
+            return;
+        }
         self.putReadBuf(conn.readMem(), conn.readMemCap());
         conn.readBuf = null;
         conn.readCap = 0;
@@ -4685,9 +4697,14 @@ WorkerServer :: struct {
 
     // The connection of `conn` closed: a read buffer of the pool size goes
     // back to the pool, and a buffer that a receive grew past `readBufCap`
-    // goes to the allocator. A buffer between the two stays with the slot.
+    // goes to the allocator. A buffer between the two stays with the slot,
+    // whole and empty.
     closedReadBuf :: (self: *WorkerServer, conn: *Conn) {
-        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap { return; }
+        if !conn.has(.ringView) and conn.readMemCap() as i64 != self.readPoolSize and conn.readMemCap() as i64 <= self.srv.cfg.readBufCap {
+            conn.readLen = 0;
+            conn.readCompact();
+            return;
+        }
         self.giveReadBuf(conn);
     }
 
@@ -5231,9 +5248,7 @@ WorkerServer :: struct {
                     bx.bodyRemaining = hd.clen;
                 }
                 conn.state = CONN_BODY;
-                rest := conn.readLen - hdrTotal;
-                if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
-                conn.readLen = rest as u32;
+                conn.readSlide(hdrTotal);
                 conn.resetParse();
                 self.setDeadline(slot, conn, self.requestMs);
                 return self.serveOnReactor(slot, *req, keep, isHead, 0, true);
@@ -5260,9 +5275,7 @@ WorkerServer :: struct {
             // From here the front of readBuf is body framing. The slot is
             // whole before the task starts: a task with no memory for a
             // fiber runs at once.
-            rest := conn.readLen - hdrTotal;
-            if rest > 0 { @memmove(conn.readBuf, *conn.readBuf[hdrTotal], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(hdrTotal);
             conn.resetParse();
             // The request deadline bounds body progress: pumpBody refreshes
             // it on each piece.
@@ -5566,8 +5579,7 @@ WorkerServer :: struct {
             // cursor: `serveBuffered` compacts once after the burst.
             conn.readTake(consumed);
         } else {
-            if consumed > 0 { @memmove(conn.readBuf, *conn.readBuf[consumed], rest); }
-            conn.readLen = rest as u32;
+            conn.readSlide(consumed);
         }
         conn.resetParse();
         if detached or streamed {
