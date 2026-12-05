@@ -22,10 +22,26 @@ struct sx_awslc_ktls {
     uint8_t tx[48];
 };
 
-#if defined(__linux__)
+/* KtlsKeys of awslc.sx holds this struct. */
+_Static_assert(sizeof(struct sx_awslc_ktls) == 112, "struct sx_awslc_ktls is 112 bytes");
+
+/* Erases the traffic secrets of `k`. */
+void sx_awslc_ktls_clear(struct sx_awslc_ktls *k)
+{
+    OPENSSL_cleanse(k, sizeof(*k));
+}
+
+/* The sx side passes a []string as the iovec array of a writev: 64-bit Linux
+ * alone has the layout of struct iovec that a string has. */
+#if defined(__linux__) && defined(__LP64__)
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+
+_Static_assert(sizeof(struct iovec) == 16, "struct iovec has the layout of an sx string");
+
+/* The most iovecs that one sendmsg takes (UIO_MAXIOV). */
+#define SX_IOV_MAX 1024
 
 /* linux/tls.h and linux/tcp.h */
 #define SX_SOL_TCP 6
@@ -97,13 +113,13 @@ static int sx_ktls_set_key(const struct sx_awslc_ktls *k, int fd, int dir, uint6
     const uint8_t *secret = dir == SX_TLS_RX ? k->rx : k->tx;
     uint8_t key[32];
     uint8_t iv[12];
-    if (sx_ktls_expand_label(k, secret, "key", key, (size_t) k->key_len) != 0 ||
-        sx_ktls_expand_label(k, secret, "iv", iv, sizeof(iv)) != 0) {
-        return -1;
-    }
     uint8_t info[64];
-    size_t n = sx_ktls_crypto_info(info, k, key, iv, seq);
-    int ret = setsockopt(fd, SX_SOL_TLS, dir, info, (socklen_t) n);
+    int ret = -1;
+    if (sx_ktls_expand_label(k, secret, "key", key, (size_t) k->key_len) == 0 &&
+        sx_ktls_expand_label(k, secret, "iv", iv, sizeof(iv)) == 0) {
+        size_t n = sx_ktls_crypto_info(info, k, key, iv, seq);
+        ret = setsockopt(fd, SX_SOL_TLS, dir, info, (socklen_t) n);
+    }
     OPENSSL_cleanse(key, sizeof(key));
     OPENSSL_cleanse(iv, sizeof(iv));
     OPENSSL_cleanse(info, sizeof(info));
@@ -117,12 +133,12 @@ static int sx_ktls_rekey(struct sx_awslc_ktls *k, int fd, int dir)
 {
     uint8_t *secret = dir == SX_TLS_RX ? k->rx : k->tx;
     uint8_t next[48];
-    if (sx_ktls_expand_label(k, secret, "traffic upd", next, (size_t) k->secret_len) != 0) {
-        return -1;
+    int ok = sx_ktls_expand_label(k, secret, "traffic upd", next, (size_t) k->secret_len) == 0;
+    if (ok) {
+        memcpy(secret, next, (size_t) k->secret_len);
     }
-    memcpy(secret, next, (size_t) k->secret_len);
     OPENSSL_cleanse(next, sizeof(next));
-    return sx_ktls_set_key(k, fd, dir, 0);
+    return ok ? sx_ktls_set_key(k, fd, dir, 0) : -1;
 }
 
 /* Gives the kernel the record crypto of `ssl`, whose socket is `fd`: the
@@ -131,7 +147,7 @@ static int sx_ktls_rekey(struct sx_awslc_ktls *k, int fd, int dir)
  * (no tls module, TLS 1.2, a suite the kernel has no cipher of, or input
  * that `ssl` read and did not give), 1 where it takes the receiving
  * direction alone, and 3 where it takes both. With 3, the session needs
- * `ssl` no more. */
+ * `ssl` no more. `k` keeps only the secrets of the directions taken. */
 int sx_awslc_ktls_offload(SSL *ssl, int fd, struct sx_awslc_ktls *k)
 {
     if (SSL_version(ssl) != TLS1_3_VERSION || SSL_in_init(ssl) || SSL_has_pending(ssl)) {
@@ -165,6 +181,8 @@ int sx_awslc_ktls_offload(SSL *ssl, int fd, struct sx_awslc_ktls *k)
     }
     if (taken == 0) {
         OPENSSL_cleanse(k, sizeof(*k));
+    } else if (taken == 1) {
+        OPENSSL_cleanse(k->tx, sizeof(k->tx));
     }
     return taken;
 }
@@ -173,15 +191,18 @@ int sx_awslc_ktls_offload(SSL *ssl, int fd, struct sx_awslc_ktls *k)
  * the kTLS socket `fd`. Gives the bytes sent, or -1 with errno. */
 static ssize_t sx_ktls_send_record(int fd, uint8_t type, const uint8_t *data, size_t len, int flags)
 {
-    char ctl[CMSG_SPACE(sizeof(uint8_t))];
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(uint8_t))];
+    } ctl;
     struct iovec iov = { .iov_base = (void *) data, .iov_len = len };
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
-    memset(ctl, 0, sizeof(ctl));
+    memset(&ctl, 0, sizeof(ctl));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctl;
-    msg.msg_controllen = sizeof(ctl);
+    msg.msg_control = ctl.buf;
+    msg.msg_controllen = sizeof(ctl.buf);
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SX_SOL_TLS;
     cmsg->cmsg_type = SX_TLS_SET_RECORD_TYPE;
@@ -215,7 +236,7 @@ int sx_awslc_ktls_key_update(struct sx_awslc_ktls *k, int fd, int request)
 
 /* Reads the record of a type other than application data that a read of the
  * kTLS socket `fd` failed on with EIO. Gives:
- *   0 for a close_notify alert;
+ *   0 for a close_notify alert, or the end of the stream;
  *   1 for handshake messages that need no answer: a NewSessionTicket, which
  *     the session takes no action on, or a KeyUpdate that asks for no update,
  *     after which the kernel decrypts with the next key of the peer;
@@ -227,15 +248,20 @@ int sx_awslc_ktls_key_update(struct sx_awslc_ktls *k, int fd, int request)
  *     or a failed read. */
 int sx_awslc_ktls_control_record(struct sx_awslc_ktls *k, int fd)
 {
-    uint8_t data[4096];
-    char ctl[CMSG_SPACE(sizeof(uint8_t))];
+    /* A record holds up to 2^14 bytes of plaintext (RFC 8446, 5.1). */
+    uint8_t data[16384];
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(uint8_t))];
+    } ctl;
     struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
+    memset(&ctl, 0, sizeof(ctl));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctl;
-    msg.msg_controllen = sizeof(ctl);
+    msg.msg_control = ctl.buf;
+    msg.msg_controllen = sizeof(ctl.buf);
     ssize_t n;
     do {
         n = recvmsg(fd, &msg, 0);
@@ -244,8 +270,12 @@ int sx_awslc_ktls_control_record(struct sx_awslc_ktls *k, int fd)
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? 2 : -1;
     }
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg == NULL || cmsg->cmsg_level != SX_SOL_TLS || cmsg->cmsg_type != SX_TLS_GET_RECORD_TYPE ||
-        (msg.msg_flags & MSG_CTRUNC) != 0 || (msg.msg_flags & MSG_TRUNC) != 0) {
+    if (n == 0 && cmsg == NULL) {
+        return 0;
+    }
+    if (cmsg == NULL || cmsg->cmsg_len < CMSG_LEN(sizeof(uint8_t)) || cmsg->cmsg_level != SX_SOL_TLS ||
+        cmsg->cmsg_type != SX_TLS_GET_RECORD_TYPE || (msg.msg_flags & MSG_CTRUNC) != 0 ||
+        (msg.msg_flags & MSG_TRUNC) != 0) {
         return -1;
     }
     uint8_t type = *CMSG_DATA(cmsg);
@@ -290,20 +320,20 @@ void sx_awslc_ktls_close_notify(int fd)
     (void) sx_ktls_send_record(fd, SX_TLS_RECORD_ALERT, alert, sizeof(alert), MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
-/* Writes the `n` byte ranges at `parts` (each a pointer and a length, the
- * layout of struct iovec) on the kTLS socket `fd` as one sendmsg. Gives the
- * bytes written, or -1 with errno. */
-long sx_awslc_ktls_writev(int fd, const struct iovec *parts, int n)
+/* Writes the first `n` byte ranges at `parts` (each a pointer and a length,
+ * the layout of struct iovec), at most SX_IOV_MAX of them, on the kTLS socket
+ * `fd` as one sendmsg. Gives the bytes written, or -1 with errno. */
+int64_t sx_awslc_ktls_writev(int fd, const struct iovec *parts, int n)
 {
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = (struct iovec *) parts;
-    msg.msg_iovlen = (size_t) n;
+    msg.msg_iovlen = (size_t) (n > SX_IOV_MAX ? SX_IOV_MAX : n);
     ssize_t r;
     do {
         r = sendmsg(fd, &msg, MSG_NOSIGNAL);
     } while (r < 0 && errno == EINTR);
-    return (long) r;
+    return (int64_t) r;
 }
 
 #else
@@ -336,7 +366,7 @@ void sx_awslc_ktls_close_notify(int fd)
     (void) fd;
 }
 
-long sx_awslc_ktls_writev(int fd, const void *parts, int n)
+int64_t sx_awslc_ktls_writev(int fd, const void *parts, int n)
 {
     (void) fd;
     (void) parts;

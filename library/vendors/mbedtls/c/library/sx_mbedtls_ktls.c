@@ -12,11 +12,19 @@
 #include "ssl_misc.h"
 #include "ssl_tls13_keys.h"
 
-#if defined(__linux__)
+/* The sx side passes a []string as the iovec array of a writev: 64-bit Linux
+ * alone has the layout of struct iovec that a string has. */
+#if defined(__linux__) && defined(__LP64__)
 #include <errno.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+
+_Static_assert(sizeof(struct iovec) == 16, "struct iovec has the layout of an sx string");
+
+/* The most iovecs that one sendmsg takes (UIO_MAXIOV). */
+#define SX_IOV_MAX 1024
 
 /* linux/tls.h and linux/tcp.h */
 #define SX_SOL_TCP 6
@@ -92,6 +100,7 @@ static int sx_ktls_set_key(mbedtls_ssl_context *ssl, int fd, int dir, const unsi
                                             ssl->session->app_secrets.client_application_traffic_secret_N,
                                             ssl->session->app_secrets.server_application_traffic_secret_N,
                                             PSA_HASH_LENGTH(hash_alg), key_len, 12, &keys) != 0) {
+        mbedtls_platform_zeroize(&keys, sizeof(keys));
         return -1;
     }
     int client = (ssl->conf->endpoint == MBEDTLS_SSL_IS_SERVER) == (dir == SX_TLS_RX);
@@ -124,6 +133,7 @@ static int sx_ktls_rekey(mbedtls_ssl_context *ssl, int fd, int dir)
     if (mbedtls_ssl_tls13_hkdf_expand_label(hash_alg, secret, len,
                                             MBEDTLS_SSL_TLS1_3_LBL_WITH_LEN(traffic_upd),
                                             NULL, 0, next, len) != 0) {
+        mbedtls_platform_zeroize(next, sizeof(next));
         return -1;
     }
     memcpy(secret, next, len);
@@ -183,15 +193,18 @@ int sx_mbedtls_ssl_ktls_offload(mbedtls_ssl_context *ssl, int fd)
 static ssize_t sx_ktls_send_record(int fd, unsigned char type, const unsigned char *data, size_t len,
                                    int flags)
 {
-    char ctl[CMSG_SPACE(sizeof(unsigned char))];
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(unsigned char))];
+    } ctl;
     struct iovec iov = { .iov_base = (void *) data, .iov_len = len };
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
-    memset(ctl, 0, sizeof(ctl));
+    memset(&ctl, 0, sizeof(ctl));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctl;
-    msg.msg_controllen = sizeof(ctl);
+    msg.msg_control = ctl.buf;
+    msg.msg_controllen = sizeof(ctl.buf);
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SX_SOL_TLS;
     cmsg->cmsg_type = SX_TLS_SET_RECORD_TYPE;
@@ -225,7 +238,7 @@ int sx_mbedtls_ktls_key_update(mbedtls_ssl_context *ssl, int fd, int request)
 
 /* Reads the record of a type other than application data that a read of the
  * kTLS socket `fd` of `ssl` failed on with EIO. Gives:
- *   0 for a close_notify alert;
+ *   0 for a close_notify alert, or the end of the stream;
  *   1 for handshake messages that need no answer: a NewSessionTicket, which
  *     the session takes no action on, or a KeyUpdate that asks for no update,
  *     after which the kernel decrypts with the next key of the peer;
@@ -237,15 +250,20 @@ int sx_mbedtls_ktls_key_update(mbedtls_ssl_context *ssl, int fd, int request)
  *     or a failed read. */
 int sx_mbedtls_ktls_control_record(mbedtls_ssl_context *ssl, int fd)
 {
-    unsigned char data[4096];
-    char ctl[CMSG_SPACE(sizeof(unsigned char))];
+    /* A record holds up to 2^14 bytes of plaintext (RFC 8446, 5.1). */
+    unsigned char data[16384];
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(unsigned char))];
+    } ctl;
     struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
+    memset(&ctl, 0, sizeof(ctl));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctl;
-    msg.msg_controllen = sizeof(ctl);
+    msg.msg_control = ctl.buf;
+    msg.msg_controllen = sizeof(ctl.buf);
     ssize_t n;
     do {
         n = recvmsg(fd, &msg, 0);
@@ -254,8 +272,12 @@ int sx_mbedtls_ktls_control_record(mbedtls_ssl_context *ssl, int fd)
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? 2 : -1;
     }
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg == NULL || cmsg->cmsg_level != SX_SOL_TLS || cmsg->cmsg_type != SX_TLS_GET_RECORD_TYPE ||
-        (msg.msg_flags & MSG_CTRUNC) != 0 || (msg.msg_flags & MSG_TRUNC) != 0) {
+    if (n == 0 && cmsg == NULL) {
+        return 0;
+    }
+    if (cmsg == NULL || cmsg->cmsg_len < CMSG_LEN(sizeof(unsigned char)) || cmsg->cmsg_level != SX_SOL_TLS ||
+        cmsg->cmsg_type != SX_TLS_GET_RECORD_TYPE || (msg.msg_flags & MSG_CTRUNC) != 0 ||
+        (msg.msg_flags & MSG_TRUNC) != 0) {
         return -1;
     }
     unsigned char type = *CMSG_DATA(cmsg);
@@ -300,20 +322,20 @@ void sx_mbedtls_ktls_close_notify(int fd)
     (void) sx_ktls_send_record(fd, MBEDTLS_SSL_MSG_ALERT, alert, sizeof(alert), MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
-/* Writes the `n` byte ranges at `parts` (each a pointer and a length, the
- * layout of struct iovec) on the kTLS socket `fd` as one sendmsg. Gives the
- * bytes written, or -1 with errno. */
-long sx_mbedtls_ktls_writev(int fd, const struct iovec *parts, int n)
+/* Writes the first `n` byte ranges at `parts` (each a pointer and a length,
+ * the layout of struct iovec), at most SX_IOV_MAX of them, on the kTLS socket
+ * `fd` as one sendmsg. Gives the bytes written, or -1 with errno. */
+int64_t sx_mbedtls_ktls_writev(int fd, const struct iovec *parts, int n)
 {
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = (struct iovec *) parts;
-    msg.msg_iovlen = (size_t) n;
+    msg.msg_iovlen = (size_t) (n > SX_IOV_MAX ? SX_IOV_MAX : n);
     ssize_t r;
     do {
         r = sendmsg(fd, &msg, MSG_NOSIGNAL);
     } while (r < 0 && errno == EINTR);
-    return (long) r;
+    return (int64_t) r;
 }
 
 #else
@@ -345,7 +367,7 @@ void sx_mbedtls_ktls_close_notify(int fd)
     (void) fd;
 }
 
-long sx_mbedtls_ktls_writev(int fd, const void *parts, int n)
+int64_t sx_mbedtls_ktls_writev(int fd, const void *parts, int n)
 {
     (void) fd;
     (void) parts;
