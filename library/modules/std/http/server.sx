@@ -554,9 +554,6 @@ private ConnBits :: enum flags u64 {
     recvWanted;
     // A receive or a read gave the end of the stream: no byte follows.
     recvEof;
-    // The readiness watch of a kTLS connection is canceled, and its last
-    // event arms the receive of `recvRing` (`ringSwitch`).
-    ringPending;
     // The receive of `recvRing` is canceled before the descriptor goes to
     // HTTP/2 (`h2Wait`) or to an `Upgrade.take` (`takeWait`): its last
     // completion hands the descriptor over, with each byte received before
@@ -2515,51 +2512,6 @@ WorkerServer :: struct {
         if c.has(.readPending) { self.scheduleRedrive(slot); }
     }
 
-    // Moves the read watch of the kTLS connection in `slot` from readiness
-    // to the multishot receive of `recvRing`, as a connection with no TLS
-    // has: the socket gives plaintext. The sends of the connection copy,
-    // because the kernel encrypts each. False where the worker has no
-    // buffer ring: the readiness watch stays.
-    ringSwitch :: (self: *WorkerServer, slot: i64) -> bool {
-        inline if @host.os == .linux {
-            c: *Conn = self.slotAt(slot);
-            core := self.core?!;
-            if !c.has(.watching) or evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) == null { return false; }
-            c.on(.zcOff);
-            c.off(.watching);
-            if evm.evented.unwatchReady(core, c.fd, *c.rop) {
-                c.on(.rdLive);
-                c.on(.ringPending);
-                return true;
-            }
-            self.ringArm(slot);
-            return true;
-        }
-        false
-    }
-
-    // Arms the multishot receive of `recvRing` for the kTLS connection in
-    // `slot`, or closes the connection.
-    ringArm :: (self: *WorkerServer, slot: i64) {
-        inline if @host.os == .linux {
-            c: *Conn = self.slotAt(slot);
-            core := self.core?!;
-            br := evm.evented.workerBufRing(core, 0, 0)?!;
-            c.rop.waiter = self;
-            c.rop.done = slot as u32;
-            c.rop.handler = onConnRecv;
-            if !evm.evented.recvMulti(core, c.fd, br, *c.rop, false) {
-                self.emit(EventKind.READ_FAULT, slot, 0);
-                self.connClose(slot);
-                return;
-            }
-            c.on(.recvRing);
-            c.on(.recvLive);
-            c.on(.watching);
-            if c.has(.readPaused) { self.recvStop(slot); }
-        }
-    }
-
     // Closes `slot` after `readOn` failed. A refused restart of the receive
     // closed it already.
     readOnFault :: (self: *WorkerServer, slot: i64, c: *Conn) {
@@ -2631,14 +2583,6 @@ WorkerServer :: struct {
         if (flags & event.READY_MORE) == 0 {
             if !c.has(.watching) {
                 c.off(.rdLive);
-                if c.has(.ringPending) {
-                    c.off(.ringPending);
-                    if c.state != CONN_FREE and c.state != CONN_LINGER and c.has(.tls) {
-                        self.ringArm(slot);
-                        self.redriveAll();
-                        return;
-                    }
-                }
                 self.settleDrain(slot);
                 return;
             }
@@ -2708,9 +2652,6 @@ WorkerServer :: struct {
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
             more := evm.evented.ringMore(flags);
-            // The result of the receive, where a close_notify of a kTLS
-            // socket is the end of the stream.
-            got := res;
             handing := c.has(.h2Wait) or c.has(.takeWait);
             if bid := evm.evented.recvBufferId(flags) {
                 viewed := false;
@@ -2775,31 +2716,11 @@ WorkerServer :: struct {
                     self.settleDrain(slot);
                     return;
                 }
-                if res == -posix.EIO and c.has(.tls) {
-                    // A record of the kTLS socket that is no application
-                    // data ended the receive.
-                    step := c.ext?!.tls.control();
-                    if step == TlsStep.Closed {
-                        got = 0;
-                    } else if step != TlsStep.Done and step != TlsStep.WantRead {
-                        c.off(.watching);
-                        self.emit(EventKind.READ_FAULT, slot, 0);
-                        self.connClose(slot);
-                        self.redriveAll();
-                        return;
-                    } else if c.has(.recvStopped) {
-                        if c.has(.recvWanted) and !self.recvArm(slot) { return; }
-                        return;
-                    } else {
-                        if !self.recvArm(slot) { return; }
-                        return;
-                    }
-                }
                 if c.has(.recvStopped) {
-                    if c.has(.recvWanted) and got != 0 and !self.recvArm(slot) { return; }
-                } else if got > 0 or got == evm.evented.RECV_NO_BUFFER {
+                    if c.has(.recvWanted) and res != 0 and !self.recvArm(slot) { return; }
+                } else if res > 0 or res == evm.evented.RECV_NO_BUFFER {
                     if !self.recvArm(slot) { return; }
-                } else if got < 0 {
+                } else if res < 0 {
                     c.off(.watching);
                     self.emit(EventKind.READ_FAULT, slot, 0);
                     self.connClose(slot);
@@ -2808,10 +2729,10 @@ WorkerServer :: struct {
                 }
             }
             if !c.has(.watching) { return; }
-            if got == 0 {
+            if res == 0 {
                 c.on(.recvEof);
                 c.on(.readHup);
-            } else if got < 0 {
+            } else if res < 0 {
                 return;
             }
             c.on(.readPending);
@@ -4391,9 +4312,6 @@ WorkerServer :: struct {
             c.state = CONN_READING;
             c.readLen = 0;
             self.setDeadline(slot, c, self.requestMs);
-            // A session whose records the kernel runs holds no decrypted
-            // byte: the receive gives the bytes of the socket.
-            if c.ext?!.tls.ktls() and self.ringSwitch(slot) { return; }
             self.readMore(slot);   // serve any request bytes already decrypted
             return;
         }
@@ -4993,14 +4911,6 @@ WorkerServer :: struct {
 
     connRead :: (self: *WorkerServer, slot: i64, buf: [*]u8, cap: i64) -> (i64, !) {
         c: *Conn = self.slotAt(slot);
-        if c.has(.recvRing) {
-            c.off(.readPending);
-            if c.has(.recvEof) { raise socket.Error.Closed; }
-            // A refused receive closes the connection, and the caller finds
-            // the close by the generation of the slot.
-            _ = self.recvRestart(slot);
-            raise socket.Error.WouldBlock;
-        }
         if c.has(.tls) {
             n, step := c.ext?!.tls.read(buf, cap);
             if step == TlsStep.Done {
@@ -5028,6 +4938,14 @@ WorkerServer :: struct {
             }
             self.tlsRdWantClear(slot);
             raise socket.Error.Closed;                      // Closed (close_notify) / Fatal → drop
+        }
+        if c.has(.recvRing) {
+            c.off(.readPending);
+            if c.has(.recvEof) { raise socket.Error.Closed; }
+            // A refused receive closes the connection, and the caller finds
+            // the close by the generation of the slot.
+            _ = self.recvRestart(slot);
+            raise socket.Error.WouldBlock;
         }
         nq, re := socket.readNb(c.fd, buf, cap);
         if re == .WouldBlock {
@@ -6224,11 +6142,7 @@ WorkerServer :: struct {
                 else { self.sendRing(slot, c); }
                 return;
             }
-            // The ring send of a kTLS connection goes after the KeyUpdate
-            // that its session owes, and the write of the session takes the
-            // bytes where the socket takes no KeyUpdate.
-            if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0)
-                and (!c.has(.tls) or c.ext?!.tls.flush() == TlsStep.Done) {
+            if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
                 self.sendRing(slot, c);
                 return;
             }
