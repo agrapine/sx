@@ -363,6 +363,8 @@ private TLS_WORKERS :: 256;
 // under the lock of that copy.
 private TlsWorker :: struct {
     owner: usize;
+    // The allocator of the Server, which the worker and its key copies use.
+    a: Allocator;
     drbg: mbedtls.CtrDrbg;
     entropy: mbedtls.Entropy;
     // A copy of each RSA key of the server: the key of `setup` at 0, that of
@@ -372,21 +374,22 @@ private TlsWorker :: struct {
 
     // The copy of the RSA key `key` at `index`, made at its first use.
     // null when mbedTLS cannot copy it.
-    keyAt :: (self: *TlsWorker, index: i64, key: *mbedtls.PkContext, a: Allocator) -> ?*mbedtls.PkContext {
+    keyAt :: (self: *TlsWorker, index: i64, key: *mbedtls.PkContext) -> ?*mbedtls.PkContext {
         while self.keys.len <= index { self.keys.append(null); }
         if k := self.keys.items[index] { return k; }
-        k := mem.create(a, mbedtls.PkContext);
+        k := mem.create(self.a, mbedtls.PkContext);
         mbedtls.mbedtls_pk_init(k);
         if mbedtls.sx_mbedtls_pk_rsa_copy(k, key) != 0 {
             mbedtls.mbedtls_pk_free(k);
-            mem.free(a, k);
+            mem.free(self.a, k);
             return null;
         }
         self.keys.items[index] = k;
         return k;
     }
 
-    free :: (self: *TlsWorker, a: Allocator) {
+    free :: (self: *TlsWorker) {
+        a := self.a;
         for held in self.keys.items {
             if k := held {
                 mbedtls.mbedtls_pk_free(k);
@@ -441,7 +444,7 @@ Server :: struct {
     fromPem :: (certPem: []u8, keyPem: []u8, opts: ServerOptions = .{}) -> (*Server, !Err) {
         a := context.allocator;
         s := mem.create(a, Server);
-        s.setup(certPem, keyPem, opts, a) catch |e| {
+        s.setup(certPem, keyPem, opts) catch |e| {
             mem.free(a, s);
             raise e;
         };
@@ -457,9 +460,11 @@ Server :: struct {
         return Server.fromPem(.{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len }, opts);
     }
 
-    // Writes every field in place, as the config points into the server. A
-    // failed step raises with every part that it built freed.
-    setup :: (self: *Server, certPem: []u8, keyPem: []u8, opts: ServerOptions, a: Allocator) -> !Err {
+    // Writes every field in place, as the config points into the server, with
+    // `context.allocator`. A failed step raises with every part that it built
+    // freed.
+    setup :: (self: *Server, certPem: []u8, keyPem: []u8, opts: ServerOptions) -> !Err {
+        a := context.allocator;
         self.* = .{ a = a, sni = .{ allocator = a } };
         for i in 0..TLS_WORKERS { self.workers[i] = null; }
         mbedtls.mbedtls_ssl_config_init(*self.conf);
@@ -554,14 +559,14 @@ Server :: struct {
         rc := mbedtls.mbedtls_x509_crt_parse(*e.cert, cbuf, cn);
         self.a.deallocBytes(cbuf);
         if rc != 0 {
-            freeSni(self.a, e);
+            self.freeSni(e);
             raise .Cert;
         }
         kbuf, kn := nulDup(self.a, keyPem);
         rk := mbedtls.mbedtls_pk_parse_key(*e.pkey, kbuf, kn, null, 0, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
         self.a.deallocBytes(kbuf);
         if rk != 0 {
-            freeSni(self.a, e);
+            self.freeSni(e);
             raise .Key;
         }
 
@@ -633,7 +638,7 @@ Server :: struct {
         mbedtls.mbedtls_pk_free(*self.pkey);
         for i in 0..TLS_WORKERS {
             if w := self.workers[i] {
-                w.free(self.a);
+                w.free();
                 self.workers[i] = null;
             }
         }
@@ -649,10 +654,18 @@ Server :: struct {
             self.alpnVec = null;
             self.alpnN = 0;
         }
-        for e in self.sni.items { freeSni(self.a, e); }
+        for e in self.sni.items { self.freeSni(e); }
         self.sni.deinit();
         mbedtls.mbedtls_x509_crt_free(*self.ca);
         self.caSet = false;
+    }
+
+    // Frees the SNI entry `e`, which addSniCert made.
+    freeSni :: (self: *Server, e: *SniEntry) {
+        mbedtls.mbedtls_x509_crt_free(*e.cert);
+        mbedtls.mbedtls_pk_free(*e.pkey);
+        if e.name != null { self.a.deallocBytes(e.name); }
+        mem.free(self.a, e);
     }
 
     // The SNI entry whose name is the `n` bytes at `name`, ASCII
@@ -691,12 +704,12 @@ Server :: struct {
             }
             if w := held {
                 if w.owner == me {
-                    if m := made { m.free(self.a); }
+                    if m := made { m.free(); }
                     return w;
                 }
             }
         }
-        if m := made { m.free(self.a); }
+        if m := made { m.free(); }
         null
     }
 
@@ -705,11 +718,12 @@ Server :: struct {
     newWorker :: (self: *Server, owner: usize) -> ?*TlsWorker {
         w := mem.create(self.a, TlsWorker);
         w.owner = owner;
+        w.a = self.a;
         w.keys = .{ allocator = self.a };
         mbedtls.mbedtls_ctr_drbg_init(*w.drbg);
         mbedtls.mbedtls_entropy_init(*w.entropy);
         if mbedtls.mbedtls_ctr_drbg_seed(*w.drbg, mbedtls.mbedtls_entropy_func, *w.entropy, null, 0) != 0 {
-            w.free(self.a);
+            w.free();
             return null;
         }
         w
@@ -722,14 +736,6 @@ private TLS_GOLDEN : u64 : 0x9E3779B97F4A7C15;
 // The lifetime of a session ticket, and of each key that seals tickets, in
 // seconds.
 private TLS_TICKET_LIFETIME :u32: 86400;
-
-// Frees the SNI entry `e`, which addSniCert made.
-private freeSni :: (a: Allocator, e: *SniEntry) {
-    mbedtls.mbedtls_x509_crt_free(*e.cert);
-    mbedtls.mbedtls_pk_free(*e.pkey);
-    if e.name != null { a.deallocBytes(e.name); }
-    mem.free(a, e);
-}
 
 // Free an ALPN pointer array + its owned strings (n live entries + the NULL
 // terminator slot).
@@ -771,7 +777,7 @@ private tlsCertSelect :: (ssl: *mbedtls.SslContext) -> i32 @abi(.c) {
     copied := false;
     if mbedtls.mbedtls_pk_get_type(key) == mbedtls.MBEDTLS_PK_RSA {
         if w := ts.worker() {
-            key = w.keyAt(index, key, ts.a) ?? { return -1; };
+            key = w.keyAt(index, key) ?? { return -1; };
             copied = true;
         }
     }
@@ -1013,16 +1019,18 @@ Client :: struct {
     init :: (trust: Trust, opts: ClientOptions = .{}) -> (*Client, !Err) {
         a := context.allocator;
         s := mem.create(a, Client);
-        s.setup(trust, opts, a) catch |e| {
+        s.setup(trust, opts) catch |e| {
             mem.free(a, s);
             raise e;
         };
         return s;
     }
 
-    // Writes every field in place, as the config points into the client. A
-    // failed step raises with every part that it built freed.
-    setup :: (self: *Client, trust: Trust, opts: ClientOptions, a: Allocator) -> !Err {
+    // Writes every field in place, as the config points into the client, with
+    // `context.allocator`. A failed step raises with every part that it built
+    // freed.
+    setup :: (self: *Client, trust: Trust, opts: ClientOptions) -> !Err {
+        a := context.allocator;
         self.* = .{ a = a };
         mbedtls.mbedtls_ssl_config_init(*self.conf);
         mbedtls.mbedtls_x509_crt_init(*self.ca);

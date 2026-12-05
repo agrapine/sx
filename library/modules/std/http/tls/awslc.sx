@@ -232,42 +232,38 @@ private pushBytes :: (list: *List(u8), s: string) {
     list.items.len = n + s.len;
 }
 
-// A session of the context `ctx` on `fd`, or null where AWS-LC makes none.
-private newSession :: (ctx: *void, fd: i32, server: bool, protocols: []string, a: Allocator) -> ?*TlsSession {
-    role : i32 = 0;
-    if server { role = 1; }
-    ssl := awslc.sx_awslc_new(ctx, fd, role) ?? { return null; };
-    s := mem.create(a, TlsSession);
-    s.* = .{ ssl = ssl, fd = fd, a = a, protocols = protocols, joined = .{ allocator = a } };
-    s
-}
+// The protocols that a context offers or accepts through ALPN, each a copy
+// from the allocator of `protocols`, and their ALPN wire format after its
+// 2-byte big-endian length.
+private Alpn :: struct {
+    protocols: List(string);
+    wire: List(u8);
 
-// The protocols of `alpn`, each copied from `a`, and their ALPN wire format
-// after its 2-byte big-endian length. Raises Config for a protocol that is
-// empty or longer than 255 bytes.
-private alpnSetup :: (alpn: []string, a: Allocator, protocols: *List(string), wire: *List(u8)) -> !Err {
-    total : i64 = 0;
-    for proto in alpn {
-        if proto.len == 0 or proto.len > 255 { raise .Config; }
-        total += 1 + proto.len;
+    // Takes the protocols of `alpn`. Raises Config for a protocol that is
+    // empty or longer than 255 bytes.
+    set :: (self: *Alpn, alpn: []string) -> !Err {
+        total : i64 = 0;
+        for proto in alpn {
+            if proto.len == 0 or proto.len > 255 { raise .Config; }
+            total += 1 + proto.len;
+        }
+        if total > 0xffff { raise .Config; }
+        self.wire.append((total >> 8) as u8);
+        self.wire.append((total & 0xff) as u8);
+        for proto in alpn {
+            copy := mem.alloc(self.protocols.allocator, u8, proto.len);
+            @memcpy(copy.ptr, proto.ptr, proto.len);
+            self.protocols.append(string{ ptr = copy.ptr, len = proto.len });
+            self.wire.append(proto.len as u8);
+            pushBytes(*self.wire, proto);
+        }
     }
-    if total > 0xffff { raise .Config; }
-    wire.append((total >> 8) as u8);
-    wire.append((total & 0xff) as u8);
-    for proto in alpn {
-        copy := mem.alloc(a, u8, proto.len);
-        @memcpy(copy.ptr, proto.ptr, proto.len);
-        protocols.append(string{ ptr = copy.ptr, len = proto.len });
-        wire.append(proto.len as u8);
-        pushBytes(wire, proto);
-    }
-}
 
-// Frees the protocols that alpnSetup copied.
-private alpnFree :: (protocols: *List(string), wire: *List(u8), a: Allocator) {
-    for proto in protocols.items { a.deallocBytes(proto.ptr); }
-    protocols.deinit();
-    wire.deinit();
+    deinit :: (self: *Alpn) {
+        for proto in self.protocols.items { self.protocols.allocator.deallocBytes(proto.ptr); }
+        self.protocols.deinit();
+        self.wire.deinit();
+    }
 }
 
 // One SNI table entry: an extra identity served when the client's
@@ -307,8 +303,7 @@ Server :: struct {
     // The allocator of `fromPem`, which the server and each session it mints
     // use.
     a: Allocator = ---;
-    protocols: List(string);
-    wire: List(u8);
+    alpn: Alpn;
     sni: List(*SniEntry);
     caSet: bool = false;
 
@@ -318,7 +313,7 @@ Server :: struct {
     fromPem :: (certPem: []u8, keyPem: []u8, opts: ServerOptions = .{}) -> (*Server, !Err) {
         a := context.allocator;
         s := mem.create(a, Server);
-        s.* = .{ a = a, protocols = .{ allocator = a }, wire = .{ allocator = a }, sni = .{ allocator = a } };
+        s.* = .{ a = a, alpn = .{ protocols = .{ allocator = a }, wire = .{ allocator = a } }, sni = .{ allocator = a } };
         s.ctx = awslc.sx_awslc_ctx_new(1) ?? {
             mem.free(a, s);
             raise .Config;
@@ -329,8 +324,8 @@ Server :: struct {
         if rc == 1 { raise .Cert; }
         if rc != 0 { raise .Key; }
         if opts.alpn.len > 0 {
-            try alpnSetup(opts.alpn, a, *s.protocols, *s.wire);
-            awslc.sx_awslc_ctx_alpn_select(s.ctx, s.wire.items.ptr);
+            try s.alpn.set(opts.alpn);
+            awslc.sx_awslc_ctx_alpn_select(s.ctx, s.alpn.wire.items.ptr);
         }
         awslc.sx_awslc_ctx_sni(s.ctx, tlsServerName, s);
         done = true;
@@ -362,7 +357,7 @@ Server :: struct {
         // A session that the server_name callback moves to `ctx` verifies a
         // client and picks its protocol by `ctx`.
         awslc.sx_awslc_ctx_share_store(ctx, self.ctx);
-        if self.wire.len > 0 { awslc.sx_awslc_ctx_alpn_select(ctx, self.wire.items.ptr); }
+        if self.alpn.wire.len > 0 { awslc.sx_awslc_ctx_alpn_select(ctx, self.alpn.wire.items.ptr); }
         nm : [*]u8 = mem.alloc(self.a, u8, name.len).ptr;
         for i in 0..name.len {
             ch := name[i];
@@ -414,7 +409,7 @@ Server :: struct {
             mem.free(a, e);
         }
         self.sni.deinit();
-        alpnFree(*self.protocols, *self.wire, a);
+        self.alpn.deinit();
         mem.free(a, self);
     }
 
@@ -440,7 +435,9 @@ impl http.TlsAcceptor for Server {
     // Mint a per-connection TLS session bound to `fd`. null = AWS-LC made no
     // session → the caller drops the connection.
     accept :: (self: *Server, fd: i32) -> ?http.TlsConn {
-        s := newSession(self.ctx, fd, true, self.protocols.items, self.a) ?? { return null; };
+        ssl := awslc.sx_awslc_new(self.ctx, fd, 1) ?? { return null; };
+        s := mem.create(self.a, TlsSession);
+        s.* = .{ ssl = ssl, fd = fd, a = self.a, protocols = self.alpn.protocols.items, joined = .{ allocator = self.a } };
         return s;
     }
 }
@@ -462,8 +459,7 @@ private tlsTrustFile :: (ctx: *void, path: string) -> bool {
 Client :: struct {
     ctx: *void = ---;
     a: Allocator = ---;
-    protocols: List(string);
-    wire: List(u8);
+    alpn: Alpn;
 
     // A client that checks each server against `trust`, from
     // `context.allocator`, which must outlive the client and each session
@@ -471,7 +467,7 @@ Client :: struct {
     init :: (trust: Trust, opts: ClientOptions = .{}) -> (*Client, !Err) {
         a := context.allocator;
         s := mem.create(a, Client);
-        s.* = .{ a = a, protocols = .{ allocator = a }, wire = .{ allocator = a } };
+        s.* = .{ a = a, alpn = .{ protocols = .{ allocator = a }, wire = .{ allocator = a } } };
         s.ctx = awslc.sx_awslc_ctx_new(0) ?? {
             mem.free(a, s);
             raise .Config;
@@ -500,8 +496,8 @@ Client :: struct {
             case .insecure: awslc.sx_awslc_ctx_verify(s.ctx, 0);
         }
         if opts.alpn.len > 0 {
-            try alpnSetup(opts.alpn, a, *s.protocols, *s.wire);
-            if awslc.sx_awslc_ctx_alpn_offer(s.ctx, *s.wire.items.ptr[2], (s.wire.len - 2) as usize) != 0 { raise .Config; }
+            try s.alpn.set(opts.alpn);
+            if awslc.sx_awslc_ctx_alpn_offer(s.ctx, *s.alpn.wire.items.ptr[2], (s.alpn.wire.len - 2) as usize) != 0 { raise .Config; }
         }
         done = true;
         return s;
@@ -511,7 +507,7 @@ Client :: struct {
     deinit :: (self: *Client) {
         a := self.a;
         awslc.SSL_CTX_free(self.ctx);
-        alpnFree(*self.protocols, *self.wire, a);
+        self.alpn.deinit();
         mem.free(a, self);
     }
 }
@@ -528,13 +524,13 @@ impl http.TlsDialer for Client {
             hb[i] = host[i];
         }
         hb[host.len] = 0;
-        s := newSession(self.ctx, handle as i32, false, self.protocols.items, self.a) ?? { return null; };
-        if awslc.sx_awslc_client_host(s.ssl?!, *hb[0]) != 0 {
-            awslc.SSL_free(s.ssl?!);
-            s.joined.deinit();
-            mem.free(self.a, s);
+        ssl := awslc.sx_awslc_new(self.ctx, handle as i32, 0) ?? { return null; };
+        if awslc.sx_awslc_client_host(ssl, *hb[0]) != 0 {
+            awslc.SSL_free(ssl);
             return null;
         }
+        s := mem.create(self.a, TlsSession);
+        s.* = .{ ssl = ssl, fd = handle as i32, a = self.a, protocols = self.alpn.protocols.items, joined = .{ allocator = self.a } };
         return s;
     }
 }
