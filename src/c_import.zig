@@ -1070,8 +1070,8 @@ pub fn compileCToObjects(
         try labels.append(allocator, job.src);
     }
 
-    // Cross-object duplicate exports are diagnosed HERE, before they
-    // surface as an opaque dylib/binary link failure: every `@import c`
+    // Cross-object duplicate strong definitions are diagnosed here, before
+    // they surface as an opaque dylib/binary link failure: every `@import c`
     // unit shares one link namespace — there is no per-unit symbol
     // isolation. Scan failures are non-fatal — the linker
     // remains the backstop.
@@ -1079,19 +1079,20 @@ pub fn compileCToObjects(
     defer sym_owner.deinit();
     for (obj_bufs.items, 0..) |buf, i| {
         var err_msg: [*c]u8 = null;
-        const list = c.sx_clang_object_exported_symbols(buf, &err_msg);
+        const list = c.sx_clang_object_strong_definitions(buf, &err_msg);
         if (list == null) {
             if (err_msg != null) c.LLVMDisposeMessage(err_msg);
             continue;
         }
         defer c.sx_clang_free_symbol_list(list);
+        const prefix = std.mem.span(list.*.global_prefix);
         const n: usize = @intCast(list.*.num_names);
         for (0..n) |j| {
             const nm = std.mem.span(list.*.names[j]);
             const gop = try sym_owner.getOrPut(try allocator.dupe(u8, nm));
             if (gop.found_existing) {
                 if (gop.value_ptr.* != i) {
-                    const disp = if (nm.len > 1 and nm[0] == '_') nm[1..] else nm;
+                    const disp = if (std.mem.startsWith(u8, nm, prefix)) nm[prefix.len..] else nm;
                     std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, labels.items[gop.value_ptr.*], labels.items[i] });
                     return error.CompileError;
                 }
