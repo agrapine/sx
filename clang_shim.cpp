@@ -1057,12 +1057,13 @@ private:
                                                  formatv("{0:x}", record.getAddress()) + " " + what);
     }
 
-    // The function an FDE covers, from the pc-begin edge the eh-frame pass made.
+    // The start of the function an FDE covers, from the pc-begin edge the
+    // eh-frame pass made, when this graph defines that function.
     static std::optional<ExecutorAddr> fdeStart(const jitlink::LinkGraph &G, const jitlink::Block &fde) {
         uint32_t length = support::endian::read32(fde.getContent().data(), G.getEndianness());
         jitlink::Edge::OffsetT pcBegin = (length == 0xffffffff ? 12 : 4) + 4;
         for (const jitlink::Edge &e : fde.edges_at(pcBegin))
-            return e.getTarget().getAddress() + e.getAddend();
+            if (e.getTarget().isDefined()) return e.getTarget().getAddress() + e.getAddend();
         return std::nullopt;
     }
 
@@ -1088,8 +1089,10 @@ private:
                 }
                 if (!pcBegin) return recordError(G, *record, "has no pc-begin edge");
                 Symbol &target = pcBegin->getTarget();
-                if (!target.isDefined())
-                    return recordError(G, *record, "points at external symbol " + *target.getName());
+                // The layer turns a weak definition that another object gave
+                // first into an external symbol, before this pass. Nothing
+                // keeps the record of that copy alive, so pruning drops it.
+                if (!target.isDefined()) continue;
                 ExecutorAddr start = target.getAddress() + pcBegin->getAddend();
                 Block &code = target.getBlock();
                 uint32_t encoding = support::endian::read32(record->getContent().data() + encodingField,
