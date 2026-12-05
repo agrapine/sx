@@ -794,6 +794,12 @@ main :: () -> i32 {
   threads take no lock of one another.
 - **Resumption**: the server sends a TLS 1.3 session ticket after each full
   handshake, and resumes the session of a ticket a client offers.
+- **Kernel TLS**: on Linux, once a TLS 1.3 handshake is over, the session
+  gives the record crypto of each direction to the kernel (kTLS) where the
+  kernel has the `tls` module, and then frees its record buffers. A
+  close_notify from the peer is a clean end, a NewSessionTicket is passed
+  over, and a KeyUpdate drops the connection. Where the kernel takes no
+  keys, mbedTLS keeps the records.
 - **Suites**: a TLS 1.3 server picks `TLS_AES_128_GCM_SHA256` first among the
   suites the client offers.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or

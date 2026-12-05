@@ -1210,6 +1210,77 @@ tlsAcceptDrain :: scope {
     }
 }
 
+tlsKernel :: scope {
+    BODY_LEN :: 100000;
+    body : string = "";
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        resp.body = if req.body.len > 0 then req.body else body;
+    }
+
+    // The value of the counter `name` of /proc/net/tls_stat, which the
+    // kernel has while its tls module is loaded; null without it.
+    stat :: (name: string) -> ?i64 {
+        text, e := fs.readFile("/proc/net/tls_stat");
+        if e { return null; }
+        defer mem.free(context.allocator, text);
+        at := 0;
+        while at + name.len <= text.len {
+            if text[at .. at + name.len] == name {
+                i := at + name.len;
+                while i < text.len and (text[i] == ' ' or text[i] == '\t') { i += 1; }
+                v : i64 = 0;
+                while i < text.len and text[i] >= '0' and text[i] <= '9' { v = v * 10 + (text[i] - '0') as i64; i += 1; }
+                return v;
+            }
+            at += 1;
+        }
+        null
+    }
+
+    @test("the kernel takes both record directions of each end of a TLS 1.3 connection where Linux offers kTLS") {
+        before := stat("TlsCurrTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
+        rxBefore := stat("TlsCurrRxSw")?!;
+        buf := mem.alloc(context.allocator, u8, BODY_LEN);
+        defer mem.free(context.allocator, buf);
+        for i in 0..BODY_LEN { buf[i] = ('a' + i % 26) as u8; }
+        body = .{ ptr = buf.ptr, len = BODY_LEN };
+
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
+        defer tc.deinit();
+        cfg : http.Config = .{ port = 0, maxConn = 8 };
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, echo);
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+
+        conn := try http.Client.open("127.0.0.1", srv.cfg.port, .{ connectTimeoutMs = 5000, ioTimeoutMs = 5000,
+            tls = tc, tlsHost = "client-transport.test" });
+        defer http.Client.closeConn(*conn);
+        for i in 0..4 {
+            req : http.ClientRequest = .{ path = "/", host = "t" };
+            want := body;
+            if i % 2 == 1 {
+                want = body[0 .. 50000 + i];
+                req.method = "POST";
+                req.body = .bytes{want};
+            }
+            try http.Client.sendOn(*conn, req);
+            resp := try http.Client.recvOn(*conn);
+            defer resp.deinit();
+            try test.expectEqual(resp.status, 200);
+            try test.expect(resp.body == want, "the body round-trips");
+        }
+        try test.expectEqual(stat("TlsCurrTxSw")?!, before + 2);
+        try test.expectEqual(stat("TlsCurrRxSw")?!, rxBefore + 2);
+        try test.expectEqual(stat("TlsDecryptError")?!, 0);
+    }
+}
+
 tlsServerSession :: scope {
     // A server context of the config of a tls.Server on one end of a socket
     // pair; the client of a test takes the other end.

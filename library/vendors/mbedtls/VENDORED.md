@@ -84,6 +84,12 @@ context's own mutex is created and destroyed by that context's
 `MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH` is **enabled**: a session resizes its
 record buffers to the maximum fragment length once its handshake is over.
 
+`c/library/sx_mbedtls_ktls.c` gives the record crypto of a TLS 1.3 session
+to Linux kernel TLS once its handshake is over: it derives the traffic keys
+of each direction from the session's application secrets and hands them to
+the socket with `TCP_ULP "tls"`, `TLS_RX` and `TLS_TX`. Where the kernel takes
+both directions, the session frees its record buffers.
+
 ## Source changes (`sx:` in the upstream sources)
 
 `c/library/ssl_tls13_server.c` carries two changes:
@@ -109,6 +115,6 @@ record buffers to the maximum fragment length once its handshake is over.
 Re-clone the tag, copy `library/*.{c,h}` → `c/library/`, `include/{mbedtls,psa}`
 → `c/include/`, re-apply the config trim (every option marked `sx:`) onto the
 new stock `mbedtls_config.h` (keep it at `c/include/mbedtls/mbedtls_config.h`),
-keep the two anchor headers, `sx_mbedtls_pk.c`, `sx_mbedtls_ssl.c` and
-`sx_mbedtls_x509.c`, refresh
+keep the two anchor headers, `sx_mbedtls_ktls.c`, `sx_mbedtls_pk.c`,
+`sx_mbedtls_ssl.c` and `sx_mbedtls_x509.c`, refresh
 the `@source` list in `mbedtls.sx`.

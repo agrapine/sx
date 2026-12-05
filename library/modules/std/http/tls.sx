@@ -97,6 +97,10 @@ private TlsSession :: struct {
     gather: bool = false;
     // Security framework bindings when Trust.system verifies this session.
     sec: ?TlsSecApi = null;
+    // The directions whose record crypto the kernel runs (Linux kTLS), as
+    // sx_mbedtls_ssl_ktls_offload gives them: 0 none, 1 receiving, 3 both.
+    // With 3 the SslContext holds no record buffer.
+    ktls: i32 = 0;
 
     // The bytes of `parts`, at most `TLS_GATHER_MAX`, as one gathered
     // write: each record goes to `held`, and one send takes the records
@@ -132,6 +136,36 @@ private TlsSession :: struct {
         return 0, http.TlsStep.WantWrite;
     }
 
+    // A read of plaintext from the socket whose receiving direction the
+    // kernel decrypts. A record that is no application data fails the read
+    // with EIO: a close_notify is a clean end, a NewSessionTicket is passed
+    // over, and any other record (another alert, a KeyUpdate) is Fatal.
+    kernelRead :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+        while true {
+            n := c.read(self.fd, buf, cap);
+            if n > 0 { return n, http.TlsStep.Done; }
+            if n == 0 { return 0, http.TlsStep.Closed; }
+            e := socket.errno();
+            if e == posix.EINTR { continue; }
+            if socket.isWouldblock(e) { return 0, http.TlsStep.WantRead; }
+            if e != TLS_KTLS_EIO { return 0, http.TlsStep.Fatal; }
+            record := mbedtls.sx_mbedtls_ktls_control_record(self.fd);
+            if record == 0 { return 0, http.TlsStep.Closed; }
+            if record == 2 { return 0, http.TlsStep.WantRead; }
+            if record != 1 { return 0, http.TlsStep.Fatal; }
+        }
+        return 0, http.TlsStep.Fatal;
+    }
+
+    // A write of plaintext to the socket whose sending direction the kernel
+    // encrypts: the bytes of `parts` in one sendmsg.
+    kernelWrite :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        n := mbedtls.sx_mbedtls_ktls_writev(self.fd, parts.ptr, parts.len as i32);
+        if n >= 0 { return n, http.TlsStep.Done; }
+        if socket.isWouldblock(socket.errno()) { return 0, http.TlsStep.WantWrite; }
+        return 0, http.TlsStep.Fatal;
+    }
+
     // Sends the records held. WantWrite where the socket takes no more of
     // them, Fatal where the send fails.
     sendHeld :: (self: *TlsSession) -> http.TlsStep {
@@ -151,6 +185,10 @@ private TlsSession :: struct {
         http.TlsStep.Done
     }
 }
+
+// The errno of a read of a kTLS socket that met a record that is no
+// application data (Linux EIO).
+private TLS_KTLS_EIO :i32: 5;
 
 // The most bytes of the caller that one gathered write takes.
 private TLS_GATHER_MAX :: 65536;
@@ -173,6 +211,7 @@ impl http.TlsConn for TlsSession {
         if sent != http.TlsStep.Done { return sent; }
         if r == 0 {
             self.held.deinit();
+            self.ktls = mbedtls.sx_mbedtls_ssl_ktls_offload(*self.ssl, self.fd);
             return http.TlsStep.Done;
         }
         if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return http.TlsStep.WantRead; }
@@ -181,6 +220,7 @@ impl http.TlsConn for TlsSession {
     }
 
     read :: (self: *TlsSession, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+        if self.ktls != 0 { return self.kernelRead(buf, cap); }
         while true {
             r := mbedtls.mbedtls_ssl_read(*self.ssl, buf, cap as usize);
             if r > 0 { return r, http.TlsStep.Done; }
@@ -203,6 +243,10 @@ impl http.TlsConn for TlsSession {
     // One record carries less than 16384 bytes under TLS 1.3, and under a
     // max_fragment_length that the two ends agree on.
     write :: (self: *TlsSession, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+        if self.ktls == 3 {
+            part : [1]string = .[ string{ ptr = buf, len = len } ];
+            return self.kernelWrite(part[..]);
+        }
         if n := self.heldBytes {
             step := self.sendHeld();
             if step != http.TlsStep.Done { return 0, step; }
@@ -223,6 +267,7 @@ impl http.TlsConn for TlsSession {
     // Each part goes in records of its own, gathered as in a `write` past
     // one record.
     writev :: (self: *TlsSession, parts: []string) -> (i64, http.TlsStep) {
+        if self.ktls == 3 { return self.kernelWrite(parts); }
         if n := self.heldBytes {
             step := self.sendHeld();
             if step != http.TlsStep.Done { return 0, step; }
@@ -244,7 +289,11 @@ impl http.TlsConn for TlsSession {
     close :: (self: *TlsSession) {
         // Best-effort close_notify (ignore WANT_*/error — the fd is going away),
         // free the mbedTLS session, then free our own heap storage.
-        _ := mbedtls.mbedtls_ssl_close_notify(*self.ssl);
+        if self.ktls == 3 {
+            mbedtls.sx_mbedtls_ktls_close_notify(self.fd);
+        } else {
+            _ := mbedtls.mbedtls_ssl_close_notify(*self.ssl);
+        }
         mbedtls.mbedtls_ssl_free(*self.ssl);
         self.held.deinit();
         a := self.a;
@@ -745,6 +794,7 @@ impl http.TlsAcceptor for Server {
         s.heldBytes = null;
         s.gather = false;
         s.sec = null;
+        s.ktls = 0;
         mbedtls.sx_mbedtls_ssl_set_user_data_p(*s.ssl, s);
         mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
         return s;
@@ -1105,6 +1155,7 @@ impl http.TlsDialer for Client {
         s.heldBytes = null;
         s.gather = false;
         s.sec = null;
+        s.ktls = 0;
         inline if @host.os == .macos or @host.os == .ios {
             if api := self.sec {
                 s.sec = api;
