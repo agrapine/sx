@@ -1243,6 +1243,10 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
     } else if (zig_linker) |zig_path| {
         // Bundled-zig backend: macOS/Linux/Windows linked uniformly via
         // `zig cc`, which supplies lld + CRT + libc with no host toolchain.
+        // `zig cc` keeps each input file open until the link ends, so a link
+        // of more objects than the soft open-file limit (256 on macOS by
+        // default) fails unless the child inherits a raised limit.
+        std.process.raiseFileDescriptorLimit();
         try emitZigLinkArgv(&argv, allocator, zig_path, output_obj, extra_objects, output_bin, libraries, frameworks, target_config);
     } else if (target_config.isIOS()) {
         // iOS: clang driver with -isysroot pointing at the iOS SDK.
