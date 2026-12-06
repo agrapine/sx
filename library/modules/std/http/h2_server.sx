@@ -116,6 +116,11 @@ private H2S_BUF_KEEP :: 65536;
 // The size of the first segment of a ring: a power of two.
 private H2S_RING_FIRST :: 512;
 
+// A connection that read no byte for this long frees `inbuf` and `out`
+// where they hold no byte. An active connection keeps them from turn to
+// turn.
+private H2S_SHED_NS :: 1000000000;
+
 // Tier 1: the reads of one turn of a connection. A connection whose socket
 // can hold more after them goes on in a later turn of the loop.
 private H2S_TURN_READS :: 8;
@@ -651,12 +656,10 @@ H2ServerConn :: struct {
             if self.attention.load(.seqCst) == null and self.done.load(.seqCst) == null { break; }
             self.waiting.store(0, .relaxed);
         }
-        self.shed();
         true
     }
 
-    // The connection waits: `inbuf` and `out` go back to the allocator
-    // where they hold no byte, so a connection that waits keeps neither.
+    // `inbuf` and `out` go back to the allocator where they hold no byte.
     shed :: (self: *H2ServerConn) {
         if self.inAt == self.inbuf.len and self.inbuf.cap > 0 {
             self.inbuf.deinit();
@@ -746,9 +749,18 @@ H2ServerConn :: struct {
         self.release();
     }
 
+    // The time from which `shed` frees a buffer that holds no byte, where
+    // the connection holds one.
+    shedDue :: (self: *H2ServerConn) -> ?i64 {
+        inIdle := self.inbuf.cap > 0 and self.inAt == self.inbuf.len;
+        outIdle := self.out.cap > 0 and self.pending() == 0 and self.tlsPending == null;
+        if !inIdle and !outIdle { return null; }
+        self.lastActiveNs + H2S_SHED_NS
+    }
+
     // Tier 1: the next deadline of the connection on the clock of
     // `time.monoNs`: of a write that makes no progress, of an idle
-    // connection, or of a keepalive PING.
+    // connection, of a keepalive PING, or of the buffers that it frees.
     nextDeadline :: (self: *H2ServerConn) -> ?i64 {
         at : ?i64 = null;
         if self.pending() > 0 and self.opts.writeTimeoutMs != null {
@@ -759,7 +771,7 @@ H2ServerConn :: struct {
         if kaInterval := self.opts.keepaliveIntervalMs {
             if kaInterval > 0 { at = h2Earliest(at, self.pingDeadlineNs ?? (self.lastActiveNs + kaInterval * 1000000)); }
         }
-        h2Earliest(at, self.handlerDue)
+        h2Earliest(h2Earliest(at, self.handlerDue), self.shedDue())
     }
 
     // Tier 1: the handler of `s` starts off the reactor, or parked inline.
@@ -806,6 +818,9 @@ H2ServerConn :: struct {
     // Tier 1: the deadlines of the connection at `now`. False where one of
     // them ended the connection.
     timer :: (self: *H2ServerConn, now: i64) -> bool {
+        if due := self.shedDue() {
+            if now >= due { self.shed(); }
+        }
         if due := self.handlerDue {
             if now >= due {
                 self.expireHandlers(now);
@@ -953,7 +968,8 @@ H2ServerConn :: struct {
                     }
                 }
             }
-            deadline := h2Earliest(h2Earliest(writeDeadline, idleDeadline), kaDeadline);
+            shedDeadline := self.shedDue();
+            deadline := h2Earliest(h2Earliest(h2Earliest(writeDeadline, idleDeadline), kaDeadline), shedDeadline);
             if moreToRead and room {
                 // Where a read filled its room, the other tasks run before
                 // the next read. A sleep that ends at once lets them run
@@ -969,7 +985,6 @@ H2ServerConn :: struct {
                     self.waiting.store(0, .relaxed);
                     continue;
                 }
-                self.shed();
                 waited := true;
                 r := self.waker.wait(self.fd, wantRead, wantWrite, *self.wakeWord, seen, deadline) catch {
                     waited = false;
@@ -985,6 +1000,9 @@ H2ServerConn :: struct {
                 }
                 if r == .timedOut {
                     now := time.monoNs();
+                    if sd := shedDeadline {
+                        if now >= sd { self.shed(); }
+                    }
                     if wd := writeDeadline {
                         if now >= wd { break; }
                     }

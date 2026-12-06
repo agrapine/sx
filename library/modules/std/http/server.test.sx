@@ -2328,3 +2328,97 @@ h2AfterHandshakeWrite :: scope {
         }
     }
 }
+
+h2IdleBuffers :: scope {
+    h2s :: @import "modules/std/http/h2_server.sx";
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    // Sends HEADERS of a GET on `stream` with END_STREAM, after the
+    // preface and an empty SETTINGS where `preface`.
+    request :: (fd: i32, preface: bool, stream: i64) {
+        out : List(u8) = .{};
+        defer out.deinit();
+        if preface {
+            for b in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { out.append(b); }
+            h2AfterHandshakeWrite.frameHead(*out, 0, 4, 0, 0);
+        }
+        block := http.hpackEncode(.[
+            .{ name = ":method", value = "GET" },
+            .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+        defer context.allocator.free(block);
+        h2AfterHandshakeWrite.frameHead(*out, block.len, 1, 5, stream);
+        for b in block { out.append(b); }
+        sendAll(fd, string{ ptr = out.items.ptr, len = out.len });
+    }
+
+    // Reads frames until HEADERS on `stream`.
+    answered :: (fd: i32, got: *List(u8), stream: i64) -> bool {
+        buf : [4096]u8 = ---;
+        tries := 0;
+        while tries < 2000 {
+            n, re := socket.readNb(fd, *buf[0], 4096);
+            if !re { for b in buf[0 .. n] { got.append(b); } }
+            else if re == .Closed { return false; }
+            p := 0;
+            while p + 9 <= got.len {
+                length := (got.items[p] as i64 << 16) | (got.items[p + 1] as i64 << 8) | got.items[p + 2] as i64;
+                id := ((got.items[p + 5] & 0x7F) as i64 << 24) | (got.items[p + 6] as i64 << 16) | (got.items[p + 7] as i64 << 8) | got.items[p + 8] as i64;
+                if got.items[p + 3] == 1 and id == stream { return true; }
+                p += 9 + length;
+            }
+            pump(1);
+            tries += 1;
+        }
+        false
+    }
+
+    @test("an h2 connection keeps its buffers from turn to turn, and frees them once it read no byte for 1 s") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            got : List(u8) = .{};
+            defer got.deinit();
+            request(fd, true, 1);
+            try test.expect(answered(fd, *got, 1), "stream 1");
+            sh := srv.shard;
+            h : ?*h2s.H2ServerConn = null;
+            i : i64 = 0;
+            while i < sh.slotHigh {
+                if conn := sh.slotAt(i).h2Conn() { h = conn; }
+                i += 1;
+            }
+            conn := h ?? { return test.expect(false, "an h2 connection"); };
+            try test.expect(conn.inbuf.cap > 0 and conn.out.cap > 0, "the buffers after a turn");
+            request(fd, false, 3);
+            try test.expect(answered(fd, *got, 3), "stream 3");
+            try test.expect(conn.inbuf.cap > 0 and conn.out.cap > 0, "the buffers after the next turn");
+            tries := 0;
+            while (conn.inbuf.cap > 0 or conn.out.cap > 0) and tries < 300 {
+                pump(10);
+                tries += 1;
+            }
+            try test.expect(conn.inbuf.cap == 0 and conn.out.cap == 0, "no buffer once idle");
+            try test.expect(tries >= 50, "the buffers for a second");
+            request(fd, false, 5);
+            try test.expect(answered(fd, *got, 5), "stream 5");
+        }
+    }
+}

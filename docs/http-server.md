@@ -509,8 +509,9 @@ a task of its own. A handler that returns off the fiber that drives the
 connection hands its response to that fiber, which writes the responses of
 the handlers that returned in one batch. The server gives each stream a
 window of 1 MiB and the connection a window of 16 MiB, and takes frames of
-up to 64 KiB. A connection keeps at most 8 streams for its next streams, and
-frees its read and write buffers while it waits with no byte in them. The
+up to 64 KiB. A connection keeps at most 8 streams for its next streams. It
+keeps its read and write buffers from turn to turn, and frees them where
+they hold no byte once it read no byte for 1 s. The
 frames, HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
 handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
