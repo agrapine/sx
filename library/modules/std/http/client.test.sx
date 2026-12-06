@@ -552,6 +552,7 @@ signalResumes :: scope {
         fd: i32;
         release: Release;
         done: atomic.Atomic(bool);
+        signalled: atomic.Atomic(bool);
     }
 
     helperEntry :: (arg: *void) -> *void @abi(.c) {
@@ -562,6 +563,7 @@ signalResumes :: scope {
             c.usleep(2000);
             i += 1;
         }
+        h.signalled.store(true, .release);
         if h.release == .drainListener {
             while !h.done.load(.acquire) {
                 fd := socket.acceptNb(h.fd) catch -1;
@@ -585,28 +587,39 @@ signalResumes :: scope {
         try test.expectEqual(socket.bind(l, *la, 16), 0);
         try test.expectEqual(socket.listen(l, 1), 0);
         port := socket.localPort(l) ?? { return test.expect(false, "port"); };
-        pend : [24]i32 = ---;
-        i := 0;
-        while i < 24 {
-            pend[i] = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
-            socket.setNonblocking(pend[i]);
-            pa, _ := socket.parseAddr("127.0.0.1", port);
-            socket.connectTo(pend[i], *pa);
-            i += 1;
-        }
+        a, _ := socket.parseAddr("127.0.0.1", port);
+        // The accept queue holds completed connections only, and the connect
+        // that the full queue refuses times out and closes. A socket left in
+        // SYN_SENT would race the SYN retransmits of the client for the slots
+        // that the helper frees, and the client can lose each round.
+        held : [8]i32 = ---;
+        n := 0;
         defer {
             k := 0;
-            while k < 24 { c.close(pend[k]); k += 1; }
+            while k < n { c.close(held[k]); k += 1; }
         }
+        refused := false;
+        while !refused and n < 8 {
+            s, se := context.io.netConnectIp(*a, .{ timeout = .duration(.{ ns = 250_000_000 }) });
+            if se {
+                try test.expect(se == .Timeout, "full accept queue refuses the connect");
+                refused = true;
+            } else {
+                held[n] = s.handle as i32;
+                n += 1;
+            }
+        }
+        try test.expect(refused, "accept queue full");
         socket.setNonblocking(l);
         h : Helper = .{ target = pthread_self(), fd = l, release = .drainListener, done = atomic.Atomic(bool).init(false) };
         t := try thread.Thread.spawn(helperEntry, *h);
-        a, _ := socket.parseAddr("127.0.0.1", port);
         conn, e := http.Client.openAddr(*a, opts);
+        waited := h.signalled.load(.acquire);
         h.done.store(true, .release);
         t.join();
         if !e { http.Client.closeConn(*conn); }
         try test.expect(!e, "connect resumed after EINTR");
+        try test.expect(waited, "connect waited through the signals");
     }
 
     @test("blocking client connect, send, and recv resume after EINTR") {
