@@ -1597,3 +1597,88 @@ wsResidentWaits :: scope {
         try test.expectEqual(tracker.leakCount(), 0);
     }
 }
+
+wsManyWaiting :: scope {
+    Rlimit :: struct {
+        cur: u64;
+        max: u64;
+    }
+    getrlimit :: (resource: i32, rl: *Rlimit) -> i32 @extern(libc);
+    setrlimit :: (resource: i32, rl: *Rlimit) -> i32 @extern(libc);
+
+    WAITING :: 600;
+
+    waiting : i64 = 0;
+    release : io.Event = .{};
+
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) {
+        _ := ctx;
+        if msg == "wait" {
+            @atomicFetchAdd(i64, *waiting, 1, .acqRel);
+            release.waitUncancelable();
+        }
+        c.sendText(msg) catch {};
+    }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText }); }
+
+    // Each callback that waits views a buffer of the receive ring of the
+    // worker on io_uring, and the ring has 512.
+    @test("a connection echoes while more callbacks wait than the receive ring has buffers") {
+        nofile : i32 = 8;
+        inline if @host.os == .linux { nofile = 7; }
+        rl : Rlimit = .{ cur = 0, max = 0 };
+        try test.expectEqual(getrlimit(nofile, *rl), 0);
+        if rl.cur < 4096 and rl.max >= 4096 {
+            rl.cur = 4096;
+            try test.expectEqual(setrlimit(nofile, *rl), 0);
+        }
+        @atomicStore(i64, *waiting, 0, .release);
+        release = .{};
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        port := srv.cfg.port;
+        fds := mem.alloc(context.allocator, i32, WAITING);
+        defer mem.free(context.allocator, fds);
+        n := 0;
+        defer {
+            i := 0;
+            while i < n {
+                c.close(fds[i]);
+                i += 1;
+            }
+        }
+        while n < WAITING {
+            fds[n] = wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+            n += 1;
+            wsFraming.send(fds[n - 1], true, 1, "wait", true);
+        }
+        waited := 0;
+        while @atomicLoad(i64, *waiting, .acquire) < WAITING and waited < 2500 { c.usleep(2000); waited += 1; }
+        try test.expectEqual(@atomicLoad(i64, *waiting, .acquire), WAITING);
+
+        body : [64]u8 = ---;
+        fd := wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+        defer c.close(fd);
+        wsFraming.send(fd, true, 1, "ping", true);
+        f := wsFraming.recvFrame(fd, body[..]);
+        release.set();
+        got := f ?? { return test.expect(false, "the echo of a connection beside the callbacks that wait"); };
+        try test.expectEqual(got.text, "ping");
+        i := 0;
+        while i < n {
+            e := wsFraming.recvFrame(fds[i], body[..]) ?? { return test.expect(false, "the echo of a callback that waited"); };
+            try test.expectEqual(e.text, "wait");
+            i += 1;
+        }
+    }
+}
