@@ -257,6 +257,31 @@ test "sx test of files in two directories compiles each directory into a binary 
     try std.testing.expect(std.mem.indexOf(u8, filtered.stderr, "2 packages: 1 passed") != null);
 }
 
+test "sx test of packages that stops on a failure leaves no file in .sx-tmp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    const passing = "@import \"modules/std.sx\";\n\n@test(\"passes\") {\n    try test.expectEqual(1, 1);\n}\n";
+    for ([_][]const u8{ "a", "b", "c" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"does not compile\") {\n    x : i32 = \"a\";\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = passing });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/c.sx", .data = passing });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{ ".", "--no-cache", "--fail-fast" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: the tests of a did not compile") != null);
+    var left = try tmp.dir.openDir(io, ".sx-tmp", .{ .iterate = true });
+    defer left.close(io);
+    var it = left.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+}
+
 test "a failed test names the sx test command that runs it alone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -299,7 +299,10 @@ pub fn run(
 
     if (opts.package_result == null and target_config.output_path == null and !target_config.emit_obj and !opts.no_run) {
         const packages = try groupPackages(allocator, discovered.files);
-        if (packages.len > 1) return runPackages(allocator, io, packages, &opts, &timer);
+        if (packages.len > 1) {
+            if (try runPackages(allocator, io, packages, &opts, &timer)) std.process.exit(1);
+            return;
+        }
     }
 
     // 2. Synthesize bundled root importing `test_runner.sx`, `build.sx`, and
@@ -478,10 +481,14 @@ pub fn run(
                 std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
                 break :cache_stage try std.fmt.allocPrint(allocator, "{s}/.tmp-test-{d}", .{ dir, std.c.getpid() });
             } else tmp_bin: {
-                var rand_id: u64 = undefined;
-                io.random(std.mem.asBytes(&rand_id));
-                std.Io.Dir.createDirPath(.cwd(), io, ".sx-tmp") catch {};
-                const p = try std.fmt.allocPrint(allocator, ".sx-tmp/sx-test-{x:0>16}", .{rand_id});
+                const p = if (opts.package_result) |result_path|
+                    try std.fmt.allocPrint(allocator, "{s}.bin", .{result_path})
+                else p: {
+                    var rand_id: u64 = undefined;
+                    io.random(std.mem.asBytes(&rand_id));
+                    std.Io.Dir.createDirPath(.cwd(), io, ".sx-tmp") catch {};
+                    break :p try std.fmt.allocPrint(allocator, ".sx-tmp/sx-test-{x:0>16}", .{rand_id});
+                };
                 cleanup_tmp_bin = p;
                 break :tmp_bin p;
             };
@@ -873,14 +880,16 @@ const PackageProcesses = struct {
 /// prints the sum of the summaries. The binaries run one after the other,
 /// each on its own worker pool: with more tests at one time, a test that
 /// expects a refused connection on a free port can find a listener of another
-/// test there.
+/// test there. Returns true when a package failed. A package process writes
+/// its result, and a binary that is not a cache entry, into the scratch
+/// directory, which this function deletes before it returns.
 fn runPackages(
     allocator: std.mem.Allocator,
     io: std.Io,
     packages: []const Package,
     opts: *const TestOpts,
     timer: *main.Timing,
-) !void {
+) !bool {
     const self_exe = try std.process.executablePathAlloc(io, allocator);
     var rand_id: u64 = undefined;
     io.random(std.mem.asBytes(&rand_id));
@@ -970,7 +979,7 @@ fn runPackages(
         }
     }
     timer.printAll();
-    if (any_failed) std.process.exit(1);
+    return any_failed;
 }
 
 fn packageScratchPath(allocator: std.mem.Allocator, scratch: []const u8, idx: usize, ext: []const u8) ![]const u8 {
