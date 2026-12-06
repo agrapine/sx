@@ -7064,14 +7064,25 @@ error. Named options (all optional, at most once each):
 dependencies do not contribute tests). Composable flags:
 
 - `path.sx::pattern` — target a file and add a filter pattern
-- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
-- `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
+- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`, `--allow-empty`
+- `--jobs <N>` (default: the CPU count, at most 16), `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`, `--slowest [N]` (default 10)
 - `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+
+A `--filter` that matches no test exits 1 with an error that names the
+filters. `--allow-empty` makes such a run exit 0. A failed test names the
+command that runs it alone: `sx test '<file>::<name>' --exact`. `--direct`
+names each test before it runs it, so a crash shows which test it is in.
+`--slowest [N]` lists the N runtime tests of the longest run after the
+summary. `--time` also names the decision about the cached test binary: a
+hit, a miss, or why the cache is off or does not store the binary. A test
+binary that ends on a signal gives the name of the signal.
 
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
 `--progress-interval` seconds (default 30) until the compile completes. A
-compile that ends within the interval writes no such line.
+compile that ends within the interval writes no such line. The run of the
+tests then writes a `⋯ Testing <done>/<total> done (<N>s)` line each
+interval in the same way.
 
 Assertion, allocation-stats, temporary-directory, golden-file, and formatting
 helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
@@ -7079,7 +7090,8 @@ helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
 `test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
 `test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`,
 `test.printTo`). `test.printTo(out, fmt, ..args)` formats like `print` into the
-`StringBuilder` at `out`.
+`StringBuilder` at `out`. `test.tmpDir()` makes its directory in
+`process.tempDir()`: `$TMPDIR`, else `/tmp`.
 Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
 compiled test table to `modules/test_runner.sx`.
 
@@ -7098,7 +7110,7 @@ a warnings-only build still exits 0.
 | `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
 | `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
-| `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error |
+| `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error. `sx run` compiles the program and does not run it: with `--cache` it stores the object in the cache, so a later `sx run --cache` of the same program skips the compile |
 | `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
 | `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `lld-link` on a `.uefi` target and to `link.exe` or `lld-link` on Windows. On another link it is an error |
 | `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target; the `lld-link` of a found `zig`, else `lld-link`, on a `.uefi` target) |

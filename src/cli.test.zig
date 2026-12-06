@@ -85,7 +85,7 @@ test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the
     defer arena.deinit();
     const a = arena.allocator();
     const io = testIo();
-    const dir = try std.fs.path.join(a, &.{ std.fs.path.dirname(corpus_paths.examples_dir).?, ".sx-tmp", "cli-uses-non-exempt-encryption" });
+    const dir = try std.fs.path.join(a, &.{ std.fs.path.dirname(corpus_paths.examples_dir).?, ".sx-tmp", try std.fmt.allocPrint(a, "cli-uses-non-exempt-encryption-{d}", .{std.c.getpid()}) });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     defer cwd.deleteTree(io, dir) catch {};
@@ -142,6 +142,124 @@ fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []
     try argv.appendSlice(a, &.{ corpus_paths.sx_exe, "test" });
     try argv.appendSlice(a, args);
     return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .environ_map = &env });
+}
+
+test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    // The runtime-only file is selected in the test binary, the file with a
+    // comptime stage in the compiler.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runtime.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "both.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    for ([_][]const u8{ "runtime.sx", "both.sx" }) |file| {
+        const none = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test" });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, none.term);
+        try std.testing.expect(std.mem.endsWith(u8, none.stderr, "error: no test matches the filter 'no_such_test' (--allow-empty accepts a run of no test)\n"));
+
+        const allowed = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test", "--allow-empty" });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, allowed.term);
+    }
+}
+
+test "a failed test names the sx test command that runs it alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fails.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"it's wrong\") {\n    try test.expectEqual(1, 2);\n}\n\n@test(\"it's right\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{"fails.sx"});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "    run it again: sx test 'fails.sx::it'\\''s wrong' --exact\n") != null);
+
+    const again = try runSxTest(a, io, abs_tmp, &.{ "fails.sx::it's wrong", "--exact" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, again.term);
+    try std.testing.expect(std.mem.indexOf(u8, again.stderr, "0 passed · 1 failed") != null);
+}
+
+test "sx test --slowest with an integer that is not positive is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "one.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{ "one.sx", "--slowest", "0" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("error: --slowest requires a positive integer, got '0'\n", r.stderr);
+}
+
+fn slowestLines(stderr: []const u8) !usize {
+    const header = "Slowest tests:\n";
+    const at = std.mem.indexOf(u8, stderr, header) orelse return error.TestUnexpectedResult;
+    return std.mem.count(u8, stderr[at + header.len ..], "\n");
+}
+
+test "the test binary takes the argument after --slowest as the count only when it is a positive integer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "two.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"first passes\") {\n    try test.expectEqual(1, 1);\n}\n\n@test(\"second passes\") {\n    try test.expectEqual(2, 2);\n}\n",
+    });
+
+    const built = try runSxTest(a, io, abs_tmp, &.{ "two.sx", "--no-run", "-o", "tbin" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, built.term);
+    const tbin = try std.fs.path.join(a, &.{ abs_tmp, "tbin" });
+
+    const counted = try std.process.run(a, io, .{ .argv = &.{ tbin, "--slowest", "1" }, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, counted.term);
+    try std.testing.expectEqual(@as(usize, 1), try slowestLines(counted.stderr));
+
+    const flagged = try std.process.run(a, io, .{ .argv = &.{ tbin, "--slowest", "--verbose" }, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, flagged.term);
+    try std.testing.expectEqual(@as(usize, 2), try slowestLines(flagged.stderr));
+    try std.testing.expect(std.mem.indexOf(u8, flagged.stderr, "PASS  second passes") != null);
 }
 
 test "sx test with stderr on a pipe writes a progress line each interval while the compile runs" {
@@ -379,6 +497,55 @@ test "sx run --cache lowers the program again after a change to a header that it
     const header_changed = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = abs_tmp } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, header_changed.term);
     try std.testing.expect(std.mem.indexOf(u8, header_changed.stderr, "'repro_scale' expects 2 arguments, but 1 was given") != null);
+}
+
+test "sx run of a program whose JIT fails and whose AOT build exits non-zero exits with its code and leaves no file in $TMPDIR" {
+    // libc.so.6 exports pthread_atfork only as a non-default version, which
+    // the JIT does not find. The link takes it from libc_nonshared.a.
+    if (!@import("builtin").target.isGnuLibC()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "atfork.sx",
+        .data =
+        \\libc :: @library "c";
+        \\pthread_atfork :: (prepare: *void, parent: *void, child: *void) -> i32 @extern(libc);
+        \\
+        \\main :: () -> i32 {
+        \\    _ = pthread_atfork(null, null, null);
+        \\    3
+        \\}
+        \\
+        ,
+    });
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const host: std.process.Environ = .{ .block = .{ .slice = std.mem.span(raw) } };
+    var env = try host.createMap(a);
+    try env.put("TMPDIR", try std.fs.path.join(a, &.{ abs_tmp, "scratch" }));
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", "atfork.sx" },
+        .cwd = .{ .path = abs_tmp },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 3 }, r.term);
+
+    const scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    defer scratch.close(io);
+    var it = scratch.iterate();
+    if (try it.next(io)) |entry| {
+        std.debug.print("left in $TMPDIR: {s}\n", .{entry.name});
+        return error.TestExpectedEmptyTmpdir;
+    }
 }
 
 test "sx build --compile-only writes the relocatable object of a sox program and links nothing" {

@@ -3809,15 +3809,11 @@ test "lsp/workspace: loadWorkspaceFiles analyses .sx files that were never opene
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-ws-test";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-ws-test-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/a.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/b.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/a.sx", .data = "Foo :: struct { x: i64; }" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/b.sx", .data = "Bar :: struct { y: i64; }" });
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/a.sx", .{dir}), .data = "Foo :: struct { x: i64; }" });
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/b.sx", .{dir}), .data = "Bar :: struct { y: i64; }" });
 
     var store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
     store.root_path = dir;
@@ -3825,8 +3821,8 @@ test "lsp/workspace: loadWorkspaceFiles analyses .sx files that were never opene
 
     // Both files are loaded and analysed without any didOpen — this is what
     // makes find-references work when the using files aren't open in the editor.
-    const a = store.get(dir ++ "/a.sx") orelse return error.TestUnexpectedResult;
-    const b = store.get(dir ++ "/b.sx") orelse return error.TestUnexpectedResult;
+    const a = store.get(try std.fmt.allocPrint(alloc, "{s}/a.sx", .{dir})) orelse return error.TestUnexpectedResult;
+    const b = store.get(try std.fmt.allocPrint(alloc, "{s}/b.sx", .{dir})) orelse return error.TestUnexpectedResult;
     try std.testing.expect(a.sema != null);
     try std.testing.expect(b.sema != null);
 }
@@ -3919,20 +3915,16 @@ test "lsp/project: whole-program check attributes a reachable error to its modul
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-proj-test";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-proj-test-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/main.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/mod.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
     // `use` forwards a `*Move` into a by-value parameter — an error the compiler
     // only sees because `main` calls `use` (reachability). Lowering mod.sx alone
     // would miss it; the whole-program check catches it and pins it to mod.sx.
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/mod.sx", .data = "Move :: struct { flag: i64; }\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/mod.sx", .{dir}), .data = "Move :: struct { flag: i64; }\n" ++
         "take :: (m: Move) -> i64 { return m.flag; }\n" ++
         "use :: (p: *Move) -> i64 { return take(p); }\n" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/main.sx", .data = "@import \"mod.sx\";\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}), .data = "@import \"mod.sx\";\n" ++
         "main :: () -> i32 { mv : Move = .{ flag = 1 }; return xx use(*mv); }\n" });
 
     const store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
@@ -3945,7 +3937,7 @@ test "lsp/project: whole-program check attributes a reachable error to its modul
     };
 
     var found = false;
-    for (server.collectProjectDiagnostics(dir ++ "/main.sx")) |d| {
+    for (server.collectProjectDiagnostics(try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}))) |d| {
         if (std.mem.indexOf(u8, d.message, "expected here") != null and std.mem.endsWith(u8, d.file_path, "mod.sx")) {
             found = true;
         }
@@ -4618,14 +4610,10 @@ test "lsp/hover: an imported struct field and enum variant keep their docs" {
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-doc-import";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-doc-import-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/main.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/mod.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/mod.sx", .data = "Point :: struct {\n" ++
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/mod.sx", .{dir}), .data = "Point :: struct {\n" ++
         "    // The abscissa.\n" ++
         "    x: f32;\n" ++
         "}\n" ++
@@ -4633,11 +4621,11 @@ test "lsp/hover: an imported struct field and enum variant keep their docs" {
         "    // The warm one.\n" ++
         "    green;\n" ++
         "}\n" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/main.sx", .data = "@import \"mod.sx\";\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}), .data = "@import \"mod.sx\";\n" ++
         "use :: (p: Point) -> f32 { return p.x; }\n" });
 
     var store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
-    const main_doc = try store.getOrLoad(dir ++ "/main.sx");
+    const main_doc = try store.getOrLoad(try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}));
     try store.analyzeDocument(main_doc);
 
     var server = Server{ .allocator = alloc, .documents = store, .transport = undefined, .io = io, .project_diag_uris = std.StringHashMap(void).init(alloc) };

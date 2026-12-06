@@ -26,6 +26,9 @@ private RunnerOpts :: struct {
     verbose: bool = false;
     nocapture: bool = false;
     direct: bool = false;
+    allowEmpty: bool = false;
+    slowest: ?i64 = null;
+    progressIntervalMs: i64 = 30_000;
     comptimePassed: i64 = 0;
     comptimeFailed: i64 = 0;
     comptimeSkipped: i64 = 0;
@@ -270,6 +273,21 @@ private parseArgs :: (args: []string) -> RunnerOpts {
             opts.nocapture = true;
         } else if mem.equal(arg, "--direct") {
             opts.direct = true;
+        } else if mem.equal(arg, "--allow-empty") {
+            opts.allowEmpty = true;
+        } else if mem.equal(arg, "--slowest") {
+            opts.slowest = 10;
+            if i + 1 < args.len {
+                v := strconv.parseInt(i64, args[i + 1], 10) catch 0;
+                if v > 0 {
+                    i += 1;
+                    opts.slowest = v;
+                }
+            }
+        } else if mem.equal(arg, "--progress-interval") and i + 1 < args.len {
+            i += 1;
+            v := strconv.parseInt(i64, args[i], 10) catch 0;
+            if v > 0 { opts.progressIntervalMs = v * 1000; }
         } else if mem.equal(arg, "--comptime-summary") and i + 1 < args.len {
             i += 1;
             parseComptimeSummary(args[i], *opts);
@@ -581,6 +599,10 @@ private parseResultLine :: (line: string, out: *TestResult) {
 private ProgressUi :: struct {
     useColor: bool = false;
     liveLine: bool = false;
+    // Stderr is not a terminal: a line of the count goes out each interval.
+    pipeLines: bool = false;
+    intervalMs: i64 = 30_000;
+    lastLineMs: i64 = 0;
     cols: i64 = 80;
     total: i64 = 0;
     done: i64 = 0;
@@ -612,6 +634,9 @@ private initProgressUi :: (opts: *RunnerOpts, total: i64, suiteStartNs: i64) -> 
     ProgressUi{
         useColor = isTty and !noColorRequested(),
         liveLine = isTty and !opts.nocapture,
+        pipeLines = !isTty,
+        intervalMs = opts.progressIntervalMs,
+        lastLineMs = time.monoMs(),
         cols = cols,
         total = total,
         done = opts.comptimePassed + opts.comptimeFailed + opts.comptimeSkipped,
@@ -779,6 +804,93 @@ private drawProgress :: (ui: *ProgressUi, activeLabel: string, force: bool) {
     ui.lineVisible = true;
 }
 
+private reportProgressLine :: (ui: *ProgressUi) {
+    if !ui.pipeLines or ui.total <= 0 { return; }
+    nowMs := time.monoMs();
+    if nowMs - ui.lastLineMs < ui.intervalMs { return; }
+    ui.lastLineMs = nowMs;
+    elapsedS := (time.monoNs() - ui.suiteStartNs + 500_000_000) / 1_000_000_000;
+    line := if ui.failed > 0
+        then format("  ⋯ Testing {}/{} done, {} failed ({}s)\n", ui.done, ui.total, ui.failed, elapsedS)
+        else format("  ⋯ Testing {}/{} done ({}s)\n", ui.done, ui.total, elapsedS);
+    w := FdWriter.init(.stderr);
+    w.write(line);
+    mem.free(context.allocator, line);
+}
+
+private printTestStart :: (entry: *@TestEntry, ui: *ProgressUi) {
+    clearProgress(ui);
+    w := FdWriter.init(.stderr);
+    w.write(ansi(ui.useColor, "\x1b[2m"));
+    w.write("  ▶ RUN   ");
+    w.write(ansi(ui.useColor, "\x1b[0m"));
+    dn := displayName(entry);
+    w.write(dn);
+    mem.free(context.allocator, dn);
+    w.write("  (");
+    w.write(entry.file);
+    w.write(":");
+    writeInt(w, entry.line);
+    w.write(")\n");
+}
+
+private printSlowest :: (entries: []@TestEntry, results: []TestResult, count: i64, useColor: bool) {
+    shownIdx : List(i64) = .{};
+    defer shownIdx.deinit();
+    w := FdWriter.init(.stderr);
+    while shownIdx.len < count {
+        best : ?i64 = null;
+        i : i64 = 0;
+        while i < results.len {
+            k := results[i].kind;
+            if k != .pending and k != .skipped and !slice.contains(shownIdx.items[0..shownIdx.len], i) {
+                if b := best {
+                    if results[i].durNs > results[b].durNs { best = i; }
+                } else {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        idx := best ?? { break; };
+        if shownIdx.len == 0 {
+            w.write(ansi(useColor, "\x1b[1m"));
+            w.write("Slowest tests:\n");
+            w.write(ansi(useColor, "\x1b[0m"));
+        }
+        shownIdx.append(idx);
+        durSb := StringBuilder.init();
+        formatDuration(durSb, results[idx].durNs);
+        durStr := durSb.finish();
+        pad := 10 - durStr.len;
+        while pad > 0 { w.write(" "); pad -= 1; }
+        w.write(durStr);
+        mem.free(context.allocator, durStr);
+        w.write("  ");
+        dn := displayName(*entries[idx]);
+        w.write(dn);
+        mem.free(context.allocator, dn);
+        w.write("  ");
+        w.write(ansi(useColor, "\x1b[2m"));
+        w.write("(");
+        w.write(entries[idx].file);
+        w.write(":");
+        writeInt(w, entries[idx].line);
+        w.write(")");
+        w.write(ansi(useColor, "\x1b[0m"));
+        w.write("\n");
+    }
+}
+
+private anySelected :: (entries: []@TestEntry, opts: *RunnerOpts) -> bool {
+    i : i64 = 0;
+    while i < entries.len {
+        if entrySelected(*entries[i], opts) { return true; }
+        i += 1;
+    }
+    false
+}
+
 private writeIndentedOutput :: (w: *FdWriter, output: string, useColor: bool) {
     if output.len == 0 { return; }
     cDim   := ansi(useColor, "\x1b[2m");
@@ -902,6 +1014,32 @@ private printTestOutcome :: (entry: *@TestEntry, res: *TestResult, opts: *Runner
     w.write("\n");
 
     writeIndentedOutput(*w, res.output, ui.useColor);
+    if isFail { writeRerun(*w, entry, ui.useColor); }
+}
+
+// The shell command that runs the test alone, its argument in single quotes.
+private writeRerun :: (w: *FdWriter, entry: *@TestEntry, useColor: bool) {
+    dn := displayName(entry);
+    defer mem.free(context.allocator, dn);
+    arg := format("{}::{}", entry.file, dn);
+    defer mem.free(context.allocator, arg);
+    w.write("    ");
+    w.write(ansi(useColor, "\x1b[2m"));
+    w.write("run it again: sx test '");
+    start : i64 = 0;
+    i : i64 = 0;
+    while i < arg.len {
+        if arg[i] == '\'' {
+            w.write(arg[start..i]);
+            w.write("'\\''");
+            start = i + 1;
+        }
+        i += 1;
+    }
+    w.write(arg[start..arg.len]);
+    w.write("' --exact");
+    w.write(ansi(useColor, "\x1b[0m"));
+    w.write("\n");
 }
 
 private recordOutcome :: (ui: *ProgressUi, kind: ResultKind) {
@@ -957,6 +1095,8 @@ private runBatch :: (
     if nWorkers > indices.len { nWorkers = indices.len; }
 
     parentPid := process.getpid();
+    tmpRoot := process.tempDir();
+    defer mem.free(context.allocator, tmpRoot);
     slots := mem.alloc(context.allocator, WorkerSlot, nWorkers);
     defer mem.free(context.allocator, slots);
 
@@ -964,7 +1104,7 @@ private runBatch :: (
     while s < nWorkers {
         slots[s] = WorkerSlot{
             slotId = s,
-            capPath = format("/tmp/sx-test-cap-{}-{}.out", parentPid, s),
+            capPath = format("{}/sx-test-cap-{}-{}.out", tmpRoot, parentPid, s),
         };
         if !spawnWorker(*slots[s], selfExe, opts) {
             clearProgress(ui);
@@ -1140,6 +1280,7 @@ private runBatch :: (
             if lbl.len > 0 { mem.free(context.allocator, lbl); }
         }
 
+        reportProgressLine(ui);
         if !progressed {
             _ = c.usleep(200);
         }
@@ -1158,6 +1299,7 @@ private runDirectBatch :: (
     while k < indices.len {
         if opts.failFast and anyFailed.* { break; }
         idx := indices[k];
+        if entries[idx].skip == null { printTestStart(*entries[idx], ui); }
         kind, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
         if kind == .failed or kind == .leaked { anyFailed.* = true; }
         results[idx] = TestResult{
@@ -1169,6 +1311,7 @@ private runDirectBatch :: (
         };
         recordOutcome(ui, kind);
         printTestOutcome(*entries[idx], *results[idx], opts, ui);
+        reportProgressLine(ui);
         k += 1;
     }
 }
@@ -1197,6 +1340,20 @@ main :: () -> i32 {
 
     if opts.isWorker {
         return runWorkerLoop(entries, *opts);
+    }
+
+    if opts.filters.len > 0 and !opts.allowEmpty and !anySelected(entries, *opts) {
+        ew := FdWriter.init(.stderr);
+        ew.write("error: no test matches the filter");
+        f : i64 = 0;
+        while f < opts.filters.len {
+            ew.write(" '");
+            ew.write(opts.filters.items[f]);
+            ew.write("'");
+            f += 1;
+        }
+        ew.write(" (--allow-empty accepts a run of no test)\n");
+        return 1;
     }
 
     // --list: print matched tests (both comptime and runtime) without running.
@@ -1504,6 +1661,8 @@ main :: () -> i32 {
     w.write(")");
     w.write(cReset);
     w.write("\n");
+
+    if count := opts.slowest { printSlowest(entries, results, count, ui.useColor); }
 
     if failed > 0 { return 1; }
     return 0;

@@ -406,6 +406,12 @@ pub fn main(init: std.process.Init) !void {
             break :blk .{ .object = buf, .inputs = inputs };
         };
 
+        if (target_config.compile_only) {
+            comp.renderDiagnostics();
+            timer.printAll();
+            return;
+        }
+
         timer.mark();
         const c_objects = compileCForJIT(allocator, io, program.inputs.c_units, target_config) catch {
             comp.renderDiagnostics();
@@ -459,8 +465,15 @@ pub fn main(init: std.process.Init) !void {
         const exit_code = sx.target.runJITFromObject(program.object, c_objects, priority_dylibs.items) catch {
             // JIT failed — fall back to AOT
             timer.record("jit-fail");
-            runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch std.process.exit(1);
+            const term = runAOT(allocator, io, path, target_config, &timer, enable_cache, stdlib_paths) catch {
+                timer.printAll();
+                std.process.exit(1);
+            };
             timer.printAll();
+            switch (term) {
+                .exited => |code| if (code != 0) std.process.exit(code),
+                .signal, .stopped, .unknown => std.process.exit(1),
+            }
             return;
         };
         timer.record("jit");
@@ -592,7 +605,8 @@ fn printUsage() void {
         \\  --code-model <m>    Code model: default, tiny, small, kernel, large (default: default)
         \\  --reloc-model <m>   Relocation model: static, pic (default: pic)
         \\  --no-builtins       Take no call as a call of a C library function LLVM knows
-        \\  --compile-only      Write the object (<name>.o, or -o) and do not link
+        \\  --compile-only      Write the object (<name>.o, or -o) and do not link. With
+        \\                      `run`: compile (into the cache with --cache) and do not run
         \\  --linker-script <path>  Linker script of a .none or .sox link
         \\  --entry <symbol>    Entry symbol of a .none, .sox, .uefi or Windows link
         \\  --linker <cmd>      Linker command (default: cc; ld.lld for .none and .sox; lld-link for .uefi)
@@ -1122,8 +1136,13 @@ pub fn emitAndLinkCompilation(
     return final_output;
 }
 
-fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !void {
-    const tmp_bin = if (comptime @import("builtin").os.tag == .windows) "sx_run_tmp.exe" else "/tmp/sx_run_tmp";
+fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !std.process.Child.Term {
+    var run_id: u64 = undefined;
+    io.random(std.mem.asBytes(&run_id));
+    const tmp_bin = if (comptime @import("builtin").os.tag == .windows)
+        try std.fmt.allocPrint(allocator, "sx-run-{x:0>16}.exe", .{run_id})
+    else
+        try std.fmt.allocPrint(allocator, "{s}/sx-run-{x:0>16}", .{ sx.scratch_dir.path(), run_id });
     var aot_cfg = target_config;
     aot_cfg.is_aot = true;
     try compileWithTimer(allocator, io, input_path, tmp_bin, aot_cfg, timer, enable_cache, stdlib_paths);
@@ -1143,12 +1162,7 @@ fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, targ
         return error.CompileError;
     };
     timer.record("exec");
-
-    switch (term) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        .signal => std.process.exit(1),
-        .stopped, .unknown => std.process.exit(1),
-    }
+    return term;
 }
 
 const compiler_hash_seed: u64 = 0x5158_0336;
