@@ -70,6 +70,7 @@ if [[ $QUICK -eq 0 ]]; then
     # Makes, boots and deletes an Android emulator; skips itself cleanly
     # when the host has no Android SDK, NDK or JDK.
     run_check "Android TalkBack (emulator)" ./tests/android_talkback.sh
+    run_check "Android cutout (emulator)"   ./tests/android_cutout.sh
 fi
 
 printf '\n========================================\n'
