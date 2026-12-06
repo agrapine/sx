@@ -269,7 +269,7 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
 /// A file's `(device, inode)` pair in the integer types its platform reports,
 /// compared field-wise. Zig defines `std.c.Stat` and `std.posix.Stat` as
 /// `void` on linux, so linux carries statx's split major/minor device id.
-const FileIdentity = switch (builtin.os.tag) {
+pub const FileIdentity = switch (builtin.os.tag) {
     .linux => struct { dev_major: u32, dev_minor: u32, ino: u64 },
     else => struct { dev: std.c.dev_t, ino: std.c.ino_t },
 };
@@ -307,13 +307,18 @@ pub fn isFile(path: [:0]const u8) bool {
 /// identity (st_dev + st_ino). Any stat failure → false — the caller keeps
 /// the spelling that was actually probed.
 pub fn sameFileIdentity(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
-    const az = allocator.dupeZ(u8, a) catch return false;
-    defer allocator.free(az);
-    const bz = allocator.dupeZ(u8, b) catch return false;
-    defer allocator.free(bz);
-    const sa = statPath(az) orelse return false;
-    const sb = statPath(bz) orelse return false;
-    return std.meta.eql(sa.identity, sb.identity);
+    const ia = fileIdentity(allocator, a) orelse return false;
+    const ib = fileIdentity(allocator, b) orelse return false;
+    return std.meta.eql(ia, ib);
+}
+
+/// What `path` names on disk, symlinks followed, or null when it cannot be
+/// stat'd.
+pub fn fileIdentity(allocator: std.mem.Allocator, path: []const u8) ?FileIdentity {
+    const z = allocator.dupeZ(u8, path) catch return null;
+    defer allocator.free(z);
+    const found = statPath(z) orelse return null;
+    return found.identity;
 }
 
 /// What an import spelling names on disk.
