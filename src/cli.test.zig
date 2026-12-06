@@ -890,3 +890,29 @@ test "a configure for an OS other than the host's runs no g++, and the clang_shi
     try std.testing.expect(std.mem.indexOf(u8, command, try std.fmt.allocPrint(a, "-target {s} ", .{target})) != null);
     try std.testing.expect(std.mem.indexOf(u8, command, "-mcpu=baseline ") != null);
 }
+
+test "the corpus run of zig build gives sx the library of this checkout over a conflicting SX_STDLIB_PATH" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.createDirPath(io, "modules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules/std.sx", .data = "ShadowLibraryOnly :: 1;\n" });
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    try env.put("SX_STDLIB_PATH", dir);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ corpus_paths.zig_exe, "build", "test-corpus", "-Dname=examples/generics/0205-generics-generic-method-dot-call.sx" });
+    try argv.appendSlice(a, corpus_paths.configure_args);
+    // The corpus runner fails when the name selects no example.
+    const r = try std.process.run(a, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = corpus_paths.build_root },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+}

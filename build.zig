@@ -342,6 +342,20 @@ pub fn build(b: *std.Build) void {
     // src/cli.test.zig runs `zig build` in this checkout.
     corpus_opts.addOption([]const u8, "zig_exe", b.graph.zig_exe);
     corpus_opts.addOption([]const u8, "build_root", b.path("").getPath(b));
+    // The options that select the installed sx. A nested `zig build` in a
+    // test passes them, so that its install step reuses this build's sx and
+    // does not install another over it.
+    var configure_args: std.ArrayList([]const u8) = .empty;
+    configure_args.appendSlice(b.allocator, &.{ "--prefix", b.install_prefix, b.fmt("-Doptimize={t}", .{optimize}) }) catch @panic("OOM");
+    for ([_][]const u8{ "target", "cpu", "dynamic-linker", "version", "verify-lookup-memo", "static-llvm", "llvm-prefix" }) |name| {
+        const option = b.user_input_options.get(name) orelse continue;
+        configure_args.append(b.allocator, switch (option.value) {
+            .flag => b.fmt("-D{s}", .{name}),
+            .scalar => |value| b.fmt("-D{s}={s}", .{ name, value }),
+            else => unreachable,
+        }) catch @panic("OOM");
+    }
+    corpus_opts.addOption([]const []const u8, "configure_args", configure_args.items);
     // One module for every importer: the LSP sweep imports it next to `sx`,
     // and a compilation rejects one file in two modules.
     const corpus_paths_mod = corpus_opts.createModule();
