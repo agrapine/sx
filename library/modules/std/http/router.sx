@@ -28,6 +28,14 @@
 @import "modules/std/writer.sx";       // StringBuilder
 @import "modules/std/encoding.sx";     // hexValue
 @import "modules/std/json.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/time.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/map.sx";
+@import "modules/std/hash.sx";
+@import "modules/std/codecs/gzip.sx";
+@import "modules/std/codecs/brotli.sx";
 
 // One (name → value) pair. `name`/`value` are VIEWS — params point into the
 // request's path (untouched during dispatch); decoded query/form values
@@ -106,6 +114,11 @@ RouteCtx :: struct {
 
     // decoded query/form tokens the values view
     decoded: List(string) = .{};
+
+    // The directory of a `Router.staticDir` route.
+    private staticDir: ?*StaticDir = null;
+    // The handler of a `Router.handle` route.
+    private serve: ?Handler = null;
 
     deinit :: (self: *RouteCtx) {
         for t in self.decoded.items { mem.free(self.a, t); }
@@ -379,6 +392,8 @@ private Route :: struct {
     // nameAt + nameCount]` of the router.
     nameAt: i64 = 0;
     nameCount: i64 = 0;
+    dir: ?*StaticDir = null;
+    serve: ?Handler = null;
 }
 
 // One path segment of the tree. The root is node 0.
@@ -414,6 +429,7 @@ Router :: struct {
     names: List(string) = .{};
     uses: List(Middleware) = .{};
     groups: List([]Middleware) = .{};
+    dirs: List(*StaticDir) = .{};
     alloc: Allocator = context.allocator;
     appCtx: usize = 0;             // the word route handlers see (RouteCtx.appCtx)
     notFound: RouteHandler = null; // optional custom 404 handler
@@ -435,6 +451,8 @@ Router :: struct {
         }
         freeMiddleware(self);
         for g in self.groups.items { mem.free(self.alloc, g); }
+        for d in self.dirs.items { d.deinit(); }
+        self.dirs.deinit();
         self.nodes.deinit();
         self.routes.deinit();
         self.names.deinit();
@@ -452,6 +470,14 @@ Router :: struct {
     post :: (self: *Router, pattern: string, h: RouteHandler) { self.route("POST", pattern, h); }
     put  :: (self: *Router, pattern: string, h: RouteHandler) { self.route("PUT",  pattern, h); }
     del  :: (self: *Router, pattern: string, h: RouteHandler) { self.route("DELETE", pattern, h); }
+
+    // Register (method, pattern) → `*h`, a handler of http.Server, such as
+    // a grpc.Server. The router borrows `h`, which must outlive it.
+    handle :: (self: *Router, method: string, pattern: string, h: *$T) {
+        addRoute(self, method, "", pattern, serveRoute, .[]);
+        serve : Handler = .{ fnPtr = @callPtr(T), env = h };
+        self.routes.items[self.routes.len - 1].serve = serve;
+    }
 
     // Adds `m` to the middleware of every route of the router, whenever the
     // route was registered. The router's middleware runs before a group's,
@@ -475,6 +501,15 @@ Router :: struct {
 
     // Set a custom 404 handler (else a plain "404 Not Found" text body).
     setNotFound :: (self: *Router, h: RouteHandler) { self.notFound = h; }
+
+    // Serves each file of the directory `dir` at `prefix/name` for GET and
+    // HEAD, from memory where `options.cache` is true. The router reads the
+    // files of `dir` here, through the `context.io` current here.
+    staticDir :: (self: *Router, prefix: string, dir: string, options: StaticOptions = .{}) {
+        d := StaticDir.open(self.alloc, dir, options);
+        self.dirs.append(d);
+        addStaticRoute(self, prefix, d);
+    }
 }
 
 // The routes of a `Router.group`: each pattern goes under the group's
@@ -614,6 +649,8 @@ private reach :: (self: *Router, node: i64, path: string, at: i64, seen: *List(i
 // router or the route has middleware, else straight to the handler.
 private runRoute :: (self: *Router, ri: i64, rc: *RouteCtx) {
     r := self.routes.items[ri];
+    rc.staticDir = r.dir;
+    rc.serve = r.serve;
     i := 0;
     while i < r.nameCount {
         paramAt(rc, i).name = self.names.items[r.nameAt + i];
@@ -712,4 +749,578 @@ private dispatchRoute :: (self: *Router, req: *Request, resp: *Response) {
     }
     resp.status = 404;
     resp.body = "404 Not Found";
+}
+
+// ── static directories ───────────────────────────────────────────────
+
+// The options of `Router.staticDir`.
+StaticOptions :: struct {
+    // A file with a compressible media type also goes as `br` and `gzip`,
+    // where the request accepts them: from its sibling `name.br` or
+    // `name.gz` where that is not older than the file, else compressed once
+    // in memory.
+    precompressed: bool = true;
+    // The files stay in memory. Else each request reads its file.
+    cache: bool = true;
+    // A cached file whose modification time and size were checked this long
+    // ago is checked again by the next request for it.
+    revalidateMs: i64 = 1000;
+}
+
+// One coding of a version of a cached file.
+private StaticCoding :: struct {
+    body: string;
+    // The extra header lines: the ETag, the Vary where the media type of the
+    // file compresses, and the Content-Encoding of a compressed version.
+    head: string;
+    // The quoted ETag, a view of `head`.
+    tag: string;
+    // The lines of `head` that a 304 carries: the ETag and the Vary.
+    notModified: string;
+}
+
+// The modification time and the size of a file on disk.
+private StaticStamp :: struct {
+    mtimeNs: i64;
+    size: i64;
+}
+
+// The bytes of a regular file, with the stamp of the file that gave them.
+private StaticRead :: struct {
+    body: string;
+    stamp: StaticStamp;
+}
+
+// One version of a file. It is never changed: a newer version takes its
+// place in its StaticEntry. Its entry holds one reference of it while it is
+// the current version, and each response that sends it holds one
+// (`Response.hold`). The last reference frees it.
+private StaticFile :: struct {
+    stamp: StaticStamp;
+    // The stamps of the `.br` and the `.gz` sibling where the version can
+    // come from a sibling: a sibling that comes, goes or changes makes a
+    // new version.
+    brStamp: ?StaticStamp = null;
+    gzStamp: ?StaticStamp = null;
+    packs: bool = false;
+    contentType: string;
+    plain: StaticCoding;
+    br: ?StaticCoding = null;
+    gz: ?StaticCoding = null;
+    refs: atomic.Atomic(i64);
+    // The allocator of the version and of its bytes.
+    a: Allocator;
+}
+
+private StaticEntry :: struct {
+    name: string;
+    path: string;
+    // The current version. Null where the file is gone.
+    file: atomic.Atomic(?*StaticFile);
+    // The requests between their load of `file` and their reference of the
+    // version they loaded.
+    pins: atomic.Atomic(i64);
+    checkedNs: atomic.Atomic(i64);
+    // 1 while a request checks the file.
+    checking: atomic.Atomic(u32);
+}
+
+// A version that left its entry, with the reference of the entry.
+private StaticRetired :: struct {
+    entry: *StaticEntry;
+    file: *StaticFile;
+}
+
+// The directory of a `Router.staticDir` route. Requests on other threads
+// read it at the same time: only the `file`, `pins`, `checkedNs` and
+// `checking` of an entry, and the `retired` list, change after `open`.
+private StaticDir :: struct {
+    a: Allocator;
+    root: string;
+    options: StaticOptions;
+    entries: HashMap(string, *StaticEntry);
+    list: List(*StaticEntry);
+    // The versions whose entry reference waits until no request is between
+    // its load of the entry's `file` and its reference.
+    retired: List(StaticRetired);
+    lock: thread.Mutex = .{};
+
+    open :: (a: Allocator, root: string, options: StaticOptions) -> *StaticDir {
+        d := mem.create(a, StaticDir);
+        d.* = StaticDir{
+            a = a, root = mem.clone(a, root), options = options,
+            entries = .{ allocator = a }, list = .{ allocator = a }, retired = .{ allocator = a },
+        };
+        d.lock.setup() catch {};
+        if !options.cache { return d; }
+        push .{ allocator = a } {
+            names, listErr := fs.listDir(root);
+            if listErr { return d; }
+            now := time.monoNs();
+            for name in names {
+                if staticNameValid(name) and !staticSibling(name, names) {
+                    path := staticJoin(.[d.root, "/", name]);
+                    if f := d.load(path, true) {
+                        e := mem.create(a, StaticEntry);
+                        e.* = StaticEntry{
+                            name = name, path = path,
+                            file = atomic.Atomic(?*StaticFile).init(f),
+                            pins = atomic.Atomic(i64).init(0),
+                            checkedNs = atomic.Atomic(i64).init(now),
+                            checking = atomic.Atomic(u32).init(0),
+                        };
+                        d.entries.put(name, e);
+                        d.list.append(e);
+                        continue;
+                    }
+                    mem.free(a, path);
+                }
+                mem.free(a, name);
+            }
+            mem.free(a, names);
+        }
+        d
+    }
+
+    // A version that a response still holds goes when the response ends.
+    deinit :: (self: *StaticDir) {
+        a := self.a;
+        for e in self.list.items {
+            if f := e.file.load(.acquire) { staticRelease(f); }
+            mem.free(a, e.path);
+            mem.free(a, e.name);
+            a.deallocBytes(e);
+        }
+        self.list.deinit();
+        self.entries.deinit();
+        for r in self.retired.items { staticRelease(r.file); }
+        self.retired.deinit();
+        self.lock.deinit();
+        mem.free(a, self.root);
+        a.deallocBytes(self);
+    }
+
+    // The file at `path` as the directory serves it, from context.allocator,
+    // with one reference. Null where it is no regular file or cannot be
+    // read. Without `pack` a compressed version comes only from a sibling
+    // file.
+    load :: (self: *StaticDir, path: string, pack: bool) -> ?*StaticFile {
+        got := staticRead(path) ?? { return null; };
+        body := got.body;
+        f := mem.create(context.allocator, StaticFile);
+        ct := staticContentType(path);
+        sum := hash.fnv1a(body);
+        packs := self.options.precompressed and staticCompressible(ct);
+        vary := if packs then "vary: accept-encoding\r\n" else "";
+        f.* = StaticFile{
+            stamp = got.stamp, packs = packs, contentType = ct,
+            plain = staticCoding(body, sum, "", vary, ""),
+            refs = atomic.Atomic(i64).init(1), a = context.allocator,
+        };
+        if packs {
+            br := staticVariant(path, ".br", got.stamp.mtimeNs, body, .br, pack);
+            f.brStamp = br.stamp;
+            if b := br.body { f.br = staticCoding(b, sum, "-br", vary, "content-encoding: br\r\n"); }
+            gz := staticVariant(path, ".gz", got.stamp.mtimeNs, body, .gzip, pack);
+            f.gzStamp = gz.stamp;
+            if g := gz.body { f.gz = staticCoding(g, sum, "-gz", vary, "content-encoding: gzip\r\n"); }
+        }
+        f
+    }
+
+    // The current version of `e`, with a reference for the caller. Null
+    // where the file is gone. A last check older than `revalidateMs` checks
+    // the file first.
+    take :: (self: *StaticDir, e: *StaticEntry) -> ?*StaticFile {
+        if time.monoNs() - e.checkedNs.load(.relaxed) >= self.options.revalidateMs * 1000000 { self.check(e); }
+        _ = e.pins.fetchAdd(1, .seqCst);
+        f := e.file.load(.seqCst);
+        if g := f { _ = g.refs.fetchAdd(1, .relaxed); }
+        _ = e.pins.fetchSub(1, .release);
+        f
+    }
+
+    // Checks the file of `e` on disk, and puts a changed file in place of
+    // the version of `e`. One request checks it at a time: the others serve
+    // the version they find.
+    check :: (self: *StaticDir, e: *StaticEntry) {
+        if e.checking.compareExchange(0, 1, .acquire, .relaxed) != null { return; }
+        defer e.checking.store(0, .release);
+        f := e.file.load(.acquire);
+        fresh := f;
+        if stamp := staticStamp(e.path) {
+            if f == null or staticChanged(f, e.path, stamp) {
+                push .{ allocator = self.a } { fresh = self.load(e.path, true); }
+            }
+        } else {
+            fresh = null;
+        }
+        self.lock.lock();
+        if fresh != f {
+            e.file.store(fresh, .seqCst);
+            if old := f { self.retired.append(.{ entry = e, file = old }); }
+        }
+        // A request that loaded the old `file` holds its reference once the
+        // `pins` of the entry are 0: the entry reference can go.
+        i := 0;
+        while i < self.retired.len {
+            r := self.retired.items[i];
+            if r.entry.pins.load(.seqCst) == 0 {
+                staticRelease(r.file);
+                self.retired.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        self.lock.unlock();
+        e.checkedNs.store(time.monoNs(), .relaxed);
+    }
+}
+
+// The handler of a `Router.handle` route.
+private serveRoute :: (rc: *RouteCtx) {
+    h := rc.serve?!;
+    h(rc.req, rc.resp);
+}
+
+// Registers the GET route of the files of `d` at `prefix`.
+private addStaticRoute :: (self: *Router, prefix: string, d: *StaticDir) {
+    addRoute(self, "GET", prefix, "/:name", serveStatic, .[]);
+    self.routes.items[self.routes.len - 1].dir = d;
+}
+
+// A name that `Router.staticDir` serves: one path segment that does not
+// start with '.', with no '\' and no NUL.
+private staticNameValid :: (name: string) -> bool {
+    if name.len == 0 or name[0] == '.' { return false; }
+    for b in name {
+        if b == '/' or b == '\\' or b == 0 { return false; }
+    }
+    true
+}
+
+// `name` is the `.br` or `.gz` sibling of another name of `names`.
+private staticSibling :: (name: string, names: []string) -> bool {
+    if name.len < 4 { return false; }
+    tail := name[name.len - 3 ..];
+    if tail != ".br" and tail != ".gz" { return false; }
+    base := name[.. name.len - 3];
+    for n in names {
+        if n == base { return true; }
+    }
+    false
+}
+
+// The compressed version of a file and the stamp of its sibling.
+private StaticVariant :: struct {
+    body: ?string = null;
+    stamp: ?StaticStamp = null;
+}
+
+// The compressed version of `body`: the sibling `path + ext` where it is
+// not older than the file, else `body` compressed where `pack` is true. No
+// version where a compressed `body` is not smaller than `body`.
+private staticVariant :: (path: string, ext: string, mtimeNs: i64, body: string, coding: Encoding, pack: bool) -> StaticVariant {
+    sib := staticJoin(.[path, ext]);
+    defer mem.free(context.allocator, sib);
+    out : StaticVariant = .{};
+    if got := staticRead(sib) {
+        out.stamp = got.stamp;
+        if got.stamp.mtimeNs >= mtimeNs {
+            out.body = got.body;
+            return out;
+        }
+        mem.free(context.allocator, got.body);
+    } else {
+        out.stamp = staticStamp(sib);
+    }
+    if !pack { return out; }
+    packed : string = "";
+    if coding == .br {
+        packed = brotli.encode(body, .{ quality = 11 }) catch { return out; };
+    } else {
+        packed = gzip.encode(body, .{ level = 9 }) catch { return out; };
+    }
+    if packed.len >= body.len {
+        mem.free(context.allocator, packed);
+        return out;
+    }
+    out.body = packed;
+    out
+}
+
+// The stamp of the regular file at `path`. Null where `path` names no
+// regular file. A symbolic link is no regular file: the directory serves no
+// file through a link.
+private staticStamp :: (path: string) -> ?StaticStamp {
+    st, stErr := fs.cwd().statFile(path, .{ followSymlinks = false });
+    if stErr or st.kind != .file { return null; }
+    StaticStamp{ mtimeNs = st.mtime.ns, size = st.size }
+}
+
+// The bytes of the regular file at `path`, from context.allocator. Null
+// where `path` names no regular file or cannot be read. The open follows no
+// symbolic link, so a link that takes the place of the file after its stat
+// is not read either.
+private staticRead :: (path: string) -> ?StaticRead {
+    if staticStamp(path) == null { return null; }
+    f, openErr := fs.cwd().openFile(path, .{ followSymlinks = false });
+    if openErr { return null; }
+    defer f.close();
+    st, stErr := f.stat();
+    if stErr or st.kind != .file { return null; }
+    buf := mem.alloc(context.allocator, u8, st.size);
+    at := 0;
+    while at < st.size {
+        n, readErr := f.readAt(buf[at ..], at);
+        if readErr {
+            mem.free(context.allocator, buf);
+            return null;
+        }
+        if n == 0 { break; }
+        at += n;
+    }
+    StaticRead{ body = buf[0 .. at], stamp = .{ mtimeNs = st.mtime.ns, size = st.size } }
+}
+
+// The file at `path`, whose stamp is `stamp` now, or one of its siblings
+// is not the one that gave the version `f`.
+private staticChanged :: (f: *StaticFile, path: string, stamp: StaticStamp) -> bool {
+    if !staticSame(stamp, f.stamp) { return true; }
+    if !f.packs { return false; }
+    staticSiblingChanged(path, ".br", f.brStamp) or staticSiblingChanged(path, ".gz", f.gzStamp)
+}
+
+private staticSiblingChanged :: (path: string, ext: string, was: ?StaticStamp) -> bool {
+    sib := staticJoin(.[path, ext]);
+    defer mem.free(context.allocator, sib);
+    now := staticStamp(sib);
+    if n := now {
+        if w := was { return !staticSame(n, w); }
+        return true;
+    }
+    was != null
+}
+
+private staticSame :: (a: StaticStamp, b: StaticStamp) -> bool {
+    a.mtimeNs == b.mtimeNs and a.size == b.size
+}
+
+// The coding of `body` whose ETag ends with `suffix`, with the header
+// lines `vary` and `encoding`. `sum` is the FNV-1a hash of the file.
+private staticCoding :: (body: string, sum: u64, suffix: string, vary: string, encoding: string) -> StaticCoding {
+    tag := staticTag(sum, body.len, suffix);
+    defer mem.free(context.allocator, tag);
+    head := staticJoin(.["etag: ", tag, "\r\n", vary, encoding]);
+    lines := 6 + tag.len + 2 + vary.len;
+    StaticCoding{ body = body, head = head, tag = head[6 .. 6 + tag.len], notModified = head[0 .. lines] }
+}
+
+// Gives back one reference of the StaticFile `state`: the last frees it.
+private staticRelease :: (state: *void) {
+    f : *StaticFile = state;
+    if f.refs.fetchSub(1, .acqRel) != 1 { return; }
+    a := f.a;
+    freeStaticCoding(a, f.plain);
+    if b := f.br { freeStaticCoding(a, b); }
+    if g := f.gz { freeStaticCoding(a, g); }
+    a.deallocBytes(f);
+}
+
+private freeStaticCoding :: (a: Allocator, c: StaticCoding) {
+    mem.free(a, c.body);
+    mem.free(a, c.head);
+}
+
+// The quoted strong ETag of a body of `len` bytes whose FNV-1a hash is
+// `sum`, with `suffix` for a coding.
+private staticTag :: (sum: u64, len: i64, suffix: string) -> string {
+    digits := "0123456789abcdef";
+    buf : [40]u8 = ---;
+    n := 0;
+    buf[n] = '"';
+    n += 1;
+    k := 60;
+    while k >= 0 {
+        buf[n] = digits[((sum >> k) & 0xF) as i64];
+        n += 1;
+        k -= 4;
+    }
+    buf[n] = '-';
+    n += 1;
+    lenDigits : [20]u8 = ---;
+    m := 20;
+    v := len;
+    while true {
+        m -= 1;
+        lenDigits[m] = digits[v % 16];
+        v = v / 16;
+        if v == 0 { break; }
+    }
+    @memcpy(*buf[n], *lenDigits[m], 20 - m);
+    n += 20 - m;
+    staticJoin(.[buf[0 .. n], suffix, "\""])
+}
+
+// The bytes of `parts` one after another, from context.allocator.
+private staticJoin :: (parts: []string) -> string {
+    n := 0;
+    for p in parts { n += p.len; }
+    out := mem.alloc(context.allocator, u8, n);
+    at := 0;
+    for p in parts {
+        if p.len > 0 { @memcpy(*out[at], p.ptr, p.len); }
+        at += p.len;
+    }
+    out
+}
+
+private staticCompressible :: (ct: string) -> bool {
+    startsWithText(ct, "text/") or ct == "application/javascript" or ct == "application/json"
+        or ct == "application/xml" or ct == "image/svg+xml"
+}
+
+private startsWithText :: (s: string, prefix: string) -> bool {
+    s.len >= prefix.len and s[0 .. prefix.len] == prefix
+}
+
+private endsWithText :: (s: string, suffix: string) -> bool {
+    s.len >= suffix.len and s[s.len - suffix.len ..] == suffix
+}
+
+// The media type of the file `name`, by its extension.
+private staticContentType :: (name: string) -> string {
+    if endsWithText(name, ".html") or endsWithText(name, ".htm") { return "text/html; charset=utf-8"; }
+    if endsWithText(name, ".css") { return "text/css"; }
+    if endsWithText(name, ".js") or endsWithText(name, ".mjs") { return "application/javascript"; }
+    if endsWithText(name, ".json") { return "application/json"; }
+    if endsWithText(name, ".svg") { return "image/svg+xml"; }
+    if endsWithText(name, ".png") { return "image/png"; }
+    if endsWithText(name, ".jpg") or endsWithText(name, ".jpeg") { return "image/jpeg"; }
+    if endsWithText(name, ".gif") { return "image/gif"; }
+    if endsWithText(name, ".webp") { return "image/webp"; }
+    if endsWithText(name, ".avif") { return "image/avif"; }
+    if endsWithText(name, ".ico") { return "image/x-icon"; }
+    if endsWithText(name, ".woff2") { return "font/woff2"; }
+    if endsWithText(name, ".woff") { return "font/woff"; }
+    if endsWithText(name, ".ttf") { return "font/ttf"; }
+    if endsWithText(name, ".txt") { return "text/plain; charset=utf-8"; }
+    if endsWithText(name, ".xml") { return "application/xml"; }
+    if endsWithText(name, ".wasm") { return "application/wasm"; }
+    if endsWithText(name, ".pdf") { return "application/pdf"; }
+    if endsWithText(name, ".mp4") { return "video/mp4"; }
+    "application/octet-stream"
+}
+
+// The If-None-Match value `value` names `tag`: one of its entity tags is
+// `tag`, by the weak comparison of RFC 9110 §8.8.3.2, or it is `*`.
+private staticTagMatches :: (value: string, tag: string) -> bool {
+    at := 0;
+    while at < value.len {
+        while at < value.len and (value[at] == ' ' or value[at] == '\t' or value[at] == ',') { at += 1; }
+        if at >= value.len { break; }
+        end := at;
+        while end < value.len and value[end] != ',' { end += 1; }
+        item := value[at .. end];
+        while item.len > 0 and (item[item.len - 1] == ' ' or item[item.len - 1] == '\t') { item = item[.. item.len - 1]; }
+        if item == "*" { return true; }
+        if startsWithText(item, "W/") { item = item[2 ..]; }
+        if item == tag { return true; }
+        at = end;
+    }
+    false
+}
+
+// The handler of a `Router.staticDir` route. The response holds a reference
+// of the version it sends until the server sent it.
+private serveStatic :: (rc: *RouteCtx) {
+    d := rc.staticDir?!;
+    name := rc.param("name") ?? "";
+    f : ?*StaticFile = null;
+    if staticNameValid(name) {
+        if e := d.entries.get(name) {
+            f = d.take(e);
+        } else {
+            f = staticUncached(d, name);
+        }
+    }
+    file := f ?? {
+        rc.text(404, "404 Not Found");
+        return;
+    };
+    resp := rc.resp;
+    resp.hold = .{ done = staticRelease, state = file };
+    resp.allowCompression = false;
+    coding := file.plain;
+    if file.br != null or file.gz != null {
+        named := acceptNamedOf(rc.req);
+        if named.found { coding = staticPick(file, *named); }
+    }
+    if wanted := rc.header("if-none-match") {
+        if staticTagMatches(wanted, coding.tag) {
+            resp.status = 304;
+            resp.contentType = "";
+            staticLines(resp, coding.notModified);
+            resp.body = "";
+            return;
+        }
+    }
+    staticLines(resp, coding.head);
+    resp.contentType = file.contentType;
+    resp.body = coding.body;
+}
+
+// The version of `file` that a request whose Accept-Encoding names `named`
+// takes: of the codings that the file has, the one of the highest q-value
+// above 0, and the smaller of two of one q-value. Identity takes part where
+// the field names it. The plain version goes where no coding takes part.
+private staticPick :: (file: *StaticFile, named: *AcceptNamed) -> StaticCoding {
+    pick : ?StaticCoding = null;
+    best : i64 = 0;
+    if q := named.identity {
+        if q > 0 {
+            pick = file.plain;
+            best = q;
+        }
+    }
+    if b := file.br {
+        q := named.quality(named.br);
+        if staticBetter(q, b, best, pick) {
+            pick = b;
+            best = q;
+        }
+    }
+    if g := file.gz {
+        q := named.quality(named.gzip);
+        if staticBetter(q, g, best, pick) {
+            pick = g;
+            best = q;
+        }
+    }
+    pick ?? file.plain
+}
+
+// The coding `c` of q-value `q` goes before `pick`, of q-value `best`.
+private staticBetter :: (q: i64, c: StaticCoding, best: i64, pick: ?StaticCoding) -> bool {
+    if q <= 0 { return false; }
+    p := pick ?? { return true; };
+    q > best or (q == best and c.body.len < p.body.len)
+}
+
+// Adds the header lines `lines` of a version to `resp`, after the lines
+// that a middleware gave it.
+private staticLines :: (resp: *Response, lines: string) {
+    if resp.extraHeaders.len == 0 {
+        resp.extraHeaders = lines;
+        return;
+    }
+    resp.extraHeaders = concat(resp.extraHeaders, lines);
+}
+
+// A file of the directory that it does not cache, read for this request
+// from context.allocator.
+private staticUncached :: (d: *StaticDir, name: string) -> ?*StaticFile {
+    path := staticJoin(.[d.root, "/", name]);
+    defer mem.free(context.allocator, path);
+    d.load(path, false)
 }

@@ -226,6 +226,34 @@ a function, a lambda with no captures, `http.compress(...)`, or a closure that
 `mem.closure` made from the allocator current at `Router.init`. It is never a
 `*f` borrow or a function-pointer value.
 
+`router.staticDir("/static", "public", .{})` serves each regular file at
+the top level of the directory `public` at `/static/name` for `GET` and
+`HEAD`. It serves no file of a subdirectory and no symbolic link. The router
+reads the files when `staticDir` is called and keeps them in memory with
+their ETag and media type. A file with a compressible media type also keeps
+a `br` and a `gzip` version: its sibling `name.br` or `name.gz` where that
+is not older than the file, else the file compressed once. Of the versions
+that a file has, a request gets the one whose coding its `Accept-Encoding`
+names with the highest q-value, and the smaller of two with one q-value,
+with `Vary: Accept-Encoding`. Identity takes part where the field names it,
+and the plain file goes where no coding of the file takes part. A request
+whose `If-None-Match` names the ETag gets a 304 that carries only the ETag
+and the Vary. The header lines of a version go after the lines that a
+middleware gave the response. A name that starts with `.` gets 404. A
+request checks its file and its siblings again where the last check is older
+than `revalidateMs` (1 s), so a changed file goes out within that time. Each
+response holds the version of the file that it sends (`Response.hold`), and
+the last response that sends a replaced version frees it. A file added after
+`staticDir` is read for each request. With `cache = false` each request reads
+its file, and with `precompressed = false` a file has no compressed version.
+The directory reads and frees versions on the threads of the requests,
+through the allocator current at `Router.init`: on a server with more than
+one thread, that allocator is safe for threads.
+
+`router.handle(method, pattern, *h)` routes to `h`, a handler of
+`http.Server` that the router borrows, such as a `grpc.Server`
+(`server.mount(*router)` in `docs/grpc.md`).
+
 `rc.param`, `rc.query`, `rc.form` and `rc.header` return `?string`: null when
 the request has no such value. `rc.queryEach(f)` calls `f(name, value)` for
 each query pair. A value with no `%` or `+` is a view of the request, and
@@ -477,16 +505,21 @@ cfg : http.Config = .{ …, tls = ts, streamRequestBody = true };
 On a worker loop, the loop drives an HTTP/2 connection on the read and write
 watches of its slot. One fiber at a time reads and writes the socket, encodes
 HPACK and keeps the flow control. A stream whose request ended in the frames
-of a read runs its handler inline on the reactor fiber, and its response
-leaves in the same write as the other frames of that read. A handler that
+of a read runs its handler inline on the reactor fiber once the frame that
+ended it is taken, and its response leaves in the same write as the other
+frames of that read. A handler that
 parks goes on off the reactor fiber, and the loop goes on with the other
 streams. A stream whose body still comes runs its handler as a task on the
 worker of the connection. Without a worker loop, a task of the connection
 does this work through `context.io`, and the handler of each stream runs as
 a task of its own. A handler that returns off the fiber that drives the
 connection hands its response to that fiber, which writes the responses of
-the handlers that returned in one batch. The frames, HPACK and flow control
-are those of the client in `std/http/h2.sx`. The handler is the same
+the handlers that returned in one batch. The server gives each stream a
+window of 1 MiB and the connection a window of 16 MiB, and takes frames of
+up to 64 KiB. A connection keeps at most 8 streams for its next streams. It
+keeps its read and write buffers from turn to turn, and frees them where
+they hold no byte once it read no byte for 1 s. The
+frames, HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
 handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
@@ -628,9 +661,17 @@ coding in the stack. These responses are intentionally left unchanged:
 `Response.extraHeaders` must not contain `Content-Length` or
 `Transfer-Encoding`; framing belongs to the server. A handler that supplies
 either gets an atomic 500 response before any conflicting head is written.
+An empty `Response.contentType` sends no `Content-Type`.
 For streamed bodies, producer return values are `>0` data, `0` clean EOF, and
 negative source failure. A failure closes the connection without a terminating
 zero chunk, and that connection is never reused.
+
+A handler whose `body` or `extraHeaders` views memory that it lends sets
+`Response.hold`. The server calls `hold.done(hold.state)` once, on any
+thread, when it reads the response no more: after the last byte of the body
+is copied or sent, or when the response or its connection ends first. It
+calls it before the request arena goes back, so `hold.state` can be in that
+arena.
 
 Compression can expose secret-dependent length through BREACH-style attacks
 when a response mixes secrets with attacker-controlled reflected input. Keep
@@ -704,7 +745,7 @@ changing any of them is a behavior break:
 - **Automatic HEAD**: handlers run as for GET; the response keeps the GET's
   headers (including `Content-Length`) with no body bytes; the `Router`
   dispatches HEAD to GET routes when no HEAD route exists. `204`/`304`
-  never carry a body (204 omits `Content-Length` entirely).
+  never carry a body or a `Content-Length`, over HTTP/1.1 and HTTP/2.
 - **`Date`** on every response (cached per second); optional `Server:` via
   `Config.serverName`.
 - **`Connection`** is parsed as a comma-separated token list (`close, TE`
@@ -986,7 +1027,9 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   loop).
 - `http.Router`: method+path routing on a tree of path segments, path
   params, query/urlencoded-form parsing, middleware (`use`, `group`,
-  `http.compress`), text and JSON response helpers (over `std/json`).
+  `http.compress`), text and JSON response helpers (over `std/json`), a
+  static directory from memory (`staticDir`), and routes to a borrowed
+  handler (`handle`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
   handler and the ws:// / wss:// client, text messages only; protocol
   switches in general through `Response.upgrade`.

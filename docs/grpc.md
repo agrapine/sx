@@ -245,7 +245,11 @@ main :: () -> ! {
 - With `port = null`, the server listens on no port, and `port()` gives
   null. An `http.Server` hands it its calls: the server is a handler of
   `http.Server` (`http.Server.init(cfg, *server)`), and a route calls
-  `server.serve(req, resp)`. The config of that `http.Server` gives the
+  `server.serve(req, resp)`. `server.mount(*router)` routes a `POST` to
+  `/package.Service/:method` of each service of the server on the
+  `http.Router` `router`. Mount the server after the register calls of its
+  services. The router borrows the server, which must outlive it. The config
+  of that `http.Server` gives the
   listener, the TLS, the stream limit and the keepalive. Without
   `streamRequestBody` in that config, a call starts once its request ended,
   and each message of the request is a view of the request body.
