@@ -3864,7 +3864,8 @@ WorkerServer :: struct {
     // connection arrives, then close every IDLE connection immediately
     // (CONN_KEEPALIVE between requests, or CONN_READING that hasn't
     // buffered a single byte). In-flight work (a partial request, a
-    // pending write, a handler on a fiber) is left to drain.
+    // pending write, a handler on a fiber) is left to drain, and `drainStep`
+    // closes the streams.
     beginStop :: (self: *WorkerServer) {
         if self.stopBegun { return; }
         self.stopBegun = true;
@@ -3892,7 +3893,7 @@ WorkerServer :: struct {
         i : i64 = 0;
         while i < self.slotHigh {
             c := self.slotAt(i);
-            if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) or c.has(.liveStream) {
+            if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) {
                 self.connClose(i);
             } else if c.state == CONN_H2 {
                 if h := c.h2Conn() { h.drain(); }
@@ -3902,13 +3903,17 @@ WorkerServer :: struct {
         self.takeHanded();
     }
 
-    // Count connections still doing work the drain must wait on: a
-    // partially-read request, an in-progress write, or a handler on a fiber.
-    inFlight :: (self: *WorkerServer) -> i64 {
+    // A turn of the drain of a stop. It closes each connection whose handler
+    // streams its response, which cancels the handler: a handler that parked
+    // before its head can send it after the stop began. It counts the
+    // connections still doing work the drain must wait on: a partially-read
+    // request, an in-progress write, or a handler on a fiber.
+    drainStep :: (self: *WorkerServer) -> i64 {
         n : i64 = 0;
         i : i64 = 0;
         while i < self.slotHigh {
             c := self.slotAt(i);
+            if c.has(.liveStream) { self.connClose(i); }
             st := c.state;
             if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
@@ -3959,7 +3964,7 @@ WorkerServer :: struct {
         while !self.srv.stopping.load(.acquire) { self.driveWorker(1000); }
         self.beginStop();
         drainDeadline := event.deadlineIn(self.srv.cfg.shutdownTimeoutMs);
-        while self.inFlight() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
+        while self.drainStep() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
         i : i64 = 0;
         while i < self.slotHigh {
             if self.slotAt(i).state != CONN_FREE { self.connClose(i); }
@@ -4744,6 +4749,8 @@ WorkerServer :: struct {
         ls.noBody = ls.isHead or resp.status == 204 or resp.status == 304;
         c.state = CONN_HANDLING;
         c.on(.liveStream);
+        // The next turn of the drain of a stop closes the stream.
+        if self.stopBegun { self.wakeLoop(); }
         c.off(.outDrain);
         self.dropDeadline(slot, c);
         rae := false;
