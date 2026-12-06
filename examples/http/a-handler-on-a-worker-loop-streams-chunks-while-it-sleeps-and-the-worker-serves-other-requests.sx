@@ -1,0 +1,105 @@
+// A handler on the worker loop of a core with one worker streams an event
+// stream: `Response.flush` sends the chunked head, and each `write` sends a
+// chunk while the handler sleeps between them. The worker serves another
+// request meanwhile, and the stream goes on past `handlerTimeoutMs`. A
+// handler that parks before its head still gets the 504.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/events" {
+        resp.setContentType("text/event-stream");
+        resp.write("retry: 10\n\n") catch { return; };
+        resp.flush() catch { return; };
+        for i in 0..3 {
+            io.sleep(io.ms(100)) catch { return; };
+            resp.write("data: tick\n\n") catch { return; };
+        }
+        return;
+    }
+    if req.path == "/slow" {
+        io.sleep(io.ms(400)) catch {};
+        resp.flush() catch {};
+        return;
+    }
+    resp.body = "pong";
+}
+
+send :: (fd: i64, text: string) -> ! {
+    _ = try context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] }));
+}
+
+// Reads from `fd` into `buf` until the bytes end with `tail` or the stream
+// ends, for at most 3 seconds.
+readUntil :: (fd: i64, buf: []u8, tail: string) -> i64 {
+    got : i64 = 0;
+    while got < buf.len {
+        parts : [1][]u8 = .[buf[got .. buf.len]];
+        n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { break; };
+        if n <= 0 { break; }
+        got += n;
+        if got >= tail.len and buf[got - tail.len .. got] == tail { break; }
+    }
+    return got;
+}
+
+contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i .. i + needle.len] == needle { return true; }
+    }
+    false
+}
+
+// The body of a chunked response after its head.
+bodyOf :: (s: string) -> string {
+    for i in 0..s.len - 3 {
+        if s[i .. i + 4] == "\r\n\r\n" { return s[i + 4 .. s.len]; }
+    }
+    ""
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, handlerTimeoutMs = 150 }, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        events := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        send(events.handle, "GET /events HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        buf : [4096]u8 = ---;
+        first := readUntil(events.handle, buf[0 .. 4096], "retry: 10\n\n\r\n");
+        head := buf[0 .. first];
+        print("chunked head: {}\n", contains(head, "HTTP/1.1 200 OK\r\n") and contains(head, "Transfer-Encoding: chunked\r\n") and !contains(head, "Content-Length"));
+        print("first chunk: {}\n", contains(head, "\r\n\r\nb\r\nretry: 10\n\n\r\n"));
+
+        other := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        start := time.monoNs();
+        send(other.handle, "GET /ping HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        obuf : [1024]u8 = ---;
+        on := readUntil(other.handle, obuf[0 .. 1024], "pong");
+        took := (time.monoNs() - start) / 1000000;
+        print("another request is served while the stream sleeps: {}\n", on > 4 and obuf[on - 4 .. on] == "pong" and took < 90);
+
+        rest := readUntil(events.handle, buf[first .. 4096], "0\r\n\r\n");
+        all := buf[0 .. first + rest];
+        print("three chunks and the last chunk follow: {}\n", bodyOf(all) == "b\r\nretry: 10\n\n\r\nc\r\ndata: tick\n\n\r\nc\r\ndata: tick\n\n\r\nc\r\ndata: tick\n\n\r\n0\r\n\r\n");
+
+        slow := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        send(slow.handle, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        sn := readUntil(slow.handle, obuf[0 .. 1024], "Gateway Timeout");
+        print("a handler that parks before its head gets 504: {}\n", sn >= 12 and obuf[0 .. 12] == "HTTP/1.1 504");
+
+        socks : [3]i64 = .[events.handle, other.handle, slow.handle];
+        context.io.netClose(socks[0 .. 3]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

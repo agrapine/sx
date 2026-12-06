@@ -2,6 +2,7 @@
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/fmt.sx";    // concat (Response.addHeader)
+@import "modules/std/time.sx";   // monoNs (Request.check)
 @import "modules/std/http/tls_conn.sx";
 
 // A name/value header field, names lowercase on HTTP/2.
@@ -86,19 +87,32 @@ Request :: struct {
     bodyOff: i64 = 0;
     // The HTTP/2 stream of the request; null over HTTP/1.
     stream: ?BodyStream = null;
+    // The HTTP/1.1 connection of the request; null over HTTP/2 and outside
+    // a server.
+    h1: ?*H1Sink = null;
 
-    // Bounds each later `read` of the body and `Response.write` over HTTP/2
-    // by `deadlineNs`, on the clock of `time.monoNs`. A read or a write at
-    // or after it raises Deadline, and so does one that waits until it.
+    // Bounds each later `read` of the body and `Response.write` over HTTP/2,
+    // and each `Response.write` after a `Response.flush` over HTTP/1.1, by
+    // `deadlineNs`, on the clock of `time.monoNs`. A read or a write at or
+    // after it raises Deadline, and so does one that waits until it.
     setDeadline :: (self: *Request, deadlineNs: ?i64) {
         if s := self.stream { s.setDeadline(deadlineNs); }
+        else if k := self.h1 { k.deadlineNs = deadlineNs; }
     }
 
     // Raises Canceled where the peer reset the stream or the server ended
     // the connection, Closed where the connection broke, and Deadline where
-    // the deadline of `setDeadline` passed. Over HTTP/1 it raises none.
+    // the deadline of `setDeadline` passed. Outside a server it raises none.
     check :: (self: *Request) -> !BodyErr {
-        if s := self.stream { try s.check(); }
+        if s := self.stream {
+            try s.check();
+            return;
+        }
+        k := self.h1 ?? { return; };
+        if d := k.deadlineNs {
+            if time.monoNs() >= d { raise .Deadline; }
+        }
+        try k.check(k.ctx);
     }
 
     // Reads the next bytes of the body into `dst`, and gives their count; 0
@@ -137,6 +151,20 @@ Request :: struct {
     }
 }
 
+// The HTTP/1.1 connection of a handler, which the server sets in
+// `Response.h1`. `send` sends the head of `resp` with the body that `resp`
+// holds and `bytes` as the first chunk where `resp.headSent` is false, and
+// else `bytes` as the next chunk. It parks the fiber of the handler while
+// the socket does not take the bytes.
+H1Sink :: struct {
+    send: (ctx: *void, resp: *Response, bytes: []u8) -> !BodyErr;
+    // Raises Closed where the connection ended.
+    check: (ctx: *void) -> !BodyErr;
+    ctx: *void;
+    // The bound of `Request.setDeadline`, on the clock of `time.monoNs`.
+    deadlineNs: ?i64 = null;
+}
+
 // The producer is a resumable pull function:
 //     (ctx, offset, dst, dstCap) -> i64
 // Called repeatedly by the server; on each call it must write up to
@@ -149,18 +177,11 @@ Request :: struct {
 // (existing addWrite arming) and resumes the producer at the same
 // offset on writability.
 //
-// LIFETIME (per mode):
-//   • POOL MODE: the producer is pumped BY THE WORKER that ran the handler,
-//     inside the job's push scope — the request views (req.*) and the
-//     per-request arena are BOTH still alive for every pull, so `ctx` may
-//     reference them freely (e.g. an arena-allocated state struct seeded
-//     from req.body). The worker is PINNED for the stream's lifetime —
-//     size the pool for the number of concurrent streamed responses.
-//   • INLINE MODE: the producer is pulled on the LOOP thread AFTER the
-//     handler returned and the per-request arena died. `ctx` must point at
-//     CALLER-OWNED memory that outlives the response (a long-lived struct,
-//     an ownAlloc block) — never req.* views, never arena allocations.
-// In both modes the producer must not touch the connection — only fill `dst`.
+// LIFETIME: the server pulls the producer after the handler returns, on
+// the fiber or the task of the handler, while the request views (req.*) and
+// the request arena live: `ctx` may reference them. A producer that parks in
+// `context.io` parks that fiber alone. The producer must not touch the
+// connection — only fill `dst`.
 StreamProducer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64;
 
 // the streaming body-read fn the server wires into a request it
@@ -208,12 +229,19 @@ Response :: struct {
     // `Content-Encoding` of the coding it applied.
     varyAcceptEncoding: bool = false;
     coding: ?ContentCoding = null;
+    // Set by the server: the head went out through `h1`, and each later
+    // `write` sends a chunk.
+    headSent: bool = false;
+    // Set by the server over HTTP/1.1: the connection that `flush` sends
+    // the response on. Null outside a server.
+    h1: ?*H1Sink = null;
     // A protocol switch: the response is sent as 101 Switching Protocols
     // carrying only `extraHeaders`, and the connection then leaves the server
     // (see Upgrade).
     upgrade: ?Upgrade = null;
     // Preformatted "Name: value\r\n" lines sent after the body. Over HTTP/1
-    // the server does not send them.
+    // the server sends them after the last chunk of a response that `flush`
+    // streams, and else does not send them.
     trailers: string = "";
     // Structured HTTP/2 response headers and trailers appended by addHeader/addTrailer.
     h2Headers: List(H2Header) = .{};
@@ -285,12 +313,19 @@ Response :: struct {
 
     // Sends `bytes` as the next part of the body. Over HTTP/2 the head goes
     // first, and the fiber parks while the flow-control windows or the
-    // socket hold the bytes back. Over HTTP/1 the bytes join the body, which
-    // the server sends after the handler ends: in `small` while they fit,
-    // else in `joined`.
+    // socket hold the bytes back. Over HTTP/1 before a `flush`, the bytes
+    // join the body, which the server sends after the handler ends: in
+    // `small` while they fit, else in `joined`. After a `flush` they go out
+    // as one chunk.
     write :: (self: *Response, bytes: []u8) -> !BodyErr {
         if s := self.stream {
             try s.write(self, bytes);
+            return;
+        }
+        if self.headSent {
+            if bytes.len == 0 { return; }
+            sink := self.h1?!;
+            try sink.send(sink.ctx, self, bytes);
             return;
         }
         if bytes.len == 0 { return; }
@@ -311,6 +346,22 @@ Response :: struct {
         }
         joinTo(*self.joined, bytes);
         self.body = self.joined.items;
+    }
+
+    // Sends the head and the body written until now. Over HTTP/1.1 the
+    // response goes with `Transfer-Encoding: chunked`: the body written
+    // until now is its first chunk, each later `write` a chunk, and the
+    // server sends the last chunk when the handler returns. A HEAD request,
+    // a 204 and a 304 get the head alone. The response is not compressed.
+    // Outside a server it does nothing.
+    flush :: (self: *Response) -> !BodyErr {
+        if s := self.stream {
+            try s.write(self, .[]);
+            return;
+        }
+        if self.headSent { return; }
+        sink := self.h1 ?? { return; };
+        try sink.send(sink.ctx, self, .[]);
     }
 
     // Sends the decimal of `n` as the next part of the body (see `write`).
