@@ -1814,6 +1814,9 @@ Server :: struct {
     taskHead: *TaskConn = null;
     taskLive: atomic.Atomic(i64) = .{ value = 0 };
     taskConns: io.Group = .{};
+    // The tasks whose handler streams its response (`TaskSink`): a stop
+    // waits for the other tasks alone, and cancels these.
+    taskStreams: atomic.Atomic(i64) = .{ value = 0 };
 
     // Sums the counters of the shards. activeConns is a derived gauge
     // (accepted - closed).
@@ -2103,7 +2106,7 @@ Server :: struct {
         deadline := time.monoNs() + self.cfg.shutdownTimeoutMs * 1000000;
         while time.monoNs() < deadline {
             seen := @atomicLoad(u32, *sh.loopWord, .acquire);
-            if self.taskLive.load(.seqCst) == 0 { break; }
+            if self.taskLive.load(.seqCst) == self.taskStreams.load(.seqCst) { break; }
             context.io.futexWait(*sh.loopWord, seen, io.untilNs(deadline)) catch { break; };
         }
         self.taskConns.cancel();
@@ -2161,7 +2164,7 @@ Server :: struct {
     }
 
     taskEnded :: (self: *Server) {
-        if self.taskLive.fetchSub(1, .seqCst) == 1 { io.wakeWord(*self.shard.loopWord); }
+        if self.taskLive.fetchSub(1, .seqCst) == 1 or self.stopping.load(.seqCst) { io.wakeWord(*self.shard.loopWord); }
     }
 
     taskLink :: (self: *Server, tc: *TaskConn) {
@@ -6915,6 +6918,8 @@ private TaskConn :: struct {
             lead = resp.content();
             resp.body = "";
             resp.smallLen = 0;
+            _ = self.srv.taskStreams.fetchAdd(1, .seqCst);
+            io.wakeWord(*self.srv.shard.loopWord);
             self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch {
                 ts.fault = true;
                 raise .Closed;
@@ -7357,7 +7362,10 @@ private TaskConn :: struct {
         readFault : ?BodyFault = null;
         push .{ allocator = arena } {
             h(*req, *resp);
-            if resp.headSent { self.liveEnd(*ts, *resp); }
+            if resp.headSent {
+                self.liveEnd(*ts, *resp);
+                _ = srv.taskStreams.fetchSub(1, .seqCst);
+            }
             hold = resp.hold;
             resp.hold = null;
             if streamed {

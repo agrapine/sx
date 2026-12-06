@@ -297,7 +297,9 @@ the response.
   `flush` gets the 504. After the head, the stream is bounded by the
   client, by write stalls, by `req.setDeadline` checks of the handler and
   by `Server.stop()`, as an HTTP/2 stream is. On a task of each connection,
-  the next `write` after the client closed raises `BodyErr.Closed`.
+  `Server.stop()` waits for the other requests in flight and then cancels
+  the task of a streaming handler, and the first `write` after the client
+  closed raises `BodyErr.Closed`.
 - **Response streaming** (`resp.stream(producer, ctx)`): emit a large body via
   `Transfer-Encoding: chunked` without buffering it whole. The producer is a
   resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
