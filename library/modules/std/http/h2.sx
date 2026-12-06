@@ -321,11 +321,12 @@ private HPACK_ENTRY_OVERHEAD :: 32;
 private HPACK_TABLE_SIZE :: 4096;
 
 // Where a decoded field is in the decoder's text: its name at `at`, and its
-// value right after the name.
+// value right after the name. `slot` is its place in the fields of the block.
 HpackSpan :: struct {
     at: i64;
     nameLen: i64;
     valueLen: i64;
+    slot: i64 = 0;
 }
 
 // The decoding side of one connection: the dynamic table, newest last, and
@@ -336,13 +337,19 @@ HpackDecoder :: struct {
     table: List(H2Header) = .{};
     size: i64 = 0;
     maxSize: i64 = HPACK_TABLE_SIZE;
-    // The names and the values of the last block's fields.
+    // The names and the values of the literal fields of the last block. An
+    // indexed field is a view of its table entry.
     text: List(u8) = .{};
     spans: List(HpackSpan) = .{};
     views: List(H2Header) = .{};
+    // The entries that the last block evicted, which its fields can view.
+    evicted: List(H2Header) = .{};
 
     init :: (a: Allocator = context.allocator) -> HpackDecoder {
-        .{ a = a, table = .{ allocator = a }, text = .{ allocator = a }, spans = .{ allocator = a }, views = .{ allocator = a } }
+        .{
+            a = a, table = .{ allocator = a }, text = .{ allocator = a }, spans = .{ allocator = a },
+            views = .{ allocator = a }, evicted = .{ allocator = a },
+        }
     }
 
     deinit :: (self: *HpackDecoder) {
@@ -351,6 +358,8 @@ HpackDecoder :: struct {
             mem.free(self.a, e.value);
         }
         self.table.deinit();
+        self.bury();
+        self.evicted.deinit();
         self.text.deinit();
         self.spans.deinit();
         self.views.deinit();
@@ -371,22 +380,21 @@ HpackDecoder :: struct {
         self.text.clear();
         self.spans.clear();
         self.views.clear();
+        self.bury();
         at := 0;
         // A size update leads the block or comes nowhere.
         leading := true;
         while at < block.len {
             b := block[at];
             if b & 0x80 != 0 {
-                start := self.text.len;
-                field := try self.lookup(try hpackInt(block, *at, 7));
-                h2Put(*self.text, field.name);
-                h2Put(*self.text, field.value);
-                self.spans.append(.{ at = start, nameLen = field.name.len, valueLen = field.value.len });
+                self.views.append(try self.lookup(try hpackInt(block, *at, 7)));
             } else if b & 0xC0 == 0x40 {
                 s := try self.literal(block, *at, 6);
                 value := s.at + s.nameLen;
                 self.insert(self.text.items[s.at .. value], self.text.items[value .. value + s.valueLen]);
+                s.slot = self.views.len;
                 self.spans.append(s);
+                self.views.append(.{ name = "", value = "" });
             } else if b & 0xE0 == 0x20 {
                 if !leading { raise .Protocol; }
                 size := try hpackInt(block, *at, 5);
@@ -395,15 +403,27 @@ HpackDecoder :: struct {
                 self.evictFor(0);
                 continue;
             } else {
-                self.spans.append(try self.literal(block, *at, 4));
+                s := try self.literal(block, *at, 4);
+                s.slot = self.views.len;
+                self.spans.append(s);
+                self.views.append(.{ name = "", value = "" });
             }
             leading = false;
         }
         for s in self.spans.items {
             value := s.at + s.nameLen;
-            self.views.append(.{ name = self.text.items[s.at .. value], value = self.text.items[value .. value + s.valueLen] });
+            self.views.items[s.slot] = .{ name = self.text.items[s.at .. value], value = self.text.items[value .. value + s.valueLen] };
         }
         self.views.items
+    }
+
+    // Frees the entries that the block before evicted.
+    bury :: (self: *HpackDecoder) {
+        for e in self.evicted.items {
+            mem.free(self.a, e.name);
+            mem.free(self.a, e.value);
+        }
+        self.evicted.clear();
     }
 
     // Index 1 to 61 is the static table's, 62 on the dynamic table's, newest
@@ -446,8 +466,7 @@ HpackDecoder :: struct {
         while drop < self.table.len and self.size + room > self.maxSize {
             e := self.table.items[drop];
             self.size -= e.name.len + e.value.len + HPACK_ENTRY_OVERHEAD;
-            mem.free(self.a, e.name);
-            mem.free(self.a, e.value);
+            self.evicted.append(e);
             drop += 1;
         }
         if drop > 0 {
