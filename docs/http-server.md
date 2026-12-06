@@ -277,18 +277,21 @@ the response.
   ```
 
   Over HTTP/1.1 the first `flush` sends the head with
-  `Transfer-Encoding: chunked`, and the bytes that `write` gave before it as
-  the first chunk. A later `flush` sends nothing, and raises as `req.check`
-  does. Each later `write` sends its bytes as one chunk and parks
-  the fiber while the socket does not take them. When the handler returns,
-  the server sends the last chunk and the trailers of `resp.addTrailer`, and
-  the connection serves its next request. A HEAD request, a 204 and a 304
-  get the head alone. To an HTTP/1.0 request the body goes without chunks,
-  and the connection closes after it. A flushed response is not
-  compressed. A handler that does not call `flush` gets the buffered
-  response with `Content-Length`. Over HTTP/2, `flush` gives the head to the
-  connection, which sends it with no `content-length` unless the handler
-  returned first.
+  `Transfer-Encoding: chunked`, and the body until then (`resp.body`, or the
+  bytes that `write` gave) as the first chunk. A later `flush` sends the
+  `resp.body` that the handler set since then, and with no body it sends
+  nothing and raises as `req.check` does. Each later `write` sends its
+  bytes as one chunk and parks the fiber while the socket does not take
+  them. When the handler returns, the server sends the `resp.body` that the
+  handler set after its writes, then the last chunk and the trailers of
+  `resp.addTrailer`, and the connection serves its next request.
+  `req.setDeadline` bounds the writes of the handler, not this end. A HEAD
+  request, a 204 and a 304 get the head alone. To an HTTP/1.0 request the
+  body goes without chunks, and the connection closes after it. A flushed
+  response is not compressed. A handler that does not call `flush` gets the
+  buffered response with `Content-Length`. Over HTTP/2, `flush` gives the head and
+  `resp.body` to the connection, which sends the head with no
+  `content-length` unless the handler returned first.
 
   On a worker loop the read watch of the connection stays on while the
   handler streams. The end of the stream from the client, a write that
