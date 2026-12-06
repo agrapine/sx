@@ -1345,3 +1345,212 @@ wsStopWhileWaiting :: scope {
         try test.expectEqual(st.closedCode, 1001);
     }
 }
+
+wsResidentWaits :: scope {
+    State :: struct {
+        gate: thread.Mutex = .{};
+        wake: thread.Cond = .{};
+        held: ?*websocket.Conn = null;
+        release: io.Event = .{};
+        closedCode: i64 = 0;
+    }
+
+    active : ?*State = null;
+
+    hold :: (st: *State, c: *websocket.Conn) {
+        st.gate.lock();
+        st.held = c;
+        st.wake.broadcast();
+        st.gate.unlock();
+    }
+
+    awaitHeld :: (st: *State) -> *websocket.Conn {
+        st.gate.lock();
+        while st.held == null { st.wake.wait(*st.gate); }
+        h := st.held?!;
+        st.gate.unlock();
+        return h;
+    }
+
+    onOpenHold :: (c: *websocket.Conn, ctx: *void) { hold(ctx, c); }
+
+    onOpenWait :: (c: *websocket.Conn, ctx: *void) {
+        st : *State = ctx;
+        hold(st, c);
+        st.release.waitUncancelable();
+    }
+
+    onTextWait :: (c: *websocket.Conn, msg: string, ctx: *void) {
+        st : *State = ctx;
+        if msg == "wait" {
+            hold(st, c);
+            st.release.waitUncancelable();
+        }
+        c.sendText(msg) catch {};
+    }
+
+    onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+        _ := c;
+        st : *State = ctx;
+        st.gate.lock();
+        st.held = null;
+        st.closedCode = code;
+        st.wake.broadcast();
+        st.gate.unlock();
+    }
+
+    onOpenFlood :: (c: *websocket.Conn, ctx: *void) {
+        _ := ctx;
+        piece := mem.alloc(context.allocator, u8, 1048576);
+        defer mem.free(context.allocator, piece);
+        @memset(piece.ptr, 'f', piece.len);
+        i := 0;
+        while i < 16 {
+            c.sendBinary(piece) catch {};
+            i += 1;
+        }
+    }
+
+    hOpen :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpenHold, onClose = onClose, ctx = active?! }); }
+    hOpenWait :: (rc: *http.RouteCtx) {
+        websocket.accept(rc, .{ onOpen = onOpenWait, onText = onTextWait, onClose = onClose, ctx = active?! });
+    }
+    hTextWait :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onTextWait, onClose = onClose, ctx = active?! }); }
+    hFlood :: (rc: *http.RouteCtx) {
+        websocket.accept(rc, .{ onOpen = onOpenFlood, onClose = onClose, ctx = active?!, writeTimeoutMs = 300 });
+    }
+
+    setup :: (st: *State) -> ! {
+        try st.gate.setup();
+        try st.wake.setup();
+        active = st;
+    }
+
+    serve :: (cfg: http.Config, $body: (srv: *http.Server) -> !) -> ! {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/open", hOpen);
+        router.get("/openwait", hOpenWait);
+        router.get("/flood", hFlood);
+        srv := try serverInit(cfg, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        try body(*srv);
+    }
+
+    expectMessage :: (ws: *websocket.Client, want: string) -> ! {
+        m := try ws.recv(3000);
+        defer m.deinit();
+        try test.expectEqual(m.text, want);
+    }
+
+    @test("frames of another thread past EXT_HIGH arrive whole and in order") {
+        st : State = .{};
+        try setup(*st);
+        defer { active = null; }
+        try serve(.{ port = 0 }, |srv: *http.Server| -> ! {
+            url := format("ws://127.0.0.1:{}/open", srv.cfg.port);
+            defer mem.free(context.allocator, url);
+            ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+            h := awaitHeld(active?!);
+            piece := mem.alloc(context.allocator, u8, 60000);
+            defer mem.free(context.allocator, piece);
+            i := 0;
+            while i < 64 {
+                @memset(piece.ptr, ('a' + i % 26) as u8, piece.len);
+                try h.sendBinary(piece);
+                i += 1;
+            }
+            i = 0;
+            while i < 64 {
+                m := try ws.recv(3000);
+                try test.expect(m.kind == .binary and m.text.len == 60000, "a whole binary message");
+                try test.expect(m.text[0] == ('a' + i % 26) as u8 and m.text[59999] == ('a' + i % 26) as u8, "the message in its order");
+                m.deinit();
+                i += 1;
+            }
+            try ws.close(1000);
+        });
+    }
+
+    @test("a send of another thread while onOpen waits goes out before the echoes") {
+        st : State = .{};
+        try setup(*st);
+        defer { active = null; }
+        try serve(.{ port = 0 }, |srv: *http.Server| -> ! {
+            url := format("ws://127.0.0.1:{}/openwait", srv.cfg.port);
+            defer mem.free(context.allocator, url);
+            ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+            st := active?!;
+            h := awaitHeld(st);
+            try h.sendText("ext");
+            try expectMessage(*ws, "ext");
+            st.release.set();
+            try ws.sendText("hi");
+            try expectMessage(*ws, "hi");
+            try ws.close(1000);
+        });
+    }
+
+    @test("a wss callback that waits goes on after a send of another thread") {
+        st : State = .{};
+        try setup(*st);
+        defer { active = null; }
+        ts := try tls.Server.fromFiles(CERT, KEY);
+        defer ts.deinit();
+        tcc := try tls.Client.init(.caFile{CERT});
+        defer tcc.deinit();
+        cfg : http.Config = .{ port = 0 };
+        cfg.tls = ts;
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/textwait", hTextWait);
+        srv := try serverInit(cfg, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        url := format("wss://127.0.0.1:{}/textwait", srv.cfg.port);
+        defer mem.free(context.allocator, url);
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000, tls = tcc, tlsHost = "client-transport.test" };
+        ws := try websocket.connect(url, "", opts);
+        try ws.sendText("wait");
+        h := awaitHeld(*st);
+        try h.sendText("ext");
+        try expectMessage(*ws, "ext");
+        st.release.set();
+        try expectMessage(*ws, "wait");
+        try ws.sendText("after");
+        try expectMessage(*ws, "after");
+        try ws.close(1000);
+    }
+
+    @test("a write that makes no progress for writeTimeoutMs ends the connection with 1006") {
+        st : State = .{};
+        try setup(*st);
+        defer { active = null; }
+        try serve(.{ port = 0 }, |srv: *http.Server| -> ! {
+            a := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
+            fd := try socket.connect(*a);
+            defer c.close(fd);
+            req := "GET /flood HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            c.write(fd, req.ptr, req.len);
+            st := active?!;
+            start := time.monoNs();
+            code : i64 = 0;
+            while code == 0 and time.monoNs() - start < 5_000_000_000 {
+                c.usleep(10000);
+                st.gate.lock();
+                code = st.closedCode;
+                st.gate.unlock();
+            }
+            try test.expectEqual(code, 1006);
+        });
+    }
+}

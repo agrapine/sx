@@ -396,7 +396,8 @@ hWs :: (rc: *http.RouteCtx) {
   one `drop`. No handler, request or keep-alive deadline applies to an
   upgraded connection.
 - `Server.stop` sends a close frame with 1001 on each WebSocket, and the
-  connection reaches `onClose` with 1001.
+  connection reaches `onClose` with 1001. The stop cancels the wait of a
+  callback that waits, and the close frame goes out once it returns.
 - The callbacks run on the worker or the task of the connection, one at a
   time, each receiving `ctx` as `*void`. A callback that waits parks its
   fiber: the worker serves its other connections, and the connection reads
