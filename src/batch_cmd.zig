@@ -21,7 +21,15 @@ const job_timeout_s = 180;
 
 extern "c" fn mkstemp(template: [*:0]u8) c_int;
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, stdlib_paths: []const []const u8) !void {
+/// A job runs in a forked process, and Windows has no fork.
+pub const run = if (@import("builtin").os.tag == .windows) runUnsupported else runForked;
+
+fn runUnsupported(_: std.mem.Allocator, _: std.Io, _: []const []const u8) !void {
+    std.debug.print("error: sx --batch runs each job in a forked process, and Windows has no fork\n", .{});
+    return error.Unsupported;
+}
+
+fn runForked(allocator: std.mem.Allocator, io: std.Io, stdlib_paths: []const []const u8) !void {
     warmParseCache(allocator, io, stdlib_paths);
 
     const out_fd = try captureFile();
