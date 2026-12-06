@@ -87,8 +87,9 @@ NSNull :: @ObjcClass("NSNull", extends = NSObject) @extern() {
 }
 
 NSSet :: @ObjcClass("NSSet", extends = NSObject) @extern() {
-    anyObject  :: (self: *Self) -> *void;
-    allObjects :: (self: *Self) -> *NSArray;
+    anyObject      :: (self: *Self) -> *void;
+    allObjects     :: (self: *Self) -> *NSArray;
+    containsObject :: (self: *Self, obj: *void) -> BOOL;
 }
 
 NSUserDefaults :: @ObjcClass("NSUserDefaults", extends = NSObject) @extern() {
@@ -437,6 +438,10 @@ BGTask :: @ObjcClass("BGTask", extends = NSObject) @extern() {
 UITouch :: @ObjcClass("UITouch", extends = NSObject) @extern() {
     locationInView         :: (self: *Self, view: *void) -> CGPoint;
     previousLocationInView :: (self: *Self, view: *void) -> CGPoint;
+}
+
+UIEvent :: @ObjcClass("UIEvent", extends = NSObject) @extern() {
+    allTouches :: (self: *Self) -> ?*NSSet;
 }
 
 // ── Text input ──────────────────────────────────────────
@@ -1668,16 +1673,25 @@ impl Platform for UIKitPlatform {
     // Touch IMPs — UIKit fires touchesBegan/Moved/Ended/Cancelled with the
     // NSSet<UITouch *> of the touches that changed. Each touch is a pointer
     // of its own from its begin to its end or its cancel.
-
-    pushTouchDown :: (self: *UIKitPlatform, view: *void, touches: *void) {
+    //
+    // UIKit can end a touch without an end or a cancel to the view, as
+    // Control Center or the lock screen comes over the app, and it gives a
+    // later touch the address of a touch that ended. A touch the view
+    // holds that `event` does not hold, or whose address begins again,
+    // ended unseen: its pointer is cancelled at its last position.
+    pushTouchDown :: (self: *UIKitPlatform, view: *void, touches: *void, event: ?*void = null) {
+        if e := event {
+            if live := (e as *UIEvent).allTouches() { self.cancelTouchesNotIn(live); }
+        }
         all := (touches as *NSSet).allObjects();
         i : u64 = 0;
         while i < all.count() {
             touch := all.objectAtIndex(i);
+            if stale := self.takeTouch(touch) { self.cancelTouch(stale); }
             pointer := PointerId{ value = self.nextPointer };
             self.nextPointer += 1;
             at := uikitTouchLocation(touch, view);
-            self.touches.append(.{ touch = touch, pointer = pointer, onField = self.onFocusedField(at) });
+            self.touches.append(.{ touch = touch, pointer = pointer, pos = at, onField = self.onFocusedField(at) });
             self.events.append(.input(.pointerDown(uikitPointer(pointer, at))));
             i += 1;
         }
@@ -1692,6 +1706,7 @@ impl Platform for UIKitPlatform {
                 pos := uikitTouchLocation(touch, view);
                 pe := uikitPointer(self.touches.items[at].pointer, pos);
                 pe.delta = pos.sub(uikitTouchPreviousLocation(touch, view));
+                self.touches.items[at].pos = pos;
                 self.events.append(.input(.pointerMove(pe)));
             }
             i += 1;
@@ -1749,6 +1764,28 @@ impl Platform for UIKitPlatform {
         held := self.touches.items[at];
         self.touches.swapRemove(at);
         held
+    }
+
+    cancelTouch :: (self: *UIKitPlatform, held: UikitTouch) {
+        self.events.append(.input(.pointerCancel(uikitPointer(held.pointer, held.pos))));
+    }
+
+    cancelTouchesNotIn :: (self: *UIKitPlatform, live: *NSSet) {
+        i : i64 = 0;
+        while i < self.touches.len {
+            held := self.touches.items[i];
+            if live.containsObject(held.touch) != 0 {
+                i += 1;
+            } else {
+                self.touches.swapRemove(i);
+                self.cancelTouch(held);
+            }
+        }
+    }
+
+    cancelAllTouches :: (self: *UIKitPlatform) {
+        for held in self.touches { self.cancelTouch(held); }
+        self.touches.clear();
     }
 
     hasText :: (self: *UIKitPlatform) -> bool {
@@ -2057,10 +2094,12 @@ impl Platform for UIKitPlatform {
 
     // The scene resigns active: as the screen locks, as the app switcher or
     // a system alert comes over the app, and before the scene enters the
-    // background. The display link pauses, and the GLES context finishes
-    // the commands it holds: an app in the background may not run them.
+    // background. The touches on the view are cancelled, the display link
+    // pauses, and the GLES context finishes the commands it holds: an app
+    // in the background may not run them.
     resignActive :: (self: *UIKitPlatform) {
         self.active = false;
+        self.cancelAllTouches();
         if link := self.displayLink { link.setPaused(1); }
         if glCtx := self.glCtx {
             EAGLContext.setCurrentContext(glCtx);
@@ -2070,9 +2109,10 @@ impl Platform for UIKitPlatform {
 
     // The scene entered the background. The system can suspend the app
     // once this returns, so the frame that reads `.background` runs now.
-    // No size transition and no keyboard spring continue across the
-    // background.
+    // No touch, no size transition and no keyboard spring continue across
+    // the background.
     enterBackground :: (self: *UIKitPlatform) {
+        self.cancelAllTouches();
         self.stopDictation();
         self.dropSizeTransitions();
         self.kbSpring = .{};
@@ -2090,12 +2130,14 @@ impl Platform for UIKitPlatform {
     }
 
     // The scene disconnects: the system lets a scene in the background go,
-    // and a later scene connects anew. The display link stops, the view
-    // hears no more notifications, and the platform lets go the window,
-    // the root view controller, the view and what it made over the view.
-    // It keeps the GL layer for the view of the next scene.
+    // and a later scene connects anew. The touches on the view are
+    // cancelled, the display link stops, the view hears no more
+    // notifications, and the platform lets go the window, the root view
+    // controller, the view and what it made over the view. It keeps the GL
+    // layer for the view of the next scene.
     disconnectScene :: (self: *UIKitPlatform) {
         self.active = false;
+        self.cancelAllTouches();
         if link := self.displayLink {
             link.invalidate();
             link.release();
@@ -3007,11 +3049,12 @@ uikitRect :: (f: Frame) -> CGRect {
     }
 }
 
-// A touch on the view, the pointer it is, and whether it began on the
-// focused field.
+// A touch on the view, the pointer it is, its last position, and whether
+// it began on the focused field.
 UikitTouch :: struct {
     touch: *void;
     pointer: PointerId;
+    pos: Point;
     onField: bool;
 }
 
