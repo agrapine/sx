@@ -65,6 +65,7 @@ NSNotification :: @ObjcClass("NSNotification", extends = NSObject) @extern() {
 NSNotificationCenter :: @ObjcClass("NSNotificationCenter", extends = NSObject) @extern() {
     defaultCenter :: () -> *NSNotificationCenter;
     addObserver_selector_name_object :: (self: *Self, observer: *void, sel: *void, name: *NSString, obj: *void);
+    removeObserver :: (self: *Self, observer: *void);
 }
 
 UIKeyboardWillChangeFrameNotification  : *NSString @extern();
@@ -121,6 +122,9 @@ CADisplayLink :: @ObjcClass("CADisplayLink", extends = NSObject) @extern() {
     targetTimestamp :: (self: *Self) -> f64;
     duration :: (self: *Self) -> f64;
     setPreferredFramesPerSecond :: (self: *Self, fps: i64);
+    setPaused :: (self: *Self, paused: BOOL);
+    // Takes the link off its run loop, which lets its target go.
+    invalidate :: (self: *Self);
 }
 
 // ── View tree + GL drawables ────────────────────────────
@@ -547,7 +551,9 @@ UIKitPlatform :: struct {
     // mode), reachable as *UIView.
     glView: ?*UIView = null;
     // The layer the frames draw into, laid over the view: a CAEAGLLayer
-    // (gles) or a CAMetalLayer (metal).
+    // (gles) or a CAMetalLayer (metal). The platform makes it for the first
+    // scene and lays it over the view of each scene that connects after, so
+    // an app's GPU keeps drawing into the one layer.
     glLayer: ?*CALayer = null;
     // The frame size, in points, the GL layer was last sized for; null
     // until the first frame.
@@ -662,6 +668,12 @@ UIKitPlatform :: struct {
     // Whether the scene is in the background: from the `.background` the
     // host sent to the next `.foreground`.
     inBackground: bool = false;
+    // Whether the scene is active: from `sceneDidBecomeActive:` to the next
+    // `sceneWillResignActive:`. UIKit moves an active scene to the
+    // foreground-inactive state before the background, so an active scene
+    // is in the foreground. The display link runs and frames draw only
+    // while the scene is active.
+    active: bool = false;
 
     // The count the badge shows once the app may badge, the user's leave
     // to notify, which a badge needs, and the center's delegate, which the
@@ -859,11 +871,12 @@ impl Platform for UIKitPlatform {
         }
     }
 
+    // A scene that is not active presents nothing. Metal mode: caller's
+    // gpu.endFrame() handles present.
     endFrame :: (self: *UIKitPlatform) {
-        if self.gpuMode == .gles {
+        if self.gpuMode == .gles and self.active {
             self.presentRenderbuffer();
         }
-        // Metal mode: caller's gpu.endFrame() handles present.
     }
 
     safeInsets :: (self: *UIKitPlatform) -> EdgeInsets {
@@ -962,7 +975,9 @@ impl Platform for UIKitPlatform {
 
     stop :: (self: *UIKitPlatform) { }
 
-    shutdown :: (self: *UIKitPlatform) { }
+    shutdown :: (self: *UIKitPlatform) {
+        self.disconnectScene();
+    }
 
     // Lays the web view of each page of `regions` over the view, in the
     // order of the regions: the web view takes the size of its page, scaled
@@ -1022,7 +1037,8 @@ impl Platform for UIKitPlatform {
     // The view's size and safe insets for the frame about to draw: its
     // layout's, plus what is left of each size transition at the frame's
     // target timestamp, the time the display link gives the frame to reach
-    // the screen. The GL layer is sized for that size.
+    // the screen. While the scene is active, the GL layer is sized for that
+    // size.
     followView :: (self: *UIKitPlatform) {
         view := self.glView ?? return;
         size := self.bounds ?? return;
@@ -1054,7 +1070,7 @@ impl Platform for UIKitPlatform {
         self.safeLeft   = insets.left;
         self.safeBottom = insets.bottom;
         self.safeRight  = insets.right;
-        self.sizeLayer(size);
+        if self.active { self.sizeLayer(size); }
     }
 
     // The viewport is `size`, and the pixel size `size` times the scale.
@@ -1081,9 +1097,12 @@ impl Platform for UIKitPlatform {
         EAGLContext.setCurrentContext(ctx);
 
         loadGl(iosGlProc);
+        self.createRenderbuffer();
     }
 
-    // The color renderbuffer and the framebuffer it is attached to.
+    // The color renderbuffer and the framebuffer it is attached to, made
+    // with the context. The layer of each scene gives the renderbuffer its
+    // storage.
     createRenderbuffer :: (self: *UIKitPlatform) {
         glGenFramebuffers(1, *self.framebuffer);
         glGenRenderbuffers(1, *self.colorRenderbuffer);
@@ -1221,13 +1240,9 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    // UIKeyboardWillChangeFrame: arms the spring from the current overlap
-    // toward the notification's end frame. Curve 7 is the keyboard spring;
-    // any other curve, or a zero duration, leaves presentation sampling in
-    // charge.
+    // UIKeyboardWillChangeFrame: the keyboard's end frame, and the duration
+    // and the curve of its animation.
     keyboardWillChangeFrame :: (self: *UIKitPlatform, note: *NSNotification) {
-        view : *UIView = ---;
-        if v := self.glView { view = v; } else { return; }
         info := note.userInfo();
         if info == null { return; }
         endObj := info.objectForKey(UIKeyboardFrameEndUserInfoKey);
@@ -1239,12 +1254,23 @@ impl Platform for UIKitPlatform {
         curve : i64 = 7;
         curveObj := info.objectForKey(UIKeyboardAnimationCurveUserInfoKey);
         if curveObj != null { curve = (curveObj as *NSNumber).integerValue(); }
+        self.keyboardWillMove((endObj as *NSValue).CGRectValue(), dur, curve);
+    }
+
+    // The keyboard moves to `frame`, in the screen's coordinates, over
+    // `dur` seconds on the animation curve `curve`: arms the spring from the
+    // current overlap toward `frame`. Curve 7 is the keyboard spring; any
+    // other curve, or a zero duration, leaves presentation sampling in
+    // charge.
+    keyboardWillMove :: (self: *UIKitPlatform, frame: CGRect, dur: f64, curve: i64) {
+        view : *UIView = ---;
+        if v := self.glView { view = v; } else { return; }
         if curve != 7 or dur <= 0.001 { self.kbSpring.active = false; return; }
 
-        end := (endObj as *NSValue).CGRectValue();
+        end := frame;
         // The keyboard view's model frame is already parked at the end of
-        // the animation; when it agrees with the notification's size it is
-        // the more accurate end position.
+        // the animation; when it agrees with the size of `frame` it is the
+        // more accurate end position.
         if kbView := self.keyboardView() {
             kf := kbView.layer().frame();
             dw := kf.size.width - end.size.width; if dw < 0.0 { dw = 0.0 - dw; }
@@ -1296,8 +1322,8 @@ impl Platform for UIKitPlatform {
         self.kbInset = insetFrom;
 
         // A display this commit paints the first spring frame without
-        // waiting for the next tick.
-        if self.gpuMode == .metal { view.layer().setNeedsDisplay(); }
+        // waiting for the next tick; a scene that is not active draws none.
+        if self.gpuMode == .metal and self.active { view.layer().setNeedsDisplay(); }
     }
 
     // UIWindowDidBecomeVisible: holds the window when it is the keyboard's.
@@ -1363,8 +1389,9 @@ impl Platform for UIKitPlatform {
     // root view controller. Called from the scene delegate
     // (platform/uikit_app.sx), which allocates both — the shell owns the
     // classes: the view controller hands the platform each size transition.
-    // iOS reads the window back through the delegate's `-window`
-    // (`self.window` here backs it).
+    // The platform takes the caller's reference to the view and to the view
+    // controller, and `disconnectScene` lets them go. iOS reads the window
+    // back through the delegate's `-window` (`self.window` here backs it).
     sceneWillConnect :: (self: *UIKitPlatform, scene: *void, glView: *UIView, vc: *UIViewController) {
 
         win := UIWindow.alloc().initWithWindowScene(scene);
@@ -1381,31 +1408,9 @@ impl Platform for UIKitPlatform {
 
         // The GL layer is on the view before the view's first layout, which
         // centers it.
-        glLayer : *CALayer = ---;
-        if self.gpuMode == .gles {
-            eaglLayer := CAEAGLLayer.layer();
-            eaglLayer.setPresentsWithTransaction(1);
-            glLayer = eaglLayer;
-        } else {
-            glLayer = CAMetalLayer.layer();
-        }
+        glLayer := self.glLayer ?? self.makeGlLayer();
         glLayer.setContentsScale(scale);
-        // A frame that sets the layer's bounds and presents nothing leaves
-        // the last frame's contents at their own size.
-        glLayer.setContentsGravity(kCAGravityCenter);
-        // Each frame sets the layer's bounds and each layout its position;
-        // neither change animates.
-        none := NSNull.alloc().init();
-        actions := NSMutableDictionary.dictionary();
-        actions.setObject_forKey(none, nsstring("bounds"));
-        actions.setObject_forKey(none, nsstring("position"));
-        glLayer.setActions(actions);
-        // Mark the layer opaque (no compositor blend). Required for EAGL +
-        // recommended for Metal (CAMetalLayer.opaque defaults YES but doesn't
-        // hurt to be explicit).
-        glLayer.setOpaque(1);
         glView.layer().addSublayer(glLayer);
-        self.glLayer = glLayer;
 
         // Set the VC's view BEFORE setRootViewController to avoid a
         // default-view lazy-load.
@@ -1415,35 +1420,17 @@ impl Platform for UIKitPlatform {
 
         win.setRootViewController(vc);
 
-        if self.gpuMode == .gles {
-            // EAGL drawable properties dict required by
-            // EAGLContext.renderbufferStorage:fromDrawable: (color format,
-            // non-retained backing). Without this dict the renderbuffer
-            // allocation silently fails and the framebuffer reports INCOMPLETE.
-            nsNo := NSNumber.numberWithBool(0);
-
-            retainedKey    := uikitExternNsstring("kEAGLDrawablePropertyRetainedBacking");
-            colorformatKey := uikitExternNsstring("kEAGLDrawablePropertyColorFormat");
-            rgba8Value     := uikitExternNsstring("kEAGLColorFormatRGBA8");
-
-            dict := NSMutableDictionary.dictionary();
-            dict.setObject_forKey(nsNo, retainedKey);
-            dict.setObject_forKey(rgba8Value, colorformatKey);
-            eaglLayer : *CAEAGLLayer = @reinterpret(*CAEAGLLayer, glLayer);
-            eaglLayer.setDrawableProperties(dict);
-            // Its storage is sized by each frame's `beginFrame`.
-            self.createRenderbuffer();
-        }
-
         // makeKeyAndVisible lays the view out, which hands the platform its
         // bounds.
         win.makeKeyAndVisible();
 
         // CADisplayLink: vsync-driven tick into the view. The second arg
         // is a SEL value (not a dispatch selector), so it still goes through
-        // sel_registerName.
+        // sel_registerName. The link is paused until the scene becomes
+        // active: a scene can connect in the background.
         selTick := sel_registerName("sxTick:".ptr);
-        link := CADisplayLink.displayLinkWithTarget_selector(glView, selTick);
+        link := CADisplayLink.displayLinkWithTarget_selector(glView, selTick).retain();
+        link.setPaused(1);
         self.displayLink = link;
         fps := screen2.maximumFramesPerSecond();
         if fps < 60 { fps = 60; }
@@ -1459,6 +1446,7 @@ impl Platform for UIKitPlatform {
             glView, sel_registerName("sxKeyboardPan:".ptr));
         pan.setCancelsTouchesInView(0);
         glView.addGestureRecognizer(pan);
+        pan.release();
 
         // The view is the interaction's delegate.
         dropping := UIDropInteraction.alloc().initWithDelegate(glView);
@@ -1490,10 +1478,58 @@ impl Platform for UIKitPlatform {
         NSLog(nsstring("[sx] UIKitPlatform booted\n"));
     }
 
+    // The GL layer, which the platform holds from here on.
+    makeGlLayer :: (self: *UIKitPlatform) -> *CALayer {
+        glLayer : *CALayer = ---;
+        if self.gpuMode == .gles {
+            eaglLayer := CAEAGLLayer.layer();
+            eaglLayer.setPresentsWithTransaction(1);
+            // EAGL drawable properties dict required by
+            // EAGLContext.renderbufferStorage:fromDrawable: (color format,
+            // non-retained backing). Without this dict the renderbuffer
+            // allocation silently fails and the framebuffer reports INCOMPLETE.
+            nsNo := NSNumber.numberWithBool(0);
+
+            retainedKey    := uikitExternNsstring("kEAGLDrawablePropertyRetainedBacking");
+            colorformatKey := uikitExternNsstring("kEAGLDrawablePropertyColorFormat");
+            rgba8Value     := uikitExternNsstring("kEAGLColorFormatRGBA8");
+
+            dict := NSMutableDictionary.dictionary();
+            dict.setObject_forKey(nsNo, retainedKey);
+            dict.setObject_forKey(rgba8Value, colorformatKey);
+            // The renderbuffer takes its storage from the layer in each
+            // frame's `beginFrame`.
+            eaglLayer.setDrawableProperties(dict);
+            glLayer = eaglLayer;
+        } else {
+            glLayer = CAMetalLayer.layer();
+        }
+        // A frame that sets the layer's bounds and presents nothing leaves
+        // the last frame's contents at their own size.
+        glLayer.setContentsGravity(kCAGravityCenter);
+        // Each frame sets the layer's bounds and each layout its position;
+        // neither change animates.
+        none := NSNull.alloc().init();
+        actions := NSMutableDictionary.dictionary();
+        actions.setObject_forKey(none, nsstring("bounds"));
+        actions.setObject_forKey(none, nsstring("position"));
+        glLayer.setActions(actions);
+        // Opaque: the compositor blends nothing under the layer. A CAEAGLLayer
+        // needs it.
+        glLayer.setOpaque(1);
+        held := glLayer.retain();
+        self.glLayer = held;
+        held
+    }
+
     // CADisplayLink callback (vsync-paced). Metal is marked for display
     // and draws in the layer's commit-phase -display, after this cycle's
     // touches and notifications; GLES has no display phase and draws here.
+    // The tick of a scene that is not active does nothing: the responder
+    // flip, the share sheet and the picker wait for the scene to become
+    // active.
     glViewTick :: (self: *UIKitPlatform, link: *CADisplayLink) {
+        if !self.active { return; }
         self.deltaTime = link.duration() as f32;
         self.lastTargetTs = link.targetTimestamp();
 
@@ -1537,8 +1573,14 @@ impl Platform for UIKitPlatform {
 
     // The view's layer -display (SxMetalView): the frame closure sizes the
     // GL layer, acquires the drawable, samples the keyboard, draws and
-    // presents inside this commit.
+    // presents inside this commit. Core Animation can display the layer
+    // after the scene resigned active, for a display asked before; a scene
+    // that is not active draws nothing. The frame's drawable goes back to
+    // the layer as the frame's autorelease pool drains.
     metalLayerDisplay :: (self: *UIKitPlatform) {
+        if !self.active { return; }
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         self.runFrame();
     }
 
@@ -1574,8 +1616,8 @@ impl Platform for UIKitPlatform {
     // starts the transition's clock. A copy of that animation carries the GL
     // layer's center with the view's, so Core Animation shows each frame
     // centered in the view whatever the time it shows the frame at. A resize
-    // UIKit does not animate gives the view no such animation, and the next
-    // frame takes the new size and insets.
+    // UIKit does not animate, of no duration, makes no transition, and the
+    // next frame takes the new size and insets.
     viewWillTransitionToSize :: (self: *UIKitPlatform, size: CGSize, coordinator: *UIViewControllerTransitionCoordinator) {
         duration := coordinator.transitionDuration();
         view := self.glView ?? return;
@@ -1588,6 +1630,7 @@ impl Platform for UIKitPlatform {
             tr: *SizeTransition = *self.sizeTransitions.items[k];
             if tr.to == null { tr.to = from.insets; }
         }
+        if duration <= 0.0 { return; }
         to := Size{ width = size.width as f32, height = size.height as f32 };
         timing := UICubicTimingParameters.alloc().initWithAnimationCurve(coordinator.completionCurve());
         c1 := timing.controlPoint1();
@@ -2000,13 +2043,39 @@ impl Platform for UIKitPlatform {
         self.events.append(.appearance(appearance));
     }
 
-    // ── Background and foreground ──────────────────────────────────────
+    // ── Activity, background and foreground ────────────────────────────
     // The shell's scene delegate forwards the scene's moves here.
+
+    // The scene becomes active: after it enters the foreground, and back
+    // from each resign active. The frame time is now until the display
+    // link's first tick, and the link runs.
+    becomeActive :: (self: *UIKitPlatform) {
+        self.active = true;
+        self.lastTargetTs = CACurrentMediaTime();
+        if link := self.displayLink { link.setPaused(0); }
+    }
+
+    // The scene resigns active: as the screen locks, as the app switcher or
+    // a system alert comes over the app, and before the scene enters the
+    // background. The display link pauses, and the GLES context finishes
+    // the commands it holds: an app in the background may not run them.
+    resignActive :: (self: *UIKitPlatform) {
+        self.active = false;
+        if link := self.displayLink { link.setPaused(1); }
+        if glCtx := self.glCtx {
+            EAGLContext.setCurrentContext(glCtx);
+            glFinish();
+        }
+    }
 
     // The scene entered the background. The system can suspend the app
     // once this returns, so the frame that reads `.background` runs now.
+    // No size transition and no keyboard spring continue across the
+    // background.
     enterBackground :: (self: *UIKitPlatform) {
         self.stopDictation();
+        self.dropSizeTransitions();
+        self.kbSpring = .{};
         self.inBackground = true;
         self.events.append(.background);
         self.runFrame();
@@ -2018,6 +2087,66 @@ impl Platform for UIKitPlatform {
         if !self.inBackground { return; }
         self.inBackground = false;
         self.events.append(.foreground);
+    }
+
+    // The scene disconnects: the system lets a scene in the background go,
+    // and a later scene connects anew. The display link stops, the view
+    // hears no more notifications, and the platform lets go the window,
+    // the root view controller, the view and what it made over the view.
+    // It keeps the GL layer for the view of the next scene.
+    disconnectScene :: (self: *UIKitPlatform) {
+        self.active = false;
+        if link := self.displayLink {
+            link.invalidate();
+            link.release();
+            self.displayLink = null;
+        }
+        self.dropSizeTransitions();
+        self.kbSpring = .{};
+        for slot in self.webSlots {
+            slot.clip.removeFromSuperview();
+            slot.clip.release();
+        }
+        self.webSlots.clear();
+        if menu := self.editMenu {
+            menu.release();
+            self.editMenu = null;
+        }
+        if tok := self.tokenizer {
+            tok.release();
+            self.tokenizer = null;
+        }
+        if kw := self.kbWindow {
+            kw.release();
+            self.kbWindow = null;
+        }
+        self.inputDelegate = null;
+        if view := self.glView {
+            NSNotificationCenter.defaultCenter().removeObserver(view);
+            view.release();
+            self.glView = null;
+        }
+        if vc := self.rootVc {
+            vc.release();
+            self.rootVc = null;
+        }
+        if win := self.window {
+            win.release();
+            self.window = null;
+        }
+        self.bounds = null;
+        self.layerSize = null;
+    }
+
+    // Lets each size transition go, with the animation a pending one holds.
+    dropSizeTransitions :: (self: *UIKitPlatform) {
+        for tr in self.sizeTransitions {
+            match tr.clock {
+                case .pending: |animation| { animation.release(); }
+                case .started: |_| {}
+            }
+        }
+        self.sizeTransitions.clear();
     }
 
     // ── Links ──────────────────────────────────────────────────────────
