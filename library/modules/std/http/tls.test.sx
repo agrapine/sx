@@ -1989,3 +1989,163 @@ tlsVecEcho :: scope {
         }
     }
 }
+
+tlsLiveStream :: scope {
+    HOST :: "client-transport.test";
+    PIECE :: 65536;
+    // 16 MiB, more than the socket buffers of loopback hold: the stream
+    // waits for the client.
+    PIECES :: 256;
+
+    Seen :: struct {
+        canceled: bool = false;
+        cleaned: bool = false;
+    }
+
+    route :: (seen: *Seen, req: *http.Request, resp: *http.Response) {
+        if req.path == "/big" {
+            resp.flush() catch { return; };
+            piece := mem.alloc(context.allocator, u8, PIECE);
+            for i in 0..PIECES {
+                for j in 0..PIECE { piece[j] = ((i * PIECE + j) % 251) as u8; }
+                resp.write(piece) catch { return; };
+            }
+            return;
+        }
+        if req.path == "/after" {
+            resp.write("after") catch {};
+            return;
+        }
+        defer { seen.cleaned = true; }
+        resp.write("data: one\n\n") catch { return; };
+        resp.flush() catch { return; };
+        io.sleep(io.ms(5000)) catch { seen.canceled = true; };
+    }
+
+    waitFor :: (fd: i32, step: http.TlsStep) -> bool {
+        if step == http.TlsStep.WantRead {
+            socket.awaitReady(fd, .read, null) catch { return false; };
+            return true;
+        }
+        if step == http.TlsStep.WantWrite {
+            socket.awaitReady(fd, .write, null) catch { return false; };
+            return true;
+        }
+        false
+    }
+
+    open :: (tc: *tls.Client, port: i64, fd: *i32) -> ?http.TlsConn {
+        fd.* = dialNb(port);
+        conn := tc.connect(fd.*, HOST) ?? { return null; };
+        while true {
+            step := conn.handshake();
+            if step == http.TlsStep.Done { break; }
+            if !waitFor(fd.*, step) { return null; }
+        }
+        conn
+    }
+
+    sendReq :: (conn: http.TlsConn, fd: i32, req: string) -> bool {
+        at := 0;
+        while at < req.len {
+            n, step := conn.write(*req.ptr[at], req.len - at);
+            if step == http.TlsStep.Done {
+                at += n;
+                continue;
+            }
+            if !waitFor(fd, step) { return false; }
+        }
+        true
+    }
+
+    // Reads into `buf` until the bytes end with `tail`.
+    readUntil :: (conn: http.TlsConn, fd: i32, buf: []u8, tail: string) -> i64 {
+        got := 0;
+        while got < buf.len {
+            n, step := conn.read(*buf[got], buf.len - got);
+            if step != http.TlsStep.Done {
+                if !waitFor(fd, step) { break; }
+                continue;
+            }
+            if n == 0 { break; }
+            got += n;
+            if got >= tail.len and buf[got - tail.len .. got] == tail { break; }
+        }
+        got
+    }
+
+    // The length of the body of the chunked response in `s`, or null where
+    // a byte is not the byte of the stream of `route`.
+    dechunk :: (s: []u8) -> ?i64 {
+        at := 0;
+        while at + 3 < s.len and s[at .. at + 4] != "\r\n\r\n" { at += 1; }
+        at += 4;
+        total := 0;
+        while at < s.len {
+            size := 0;
+            while at < s.len and s[at] != '\r' {
+                d := s[at];
+                size = size * 16 + (if d >= 'a' then (d - 'a' + 10) as i64 else (d - '0') as i64);
+                at += 1;
+            }
+            at += 2;
+            if size == 0 { break; }
+            for k in 0..size {
+                if s[at + k] != ((total + k) % 251) as u8 { return null; }
+            }
+            total += size;
+            at += size + 2;
+        }
+        total
+    }
+
+    @test("a TLS handler on a worker loop streams past a full socket, a request that comes while a write of the stream waits is served after it, and the close of its client cancels it") {
+        seen : Seen = .{};
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
+        defer tc.deinit();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, timeoutRequestMs = 3000 };
+            cfg.tls = ts;
+            srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+            defer srv.close();
+            st : Served = .{ srv = *srv };
+            st.start();
+            defer st.stop();
+
+            bfd : i32 = -1;
+            big := open(tc, srv.cfg.port, *bfd) ?? { return test.expect(false, "open"); };
+            try test.expect(sendReq(big, bfd, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n"), "send");
+            pump(200);
+            try test.expect(sendReq(big, bfd, "GET /after HTTP/1.1\r\nHost: t\r\n\r\n"), "send while the stream waits");
+            pump(50);
+            cap := PIECE * PIECES + 65536;
+            buf := mem.alloc(context.allocator, u8, cap);
+            defer mem.free(context.allocator, buf);
+            n := readUntil(big, bfd, buf, "after");
+            total := dechunk(buf[0 .. n]);
+            big.close();
+            c.close(bfd);
+            try test.expect(total == PIECE * PIECES, "each byte of the stream");
+            try test.expect(n >= 5 and buf[n - 5 .. n] == "after", "the response of the next request");
+
+            fd : i32 = -1;
+            conn := open(tc, srv.cfg.port, *fd) ?? { return test.expect(false, "open"); };
+            try test.expect(sendReq(conn, fd, "GET /events HTTP/1.1\r\nHost: t\r\n\r\n"), "send");
+            small : [4096]u8 = ---;
+            try test.expect(readUntil(conn, fd, small[..], "data: one\n\n\r\n") > 0, "the first chunk");
+            conn.close();
+            c.close(fd);
+            w := 0;
+            while !seen.cleaned and w < 100 {
+                pump(5);
+                w += 1;
+            }
+            try test.expect(seen.cleaned and seen.canceled, "the close cancels the handler");
+        }
+    }
+}

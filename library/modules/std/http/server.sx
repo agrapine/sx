@@ -377,12 +377,10 @@ private HAND_RING :: 256;
 private REQ_ARENA_FIRST :: 4096;
 private FREE_ARENAS_MAX :: BUF_POOL_MAX;
 
-// The bounded scratch a streamed/chunked response drains through.
-// Each refill pulls at most STREAM_PIECE bytes from the producer, frames
-// them as one chunk, and stages the framing in this buffer — so the
-// server NEVER holds the whole body, only one bounded piece + its framing.
-// STREAM_BUF_CAP leaves room for the largest chunk header (16 hex digits
-// + CRLF) + the piece + trailing CRLF.
+// The most bytes of one pull of a producer (`Response.stream`): the server
+// holds one piece of the body, never the whole body. STREAM_BUF_CAP leaves
+// room for the largest chunk header (16 hex digits + CRLF) + the piece +
+// trailing CRLF.
 private STREAM_PIECE :: 16384;
 private STREAM_BUF_CAP :: STREAM_PIECE + 32;
 
@@ -461,6 +459,10 @@ private onConnContinueSent :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connContinueSent(op.done as i64, res);
 }
 
+private onLiveSent :: (op: *event.RingOp, res: i32, flags: u32) {
+    opShard(op).liveSent(op.done as i64, res);
+}
+
 private onConnInstall :: (op: *event.RingOp, res: i32, flags: u32) {
     opShard(op).connInstalled(op.done as i64, res);
 }
@@ -475,13 +477,6 @@ private onListenAccept :: (op: *event.RingOp, res: i32, flags: u32) {
 
 // The state of a slot that a plain HTTP/1.1 request does not touch.
 private ConnExt :: struct {
-    // The producer of a streamed response, and its content encoder. The
-    // encoder owns one bounded source piece and its codec state until the
-    // stream ends or the connection closes.
-    producer: StreamProducer = null;
-    producerCtx: usize = 0;
-    encodedProducer: *EncodedProducer = null;
-    streamOff: i64 = 0;      // the bytes pulled from the producer
     // A 101 response that drains toward its hand-off (see Switch).
     switched: ?Switch = null;
     // CONN_H2: the connection, until it ends.
@@ -525,12 +520,12 @@ private ConnExt :: struct {
     vecPin: bool = false;
     vecReadBuf: [*]u8 = null;
     vecReadCap: u32 = 0;
-    // The two slices and the message of a send of `vecBody`.
-    vecIov: [2]sysio.IoVec = ---;
+    // The slices and the message of a send of `vecBody`, or of a chunk of a
+    // streaming handler.
+    vecIov: [3]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
-    // The stream piece of a ring send that was in flight at the close of
-    // the connection: `settleDrain` frees it.
-    heldOut: [*]u8 = null;
+    // The stream whose ring send is in flight (`liveSendRing`).
+    liveSink: ?*LiveSink = null;
 }
 
 // The state bits of a slot (`Conn.bits`).
@@ -579,23 +574,11 @@ private ConnBits :: enum flags u64 {
     // A draining slot keeps its descriptor in `fd` where an event of an op
     // follows: it closes at that last event.
     draining;
-    // `outBuf` is a per-response allocation (stream scratch) freed when
-    // fully sent or on close. Clear: `outBuf` aliases the persistent
-    // `wbuf`, which is not freed per response.
+    // No response is staged in `wbuf`. Clear: `outBuf` aliases `wbuf`.
     outOwned;
     // The responses that wait in `wbuf` go out on write events while the
     // handler of the request after them runs on a fiber (CONN_HANDLING).
     outDrain;
-    // `outBuf` is a bounded scratch (STREAM_BUF_CAP) that holds the current
-    // chunk-framed piece of a streamed response: writeMore drains it, then
-    // pulls the next piece from the producer of `ext`.
-    streaming;
-    // The producer returned 0: the zero chunk is queued.
-    streamDone;
-    // The encoder of the stream was pending mid-drain: the write watch is
-    // dropped, and the drain goes on at the next turn of the loop
-    // (resumeStreamPumps).
-    streamWaiting;
     // `ext` holds the checkpoint of the chunked validation of the body
     // after `hdrEnd`.
     chunkActive;
@@ -665,6 +648,18 @@ private ConnBits :: enum flags u64 {
     // `WorkerServer.direct`): only ring operations name it, and the socket
     // blocks.
     direct;
+    // CONN_HANDLING: the handler sent its head through `Response.flush`
+    // and writes the body while it runs (`LiveSink`). The read watch stays
+    // on: the end of the stream closes the connection, and the close
+    // cancels the fiber of the handler.
+    liveStream;
+    // A write of a chunk of the handler (`LiveSink`) has bytes that the
+    // socket did not take, in `outBuf` or in the memory of the handler. A
+    // TLS session takes no read until the write ends.
+    liveWriting;
+    // The handler of a streamed request body sent its head before the end
+    // of the body: a later read of the body fails.
+    bodyCut;
 }
 
 private Conn :: struct {
@@ -926,6 +921,7 @@ private onInlineDetach :: (ctx: *void) {
     conn.inlineFiber = evm.evented.currentFiber(srv.core?!);
     srv.hotArena = null;
     if conn.has(.ringView) { srv.ringHold(conn); }
+    if conn.has(.liveStream) { return; }
     // A handler that reads its body keeps the read watch: its events wake
     // the reader. The handler deadline starts at the end of the body. A
     // body that ended in bad framing or a read fault keeps CONN_BODY, so
@@ -940,6 +936,47 @@ private onInlineDetach :: (ctx: *void) {
     srv.tlsWantDrop(ir.slot);
     if conn.has(.recvRing) { srv.recvStop(ir.slot); }
     srv.drainWaiting(ir.slot);
+}
+
+// The HTTP/1.1 stream of the response of a handler on a worker loop: the
+// `Response.h1` of the handler.
+private LiveSink :: struct {
+    sink: H1Sink = ---;
+    srv: *WorkerServer;
+    slot: i64;
+    gen: i64;
+    keep: bool;
+    isHead: bool;
+    version: string;
+    // The request is HTTP/1.0 (`liveStart` reads `version`): the body goes
+    // as it is, and the connection closes at its end.
+    raw: bool = false;
+    noBody: bool = false;
+    // The handler sent its head over an unfinished request body.
+    early: bool = false;
+    // A write failed, or the head could not go: the connection closes
+    // without the last chunk once the handler returns.
+    fault: bool = false;
+    // The head carried a framing field: the response is a 500.
+    refused: bool = false;
+    // The payload of the chunk in flight that goes from the memory of the
+    // handler, and the bytes of the CRLF after it that are still owed.
+    vec: string = "";
+    vecCrlf: i64 = 0;
+    // A ring send reads the bytes of the chunk in flight. `ringRes`: the
+    // bytes that the last one sent.
+    ringSend: bool = false;
+    ringRes: i64 = 0;
+}
+
+private liveSinkSend :: (ctx: *void, resp: *Response, bytes: []u8) -> !BodyErr {
+    ls : *LiveSink = ctx;
+    try ls.srv.liveSend(ls, resp, bytes);
+}
+
+private liveSinkCheck :: (ctx: *void) -> !BodyErr {
+    ls : *LiveSink = ctx;
+    if ls.fault or ls.srv.slotAt(ls.slot).gen != ls.gen { raise .Closed; }
 }
 
 // True where the calling fiber is the reactor fiber of its worker: the
@@ -1022,9 +1059,9 @@ private setNotAcceptable :: (resp: *Response) {
 // Apply the response's compression policy after the handler returns but
 // before any response bytes are serialized. Fixed bodies are encoded into
 // memory of `alloc`, through `coders` where the caller keeps compressors.
-// Streamed bodies return the selected coding; startStream drives a bounded
-// incremental encoder. A response with no policy and no coding of its own
-// skips Accept-Encoding.
+// Streamed bodies return the selected coding, which a bounded incremental
+// encoder applies to the pieces of the producer. A response with no policy
+// and no coding of its own skips Accept-Encoding.
 private prepareContentEncoding :: (req: *Request, resp: *Response, coders: ?*Coders, alloc: Allocator) -> Encoding {
     existingCoding := false;
     if resp.extraHeaders.len > 0 {
@@ -1150,7 +1187,11 @@ private runFiberJob :: (job: *FiberJob) {
         return;
     }
     start.ext?!.jobFiber = evm.evented.currentFiber(srv.core?!);
-    resp : Response = .{};
+    isHead := asciiIeq(job.req.method, "head");
+    ls : LiveSink = .{ srv = srv, slot = job.slot, gen = job.gen, keep = job.keep, isHead = isHead, version = job.req.version };
+    ls.sink = H1Sink{ send = liveSinkSend, check = liveSinkCheck, ctx = *ls };
+    job.req.h1 = *ls.sink;
+    resp : Response = .{ h1 = *ls.sink };
     hold : ?ResponseHold = null;
     arena := mem.Arena.init(65536, srv.srv.ownAlloc);
     keep := job.keep;
@@ -1163,18 +1204,28 @@ private runFiberJob :: (job: *FiberJob) {
             job.req.bodyReadFn = bodyJobRead;
             job.req.bodyReadCtx = @reinterpret(usize, job);
         }
-        isHead := asciiIeq(job.req.method, "head");
         h(*job.req, *resp);
+        conn: *Conn = srv.slotAt(job.slot);
+        if !resp.headSent and resp.streamed and resp.producer != null and !ls.fault and !ls.refused and !job.readFault and conn.gen == job.gen {
+            encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
+            if resp.streamed and resp.producer != null { srv.livePump(*ls, *resp, encoding); }
+        }
+        if resp.headSent {
+            srv.liveEnd(*ls, *resp);
+            // A switch after the head is refused.
+            refused = resp.upgrade;
+            resp.upgrade = null;
+        }
         hold = resp.hold;
         resp.hold = null;
-        conn: *Conn = srv.slotAt(job.slot);
         if conn.gen == job.gen { conn.ext?!.jobFiber = null; }
         // The connection of the request ended or faulted under its body:
         // no response.
         faulted = job.readFault and conn.gen == job.gen;
+        wfault := ls.fault and conn.gen == job.gen;
         // A closed or reused slot makes the response moot.
-        if !faulted and conn.gen == job.gen and (conn.state == CONN_HANDLING or conn.state == CONN_BODY) {
-            early := conn.state == CONN_BODY;
+        if !faulted and !wfault and conn.gen == job.gen and (conn.state == CONN_HANDLING or conn.state == CONN_BODY) {
+            early := conn.state == CONN_BODY or ls.early;
             // A receive that found no memory dropped bytes of the stream
             // while the handler ran (`closeAfter`): the response is the last
             // one.
@@ -1195,13 +1246,26 @@ private runFiberJob :: (job: *FiberJob) {
                 conn.bodyMode = 0;
                 conn.on(.lingerClose);
             }
-            if resp.upgrade != null {
-                srv.stageSwitch(job.slot, *resp);
+            if resp.headSent {
+                conn.off(.liveStream);
+                conn.off(.bodyCut);
+                conn.put(.closeAfter, !keep or !ls.keep or refused != null);
             } else {
-                // A fiber of a `.stealing` core can run on another worker
-                // than its shard's: it encodes with compressors of its own.
-                encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
-                srv.serializeResponse(job.slot, *resp, keep, isHead, encoding, *hold);
+                if ls.refused {
+                    if up := resp.upgrade {
+                        refused = up;
+                        keep = false;
+                    }
+                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                }
+                if resp.upgrade != null {
+                    srv.stageSwitch(job.slot, *resp);
+                } else {
+                    // A fiber of a `.stealing` core can run on another worker
+                    // than its shard's: it encodes with compressors of its own.
+                    encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
+                    srv.serializeResponse(job.slot, *resp, keep, isHead, encoding, *hold);
+                }
             }
             // The consumed request bytes go: a streamed dispatch consumed its
             // head at the dispatch.
@@ -1233,6 +1297,9 @@ private runFiberJob :: (job: *FiberJob) {
     // `dropSwitch` above can park: the slot can be another connection now.
     if faulted and srv.slotAt(job.slot).gen == job.gen {
         srv.emit(EventKind.READ_FAULT, job.slot, 0);
+        srv.connClose(job.slot);
+    } else if ls.fault and srv.slotAt(job.slot).gen == job.gen {
+        srv.emit(EventKind.WRITE_FAULT, job.slot, 0);
         srv.connClose(job.slot);
     }
     srv.srv.ownAlloc.deallocBytes(job);
@@ -1780,6 +1847,9 @@ Server :: struct {
     taskHead: *TaskConn = null;
     taskLive: atomic.Atomic(i64) = .{ value = 0 };
     taskConns: io.Group = .{};
+    // The tasks whose handler streams its response (`TaskSink`): a stop
+    // waits for the other tasks alone, and cancels these.
+    taskStreams: atomic.Atomic(i64) = .{ value = 0 };
 
     // Sums the counters of the shards. activeConns is a derived gauge
     // (accepted - closed).
@@ -2069,7 +2139,7 @@ Server :: struct {
         deadline := time.monoNs() + self.cfg.shutdownTimeoutMs * 1000000;
         while time.monoNs() < deadline {
             seen := @atomicLoad(u32, *sh.loopWord, .acquire);
-            if self.taskLive.load(.seqCst) == 0 { break; }
+            if self.taskLive.load(.seqCst) == self.taskStreams.load(.seqCst) { break; }
             context.io.futexWait(*sh.loopWord, seen, io.untilNs(deadline)) catch { break; };
         }
         self.taskConns.cancel();
@@ -2127,7 +2197,7 @@ Server :: struct {
     }
 
     taskEnded :: (self: *Server) {
-        if self.taskLive.fetchSub(1, .seqCst) == 1 { io.wakeWord(*self.shard.loopWord); }
+        if self.taskLive.fetchSub(1, .seqCst) == 1 or self.stopping.load(.seqCst) { io.wakeWord(*self.shard.loopWord); }
     }
 
     taskLink :: (self: *Server, tc: *TaskConn) {
@@ -2235,9 +2305,6 @@ WorkerServer :: struct {
     // The head of the free-slot list, null where each slot made is in use.
     // Threaded through Conn.next: freeSlot pops, connClose pushes.
     freeHead: ?SlotIx = null;
-    // how many CONN_WRITING streams wait for the next turn of the loop
-    // (Conn.streamWaiting). Gates resumeStreamPumps' scan.
-    streamWaitingN: i64 = 0;
     // how many fibers have completed (serialized, awaiting attach).
     // Gates finalizeFibers after each drive.
     fiberDoneN: i64 = 0;
@@ -2605,7 +2672,9 @@ WorkerServer :: struct {
         c.on(.readPending);
         hup := res & (event.READY_HUP | event.READY_RDHUP | event.READY_ERR) != 0;
         if hup { c.on(.readHup); }
-        if c.has(.readPaused) and !(c.state == CONN_WRITING and c.has(.tlsWrWantRead)) { return; }
+        // A streaming handler takes the end of the stream, and the read that
+        // its TLS write waits for, while its reads are paused.
+        if c.has(.readPaused) and !(c.has(.tlsWrWantRead) and (c.state == CONN_WRITING or c.has(.liveStream))) and !(hup and c.has(.liveStream)) { return; }
         self.dispatchReady(slot, true, false, hup);
         // A handler that parked in the dispatch goes on here off the reactor.
         if !onReactor() { return; }
@@ -2740,7 +2809,7 @@ WorkerServer :: struct {
                 return;
             }
             c.on(.readPending);
-            if c.has(.readPaused) and !(c.state == CONN_WRITING and c.has(.tlsWrWantRead)) { return; }
+            if c.has(.readPaused) and !(c.state == CONN_WRITING and c.has(.tlsWrWantRead)) and !(c.has(.recvEof) and c.has(.liveStream)) { return; }
             self.dispatchReady(slot, true, false, c.has(.recvEof));
             if !onReactor() { return; }
             if c.has(.ringView) {
@@ -3110,7 +3179,8 @@ WorkerServer :: struct {
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
-        if c.outSent < c.outLen or c.has(.vecOut) { self.writeMore(slot, false); }
+        if c.has(.liveStream) { io.wakeWord(*c.ext?!.fiberWord); }
+        else if c.outSent < c.outLen or c.has(.vecOut) { self.writeMore(slot, false); }
         self.redriveAll();
     }
 
@@ -3206,12 +3276,6 @@ WorkerServer :: struct {
         conn: *Conn = self.slotAt(slot);
         if !conn.has(.draining) or conn.has(.rdLive) or conn.has(.writeInFlight) { return; }
         if conn.fd >= 0 { self.closeFd(conn); }
-        if x := conn.ext {
-            if x.heldOut != null {
-                self.srv.ownAlloc.deallocBytes(x.heldOut);
-                x.heldOut = null;
-            }
-        }
         self.closedWbuf(conn);
         if conn.has(.vecOut) { self.vecEnd(conn); }
         if conn.inlineFiber != null { return; }
@@ -3376,15 +3440,16 @@ WorkerServer :: struct {
         // A detached handler or a streamed job that reads its body gets -1
         // from the read once the gen below changes, and a cancel ends its
         // other waits.
+        live := conn.has(.liveStream);
         if f := conn.inlineFiber {
-            if conn.state == CONN_BODY {
+            if conn.state == CONN_BODY or live {
                 io.wakeWord(*conn.ext?!.fiberWord);
                 if f != evm.evented.currentFiber(self.core?!) { self.core?!.requestCancel(f); }
             }
         }
         if x := conn.ext {
             if f := x.jobFiber {
-                if conn.state == CONN_BODY and f != evm.evented.currentFiber(self.core?!) { self.core?!.requestCancel(f); }
+                if (conn.state == CONN_BODY or live) and f != evm.evented.currentFiber(self.core?!) { self.core?!.requestCancel(f); }
             }
             x.jobFiber = null;
             x.bodyRemaining = 0;
@@ -3404,19 +3469,8 @@ WorkerServer :: struct {
         conn.bodyMode = 0;
         conn.bchState = 0;
         if x := conn.ext {
-            if x.encodedProducer != null {
-                destroyEncodedProducer(x.encodedProducer, self.srv.ownAlloc);
-                x.encodedProducer = null;
-            }
-            x.producer = null;
-            x.producerCtx = 0;
-            x.streamOff = 0;
             dropSwitch(x.switched);
             x.switched = null;
-        }
-        if conn.has(.streamWaiting) {
-            conn.off(.streamWaiting);
-            self.streamWaitingN -= 1;
         }
         conn.off(.redrive);
         if wasActive and conn.fd >= 0 {
@@ -3429,17 +3483,7 @@ WorkerServer :: struct {
             countAdd(*self.stClosed, 1);
             self.emit(EventKind.CLOSE, slot, 0);
         }
-        if conn.outBuf != null {
-            // only per-response allocations are freed here — an
-            // outBuf aliasing the persistent wbuf is retained for reuse.
-            // A ring send in flight holds a stream piece until
-            // `settleDrain`.
-            if conn.has(.outOwned) {
-                if conn.has(.writeInFlight) { conn.ext?!.heldOut = conn.outBuf; }
-                else { self.srv.ownAlloc.deallocBytes(conn.outBuf); }
-            }
-            conn.outBuf = null;
-        }
+        conn.outBuf = null;
         conn.on(.outOwned);
         conn.off(.outDrain);
         // A send in flight holds the write buffer, and the views of a
@@ -3483,8 +3527,9 @@ WorkerServer :: struct {
         conn.off(.writeArmed);
         conn.off(.tlsRdWantWrite);
         conn.off(.tlsWrWantRead);
-        conn.off(.streaming);
-        conn.off(.streamDone);
+        conn.off(.liveStream);
+        conn.off(.liveWriting);
+        conn.off(.bodyCut);
     }
 
 
@@ -3497,7 +3542,8 @@ WorkerServer :: struct {
             return;
         }
         if c.state == CONN_HANDLING {               // buffer frozen until the handler returns
-            if writable and c.has(.outDrain) { self.drainWaiting(slot); }
+            if c.has(.liveStream) { self.liveReady(slot, readable, writable, eof); }
+            else if writable and c.has(.outDrain) { self.drainWaiting(slot); }
             return;
         }
         if c.state == CONN_BODY {                   // streaming body inbound
@@ -3748,6 +3794,14 @@ WorkerServer :: struct {
                 continue;
             }
             st := c.state;
+            // A streaming handler whose writes stalled: the connection
+            // closes, which cancels the handler.
+            if c.has(.liveStream) {
+                countAdd(*self.stTimeouts, 1);
+                self.emit(EventKind.TIMEOUT, slot, 0);
+                self.connClose(slot);
+                continue;
+            }
             failedBody := st == CONN_BODY and c.bodyMode == 0 and (c.inlineFiber != null or c.has(.fiberOn));
             // Handler-deadline enforcement for an inline handler that parked
             // on the reactor fiber (an inline handler that runs can't be
@@ -3824,7 +3878,8 @@ WorkerServer :: struct {
     // connection arrives, then close every IDLE connection immediately
     // (CONN_KEEPALIVE between requests, or CONN_READING that hasn't
     // buffered a single byte). In-flight work (a partial request, a
-    // pending write, a handler on a fiber) is left to drain.
+    // pending write, a handler on a fiber) is left to drain, and `drainStep`
+    // closes the streams.
     beginStop :: (self: *WorkerServer) {
         if self.stopBegun { return; }
         self.stopBegun = true;
@@ -3862,13 +3917,17 @@ WorkerServer :: struct {
         self.takeHanded();
     }
 
-    // Count connections still doing work the drain must wait on: a
-    // partially-read request, an in-progress write, or a handler on a fiber.
-    inFlight :: (self: *WorkerServer) -> i64 {
+    // A turn of the drain of a stop. It closes each connection whose handler
+    // streams its response, which cancels the handler: a handler that parked
+    // before its head can send it after the stop began. It counts the
+    // connections still doing work the drain must wait on: a partially-read
+    // request, an in-progress write, or a handler on a fiber.
+    drainStep :: (self: *WorkerServer) -> i64 {
         n : i64 = 0;
         i : i64 = 0;
         while i < self.slotHigh {
             c := self.slotAt(i);
+            if c.has(.liveStream) { self.connClose(i); }
             st := c.state;
             if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
@@ -3919,7 +3978,7 @@ WorkerServer :: struct {
         while !self.srv.stopping.load(.acquire) { self.driveWorker(1000); }
         self.beginStop();
         drainDeadline := event.deadlineIn(self.srv.cfg.shutdownTimeoutMs);
-        while self.inFlight() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
+        while self.drainStep() > 0 and !event.expired(drainDeadline) { self.driveWorker(50); }
         i : i64 = 0;
         while i < self.slotHigh {
             if self.slotAt(i).state != CONN_FREE { self.connClose(i); }
@@ -4096,7 +4155,6 @@ WorkerServer :: struct {
         }
         self.takeHanded();
         self.sweepDeadlines();
-        self.resumeStreamPumps();
         self.finalizeFibers();
         self.takeH2Kicks();
         self.finalizeH2();
@@ -4558,7 +4616,7 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         while true {
             if c.gen != gen { return -1; }
-            if c.state != CONN_BODY { return 0; }
+            if c.state != CONN_BODY { return if c.has(.bodyCut) then -1 else 0; }
             if c.bodyMode == 0 { return -1; }
             seen := @atomicLoad(u32, *c.ext?!.fiberWord, .acquire);
             got := self.pumpBody(slot, dst, cap);
@@ -4608,22 +4666,475 @@ WorkerServer :: struct {
         self.setDeadline(slot, self.slotAt(slot), self.handlerMs);
     }
 
-    // Resume every stream that waits for the next turn of the loop.
-    // writeMore arms the write watch again on the first WouldBlock, and sets
-    // streamWaiting again where the encoder is still pending. Gated on the
-    // counter so the scan costs nothing normally.
-    resumeStreamPumps :: (self: *WorkerServer) {
-        if self.streamWaitingN == 0 { return; }
-        i : i64 = 0;
-        while i < self.slotHigh {
-            c: *Conn = self.slotAt(i);
-            if c.state == CONN_WRITING and c.has(.streamWaiting) {
-                c.off(.streamWaiting);
-                self.streamWaitingN -= 1;
-                self.writeMore(i, false);
-            }
-            i += 1;
+    // Sends the head of `resp` with its body and `bytes` as the first chunk
+    // where the head did not go yet, else `bytes` as the next chunk (see
+    // `H1Sink`). The fiber of the handler parks until the socket took them.
+    liveSend :: (self: *WorkerServer, ls: *LiveSink, resp: *Response, bytes: []u8) -> !BodyErr {
+        if ls.fault or ls.refused { raise .Closed; }
+        c: *Conn = self.slotAt(ls.slot);
+        if c.gen != ls.gen { raise .Closed; }
+        if d := ls.sink.deadlineNs {
+            if time.monoNs() >= d { raise .Deadline; }
         }
+        first := !resp.headSent;
+        date := "";
+        hl : i64 = 0;
+        if first {
+            if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
+                ls.refused = true;
+                raise .Closed;
+            }
+            try self.liveStart(ls, resp);
+            date = self.dateNow();
+            hl = respHeadCap(resp, date, self.srv.cfg.serverName);
+        }
+        lead := if first then resp.content() else "";
+        n : i64 = if ls.noBody then 0 else lead.len + bytes.len;
+        // A payload of `VEC_MIN` bytes or more goes from the memory of the
+        // handler, which parks until the socket took it.
+        vec := n > 0 and bytes.len >= VEC_MIN;
+        copied : i64 = if vec then lead.len else n;
+        frame : i64 = if n > 0 and !ls.raw then 20 else 0;
+        base := c.waitingOut();
+        if !self.ensureWbuf(c, base + hl + copied + frame, base) {
+            ls.fault = true;
+            raise .Closed;
+        }
+        w := base;
+        if first {
+            noStatus := resp.status == 204 or resp.status == 304;
+            w += respHeadWrite(resp, ls.keep, date, self.srv.cfg.serverName, noStatus or ls.raw, !noStatus and !ls.raw, *c.wbuf[w]);
+        }
+        if n > 0 {
+            if !ls.raw {
+                w += hexLenInto(n, *c.wbuf[w]);
+                c.wbuf[w] = '\r';
+                c.wbuf[w + 1] = '\n';
+                w += 2;
+            }
+            if lead.len > 0 {
+                @memcpy(*c.wbuf[w], lead.ptr, lead.len);
+                w += lead.len;
+            }
+            if vec {
+                ls.vec = bytes;
+                ls.vecCrlf = if ls.raw then 0 else 2;
+            } else {
+                if bytes.len > 0 {
+                    @memcpy(*c.wbuf[w], bytes.ptr, bytes.len);
+                    w += bytes.len;
+                }
+                if !ls.raw {
+                    c.wbuf[w] = '\r';
+                    c.wbuf[w + 1] = '\n';
+                    w += 2;
+                }
+            }
+        }
+        if first {
+            resp.headSent = true;
+            resp.body = "";
+            resp.smallLen = 0;
+        }
+        c.outBuf = c.wbuf;
+        c.off(.outOwned);
+        if base == 0 { c.outSent = 0; }
+        c.outLen = w;
+        try self.liveDrain(ls);
+    }
+
+    // The head of the response of `ls` goes out: the slot leaves the
+    // handler deadline, and its read watch stays on. The responses that
+    // wait in `wbuf` go before the head. A head over an unfinished request
+    // body ends the body, and the connection closes after the response.
+    liveStart :: (self: *WorkerServer, ls: *LiveSink, resp: *Response) -> !BodyErr {
+        slot := ls.slot;
+        c: *Conn = self.slotAt(slot);
+        if self.ensureExt(c) == null {
+            ls.fault = true;
+            raise .Closed;
+        }
+        if c.state == CONN_BODY {
+            c.bodyMode = 0;
+            c.on(.bodyCut);
+            ls.early = true;
+        }
+        ls.raw = asciiIeq(ls.version, "http/1.0");
+        if ls.early or ls.raw or c.has(.closeAfter) { ls.keep = false; }
+        ls.noBody = ls.isHead or resp.status == 204 or resp.status == 304;
+        c.state = CONN_HANDLING;
+        c.on(.liveStream);
+        // The next turn of the drain of a stop closes the stream.
+        if self.stopBegun { self.wakeLoop(); }
+        c.off(.outDrain);
+        self.dropDeadline(slot, c);
+        rae := false;
+        self.readOn(slot) catch { rae = true; };
+        if rae {
+            ls.fault = true;
+            raise .Closed;
+        }
+    }
+
+    // Writes the unsent bytes of `outBuf` of the slot of `ls`, then the
+    // payload of `ls.vec` and its CRLF. The fiber parks while the socket does
+    // not take them, and the slot has the deadline of `timeoutRequestMs` from
+    // the last progress.
+    liveDrain :: (self: *WorkerServer, ls: *LiveSink) -> !BodyErr {
+        slot := ls.slot;
+        c: *Conn = self.slotAt(slot);
+        x := c.ext?!;
+        // Bytes went out since the slot took its deadline, or it has none.
+        moved := true;
+        parked := false;
+        while true {
+            if c.gen != ls.gen {
+                self.liveSettle(ls, x);
+                raise .Closed;
+            }
+            if ls.ringRes > 0 {
+                WorkerServer.liveAdvance(ls, c, ls.ringRes);
+                ls.ringRes = 0;
+                moved = true;
+            }
+            left := (c.outLen - c.outSent) + ls.vec.len + ls.vecCrlf;
+            if left == 0 { break; }
+            c.on(.liveWriting);
+            if parked {
+                if d := ls.sink.deadlineNs {
+                    if time.monoNs() >= d {
+                        ls.fault = true;
+                        self.liveSettle(ls, x);
+                        raise .Deadline;
+                    }
+                }
+            }
+            seen := @atomicLoad(u32, *x.fiberWord, .acquire);
+            if c.has(.direct) {
+                if !c.has(.writeInFlight) and !self.liveSendRing(ls, slot, c) {
+                    ls.fault = true;
+                    raise .Closed;
+                }
+            } else if !c.has(.tlsRdWantWrite) {
+                nq, we := self.liveWrite(ls, slot, c);
+                if we == .WouldBlock {
+                    if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
+                        awe := false;
+                        self.writeOn(slot) catch { awe = true; };
+                        if awe {
+                            ls.fault = true;
+                            raise .Closed;
+                        }
+                        c.on(.writeArmed);
+                    }
+                } else if we {
+                    ls.fault = true;
+                    raise .Closed;
+                } else {
+                    countAdd(*self.stBytesOut, nq);
+                    WorkerServer.liveAdvance(ls, c, nq);
+                    moved = true;
+                    continue;
+                }
+            }
+            if moved {
+                moved = false;
+                self.setDeadline(slot, c, self.requestMs);
+            }
+            canceled := false;
+            context.io.futexWait(*x.fiberWord, seen, io.untilNs(ls.sink.deadlineNs)) catch { canceled = true; };
+            parked = true;
+            if canceled {
+                ls.fault = true;
+                self.liveSettle(ls, x);
+                raise .Canceled;
+            }
+        }
+        c.outLen = 0;
+        c.outSent = 0;
+        c.off(.liveWriting);
+        if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
+            self.writeOff(slot);
+            c.off(.writeArmed);
+        }
+        self.dropDeadline(slot, c);
+        // A read event that came while a TLS write was pending was not
+        // taken: the loop takes it.
+        if c.has(.readPending) and !c.has(.readPaused) {
+            self.scheduleRedrive(slot);
+            self.wakeLoop();
+        }
+    }
+
+    // `n` bytes of the chunk of `ls` went out: the bytes of `outBuf`, then
+    // those of `ls.vec`, then its CRLF.
+    liveAdvance :: (ls: *LiveSink, c: *Conn, n: i64) {
+        k := n;
+        head := c.outLen - c.outSent;
+        take := if k < head then k else head;
+        c.outSent += take;
+        k -= take;
+        take = if k < ls.vec.len then k else ls.vec.len;
+        ls.vec = ls.vec[take .. ls.vec.len];
+        k -= take;
+        ls.vecCrlf -= k;
+    }
+
+    // Cancels the ring send that reads the bytes of the handler of `ls`, and
+    // waits until no ring send reads them. A close of the slot canceled the
+    // send already.
+    liveSettle :: (self: *WorkerServer, ls: *LiveSink, x: *ConnExt) {
+        if ls.ringSend and self.slotAt(ls.slot).gen == ls.gen { self.writeCancel(ls.slot); }
+        while ls.ringSend {
+            seen := @atomicLoad(u32, *x.fiberWord, .acquire);
+            if !ls.ringSend { break; }
+            context.io.futexWaitUncancelable(*x.fiberWord, seen);
+        }
+    }
+
+    // The unsent bytes of the chunk of `ls` in the slices of `x.vecIov`, at
+    // most `cap` bytes: the count of slices.
+    liveIov :: (ls: *LiveSink, c: *Conn, x: *ConnExt, cap: i64) -> i64 {
+        k : i64 = 0;
+        room := cap;
+        if c.outSent < c.outLen {
+            len := if c.outLen - c.outSent < room then c.outLen - c.outSent else room;
+            x.vecIov[k] = .{ base = *c.outBuf[c.outSent], len = len };
+            k += 1;
+            room -= len;
+        }
+        if ls.vec.len > 0 and room > 0 {
+            len := if ls.vec.len < room then ls.vec.len else room;
+            x.vecIov[k] = .{ base = ls.vec.ptr, len = len };
+            k += 1;
+            room -= len;
+        }
+        if ls.vecCrlf > 0 and room > 0 {
+            crlf := "\r\n";
+            x.vecIov[k] = .{ base = *crlf.ptr[2 - ls.vecCrlf], len = if ls.vecCrlf < room then ls.vecCrlf else room };
+            k += 1;
+        }
+        k
+    }
+
+    // One write of the unsent bytes of the chunk of `ls` to the socket.
+    liveWrite :: (self: *WorkerServer, ls: *LiveSink, slot: i64, c: *Conn) -> (i64, !) {
+        if ls.vec.len == 0 and ls.vecCrlf == 0 {
+            return try self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+        }
+        x := c.ext?!;
+        k := WorkerServer.liveIov(ls, c, x, i64.max);
+        if c.has(.tls) {
+            parts : [3]string = ---;
+            for i in 0..k { parts[i] = string{ ptr = x.vecIov[i].base, len = x.vecIov[i].len }; }
+            n, step := x.tls.writev(parts[0 .. k]);
+            return try self.tlsWrote(slot, c, n, step);
+        }
+        x.vecMsg = sysio.msgOf(*x.vecIov[0], k as i32);
+        nq, we := socket.writeMsgNb(c.fd, *x.vecMsg);
+        if we == .WouldBlock { raise socket.Error.WouldBlock; }
+        if we { raise socket.Error.Closed; }
+        return nq;
+    }
+
+    // A ring send of the unsent bytes of the chunk of `ls` on the direct
+    // descriptor of `slot`. False where the ring refused it.
+    liveSendRing :: (self: *WorkerServer, ls: *LiveSink, slot: i64, c: *Conn) -> bool {
+        ok := false;
+        inline if @host.os == .linux {
+            x := c.ext?!;
+            k := WorkerServer.liveIov(ls, c, x, evm.evented.RING_LEN_MAX);
+            x.vecMsg = sysio.msgOf(*x.vecIov[0], k as i32);
+            c.wop.waiter = self;
+            c.wop.done = slot as u32;
+            c.wop.handler = onLiveSent;
+            ok = evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false, true);
+            if ok {
+                c.on(.writeInFlight);
+                ls.ringSend = true;
+                x.liveSink = ls;
+            }
+        }
+        ok
+    }
+
+    // The completion of a ring send of `liveSendRing`.
+    // A send that gave -EAGAIN goes again once the socket takes bytes.
+    liveSent :: (self: *WorkerServer, slot: i64, res: i32) {
+        c: *Conn = self.slotAt(slot);
+        x := c.ext?!;
+        c.off(.writeInFlight);
+        c.off(.writeCanceling);
+        if ls := x.liveSink {
+            x.liveSink = null;
+            ls.ringSend = false;
+            if res > 0 { ls.ringRes = res as i64; }
+        }
+        io.wakeWord(*x.fiberWord);
+        if c.state == CONN_FREE or !c.has(.watching) {
+            self.settleDrain(slot);
+            return;
+        }
+        if res == -posix.EAGAIN {
+            self.sendLater(slot);
+            return;
+        }
+        if res <= 0 {
+            self.emit(EventKind.WRITE_FAULT, slot, 0);
+            self.connClose(slot);
+            self.redriveAll();
+            return;
+        }
+        countAdd(*self.stBytesOut, res as i64);
+        self.redriveAll();
+    }
+
+    // The readiness of a slot whose handler streams its response. A write
+    // event, or a read event that a TLS write waits for, wakes the handler.
+    // The end of the stream closes the connection. The bytes of the next
+    // request wait in the read buffer.
+    liveReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool, eof: bool) {
+        c: *Conn = self.slotAt(slot);
+        x := c.ext?!;
+        if eof {
+            self.connClose(slot);
+            return;
+        }
+        if writable {
+            c.off(.writeArmed);
+            if c.has(.tlsRdWantWrite) { self.liveRead(slot); }
+            io.wakeWord(*x.fiberWord);
+            return;
+        }
+        if !readable { return; }
+        if c.has(.tlsWrWantRead) {
+            io.wakeWord(*x.fiberWord);
+            return;
+        }
+        if c.has(.tls) and c.has(.liveWriting) { return; }
+        self.liveRead(slot);
+    }
+
+    // Reads the bytes that arrived for the slot of a streaming handler into
+    // the room of its read buffer. A full buffer pauses the reads. The
+    // receive of the ring puts its bytes in the buffer by itself, and stops
+    // where they do not fit: no read starts it again before the end of the
+    // stream.
+    liveRead :: (self: *WorkerServer, slot: i64) {
+        c: *Conn = self.slotAt(slot);
+        if c.has(.recvRing) { return; }
+        gen := c.gen;
+        while c.gen == gen {
+            if c.readBuf == null and !self.rentReadBuf(c) {
+                self.readOff(slot);
+                return;
+            }
+            if c.readLen >= c.readCap {
+                self.readOff(slot);
+                return;
+            }
+            n, re := self.connRead(slot, *c.readBuf[c.readLen], c.readCap - c.readLen);
+            if re == .WouldBlock { return; }
+            if re {
+                self.connClose(slot);
+                return;
+            }
+            countAdd(*self.stBytesIn, n);
+            c.readLen += n as u32;
+        }
+    }
+
+    // The handler of `ls` returned: the body that it set after its writes
+    // goes out, then the last chunk with the trailers of `resp`. The
+    // deadline of the request bounds the writes of the handler alone.
+    liveEnd :: (self: *WorkerServer, ls: *LiveSink, resp: *Response) {
+        ls.sink.deadlineNs = null;
+        tail := resp.body;
+        if tail.len > 0 {
+            resp.body = "";
+            self.liveSend(ls, resp, tail) catch {};
+        }
+        if ls.fault or ls.noBody or ls.raw { return; }
+        c: *Conn = self.slotAt(ls.slot);
+        if c.gen != ls.gen { return; }
+        if !self.ensureWbuf(c, 5 + resp.trailers.len, 0) {
+            ls.fault = true;
+            return;
+        }
+        c.wbuf[0] = '0';
+        c.wbuf[1] = '\r';
+        c.wbuf[2] = '\n';
+        w : i64 = 3;
+        if resp.trailers.len > 0 {
+            @memcpy(*c.wbuf[w], resp.trailers.ptr, resp.trailers.len);
+            w += resp.trailers.len;
+        }
+        c.wbuf[w] = '\r';
+        c.wbuf[w + 1] = '\n';
+        c.outBuf = c.wbuf;
+        c.off(.outOwned);
+        c.outSent = 0;
+        c.outLen = w + 2;
+        self.liveDrain(ls) catch {};
+    }
+
+    // Pulls the producer of `resp` (`Response.stream`) on the fiber of the
+    // handler, and sends each piece as a chunk. A HEAD request, a 204 and a
+    // 304 get the head alone.
+    livePump :: (self: *WorkerServer, ls: *LiveSink, resp: *Response, encoding: Encoding) {
+        resp.body = "";
+        resp.smallLen = 0;
+        if ls.isHead or resp.status == 204 or resp.status == 304 {
+            self.liveSend(ls, resp, "") catch {};
+            return;
+        }
+        oa := self.srv.ownAlloc;
+        encoded : *EncodedProducer = null;
+        if encoding != .identity {
+            encoded = createEncodedProducer(encoding, resp.compression?!.level, resp.producer, resp.producerCtx, oa);
+            if encoded == null {
+                h1 := resp.h1;
+                resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false, h1 = h1 };
+                return;
+            }
+        }
+        piece := mem.alloc(context.allocator, u8, STREAM_PIECE);
+        ok := piece.ptr != null;
+        if !ok { ls.fault = true; }
+        if ok { self.liveSend(ls, resp, "") catch { ok = false; }; }
+        off : i64 = 0;
+        while ok {
+            // Each pull is a turn of the worker: a producer that does not
+            // park, or an encoder that takes pieces and gives no bytes,
+            // leaves the other connections their turns.
+            io.yield();
+            if self.slotAt(ls.slot).gen != ls.gen { break; }
+            produced : i64 = 0;
+            if encoded != null {
+                failed := false;
+                step := encoded.next(piece) catch {
+                    failed = true;
+                    EncodedProduceStep{}
+                };
+                if failed {
+                    ls.fault = true;
+                    break;
+                }
+                if step.status == .pending and step.produced == 0 { continue; }
+                if step.status != .done { produced = step.produced; }
+            } else {
+                p := resp.producer;
+                produced = p(resp.producerCtx, off, piece.ptr, STREAM_PIECE);
+                if produced < 0 or produced > STREAM_PIECE {
+                    ls.fault = true;
+                    break;
+                }
+            }
+            if produced == 0 { break; }
+            off += produced;
+            self.liveSend(ls, resp, piece[0 .. produced]) catch { ok = false; };
+        }
+        if encoded != null { destroyEncodedProducer(encoded, oa); }
     }
 
     // ── read → parse → dispatch ──────────────────────────────────────
@@ -5544,13 +6055,28 @@ WorkerServer :: struct {
         w.inlineDetachCtx = *ir;
         w.activeReqArena = *ra.arena;
         h := self.srv.handler;
-        resp : Response = .{};
+        ls : LiveSink = .{ srv = self, slot = slot, gen = gen, keep = keep, isHead = isHead, version = req.version };
+        ls.sink = H1Sink{ send = liveSinkSend, check = liveSinkCheck, ctx = *ls };
+        req.h1 = *ls.sink;
+        resp : Response = .{ h1 = *ls.sink };
         hold : ?ResponseHold = null;
         live := false;
         early := false;
         refused : ?Upgrade = null;
         push .{ allocator = *ra.arena } {
             h(req, *resp);
+            // A producer (`Response.stream`) is pulled here, on the fiber of
+            // the handler: a pull that parks detaches it like the handler.
+            if !resp.headSent and resp.streamed and resp.producer != null and !ls.fault and !ls.refused and !ir.readFault and conn.gen == gen {
+                encoding := prepareContentEncoding(req, *resp, *self.coders, context.allocator);
+                if resp.streamed and resp.producer != null { self.livePump(*ls, *resp, encoding); }
+            }
+            if resp.headSent {
+                self.liveEnd(*ls, *resp);
+                // A switch after the head is refused.
+                refused = resp.upgrade;
+                resp.upgrade = null;
+            }
             hold = resp.hold;
             resp.hold = null;
             if !ir.detached {
@@ -5558,9 +6084,9 @@ WorkerServer :: struct {
                 w.inlineDetachCtx = null;
                 w.activeReqArena = null;
             }
-            live = !ir.readFault and conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
+            live = !ir.readFault and !ls.fault and conn.gen == gen and (!ir.detached or conn.state == CONN_HANDLING or conn.state == CONN_BODY);
             kp := keep;
-            if live and conn.state == CONN_BODY {
+            if live and (conn.state == CONN_BODY or ls.early) {
                 early = true;
                 kp = false;
                 self.readOff(slot);
@@ -5579,7 +6105,20 @@ WorkerServer :: struct {
                     resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
                 }
             }
-            if live {
+            if live and resp.headSent {
+                // The response went out whole while the handler ran.
+                conn.off(.liveStream);
+                conn.off(.bodyCut);
+                conn.put(.closeAfter, !kp or !ls.keep or refused != null);
+                if !ir.detached { conn.state = CONN_READING; }
+            } else if live {
+                if ls.refused {
+                    if up := resp.upgrade {
+                        refused = up;
+                        kp = false;
+                    }
+                    resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                }
                 if resp.upgrade != null {
                     self.stageSwitch(slot, *resp);
                 } else {
@@ -5643,6 +6182,9 @@ WorkerServer :: struct {
         if !live {
             if ir.readFault and conn.gen == gen {
                 self.emit(EventKind.READ_FAULT, slot, 0);
+                self.connClose(slot);
+            } else if ls.fault and conn.gen == gen {
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
             } else if detached {
                 self.settleDrain(slot);
@@ -5763,10 +6305,6 @@ WorkerServer :: struct {
     // Build the response bytes into the slot's out buffer. Does NOT
     // start sending — tryServeOne compacts the read buffer between
     // serialization and the first write (see the ordering note there).
-    // Set up a chunked stream on the slot. outBuf becomes ONE bounded
-    // scratch (≥ STREAM_BUF_CAP) that first carries the response head, then
-    // is refilled one chunk-framed piece at a time by writeMore pulling the
-    // producer. Memory stays bounded regardless of total body size.
     // Gives the slot a write buffer of at least `need` bytes, rounded up to
     // a multiple of 4096, that holds the first `keep` bytes of the one
     // before it. A buffer of `WBUF_POOL_SIZE` bytes comes from the pool of
@@ -5812,7 +6350,6 @@ WorkerServer :: struct {
         if base == 0 { conn.outSent = 0; }
         conn.off(.outOwned);
         conn.on(.closeAfter);
-        conn.off(.streaming);
     }
 
     // Writes the responses that wait in `wbuf` while the handler of the
@@ -5861,86 +6398,16 @@ WorkerServer :: struct {
         c.outSent = 0;
     }
 
-    startStream :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, encoding: Encoding) -> bool {
-        c: *Conn = self.slotAt(slot);
-        x := self.ensureExt(c) ?? { return false; };
-        encoded : *EncodedProducer = null;
-        if encoding != .identity {
-            encoded = createEncodedProducer(encoding,
-                resp.compression?!.level, resp.producer, resp.producerCtx,
-                self.srv.ownAlloc);
-            if encoded == null { return false; }
-        }
-        // The scratch must hold the head's first staging AND every later
-        // chunk-framed piece (≤ STREAM_BUF_CAP). Size it to the larger so a
-        // pathologically large header block still fits its one-time staging.
-        // the head is written straight into the scratch (one pass, no
-        // intermediate allocation). The scratch stays a per-stream owned
-        // allocation — freed at stream end — NOT the persistent wbuf, whose
-        // cap would otherwise be held hostage by streamRefill's layout.
-        date := self.dateNow();
-        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
-        // The responses that wait in `wbuf` go before the head.
-        waiting := if c.has(.outOwned) then 0 else c.outLen - c.outSent;
-        cap := STREAM_BUF_CAP;
-        if waiting + hl > cap { cap = waiting + hl; }
-        raw := self.srv.ownAlloc.allocBytes(cap, 1);
-        if raw == null {
-            if encoded != null { destroyEncodedProducer(encoded, self.srv.ownAlloc); }
-            return false;
-        }
-        sb : [*]u8 = raw as [*]u8;
-        for i in 0..waiting { sb[i] = c.wbuf[c.outSent + i]; }
-        w := respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *sb[waiting]);
-        c.outBuf = sb;
-        c.outLen = waiting + w;
-        c.outSent = 0;
-        c.on(.outOwned);
-        c.put(.closeAfter, !keep);
-        c.on(.streaming);
-        x.producer = resp.producer;
-        x.producerCtx = resp.producerCtx;
-        x.encodedProducer = encoded;
-        x.streamOff = 0;
-        c.off(.streamDone);
-        true
-    }
-
-    // `headOnly` = the request was HEAD — suppress body bytes (and
-    // never drive a stream producer) while keeping the GET-equivalent
-    // headers. A 204/304 status suppresses the body independently of the
-    // method and wins over a contradictory stream() call.
+    // `headOnly` = the request was HEAD — suppress body bytes while
+    // keeping the GET-equivalent headers. A 204/304 status suppresses the
+    // body independently of the method.
     // the inline paths serialize into the slot's persistent wbuf
     // (outOwned = false) — zero per-response allocations on the fast path.
     // A body that goes from its own memory takes `hold` along (`stageVec`).
     serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding, hold: *?ResponseHold) {
         conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
-        if resp.streamed and resp.producer != null and !headOnly and !noBody {
-            if self.startStream(slot, resp, keep, encoding) { return; }
-            // Encoder initialization failed before any bytes were staged.
-            // Replace the response atomically with an identity 500.
-            resp.* = Response{ status = 500, body = reasonFor(500), allowCompression = false };
-        }
         date := self.dateNow();
-        if resp.streamed and resp.producer != null and headOnly and !noBody {
-            // HEAD of a streamed response: the chunked head ALONE is the
-            // whole response — the producer is never pulled, no chunk and
-            // no terminator is emitted (conn.has(.streaming) stays false).
-            hl := respHeadCap(resp, date, self.srv.cfg.serverName);
-            base := conn.waitingOut();
-            if !self.ensureWbuf(conn, base + hl, base) {
-                WorkerServer.noWbuf(conn, base);
-                return;
-            }
-            conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, true, *conn.wbuf[base]);
-            conn.outBuf = conn.wbuf;
-            if base == 0 { conn.outSent = 0; }
-            conn.off(.outOwned);
-            conn.put(.closeAfter, !keep);
-            conn.off(.streaming);
-            return;
-        }
         hl := respHeadCap(resp, date, self.srv.cfg.serverName);
         body := resp.content();
         bodyLen : i64 = if headOnly or noBody then 0 else body.len;
@@ -5962,7 +6429,6 @@ WorkerServer :: struct {
         if base == 0 { conn.outSent = 0; }
         conn.off(.outOwned);
         conn.put(.closeAfter, !keep);
-        conn.off(.streaming);
     }
 
     // Until the send of the `vecOut` body of `conn` ends, the body and the
@@ -6004,7 +6470,6 @@ WorkerServer :: struct {
         if base == 0 { conn.outSent = 0; }
         conn.off(.outOwned);
         conn.put(.closeAfter, !keep);
-        conn.off(.streaming);
         x.vecBody = resp.body;
         x.vecPin = pin;
         x.vecHold = hold.*;
@@ -6071,80 +6536,6 @@ WorkerServer :: struct {
         if base == 0 { c.outSent = 0; }
         c.off(.outOwned);
         c.off(.closeAfter);
-        c.off(.streaming);
-    }
-
-    // Refill the streaming scratch (outBuf) with the next chunk —
-    // up to STREAM_PIECE body bytes, framed as `<hexlen>\r\n<data>\r\n`,
-    // pulled from the producer (or its encoder). A pending encoder returns
-    // 0 with NOTHING staged (the caller pauses the drain until the next
-    // turn of the loop). End of body stages the terminating `0\r\n\r\n` and marks streamDone.
-    // Returns true iff something was staged. Memory is bounded: outBuf is
-    // one STREAM_BUF_CAP scratch reused every refill.
-    streamRefill :: (self: *WorkerServer, slot: i64) -> i64 {
-        c: *Conn = self.slotAt(slot);
-        if c.has(.streamDone) { return 0; }
-        // Stage the chunk header room at the front, data after it, then the
-        // trailing CRLF — but the header length is variable (hex digits), so
-        // produce data into a known offset and assemble. Layout in outBuf:
-        //   [hexlen]\r\n[data...]\r\n
-        // Reserve up to 16 hex digits; we know the count after producing.
-        // Produce into a temp region past the max header to avoid a second
-        // copy: data goes at offset 18 (16 hex + CRLF), then we shift the
-        // header to butt against it. Simpler: produce data at a fixed data
-        // offset, write the exact header before it (right-aligned), and set
-        // outBuf/outLen to the contiguous framed span.
-        DATA_OFF :: 18;   // 16 hex digits + "\r\n"
-        x := c.ext?!;
-        produced : i64 = 0;
-        if x.encodedProducer != null {
-            failed := false;
-            step := x.encodedProducer.next(string{ ptr = *c.outBuf[DATA_OFF], len = STREAM_PIECE }) catch {
-                failed = true;
-                EncodedProduceStep{}
-            };
-            if failed { return -1; }
-            if step.status == .pending {
-                // Re-enter on the next loop turn, not recursively in this
-                // writable drain. This bounds cooperative work per turn.
-                self.wakeLoop();
-                return 0;
-            }
-            if step.status == .data { produced = step.produced; }
-        } else {
-            produced = x.producer(x.producerCtx, x.streamOff, *c.outBuf[DATA_OFF], STREAM_PIECE);
-            if produced < 0 or produced > STREAM_PIECE { return -1; }
-        }
-        if produced == 0 {
-            // terminating zero chunk: "0\r\n\r\n"
-            c.outBuf[0] = '0';
-            c.outBuf[1] = '\r'; c.outBuf[2] = '\n';
-            c.outBuf[3] = '\r'; c.outBuf[4] = '\n';
-            c.outLen = 5;
-            c.outSent = 0;
-            c.on(.streamDone);
-            return 1;
-        }
-        x.streamOff += produced;
-        // header: hex(produced) + CRLF, right-aligned so it butts against
-        // DATA_OFF. hdig is in [1..16].
-        hbuf : [16]u8 = ---;
-        hdig := hexLenInto(produced, *hbuf[0]);
-        hstart := DATA_OFF - 2 - hdig;   // header begins here
-        m : i64 = 0;
-        while m < hdig { c.outBuf[hstart + m] = hbuf[m]; m += 1; }
-        c.outBuf[hstart + hdig] = '\r';
-        c.outBuf[hstart + hdig + 1] = '\n';
-        // trailing CRLF after the data
-        c.outBuf[DATA_OFF + produced] = '\r';
-        c.outBuf[DATA_OFF + produced + 1] = '\n';
-        // the framed span starts at hstart and runs to data end + CRLF; we
-        // drain it relative to outBuf, so shift outBuf's logical base by
-        // tracking outSent from hstart. Use outSent as an absolute index
-        // into outBuf and outLen as the absolute end.
-        c.outSent = hstart;
-        c.outLen = DATA_OFF + produced + 2;
-        return 1;
     }
 
     // Sends the staged response of `slot`. Where `inServe`, the caller is
@@ -6161,100 +6552,57 @@ WorkerServer :: struct {
             self.setDeadline(slot, c, self.requestMs);
             return;
         }
-        while true {
-            // A write watch in flight holds `wop`: the write goes
-            // through it. A direct descriptor takes only ring sends: the
-            // completion of the send in flight goes on. That send can be
-            // the interim 100 Continue, which leaves the state as it is:
-            // the staged response holds the slot in CONN_WRITING.
-            if c.has(.direct) and (c.outSent < c.outLen or c.has(.vecOut)) {
-                if c.has(.writeInFlight) { c.state = CONN_WRITING; }
-                else { self.sendRing(slot, c); }
-                return;
-            }
-            if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
-                self.sendRing(slot, c);
-                return;
-            }
-            if c.has(.vecOut) {
-                if !self.writeVec(slot, c) { return; }
-                break;
-            }
-            while c.outSent < c.outLen {
-                nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
-                if we == .WouldBlock {
-                    // a TLS write that wants READABILITY must not arm
-                    // the write watch (connWrite already dropped it) — the
-                    // read watch delivers the retry.
-                    if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
-                        awe := false;
-                        self.writeOn(slot) catch { awe = true; };
-                        if awe {                             // arming the write watch failed
-                            self.emit(EventKind.WRITE_FAULT, slot, 0);
-                            self.connClose(slot);
-                            return;
-                        }
-                        c.on(.writeArmed);
+        // A write watch in flight holds `wop`: the write goes
+        // through it. A direct descriptor takes only ring sends: the
+        // completion of the send in flight goes on. That send can be
+        // the interim 100 Continue, which leaves the state as it is:
+        // the staged response holds the slot in CONN_WRITING.
+        if c.has(.direct) and (c.outSent < c.outLen or c.has(.vecOut)) {
+            if c.has(.writeInFlight) { c.state = CONN_WRITING; }
+            else { self.sendRing(slot, c); }
+            return;
+        }
+        if c.has(.recvRing) and (c.outSent < c.outLen or c.has(.vecOut)) and !c.has(.outOwned) and !c.has(.writeInFlight) and !(inServe and c.readLen > 0) {
+            self.sendRing(slot, c);
+            return;
+        }
+        if c.has(.vecOut) {
+            if !self.writeVec(slot, c) { return; }
+        }
+        while c.outSent < c.outLen {
+            nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+            if we == .WouldBlock {
+                // a TLS write that wants READABILITY must not arm
+                // the write watch (connWrite already dropped it) — the
+                // read watch delivers the retry.
+                if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
+                    awe := false;
+                    self.writeOn(slot) catch { awe = true; };
+                    if awe {                             // arming the write watch failed
+                        self.emit(EventKind.WRITE_FAULT, slot, 0);
+                        self.connClose(slot);
+                        return;
                     }
-                    c.state = CONN_WRITING;
-                    return;
-                }
-                if we {                                       // write faulted
-                    self.emit(EventKind.WRITE_FAULT, slot, 0);
-                    self.connClose(slot);
-                    return;
-                }
-                countAdd(*self.stBytesOut, nq);
-                c.outSent += nq;
-            }
-            // current buffer fully sent. If streaming and not yet terminated,
-            // refill with the next chunk and keep draining (bounded memory).
-            if c.has(.streaming) and !c.has(.streamDone) {
-                refilled := self.streamRefill(slot);
-                if refilled > 0 { continue; }
-                if refilled < 0 {
-                    self.emit(EventKind.WRITE_FAULT, slot, 0);
-                    self.connClose(slot);
-                    return;
-                }
-                // the encoder is pending — pause the drain until the next
-                // turn of the loop. Drop the write watch: a writable with
-                // nothing staged would spin the loop. (unless a blocked TLS
-                // READ owns the cross-armed watch — its retry needs it.)
-                if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
-                    self.writeOff(slot);
-                    c.off(.writeArmed);
+                    c.on(.writeArmed);
                 }
                 c.state = CONN_WRITING;
-                if !c.has(.streamWaiting) {
-                    c.on(.streamWaiting);
-                    self.streamWaitingN += 1;
-                }
                 return;
             }
-            break;
-        }
-        // fully sent (and, if streamed, the zero chunk is out)
-        c.off(.outDrain);
-        if c.has(.streaming) {
-            x := c.ext?!;
-            x.producer = null;
-            x.streamOff = 0;
-            if x.encodedProducer != null {
-                destroyEncodedProducer(x.encodedProducer, self.srv.ownAlloc);
-                x.encodedProducer = null;
+            if we {                                       // write faulted
+                self.emit(EventKind.WRITE_FAULT, slot, 0);
+                self.connClose(slot);
+                return;
             }
+            countAdd(*self.stBytesOut, nq);
+            c.outSent += nq;
         }
-        c.off(.streaming);
-        c.off(.streamDone);
+        // fully sent
+        c.off(.outDrain);
         // keep the watch when a blocked TLS read cross-armed it.
         if c.has(.writeArmed) and !c.has(.tlsRdWantWrite) {
             self.writeOff(slot);
             c.off(.writeArmed);
         }
-        // free only per-response buffers (stream scratch); the
-        // persistent wbuf is reused by the next response.
-        if c.has(.outOwned) { self.srv.ownAlloc.deallocBytes(c.outBuf); }
         c.outBuf = null;
         c.on(.outOwned);
         c.outLen = 0;
@@ -6524,6 +6872,8 @@ private BodyFault :: enum {
     Framing;
     Read;
     Timeout;
+    // The handler sent its head before the end of the body.
+    Cut;
 }
 
 private taskCount :: (p: *i64, d: i64) {
@@ -6563,6 +6913,9 @@ private TaskConn :: struct {
     trailerLines: i64 = 0;
     date: [time.IMF_DATE_LEN]u8 = ---;
     dateSecs: i64 = 0;
+    // The deadline of the request (`req.setDeadline`) while a streaming
+    // handler writes: it bounds the writes with `timeoutRequestMs`.
+    writeUntil: ?i64 = null;
 
     // Reads bytes of the connection into `dst` before `deadlineNs`.
     readSome :: (self: *TaskConn, dst: [*]u8, cap: i64, deadlineNs: ?i64) -> (i64, !TaskErr) {
@@ -6603,7 +6956,7 @@ private TaskConn :: struct {
         b := body;
         while h.len + b.len > 0 {
             parts : [1][]u8 = .[ b ];
-            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.untilNs(deadlineAfter(srv.cfg.timeoutRequestMs))) catch { raise .Closed; };
+            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.untilNs(self.writeEnd())) catch { raise .Closed; };
             if n <= 0 { raise .Closed; }
             taskCount(*srv.shard.stBytesOut, n);
             if n < h.len {
@@ -6627,7 +6980,7 @@ private TaskConn :: struct {
             }
             if step == TlsStep.Done or step == TlsStep.WantRead or step == TlsStep.WantWrite {
                 want : FdWant = if step == TlsStep.WantRead then .read else .write;
-                ready := socket.awaitReady(self.fd, want, deadlineAfter(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
+                ready := socket.awaitReady(self.fd, want, self.writeEnd()) catch { raise .Closed; };
                 if !ready { raise .Closed; }
                 continue;
             }
@@ -6735,6 +7088,93 @@ private TaskConn :: struct {
         return true;
     }
 
+    // Sends the head of `resp` with its body and `bytes` as the first chunk
+    // where the head did not go yet, else `bytes` as the next chunk (see
+    // `H1Sink`).
+    liveSend :: (self: *TaskConn, ts: *TaskSink, resp: *Response, bytes: []u8) -> !BodyErr {
+        if ts.fault or ts.refused { raise .Closed; }
+        if d := ts.sink.deadlineNs {
+            if time.monoNs() >= d { raise .Deadline; }
+        }
+        self.writeUntil = ts.sink.deadlineNs;
+        defer { self.writeUntil = null; }
+        lead := "";
+        failed := false;
+        if !resp.headSent {
+            if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
+                ts.refused = true;
+                raise .Closed;
+            }
+            if ts.streamed and !self.bodyDone {
+                ts.keep = false;
+                if self.bodyFault == null { self.bodyFault = .Cut; }
+            }
+            ts.raw = asciiIeq(ts.version, "http/1.0");
+            if ts.raw or self.srv.stopping.load(.acquire) { ts.keep = false; }
+            noStatus := resp.status == 204 or resp.status == 304;
+            ts.noBody = ts.isHead or noStatus;
+            date := self.dateNow();
+            if !self.wbufFor(respHeadCap(resp, date, self.srv.cfg.serverName)) {
+                ts.fault = true;
+                raise .Closed;
+            }
+            w := respHeadWrite(resp, ts.keep, date, self.srv.cfg.serverName, noStatus or ts.raw, !noStatus and !ts.raw, self.wbuf);
+            resp.headSent = true;
+            lead = resp.content();
+            resp.body = "";
+            resp.smallLen = 0;
+            _ = self.srv.taskStreams.fetchAdd(1, .seqCst);
+            io.wakeWord(*self.srv.shard.loopWord);
+            self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch { failed = true; };
+        }
+        n := lead.len + bytes.len;
+        if !failed and !ts.noBody and n > 0 {
+            if ts.raw {
+                self.writeAll(lead, bytes) catch { failed = true; };
+            } else {
+                hb : [20]u8 = ---;
+                k := hexLenInto(n, *hb[0]);
+                hb[k] = '\r';
+                hb[k + 1] = '\n';
+                self.writeAll(hb[0 .. k + 2], lead) catch { failed = true; };
+                if !failed { self.writeAll(bytes, "\r\n") catch { failed = true; }; }
+            }
+        }
+        if failed {
+            ts.fault = true;
+            if d := ts.sink.deadlineNs {
+                if time.monoNs() >= d { raise .Deadline; }
+            }
+            raise .Closed;
+        }
+    }
+
+    // The end of a write of the connection: `timeoutRequestMs` from now, and
+    // at most `writeUntil`.
+    writeEnd :: (self: *TaskConn) -> ?i64 {
+        at := deadlineAfter(self.srv.cfg.timeoutRequestMs);
+        d := self.writeUntil ?? { return at; };
+        t := at ?? { return d; };
+        return if d < t then d else t;
+    }
+
+    // The handler of `ts` returned: the body that it set after its writes
+    // goes out, then the last chunk with the trailers of `resp`. The
+    // deadline of the request bounds the writes of the handler alone. A
+    // stop cancels the streams: the connection closes with no last chunk.
+    liveEnd :: (self: *TaskConn, ts: *TaskSink, resp: *Response) {
+        if self.srv.stopping.load(.acquire) { ts.fault = true; }
+        ts.sink.deadlineNs = null;
+        tail := resp.body;
+        if tail.len > 0 {
+            resp.body = "";
+            self.liveSend(ts, resp, tail) catch {};
+        }
+        if ts.fault or ts.noBody or ts.raw { return; }
+        self.writeAll("0\r\n", resp.trailers) catch { ts.fault = true; };
+        if !ts.fault { self.writeAll("\r\n", "") catch { ts.fault = true; }; }
+    }
+
     wbufFor :: (self: *TaskConn, need: i64) -> bool {
         if need <= self.wcap { return true; }
         a := self.srv.ownAlloc;
@@ -6783,7 +7223,12 @@ private TaskConn :: struct {
                     EncodedProduceStep{}
                 };
                 if failed { ok = false; break; }
-                if step.status == .pending and step.produced == 0 { continue; }
+                // The encoder took a piece and gave no bytes: the other
+                // tasks of the worker get a turn.
+                if step.status == .pending and step.produced == 0 {
+                    io.yield();
+                    continue;
+                }
                 if step.status != .done { produced = step.produced; }
             } else {
                 p := resp.producer;
@@ -7133,7 +7578,10 @@ private TaskConn :: struct {
             req.bodyReadCtx = @reinterpret(usize, self);
         }
 
-        resp : Response = .{};
+        ts : TaskSink = .{ tc = self, keep = keep, isHead = isHead, version = req.version, streamed = streamed };
+        ts.sink = H1Sink{ send = taskSinkSend, check = taskSinkCheck, ctx = *ts };
+        req.h1 = *ts.sink;
+        resp : Response = .{ h1 = *ts.sink };
         // The upgrade below writes the head after the block.
         hold : ?ResponseHold = null;
         defer releaseHold(hold);
@@ -7142,11 +7590,21 @@ private TaskConn :: struct {
         readFault : ?BodyFault = null;
         push .{ allocator = arena } {
             h(*req, *resp);
+            if resp.headSent {
+                self.liveEnd(*ts, *resp);
+                _ = srv.taskStreams.fetchSub(1, .seqCst);
+                // A switch after the head is refused.
+                if up := resp.upgrade {
+                    dropUpgrade(up, srv.ownAlloc);
+                    resp.upgrade = null;
+                    ts.keep = false;
+                }
+            }
             hold = resp.hold;
             resp.hold = null;
             if streamed {
                 if f := self.bodyFault {
-                    if f != .Framing { readFault = f; }
+                    if f != .Framing and f != .Cut { readFault = f; }
                 }
             }
             if readFault == null {
@@ -7160,9 +7618,18 @@ private TaskConn :: struct {
                 }
                 // A stop that began during the handler ends the connection.
                 if srv.stopping.load(.acquire) { keep = false; }
-                if resp.upgrade == null {
-                    encoding := prepareContentEncoding(*req, *resp, null, context.allocator);
-                    sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
+                if resp.headSent {
+                    sent = !ts.fault;
+                    keep = keep and ts.keep;
+                } else {
+                    if ts.refused {
+                        if up := resp.upgrade { dropUpgrade(up, srv.ownAlloc); }
+                        resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+                    }
+                    if resp.upgrade == null {
+                        encoding := prepareContentEncoding(*req, *resp, null, context.allocator);
+                        sent = self.writeResponse(*resp, keep, isHead, encoding) catch false;
+                    }
                 }
             }
         }
@@ -7286,6 +7753,35 @@ private TaskConn :: struct {
         self.buf = null;
         self.wbuf = null;
     }
+}
+
+// The HTTP/1.1 stream of the response of a handler on a connection task:
+// the `Response.h1` of the handler.
+private TaskSink :: struct {
+    sink: H1Sink = ---;
+    tc: *TaskConn;
+    keep: bool;
+    isHead: bool;
+    version: string;
+    // The request is HTTP/1.0 (the head reads `version`): the body goes as
+    // it is, and the connection closes at its end.
+    raw: bool = false;
+    // The request body is read while the handler runs.
+    streamed: bool;
+    noBody: bool = false;
+    fault: bool = false;
+    // The head carried a framing field: the response is a 500.
+    refused: bool = false;
+}
+
+private taskSinkSend :: (ctx: *void, resp: *Response, bytes: []u8) -> !BodyErr {
+    ts : *TaskSink = ctx;
+    try ts.tc.liveSend(ts, resp, bytes);
+}
+
+private taskSinkCheck :: (ctx: *void) -> !BodyErr {
+    ts : *TaskSink = ctx;
+    if ts.fault { raise .Closed; }
 }
 
 private taskBodyRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {

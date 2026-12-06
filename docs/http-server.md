@@ -69,7 +69,9 @@ races or use-after-free; get it right and the server is simple to reason about.
   `context.io`) goes on as a fiber of its own, and the worker serves the
   other connections meanwhile. Past `handlerTimeoutMs` such a handler's
   connection gets a 504 (an HTTP/2 stream gets a 504, or RST_STREAM CANCEL
-  after its head), and its parked wait returns `Canceled`. A handler
+  after its head), and its parked wait returns `Canceled`. An HTTP/1.1
+  handler that sent its head with `resp.flush()` has no handler deadline
+  (see [Streaming](#streaming)). A handler
   that computes without parking stalls its worker: there is no preemption.
   Each other worker of the core serves a shard of its own. With `reusePort`
   on TCP, each shard has its own listener of the port. Else the worker of
@@ -262,14 +264,61 @@ the response.
 
 ## Streaming
 
+- **Handler streaming** (`resp.flush()`): the handler sends its response in
+  parts while it runs, for Server-Sent Events or a large file:
+
+  ```sx
+  resp.setContentType("text/event-stream");
+  resp.flush() catch { return; };              // the head goes out
+  while true {
+      ev.waitTimeout(io.ms(15000)) catch { return; };   // parks the fiber
+      resp.write("data: tick\n\n") catch { return; };  // one chunk
+  }
+  ```
+
+  Over HTTP/1.1 the first `flush` sends the head with
+  `Transfer-Encoding: chunked`, and the body until then (`resp.body`, or the
+  bytes that `write` gave) as the first chunk. A later `flush` sends the
+  `resp.body` that the handler set since then, and with no body it sends
+  nothing and raises as `req.check` does. Each later `write` sends its
+  bytes as one chunk and parks the fiber while the socket does not take
+  them. When the handler returns, the server sends the `resp.body` that the
+  handler set after its writes, then the last chunk and the trailers of
+  `resp.addTrailer`, and the connection serves its next request.
+  `req.setDeadline` bounds the writes of the handler, not this end. A HEAD
+  request, a 204 and a 304 get the head alone. To an HTTP/1.0 request the
+  body goes without chunks, and the connection closes after it. A flushed
+  response is not compressed. A handler that does not call `flush` gets the
+  buffered response with `Content-Length`. Over HTTP/2, `flush` gives the head and
+  `resp.body` to the connection, which sends the head with no
+  `content-length` unless the handler returned first.
+
+  On a worker loop the read watch of the connection stays on while the
+  handler streams. The end of the stream from the client, a write that
+  makes no progress for `timeoutRequestMs`, and `Server.stop()` close the
+  connection and cancel the fiber of the handler: its parked `context.io`
+  call returns `Canceled`, and its next `write` raises `BodyErr.Closed`.
+  Its `defer`s run before its slot is free. `handlerTimeoutMs` applies
+  until the head goes out: a handler that parks past it before its
+  `flush` gets the 504. After the head, the stream is bounded by the
+  client, by write stalls, by `req.setDeadline` checks of the handler and
+  by `Server.stop()`. On a task of each connection, `Server.stop()` waits
+  for the other requests in flight and then cancels the task of a
+  streaming handler, whose connection closes with no last chunk, and the
+  first `write` after the client closed raises `BodyErr.Closed`.
 - **Response streaming** (`resp.stream(producer, ctx)`): emit a large body via
   `Transfer-Encoding: chunked` without buffering it whole. The producer is a
   resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
   pulls one bounded piece at a time, backpressure-aware. See
   `library/modules/std/http/server_streaming.test.sx`.
-  The producer runs after the handler returned — `ctx` must be caller-owned
-  memory that outlives the response (never `req.*` views or arena
-  allocations).
+  The server pulls the producer after the handler returns, on the fiber or
+  the task of the handler, while the request arena lives: `ctx` may point
+  at `req.*` views and arena allocations. A producer that parks in
+  `context.io` (a file read on io_uring, an event wait) parks that fiber
+  alone, and a close of the connection cancels it as it cancels a
+  streaming handler. On a worker loop each pull is a turn of the worker,
+  so a producer that does not park leaves the other connections their
+  turns.
 - **Request bodies (accumulated, the default)**: a `Content-Length` or
   `Transfer-Encoding: chunked` body is decoded into `Request.body`, bounded by
   `Config.maxBody` with early **413** rejection. See
@@ -292,7 +341,8 @@ the response.
     draining; the server then closes the connection after the response.
   - An **early response** (before `readBody` returned 0) always closes the
     connection — the unfinished inbound stream can never pipeline — and the
-    response carries `Connection: close`.
+    response carries `Connection: close`. A `resp.flush()` before the end of
+    the body ends the body: a later `readBody` gives -1.
   - `readBody` returning **-1** means the connection died (peer reset, bad
     chunk framing, eviction): respond-and-return; the response is discarded
     if the socket is already gone.
@@ -553,9 +603,10 @@ handler :: (req: *http.Request, resp: *http.Response) {
   the head went out, the head carries the `content-length` of all the bytes,
   and the last DATA frame ends the stream. To a HEAD request, `resp.write`
   sends the head and no bytes.
-  Over HTTP/1.x, `resp.write` adds the bytes to the body, and the server
-  sends no trailers. A body of up to 64 bytes stays in the Response, with
-  no allocation: `resp.content()` reads it. `resp.writeInt(n)` writes the
+  Over HTTP/1.x before a `resp.flush()`, `resp.write` adds the bytes to the
+  body, and the server sends no trailers (see [Streaming](#streaming)). A
+  body of up to 64 bytes stays in the Response, with no allocation:
+  `resp.content()` reads it. `resp.writeInt(n)` writes the
   decimal of `n`.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
   sets it and wakes the fiber. The next `req.read` or `resp.write` raises
@@ -987,7 +1038,7 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `maxHeaders`, `maxHeaderLine` | header-count / line-size caps (→ 431) |
 | `timeoutRequestMs`, `timeoutKeepaliveMs` | slow-client eviction |
 | `requestCount` | requests per connection, then close |
-| `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop) |
+| `handlerTimeoutMs` | per-request deadline (hard for a handler that parked on a worker loop, until a `resp.flush()` sent its head) |
 | `shutdownTimeoutMs` | graceful-drain bound |
 | `onEvent`, `onEventCtx` | observability hook |
 | `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts |

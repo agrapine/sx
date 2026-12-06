@@ -750,3 +750,250 @@ behindParked :: scope {
         }
     }
 }
+
+handlerFlush :: scope {
+    Seen :: struct {
+        deadline: bool = false;
+        flushDeadline: bool = false;
+        earlyRead: i64 = 0;
+        dropped: i64 = 0;
+        slowIn: u32 = 0;
+    }
+
+    onTake :: (state: *void, link: http.Link) {}
+
+    onDrop :: (state: *void) {
+        seen : *Seen = state;
+        seen.dropped += 1;
+    }
+
+    route :: (seen: *Seen, req: *http.Request, resp: *http.Response) {
+        if req.path == "/switch" {
+            resp.flush() catch { return; };
+            resp.write("x") catch { return; };
+            resp.upgrade = http.Upgrade{ take = onTake, drop = onDrop, state = seen };
+            return;
+        }
+        if req.path == "/early" {
+            resp.write("early") catch { return; };
+            resp.flush() catch { return; };
+            buf : [64]u8 = ---;
+            seen.earlyRead = req.readBody(*buf[0], 64);
+            return;
+        }
+        if req.path == "/deadline" {
+            resp.flush() catch { return; };
+            req.setDeadline(time.monoNs() + 30000000);
+            io.sleep(io.ms(60)) catch {};
+            resp.flush() catch |e| { seen.flushDeadline = e == .Deadline; };
+            resp.write("late") catch |e| { seen.deadline = e == .Deadline; };
+            resp.body = "end";
+            return;
+        }
+        if req.path == "/refused" {
+            resp.extraHeaders = "Content-Length: 2\r\n";
+            resp.flush() catch {};
+            resp.upgrade = http.Upgrade{ take = onTake, drop = onDrop, state = seen };
+            return;
+        }
+        if req.path == "/slow" { @atomicStore(u32, *seen.slowIn, 1, .release); }
+        handler(req, resp);
+    }
+
+    handler :: (req: *http.Request, resp: *http.Response) {
+        if req.path == "/live" {
+            resp.setContentType("text/event-stream");
+            resp.write("a") catch { return; };
+            resp.flush() catch { return; };
+            resp.write("bc") catch { return; };
+            resp.body = "d";
+            resp.addTrailer("x-end", "1");
+            return;
+        }
+        if req.path == "/empty" {
+            resp.status = 204;
+            resp.flush() catch {};
+            return;
+        }
+        if req.path == "/idle" {
+            resp.flush() catch { return; };
+            io.sleep(io.ms(10000)) catch {};
+            return;
+        }
+        if req.path == "/slow" {
+            io.sleep(io.ms(100)) catch {};
+        }
+        resp.body = "ok";
+    }
+
+    // Reads from `fd` until the bytes end with `tail`.
+    readTail :: (fd: i32, rbuf: [*]u8, cap: i64, tail: string) -> string {
+        total : i64 = 0;
+        t := 0;
+        while t < 4000 {
+            pump(1);
+            n, re := socket.readNb(fd, *rbuf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            got := string{ ptr = rbuf, len = total };
+            if total >= tail.len and got[total - tail.len .. total] == tail { break; }
+            t += 1;
+        }
+        string{ ptr = rbuf, len = total }
+    }
+
+    startsWith :: (s: string, p: string) -> bool => s.len >= p.len and s[0 .. p.len] == p;
+
+    // True where the stream of `fd` ends within 2 s with no byte.
+    endsSoon :: (fd: i32) -> bool {
+        b : [1]u8 = ---;
+        for t in 0..2000 {
+            pump(1);
+            n, re := socket.readNb(fd, *b[0], 1);
+            if re == .Closed { return true; }
+            if !re and n > 0 { return false; }
+        }
+        false
+    }
+
+    // A flush over a streamed upload that did not end: a later read of the
+    // body fails, and the connection closes after the response.
+    early :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "POST /early HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc");
+        got := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
+        try test.expect(contains(got, "Connection: close\r\n") and contains(got, "\r\n\r\n5\r\nearly\r\n0\r\n\r\n"), "the stream closes the connection");
+        try test.expectEqual(seen.earlyRead, -1);
+    }
+
+    // A switch that a handler asks for after its head: the server drops it,
+    // ends the stream, and closes the connection.
+    switchAfterHead :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "GET /switch HTTP/1.1\r\nHost: t\r\n\r\n");
+        got := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
+        try test.expect(contains(got, "\r\n\r\n1\r\nx\r\n0\r\n\r\n"), "the stream ends");
+        try test.expect(endsSoon(fd), "the connection closes");
+        try test.expectEqual(seen.dropped, 1);
+    }
+
+    // A write past the deadline of the request raises Deadline, and the
+    // body that the handler sets after it goes before the last chunk.
+    pastDeadline :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "GET /deadline HTTP/1.1\r\nHost: t\r\n\r\n");
+        dl := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
+        try test.expect(contains(dl, "Transfer-Encoding: chunked\r\n") and !contains(dl, "late") and contains(dl, "\r\n\r\n3\r\nend\r\n0\r\n\r\n"), "the body after the deadline, then the last chunk");
+        try test.expect(seen.flushDeadline and seen.deadline, "Deadline");
+    }
+
+    // A switch that a handler asks for after a refused head: the server
+    // drops it and answers 500.
+    switchAfterRefused :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        before := seen.dropped;
+        sendAll(fd, "GET /refused HTTP/1.1\r\nHost: t\r\n\r\n");
+        n := readResponse(fd, *rbuf[0], 4096);
+        try test.expect(startsWith(string{ ptr = *rbuf[0], len = n }, "HTTP/1.1 500"), "500");
+        try test.expectEqual(seen.dropped, before + 1);
+    }
+
+    @test("a handler on a connection task streams chunks after a flush and then the body it sets, the connection serves the next request, a write past its deadline raises Deadline, an early flush ends the body, and a switch after the head or after a refused head is dropped") {
+        seen : Seen = .{};
+        srv := try http.Server.init(.{ port = 0, maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(srv.cfg.port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "GET /live HTTP/1.1\r\nHost: t\r\n\r\n");
+        live := readTail(fd, *rbuf[0], 4096, "x-end: 1\r\n\r\n");
+        try test.expect(startsWith(live, "HTTP/1.1 200 OK\r\n") and contains(live, "Transfer-Encoding: chunked\r\n") and !contains(live, "Content-Length"), "chunked head");
+        try test.expect(contains(live, "\r\n\r\n1\r\na\r\n2\r\nbc\r\n1\r\nd\r\n0\r\nx-end: 1\r\n\r\n"), "chunks, the body set after them, last chunk and trailer");
+        sendAll(fd, "HEAD /live HTTP/1.1\r\nHost: t\r\n\r\n");
+        head := readTail(fd, *rbuf[0], 4096, "\r\n\r\n");
+        try test.expect(startsWith(head, "HTTP/1.1 200 OK\r\n") and contains(head, "Transfer-Encoding: chunked\r\n"), "head alone");
+        sendAll(fd, "GET /empty HTTP/1.1\r\nHost: t\r\n\r\n");
+        empty := readTail(fd, *rbuf[0], 4096, "\r\n\r\n");
+        try test.expect(startsWith(empty, "HTTP/1.1 204") and !contains(empty, "Transfer-Encoding") and !contains(empty, "Content-Length"), "204 head");
+        sendAll(fd, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
+        n := readResponse(fd, *rbuf[0], 4096);
+        next := string{ ptr = *rbuf[0], len = n };
+        try test.expect(startsWith(next, "HTTP/1.1 200 OK\r\n") and contains(next, "\r\n\r\nok"), "next request");
+        try pastDeadline(srv.cfg.port, *seen);
+        try early(srv.cfg.port, *seen);
+        try switchAfterHead(srv.cfg.port, *seen);
+        try switchAfterRefused(srv.cfg.port, *seen);
+    }
+
+    @test("a stop of a server on connection tasks waits for a request in flight and cancels a streaming handler, whose stream ends with no last chunk") {
+        seen : Seen = .{};
+        srv := try http.Server.init(.{ port = 0, maxConn = 4, shutdownTimeoutMs = 8000 }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        rbuf : [4096]u8 = ---;
+        idle := dialPort(srv.cfg.port);
+        try test.expect(idle >= 0, "dial");
+        defer c.close(idle);
+        sendAll(idle, "GET /idle HTTP/1.1\r\nHost: t\r\n\r\n");
+        head := readTail(idle, *rbuf[0], 4096, "\r\n\r\n");
+        try test.expect(startsWith(head, "HTTP/1.1 200 OK\r\n"), "the head of the stream");
+        slow := dialPort(srv.cfg.port);
+        try test.expect(slow >= 0, "dial");
+        defer c.close(slow);
+        sendAll(slow, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n");
+        w := 0;
+        while @atomicLoad(u32, *seen.slowIn, .acquire) == 0 and w < 400 {
+            pump(5);
+            w += 1;
+        }
+        start := time.monoNs();
+        srvTask.stop();
+        took := (time.monoNs() - start) / 1000000;
+        n := readResponse(slow, *rbuf[0], 4096);
+        try test.expect(contains(string{ ptr = *rbuf[0], len = n }, "\r\n\r\nok"), "the request in flight gets its response");
+        try test.expect(took < 1000, "the stop ends the stream");
+        try test.expect(endsSoon(idle), "no last chunk");
+    }
+
+    @test("a handler on a worker loop streams to HTTP/1.0 without chunks, its flush and its write past its deadline raise Deadline, an early flush ends the body, and a switch after the head or after a refused head is dropped") {
+        seen : Seen = .{};
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            srv := try http.Server.init(.{ port = 0, maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            rbuf : [4096]u8 = ---;
+            old := dialPort(srv.cfg.port);
+            try test.expect(old >= 0, "dial");
+            sendAll(old, "GET /live HTTP/1.0\r\n\r\n");
+            raw := readTail(old, *rbuf[0], 4096, "abcd");
+            c.close(old);
+            try test.expect(startsWith(raw, "HTTP/1.1 200 OK\r\n") and contains(raw, "Connection: close\r\n") and !contains(raw, "Transfer-Encoding") and contains(raw, "\r\n\r\nabcd"), "a body with no chunks");
+            try pastDeadline(srv.cfg.port, *seen);
+            try early(srv.cfg.port, *seen);
+            try switchAfterHead(srv.cfg.port, *seen);
+            try switchAfterRefused(srv.cfg.port, *seen);
+        }
+    }
+}

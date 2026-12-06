@@ -46,6 +46,29 @@ private serverEntry :: (arg: *void) -> *void @abi(.c) {
     null
 }
 
+// Serves on a worker loop that writes when the socket is ready: epoll on
+// Linux, whose io_uring sends through the ring.
+private readyEntry :: (arg: *void) -> *void @abi(.c) {
+    srv : *http.Server = arg;
+    ev : io.Evented = .{ threadLimit = 0 };
+    inline if @host.os == .linux { ev.backend = .epoll; }
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    push .{ io = *ev } { srv.run(); }
+    ev.deinit();
+    null
+}
+
+// Serves with a task for each connection, all on the one worker of a
+// `.stealing` core.
+private taskEntry :: (arg: *void) -> *void @abi(.c) {
+    srv : *http.Server = arg;
+    ev : io.Evented = .{ threadLimit = 0, mode = .stealing };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    push .{ io = *ev } { srv.run(); }
+    ev.deinit();
+    null
+}
+
 contentEncoding :: scope {
     BODY_LEN :: 200000;
     FIXED_LEN :: 65536;
@@ -902,7 +925,7 @@ encodingModes :: scope {
         ok
     }
 
-    runServerMode :: (app: *App, mode: i64) -> bool {
+    runServerMode :: (app: *App, mode: i64, entry: (*void) -> *void @abi(.c)) -> bool {
         cfg : http.Config = .{
             port = 0,
             maxConn = 16,
@@ -915,7 +938,7 @@ encodingModes :: scope {
             route(app, req, resp);
         });
         if se { return false; }
-        t, te := thread.Thread.spawn(serverEntry, *srv);
+        t, te := thread.Thread.spawn(entry, *srv);
         if te { srv.close(); return false; }
         ok := exerciseServer(app, srv.cfg.port, mode);
         srv.stop();
@@ -924,7 +947,7 @@ encodingModes :: scope {
         ok
     }
 
-    @test("content-encoding framing, faults, policy, and fairness") {
+    runApp :: (mode: i64, entry: (*void) -> *void @abi(.c)) -> (bool, !) {
         raw := context.allocator.allocBytes(BODY_LEN, 1);
         try test.expect(raw != null, "alloc body");
         defer context.allocator.deallocBytes(raw);
@@ -943,52 +966,19 @@ encodingModes :: scope {
             hugeCalls = atomic.Atomic(i64).init(0),
             pingSeen = atomic.Atomic(i64).init(-1),
         };
-        try test.expect(runServerMode(*app, 0), "server");
+        return runServerMode(*app, mode, entry);
     }
 
-    inline if @host.os == .macos {
-        @test("content-encoding framing and fairness on a worker loop") {
-            raw := context.allocator.allocBytes(BODY_LEN, 1);
-            try test.expect(raw != null, "alloc body");
-            defer context.allocator.deallocBytes(raw);
-            body : string = .{ ptr = raw as [*]u8, len = BODY_LEN };
-            i : i64 = 0;
-            while i < body.len { body.ptr[i] = ('a' + ((i / 97) % 17)) as u8; i += 1; }
-            gz := try gzip.encode(body);
-            defer context.allocator.deallocBytes(gz.ptr);
-            zl := try zlib.encode(body);
-            defer context.allocator.deallocBytes(zl.ptr);
-            app : App = .{
-                body = body,
-                gzipBody = gz,
-                deflateBody = zl,
-                streamCalls = atomic.Atomic(i64).init(0),
-                hugeCalls = atomic.Atomic(i64).init(0),
-                pingSeen = atomic.Atomic(i64).init(-1),
-            };
-            ev : io.Evented = .{ threadLimit = 0 };
-            ev.setup() catch { @panic("no setup of io.Evented"); };
-            defer ev.deinit();
-            push .{ io = *ev } {
-                cfg : http.Config = .{
-                    port = 0,
-                    maxConn = 16,
-                    requestCount = 64,
-                    timeoutRequestMs = 5000,
-                    timeoutKeepaliveMs = 5000,
-                };
-                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ app = *app } {
-                    resp.compression = .{ minSize = 32 };
-                    route(app, req, resp);
-                });
-                t := try thread.Thread.spawn(serverEntry, *srv);
-                ok := exerciseServer(*app, srv.cfg.port, 2);
-                srv.stop();
-                t.join();
-                srv.close();
-                try test.expect(ok, "worker loop");
-            }
-        }
+    @test("content-encoding framing, faults, policy, and fairness") {
+        try test.expect(try runApp(0, serverEntry), "server");
+    }
+
+    @test("content-encoding framing and fairness on a worker loop that writes on readiness") {
+        try test.expect(try runApp(2, readyEntry), "worker loop");
+    }
+
+    @test("content-encoding fairness among the connection tasks of one worker") {
+        try test.expect(try runApp(2, taskEntry), "connection tasks");
     }
 }
 
