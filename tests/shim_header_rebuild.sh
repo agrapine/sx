@@ -17,18 +17,24 @@ cd "$ROOT_DIR" || exit 1
 
 HEADER="clang_shim.h"
 SAVED="$(mktemp)"
-cp "$HEADER" "$SAVED"
-trap 'cp "$SAVED" "$HEADER"; rm -f "$SAVED"' EXIT
+cp -p "$HEADER" "$SAVED"
+restore() {
+    cp -p "$SAVED" "$HEADER"
+    rm -f "$SAVED"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if ! zig build >/dev/null 2>&1; then
-    echo "FAIL: zig build failed before the header change"
+if ! zig build sx >/dev/null 2>&1; then
+    echo "FAIL: zig build sx failed before the header change"
     exit 1
 fi
 
 printf '\n#error shim_header_rebuild\n' >> "$HEADER"
-out="$(zig build --verbose 2>&1)"
+out="$(zig build sx --verbose 2>&1)"
 
-if /usr/bin/grep -q -- '-c [^ ]*clang_shim\.cpp' <<<"$out"; then
+if grep -q -- '-c [^ ]*clang_shim\.cpp' <<<"$out"; then
     echo "PASS: the clang_shim.h change compiled clang_shim.cpp again"
     exit 0
 fi

@@ -1245,3 +1245,146 @@ extern "C" LLVMErrorRef sx_jit_run_finalizers(LLVMOrcLLJITRef jit, SxJitCLifecyc
     }
     return nullptr;
 }
+
+/* ------------------------------------------------------------------ */
+/* JITLink dry run                                                     */
+/* ------------------------------------------------------------------ */
+
+#include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
+#include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
+#include <llvm/ExecutionEngine/Orc/TaskDispatch.h>
+
+#include <map>
+#include <mutex>
+
+namespace {
+
+using namespace llvm;
+using namespace llvm::orc;
+
+/* Lays each graph out in host memory at its host address. It sets no page
+   protection and runs no finalize action, so the code never executes. */
+class DryRunMemoryManager : public jitlink::JITLinkMemoryManager {
+public:
+    explicit DryRunMemoryManager(unsigned pageSize) : pageSize(pageSize) {}
+
+    void allocate(const jitlink::JITLinkDylib *, jitlink::LinkGraph &G, OnAllocatedFunction onAllocated) override {
+        jitlink::BasicLayout layout(G);
+        auto sizes = layout.getContiguousPageBasedLayoutSizes(pageSize);
+        if (!sizes) return onAllocated(sizes.takeError());
+        auto memory = std::make_unique<std::vector<char>>(sizes->total() + pageSize);
+        char *base = reinterpret_cast<char *>(alignAddr(memory->data(), Align(pageSize)));
+        char *nextStandard = base;
+        char *nextFinalize = base + sizes->StandardSegs;
+        for (auto &kv : layout.segments()) {
+            auto &segment = kv.second;
+            char *&next = kv.first.getMemLifetime() == MemLifetime::Standard ? nextStandard : nextFinalize;
+            segment.WorkingMem = next;
+            segment.Addr = ExecutorAddr::fromPtr(next);
+            next += alignTo(segment.ContentSize + segment.ZeroFillSize, pageSize);
+        }
+        if (auto err = layout.apply()) return onAllocated(std::move(err));
+        onAllocated(std::make_unique<Alloc>(*this, std::move(memory)));
+    }
+
+    void deallocate(std::vector<FinalizedAlloc> allocs, OnDeallocatedFunction onDeallocated) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto &alloc : allocs) live.erase(alloc.release().getValue());
+        }
+        onDeallocated(Error::success());
+    }
+
+private:
+    class Alloc : public InFlightAlloc {
+    public:
+        Alloc(DryRunMemoryManager &owner, std::unique_ptr<std::vector<char>> memory)
+            : owner(owner), memory(std::move(memory)) {}
+
+        void finalize(OnFinalizedFunction onFinalized) override {
+            uint64_t key = ExecutorAddr::fromPtr(memory->data()).getValue();
+            {
+                std::lock_guard<std::mutex> lock(owner.mutex);
+                owner.live[key] = std::move(memory);
+            }
+            onFinalized(FinalizedAlloc(ExecutorAddr(key)));
+        }
+
+        void abandon(OnAbandonedFunction onAbandoned) override { onAbandoned(Error::success()); }
+
+    private:
+        DryRunMemoryManager &owner;
+        std::unique_ptr<std::vector<char>> memory;
+    };
+
+    unsigned pageSize;
+    std::mutex mutex;
+    std::map<uint64_t, std::unique_ptr<std::vector<char>>> live;
+};
+
+/* An executor for `triple` that runs nothing. */
+class DryRunExecutor : public ExecutorProcessControl {
+public:
+    DryRunExecutor(const Triple &triple, unsigned pageSize, jitlink::JITLinkMemoryManager &memMgr)
+        : ExecutorProcessControl(std::make_shared<SymbolStringPool>(), std::make_unique<InPlaceTaskDispatcher>()) {
+        TargetTriple = triple;
+        PageSize = pageSize;
+        MemMgr = &memMgr;
+    }
+
+    Expected<int32_t> runAsMain(ExecutorAddr, ArrayRef<std::string>) override { return refusal(); }
+    Expected<int32_t> runAsVoidFunction(ExecutorAddr) override { return refusal(); }
+    Expected<int32_t> runAsIntFunction(ExecutorAddr, int) override { return refusal(); }
+    void callWrapperAsync(ExecutorAddr, IncomingWFRHandler onComplete, ArrayRef<char>) override {
+        onComplete(shared::WrapperFunctionBuffer::createOutOfBandError("a JITLink dry run executes nothing"));
+    }
+    Error disconnect() override { return Error::success(); }
+
+private:
+    static Error refusal() {
+        return make_error<StringError>("a JITLink dry run executes nothing", inconvertibleErrorCode());
+    }
+};
+
+} // namespace
+
+extern "C" char *sx_jitlink_dry_run(const char *triple, const LLVMMemoryBufferRef *objects, size_t count,
+                                    int register_eh_frames)
+{
+    Triple target(triple);
+    unsigned pageSize = target.isAArch64() ? 16384 : 4096;
+    DryRunMemoryManager memMgr(pageSize);
+    std::string failures;
+    {
+        ExecutionSession ES(std::make_unique<DryRunExecutor>(target, pageSize, memMgr));
+        ES.setErrorReporter([&](Error err) { failures += toString(std::move(err)) + "\n"; });
+        auto &main = ES.createBareJITDylib("main");
+        ObjectLinkingLayer layer(ES, memMgr);
+        // In the JIT of sx, the layer comes with the eh-frame plugin, and the
+        // compact unwind plugin goes after it.
+        if (register_eh_frames)
+            layer.addPlugin(std::make_shared<EHFrameRegistrationPlugin>(ExecutorAddr(1), ExecutorAddr(2)));
+        layer.addPlugin(std::make_shared<CompactUnwindByAddress>());
+
+        SymbolLookupSet names;
+        DenseSet<SymbolStringPtr> seen;
+        for (size_t i = 0; i < count && failures.empty(); i++) {
+            auto buffer = MemoryBuffer::getMemBufferCopy(unwrap(objects[i])->getBuffer(),
+                                                         "dry-run-" + std::to_string(i) + ".o");
+            auto interface = getObjectFileInterface(ES, buffer->getMemBufferRef());
+            if (!interface) {
+                failures += toString(interface.takeError()) + "\n";
+                break;
+            }
+            for (auto &kv : interface->SymbolFlags)
+                if (seen.insert(kv.first).second) names.add(kv.first);
+            if (auto err = layer.add(main, std::move(buffer))) failures += toString(std::move(err)) + "\n";
+        }
+        if (failures.empty()) {
+            auto found = ES.lookup(makeJITDylibSearchOrder(&main), std::move(names));
+            if (!found) failures += toString(found.takeError()) + "\n";
+        }
+        if (auto err = ES.endSession()) failures += toString(std::move(err)) + "\n";
+    }
+    return failures.empty() ? nullptr : strdup(failures.c_str());
+}

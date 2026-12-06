@@ -474,6 +474,43 @@ main :: () {
 }
 EOF
 
+    cat > "$SMOKE/work/answer.cc" <<'EOF'
+#include <array>
+#include <numeric>
+
+extern "C" int sx_release_cpp_sum(void) {
+    std::array<int, 3> parts{20, 18, 4};
+    return std::accumulate(parts.begin(), parts.end(), 0);
+}
+EOF
+
+    cat > "$SMOKE/work/cpp_probe.sx" <<'EOF'
+@import "modules/std.sx";
+
+lib :: @import c {
+    @source "answer.cc";
+};
+
+sx_release_cpp_sum :: () -> i32 @extern(lib);
+
+main :: () {
+    print("{}\n", sx_release_cpp_sum());
+}
+EOF
+
+    cat > "$SMOKE/work/probe.test.sx" <<'EOF'
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+
+@test("a block of a test reads as written") {
+    block := mem.alloc(context.allocator, u8, 2);
+    defer mem.free(context.allocator, block);
+    block[0] = 40;
+    block[1] = 2;
+    try test.expectEqual(block[0] + block[1], 42 as u8);
+}
+EOF
+
     got_version="$(env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
         "$SMOKE/bin/sx" --version)"
     if [ "$got_version" != "sx ${VERSION}" ]; then
@@ -492,6 +529,28 @@ EOF
         "$SMOKE/bin/sx" run c_probe.sx)"
     if [ "$got_c" != "42" ]; then
         echo "error: expected '42' from C import smoke test, got '${got_c}'" >&2
+        exit 1
+    fi
+
+    got_cpp="$(cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
+        "$SMOKE/bin/sx" run cpp_probe.sx)"
+    if [ "$got_cpp" != "42" ]; then
+        echo "error: expected '42' from C++ import smoke test, got '${got_cpp}'" >&2
+        exit 1
+    fi
+
+    # The link of a self-contained build runs the zig on PATH.
+    (cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
+        "$SMOKE/bin/sx" build --self-contained hello.sx -o hello >/dev/null)
+    got_self_contained="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$SMOKE/work/hello")"
+    if [ "$got_self_contained" != "hello from release" ]; then
+        echo "error: expected 'hello from release' from the self-contained build, got '${got_self_contained}'" >&2
+        exit 1
+    fi
+
+    if ! (cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
+        "$SMOKE/bin/sx" test probe.test.sx); then
+        echo "error: sx test of the release smoke test failed" >&2
         exit 1
     fi
 fi

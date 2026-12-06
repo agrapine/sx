@@ -624,3 +624,211 @@ test "a cache lock that waited on a lock file that the collector removed locks t
     const named = try tmp.dir.statFile(io, "unit.o.lock", .{});
     try std.testing.expectEqual(@as(?std.Io.File.INode, named.inode), held);
 }
+
+/// Assembles each source for `triple` and links the objects with the JITLink
+/// dry run, once without and once with the eh-frame registration plugin.
+fn jitlinkDryRun(triple: [*:0]const u8, sources: []const []const u8) !void {
+    var objects: [3]llvm.c.LLVMMemoryBufferRef = undefined;
+    var assembled: usize = 0;
+    defer for (objects[0..assembled]) |object| llvm.c.LLVMDisposeMemoryBuffer(object);
+    for (sources) |source| {
+        objects[assembled] = (try compileSource("unit.s", source, &.{ "-target", triple }, null)) orelse return error.AssemblyFailed;
+        assembled += 1;
+    }
+    for ([_]c_int{ 0, 1 }) |register_eh_frames| {
+        const failure = llvm.c.sx_jitlink_dry_run(triple, &objects, assembled, register_eh_frames);
+        if (failure != null) {
+            defer std.c.free(failure);
+            std.debug.print("{s}\n", .{failure});
+            return error.JitLinkFailed;
+        }
+    }
+}
+
+// No `.subsections_via_symbols`: `__text` is one block. Lasm_saves and
+// Lfde_only are functions at local labels. Lasm_saves, _unwinds_to and
+// Lfde_only have records of the DWARF mode, the others compact records.
+const macho_arm64_unit =
+    \\        .text
+    \\        .globl _asm_seven
+    \\        .p2align 2
+    \\_asm_seven:
+    \\        .cfi_startproc
+    \\        mov x0, #7
+    \\        ret
+    \\        .cfi_endproc
+    \\Lasm_saves:
+    \\        .cfi_startproc
+    \\        stp x19, x30, [sp, #-16]!
+    \\        .cfi_adjust_cfa_offset 16
+    \\        .cfi_rel_offset x19, 0
+    \\        .cfi_rel_offset x30, 8
+    \\        mov x0, x30
+    \\        bl _unwinds_to
+    \\        ldp x19, x30, [sp], #16
+    \\        .cfi_adjust_cfa_offset -16
+    \\        ret
+    \\        .cfi_endproc
+    \\        .globl _unwinds_to
+    \\        .p2align 2
+    \\_unwinds_to:
+    \\        .cfi_startproc simple
+    \\        .cfi_def_cfa sp, 0
+    \\        ret
+    \\        .cfi_endproc
+    \\Lfde_only:
+    \\        .cfi_startproc
+    \\        .cfi_escape 0x2e, 0x10
+    \\        ret
+    \\        .cfi_endproc
+    \\        .globl _asm_unwinds
+    \\        .p2align 2
+    \\_asm_unwinds:
+    \\        .cfi_startproc
+    \\        stp x29, x30, [sp, #-16]!
+    \\        mov x29, sp
+    \\        .cfi_def_cfa w29, 16
+    \\        .cfi_offset w30, -8
+    \\        .cfi_offset w29, -16
+    \\        bl Lasm_saves
+    \\        bl Lfde_only
+    \\        ldp x29, x30, [sp], #16
+    \\        ret
+    \\        .cfi_endproc
+    \\
+;
+
+fn machoArm64WeakUnit(comptime user: []const u8) []const u8 {
+    return
+    \\        .text
+    \\        .globl _shared
+    \\        .weak_definition _shared
+    \\        .p2align 2
+    \\_shared:
+    \\        .cfi_startproc
+    \\        stp x19, x30, [sp, #-16]!
+    \\        .cfi_adjust_cfa_offset 16
+    \\        .cfi_rel_offset x19, 0
+    \\        .cfi_rel_offset x30, 8
+    \\        mov x0, #1
+    \\        ldp x19, x30, [sp], #16
+    \\        .cfi_adjust_cfa_offset -16
+    \\        ret
+    \\        .cfi_endproc
+    \\        .globl
+    ++ " " ++ user ++ "\n" ++
+        \\        .p2align 2
+        \\
+    ++ user ++ ":\n" ++
+        \\        .cfi_startproc
+        \\        stp x29, x30, [sp, #-16]!
+        \\        mov x29, sp
+        \\        .cfi_def_cfa w29, 16
+        \\        .cfi_offset w30, -8
+        \\        .cfi_offset w29, -16
+        \\        bl _shared
+        \\        ldp x29, x30, [sp], #16
+        \\        ret
+        \\        .cfi_endproc
+        \\
+    ;
+}
+
+const macho_x86_64_unit =
+    \\        .text
+    \\        .globl _asm_seven
+    \\        .p2align 4
+    \\_asm_seven:
+    \\        .cfi_startproc
+    \\        pushq %rbp
+    \\        .cfi_def_cfa_offset 16
+    \\        .cfi_offset %rbp, -16
+    \\        movq %rsp, %rbp
+    \\        .cfi_def_cfa_register %rbp
+    \\        movl $7, %eax
+    \\        popq %rbp
+    \\        retq
+    \\        .cfi_endproc
+    \\Lasm_saves:
+    \\        .cfi_startproc
+    \\        pushq %rbx
+    \\        .cfi_adjust_cfa_offset 8
+    \\        .cfi_rel_offset %rbx, 0
+    \\        movq 8(%rsp), %rdi
+    \\        callq _unwinds_to
+    \\        popq %rbx
+    \\        .cfi_adjust_cfa_offset -8
+    \\        retq
+    \\        .cfi_endproc
+    \\        .globl _unwinds_to
+    \\        .p2align 4
+    \\_unwinds_to:
+    \\        .cfi_startproc simple
+    \\        .cfi_def_cfa %rsp, 8
+    \\        .cfi_offset %rip, -8
+    \\        retq
+    \\        .cfi_endproc
+    \\Lfde_only:
+    \\        .cfi_startproc
+    \\        .cfi_escape 0x2e, 0x10
+    \\        retq
+    \\        .cfi_endproc
+    \\        .globl _asm_unwinds
+    \\        .p2align 4
+    \\_asm_unwinds:
+    \\        .cfi_startproc
+    \\        pushq %rbp
+    \\        .cfi_def_cfa_offset 16
+    \\        .cfi_offset %rbp, -16
+    \\        movq %rsp, %rbp
+    \\        .cfi_def_cfa_register %rbp
+    \\        callq Lasm_saves
+    \\        callq Lfde_only
+    \\        popq %rbp
+    \\        retq
+    \\        .cfi_endproc
+    \\
+;
+
+fn machoX8664WeakUnit(comptime user: []const u8) []const u8 {
+    return
+    \\        .text
+    \\        .globl _shared
+    \\        .weak_definition _shared
+    \\        .p2align 4
+    \\_shared:
+    \\        .cfi_startproc
+    \\        pushq %rbx
+    \\        .cfi_adjust_cfa_offset 8
+    \\        .cfi_rel_offset %rbx, 0
+    \\        movl $1, %eax
+    \\        popq %rbx
+    \\        .cfi_adjust_cfa_offset -8
+    \\        retq
+    \\        .cfi_endproc
+    \\        .globl
+    ++ " " ++ user ++ "\n" ++
+        \\        .p2align 4
+        \\
+    ++ user ++ ":\n" ++
+        \\        .cfi_startproc
+        \\        pushq %rbp
+        \\        .cfi_def_cfa_offset 16
+        \\        .cfi_offset %rbp, -16
+        \\        movq %rsp, %rbp
+        \\        .cfi_def_cfa_register %rbp
+        \\        callq _shared
+        \\        popq %rbp
+        \\        retq
+        \\        .cfi_endproc
+        \\
+    ;
+}
+
+test "JITLink links Mach-O arm64 functions at local labels, a weak function of two objects and DWARF unwind on any host" {
+    try jitlinkDryRun("arm64-apple-macos11", &.{ macho_arm64_unit, machoArm64WeakUnit("_use_shared_a"), machoArm64WeakUnit("_use_shared_b") });
+}
+
+test "JITLink links Mach-O x86-64 functions at local labels, a weak function of two objects and DWARF unwind on any host" {
+    try jitlinkDryRun("x86_64-apple-macos11", &.{ macho_x86_64_unit, machoX8664WeakUnit("_use_shared_a"), machoX8664WeakUnit("_use_shared_b") });
+}
