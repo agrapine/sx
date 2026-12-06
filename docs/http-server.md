@@ -402,8 +402,9 @@ hWs :: (rc: *http.RouteCtx) {
   `sendText`, `sendBinary` and `close` are safe from any task in that span
   and return `Closed` once the peer is gone — never SIGPIPE. Share a Conn
   across tasks under a lock that `onClose` takes to drop it.
-- Every `pingIntervalMs` the server pings; a ping still unanswered at the
-  next interval ends the connection as 1006, through `onClose`.
+- After `pingIntervalMs` with no inbound byte the server pings; a ping
+  still unanswered after the next such interval ends the connection as
+  1006, through `onClose`.
 - The buffers of a connection come from the Server's allocator, which is
   also the `context.allocator` of the callbacks. A read buffer starts at
   4 KiB, and a buffer past 64 KiB returns to the allocator once it is

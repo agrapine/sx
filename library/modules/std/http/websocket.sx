@@ -67,8 +67,9 @@ websocket :: scope {
         ctx: *void = null;
         // A longer inbound message fails the connection with 1009.
         maxMessage: i64 = MAX_MESSAGE;
-        // A ping goes out every interval; one still unanswered at the next
-        // interval ends the connection as 1006.
+        // A ping goes out after an interval with no inbound byte; one still
+        // unanswered after the next such interval ends the connection as
+        // 1006.
         pingIntervalMs: i64 = 30000;
         // A frame write that makes no progress for this long ends the
         // connection.
@@ -103,6 +104,8 @@ websocket :: scope {
         private ended: bool = false;
         // This side sent its close frame, or queued it in `out`.
         private closing: bool = false;
+        // The last read filled the read buffer.
+        private full: bool = false;
 
         // Send one text message.
         sendText :: (self: *Conn, text: string) -> !Error {
@@ -737,10 +740,10 @@ websocket :: scope {
     }
 
     // Read and act on frames until the connection ends; returns the code
-    // onClose reports.
+    // onClose reports. A wait with no byte for an interval sends a ping.
+    // Only a wait reads the clock, inside the `Io` that times it.
     private pump :: (c: *Conn) -> i64 {
         interval := c.opts.pingIntervalMs * 1000000;
-        pingAt := io.now(.awake).ns + interval;
         closeAt : ?i64 = null;
         pongOwed := false;
         while true {
@@ -754,35 +757,38 @@ websocket :: scope {
             if cd := code { return cd; }
             if !wrote { return CLOSE_ABNORMAL; }
             c.r.trim(c.a);
-            if c.closing and closeAt == null { closeAt = io.now(.awake).ns + CLOSE_WAIT_MS * 1000000; }
-            until := pingAt;
-            if at := closeAt { if at < until { until = at; } }
-            got := readMore(c, until);
+            wait := interval;
+            if c.closing {
+                now := io.now(.awake).ns;
+                if closeAt == null { closeAt = now + CLOSE_WAIT_MS * 1000000; }
+                left := closeAt?! - now;
+                if left <= 0 { return CLOSE_ABNORMAL; }
+                if left < wait { wait = left; }
+            }
+            got := readMore(c, wait);
             if got == .data { continue; }
             if got == .end { return CLOSE_ABNORMAL; }
             if got == .canceled {
                 goAway(c);
                 return CLOSE_GOING_AWAY;
             }
-            now := io.now(.awake).ns;
-            if at := closeAt { if now >= at { return CLOSE_ABNORMAL; } }
-            if now >= pingAt {
-                if pongOwed { return CLOSE_ABNORMAL; }
-                if !control(c, OP_PING, "") { return CLOSE_ABNORMAL; }
-                pongOwed = true;
-                pingAt = now + interval;
-            }
+            if c.closing { continue; }
+            if pongOwed { return CLOSE_ABNORMAL; }
+            if !control(c, OP_PING, "") { return CLOSE_ABNORMAL; }
+            pongOwed = true;
         }
         return CLOSE_ABNORMAL;
     }
 
-    // Read more bytes into the reader before `untilNs`.
-    private readMore :: (c: *Conn, untilNs: i64) -> Got {
+    // Read more bytes into the reader, waiting at most `waitNs`. After a
+    // read that filled the buffer, a read that does not wait comes first.
+    private readMore :: (c: *Conn, waitNs: i64) -> Got {
         buf := *c.r.in;
         if buf.cap - buf.len < READ_ROOM { buf.reserve(c.a, buf.len + READ_PIECE); }
         dst := *buf.ptr[buf.len];
         room := buf.cap - buf.len;
         if c.t.tls != null {
+            until : ?i64 = null;
             while true {
                 c.wmu.lockUncancelable();
                 n, st := c.t.read(dst, room);
@@ -793,26 +799,37 @@ websocket :: scope {
                     return .data;
                 }
                 if st == .end { return .end; }
-                ready, e := socket.awaitReady(c.t.fd, if st == .wantWrite then .write else .read, untilNs);
+                if until == null { until = io.now(.awake).ns + waitNs; }
+                ready, e := socket.awaitReady(c.t.fd, if st == .wantWrite then .write else .read, until);
                 if e { return .canceled; }
                 if !ready { return .timeout; }
             }
         }
+        if c.full {
+            n, e := socket.readNb(c.t.fd, dst, room);
+            if !e {
+                buf.len += n;
+                c.full = n == room;
+                return .data;
+            }
+            if e != .WouldBlock { return .end; }
+        }
         parts : [1][]u8 = .[ dst[0 .. room] ];
-        timeout : Timeout = .deadline(.{ at = .{ ns = untilNs } });
+        timeout : Timeout = .duration(.{ ns = waitNs });
         while true {
             n, e := io.operateTimeout(.netRead(.{ handle = c.t.fd, data = parts[0 .. 1] }), timeout);
             if e {
                 if e == .Timeout { return .timeout; }
                 if e == .Canceled { return .canceled; }
                 if e != .WouldBlock { return .end; }
-                ready, ce := socket.awaitReady(c.t.fd, .read, untilNs);
+                ready, ce := socket.awaitReady(c.t.fd, .read, io.now(.awake).ns + waitNs);
                 if ce { return .canceled; }
                 if !ready { return .timeout; }
                 continue;
             }
             if n == 0 { return .end; }
             buf.len += n;
+            c.full = n == room;
             return .data;
         }
         return .end;
