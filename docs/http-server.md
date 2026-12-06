@@ -232,15 +232,15 @@ the files when `staticDir` is called and keeps them in memory with their ETag
 and media type. A file with a compressible media type also keeps a `br` and a
 `gzip` version: its sibling `name.br` or `name.gz` where that is not older
 than the file, else the file compressed once. A request gets the version
-that its `Accept-Encoding` prefers, with `Vary: Accept-Encoding`, and a
-request whose `If-None-Match` names the ETag gets 304. A name that starts
-with `.` gets 404. A request checks its file again where the last check is
-older than `revalidateMs` (1 s), so a changed file goes out within that time.
-Each response holds the version of the file that it sends (`Response.hold`),
-and the last response that sends a replaced version frees it. A file added
-after `staticDir` is read for each request. With
-`cache = false` each request reads its file, and with `precompressed = false`
-a file has no compressed version.
+that its `Accept-Encoding` prefers, with `Vary: Accept-Encoding`. A request
+whose `If-None-Match` names the ETag gets a 304 that carries only the ETag
+and the Vary. A name that starts with `.` gets 404. A request checks its file
+again where the last check is older than `revalidateMs` (1 s), so a changed
+file goes out within that time. Each response holds the version of the file
+that it sends (`Response.hold`), and the last response that sends a replaced
+version frees it. A file added after `staticDir` is read for each request.
+With `cache = false` each request reads its file, and with
+`precompressed = false` a file has no compressed version.
 
 `router.handle(method, pattern, *h)` routes to `h`, a handler of
 `http.Server` that the router borrows, such as a `grpc.Server`
@@ -652,6 +652,7 @@ coding in the stack. These responses are intentionally left unchanged:
 `Response.extraHeaders` must not contain `Content-Length` or
 `Transfer-Encoding`; framing belongs to the server. A handler that supplies
 either gets an atomic 500 response before any conflicting head is written.
+An empty `Response.contentType` sends no `Content-Type`.
 For streamed bodies, producer return values are `>0` data, `0` clean EOF, and
 negative source failure. A failure closes the connection without a terminating
 zero chunk, and that connection is never reused.
@@ -733,7 +734,7 @@ changing any of them is a behavior break:
 - **Automatic HEAD**: handlers run as for GET; the response keeps the GET's
   headers (including `Content-Length`) with no body bytes; the `Router`
   dispatches HEAD to GET routes when no HEAD route exists. `204`/`304`
-  never carry a body (204 omits `Content-Length` entirely).
+  never carry a body or a `Content-Length`, over HTTP/1.1 and HTTP/2.
 - **`Date`** on every response (cached per second); optional `Server:` via
   `Config.serverName`.
 - **`Connection`** is parsed as a comma-separated token list (`close, TE`
