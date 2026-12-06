@@ -110,9 +110,15 @@ pub fn run(
             opts.allow_empty = true;
         } else if (std.mem.eql(u8, arg, "--slowest")) {
             opts.slowest = "10";
-            if (i + 1 < raw_args.len and positiveInt(raw_args[i + 1]) != null) {
-                i += 1;
-                opts.slowest = raw_args[i];
+            if (i + 1 < raw_args.len) {
+                if (std.fmt.parseInt(i64, raw_args[i + 1], 10)) |count| {
+                    if (count <= 0) {
+                        std.debug.print("error: --slowest requires a positive integer, got '{s}'\n", .{raw_args[i + 1]});
+                        return error.CompileError;
+                    }
+                    i += 1;
+                    opts.slowest = raw_args[i];
+                } else |_| {}
             }
         } else if (std.mem.eql(u8, arg, "--update-goldens")) {
             opts.update_goldens = true;

@@ -203,6 +203,65 @@ test "a failed test names the sx test command that runs it alone" {
     try std.testing.expect(std.mem.indexOf(u8, again.stderr, "0 passed · 1 failed") != null);
 }
 
+test "sx test --slowest with an integer that is not positive is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "one.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{ "one.sx", "--slowest", "0" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("error: --slowest requires a positive integer, got '0'\n", r.stderr);
+}
+
+fn slowestLines(stderr: []const u8) !usize {
+    const header = "Slowest tests:\n";
+    const at = std.mem.indexOf(u8, stderr, header) orelse return error.TestUnexpectedResult;
+    return std.mem.count(u8, stderr[at + header.len ..], "\n");
+}
+
+test "the test binary takes the argument after --slowest as the count only when it is a positive integer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "two.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"first passes\") {\n    try test.expectEqual(1, 1);\n}\n\n@test(\"second passes\") {\n    try test.expectEqual(2, 2);\n}\n",
+    });
+
+    const built = try runSxTest(a, io, abs_tmp, &.{ "two.sx", "--no-run", "-o", "tbin" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, built.term);
+    const tbin = try std.fs.path.join(a, &.{ abs_tmp, "tbin" });
+
+    const counted = try std.process.run(a, io, .{ .argv = &.{ tbin, "--slowest", "1" }, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, counted.term);
+    try std.testing.expectEqual(@as(usize, 1), try slowestLines(counted.stderr));
+
+    const flagged = try std.process.run(a, io, .{ .argv = &.{ tbin, "--slowest", "--verbose" }, .cwd = .{ .path = abs_tmp } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, flagged.term);
+    try std.testing.expectEqual(@as(usize, 2), try slowestLines(flagged.stderr));
+    try std.testing.expect(std.mem.indexOf(u8, flagged.stderr, "PASS  second passes") != null);
+}
+
 test "sx test with stderr on a pipe writes a progress line each interval while the compile runs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
