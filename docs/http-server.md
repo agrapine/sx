@@ -278,7 +278,8 @@ the response.
 
   Over HTTP/1.1 the first `flush` sends the head with
   `Transfer-Encoding: chunked`, and the bytes that `write` gave before it as
-  the first chunk. Each later `write` sends its bytes as one chunk and parks
+  the first chunk. A later `flush` sends nothing, and raises as `req.check`
+  does. Each later `write` sends its bytes as one chunk and parks
   the fiber while the socket does not take them. When the handler returns,
   the server sends the last chunk and the trailers of `resp.addTrailer`, and
   the connection serves its next request. A HEAD request, a 204 and a 304
