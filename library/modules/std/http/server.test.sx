@@ -2141,3 +2141,190 @@ inline if @host.os == .linux {
         }
     }
 }
+
+h2AfterHandshakeWrite :: scope {
+    // A TLS session in the clear whose handshake fills the send buffer of
+    // the socket and waits for room, then ends with ALPN h2 at the next
+    // readiness of the socket, while the socket still has no room.
+    Session :: struct {
+        fd: i32;
+        acc: *Acceptor;
+        a: Allocator;
+    }
+
+    impl http.TlsConn for Session {
+        handshake :: (self: *Session) -> http.TlsStep {
+            if self.acc.steps > 0 {
+                self.acc.steps = 2;
+                return http.TlsStep.Done;
+            }
+            junk : [4096]u8 = ---;
+            _, re := socket.readNb(self.fd, *junk[0], 1);
+            if re { return http.TlsStep.WantRead; }
+            // The socket takes bytes until the buffers of both ends are
+            // full: a write that fails three times in a row, 2 ms apart.
+            @memset(*junk[0], 'f', 4096);
+            refused := 0;
+            while refused < 3 {
+                n, we := socket.writeNb(self.fd, *junk[0], 4096);
+                if we {
+                    refused += 1;
+                    c.usleep(2000);
+                    continue;
+                }
+                refused = 0;
+                self.acc.filled += n;
+            }
+            self.acc.steps = 1;
+            http.TlsStep.WantWrite
+        }
+
+        read :: (self: *Session, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+            n, re := socket.readNb(self.fd, buf, cap);
+            if re == .WouldBlock { return 0, http.TlsStep.WantRead; }
+            if re == .Closed { return 0, http.TlsStep.Closed; }
+            if re { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        write :: (self: *Session, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+            n, we := socket.writeNb(self.fd, buf, len);
+            if we == .WouldBlock { return 0, http.TlsStep.WantWrite; }
+            if we { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        writev :: (self: *Session, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p in parts {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
+        alpn :: (self: *Session) -> ?string { "h2" }
+
+        close :: (self: *Session) {
+            a := self.a;
+            mem.free(a, self);
+        }
+    }
+
+    // `steps`: 1 once the handshake waits for room, 2 once it ended.
+    Acceptor :: struct {
+        a: Allocator;
+        steps: i64 = 0;
+        filled: i64 = 0;
+    }
+
+    impl http.TlsAcceptor for Acceptor {
+        accept :: (self: *Acceptor, fd: i32) -> ?http.TlsConn {
+            // A send buffer of fixed size, which the kernel does not grow.
+            size : i32 = 4096;
+            socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_SNDBUF, *size, 4);
+            s := mem.create(self.a, Session);
+            s.* = .{ fd = fd, acc = self, a = self.a };
+            return s;
+        }
+    }
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    frameHead :: (out: *List(u8), length: i64, kind: u8, flags: u8, stream: i64) {
+        out.append((length >> 16) as u8);
+        out.append((length >> 8) as u8);
+        out.append(length as u8);
+        out.append(kind);
+        out.append(flags);
+        out.append((stream >> 24) as u8);
+        out.append((stream >> 16) as u8);
+        out.append((stream >> 8) as u8);
+        out.append(stream as u8);
+    }
+
+    @test("an h2 connection whose TLS handshake waited for room sends its first frames once the socket has room") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : Acceptor = .{ a = context.allocator };
+            cfg : http.Config = .{ port = 0, maxConn = 4, timeoutRequestMs = 5000 };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            size : i32 = 4096;
+            socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_RCVBUF, *size, 4);
+            sendAll(fd, "h");
+            tries := 0;
+            while acc.steps < 1 and tries < 2000 { pump(1); tries += 1; }
+            try test.expectEqual(acc.steps, 1);
+            try test.expect(acc.filled > 0, "the handshake filled the socket");
+
+            hello : List(u8) = .{};
+            defer hello.deinit();
+            for b in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { hello.append(b); }
+            frameHead(*hello, 0, 4, 0, 0);
+            block := http.hpackEncode(.[
+                .{ name = ":method", value = "GET" },
+                .{ name = ":scheme", value = "https" },
+                .{ name = ":path", value = "/" },
+                .{ name = ":authority", value = "t" },
+            ]);
+            defer context.allocator.free(block);
+            frameHead(*hello, block.len, 1, 5, 1);
+            for b in block { hello.append(b); }
+            sendAll(fd, string{ ptr = hello.items.ptr, len = hello.len });
+            tries = 0;
+            while acc.steps < 2 and tries < 2000 { pump(1); tries += 1; }
+            try test.expectEqual(acc.steps, 2);
+            pump(20);
+
+            buf : [65536]u8 = ---;
+            skipped : i64 = 0;
+            got : List(u8) = .{};
+            defer got.deinit();
+            served := false;
+            tries = 0;
+            while !served and tries < 2000 {
+                n, re := socket.readNb(fd, *buf[0], 65536);
+                if !re {
+                    at := 0;
+                    if skipped < acc.filled {
+                        at = if n < acc.filled - skipped then n else acc.filled - skipped;
+                        skipped += at;
+                    }
+                    for b in buf[at .. n] { got.append(b); }
+                } else if re == .Closed {
+                    break;
+                }
+                p := 0;
+                while p + 9 <= got.len {
+                    length := (got.items[p] as i64 << 16) | (got.items[p + 1] as i64 << 8) | got.items[p + 2] as i64;
+                    stream := ((got.items[p + 5] & 0x7F) as i64 << 24) | (got.items[p + 6] as i64 << 16) | (got.items[p + 7] as i64 << 8) | got.items[p + 8] as i64;
+                    if got.items[p + 3] == 1 and stream == 1 { served = true; }
+                    p += 9 + length;
+                }
+                pump(1);
+                tries += 1;
+            }
+            try test.expectEqual(skipped, acc.filled);
+            try test.expect(served, "the response of stream 1");
+        }
+    }
+}
