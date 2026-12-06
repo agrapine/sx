@@ -225,6 +225,38 @@ test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
     }
 }
 
+test "sx test of files in two directories compiles each directory into a binary of its own and sums their results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "left");
+    try tmp.dir.createDirPath(io, "right");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "left/a.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"left passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "right/b.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"right passes\") {\n    try test.expectEqual(2, 2);\n}\n\n@test(\"right fails\") {\n    try test.expectEqual(2, 3);\n}\n",
+    });
+
+    const both = try runSxTest(a, io, abs_tmp, &.{"."});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, both.term);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "Compiled left/a.sx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "Compiled right/b.sx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "2 packages: 3 passed · 1 failed") != null);
+
+    const filtered = try runSxTest(a, io, abs_tmp, &.{ ".", "--filter", "right passes" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, filtered.term);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.stderr, "2 packages: 1 passed") != null);
+}
+
 test "a failed test names the sx test command that runs it alone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -23,6 +23,11 @@ const TestOpts = struct {
     explicit_opt: bool = false,
     progress_interval_s: i64 = 30,
     extra_args: std.ArrayList([]const u8) = .empty,
+    /// Set in the `sx test` of one package that a `sx test` of several
+    /// packages started: the file it writes its `PackageResult` to.
+    package_result: ?[]const u8 = null,
+    /// The flags of the command, for the `sx test` of each package.
+    package_flags: std.ArrayList([]const u8) = .empty,
 };
 
 pub fn run(
@@ -42,12 +47,22 @@ pub fn run(
     var after_dashdash = false;
     while (i < raw_args.len) : (i += 1) {
         const arg = raw_args[i];
+        const flag_start = i;
         if (after_dashdash) {
             try opts.extra_args.append(allocator, arg);
             continue;
         }
         if (std.mem.eql(u8, arg, "--")) {
             after_dashdash = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--package-result")) {
+            i += 1;
+            if (i >= raw_args.len) {
+                std.debug.print("error: --package-result requires a path\n", .{});
+                return error.CompileError;
+            }
+            opts.package_result = raw_args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--shallow")) {
@@ -228,14 +243,17 @@ pub fn run(
                 if (lhs.len > 0 and rhs.len > 0) {
                     try input_paths.append(allocator, lhs);
                     try opts.filters.append(allocator, rhs);
+                    try opts.package_flags.appendSlice(allocator, &.{ "--filter", rhs });
                     continue;
                 }
             }
             try input_paths.append(allocator, arg);
+            continue;
         } else {
             std.debug.print("error: unknown flag '{s}'\n", .{arg});
             return error.CompileError;
         }
+        try opts.package_flags.appendSlice(allocator, raw_args[flag_start .. i + 1]);
     }
 
     target_config.is_aot = true;
@@ -277,6 +295,11 @@ pub fn run(
         }
         timer.printAll();
         return;
+    }
+
+    if (opts.package_result == null and target_config.output_path == null and !target_config.emit_obj and !opts.no_run) {
+        const packages = try groupPackages(allocator, discovered.files);
+        if (packages.len > 1) return runPackages(allocator, io, packages, &opts, &timer);
     }
 
     // 2. Synthesize bundled root importing `test_runner.sx`, `build.sx`, and
@@ -565,6 +588,9 @@ pub fn run(
         if (runtime_selected == 0) {
             printComptimeSummary(allocator, comptime_passed, comptime_failed, comptime_skipped, comptime_dur_ns);
             timer.printAll();
+            if (opts.package_result) |path| {
+                return writePackageResult(allocator, io, path, .{ .comptime_counts = .{ comptime_passed, comptime_failed, comptime_skipped } });
+            }
             if (comptime_failed > 0) std.process.exit(1);
             return;
         }
@@ -573,43 +599,27 @@ pub fn run(
     const bin_path = bin_path_opt orelse return error.CompileError;
 
     // 6. Execute the standalone AOT test binary, forwarding runtime flags.
-    var argv = std.ArrayList([]const u8).empty;
-    try argv.append(allocator, bin_path);
-    for (opts.filters.items) |f| {
-        try argv.append(allocator, "--filter");
-        try argv.append(allocator, f);
-    }
-    for (opts.excludes.items) |e| {
-        try argv.append(allocator, "--exclude");
-        try argv.append(allocator, e);
-    }
-    if (opts.exact) try argv.append(allocator, "--exact");
-    if (opts.list_only) try argv.append(allocator, "--list");
-    if (opts.jobs) |j| {
-        try argv.append(allocator, "--jobs");
-        try argv.append(allocator, j);
-    }
-    if (opts.timeout) |t| {
-        try argv.append(allocator, "--timeout");
-        try argv.append(allocator, t);
-    }
-    if (opts.fail_fast) try argv.append(allocator, "--fail-fast");
-    if (opts.update_goldens) try argv.append(allocator, "--update-goldens");
-    if (opts.verbose) try argv.append(allocator, "--verbose");
-    if (opts.nocapture) try argv.append(allocator, "--nocapture");
-    if (opts.direct) try argv.append(allocator, "--direct");
-    if (opts.allow_empty) try argv.append(allocator, "--allow-empty");
-    if (opts.slowest) |n| try argv.appendSlice(allocator, &.{ "--slowest", n });
-    try argv.appendSlice(allocator, &.{ "--progress-interval", try std.fmt.allocPrint(allocator, "{d}", .{opts.progress_interval_s}) });
-    if (header_printed) try argv.append(allocator, "--header-printed");
+    var package_args = std.ArrayList([]const u8).empty;
+    if (header_printed) try package_args.append(allocator, "--header-printed");
     if (comptime_passed > 0 or comptime_failed > 0 or comptime_skipped > 0) {
-        try argv.append(allocator, "--comptime-summary");
-        try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}:{d}:{d}", .{ comptime_passed, comptime_failed, comptime_skipped }));
+        try package_args.append(allocator, "--comptime-summary");
+        try package_args.append(allocator, try std.fmt.allocPrint(allocator, "{d}:{d}:{d}", .{ comptime_passed, comptime_failed, comptime_skipped }));
     }
     for (comptime_failed_indices.items) |ct_idx| {
-        try argv.append(allocator, "--comptime-failed");
-        try argv.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{ct_idx}));
+        try package_args.append(allocator, "--comptime-failed");
+        try package_args.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{ct_idx}));
     }
+    if (opts.package_result) |path| {
+        const temporary = if (cleanup_tmp_bin) |p| std.mem.eql(u8, p, bin_path) else false;
+        if (temporary) cleanup_tmp_bin = null;
+        timer.printAll();
+        return writePackageResult(allocator, io, path, .{ .binary = .{ .path = bin_path, .temporary = temporary, .args = package_args.items } });
+    }
+
+    var argv = std.ArrayList([]const u8).empty;
+    try argv.append(allocator, bin_path);
+    try appendRuntimeArgs(allocator, &argv, &opts);
+    try argv.appendSlice(allocator, package_args.items);
     if (opts.extra_args.items.len > 0) {
         try argv.append(allocator, "--");
         for (opts.extra_args.items) |a| try argv.append(allocator, a);
@@ -641,6 +651,287 @@ pub fn run(
         },
         .unknown => std.process.exit(1),
     }
+}
+
+/// The runtime flags of `opts` for a test binary.
+fn appendRuntimeArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), opts: *const TestOpts) !void {
+    for (opts.filters.items) |f| {
+        try argv.append(allocator, "--filter");
+        try argv.append(allocator, f);
+    }
+    for (opts.excludes.items) |e| {
+        try argv.append(allocator, "--exclude");
+        try argv.append(allocator, e);
+    }
+    if (opts.exact) try argv.append(allocator, "--exact");
+    if (opts.list_only) try argv.append(allocator, "--list");
+    if (opts.jobs) |j| {
+        try argv.append(allocator, "--jobs");
+        try argv.append(allocator, j);
+    }
+    if (opts.timeout) |t| {
+        try argv.append(allocator, "--timeout");
+        try argv.append(allocator, t);
+    }
+    if (opts.fail_fast) try argv.append(allocator, "--fail-fast");
+    if (opts.update_goldens) try argv.append(allocator, "--update-goldens");
+    if (opts.verbose) try argv.append(allocator, "--verbose");
+    if (opts.nocapture) try argv.append(allocator, "--nocapture");
+    if (opts.direct) try argv.append(allocator, "--direct");
+    if (opts.allow_empty) try argv.append(allocator, "--allow-empty");
+    if (opts.slowest) |n| try argv.appendSlice(allocator, &.{ "--slowest", n });
+    try argv.appendSlice(allocator, &.{ "--progress-interval", try std.fmt.allocPrint(allocator, "{d}", .{opts.progress_interval_s}) });
+}
+
+/// The test files of one directory. A `sx test` of files in several
+/// directories compiles the files of each directory into a test binary of
+/// their own, each under its own cache key.
+const Package = struct {
+    dir: []const u8,
+    files: []const []const u8,
+};
+
+fn groupPackages(allocator: std.mem.Allocator, files: []const []const u8) ![]const Package {
+    var by_dir: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+    for (files) |file| {
+        const entry = try by_dir.getOrPut(allocator, std.fs.path.dirname(file) orelse ".");
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(allocator, file);
+    }
+    const packages = try allocator.alloc(Package, by_dir.count());
+    for (by_dir.keys(), by_dir.values(), packages) |dir, list, *package| package.* = .{ .dir = dir, .files = list.items };
+    std.mem.sort(Package, packages, {}, struct {
+        fn lessThan(_: void, a: Package, b: Package) bool {
+            return std.mem.lessThan(u8, a.dir, b.dir);
+        }
+    }.lessThan);
+    return packages;
+}
+
+/// What the `sx test` of one package (`--package-result <path>`) writes for
+/// the `sx test` that started it.
+const PackageResult = union(enum) {
+    binary: struct {
+        path: []const u8,
+        /// The binary is no cache entry: the starting `sx test` deletes it
+        /// after it ran.
+        temporary: bool,
+        /// The arguments of the binary besides the runtime flags of the command.
+        args: []const []const u8,
+    },
+    /// The package ran its compile-time tests and needs no binary: passed,
+    /// failed, skipped.
+    comptime_counts: [3]i64,
+};
+
+/// One line per field: `binary`, the path, `temporary` or `kept`, then each
+/// argument; or `comptime` and the three counts.
+fn writePackageResult(allocator: std.mem.Allocator, io: std.Io, path: []const u8, result: PackageResult) !void {
+    var text: std.ArrayList(u8) = .empty;
+    switch (result) {
+        .binary => |bin| {
+            try text.print(allocator, "binary\n{s}\n{s}\n", .{ bin.path, if (bin.temporary) "temporary" else "kept" });
+            for (bin.args) |arg| try text.print(allocator, "{s}\n", .{arg});
+        },
+        .comptime_counts => |counts| try text.print(allocator, "comptime\n{d} {d} {d}\n", .{ counts[0], counts[1], counts[2] }),
+    }
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = text.items });
+}
+
+fn readPackageResult(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !PackageResult {
+    const text = try std.Io.Dir.readFileAlloc(.cwd(), io, path, allocator, .limited(1024 * 1024));
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    const kind = lines.next() orelse return error.InvalidPackageResult;
+    if (std.mem.eql(u8, kind, "comptime")) {
+        var counts: [3]i64 = undefined;
+        var fields = std.mem.tokenizeScalar(u8, lines.next() orelse return error.InvalidPackageResult, ' ');
+        for (&counts) |*count| count.* = try std.fmt.parseInt(i64, fields.next() orelse return error.InvalidPackageResult, 10);
+        return .{ .comptime_counts = counts };
+    }
+    if (!std.mem.eql(u8, kind, "binary")) return error.InvalidPackageResult;
+    const bin_path = lines.next() orelse return error.InvalidPackageResult;
+    const temporary = std.mem.eql(u8, lines.next() orelse return error.InvalidPackageResult, "temporary");
+    var args: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |arg| try args.append(allocator, arg);
+    return .{ .binary = .{ .path = bin_path, .temporary = temporary, .args = args.items } };
+}
+
+const PackageBuild = struct {
+    argv: []const []const u8,
+    log: std.Io.File,
+    term: ?std.process.Child.Term = null,
+};
+
+/// Compiles the packages on threads, each in a `sx test --package-result`
+/// process. `run` must not allocate: `sx.heap.allocator` serves one thread.
+const PackageBuilds = struct {
+    io: std.Io,
+    builds: []PackageBuild,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *PackageBuilds) void {
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.builds.len) return;
+            const build = &self.builds[idx];
+            var child = std.process.spawn(self.io, .{
+                .argv = build.argv,
+                .stdin = .ignore,
+                .stdout = .{ .file = build.log },
+                .stderr = .{ .file = build.log },
+            }) catch continue;
+            build.term = child.wait(self.io) catch null;
+        }
+    }
+};
+
+/// Compiles each package in a process of its own, all at one time up to the
+/// CPU count, then runs the test binaries one after the other and sums them.
+/// The output of each package's compile shows before its binary runs.
+fn runPackages(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    packages: []const Package,
+    opts: *const TestOpts,
+    timer: *main.Timing,
+) !void {
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    var rand_id: u64 = undefined;
+    io.random(std.mem.asBytes(&rand_id));
+    const scratch = try std.fmt.allocPrint(allocator, ".sx-tmp/sx-test-packages-{x:0>16}", .{rand_id});
+    try std.Io.Dir.createDirPath(.cwd(), io, scratch);
+    defer std.Io.Dir.deleteTree(.cwd(), io, scratch) catch {};
+
+    const builds = try allocator.alloc(PackageBuild, packages.len);
+    const log_paths = try allocator.alloc([]const u8, packages.len);
+    const result_paths = try allocator.alloc([]const u8, packages.len);
+    for (packages, builds, log_paths, result_paths, 0..) |package, *build, *log_path, *result_path, idx| {
+        log_path.* = try std.fmt.allocPrint(allocator, "{s}/{d}.log", .{ scratch, idx });
+        result_path.* = try std.fmt.allocPrint(allocator, "{s}/{d}.result", .{ scratch, idx });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(allocator, &.{ self_exe, "test", "--package-result", result_path.*, "--allow-empty" });
+        try argv.appendSlice(allocator, opts.package_flags.items);
+        try argv.appendSlice(allocator, package.files);
+        build.* = .{ .argv = argv.items, .log = try std.Io.Dir.createFile(.cwd(), io, log_path.*, .{}) };
+    }
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    timer.mark();
+    var pool: PackageBuilds = .{ .io = io, .builds = builds };
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const threads = try allocator.alloc(std.Thread, @min(builds.len, @max(1, cpus)));
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, PackageBuilds.run, .{&pool}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) pool.run();
+    for (threads[0..spawned]) |t| t.join();
+    for (builds) |build| build.log.close(io);
+    timer.record("compile");
+
+    timer.mark();
+    var totals: [4]i64 = @splat(0);
+    var not_compiled: usize = 0;
+    var any_failed = false;
+    for (packages, builds, log_paths, result_paths, 0..) |package, build, log_path, result_path, idx| {
+        if (opts.fail_fast and any_failed) break;
+        writeStderr(std.Io.Dir.readFileAlloc(.cwd(), io, log_path, allocator, .unlimited) catch "");
+        const compiled = if (build.term) |term| term == .exited and term.exited == 0 else false;
+        const result = if (compiled) readPackageResult(allocator, io, result_path) catch null else null;
+        switch (result orelse {
+            std.debug.print("error: the tests of {s} did not compile\n", .{package.dir});
+            not_compiled += 1;
+            any_failed = true;
+            continue;
+        }) {
+            .comptime_counts => |counts| {
+                for (totals[0..3], counts) |*total, count| total.* += count;
+                if (counts[1] > 0) any_failed = true;
+            },
+            .binary => |bin| {
+                const summary_path = try std.fmt.allocPrint(allocator, "{s}/{d}.summary", .{ scratch, idx });
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.append(allocator, bin.path);
+                try appendRuntimeArgs(allocator, &argv, opts);
+                try argv.appendSlice(allocator, bin.args);
+                try argv.appendSlice(allocator, &.{ "--allow-empty", "--summary-file", summary_path });
+                if (opts.extra_args.items.len > 0) {
+                    try argv.append(allocator, "--");
+                    try argv.appendSlice(allocator, opts.extra_args.items);
+                }
+                defer if (bin.temporary) std.Io.Dir.deleteFile(.cwd(), io, bin.path) catch {};
+                var child = std.process.spawn(io, .{ .argv = argv.items }) catch {
+                    std.debug.print("error: failed to launch test binary '{s}'\n", .{bin.path});
+                    any_failed = true;
+                    continue;
+                };
+                const term = child.wait(io) catch {
+                    std.debug.print("error: test binary execution failed\n", .{});
+                    any_failed = true;
+                    continue;
+                };
+                if (!(term == .exited and term.exited == 0)) any_failed = true;
+                if (term == .signal) std.debug.print("error: the test binary of {s} ended on signal {s} ({d})\n", .{
+                    package.dir,
+                    std.enums.tagName(std.posix.SIG, term.signal) orelse "unknown",
+                    @intFromEnum(term.signal),
+                });
+                const summary = std.Io.Dir.readFileAlloc(.cwd(), io, summary_path, allocator, .limited(4096)) catch continue;
+                var fields = std.mem.tokenizeAny(u8, summary, " \n");
+                for (&totals) |*total| total.* += std.fmt.parseInt(i64, fields.next() orelse break, 10) catch break;
+            },
+        }
+    }
+    timer.record("exec");
+
+    if (!opts.list_only) {
+        const dur_ns: i64 = @intCast(@max(0, start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
+        printPackagesSummary(allocator, totals, not_compiled, packages.len, dur_ns);
+        if (opts.filters.items.len > 0 and !opts.allow_empty and totals[0] + totals[1] + totals[2] == 0 and not_compiled == 0) {
+            printNoTestMatches(opts.filters.items);
+            any_failed = true;
+        }
+    }
+    timer.printAll();
+    if (any_failed) std.process.exit(1);
+}
+
+/// The sum of the packages' summaries: passed, failed, skipped, goldens
+/// updated.
+fn printPackagesSummary(allocator: std.mem.Allocator, totals: [4]i64, not_compiled: usize, package_count: usize, dur_ns: i64) void {
+    const color = useStderrColor();
+    const c_reset: []const u8 = if (color) "\x1b[0m" else "";
+    const c_bold: []const u8 = if (color) "\x1b[1m" else "";
+    const c_dim: []const u8 = if (color) "\x1b[2m" else "";
+    const c_green: []const u8 = if (color) "\x1b[1;32m" else "";
+    const c_red: []const u8 = if (color) "\x1b[1;31m" else "";
+    const c_yellow: []const u8 = if (color) "\x1b[33m" else "";
+    const c_cyan: []const u8 = if (color) "\x1b[36m" else "";
+    const failed = totals[1] > 0 or not_compiled > 0;
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    out.print(allocator, "{s}════════════════════════════════════════════════════════{s}\n", .{ c_dim, c_reset }) catch return;
+    out.print(allocator, "{s}{s}{s}{s}{d} packages:{s} {s}{d} passed{s}", .{
+        if (failed) c_red else c_green,
+        if (failed) "  ✗  " else "  ✓  ",
+        c_reset,
+        c_bold,
+        package_count,
+        c_reset,
+        if (totals[0] > 0) c_green else c_dim,
+        totals[0],
+        c_reset,
+    }) catch return;
+    if (totals[1] > 0) out.print(allocator, " · {s}{d} failed{s}", .{ c_red, totals[1], c_reset }) catch return;
+    if (not_compiled > 0) out.print(allocator, " · {s}{d} not compiled{s}", .{ c_red, not_compiled, c_reset }) catch return;
+    if (totals[2] > 0) out.print(allocator, " · {s}{d} skipped{s}", .{ c_yellow, totals[2], c_reset }) catch return;
+    if (totals[3] > 0) out.print(allocator, " · {s}{d} golden{s} updated{s}", .{ c_cyan, totals[3], if (totals[3] != 1) "s" else "", c_reset }) catch return;
+    const d_str = formatDur(allocator, dur_ns) catch return;
+    defer allocator.free(d_str);
+    out.print(allocator, "  {s}({s}){s}\n", .{ c_dim, d_str, c_reset }) catch return;
+    writeStderr(out.items);
 }
 
 fn printNoTestMatches(filters: []const []const u8) void {
