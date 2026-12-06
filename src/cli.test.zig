@@ -850,7 +850,7 @@ test "the unit tests run with the library of this checkout as SX_STDLIB_PATH, wh
     try std.testing.expectEqualStrings(corpus_paths.library_dir, std.mem.span(value));
 }
 
-test "the clang_shim.cpp compile carries the target and the CPU of the build" {
+test "a configure for an OS other than the host's runs no g++, and the clang_shim.cpp compile carries the target and the CPU of the build" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -862,15 +862,18 @@ test "the clang_shim.cpp compile carries the target and the CPU of the build" {
     // With an LLVM prefix that holds no headers, the compile of the shim
     // fails at its first LLVM header, and the compile of sx, which links the
     // shim object, never starts. The prefix is also new to the build cache,
-    // so the build runs the compile and prints its command.
+    // so the build runs the compile and prints its command. The PATH of the
+    // build is the empty prefix: it holds no g++.
+    const target = if (@import("builtin").os.tag == .linux) "aarch64-macos" else "x86_64-linux-gnu";
     const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
     var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    try env.put("PATH", dir);
     const r = try std.process.run(a, io, .{
         .argv = &.{
             corpus_paths.zig_exe,
             "build",
             "sx",
-            "-Dtarget=x86_64-linux-gnu",
+            try std.fmt.allocPrint(a, "-Dtarget={s}", .{target}),
             "-Dcpu=baseline",
             try std.fmt.allocPrint(a, "-Dllvm-prefix={s}", .{dir}),
             "--prefix",
@@ -884,6 +887,52 @@ test "the clang_shim.cpp compile carries the target and the CPU of the build" {
     const command = while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "clang_shim.cpp") != null) break line;
     } else return error.TestExpectedShimCompile;
-    try std.testing.expect(std.mem.indexOf(u8, command, "-target x86_64-linux-gnu ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, command, try std.fmt.allocPrint(a, "-target {s} ", .{target})) != null);
     try std.testing.expect(std.mem.indexOf(u8, command, "-mcpu=baseline ") != null);
+}
+
+test "the corpus run of zig build gives sx the library of this checkout over a conflicting SX_STDLIB_PATH" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.createDirPath(io, "modules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules/std.sx", .data = "ShadowLibraryOnly :: 1;\n" });
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    try env.put("SX_STDLIB_PATH", dir);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ corpus_paths.zig_exe, "build", "test-corpus", "-Dname=examples/generics/0205-generics-generic-method-dot-call.sx" });
+    try argv.appendSlice(a, corpus_paths.configure_args);
+    // The corpus runner fails when the name selects no example.
+    const r = try std.process.run(a, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = corpus_paths.build_root },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+}
+
+test "an option of the installed sx given two times fails the configure with the error of the option and no panic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ corpus_paths.zig_exe, "build", "-l" });
+    try argv.appendSlice(a, corpus_paths.configure_args);
+    try argv.appendSlice(a, &.{ "-Dversion=1", "-Dversion=2" });
+    const r = try std.process.run(a, testIo(), .{
+        .argv = argv.items,
+        .cwd = .{ .path = corpus_paths.build_root },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: Expected -Dversion to be a string, but received a list.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "panic") == null);
 }

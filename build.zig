@@ -115,8 +115,11 @@ pub fn build(b: *std.Build) void {
     // compiles against the same C++ stdlib `libclang-cpp` uses (the std:: ABI
     // must match across the call boundary; zig's bundled libc++ would mismatch).
     // Discover the headers from g++'s version (e.g. 13 → /usr/include/c++/13 +
-    // the arch-specific bits/ dir). Native-Linux build only.
-    if (builtin.os.tag == .linux and target_os == .linux) {
+    // the arch-specific bits/ dir). A host that is not Linux has no libstdc++
+    // of a Linux target: there the shim compiles against zig's libc++, and no
+    // g++ runs.
+    const system_libstdcxx = builtin.os.tag == .linux and target_os == .linux;
+    if (system_libstdcxx) {
         const gxxver = std.mem.trim(u8, b.run(&.{ "g++", "-dumpversion" }), " \t\r\n");
         const host_arch = @tagName(target.result.cpu.arch);
         cpp_flags.appendSlice(b.allocator, &.{
@@ -234,41 +237,24 @@ pub fn build(b: *std.Build) void {
                 mod.addLibraryPath(.{ .cwd_relative = "/usr/lib/" ++ multiarch });
             }
         }
-
-        // LLVM is C++ — link the C++ standard library.
-        // Windows/MSVC: msvcprt already linked above
-        // Linux (apt LLVM): compiled with GCC, needs libstdc++
-        // macOS (Homebrew LLVM): compiled with Clang, needs libc++
-        if (target_os == .linux) {
-            // Link the REAL system libstdc++ to match apt's libclang-cpp and the
-            // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
-            // does not work here: zig special-cases C++ stdlib names
-            // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
-            // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
-            // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
-            const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
-            mod.addObjectFile(.{ .cwd_relative = libstdcxx });
-        } else if (target_os != .windows) {
-            mod.link_libcpp = true;
-        }
     } else {
         mod.linkSystemLibrary("LLVM-22", .{});
         mod.linkSystemLibrary("clang-cpp", .{});
-        // clang-cpp is C++ — link the matching C++ stdlib. macOS Homebrew LLVM
-        // is libc++; Linux apt LLVM is libstdc++ (so clang_shim.cpp, compiled
-        // against libstdc++ above, links the same one — no std:: ABI split).
-        if (target_os == .linux) {
-            // Link the REAL system libstdc++ to match apt's libclang-cpp and the
-            // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
-            // does not work here: zig special-cases C++ stdlib names
-            // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
-            // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
-            // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
-            const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
-            mod.addObjectFile(.{ .cwd_relative = libstdcxx });
-        } else if (target_os != .windows) {
-            mod.link_libcpp = true;
-        }
+    }
+    // LLVM is C++: link the C++ standard library that clang_shim.cpp compiles
+    // against. Linux apt LLVM is libstdc++, macOS Homebrew LLVM is libc++, and
+    // the static Windows link takes msvcprt above.
+    if (system_libstdcxx) {
+        // Link the REAL system libstdc++ to match apt's libclang-cpp and the
+        // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
+        // does not work here: zig special-cases C++ stdlib names
+        // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
+        // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
+        // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
+        const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
+        mod.addObjectFile(.{ .cwd_relative = libstdcxx });
+    } else if (target_os != .windows) {
+        mod.link_libcpp = true;
     }
 
     const exe = b.addExecutable(.{
@@ -356,6 +342,13 @@ pub fn build(b: *std.Build) void {
     // src/cli.test.zig runs `zig build` in this checkout.
     corpus_opts.addOption([]const u8, "zig_exe", b.graph.zig_exe);
     corpus_opts.addOption([]const u8, "build_root", b.path("").getPath(b));
+    // A nested `zig build` in a test passes these arguments, so that its
+    // install step reuses this build's sx and does not install another over
+    // it.
+    var configure_args: std.ArrayList([]const u8) = .empty;
+    configure_args.appendSlice(b.allocator, &.{ "--prefix", b.install_prefix, b.fmt("-Doptimize={t}", .{optimize}) }) catch @panic("OOM");
+    configure_args.appendSlice(b.allocator, installOptionArgs(b.allocator, &b.user_input_options) catch @panic("OOM")) catch @panic("OOM");
+    corpus_opts.addOption([]const []const u8, "configure_args", configure_args.items);
     // One module for every importer: the LSP sweep imports it next to `sx`,
     // and a compilation rejects one file in two modules.
     const corpus_paths_mod = corpus_opts.createModule();
@@ -380,7 +373,7 @@ pub fn build(b: *std.Build) void {
     const test_filters = b.option(
         []const []const u8,
         "test-filter",
-        "Run only the lexer and compiler unit tests whose names contain a filter",
+        "Run only the unit tests of the lexer, the compiler and build.zig whose names contain a filter",
     ) orelse &.{};
 
     const mod_tests = b.addTest(.{
@@ -405,15 +398,26 @@ pub fn build(b: *std.Build) void {
     });
     const run_lex_tests = b.addRunArtifact(lex_tests);
 
+    const build_tests = b.addTest(.{
+        .name = "build",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build.zig"),
+            .target = b.graph.host,
+        }),
+        .filters = test_filters,
+    });
+    const run_build_tests = b.addRunArtifact(build_tests);
+
     const fmt_check = b.addFmt(.{
         .paths = &.{ "build.zig", "build.zig.zon", "bench", "src" },
         .check = true,
     });
 
-    const unit_step = b.step("test-unit", "Install sx, run the lexer and compiler unit tests and check the Zig formatting");
+    const unit_step = b.step("test-unit", "Install sx, run the unit tests of the lexer, the compiler and build.zig, and check the Zig formatting");
     unit_step.dependOn(b.getInstallStep());
     unit_step.dependOn(&run_lex_tests.step);
     unit_step.dependOn(&run_mod_tests.step);
+    unit_step.dependOn(&run_build_tests.step);
     unit_step.dependOn(&fmt_check.step);
 
     const fmt_step = b.step("test-fmt", "Check the Zig formatting");
@@ -568,4 +572,40 @@ fn libFileNames(b: *std.Build, dir_path: []const u8, prefix: []const u8, suffix:
 
 fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.order(u8, lhs, rhs) == .lt;
+}
+
+/// The `-D` options other than `-Doptimize` that select the installed sx.
+/// `build` passes the resolved `-Doptimize`, which `--release` also sets.
+const install_option_names = [_][]const u8{ "target", "cpu", "ofmt", "dynamic-linker", "version", "verify-lookup-memo", "static-llvm", "llvm-prefix" };
+
+/// The arguments that give a nested `zig build` the options of
+/// `install_option_names` that the user gave.
+fn installOptionArgs(gpa: std.mem.Allocator, user_input_options: *const @FieldType(std.Build, "user_input_options")) std.mem.Allocator.Error![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    for (install_option_names) |name| {
+        const option = user_input_options.get(name) orelse continue;
+        try args.append(gpa, switch (option.value) {
+            .flag => try std.fmt.allocPrint(gpa, "-D{s}", .{name}),
+            .scalar => |value| try std.fmt.allocPrint(gpa, "-D{s}={s}", .{ name, value }),
+            // The `b.option` of the name rejected this value (a repeated
+            // option gives a list), and the configure fails when `build`
+            // returns.
+            else => continue,
+        });
+    }
+    return args.toOwnedSlice(gpa);
+}
+
+test "a nested zig build gets the options of the installed sx that the user gave, and no other option" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var options: @FieldType(std.Build, "user_input_options") = .init(a);
+    try options.put("ofmt", .{ .name = "ofmt", .value = .{ .scalar = "c" }, .used = true });
+    try options.put("static-llvm", .{ .name = "static-llvm", .value = .flag, .used = true });
+    try options.put("jobs", .{ .name = "jobs", .value = .{ .scalar = "4" }, .used = true });
+    const args = try installOptionArgs(a, &options);
+    try std.testing.expectEqual(2, args.len);
+    try std.testing.expectEqualStrings("-Dofmt=c", args[0]);
+    try std.testing.expectEqualStrings("-Dstatic-llvm", args[1]);
 }
