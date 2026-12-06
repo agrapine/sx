@@ -7026,7 +7026,17 @@ sx run <file.sx>             Compile and run
 sx build <file.sx>           Compile to binary
 sx test [options] [paths...] Discover and run `@test` blocks
 sx lsp                       Start language server (LSP)
+sx --batch                   Run sx commands that stdin gives, one after the other
 ```
+
+`sx --batch` reads jobs on stdin. A job is the argument count, then each
+argument after `sx`, each ended by a NUL byte. The answer to a job on stdout
+is the line `exit <code> <stdout length> <stderr length>` (or `signal
+<number> ...` when the job ended on a signal), then the job's stdout and its
+stderr. The worker parses the files that `modules/std.sx` reaches once, and
+runs each job in a forked process: a job sees no state of an earlier job. A
+job that runs longer than 180 seconds ends on SIGALRM. Windows has no fork,
+so `sx --batch` exits 1 there.
 
 ### Testing (`@test` and `sx test`)
 
@@ -7077,6 +7087,17 @@ summary. `--time` also names the decision about the cached test binary: a
 hit, a miss, or why the cache is off or does not store the binary. A test
 binary that ends on a signal gives the name of the signal.
 
+The test files of one directory are a package. When the targeted files are
+in more than one directory, and no `-o`, `--emit-obj` or `--no-run` is
+given, `sx test` compiles each package into a test binary of its own, under
+its own cache key, in `sx test` processes that run at one time up to the CPU
+count. As the compile of a package ends, `sx test` prints its output and
+runs its binary. The binaries run one after the other. At the end,
+`sx test` prints the sum of the packages: `✓  <N> packages: <passed> passed
+· <failed> failed · <skipped> skipped`, and `<K> not compiled` for each
+package whose compile failed. A filter that matches no test in any package
+exits 1.
+
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
 `--progress-interval` seconds (default 30) until the compile completes. A
@@ -7121,6 +7142,7 @@ a warnings-only build still exits 0.
 
 - `c/<hh>/<key>.o`: the object of each `@import c` source. It does not depend on the `sx` compiler. A linked build gives the linker each such object at this path. The key of an object includes the content of the source, of the headers of its unit, and of each file that the source reaches.
 - `sx-<compiler>/<hh>/<key>.run` and `<key>.test`: the `sx run --cache` objects and the `sx test` binaries of one compiler. The key of a `.test` binary includes the content of the headers and the sources of each `@import c` unit, and of each file that they reach. The key of a `.run` object includes the content of the headers and of the files that they reach: `sx run` compiles the sources through `c/` on each run.
+- `sx-<compiler>/<hh>/<key>.test-comptime`: the counts of the compile-time tests of a run whose compile-time tests all passed, under the key of the test binary and of the `--filter`, `--exclude` and `--exact` of the run. A later run with the same key takes the counts and does not lower the program to run these tests again. A `--verbose` or `--nocapture` run does not use the record.
 - `sx-<compiler>/used`: its modification time is the last use of the generation of that compiler.
 
 A C file reaches the files of its `#include` directives and the files that those files reach. A quoted `#include "x"` resolves in the directory of the file that holds it, then in the directories of the `@include` headers of the unit. An angle `#include <x>` resolves in the directories of the `@include` headers only. An `#include` that resolves in none of these directories, such as `<stdio.h>`, reaches no file.

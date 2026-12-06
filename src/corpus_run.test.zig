@@ -14,7 +14,10 @@ const corpus_paths = @import("corpus_paths");
 //
 // Each example runs in its OWN subprocess (via std.process.run), so a crashing
 // example reports its exit code (or 128+signal, matching a shell's `$?`) instead
-// of taking down the test binary. A per-run deadline guards against hangs.
+// of taking down the test binary. A per-run deadline guards against hangs. The
+// `sx ir` checks and the compile of each `diagnostics` example run in a
+// `sx --batch` worker of the pool thread instead: each job runs in a forked
+// child of a worker that loaded LLVM and Clang and parsed the stdlib once.
 //
 // Execution model: the sweep first collects every runnable item (all categories,
 // sequential directory walk), then runs them on a worker-thread pool
