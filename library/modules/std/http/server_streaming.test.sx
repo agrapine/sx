@@ -755,9 +755,23 @@ handlerFlush :: scope {
     Seen :: struct {
         deadline: bool = false;
         earlyRead: i64 = 0;
+        dropped: i64 = 0;
+    }
+
+    onTake :: (state: *void, link: http.Link) {}
+
+    onDrop :: (state: *void) {
+        seen : *Seen = state;
+        seen.dropped += 1;
     }
 
     route :: (seen: *Seen, req: *http.Request, resp: *http.Response) {
+        if req.path == "/switch" {
+            resp.flush() catch { return; };
+            resp.write("x") catch { return; };
+            resp.upgrade = http.Upgrade{ take = onTake, drop = onDrop, state = seen };
+            return;
+        }
         if req.path == "/early" {
             resp.write("early") catch { return; };
             resp.flush() catch { return; };
@@ -818,6 +832,18 @@ handlerFlush :: scope {
 
     startsWith :: (s: string, p: string) -> bool => s.len >= p.len and s[0 .. p.len] == p;
 
+    // True where the stream of `fd` ends within 2 s with no byte.
+    endsSoon :: (fd: i32) -> bool {
+        b : [1]u8 = ---;
+        for t in 0..2000 {
+            pump(1);
+            n, re := socket.readNb(fd, *b[0], 1);
+            if re == .Closed { return true; }
+            if !re and n > 0 { return false; }
+        }
+        false
+    }
+
     // A flush over a streamed upload that did not end: a later read of the
     // body fails, and the connection closes after the response.
     early :: (port: i64, seen: *Seen) -> ! {
@@ -831,7 +857,21 @@ handlerFlush :: scope {
         try test.expectEqual(seen.earlyRead, -1);
     }
 
-    @test("a handler on a connection task streams chunks after a flush, and the connection serves the next request") {
+    // A switch that a handler asks for after its head: the server drops it,
+    // ends the stream, and closes the connection.
+    switchAfterHead :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "GET /switch HTTP/1.1\r\nHost: t\r\n\r\n");
+        got := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
+        try test.expect(contains(got, "\r\n\r\n1\r\nx\r\n0\r\n\r\n"), "the stream ends");
+        try test.expect(endsSoon(fd), "the connection closes");
+        try test.expectEqual(seen.dropped, 1);
+    }
+
+    @test("a handler on a connection task streams chunks after a flush, the connection serves the next request, an early flush ends the body, and a switch after the head is dropped") {
         seen : Seen = .{};
         srv := try http.Server.init(.{ port = 0, maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
         defer srv.close();
@@ -857,6 +897,7 @@ handlerFlush :: scope {
         next := string{ ptr = *rbuf[0], len = n };
         try test.expect(startsWith(next, "HTTP/1.1 200 OK\r\n") and contains(next, "\r\n\r\nok"), "next request");
         try early(srv.cfg.port, *seen);
+        try switchAfterHead(srv.cfg.port, *seen);
     }
 
     @test("a stop of a server on connection tasks waits for a request in flight and cancels a streaming handler") {
@@ -884,7 +925,7 @@ handlerFlush :: scope {
         try test.expect(took < 1000, "the stop ends the stream");
     }
 
-    @test("a handler on a worker loop streams to HTTP/1.0 without chunks, and its write past its deadline raises Deadline") {
+    @test("a handler on a worker loop streams to HTTP/1.0 without chunks, its write past its deadline raises Deadline, an early flush ends the body, and a switch after the head is dropped") {
         seen : Seen = .{};
         ev : io.Evented = .{ threadLimit = 0 };
         ev.setup() catch { @panic("no setup of io.Evented"); };
@@ -910,6 +951,7 @@ handlerFlush :: scope {
             try test.expect(contains(dl, "Transfer-Encoding: chunked\r\n") and !contains(dl, "late"), "the last chunk alone");
             try test.expect(seen.deadline, "Deadline");
             try early(srv.cfg.port, *seen);
+            try switchAfterHead(srv.cfg.port, *seen);
         }
     }
 }
