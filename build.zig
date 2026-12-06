@@ -469,24 +469,29 @@ pub fn build(b: *std.Build) void {
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
     // host-target build alone cannot tell whether that code still compiles
-    // there. Semantically analyze it against linux on every host. The root
-    // (src/imports.linux_check.zig) references only the path decls, so this
-    // needs libc and nothing else: no LLVM headers, no link step.
-    const imports_linux_check = b.addObject(.{
-        .name = "imports-linux-check",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/imports.linux_check.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .x86_64,
-                .os_tag = .linux,
-                .abi = .gnu,
+    // on another OS. Semantically analyze it against each release target on
+    // every host. The root (src/imports.cross_check.zig) references only the
+    // path decls, so this needs libc and nothing else: no LLVM headers, no
+    // link step.
+    const cross_step = b.step("test-cross", "Analyze the path layer against each release target");
+    const cross_targets = [_]std.Target.Query{
+        .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
+    };
+    for (cross_targets) |query| {
+        const imports_cross_check = b.addObject(.{
+            .name = b.fmt("imports-cross-check-{s}", .{query.zigTriple(b.allocator) catch @panic("OOM")}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/imports.cross_check.zig"),
+                .target = b.resolveTargetQuery(query),
+                .optimize = .Debug,
+                .link_libc = true,
             }),
-            .optimize = .Debug,
-            .link_libc = true,
-        }),
-    });
-    const cross_step = b.step("test-cross", "Analyze the path layer against x86_64 Linux");
-    cross_step.dependOn(&imports_linux_check.step);
+        });
+        cross_step.dependOn(&imports_cross_check.step);
+    }
 
     // The comptime-evaluation suspension substrate switches stacks under a full
     // register clobber, so its correctness is a CODEGEN property: a Debug build
@@ -518,7 +523,8 @@ pub fn build(b: *std.Build) void {
 /// The LLVM 22 prefix of the host's package manager: Homebrew on macOS, whose
 /// prefix differs per CPU, the LLVM installer on Windows, and apt.llvm.org on
 /// Linux. A Linux host without the apt layout can hold a Homebrew layout at
-/// /opt/homebrew/opt/llvm@22.
+/// /opt/homebrew/opt/llvm@22. A candidate counts only when it holds the LLVM C
+/// headers.
 fn defaultLlvmPrefix(io: std.Io) []const u8 {
     const candidates: []const []const u8 = switch (builtin.os.tag) {
         .macos => switch (builtin.cpu.arch) {
@@ -529,14 +535,16 @@ fn defaultLlvmPrefix(io: std.Io) []const u8 {
         else => &.{ "/usr/lib/llvm-22", "/opt/homebrew/opt/llvm@22" },
     };
     for (candidates) |prefix| {
-        std.Io.Dir.accessAbsolute(io, prefix, .{}) catch continue;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const core_h = std.fmt.bufPrint(&buf, "{s}/include/llvm-c/Core.h", .{prefix}) catch continue;
+        std.Io.Dir.accessAbsolute(io, core_h, .{}) catch continue;
         return prefix;
     }
     return candidates[0];
 }
 
 /// The names of the entries of `dir_path` that start with `prefix` and end
-/// with `suffix`, sorted.
+/// with `suffix`, sorted. Stops the build when no entry matches.
 fn libFileNames(b: *std.Build, dir_path: []const u8, prefix: []const u8, suffix: []const u8) []const []const u8 {
     const io = b.graph.io;
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err|
@@ -549,6 +557,8 @@ fn libFileNames(b: *std.Build, dir_path: []const u8, prefix: []const u8, suffix:
         if (!std.mem.startsWith(u8, entry.name, prefix) or !std.mem.endsWith(u8, entry.name, suffix)) continue;
         names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
     }
+    if (names.items.len == 0)
+        std.process.fatal("the LLVM library directory '{s}' holds no '{s}*{s}' library", .{ dir_path, prefix, suffix });
     std.mem.sort([]const u8, names.items, {}, lessThanBytes);
     return names.items;
 }

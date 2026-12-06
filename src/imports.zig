@@ -269,9 +269,46 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
 /// A file's `(device, inode)` pair in the integer types its platform reports,
 /// compared field-wise. Zig defines `std.c.Stat` and `std.posix.Stat` as
 /// `void` on linux, so linux carries statx's split major/minor device id.
+/// The C runtime of windows reports no inode, so windows carries the volume
+/// serial number and the file index of the open file.
 pub const FileIdentity = switch (builtin.os.tag) {
     .linux => struct { dev_major: u32, dev_minor: u32, ino: u64 },
+    .windows => struct { volume: u32, index: u64 },
     else => struct { dev: std.c.dev_t, ino: std.c.ino_t },
+};
+
+const win32 = struct {
+    const windows = std.os.windows;
+    const share_all: windows.DWORD = 0x1 | 0x2 | 0x4;
+    const open_existing: windows.DWORD = 3;
+    /// Lets `CreateFileW` open a directory.
+    const backup_semantics: windows.DWORD = 0x02000000;
+    const attribute_directory: windows.DWORD = 0x10;
+
+    const FileInformation = extern struct {
+        attributes: windows.DWORD,
+        creation_time: windows.FILETIME,
+        last_access_time: windows.FILETIME,
+        last_write_time: windows.FILETIME,
+        volume_serial_number: windows.DWORD,
+        size_high: windows.DWORD,
+        size_low: windows.DWORD,
+        number_of_links: windows.DWORD,
+        index_high: windows.DWORD,
+        index_low: windows.DWORD,
+    };
+
+    extern "kernel32" fn CreateFileW(
+        name: windows.LPCWSTR,
+        access: windows.DWORD,
+        share: windows.DWORD,
+        security: ?*windows.SECURITY_ATTRIBUTES,
+        disposition: windows.DWORD,
+        flags: windows.DWORD,
+        template: ?windows.HANDLE,
+    ) callconv(.winapi) windows.HANDLE;
+    extern "kernel32" fn GetFileInformationByHandle(file: windows.HANDLE, info: *FileInformation) callconv(.winapi) c_int;
+    extern "kernel32" fn CloseHandle(object: windows.HANDLE) callconv(.winapi) c_int;
 };
 
 const PathStat = struct { identity: FileIdentity, is_directory: bool };
@@ -287,6 +324,25 @@ fn statPath(path: [:0]const u8) ?PathStat {
             return .{
                 .identity = .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino },
                 .is_directory = linux.S.ISDIR(st.mode),
+            };
+        },
+        .windows => {
+            var wide: [std.os.windows.PATH_MAX_WIDE:0]u16 = undefined;
+            // A WTF-8 path of n bytes is at most n WTF-16 code units.
+            if (path.len > wide.len) return null;
+            const len = std.unicode.wtf8ToWtf16Le(&wide, path) catch return null;
+            wide[len] = 0;
+            const file = win32.CreateFileW(&wide, 0, win32.share_all, null, win32.open_existing, win32.backup_semantics, null);
+            if (file == std.os.windows.INVALID_HANDLE_VALUE) return null;
+            defer _ = win32.CloseHandle(file);
+            var info: win32.FileInformation = undefined;
+            if (win32.GetFileInformationByHandle(file, &info) == 0) return null;
+            return .{
+                .identity = .{
+                    .volume = info.volume_serial_number,
+                    .index = @as(u64, info.index_high) << 32 | info.index_low,
+                },
+                .is_directory = info.attributes & win32.attribute_directory != 0,
             };
         },
         else => {
