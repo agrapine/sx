@@ -520,9 +520,12 @@ private ConnExt :: struct {
     vecPin: bool = false;
     vecReadBuf: [*]u8 = null;
     vecReadCap: u32 = 0;
-    // The two slices and the message of a send of `vecBody`.
-    vecIov: [2]sysio.IoVec = ---;
+    // The slices and the message of a send of `vecBody`, or of a chunk of a
+    // streaming handler.
+    vecIov: [3]sysio.IoVec = ---;
     vecMsg: sysio.MsgHdr = ---;
+    // The stream whose ring send is in flight (`liveSendRing`).
+    liveSink: ?*LiveSink = null;
 }
 
 // The state bits of a slot (`Conn.bits`).
@@ -951,6 +954,14 @@ private LiveSink :: struct {
     fault: bool = false;
     // The head carried a framing field: the response is a 500.
     refused: bool = false;
+    // The payload of the chunk in flight that goes from the memory of the
+    // handler, and the bytes of the CRLF after it that are still owed.
+    vec: string = "";
+    vecCrlf: i64 = 0;
+    // A ring send reads the bytes of the chunk in flight. `ringRes`: the
+    // bytes that the last one sent.
+    ringSend: bool = false;
+    ringRes: i64 = 0;
 }
 
 private liveSinkSend :: (ctx: *void, resp: *Response, bytes: []u8) -> !BodyErr {
@@ -4660,9 +4671,13 @@ WorkerServer :: struct {
         }
         lead := if first then resp.content() else "";
         n : i64 = if ls.noBody then 0 else lead.len + bytes.len;
+        // A payload of `VEC_MIN` bytes or more goes from the memory of the
+        // handler, which parks until the socket took it.
+        vec := n > 0 and bytes.len >= VEC_MIN;
+        copied : i64 = if vec then lead.len else n;
         frame : i64 = if n > 0 and !ls.raw then 20 else 0;
         base := c.waitingOut();
-        if !self.ensureWbuf(c, base + hl + n + frame, base) {
+        if !self.ensureWbuf(c, base + hl + copied + frame, base) {
             ls.fault = true;
             raise .Closed;
         }
@@ -4682,14 +4697,19 @@ WorkerServer :: struct {
                 @memcpy(*c.wbuf[w], lead.ptr, lead.len);
                 w += lead.len;
             }
-            if bytes.len > 0 {
-                @memcpy(*c.wbuf[w], bytes.ptr, bytes.len);
-                w += bytes.len;
-            }
-            if !ls.raw {
-                c.wbuf[w] = '\r';
-                c.wbuf[w + 1] = '\n';
-                w += 2;
+            if vec {
+                ls.vec = bytes;
+                ls.vecCrlf = if ls.raw then 0 else 2;
+            } else {
+                if bytes.len > 0 {
+                    @memcpy(*c.wbuf[w], bytes.ptr, bytes.len);
+                    w += bytes.len;
+                }
+                if !ls.raw {
+                    c.wbuf[w] = '\r';
+                    c.wbuf[w + 1] = '\n';
+                    w += 2;
+                }
             }
         }
         if first {
@@ -4734,25 +4754,44 @@ WorkerServer :: struct {
         }
     }
 
-    // Writes the unsent bytes of `outBuf` of the slot of `ls`. The fiber
-    // parks while the socket does not take them, and the slot has the
-    // deadline of `timeoutRequestMs` from the last progress.
+    // Writes the unsent bytes of `outBuf` of the slot of `ls`, then the
+    // payload of `ls.vec` and its CRLF. The fiber parks while the socket does
+    // not take them, and the slot has the deadline of `timeoutRequestMs` from
+    // the last progress.
     liveDrain :: (self: *WorkerServer, ls: *LiveSink) -> !BodyErr {
         slot := ls.slot;
         c: *Conn = self.slotAt(slot);
         x := c.ext?!;
-        lastSent : i64 = -1;
+        lastLeft : i64 = -1;
+        parked := false;
         while true {
-            if c.gen != ls.gen { raise .Closed; }
-            if c.outSent >= c.outLen { break; }
+            if ls.ringRes > 0 {
+                WorkerServer.liveAdvance(ls, c, ls.ringRes);
+                ls.ringRes = 0;
+            }
+            if c.gen != ls.gen {
+                WorkerServer.liveSettle(ls, x);
+                raise .Closed;
+            }
+            left := (c.outLen - c.outSent) + ls.vec.len + ls.vecCrlf;
+            if left == 0 { break; }
+            if parked {
+                if d := ls.sink.deadlineNs {
+                    if time.monoNs() >= d {
+                        ls.fault = true;
+                        WorkerServer.liveSettle(ls, x);
+                        raise .Deadline;
+                    }
+                }
+            }
             seen := @atomicLoad(u32, *x.fiberWord, .acquire);
             if c.has(.direct) {
-                if !c.has(.writeInFlight) and !self.liveSendRing(slot, c) {
+                if !c.has(.writeInFlight) and !self.liveSendRing(ls, slot, c) {
                     ls.fault = true;
                     raise .Closed;
                 }
             } else if !c.has(.tlsRdWantWrite) {
-                nq, we := self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+                nq, we := self.liveWrite(ls, slot, c);
                 if we == .WouldBlock {
                     if !c.has(.writeArmed) and !c.has(.tlsWrWantRead) {
                         awe := false;
@@ -4768,25 +4807,21 @@ WorkerServer :: struct {
                     raise .Closed;
                 } else {
                     countAdd(*self.stBytesOut, nq);
-                    c.outSent += nq;
+                    WorkerServer.liveAdvance(ls, c, nq);
                     continue;
                 }
             }
-            if c.outSent != lastSent {
-                lastSent = c.outSent;
+            if left != lastLeft {
+                lastLeft = left;
                 self.setDeadline(slot, c, self.requestMs);
             }
             canceled := false;
             context.io.futexWait(*x.fiberWord, seen, io.untilNs(ls.sink.deadlineNs)) catch { canceled = true; };
+            parked = true;
             if canceled {
                 ls.fault = true;
+                WorkerServer.liveSettle(ls, x);
                 raise .Canceled;
-            }
-            if d := ls.sink.deadlineNs {
-                if time.monoNs() >= d and c.outSent < c.outLen {
-                    ls.fault = true;
-                    raise .Deadline;
-                }
             }
         }
         c.outLen = 0;
@@ -4801,28 +4836,114 @@ WorkerServer :: struct {
         if c.has(.readPending) { self.scheduleRedrive(slot); }
     }
 
-    // A ring send of the unsent bytes of `outBuf` of `slot` on its direct
-    // descriptor. False where the ring refused it.
-    liveSendRing :: (self: *WorkerServer, slot: i64, c: *Conn) -> bool {
+    // `n` bytes of the chunk of `ls` went out: the bytes of `outBuf`, then
+    // those of `ls.vec`, then its CRLF.
+    liveAdvance :: (ls: *LiveSink, c: *Conn, n: i64) {
+        k := n;
+        head := c.outLen - c.outSent;
+        take := if k < head then k else head;
+        c.outSent += take;
+        k -= take;
+        take = if k < ls.vec.len then k else ls.vec.len;
+        ls.vec = ls.vec[take .. ls.vec.len];
+        k -= take;
+        ls.vecCrlf -= k;
+    }
+
+    // Waits until no ring send reads the bytes of the handler of `ls`.
+    liveSettle :: (ls: *LiveSink, x: *ConnExt) {
+        while ls.ringSend {
+            seen := @atomicLoad(u32, *x.fiberWord, .acquire);
+            if !ls.ringSend { break; }
+            context.io.futexWaitUncancelable(*x.fiberWord, seen);
+        }
+    }
+
+    // The unsent bytes of the chunk of `ls` in the slices of `x.vecIov`, at
+    // most `cap` bytes: the count of slices.
+    liveIov :: (ls: *LiveSink, c: *Conn, x: *ConnExt, cap: i64) -> i64 {
+        k : i64 = 0;
+        room := cap;
+        if c.outSent < c.outLen {
+            len := if c.outLen - c.outSent < room then c.outLen - c.outSent else room;
+            x.vecIov[k] = .{ base = *c.outBuf[c.outSent], len = len };
+            k += 1;
+            room -= len;
+        }
+        if ls.vec.len > 0 and room > 0 {
+            len := if ls.vec.len < room then ls.vec.len else room;
+            x.vecIov[k] = .{ base = ls.vec.ptr, len = len };
+            k += 1;
+            room -= len;
+        }
+        if ls.vecCrlf > 0 and room > 0 {
+            crlf := "\r\n";
+            x.vecIov[k] = .{ base = *crlf.ptr[2 - ls.vecCrlf], len = ls.vecCrlf };
+            k += 1;
+        }
+        k
+    }
+
+    // One write of the unsent bytes of the chunk of `ls` to the socket.
+    liveWrite :: (self: *WorkerServer, ls: *LiveSink, slot: i64, c: *Conn) -> (i64, !) {
+        if ls.vec.len == 0 and ls.vecCrlf == 0 {
+            return try self.connWrite(slot, c, *c.outBuf[c.outSent], c.outLen - c.outSent);
+        }
+        x := c.ext?!;
+        k := WorkerServer.liveIov(ls, c, x, i64.max);
+        if c.has(.tls) {
+            parts : [3]string = ---;
+            for i in 0..k { parts[i] = string{ ptr = x.vecIov[i].base, len = x.vecIov[i].len }; }
+            n, step := x.tls.writev(parts[0 .. k]);
+            return try self.tlsWrote(slot, c, n, step);
+        }
+        x.vecMsg = sysio.msgOf(*x.vecIov[0], k as i32);
+        nq, we := socket.writeMsgNb(c.fd, *x.vecMsg);
+        if we == .WouldBlock { raise socket.Error.WouldBlock; }
+        if we { raise socket.Error.Closed; }
+        return nq;
+    }
+
+    // A ring send of the unsent bytes of the chunk of `ls` on the direct
+    // descriptor of `slot`. False where the ring refused it.
+    liveSendRing :: (self: *WorkerServer, ls: *LiveSink, slot: i64, c: *Conn) -> bool {
         ok := false;
         inline if @host.os == .linux {
+            x := c.ext?!;
+            k := WorkerServer.liveIov(ls, c, x, evm.evented.RING_LEN_MAX);
+            x.vecMsg = sysio.msgOf(*x.vecIov[0], k as i32);
             c.wop.waiter = self;
             c.wop.done = slot as u32;
             c.wop.handler = onLiveSent;
-            data := string{ ptr = *c.outBuf[c.outSent], len = c.outLen - c.outSent };
-            ok = evm.evented.sendQueued(self.core?!, c.fd, data, *c.wop, true);
-            if ok { c.on(.writeInFlight); }
+            ok = evm.evented.sendMsg(self.core?!, c.fd, *x.vecMsg, *c.wop, false, true);
+            if ok {
+                c.on(.writeInFlight);
+                ls.ringSend = true;
+                x.liveSink = ls;
+            }
         }
         ok
     }
 
     // The completion of a ring send of `liveSendRing`.
+    // A send that gave -EAGAIN goes again once the socket takes bytes.
     liveSent :: (self: *WorkerServer, slot: i64, res: i32) {
         c: *Conn = self.slotAt(slot);
+        x := c.ext?!;
         c.off(.writeInFlight);
         c.off(.writeCanceling);
+        if ls := x.liveSink {
+            x.liveSink = null;
+            ls.ringSend = false;
+            if res > 0 { ls.ringRes = res as i64; }
+        }
+        io.wakeWord(*x.fiberWord);
         if c.state == CONN_FREE or !c.has(.watching) {
             self.settleDrain(slot);
+            return;
+        }
+        if res == -posix.EAGAIN {
+            self.sendLater(slot);
             return;
         }
         if res <= 0 {
@@ -4832,8 +4953,6 @@ WorkerServer :: struct {
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
-        c.outSent += res as i64;
-        io.wakeWord(*c.ext?!.fiberWord);
         self.redriveAll();
     }
 
