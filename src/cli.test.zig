@@ -859,10 +859,10 @@ test "the clang_shim.cpp compile carries the target and the CPU of the build" {
     defer tmp.cleanup();
     var dirbuf: [4096]u8 = undefined;
     const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
-    // The compile of the shim then fails at its first LLVM header, and the
-    // compile of sx, which links the shim object, never starts. A prefix
-    // that holds no headers is also new to the build cache, so the build
-    // runs the compile and prints its command.
+    // With an LLVM prefix that holds no headers, the compile of the shim
+    // fails at its first LLVM header, and the compile of sx, which links the
+    // shim object, never starts. The prefix is also new to the build cache,
+    // so the build runs the compile and prints its command.
     const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
     var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
     const r = try std.process.run(a, io, .{
