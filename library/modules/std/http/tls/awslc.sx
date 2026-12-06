@@ -33,7 +33,9 @@ private TlsSession :: struct {
     // null once the kernel runs the record crypto of both directions.
     ssl: ?*void = null;
     fd:  i32 = -1;
-    a:   Allocator;
+    // The protocols of the Server or the Client that minted the session,
+    // whose allocator holds the session.
+    protos: *Alpn;
     // The directions whose record crypto the kernel runs, as
     // sx_awslc_ktls_offload gives them: 0 none, 1 receiving, 3 both.
     ktls: i32 = 0;
@@ -44,14 +46,13 @@ private TlsSession :: struct {
     // A write of one part of a `writev` waits for its retry: AWS-LC holds a
     // record of that part, and the retry passes the part itself.
     partPending: bool = false;
-    // The protocols that the session offers or accepts through ALPN, and the
-    // one of them that the handshake agreed on.
-    protocols: []string = .[];
-    agreed: ?string = null;
-    // The parts of a `writev` that go into one record.
-    joined: List(u8);
+    // The index in `protos` of the protocol that the handshake agreed on.
+    agreed: ?u16 = null;
+    // The parts of a `writev` that go into one record, made at the first
+    // such `writev`.
+    joined: ?*List(u8) = null;
     // The client whose Security framework judges the server's chain as that
-    // of `host`, a copy from `a`.
+    // of `host`, a copy from the allocator of `protos`.
     judge: ?*Client = null;
     host: string = "";
 
@@ -65,17 +66,17 @@ private TlsSession :: struct {
         }
     }
 
-    // The protocol of `protocols` that the handshake agreed on.
+    // The protocol of `protos` that the handshake agreed on.
     takeAgreed :: (self: *TlsSession) {
         p : ?[*]u8 = null;
         n := awslc.sx_awslc_alpn(self.ssl?!, *p) as i64;
         bytes := p ?? { return; };
-        for proto in self.protocols {
+        for proto, k in self.protos.protocols.items, 0.. {
             if proto.len != n { continue; }
             same := true;
             for i in 0..n { if proto[i] != bytes[i] { same = false; } }
             if same {
-                self.agreed = proto;
+                self.agreed = k as u16;
                 return;
             }
         }
@@ -194,9 +195,16 @@ impl http.TlsConn for TlsSession {
         for p in parts { total += p.len; }
         if total == 0 { return 0, http.TlsStep.Done; }
         if parts.len > 1 and total <= TLS_RECORD_MAX and !self.partPending {
-            self.joined.clear();
-            for p in parts { pushBytes(*self.joined, p); }
-            return self.write(self.joined.items.ptr, total);
+            if self.joined == null {
+                j := mem.create(self.protos.protocols.allocator, List(u8));
+                if j == null { return 0, http.TlsStep.Fatal; }
+                j.* = .{ allocator = self.protos.protocols.allocator };
+                self.joined = j;
+            }
+            joined := self.joined?!;
+            joined.clear();
+            for p in parts { pushBytes(joined, p); }
+            return self.write(joined.items.ptr, total);
         }
         written : i64 = 0;
         for p in parts {
@@ -213,7 +221,10 @@ impl http.TlsConn for TlsSession {
         return written, http.TlsStep.Done;
     }
 
-    alpn :: (self: *TlsSession) -> ?string { self.agreed }
+    alpn :: (self: *TlsSession) -> ?string {
+        k := self.agreed ?? { return null; };
+        return self.protos.protocols.items[k as i64];
+    }
 
     close :: (self: *TlsSession) {
         if ssl := self.ssl {
@@ -223,8 +234,11 @@ impl http.TlsConn for TlsSession {
             awslc.sx_awslc_ktls_close_notify(self.fd);
         }
         awslc.sx_awslc_ktls_clear(*self.keys);
-        self.joined.deinit();
-        a := self.a;
+        a := self.protos.protocols.allocator;
+        if j := self.joined {
+            j.deinit();
+            mem.free(a, j);
+        }
         if self.host.len > 0 { a.deallocBytes(self.host.ptr); }
         mem.free(a, self);
     }
@@ -443,7 +457,7 @@ impl http.TlsAcceptor for Server {
     accept :: (self: *Server, fd: i32) -> ?http.TlsConn {
         ssl := awslc.sx_awslc_new(self.ctx, fd, 1) ?? { return null; };
         s := mem.create(self.a, TlsSession);
-        s.* = .{ ssl = ssl, fd = fd, a = self.a, protocols = self.alpn.protocols.items, joined = .{ allocator = self.a } };
+        s.* = .{ ssl = ssl, fd = fd, protos = *self.alpn };
         return s;
     }
 }
@@ -561,7 +575,7 @@ impl http.TlsDialer for Client {
             return null;
         }
         s := mem.create(self.a, TlsSession);
-        s.* = .{ ssl = ssl, fd = handle as i32, a = self.a, protocols = self.alpn.protocols.items, joined = .{ allocator = self.a } };
+        s.* = .{ ssl = ssl, fd = handle as i32, protos = *self.alpn };
         inline if @host.os == .macos {
             if self.sec != null {
                 name := mem.alloc(self.a, u8, host.len);
