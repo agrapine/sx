@@ -44,7 +44,7 @@ srv, e := http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ app
 ```
 
 `Server.run()` serves until `Server.stop()` is requested, then drains and
-returns; `Server.close()` frees everything. A program that serves and runs
+returns. `Server.close()` frees everything. A program that serves and runs
 clients on one thread runs `Server.run()` as a task of `context.io` (see
 `library/modules/std/http/server.test.sx`).
 
@@ -53,7 +53,7 @@ clients on one thread runs `Server.run()` as a task of `context.io` (see
 ## Concurrency model
 
 This is the contract you are programming against. Get it wrong and you get data
-races or use-after-free; get it right and the server is simple to reason about.
+races or use-after-free. Get it right and the server is simple to reason about.
 
 ### Two tiers
 
@@ -145,7 +145,8 @@ once each returned.
   worker's ring, which the file table of the process does not hold. The
   receives, the sends, the shutdown of an error close and the close name the
   slot. A connection that goes to HTTP/2 or to an `Upgrade.take` gets a
-  descriptor of the process first (FIXED_FD_INSTALL). The servers on one
+  descriptor of the process first (FIXED_FD_INSTALL). A resident upgrade
+  keeps its direct descriptor and its receive. The servers on one
   worker share its table, of up to 65536 slots under the descriptor limit of
   the process, and an accept that finds it full waits as at that limit. An
   older kernel frees the file of a closed direct descriptor only once each
@@ -171,12 +172,12 @@ counters). `stats()` sums the shards.
 
 - The **kernel** distributes incoming connections across the listeners —
   no shared accept lock, no cross-thread hand-off. On **linux** the
-  4-tuple is hashed across listeners (even spread under load); **darwin**
+  4-tuple is hashed across listeners (even spread under load). **darwin**
   makes no distribution promise for TCP (it tends to favor recently-bound
   sockets) — fine for development, measure before relying on it in
   production there.
 - Sharing is **opt-in and all-or-nothing**: every listener on the port
-  must set `reusePort`; a plain bind against a shared port still fails
+  must set `reusePort`. A plain bind against a shared port still fails
   with `Bind` (no accidental sharing), and a refused `SO_REUSEPORT`
   setsockopt is a hard `Bind` fault, never a silent solo bind.
 - Handlers of different shards run at the same time. App state that they
@@ -308,7 +309,7 @@ the response.
   first `write` after the client closed raises `BodyErr.Closed`.
 - **Response streaming** (`resp.stream(producer, ctx)`): emit a large body via
   `Transfer-Encoding: chunked` without buffering it whole. The producer is a
-  resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
+  resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end). The server
   pulls one bounded piece at a time, backpressure-aware. See
   `library/modules/std/http/server_streaming.test.sx`.
   The server pulls the producer after the handler returns, on the fiber or
@@ -325,7 +326,7 @@ the response.
   `library/modules/std/http/wire.test.sx`.
 - **Request-body streaming** (`Config.streamRequestBody`): every
   body-carrying request is dispatched at HEADERS-COMPLETE with
-  `Request.body == ""`; the handler pulls the decoded body incrementally —
+  `Request.body == ""`. The handler pulls the decoded body incrementally —
 
   ```sx
   n := req.readBody(@scratch[0], scratchCap);   // > 0 bytes; 0 end; -1 fault
@@ -338,16 +339,16 @@ the response.
   Semantics to know:
   - **`maxBody` does not apply** to streamed requests — the reading handler
     is the bound. Refuse an oversized upload by responding (e.g. 413) without
-    draining; the server then closes the connection after the response.
+    draining. The server then closes the connection after the response.
   - An **early response** (before `readBody` returned 0) always closes the
     connection — the unfinished inbound stream can never pipeline — and the
     response carries `Connection: close`. A `resp.flush()` before the end of
     the body ends the body: a later `readBody` gives -1.
   - `readBody` returning **-1** means the connection died (peer reset, bad
-    chunk framing, eviction): respond-and-return; the response is discarded
+    chunk framing, eviction): respond-and-return. The response is discarded
     if the socket is already gone.
   - The delivery deadline (`timeoutRequestMs`) becomes a **stall** bound,
-    refreshed on every piece of body progress; `handlerTimeoutMs` starts
+    refreshed on every piece of body progress. `handlerTimeoutMs` starts
     once the body completes.
 
   See `library/modules/std/http/server_streaming.test.sx`.
@@ -357,57 +358,90 @@ the response.
 ## WebSocket
 
 `std/http/websocket.sx` (scope `websocket`, imported explicitly) speaks RFC
-6455 text messages on both sides — no extensions, no binary frames.
+6455 text and binary messages on both sides, with no extensions.
 
 A route handler makes its own checks and then calls `websocket.accept`. A
-valid upgrade answers 101 with `Sec-WebSocket-Accept`; an invalid one answers
-400, or 426 for a version other than 13; a handler that refuses answers an
+valid upgrade answers 101 with `Sec-WebSocket-Accept`. An invalid one answers
+400, or 426 for a version other than 13. A handler that refuses answers an
 ordinary response.
 
 ```sx
 hWs :: (rc: *http.RouteCtx) {
     if http.findHeader(rc.req, "authorization") != "Bearer t" { rc.resp.status = 401; return; }
-    websocket.accept(rc, .{ onOpen = onOpen, onText = onText, onClose = onClose, ctx = *state });
+    websocket.accept(rc, .{ onOpen = onOpen, onText = onText, onBinary = onBinary, onClose = onClose, ctx = *state });
 }
 ```
 
-- Once the 101 is written the connection leaves the server and runs on a
-  thread of its own: it holds no worker, and no handler, request or
-  keep-alive deadline applies to it. `Server.stop` and `close` leave it
-  alone, and a wss connection's TLS session keeps borrowing `Config.tls`:
-  the acceptor outlives every upgraded connection until its `onClose`
-  returns. The mechanism is `Response.upgrade`, open to any protocol switch:
-  the server calls `Upgrade.take` with the socket, its TLS session and the
-  bytes read past the request, or `Upgrade.drop` for a switch it lets go of
-  before then — exactly one of the two.
-- The callbacks run on that thread, one at a time, each receiving `ctx` as
-  `*void`. `onText` gets whole messages — fragments reassembled, a message
-  past `maxMessage` failing the connection with 1009. `onClose` gets the
-  peer's close code, the code a protocol fault failed the connection with,
-  or 1006 when it ended without a close frame.
+- The mechanism is `Response.upgrade`, open to any protocol switch. Once
+  the 101 is written, the connection takes one of two forms:
+  - On a worker loop (`Server.run` on a `.pinned` `io.Evented`), an
+    `Upgrade` with `resident` set stays in the slot of its connection on
+    the loop of the worker, with no fiber, task or thread for it. The
+    worker reads the socket into the receive buffers of the slot, and the
+    protocol (`http.Resident`) consumes the bytes in place. Its bytes go
+    out through the write buffer of the slot, with one send for each read.
+    Its timers are on the deadline wheel of the worker. The context of the
+    protocol is a block of `Resident.ctxSize` bytes from a pool of the
+    worker. A task on another thread sends through `ResidentHost.kick`,
+    which runs `onKick` on the worker, also while another call of the
+    connection waits. A resident connection that waits for bytes holds no
+    read buffer and no write buffer.
+  - Else the server calls `Upgrade.take` with the socket, its TLS session
+    and the bytes read past the request, on the task of the connection, or
+    on a new fiber of the worker for an `Upgrade` with no `resident`. The
+    take of `websocket.accept` serves the connection through `context.io`
+    until it ends.
+- The server calls `Upgrade.drop` for a switch that it lets go of before
+  the 101 drained. Each switch ends in exactly one `onOpen` or `take`, or
+  one `drop`. No handler, request or keep-alive deadline applies to an
+  upgraded connection.
+- `Server.stop` sends a close frame with 1001 on each WebSocket, and the
+  connection reaches `onClose` with 1001. The stop cancels the wait of a
+  callback that waits, and the close frame goes out once it returns.
+- The callbacks run on the worker or the task of the connection, one at a
+  time, each receiving `ctx` as `*void`. A callback that waits parks its
+  fiber: the worker serves its other connections, and the connection reads
+  no byte until the callback returns. A callback that blocks its thread
+  blocks every connection of its worker. `onText` and `onBinary` get whole
+  messages, with fragments reassembled. A message past `maxMessage` fails
+  the connection with 1009. A binary message with no `onBinary` fails the
+  connection with 1003. `onClose` gets the peer's close code, the code a
+  protocol fault failed the connection with, 1001 at a stop, or 1006 when
+  it ended without a close frame.
+- The frames that the callbacks send for the messages of one read go out in
+  one write after them, with no lock. A frame that another task sends takes
+  the lock of the Conn. On a task it goes out at once. On a worker loop it
+  waits for `onKick`, and a sender waits while 256 KiB of such frames wait.
+  `sendText` of the message that `onText` holds does not check its UTF-8
+  again. A text frame whose bytes are all ASCII skips the UTF-8 check: the
+  unmask finds that in the same pass.
+- A frame whose payload length is in a longer form than it needs fails the
+  connection with 1002. A close of this side with 1005, 1006 or 1015 sends
+  a close frame with no code. No frame goes out after the close frame.
 - Every `accept` that answers 101 ends in exactly one `onClose`. A
-  connection that never opens — the client left before the 101 drained, or
-  its thread could not start — gets `onClose` with 1006 and no `onOpen`, on
-  the server's thread that gave it up; that Conn's `sendText` and `close`
-  return `Closed`.
+  connection that never opens (the client left before the 101 drained)
+  gets `onClose` with 1006 and no `onOpen`, on the task that gave it up.
+  That Conn's `sendText`, `sendBinary` and `close` return `Closed`.
 - A `*websocket.Conn` is valid from `onOpen` until `onClose` returns.
-  `sendText` and `close` are safe from any thread in that span and return
-  `Closed` once the peer is gone — never SIGPIPE. Share a Conn across
-  threads under a lock that `onClose` takes to drop it.
-- Every `pingIntervalMs` the server pings; a ping still unanswered at the
-  next interval ends the connection as 1006, through `onClose`.
-- The Conn and its buffers come from the Server's allocator, which must be
-  thread-safe and outlives every upgraded connection: they return to it on
-  the connection's thread after `onClose` returns, which nothing reports, so
-  once a connection has upgraded the allocator stays live for the rest of
-  the process. The callbacks allocate through the default context of their thread.
+  `sendText`, `sendBinary` and `close` are safe from any task in that span
+  and return `Closed` once the peer is gone, never SIGPIPE. Share a Conn
+  across tasks under a lock that `onClose` takes to drop it.
+- After `pingIntervalMs` with no inbound byte the server pings. A ping
+  still unanswered after the next such interval ends the connection as
+  1006, through `onClose`. A `pingIntervalMs` of 0 or less sends no ping.
+- The buffers of a connection come from the Server's allocator, which is
+  also the `context.allocator` of the callbacks. A read buffer grows with
+  the bytes that arrive, not with the length that a frame head announces.
+  A wss connection's TLS session borrows `Config.tls` until its `onClose`
+  returns.
 
 The client is blocking and single-threaded:
 
 ```sx
 ws, e := websocket.connect("wss://host/ws", "Authorization: Bearer t\r\n", opts);
 ws.sendText("hi") catch {};
-m, re := ws.recv(3000);        // the next text, or the peer's close
+ws.sendBinary(bytes) catch {};
+m, re := ws.recv(3000);        // the next text or binary message, or the peer's close
 ...
 m.deinit();
 ws.ping("p", 3000) catch {};   // awaits the pong
@@ -655,9 +689,9 @@ that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,
-with GOAWAY, after `h2IdleTimeoutMs` (default 300000; null keeps it). A
+with GOAWAY, after `h2IdleTimeoutMs` (default 300000, null keeps it). A
 connection whose queued frames make no progress for `h2WriteTimeoutMs`
-(default 30000; null waits without a bound) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
+(default 30000, null waits without a bound) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
 which ends once its last stream ends, within `shutdownTimeoutMs`.
 
 `tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
@@ -692,7 +726,7 @@ representation: `br` (Brotli), gzip, RFC 9110 `deflate` (zlib framing), or
 identity. Wildcards,
 duplicate entries, qvalues, and an explicit identity refusal are handled
 independently. A policy or size-floor exit may use identity only when identity
-is acceptable; otherwise the response is 406. Streams are encoded
+is acceptable. Otherwise the response is 406. Streams are encoded
 incrementally because their final size is not known when the head is sent.
 Each tier retains bounded codec state and yields between cooperative encoder
 steps.
@@ -702,15 +736,15 @@ identity. A handler-provided `Content-Encoding` stack is preserved byte for
 byte and never encoded again, but receives 406 unless the request accepts every
 coding in the stack. These responses are intentionally left unchanged:
 
-- `resp.disableCompression()` was called;
+- `resp.disableCompression()` was called
 - a request has `Range`, the response is 206/416, or any response field is
-  `Content-Range` (transforming a selected range would invalidate offsets);
-- any `Cache-Control` field includes `no-transform`;
-- a strong ETag or representation/content digest describes the identity bytes;
+  `Content-Range` (transforming a selected range would invalidate offsets).
+- any `Cache-Control` field includes `no-transform`
+- a strong ETag or representation/content digest describes the identity bytes
 - status 204/304, an ineligible media type, or a fixed body below the floor.
 
 `Response.extraHeaders` must not contain `Content-Length` or
-`Transfer-Encoding`; framing belongs to the server. A handler that supplies
+`Transfer-Encoding`. Framing belongs to the server. A handler that supplies
 either gets an atomic 500 response before any conflicting head is written.
 An empty `Response.contentType` sends no `Content-Type`.
 For streamed bodies, producer return values are `>0` data, `0` clean EOF, and
@@ -737,7 +771,7 @@ Content-Length or Transfer-Encoding, and informational responses are consumed
 until the final response. The encoded input window is 16 KiB and decoded output
 is bounded by `ClientOpts.maxResponseBytes`. After transparent decoding,
 `ClientResponse.decodedFrom` is the optional typed value
-`http.ContentCoding.gzip` or `.deflate`; null means no transform. Stale
+`http.ContentCoding.gzip` or `.deflate`. Null means no transform. Stale
 `Content-Encoding` plus encoded `Content-Length` fields are removed from
 `headersRaw`, and `body.len` is the authoritative decoded size. Coded 206/416
 or any `Content-Range` response is returned unchanged.
@@ -747,7 +781,7 @@ transparently decode. If the caller manually sends an `Accept-Encoding` in that
 mode, arbitrary unknown, repeated, or stacked coding fields and the coded body
 remain intact, allowing explicit codec use. With decoding enabled, exactly one
 supported coding is required. Malformed framing/coding lists, unsupported
-codings, truncated streams, and checksum failures return `ClientErr.Recv`;
+codings, truncated streams, and checksum failures return `ClientErr.Recv`.
 insufficient decoded capacity returns `ClientErr.TooLarge`.
 
 See `library/modules/std/http/encoding.test.sx` and
@@ -764,7 +798,7 @@ changing any of them is a behavior break:
 
 - **Strict CRLF only — bare LF is not a line terminator.** The parser
   recognizes headers ending in `\r\n\r\n` and chunk framing delimited by
-  `\r\n`; a bare `\n` never terminates a request line, header line, or chunk.
+  `\r\n`. A bare `\n` never terminates a request line, header line, or chunk.
   RFC 9112 §2.2 *allows* a recipient to accept bare LF, but the two-peer
   disagreement that leniency creates is a classic request-smuggling vector
   (a lenient front sees two requests where a strict back sees one), so this
@@ -775,32 +809,32 @@ changing any of them is a behavior break:
   trailer lines are scanned to the terminating empty line and ignored — they
   are never merged into `Request.headersRaw` (`findHeader` cannot see
   them), so a trailer can never smuggle a header past the pre-body guards
-  (RFC 9112 §7.1.2 allows dropping trailers; the disallowed-field merge
+  (RFC 9112 §7.1.2 allows dropping trailers, the disallowed-field merge
   hazard is the reason).
-- **Request-target forms** (RFC 9112 §3.2): origin-form routes as-is;
+- **Request-target forms** (RFC 9112 §3.2): origin-form routes as-is
   absolute-form is accepted with the authority exposed on
-  `Request.authority` and the embedded path routed; `OPTIONS *` is accepted;
-  asterisk-form with any other method → 400; authority-form (and CONNECT in
+  `Request.authority` and the embedded path routed. `OPTIONS *` is accepted.
+  asterisk-form with any other method → 400. Authority-form (and CONNECT in
   any form) → 501/400 — no tunneling.
 - **Path canonicalization** (RFC 3986): the routable path is percent-decoded
   and dot-segment-normalized before routing (`%2e%2e` cannot smuggle a
-  `..`); the query string is never decoded at this layer. Rejected with
+  `..`). The query string is never decoded at this layer. Rejected with
   **400**: malformed escapes, decoded control bytes (`%00`, `%0D%0A`),
   `%2F` (a decoded `/` would change segmentation — the encoded-slash
   bypass), `%3F`, and `..` climbing above the root.
 - **Host** (RFC 9112 §3.2): exactly one `Host` required on HTTP/1.1
-  (missing or duplicated → 400); HTTP/1.0 exempt.
+  (missing or duplicated → 400). HTTP/1.0 exempt.
 - **`Expect: 100-continue`**: a 1.1 request with a declared, not-yet-arrived
-  body gets one interim `100 Continue`; up-front rejects send the final
-  status directly; any other expectation → 417.
-- **Automatic HEAD**: handlers run as for GET; the response keeps the GET's
-  headers (including `Content-Length`) with no body bytes; the `Router`
+  body gets one interim `100 Continue`. Up-front rejects send the final
+  status directly. Any other expectation → 417.
+- **Automatic HEAD**: handlers run as for GET. The response keeps the GET's
+  headers (including `Content-Length`) with no body bytes. The `Router`
   dispatches HEAD to GET routes when no HEAD route exists. `204`/`304`
   never carry a body or a `Content-Length`, over HTTP/1.1 and HTTP/2.
-- **`Date`** on every response (cached per second); optional `Server:` via
+- **`Date`** on every response (cached per second). Optional `Server:` via
   `Config.serverName`.
 - **`Connection`** is parsed as a comma-separated token list (`close, TE`
-  reads as close); if both `close` and `keep-alive` appear, close wins.
+  reads as close). If both `close` and `keep-alive` appear, close wins.
 
 ---
 
@@ -810,20 +844,20 @@ changing any of them is a behavior break:
 
 The listener is configured entirely from `Config`:
 
-- **`port`** — `0` binds a port the kernel chooses; `init` records the
+- **`port`** — `0` binds a port the kernel chooses. `init` records the
   bound port in the server's `cfg.port`.
-- **`bindAddr`** — a NUMERIC address literal; the family follows it.
-  `""` (default) binds IPv4 `INADDR_ANY`; `"127.0.0.1"` restricts to v4
-  loopback; `"::"` makes an IPv6 listener that ALSO serves v4 by default
-  (see `ipv6Only`); `"::1"` is v6 loopback only. A value that parses as
+- **`bindAddr`** — a NUMERIC address literal. The family follows it.
+  `""` (default) binds IPv4 `INADDR_ANY`. `"127.0.0.1"` restricts to v4
+  loopback. `"::"` makes an IPv6 listener that ALSO serves v4 by default
+  (see `ipv6Only`). `"::1"` is v6 loopback only. A value that parses as
   neither family is `HttpErr.Bind` — never a fallback bind. Hostnames are
-  not resolved here (a bind address is infrastructure, not DNS); use
+  not resolved here (a bind address is infrastructure, not DNS). Use
   `socket.resolve` yourself if you must.
 - **`ipv6Only`** — every v6 listener sets `IPV6_V6ONLY` explicitly from
   this (default `false` = deterministic dual-stack, v4 connections arrive
   as mapped addresses), never the OS's sysctl-dependent default.
 - **`unixPath`** — non-empty makes an AF_UNIX listener on that path
-  (`port`, `bindAddr`, `reusePort` do not apply; combining with
+  (`port`, `bindAddr`, `reusePort` do not apply, combining with
   `bindAddr`/`reusePort` is `HttpErr.Config`). **The path belongs to the
   server, exclusively**: whatever file is there is unlinked before bind
   (a regular file included), and `close()`/`stop()` remove it — so never
@@ -832,7 +866,7 @@ The listener is configured entirely from `Config`:
   reverse proxy (`proxy_pass http://unix:/run/app.sock:` in nginx) with
   no TCP port exposed at all.
 - A v4-mapped literal (`"::ffff:127.0.0.1"`) makes an AF_INET6 listener
-  that plain v4 clients reach (OS mapping semantics); with
+  that plain v4 clients reach (OS mapping semantics). With
   `ipv6Only = true` it fails loudly at bind.
 - Client-side, `std/socket` grew the matching primitives: a generic
   `Addr` with `parseAddr` (numeric), `addrUnix`, and `resolve`
@@ -844,7 +878,7 @@ The listener is configured entirely from `Config`:
 
 Serve HTTPS in-process — no reverse proxy required — by handing `Config.tls` a
 `tls.Server`. Only a program that imports `std/http/tls.sx` compiles the
-crypto; plaintext servers link none of it.
+crypto. Plaintext servers link none of it.
 
 ```sx
 @import "modules/std/http.sx";
@@ -868,7 +902,7 @@ main :: () -> i32 {
   seam (TLS 1.2 + 1.3) over vendored AWS-LC 5.15.0 on Linux and macOS,
   x86-64 and aarch64, and over vendored mbedTLS v3.6.6 on each other target.
   The caller does not select the backend. A connection is negotiated
-  through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
+  through a `CONN_TLS_HANDSHAKE` state before its first request. A per-session
   setup failure drops the connection — **it is never served in the clear**.
 - `Server.fromFiles(cert, key, opts)` loads a PEM cert chain + private key from
   disk. `Server.fromPem(certPem, keyPem, opts)` takes the bytes directly. Both
@@ -879,7 +913,7 @@ main :: () -> i32 {
   vendored (no system TLS library) and links into the binary.
 - **ALPN**: `opts.alpn` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
-  at the handshake; a client that sends no ALPN extension still connects.
+  at the handshake. A client that sends no ALPN extension still connects.
 - **Several loops**: the loops of the SO_REUSEPORT pattern may share one
   `tls.Server`, and the handshakes of their threads take no lock of one
   another. AWS-LC keeps a random generator for each thread, and an RSA
@@ -911,7 +945,7 @@ main :: () -> i32 {
   client fails the handshake and is dropped — never served.
 - DATA-phase cross-direction TLS wants (a read needing writability, a write
   needing readability — renegotiation/ticket-shaped flows) are tracked on the
-  connection and retried on the correct readiness; they neither stall to the
+  connection and retried on the correct readiness. They neither stall to the
   deadline nor spin the loop.
 - TLS just terminates the transport: the handler, routing, streaming, keep-alive,
   and all limits work identically over the encrypted connection. End-to-end
@@ -949,7 +983,7 @@ server {
 ```
 
 - **Client IP / scheme**: read `X-Forwarded-For` / `X-Forwarded-Proto` from the
-  request headers (the proxy sets them; the server does not).
+  request headers (the proxy sets them, the server does not).
 - **Size / timeouts**: set the proxy's `client_max_body_size` and read/keepalive
   timeouts to match the server's `maxBody`, `timeoutRequestMs`,
   `timeoutKeepaliveMs`.
@@ -966,7 +1000,7 @@ if req.path == "/healthz" { resp.body = "ok"; return; }   // 200
 
 `Server.stop()` is safe to call from a signal relay or another thread (it wakes
 the loop). `run()` then stops accepting, closes idle keep-alives, drains
-in-flight requests up to `shutdownTimeoutMs`, and returns; the caller calls
+in-flight requests up to `shutdownTimeoutMs`, and returns. The caller calls
 `close()`. Wire your `SIGTERM` handler to `stop()` so deploys drain cleanly.
 
 ```ini
@@ -1024,7 +1058,7 @@ ENTRYPOINT ["/sx-app"]
 ### Observability
 
 Install `Config.onEvent` to log faults (it's called on the worker or the task
-of the connection with the event kind + slot + a status/detail; no format is
+of the connection with the event kind + slot + a status/detail. No format is
 forced) and poll `Server.stats()` for counters — accepted/closed/active
 connections, requests served, 4xx/5xx, timeouts, 503 sheds, bytes in/out. Watch the
 rejected/timeout/5xx counters for abuse or saturation.
@@ -1063,13 +1097,13 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Supported (stable API):**
 
-- `Server.init` / `run` / `stop` / `close`; `Config`; `http.Handler`
+- `Server.init` / `run` / `stop` / `close`. `Config`. `http.Handler`
   (`Closure(*Request, *Response) -> void`).
 - HTTP/1.1 request parsing with the hardening guards (smuggling, overflow,
   resource caps), keep-alive + pipelining, handlers on a worker loop and on a
   task of each connection.
 - Response: fixed body (`Content-Length`) and chunked streaming
-  (`resp.stream`); bounded negotiated br/gzip/deflate on HTTP/1.x; the `setStatus` /
+  (`resp.stream`). Bounded negotiated br/gzip/deflate on HTTP/1.x. The `setStatus` /
   `setContentType` / `addHeader` / `disableCompression` helpers.
 - Request bodies: `Content-Length` and inbound chunked decode, bounded by
   `maxBody`.
@@ -1082,10 +1116,11 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   static directory from memory (`staticDir`), and routes to a borrowed
   handler (`handle`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
-  handler and the ws:// / wss:// client, text messages only; protocol
-  switches in general through `Response.upgrade`.
+  handler and the ws:// / wss:// client, text and binary messages. Protocol
+  switches in general go through `Response.upgrade`, and a protocol that
+  stays on the worker loop through `Upgrade.resident`.
 - Underlying `std/socket`, `std/event`, `std/thread`, `std/mem` — the stable
-  subset this server stands on; per-OS-correct on macOS + Linux.
+  subset this server stands on. Per-OS-correct on macOS + Linux.
 
 **Stable subset (cont.):**
 
@@ -1108,16 +1143,16 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   responses surfaced as errors — never a padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
   bytes in storage from the `context.allocator` current at the read, until
-  its `deinit`; `ClientOpts.maxResponseBytes` bounds them.
+  its `deinit`. `ClientOpts.maxResponseBytes` bounds them.
   `recvStreamOn` and `fetchStream` give a `ClientStream` that reads the body
   in parts, and `std/http/sse.sx` is a Server-Sent Events client on it.
   `ClientOpts.acceptCompression=false` retains the coded representation
   instead.
   `Client.fetch(method, url, extraHeaders, body, …)` adds URL parsing,
-  caller header lines on every hop (validated; `Authorization` and
+  caller header lines on every hop (validated, `Authorization` and
   `Cookie` go only to the first URL's origin) and redirect following
   (301/302/303 → GET, 307/308 preserve, capped by
-  `ClientOpts.maxRedirects`; https targets require a configured dialer);
+  `ClientOpts.maxRedirects`. Https targets require a configured dialer).
   `ClientPool` adds single-threaded keep-alive reuse with a one-shot
   fresh-dial retry for the stale-keep-alive race.
 - **Blocking HTTP/2 client** (`http.H2Conn`) — one TLS connection to one
@@ -1133,11 +1168,11 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Not covered:**
 
-- **Timeout of a handler that does not park** — cooperative only; no hard
+- **Timeout of a handler that does not park** — cooperative only. No hard
   preemption.
 - **multipart/form-data** — out of scope in `http.Router` (urlencoded only).
 - **Long-running fuzz / load / stress harnesses** — a bounded fuzz *smoke* runs
-  in the corpus; exhaustive fuzzing and load testing belong in CI (see
+  in the corpus. Exhaustive fuzzing and load testing belong in CI (see
   `tests/`), not the per-build suite.
 
 Treat anything not listed under "Supported" as subject to change.

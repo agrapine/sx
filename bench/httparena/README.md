@@ -62,13 +62,13 @@ of `/benchmark.BenchmarkService/{method}`.
 `sx/meta.json` subscribes to each profile that passes `./scripts/validate.sh sx`:
 `baseline`, `pipelined`, `limited-conn`, `async`, `latency-10k`, `latency-1m`,
 `json-comp`, `json-tls`, `8gbit`, `static-tls`, `baseline-h2`, `static-h2`,
-`baseline-h2c`, `json-h2c`, `unary-grpc` and `unary-grpc-tls`.
+`baseline-h2c`, `json-h2c`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`,
+`echo-ws-pipeline` and `echo-ws-limited`.
 
 These profiles are not subscribed:
 
 | Profile | Blocker |
 |---|---|
-| `echo-ws`, `echo-ws-pipeline`, `echo-ws-limited` | `websocket.Opts` has no callback for a binary message. HttpArena's `scripts/validate-ws.py` passes the upgrade, `Sec-WebSocket-Accept` and the text echo, then fails `binary echo: sent 256 bytes, got 2 bytes`: the server closes the connection. Each upgraded connection also runs on a thread of its own, and these profiles hold up to 16384 connections. |
 | `connections-1m`, `connections-1m-tls` | Opt-in: they hold a million connections, so they run only when `PROFILES` names them. They are not validated yet. |
 | `baseline-h3`, `static-h3`, `gateway-h3` | sx has no HTTP/3. |
 | `async-db`, `fortunes`, `gateway-64`, `production-stack` | They need a Postgres client, templates and the compose stacks of HttpArena. |
