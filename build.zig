@@ -353,6 +353,9 @@ pub fn build(b: *std.Build) void {
     // example. The runner test depends on the install step (below) so this
     // exists — and so the sibling library/ tree the binary loads is in place.
     corpus_opts.addOption([]const u8, "sx_exe", b.getInstallPath(.bin, "sx"));
+    // src/cli.test.zig runs `zig build` in this checkout.
+    corpus_opts.addOption([]const u8, "zig_exe", b.graph.zig_exe);
+    corpus_opts.addOption([]const u8, "build_root", b.path("").getPath(b));
     // One module for every importer: the LSP sweep imports it next to `sx`,
     // and a compilation rejects one file in two modules.
     const corpus_paths_mod = corpus_opts.createModule();

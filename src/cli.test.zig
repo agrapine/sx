@@ -802,3 +802,88 @@ test "a linker script on a hosted target is an error at the link, from the flag 
         try std.testing.expect(std.mem.startsWith(u8, r.stderr, refusal));
     }
 }
+
+test "a wasm32 program with bare function values compiles at opt 0 and opt 3" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const example = try std.fs.path.join(a, &.{ corpus_paths.examples_dir, "platform", "1668-platform-wasm-function-values.sx" });
+    for ([_][]const u8{ "0", "3" }) |opt| {
+        const r = try runSx(a, &.{ "ir", example, "--target", "wasm", "--opt", opt });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    }
+}
+
+test "sx ir-dump --target lowers the branch that the target selects and prunes the other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "target.sx",
+        .data = "@import \"modules/build.sx\";\nmain :: () { inline if @host.os == .linux { x: i64 = \"bad\"; } }\n",
+    });
+    const linux = try std.process.run(a, io, .{ .argv = &.{ corpus_paths.sx_exe, "ir-dump", "--target", "x86_64-linux", "target.sx" }, .cwd = .{ .path = dir } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, linux.term);
+    try std.testing.expect(std.mem.indexOf(u8, linux.stderr, "cannot initialize 'x' of type 'i64'") != null);
+    const macos = try std.process.run(a, io, .{ .argv = &.{ corpus_paths.sx_exe, "ir-dump", "--target", "macos", "target.sx" }, .cwd = .{ .path = dir } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, macos.term);
+}
+
+test "a std module that the imports of core reach lowers as the entry file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try std.process.run(a, testIo(), .{
+        .argv = &.{ corpus_paths.sx_exe, "ir-dump", "library/modules/std/c.sx" },
+        .cwd = .{ .path = corpus_paths.build_root },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+}
+
+test "the unit tests run with the library of this checkout as SX_STDLIB_PATH, whatever value the build inherits" {
+    const value = std.c.getenv("SX_STDLIB_PATH") orelse return error.TestExpectedStdlibPath;
+    try std.testing.expectEqualStrings(corpus_paths.library_dir, std.mem.span(value));
+}
+
+test "the clang_shim.cpp compile carries the target and the CPU of the build" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    // The compile of the shim then fails at its first LLVM header, and the
+    // compile of sx, which links the shim object, never starts. A prefix
+    // that holds no headers is also new to the build cache, so the build
+    // runs the compile and prints its command.
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    const r = try std.process.run(a, io, .{
+        .argv = &.{
+            corpus_paths.zig_exe,
+            "build",
+            "sx",
+            "-Dtarget=x86_64-linux-gnu",
+            "-Dcpu=baseline",
+            try std.fmt.allocPrint(a, "-Dllvm-prefix={s}", .{dir}),
+            "--prefix",
+            try std.fs.path.join(a, &.{ dir, "out" }),
+            "--verbose",
+        },
+        .cwd = .{ .path = corpus_paths.build_root },
+        .environ_map = &env,
+    });
+    var lines = std.mem.splitScalar(u8, r.stderr, '\n');
+    const command = while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "clang_shim.cpp") != null) break line;
+    } else return error.TestExpectedShimCompile;
+    try std.testing.expect(std.mem.indexOf(u8, command, "-target x86_64-linux-gnu ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, command, "-mcpu=baseline ") != null);
+}
