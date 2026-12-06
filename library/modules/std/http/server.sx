@@ -715,8 +715,8 @@ private ConnBits :: enum flags u64 {
     resBusy;
     resCloseNow;
     resStopPending;
-    // CONN_RESIDENT: an `onKick` runs beside a call that waited. A close
-    // of the loop waits for its end too.
+    // CONN_RESIDENT: an `onKick` runs beside a call that waited. What
+    // waits for the end of a call waits for the end of the kick too.
     resKicking;
     // CONN_RESIDENT: the connection closes once its bytes went out, and
     // reads no more.
@@ -7169,14 +7169,14 @@ WorkerServer :: struct {
     }
 
     // After a call of the protocol of `slot`: the close that a step asked
-    // for, then the stop that waited for the call, then the send of its
-    // bytes. False where the connection closed.
+    // for, then the stop that waited for the call, once no kick runs beside
+    // it, then the send of its bytes. False where the connection closed.
     resAfter :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) -> bool {
         if c.has(.resCloseNow) {
             self.connClose(slot);
             return false;
         }
-        if c.has(.resStopPending) {
+        if c.has(.resStopPending) and !c.has(.resKicking) {
             c.off(.resStopPending);
             return self.resCall(slot, c, x, .stop);
         }
@@ -7298,7 +7298,7 @@ WorkerServer :: struct {
             }
             // A call that runs can hold room after `outLen`: the send goes
             // on from there.
-            if c.has(.resBusy) { break; }
+            if c.has(.resBusy) or c.has(.resKicking) { break; }
             c.outLen = 0;
             c.outSent = 0;
             if x.resPendingLen == 0 { break; }
@@ -7328,7 +7328,7 @@ WorkerServer :: struct {
             self.resEnd(slot, .closed);
             return false;
         }
-        if !c.has(.resBusy) and c.outLen == 0 and !c.has(.writeInFlight) {
+        if !c.has(.resBusy) and !c.has(.resKicking) and c.outLen == 0 and !c.has(.writeInFlight) {
             self.putWbuf(x.resPending, x.resPendingCap);
             x.resPending = null;
             x.resPendingCap = 0;
@@ -7391,11 +7391,12 @@ WorkerServer :: struct {
 
     // The readiness of a resident connection on a watch: a write event goes
     // on with the send, or with the TLS read that wanted it, and a read
-    // event reads. A call of the protocol that runs holds the reads.
+    // event reads. A call or a kick of the protocol that runs holds the
+    // reads.
     resReady :: (self: *WorkerServer, slot: i64, readable: bool, writable: bool) {
         c: *Conn = self.slotAt(slot);
         x := c.ext?!;
-        if c.has(.resBusy) {
+        if c.has(.resBusy) or c.has(.resKicking) {
             if writable and !c.has(.tlsRdWantWrite) { self.resFlush(slot, c, x); }
             return;
         }
@@ -7423,7 +7424,7 @@ WorkerServer :: struct {
     resRead :: (self: *WorkerServer, slot: i64) {
         c: *Conn = self.slotAt(slot);
         x := c.ext?!;
-        if c.has(.resBusy) or c.has(.resBackpressure) or c.has(.resCloseAfter) { return; }
+        if c.has(.resBusy) or c.has(.resKicking) or c.has(.resBackpressure) or c.has(.resCloseAfter) { return; }
         if c.has(.recvRing) {
             c.off(.readPending);
             if c.readLen > 0 and !self.resFeed(slot, c, x, c.readBuf, c.readLen as i64) { return; }
@@ -7532,7 +7533,7 @@ WorkerServer :: struct {
                 hold : ResRingHold = .{ srv = self, bid = bid };
                 if res > 0 and c.has(.watching) {
                     src := br.buffer(bid);
-                    if c.readLen == 0 and !c.has(.resBusy) and !c.has(.resBackpressure) and !c.has(.resCloseAfter) and !c.has(.recvEof) {
+                    if c.readLen == 0 and !c.has(.resBusy) and !c.has(.resKicking) and !c.has(.resBackpressure) and !c.has(.resCloseAfter) and !c.has(.recvEof) {
                         countAdd(*self.stBytesIn, res as i64);
                         c.off(.readPending);
                         w := evm.evented.currentWorker();
@@ -7604,7 +7605,7 @@ WorkerServer :: struct {
     // past its time ends it, and an idle interval calls `onTimeout`.
     resTimer :: (self: *WorkerServer, slot: i64, c: *Conn) {
         x := c.ext?!;
-        if c.has(.resBusy) { return; }
+        if c.has(.resBusy) or c.has(.resKicking) { return; }
         now := self.deadlineIn(0);
         if w := x.resWriteAt {
             if w <= now {
@@ -7626,7 +7627,7 @@ WorkerServer :: struct {
     // A stop of the server reached the resident connection of `slot`.
     resStop :: (self: *WorkerServer, slot: i64) {
         c: *Conn = self.slotAt(slot);
-        if c.has(.resBusy) {
+        if c.has(.resBusy) or c.has(.resKicking) {
             c.on(.resStopPending);
             if f := c.inlineFiber { self.core?!.requestCancel(f); }
             return;
@@ -7646,8 +7647,9 @@ WorkerServer :: struct {
             if c.state != CONN_RESIDENT or c.gen != x.resGen { continue; }
             if c.has(.resBusy) {
                 // A call that waits: the kick runs beside it, and its bytes
-                // go out, so that a write finds a peer that is gone. A
-                // close that came during the kick waits for its end.
+                // go out, so that a write finds a peer that is gone. A step,
+                // a stop or a close that came during the kick waits for its
+                // end.
                 c.on(.resKicking);
                 self.handOverN += 1;
                 f := x.resOps?!.onKick;
