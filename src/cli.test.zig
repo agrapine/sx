@@ -916,3 +916,23 @@ test "the corpus run of zig build gives sx the library of this checkout over a c
     });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
 }
+
+test "an option of the installed sx given two times fails the configure with the error of the option and no panic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var env = try std.process.Environ.createMap(.{ .block = .{ .slice = std.mem.span(raw) } }, a);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ corpus_paths.zig_exe, "build", "-l" });
+    try argv.appendSlice(a, corpus_paths.configure_args);
+    try argv.appendSlice(a, &.{ "-Dversion=1", "-Dversion=2" });
+    const r = try std.process.run(a, testIo(), .{
+        .argv = argv.items,
+        .cwd = .{ .path = corpus_paths.build_root },
+        .environ_map = &env,
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: Expected -Dversion to be a string, but received a list.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "panic") == null);
+}

@@ -352,7 +352,10 @@ pub fn build(b: *std.Build) void {
         configure_args.append(b.allocator, switch (option.value) {
             .flag => b.fmt("-D{s}", .{name}),
             .scalar => |value| b.fmt("-D{s}={s}", .{ name, value }),
-            else => unreachable,
+            // The `b.option` of the name rejected this value (a repeated
+            // option gives a list), and the configure fails when `build`
+            // returns.
+            else => continue,
         }) catch @panic("OOM");
     }
     corpus_opts.addOption([]const []const u8, "configure_args", configure_args.items);
