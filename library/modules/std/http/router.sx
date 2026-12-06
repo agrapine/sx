@@ -779,13 +779,30 @@ private StaticCoding :: struct {
     notModified: string;
 }
 
+// The modification time and the size of a file on disk.
+private StaticStamp :: struct {
+    mtimeNs: i64;
+    size: i64;
+}
+
+// The bytes of a regular file, with the stamp of the file that gave them.
+private StaticRead :: struct {
+    body: string;
+    stamp: StaticStamp;
+}
+
 // One version of a file. It is never changed: a newer version takes its
 // place in its StaticEntry. Its entry holds one reference of it while it is
 // the current version, and each response that sends it holds one
 // (`Response.hold`). The last reference frees it.
 private StaticFile :: struct {
-    mtimeNs: i64;
-    size: i64;
+    stamp: StaticStamp;
+    // The stamps of the `.br` and the `.gz` sibling where the version can
+    // come from a sibling: a sibling that comes, goes or changes makes a
+    // new version.
+    brStamp: ?StaticStamp = null;
+    gzStamp: ?StaticStamp = null;
+    packs: bool = false;
     contentType: string;
     plain: StaticCoding;
     br: ?StaticCoding = null;
@@ -888,27 +905,25 @@ private StaticDir :: struct {
     // read. Without `pack` a compressed version comes only from a sibling
     // file.
     load :: (self: *StaticDir, path: string, pack: bool) -> ?*StaticFile {
-        st, stErr := fs.cwd().statFile(path);
-        if stErr or st.kind != .file { return null; }
-        body, readErr := fs.readFile(path);
-        if readErr { return null; }
+        got := staticRead(path) ?? { return null; };
+        body := got.body;
         f := mem.create(context.allocator, StaticFile);
         ct := staticContentType(path);
         sum := hash.fnv1a(body);
         packs := self.options.precompressed and staticCompressible(ct);
         vary := if packs then "vary: accept-encoding\r\n" else "";
         f.* = StaticFile{
-            mtimeNs = st.mtime.ns, size = st.size, contentType = ct,
+            stamp = got.stamp, packs = packs, contentType = ct,
             plain = staticCoding(body, sum, "", vary, ""),
             refs = atomic.Atomic(i64).init(1), a = context.allocator,
         };
         if packs {
-            if br := staticVariant(path, ".br", st.mtime.ns, body, .br, pack) {
-                f.br = staticCoding(br, sum, "-br", vary, "content-encoding: br\r\n");
-            }
-            if gz := staticVariant(path, ".gz", st.mtime.ns, body, .gzip, pack) {
-                f.gz = staticCoding(gz, sum, "-gz", vary, "content-encoding: gzip\r\n");
-            }
+            br := staticVariant(path, ".br", got.stamp.mtimeNs, body, .br, pack);
+            f.brStamp = br.stamp;
+            if b := br.body { f.br = staticCoding(b, sum, "-br", vary, "content-encoding: br\r\n"); }
+            gz := staticVariant(path, ".gz", got.stamp.mtimeNs, body, .gzip, pack);
+            f.gzStamp = gz.stamp;
+            if g := gz.body { f.gz = staticCoding(g, sum, "-gz", vary, "content-encoding: gzip\r\n"); }
         }
         f
     }
@@ -932,12 +947,13 @@ private StaticDir :: struct {
         if e.checking.compareExchange(0, 1, .acquire, .relaxed) != null { return; }
         defer e.checking.store(0, .release);
         f := e.file.load(.acquire);
-        st, stErr := fs.cwd().statFile(e.path);
         fresh := f;
-        if stErr {
+        if stamp := staticStamp(e.path) {
+            if f == null or staticChanged(f, e.path, stamp) {
+                push .{ allocator = self.a } { fresh = self.load(e.path, true); }
+            }
+        } else {
             fresh = null;
-        } else if f == null or st.mtime.ns != f.mtimeNs or st.size != f.size {
-            push .{ allocator = self.a } { fresh = self.load(e.path, true); }
         }
         self.lock.lock();
         if fresh != f {
@@ -995,29 +1011,99 @@ private staticSibling :: (name: string, names: []string) -> bool {
     false
 }
 
+// The compressed version of a file and the stamp of its sibling.
+private StaticVariant :: struct {
+    body: ?string = null;
+    stamp: ?StaticStamp = null;
+}
+
 // The compressed version of `body`: the sibling `path + ext` where it is
-// not older than the file, else `body` compressed where `pack` is true.
-// Null where a compressed `body` is not smaller than `body`.
-private staticVariant :: (path: string, ext: string, mtimeNs: i64, body: string, coding: Encoding, pack: bool) -> ?string {
+// not older than the file, else `body` compressed where `pack` is true. No
+// version where a compressed `body` is not smaller than `body`.
+private staticVariant :: (path: string, ext: string, mtimeNs: i64, body: string, coding: Encoding, pack: bool) -> StaticVariant {
     sib := staticJoin(.[path, ext]);
     defer mem.free(context.allocator, sib);
-    st, stErr := fs.cwd().statFile(sib);
-    if !stErr and st.kind == .file and st.mtime.ns >= mtimeNs {
-        bytes, readErr := fs.readFile(sib);
-        if !readErr { return bytes; }
+    out : StaticVariant = .{};
+    if got := staticRead(sib) {
+        out.stamp = got.stamp;
+        if got.stamp.mtimeNs >= mtimeNs {
+            out.body = got.body;
+            return out;
+        }
+        mem.free(context.allocator, got.body);
+    } else {
+        out.stamp = staticStamp(sib);
     }
-    if !pack { return null; }
+    if !pack { return out; }
     packed : string = "";
     if coding == .br {
-        packed = brotli.encode(body, .{ quality = 11 }) catch { return null; };
+        packed = brotli.encode(body, .{ quality = 11 }) catch { return out; };
     } else {
-        packed = gzip.encode(body, .{ level = 9 }) catch { return null; };
+        packed = gzip.encode(body, .{ level = 9 }) catch { return out; };
     }
     if packed.len >= body.len {
         mem.free(context.allocator, packed);
-        return null;
+        return out;
     }
-    packed
+    out.body = packed;
+    out
+}
+
+// The stamp of the regular file at `path`; null where `path` names no
+// regular file. A symbolic link is no regular file: the directory serves no
+// file through a link.
+private staticStamp :: (path: string) -> ?StaticStamp {
+    st, stErr := fs.cwd().statFile(path, .{ followSymlinks = false });
+    if stErr or st.kind != .file { return null; }
+    StaticStamp{ mtimeNs = st.mtime.ns, size = st.size }
+}
+
+// The bytes of the regular file at `path`, from context.allocator; null
+// where `path` names no regular file or cannot be read. The open follows no
+// symbolic link, so a link that takes the place of the file after its stat
+// is not read either.
+private staticRead :: (path: string) -> ?StaticRead {
+    if staticStamp(path) == null { return null; }
+    f, openErr := fs.cwd().openFile(path, .{ followSymlinks = false });
+    if openErr { return null; }
+    defer f.close();
+    st, stErr := f.stat();
+    if stErr or st.kind != .file { return null; }
+    buf := mem.alloc(context.allocator, u8, st.size);
+    at := 0;
+    while at < st.size {
+        n, readErr := f.readAt(buf[at ..], at);
+        if readErr {
+            mem.free(context.allocator, buf);
+            return null;
+        }
+        if n == 0 { break; }
+        at += n;
+    }
+    StaticRead{ body = buf[0 .. at], stamp = .{ mtimeNs = st.mtime.ns, size = st.size } }
+}
+
+// The file at `path`, whose stamp is `stamp` now, or one of its siblings
+// is not the one that gave the version `f`.
+private staticChanged :: (f: *StaticFile, path: string, stamp: StaticStamp) -> bool {
+    if !staticSame(stamp, f.stamp) { return true; }
+    if !f.packs { return false; }
+    staticSiblingChanged(path, ".br", f.brStamp) or staticSiblingChanged(path, ".gz", f.gzStamp)
+}
+
+private staticSiblingChanged :: (path: string, ext: string, was: ?StaticStamp) -> bool {
+    sib := staticJoin(.[path, ext]);
+    defer mem.free(context.allocator, sib);
+    now := staticStamp(sib);
+    if n := now {
+        if w := was { return !staticSame(n, w); }
+        return true;
+    }
+    was != null
+}
+
+private staticSame :: (a: StaticStamp, b: StaticStamp) -> bool {
+    a.mtimeNs == b.mtimeNs and a.size == b.size
 }
 
 // The coding of `body` whose ETag ends with `suffix`, with the header
