@@ -312,7 +312,9 @@ the response.
   at `req.*` views and arena allocations. A producer that parks in
   `context.io` (a file read on io_uring, an event wait) parks that fiber
   alone, and a close of the connection cancels it as it cancels a
-  streaming handler.
+  streaming handler. On a worker loop each pull is a turn of the worker,
+  so a producer that does not park leaves the other connections their
+  turns.
 - **Request bodies (accumulated, the default)**: a `Content-Length` or
   `Transfer-Encoding: chunked` body is decoded into `Request.body`, bounded by
   `Config.maxBody` with early **413** rejection. See
