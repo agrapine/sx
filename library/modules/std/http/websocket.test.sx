@@ -1353,6 +1353,7 @@ wsResidentWaits :: scope {
         held: ?*websocket.Conn = null;
         release: io.Event = .{};
         closedCode: i64 = 0;
+        flooded: bool = false;
     }
 
     active : ?*State = null;
@@ -1400,7 +1401,7 @@ wsResidentWaits :: scope {
     }
 
     onOpenFlood :: (c: *websocket.Conn, ctx: *void) {
-        _ := ctx;
+        st : *State = ctx;
         piece := mem.alloc(context.allocator, u8, 1048576);
         defer mem.free(context.allocator, piece);
         @memset(piece.ptr, 'f', piece.len);
@@ -1409,6 +1410,9 @@ wsResidentWaits :: scope {
             c.sendBinary(piece) catch {};
             i += 1;
         }
+        st.gate.lock();
+        st.flooded = true;
+        st.gate.unlock();
     }
 
     hOpen :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpenHold, onClose = onClose, ctx = active?! }); }
@@ -1416,6 +1420,7 @@ wsResidentWaits :: scope {
         websocket.accept(rc, .{ onOpen = onOpenWait, onText = onTextWait, onClose = onClose, ctx = active?! });
     }
     hTextWait :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onTextWait, onClose = onClose, ctx = active?! }); }
+    hFloodStop :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpenFlood, onClose = onClose, ctx = active?! }); }
     hFlood :: (rc: *http.RouteCtx) {
         websocket.accept(rc, .{ onOpen = onOpenFlood, onClose = onClose, ctx = active?!, writeTimeoutMs = 300 });
     }
@@ -1552,5 +1557,43 @@ wsResidentWaits :: scope {
             }
             try test.expectEqual(code, 1006);
         });
+    }
+
+    @test("a stop while bytes wait behind a stalled send closes in the stop flush and frees what the connection held") {
+        st : State = .{};
+        try setup(*st);
+        defer { active = null; }
+        tracker := mem.TrackingAllocator.init();
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/flood", hFloodStop);
+        srv : http.Server = ---;
+        push .{ allocator = tracker } { srv = try http.Server.init(.{ port = 0 }, *router); }
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        a := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
+        fd := try socket.connect(*a);
+        defer c.close(fd);
+        req := "GET /flood HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        c.write(fd, req.ptr, req.len);
+        flooded := false;
+        waited := 0;
+        while !flooded and waited < 1500 {
+            c.usleep(2000);
+            st.gate.lock();
+            flooded = st.flooded;
+            st.gate.unlock();
+            waited += 1;
+        }
+        try test.expect(flooded, "onOpen queued its frames");
+        // The send of the frames waits on the socket before the stop.
+        c.usleep(100000);
+        start := time.monoNs();
+        srv.stop();
+        t.join();
+        took := time.monoNs() - start;
+        push .{ allocator = tracker } { srv.close(); }
+        try test.expect(took < 2_000_000_000, "the stop does not wait for the stalled send");
+        try test.expectEqual(st.closedCode, 1001);
+        try test.expectEqual(tracker.leakCount(), 0);
     }
 }
