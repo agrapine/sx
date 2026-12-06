@@ -565,6 +565,74 @@ wsFraming :: scope {
     }
 }
 
+wsCloseFrames :: scope {
+    // `close` sends "none" with 1005, which stays off the wire, and any
+    // other text with 4000.
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) {
+        _ := ctx;
+        c.close(if msg == "none" then 1005 else 4000) catch {};
+    }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText }); }
+
+    // The upgraded connection of a server whose handler is `hWs`.
+    serve :: ($body: (port: i64) -> !) -> ! {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        try body(srv.cfg.port);
+    }
+
+    @test("a payload length in a longer form than it needs fails with 1002") {
+        try serve(|port: i64| -> ! {
+            short16 : [13]u8 = .[0x81, 0xFE, 0, 5, 0, 0, 0, 0, 'a', 'b', 'c', 'd', 'e'];
+            fd := wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+            c.write(fd, *short16[0], short16.len);
+            body := mem.alloc(context.allocator, u8, 4096);
+            defer mem.free(context.allocator, body);
+            got := wsFraming.closeCode(wsFraming.recvFrame(fd, body));
+            c.close(fd);
+            try test.expectEqual(got ?? -1, 1002);
+            short64 : [16]u8 = .[0x82, 0xFF, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 'x', 'y'];
+            fd2 := wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+            c.write(fd2, *short64[0], short64.len);
+            got2 := wsFraming.closeCode(wsFraming.recvFrame(fd2, body));
+            c.close(fd2);
+            try test.expectEqual(got2 ?? -1, 1002);
+        });
+    }
+
+    @test("a close of this side with 1005 carries no code, and a ping after it gets no pong") {
+        try serve(|port: i64| -> ! {
+            body := mem.alloc(context.allocator, u8, 4096);
+            defer mem.free(context.allocator, body);
+            fd := wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+            wsFraming.send(fd, true, 1, "none", true);
+            f := wsFraming.recvFrame(fd, body) ?? { c.close(fd); return test.expect(false, "close frame"); };
+            try test.expectEqual(f.op, 8);
+            try test.expectEqual(f.text.len, 0);
+            c.close(fd);
+
+            fd2 := wsFraming.open(port) ?? { return test.expect(false, "upgrade"); };
+            wsFraming.send(fd2, true, 1, "bye", true);
+            try test.expectEqual(wsFraming.closeCode(wsFraming.recvFrame(fd2, body)) ?? -1, 4000);
+            wsFraming.send(fd2, true, 9, "late", true);
+            answer : [2]u8 = .[0x0F, 0xA0];
+            wsFraming.send(fd2, true, 8, answer[..], true);
+            after := wsFraming.recvFrame(fd2, body);
+            c.close(fd2);
+            try test.expect(after == null, "no frame after the close frame");
+        });
+    }
+}
+
 wsPingTimeout :: scope {
     INTERVAL :: 150;
 
@@ -680,6 +748,16 @@ wsUpgradeModes :: scope {
         try test.expect(b.kind == .binary, "binary message kind");
         try test.expectEqual(b.text, string{ ptr = *bytes[0], len = 3 });
         b.deinit();
+        // A message of the 64-bit length form takes several reads and grows
+        // the buffers of both sides.
+        large := mem.alloc(context.allocator, u8, 100000);
+        defer mem.free(context.allocator, large);
+        i := 0;
+        while i < large.len { large[i] = (i * 7) as u8; i += 1; }
+        try ws.sendBinary(large);
+        l := try ws.recv(3000);
+        try test.expectEqual(l.text, string{ ptr = large.ptr, len = large.len });
+        l.deinit();
         ws.close(1000) catch {};
         waited := 0;
         while @atomicLoad(i64, *closedCode, .acquire) == 0 and waited < 1500 { c.usleep(2000); waited += 1; }
