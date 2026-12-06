@@ -507,10 +507,57 @@ pub fn declaredIn(
     const f = file orelse return false;
     for (stdlib_roots) |root| {
         const candidate = candidatePath(allocator, root, contract.module) catch continue;
+        defer allocator.free(candidate);
         if (imports.sameFileIdentity(allocator, f, candidate)) return true;
     }
     return false;
 }
+
+/// The answers of `declaredIn` for the declarations of one check. Each
+/// candidate path of a module and each declaring file is stat'ed once: a check
+/// asks about one file for many contracts, and about one contract for many
+/// files.
+pub const Owners = struct {
+    allocator: std.mem.Allocator,
+    stdlib_roots: []const []const u8,
+    /// The identity of `<root>/<module>` for each root, by module.
+    modules: std.StringHashMapUnmanaged([]const ?imports.FileIdentity) = .empty,
+    files: std.StringHashMapUnmanaged(?imports.FileIdentity) = .empty,
+
+    /// The paths given to `declares` are borrowed until `deinit`.
+    pub fn init(allocator: std.mem.Allocator, stdlib_roots: []const []const u8) Owners {
+        return .{ .allocator = allocator, .stdlib_roots = stdlib_roots };
+    }
+
+    pub fn deinit(self: *Owners) void {
+        var it = self.modules.valueIterator();
+        while (it.next()) |ids| self.allocator.free(ids.*);
+        self.modules.deinit(self.allocator);
+        self.files.deinit(self.allocator);
+    }
+
+    /// `declaredIn(contract, file, stdlib_roots)`.
+    pub fn declares(self: *Owners, contract: Contract, file: ?[]const u8) bool {
+        const f = file orelse return false;
+        const file_gop = self.files.getOrPut(self.allocator, f) catch @panic("out of memory");
+        if (!file_gop.found_existing) file_gop.value_ptr.* = imports.fileIdentity(self.allocator, f);
+        const own = file_gop.value_ptr.* orelse return false;
+        const module_gop = self.modules.getOrPut(self.allocator, contract.module) catch @panic("out of memory");
+        if (!module_gop.found_existing) {
+            const ids = self.allocator.alloc(?imports.FileIdentity, self.stdlib_roots.len) catch @panic("out of memory");
+            for (ids, self.stdlib_roots) |*id, root| {
+                const candidate = candidatePath(self.allocator, root, contract.module) catch @panic("out of memory");
+                defer self.allocator.free(candidate);
+                id.* = imports.fileIdentity(self.allocator, candidate);
+            }
+            module_gop.value_ptr.* = ids;
+        }
+        for (module_gop.value_ptr.*) |candidate| {
+            if (candidate) |id| if (std.meta.eql(id, own)) return true;
+        }
+        return false;
+    }
+};
 
 pub fn isAtName(name: []const u8) bool {
     return name.len > 0 and name[0] == '@';
@@ -639,6 +686,27 @@ test "declaredIn proves nothing without a library root" {
     const c = find("@SourceSite").?;
     try std.testing.expect(!declaredIn(std.testing.allocator, c, "library/modules/std/core.sx", &.{}));
     try std.testing.expect(!declaredIn(std.testing.allocator, c, null, &.{}));
+}
+
+test "Owners gives the answers of declaredIn, also when it asks its memo" {
+    const corpus_paths = @import("corpus_paths");
+    const a = std.testing.allocator;
+    const roots: []const []const u8 = &.{corpus_paths.library_dir};
+    const c = find("@SourceSite").?;
+    const owner = try std.fs.path.join(a, &.{ corpus_paths.library_dir, c.module });
+    defer a.free(owner);
+    const other = try std.fs.path.join(a, &.{ corpus_paths.library_dir, "modules/std.sx" });
+    defer a.free(other);
+    try std.testing.expect(declaredIn(a, c, owner, roots));
+    try std.testing.expect(!declaredIn(a, c, other, roots));
+
+    var owners = Owners.init(a, roots);
+    defer owners.deinit();
+    for (0..2) |_| {
+        try std.testing.expect(owners.declares(c, owner));
+        try std.testing.expect(!owners.declares(c, other));
+        try std.testing.expect(!owners.declares(c, null));
+    }
 }
 
 test "std/target/cpu.sx declares the fields of src/cpu_features.zig, in its order" {

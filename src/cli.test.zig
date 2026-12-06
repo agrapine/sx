@@ -132,6 +132,78 @@ test "a call of an @intrinsic of another architecture than the target's is an er
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "'llvm.x86.sse2.pmadd.wd' is an intrinsic of 'x86', and the target is not") != null);
 }
 
+test "sx --batch answers each job with the exit, stdout and stderr that the command gives in a process of its own" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { print(\"hi\\n\"); 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { x : i32 = \"a\"; x }\n" });
+
+    const jobs = [_][]const []const u8{
+        &.{ "ir", "good.sx", "--opt", "0" },
+        &.{ "ir", "bad.sx", "--opt", "0" },
+        &.{ "ir", "good.sx", "--opt", "0" },
+    };
+    var records: std.ArrayList(u8) = .empty;
+    for (jobs) |job| {
+        try records.print(a, "{d}\x00", .{job.len});
+        for (job) |arg| try records.print(a, "{s}\x00", .{arg});
+    }
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ corpus_paths.sx_exe, "--batch" },
+        .cwd = .{ .path = abs_tmp },
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
+    try child.stdin.?.writeStreamingAll(io, records.items);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var buf: [4096]u8 = undefined;
+    var answers = child.stdout.?.readerStreaming(io, &buf);
+    for (jobs) |job| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(a, corpus_paths.sx_exe);
+        try argv.appendSlice(a, job);
+        const alone = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = abs_tmp } });
+        const header = try a.dupe(u8, try answers.interface.takeSentinel('\n'));
+        const stdout = try answers.interface.readAlloc(a, alone.stdout.len);
+        const stderr = try answers.interface.readAlloc(a, alone.stderr.len);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "exit {d} {d} {d}", .{ alone.term.exited, alone.stdout.len, alone.stderr.len }), header);
+        try std.testing.expectEqualStrings(alone.stdout, stdout);
+        try std.testing.expectEqualStrings(alone.stderr, stderr);
+    }
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+}
+
+test "sx --batch that starts with SIGCHLD ignored answers its job and exits" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "jobs", .data = "4\x00ir\x00good.sx\x00--opt\x000\x00" });
+
+    // exec keeps the ignored disposition that the trap sets.
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap '' CHLD; exec \"$0\" --batch < jobs", corpus_paths.sx_exe },
+        .cwd = .{ .path = abs_tmp },
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(60), .clock = .awake } },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expect(std.mem.startsWith(u8, r.stdout, "exit 0 "));
+}
+
 /// Runs `sx test` in `cwd` with stdout and stderr on pipes. The link of the
 /// test binary needs the host environment, which `testIo` does not pass.
 fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !std.process.RunResult {
@@ -167,14 +239,132 @@ test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
         .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
     });
 
-    for ([_][]const u8{ "runtime.sx", "both.sx" }) |file| {
-        const none = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test" });
+    // `packages` holds a test file in each of two directories, so `sx test`
+    // compiles two packages.
+    try tmp.dir.createDirPath(io, "packages/a");
+    try tmp.dir.createDirPath(io, "packages/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    const runs = [_][]const []const u8{
+        &.{"runtime.sx"},
+        &.{"both.sx"},
+        &.{"packages"},
+        &.{ "packages", "--list" },
+    };
+    for (runs) |run| {
+        const none = try runSxTest(a, io, abs_tmp, try std.mem.concat(a, []const u8, &.{ run, &.{ "--filter", "no_such_test" } }));
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, none.term);
         try std.testing.expect(std.mem.endsWith(u8, none.stderr, "error: no test matches the filter 'no_such_test' (--allow-empty accepts a run of no test)\n"));
 
-        const allowed = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test", "--allow-empty" });
+        const allowed = try runSxTest(a, io, abs_tmp, try std.mem.concat(a, []const u8, &.{ run, &.{ "--filter", "no_such_test", "--allow-empty" } }));
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, allowed.term);
     }
+}
+
+test "sx test of files in two directories compiles each directory into a binary of its own and sums their results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "left");
+    try tmp.dir.createDirPath(io, "right");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "left/a.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"left passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "right/b.sx",
+        .data = "@import \"modules/std.sx\";\n\n@test(\"right passes\") {\n    try test.expectEqual(2, 2);\n}\n\n@test(\"right fails\") {\n    try test.expectEqual(2, 3);\n}\n",
+    });
+
+    const both = try runSxTest(a, io, abs_tmp, &.{"."});
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, both.term);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "Compiled left/a.sx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "Compiled right/b.sx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, both.stderr, "2 packages: 3 passed · 1 failed") != null);
+
+    const filtered = try runSxTest(a, io, abs_tmp, &.{ ".", "--filter", "right passes" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, filtered.term);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.stderr, "2 packages: 1 passed") != null);
+}
+
+test "sx test of packages that stops on a failure leaves no file in .sx-tmp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    const passing = "@import \"modules/std.sx\";\n\n@test(\"passes\") {\n    try test.expectEqual(1, 1);\n}\n";
+    for ([_][]const u8{ "a", "b", "c" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"does not compile\") {\n    x : i32 = \"a\";\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = passing });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/c.sx", .data = passing });
+
+    const r = try runSxTest(a, io, abs_tmp, &.{ ".", "--no-cache", "--fail-fast" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: the tests of a did not compile") != null);
+    var left = try tmp.dir.openDir(io, ".sx-tmp", .{ .iterate = true });
+    defer left.close(io);
+    var it = left.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+}
+
+test "sx test of packages prints the sum as failed when a test binary ends on a signal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"traps\") {\n    @trap();\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    // With --direct the test runs in the binary's own process, so the trap
+    // ends the binary.
+    const r = try runSxTest(a, io, abs_tmp, &.{ ".", "--direct" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: the test binary of a ended on signal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "  ✗  2 packages: 1 passed") != null);
+}
+
+test "sx test of packages does not lower a package of compile-time tests again when nothing changed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"compile time\", stage = .comptime) {\n    try test.expectEqual(1, 1);\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"runtime\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    const first = try runSxTest(a, io, abs_tmp, &.{ ".", "--time" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+    try std.testing.expect(std.mem.indexOf(u8, first.stderr, "\n  lower ") != null);
+
+    const second = try runSxTest(a, io, abs_tmp, &.{ ".", "--time" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, second.term);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "\n  lower ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "2 packages: 2 passed") != null);
 }
 
 test "a failed test names the sx test command that runs it alone" {

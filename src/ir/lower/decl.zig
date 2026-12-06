@@ -1015,12 +1015,18 @@ fn comptimeScalarType(self: *Lowering, node: *const Node) ?TypeId {
 /// the list so recursive scans still enter their target declarations.
 fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
     var out = std.ArrayList(*const Node).empty;
+    // A declaration can be listed more than once. The scan claims it at its
+    // first entry and skips the others, and its namespace steps walk every
+    // entry after each namespace: only the first entry is kept.
+    var listed = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer listed.deinit();
     for (decls) |decl| {
         if (decl.data == .namespace_decl) {
             out.append(self.alloc, decl) catch @panic("out of memory");
             continue;
         }
         if (self.scanned_decls.contains(decl)) continue;
+        if ((listed.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
         out.append(self.alloc, decl) catch @panic("out of memory");
     }
     const fresh = out.toOwnedSlice(self.alloc) catch @panic("out of memory");

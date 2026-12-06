@@ -61,6 +61,13 @@ const header_len = if (checked) @sizeOf(Header) else 0;
 
 var owner: ?std.Thread.Id = null;
 
+/// Makes the calling thread the one that allocates: the forked child of a
+/// process runs on a thread of another id.
+pub fn adoptThread() void {
+    if (!checked) return;
+    owner = std.Thread.getCurrentId();
+}
+
 fn enter() void {
     if (!checked) return;
     const thread = std.Thread.getCurrentId();
