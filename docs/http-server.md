@@ -382,8 +382,9 @@ hWs :: (rc: *http.RouteCtx) {
     out through the write buffer of the slot, with one send for each read.
     Its timers are on the deadline wheel of the worker. A task on another
     thread sends through `ResidentHost.kick`, which runs `onKick` on the
-    worker. A resident connection that waits for bytes holds no read
-    buffer and no write buffer.
+    worker, also while another call of the connection waits. A resident
+    connection that waits for bytes holds no read buffer and no write
+    buffer.
   - Else the server calls `Upgrade.take` with the socket, its TLS session
     and the bytes read past the request, on the task of the connection, or
     on a new fiber of the worker for an `Upgrade` with no `resident`. The
