@@ -239,12 +239,25 @@ test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
         .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\", stage = .both) {\n    try test.expectEqual(1, 1);\n}\n",
     });
 
-    for ([_][]const u8{ "runtime.sx", "both.sx" }) |file| {
-        const none = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test" });
+    // `packages` holds a test file in each of two directories, so `sx test`
+    // compiles two packages.
+    try tmp.dir.createDirPath(io, "packages/a");
+    try tmp.dir.createDirPath(io, "packages/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"one passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    const runs = [_][]const []const u8{
+        &.{"runtime.sx"},
+        &.{"both.sx"},
+        &.{"packages"},
+        &.{ "packages", "--list" },
+    };
+    for (runs) |run| {
+        const none = try runSxTest(a, io, abs_tmp, try std.mem.concat(a, []const u8, &.{ run, &.{ "--filter", "no_such_test" } }));
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, none.term);
         try std.testing.expect(std.mem.endsWith(u8, none.stderr, "error: no test matches the filter 'no_such_test' (--allow-empty accepts a run of no test)\n"));
 
-        const allowed = try runSxTest(a, io, abs_tmp, &.{ file, "--filter", "no_such_test", "--allow-empty" });
+        const allowed = try runSxTest(a, io, abs_tmp, try std.mem.concat(a, []const u8, &.{ run, &.{ "--filter", "no_such_test", "--allow-empty" } }));
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, allowed.term);
     }
 }
@@ -304,6 +317,29 @@ test "sx test of packages that stops on a failure leaves no file in .sx-tmp" {
     defer left.close(io);
     var it = left.iterate();
     try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+}
+
+test "sx test of packages prints the sum as failed when a test binary ends on a signal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"traps\") {\n    @trap();\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"passes\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    // With --direct the test runs in the binary's own process, so the trap
+    // ends the binary.
+    const r = try runSxTest(a, io, abs_tmp, &.{ ".", "--direct" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "error: the test binary of a ended on signal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "  ✗  2 packages: 1 passed") != null);
 }
 
 test "a failed test names the sx test command that runs it alone" {

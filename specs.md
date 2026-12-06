@@ -7088,15 +7088,16 @@ hit, a miss, or why the cache is off or does not store the binary. A test
 binary that ends on a signal gives the name of the signal.
 
 The test files of one directory are a package. When the targeted files are
-in more than one directory, and no `-o`, `--emit-obj` or `--no-run` is
-given, `sx test` compiles each package into a test binary of its own, under
-its own cache key, in `sx test` processes that run at one time up to the CPU
-count. As the compile of a package ends, `sx test` prints its output and
-runs its binary. The binaries run one after the other. At the end,
-`sx test` prints the sum of the packages: `✓  <N> packages: <passed> passed
-· <failed> failed · <skipped> skipped`, and `<K> not compiled` for each
-package whose compile failed. A filter that matches no test in any package
-exits 1.
+in more than one directory, `sx test` compiles each package into a test
+binary of its own, under its own cache key. It does not do this with `-o`,
+`--emit-obj` or `--no-run`. The compiles run in `sx test` processes, up to
+the CPU count at one time. As the compile of a package ends, `sx test`
+prints its output and runs its binary. The binaries run one after the
+other. At the end, `sx test` prints the sum of the packages: `✓  <N>
+packages: <passed> passed · <failed> failed · <skipped> skipped`, and `<K>
+not compiled` for each package whose compile failed. The mark is `✗` when a
+package failed, also when its binary ended on a signal. A filter that
+matches no test in any package exits 1, also with `--list`.
 
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each

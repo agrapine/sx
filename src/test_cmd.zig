@@ -776,8 +776,9 @@ const PackageResult = union(enum) {
     comptime_counts: [3]i64,
 };
 
-/// One line per field: `binary`, the path, `temporary` or `kept`, then each
-/// argument; or `comptime` and the three counts.
+/// One line per field. A binary gives `binary`, the path, `temporary` or
+/// `kept`, then each argument. Compile-time counts give `comptime` and the
+/// three counts.
 fn writePackageResult(allocator: std.mem.Allocator, io: std.Io, path: []const u8, result: PackageResult) !void {
     var text: std.ArrayList(u8) = .empty;
     switch (result) {
@@ -824,6 +825,9 @@ const PackageProcesses = struct {
     io: std.Io,
     procs: []PackageProcess,
     next: std.atomic.Value(usize) = .init(0),
+    /// Set when the run stops on a failure. A process that did not start
+    /// then does not start, and ends with a null `term`.
+    stop: std.atomic.Value(bool) = .init(false),
     threads: []std.Thread = &.{},
 
     fn run(self: *PackageProcesses) void {
@@ -833,6 +837,7 @@ const PackageProcesses = struct {
             const proc = &self.procs[idx];
             defer proc.done.store(true, .release);
             defer proc.log.close(self.io);
+            if (self.stop.load(.monotonic)) continue;
             var child = std.process.spawn(self.io, .{
                 .argv = proc.argv,
                 .stdin = .ignore,
@@ -898,12 +903,17 @@ fn runPackages(
     defer std.Io.Dir.deleteTree(.cwd(), io, scratch) catch {};
 
     const builds = try allocator.alloc(PackageProcess, packages.len);
-    for (packages, builds, 0..) |package, *build, idx| {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(allocator, &.{ self_exe, "test", "--package-result", try packageScratchPath(allocator, scratch, idx, "result"), "--allow-empty" });
-        try argv.appendSlice(allocator, opts.package_flags.items);
-        try argv.appendSlice(allocator, package.files);
-        build.* = .{ .argv = argv.items, .log = try std.Io.Dir.createFile(.cwd(), io, try packageScratchPath(allocator, scratch, idx, "build"), .{}) };
+    {
+        var opened: usize = 0;
+        errdefer for (builds[0..opened]) |build| build.log.close(io);
+        for (packages, builds, 0..) |package, *build, idx| {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(allocator, &.{ self_exe, "test", "--package-result", try packageScratchPath(allocator, scratch, idx, "result"), "--allow-empty" });
+            try argv.appendSlice(allocator, opts.package_flags.items);
+            try argv.appendSlice(allocator, package.files);
+            build.* = .{ .argv = argv.items, .log = try std.Io.Dir.createFile(.cwd(), io, try packageScratchPath(allocator, scratch, idx, "build"), .{}) };
+            opened += 1;
+        }
     }
 
     const start = std.Io.Timestamp.now(io, .awake);
@@ -914,12 +924,15 @@ fn runPackages(
     const taken = try allocator.alloc(bool, packages.len);
     @memset(taken, false);
 
-    var totals: [4]i64 = @splat(0);
+    var totals: [5]i64 = @splat(0);
     var not_compiled: usize = 0;
     var any_failed = false;
     for (0..packages.len) |_| {
+        if (opts.fail_fast and any_failed) {
+            pool.stop.store(true, .monotonic);
+            break;
+        }
         const idx = pool.nextDone(taken);
-        if (opts.fail_fast and any_failed) break;
         const package = packages[idx];
         writeStderr(std.Io.Dir.readFileAlloc(.cwd(), io, try packageScratchPath(allocator, scratch, idx, "build"), allocator, .unlimited) catch "");
         const compiled = if (builds[idx].term) |term| term == .exited and term.exited == 0 else false;
@@ -970,14 +983,14 @@ fn runPackages(
     }
     timer.record("packages");
 
+    const matched = if (opts.list_only) totals[4] else totals[0] + totals[1] + totals[2];
+    const none_matched = !any_failed and opts.filters.items.len > 0 and !opts.allow_empty and matched == 0;
+    if (none_matched) any_failed = true;
     if (!opts.list_only) {
         const dur_ns: i64 = @intCast(@max(0, start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
-        printPackagesSummary(allocator, totals, not_compiled, packages.len, dur_ns);
-        if (opts.filters.items.len > 0 and !opts.allow_empty and totals[0] + totals[1] + totals[2] == 0 and not_compiled == 0) {
-            printNoTestMatches(opts.filters.items);
-            any_failed = true;
-        }
+        printPackagesSummary(allocator, totals[0..4].*, not_compiled, packages.len, dur_ns, any_failed);
     }
+    if (none_matched) printNoTestMatches(opts.filters.items);
     timer.printAll();
     return any_failed;
 }
@@ -987,8 +1000,9 @@ fn packageScratchPath(allocator: std.mem.Allocator, scratch: []const u8, idx: us
 }
 
 /// The sum of the packages' summaries: passed, failed, skipped, goldens
-/// updated.
-fn printPackagesSummary(allocator: std.mem.Allocator, totals: [4]i64, not_compiled: usize, package_count: usize, dur_ns: i64) void {
+/// updated. A binary that ended on a signal gives no summary, so `failed`
+/// comes from the run and not from the sums.
+fn printPackagesSummary(allocator: std.mem.Allocator, totals: [4]i64, not_compiled: usize, package_count: usize, dur_ns: i64, failed: bool) void {
     const color = useStderrColor();
     const c_reset: []const u8 = if (color) "\x1b[0m" else "";
     const c_bold: []const u8 = if (color) "\x1b[1m" else "";
@@ -997,7 +1011,6 @@ fn printPackagesSummary(allocator: std.mem.Allocator, totals: [4]i64, not_compil
     const c_red: []const u8 = if (color) "\x1b[1;31m" else "";
     const c_yellow: []const u8 = if (color) "\x1b[33m" else "";
     const c_cyan: []const u8 = if (color) "\x1b[36m" else "";
-    const failed = totals[1] > 0 or not_compiled > 0;
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(allocator);
