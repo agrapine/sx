@@ -509,6 +509,10 @@ const BuildConfig = struct {
     /// output binary.
     self_contained: bool = false,
 
+    /// The soft `RLIMIT_NOFILE` limit that `sx build` starts under (requires
+    /// `aot`). The hard limit stays the runner's.
+    soft_open_file_limit: ?u32 = null,
+
     /// Run this example sequentially after the parallel pool drains. For `"aot"`
     /// examples, compilation, linking, and static checks run in the pool and
     /// only binary execution waits for the serial tail. A JIT example is
@@ -1267,6 +1271,10 @@ fn runOne(
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `self_contained` requires `aot`", .{name});
         return;
     }
+    if (cfg.soft_open_file_limit != null and !is_aot) {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `soft_open_file_limit` requires `aot`", .{name});
+        return;
+    }
 
     // An iOS simulator bundle cannot execute here, but it builds here: the AOT
     // arm below builds and inspects it without running it.
@@ -1392,6 +1400,10 @@ fn runOne(
         // linker error on stderr.
         const bin_path = try (try SandboxPath.own(a, "aot_{s}", .{name})).abs(a, repo_root);
         var build_argv: std.ArrayList([]const u8) = .empty;
+        if (cfg.soft_open_file_limit) |limit| {
+            const script = try std.fmt.allocPrint(a, "ulimit -S -n {d} && exec \"$@\"", .{limit});
+            try build_argv.appendSlice(a, &.{ "/bin/sh", "-c", script, "sh" });
+        }
         try build_argv.appendSlice(a, try withTargetFlags(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path }, cfg));
         if (cfg.self_contained) try build_argv.append(a, "--self-contained");
         const build_res = std.process.run(a, io, .{
