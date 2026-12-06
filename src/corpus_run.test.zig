@@ -1018,8 +1018,15 @@ const BatchWorker = struct {
 
     /// Runs `args` (the arguments after `sx`) in the worker. A job that the
     /// worker ended with SIGALRM ran past its deadline: `error.Timeout`. A
-    /// worker that stops answering is stopped, and the next job starts another.
+    /// worker that stops answering is ended, and the next job starts another.
+    /// Windows has no `sx --batch`: there each job runs in a process of its own.
     fn run(self: *BatchWorker, a: std.mem.Allocator, io: std.Io, repo_root: []const u8, args: []const []const u8) !std.process.RunResult {
+        if (builtin.os.tag == .windows) {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(a, corpus_paths.sx_exe);
+            try argv.appendSlice(a, args);
+            return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = repo_root }, .timeout = deadline(io) });
+        }
         if (self.child == null) {
             self.child = try std.process.spawn(io, .{
                 .argv = &.{ corpus_paths.sx_exe, "--batch" },
@@ -1030,7 +1037,7 @@ const BatchWorker = struct {
             });
             self.reader = self.child.?.stdout.?.readerStreaming(io, &self.reader_buf);
         }
-        errdefer self.stop(io);
+        errdefer self.kill(io);
         var record: std.ArrayList(u8) = .empty;
         try record.print(a, "{d}\x00", .{args.len});
         for (args) |arg| {
@@ -1062,6 +1069,14 @@ const BatchWorker = struct {
         if (child.stdin) |stdin| stdin.close(io);
         child.stdin = null;
         _ = child.wait(io) catch {};
+    }
+
+    /// Ends a worker whose answer is not read to its end: it can wait to
+    /// write the rest of the answer, or still run the job.
+    fn kill(self: *BatchWorker, io: std.Io) void {
+        var child = self.child orelse return;
+        self.child = null;
+        child.kill(io);
     }
 };
 

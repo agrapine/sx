@@ -133,6 +133,7 @@ test "a call of an @intrinsic of another architecture than the target's is an er
 }
 
 test "sx --batch answers each job with the exit, stdout and stderr that the command gives in a process of its own" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -178,6 +179,29 @@ test "sx --batch answers each job with the exit, stdout and stderr that the comm
         try std.testing.expectEqualStrings(alone.stderr, stderr);
     }
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+}
+
+test "sx --batch that starts with SIGCHLD ignored answers its job and exits" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "jobs", .data = "4\x00ir\x00good.sx\x00--opt\x000\x00" });
+
+    // exec keeps the ignored disposition that the trap sets.
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap '' CHLD; exec \"$0\" --batch < jobs", corpus_paths.sx_exe },
+        .cwd = .{ .path = abs_tmp },
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(60), .clock = .awake } },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expect(std.mem.startsWith(u8, r.stdout, "exit 0 "));
 }
 
 /// Runs `sx test` in `cwd` with stdout and stderr on pipes. The link of the

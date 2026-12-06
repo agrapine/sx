@@ -20,6 +20,7 @@ const main = @import("main.zig");
 const job_timeout_s = 180;
 
 extern "c" fn mkstemp(template: [*:0]u8) c_int;
+extern "c" fn fflush(stream: ?*anyopaque) c_int;
 
 /// A job runs in a forked process, and Windows has no fork.
 pub const run = if (@import("builtin").os.tag == .windows) runUnsupported else runForked;
@@ -30,10 +31,15 @@ fn runUnsupported(_: std.mem.Allocator, _: std.Io, _: []const []const u8) !void 
 }
 
 fn runForked(allocator: std.mem.Allocator, io: std.Io, stdlib_paths: []const []const u8) !void {
+    // An ignored SIGCHLD, which exec keeps, reaps each job's child before
+    // `waitpid` can take its status.
+    std.posix.sigaction(.CHLD, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     warmParseCache(allocator, io, stdlib_paths);
 
     const out_fd = try captureFile();
+    defer _ = std.c.close(out_fd);
     const err_fd = try captureFile();
+    defer _ = std.c.close(err_fd);
 
     var jobs_buf: [64 * 1024]u8 = undefined;
     var answers_buf: [64 * 1024]u8 = undefined;
@@ -48,9 +54,9 @@ fn runForked(allocator: std.mem.Allocator, io: std.Io, stdlib_paths: []const []c
             else => |e| return e,
         };
         const count = std.fmt.parseInt(usize, count_field, 10) catch return error.InvalidArguments;
-        _ = arena_state.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
         const arena = arena_state.allocator();
-        const args = try arena.alloc([:0]const u8, count + 1);
+        const args = try arena.alloc([:0]const u8, std.math.add(usize, count, 1) catch return error.InvalidArguments);
         args[0] = "sx";
         for (args[1..]) |*arg| arg.* = try arena.dupeZ(u8, try jobs.interface.takeSentinel(0));
 
@@ -80,17 +86,21 @@ fn runJob(
     out_fd: std.c.fd_t,
     err_fd: std.c.fd_t,
 ) JobStatus {
+    // The exit of the child flushes the stdio buffers it inherits, so they
+    // are empty at the fork.
+    _ = fflush(null);
     const pid = std.c.fork();
     if (pid < 0) {
-        const msg = "error: sx --batch could not fork the process of a job\n";
-        _ = std.c.write(err_fd, msg.ptr, msg.len);
+        writeError(err_fd, "error: sx --batch could not fork the process of a job\n");
         return .{ .exited = 1 };
     }
     if (pid == 0) {
-        _ = std.c.dup2(out_fd, 1);
-        _ = std.c.dup2(err_fd, 2);
         const null_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
-        if (null_fd >= 0) _ = std.c.dup2(null_fd, 0);
+        if (null_fd < 0 or std.c.dup2(null_fd, 0) < 0 or std.c.dup2(out_fd, 1) < 0 or std.c.dup2(err_fd, 2) < 0) {
+            writeError(err_fd, "error: sx --batch could not set the streams of a job\n");
+            std.c._exit(1);
+        }
+        for ([_]std.c.fd_t{ null_fd, out_fd, err_fd }) |fd| _ = std.c.close(fd);
         sx.heap.adoptThread();
         _ = std.c.alarm(job_timeout_s);
         main.runCommand(allocator, io, args, stdlib_paths) catch |err| {
@@ -100,15 +110,27 @@ fn runJob(
         std.process.exit(0);
     }
     var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) {}
+    while (true) switch (std.c.errno(std.c.waitpid(pid, &status, 0))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => {
+            writeError(err_fd, "error: sx --batch could not wait for the process of a job\n");
+            return .{ .exited = 1 };
+        },
+    };
     const raw: u32 = @bitCast(status);
-    const sig = raw & 0x7f;
-    return if (sig == 0) .{ .exited = @intCast((raw >> 8) & 0xff) } else .{ .signal = sig };
+    if (std.posix.W.IFSIGNALED(raw)) return .{ .signal = @intFromEnum(std.posix.W.TERMSIG(raw)) };
+    return .{ .exited = std.posix.W.EXITSTATUS(raw) };
+}
+
+fn writeError(fd: std.c.fd_t, msg: []const u8) void {
+    _ = std.c.write(fd, msg.ptr, msg.len);
 }
 
 /// An unlinked file the jobs write their streams to.
 fn captureFile() !std.c.fd_t {
-    const dir = if (std.c.getenv("TMPDIR")) |t| std.mem.span(t) else "/tmp";
+    const tmpdir: []const u8 = if (std.c.getenv("TMPDIR")) |t| std.mem.span(t) else "";
+    const dir = if (tmpdir.len > 0) tmpdir else "/tmp";
     var template_buf: [std.fs.max_path_bytes]u8 = undefined;
     const template = try std.fmt.bufPrintZ(&template_buf, "{s}/sx-batch-XXXXXX", .{std.mem.trimEnd(u8, dir, "/")});
     const fd = mkstemp(template.ptr);
@@ -124,6 +146,7 @@ fn readCapture(allocator: std.mem.Allocator, fd: std.c.fd_t) ![]u8 {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = std.c.pread(fd, bytes[done..].ptr, bytes.len - done, @intCast(done));
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
         if (n <= 0) return error.CaptureFailed;
         done += @intCast(n);
     }
