@@ -516,6 +516,9 @@ private ConnExt :: struct {
     // ends, where the body is in it.
     vecBody: string = "";
     vecArena: ?*ReqArena = null;
+    // The hold of the response whose body `vecBody` views: it ends with the
+    // send.
+    vecHold: ?ResponseHold = null;
     // `vecBody` views the read buffer of the request (`vecPin`): from the
     // end of the request, the send holds that buffer (`vecReadBuf`, of
     // `vecReadCap` bytes) until it ends.
@@ -1148,6 +1151,7 @@ private runFiberJob :: (job: *FiberJob) {
     }
     start.ext?!.jobFiber = evm.evented.currentFiber(srv.core?!);
     resp : Response = .{};
+    hold : ?ResponseHold = null;
     arena := mem.Arena.init(65536, srv.srv.ownAlloc);
     keep := job.keep;
     attached := false;
@@ -1161,6 +1165,8 @@ private runFiberJob :: (job: *FiberJob) {
         }
         isHead := asciiIeq(job.req.method, "head");
         h(*job.req, *resp);
+        hold = resp.hold;
+        resp.hold = null;
         conn: *Conn = srv.slotAt(job.slot);
         if conn.gen == job.gen { conn.ext?!.jobFiber = null; }
         // The connection of the request ended or faulted under its body:
@@ -1195,7 +1201,7 @@ private runFiberJob :: (job: *FiberJob) {
                 // A fiber of a `.stealing` core can run on another worker
                 // than its shard's: it encodes with compressors of its own.
                 encoding := prepareContentEncoding(*job.req, *resp, null, context.allocator);
-                srv.serializeResponse(job.slot, *resp, keep, isHead, encoding);
+                srv.serializeResponse(job.slot, *resp, keep, isHead, encoding, *hold);
             }
             // The consumed request bytes go: a streamed dispatch consumed its
             // head at the dispatch.
@@ -1214,6 +1220,7 @@ private runFiberJob :: (job: *FiberJob) {
             attached = true;
         }
     }
+    releaseHold(hold);
     if up := resp.upgrade {
         sw := Switch{ upgrade = up, arena = .task(arena) };
         if attached { srv.slotAt(job.slot).ext?!.switched = sw; }
@@ -3018,6 +3025,8 @@ WorkerServer :: struct {
         x := conn.ext?!;
         if ra := x.vecArena { self.dropArena(ra); }
         x.vecArena = null;
+        releaseHold(x.vecHold);
+        x.vecHold = null;
         self.putReadBuf(x.vecReadBuf, x.vecReadCap);
         x.vecReadBuf = null;
         x.vecReadCap = 0;
@@ -3771,7 +3780,8 @@ WorkerServer :: struct {
                     // request's method, stamped on the slot at dispatch — a
                     // timed-out HEAD is owed a body-less 504 like any other
                     // HEAD response (RFC 9110 §9.3.2).
-                    self.serializeResponse(slot, *resp, false, c.has(.headReq), .identity);
+                    none : ?ResponseHold = null;
+                    self.serializeResponse(slot, *resp, false, c.has(.headReq), .identity, *none);
                 }
                 toArena.deinit();
                 // Leave CONN_HANDLING. The read watch stays paused: this 504
@@ -4011,6 +4021,8 @@ WorkerServer :: struct {
                     ra.free();
                     x.vecArena = null;
                 }
+                releaseHold(x.vecHold);
+                x.vecHold = null;
                 oa.deallocBytes(x);
                 c.ext = null;
             }
@@ -5532,11 +5544,14 @@ WorkerServer :: struct {
         w.activeReqArena = *ra.arena;
         h := self.srv.handler;
         resp : Response = .{};
+        hold : ?ResponseHold = null;
         live := false;
         early := false;
         refused : ?Upgrade = null;
         push .{ allocator = *ra.arena } {
             h(req, *resp);
+            hold = resp.hold;
+            resp.hold = null;
             if !ir.detached {
                 w.inlineDetachFn = null;
                 w.inlineDetachCtx = null;
@@ -5568,10 +5583,11 @@ WorkerServer :: struct {
                     self.stageSwitch(slot, *resp);
                 } else {
                     encoding := prepareContentEncoding(req, *resp, *self.coders, context.allocator);
-                    self.serializeResponse(slot, *resp, kp, isHead, encoding);
+                    self.serializeResponse(slot, *resp, kp, isHead, encoding, *hold);
                 }
             }
         }
+        releaseHold(hold);
         detached := ir.detached;
         consumed := total;
         if !detached and (resp.upgrade != null or refused != null) { self.hotArena = null; }
@@ -5895,7 +5911,8 @@ WorkerServer :: struct {
     // method and wins over a contradictory stream() call.
     // the inline paths serialize into the slot's persistent wbuf
     // (outOwned = false) — zero per-response allocations on the fast path.
-    serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding) {
+    // A body that goes from its own memory takes `hold` along (`stageVec`).
+    serializeResponse :: (self: *WorkerServer, slot: i64, resp: *Response, keep: bool, headOnly: bool, encoding: Encoding, hold: *?ResponseHold) {
         conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
         if resp.streamed and resp.producer != null and !headOnly and !noBody {
@@ -5931,7 +5948,7 @@ WorkerServer :: struct {
         if conn.wbufCap < need and !self.popWbuf(conn, need) {
             // A body of `VEC_MIN` bytes or more that the write buffer
             // cannot hold goes from its own memory.
-            if bodyLen >= VEC_MIN and self.stageVec(conn, resp, keep) { return; }
+            if bodyLen >= VEC_MIN and self.stageVec(conn, resp, keep, hold) { return; }
             if !self.growWbuf(conn, need, base) {
                 WorkerServer.noWbuf(conn, base);
                 return;
@@ -5964,7 +5981,8 @@ WorkerServer :: struct {
     // read buffer of a detached handler, the response is of a `FiberJob`
     // (its task frees its arena and its request copy before the send), or
     // the allocator has no memory for the sidecar: the body is copied then.
-    stageVec :: (self: *WorkerServer, conn: *Conn, resp: *Response, keep: bool) -> bool {
+    // A staged body takes `hold` (`vecHold`), and leaves it null.
+    stageVec :: (self: *WorkerServer, conn: *Conn, resp: *Response, keep: bool, hold: *?ResponseHold) -> bool {
         if conn.has(.fiberOn) or resp.streamed { return false; }
         pin := WorkerServer.viewsReadBuf(conn, resp.body);
         if pin and (conn.has(.ringView) or conn.has(.ringHeld) or conn.inlineFiber != null) { return false; }
@@ -5986,6 +6004,8 @@ WorkerServer :: struct {
         conn.off(.streaming);
         x.vecBody = resp.body;
         x.vecPin = pin;
+        x.vecHold = hold.*;
+        hold.* = null;
         conn.on(.vecOut);
         return true;
     }
@@ -6475,7 +6495,8 @@ WorkerServer :: struct {
             // headOnly=false: an error reply may not know the method (the
             // request line can be the malformed part) — the tiny reason body
             // ships even to a HEAD; safe, since error closes never pipeline.
-            self.serializeResponse(slot, *resp, false, false, .identity);
+            none : ?ResponseHold = null;
+            self.serializeResponse(slot, *resp, false, false, .identity, *none);
         }
         errArena.deinit();
         self.writeMore(slot, false);
@@ -7110,11 +7131,16 @@ private TaskConn :: struct {
         }
 
         resp : Response = .{};
+        // The upgrade below writes the head after the block.
+        hold : ?ResponseHold = null;
+        defer releaseHold(hold);
         h := srv.handler;
         sent := true;
         readFault : ?BodyFault = null;
         push .{ allocator = arena } {
             h(*req, *resp);
+            hold = resp.hold;
+            resp.hold = null;
             if streamed {
                 if f := self.bodyFault {
                     if f != .Framing { readFault = f; }

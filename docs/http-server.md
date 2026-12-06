@@ -236,7 +236,9 @@ that its `Accept-Encoding` prefers, with `Vary: Accept-Encoding`, and a
 request whose `If-None-Match` names the ETag gets 304. A name that starts
 with `.` gets 404. A request checks its file again where the last check is
 older than `revalidateMs` (1 s), so a changed file goes out within that time.
-A file added after `staticDir` is read for each request. With
+Each response holds the version of the file that it sends (`Response.hold`),
+and the last response that sends a replaced version frees it. A file added
+after `staticDir` is read for each request. With
 `cache = false` each request reads its file, and with `precompressed = false`
 a file has no compressed version.
 
@@ -653,6 +655,11 @@ either gets an atomic 500 response before any conflicting head is written.
 For streamed bodies, producer return values are `>0` data, `0` clean EOF, and
 negative source failure. A failure closes the connection without a terminating
 zero chunk, and that connection is never reused.
+
+A handler whose `body` or `extraHeaders` views memory that it lends sets
+`Response.hold`. The server calls `hold.done(hold.state)` once, on any
+thread, when it reads the response no more: after the last byte of the body
+is copied or sent, or when the response or its connection ends first.
 
 Compression can expose secret-dependent length through BREACH-style attacks
 when a response mixes secrets with attacker-controlled reflected input. Keep
