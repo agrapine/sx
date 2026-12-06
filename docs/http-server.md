@@ -669,7 +669,9 @@ zero chunk, and that connection is never reused.
 A handler whose `body` or `extraHeaders` views memory that it lends sets
 `Response.hold`. The server calls `hold.done(hold.state)` once, on any
 thread, when it reads the response no more: after the last byte of the body
-is copied or sent, or when the response or its connection ends first.
+is copied or sent, or when the response or its connection ends first. It
+calls it before the request arena goes back, so `hold.state` can be in that
+arena.
 
 Compression can expose secret-dependent length through BREACH-style attacks
 when a response mixes secrets with attacker-controlled reflected input. Keep
