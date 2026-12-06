@@ -231,16 +231,17 @@ directory `public` at `/static/name` for `GET` and `HEAD`. The router reads
 the files when `staticDir` is called and keeps them in memory with their ETag
 and media type. A file with a compressible media type also keeps a `br` and a
 `gzip` version: its sibling `name.br` or `name.gz` where that is not older
-than the file, else the file compressed once. A request gets the version
-that its `Accept-Encoding` prefers, with `Vary: Accept-Encoding`. A request
-whose `If-None-Match` names the ETag gets a 304 that carries only the ETag
-and the Vary. A name that starts with `.` gets 404. A request checks its file
-again where the last check is older than `revalidateMs` (1 s), so a changed
-file goes out within that time. Each response holds the version of the file
-that it sends (`Response.hold`), and the last response that sends a replaced
-version frees it. A file added after `staticDir` is read for each request.
-With `cache = false` each request reads its file, and with
-`precompressed = false` a file has no compressed version.
+than the file, else the file compressed once. A request whose
+`Accept-Encoding` prefers a coding to identity gets the smallest version that
+it accepts, with `Vary: Accept-Encoding`. A request whose `If-None-Match`
+names the ETag gets a 304 that carries only the ETag and the Vary. A name
+that starts with `.` gets 404. A request checks its file again where the
+last check is older than `revalidateMs` (1 s), so a changed file goes out
+within that time. Each response holds the version of the file that it sends
+(`Response.hold`), and the last response that sends a replaced version frees
+it. A file added after `staticDir` is read for each request. With
+`cache = false` each request reads its file, and with `precompressed = false`
+a file has no compressed version.
 
 `router.handle(method, pattern, *h)` routes to `h`, a handler of
 `http.Server` that the router borrows, such as a `grpc.Server`
