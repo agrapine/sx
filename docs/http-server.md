@@ -357,7 +357,7 @@ the response.
 ## WebSocket
 
 `std/http/websocket.sx` (scope `websocket`, imported explicitly) speaks RFC
-6455 text messages on both sides — no extensions, no binary frames.
+6455 text and binary messages on both sides, with no extensions.
 
 A route handler makes its own checks and then calls `websocket.accept`. A
 valid upgrade answers 101 with `Sec-WebSocket-Accept`; an invalid one answers
@@ -367,47 +367,56 @@ ordinary response.
 ```sx
 hWs :: (rc: *http.RouteCtx) {
     if http.findHeader(rc.req, "authorization") != "Bearer t" { rc.resp.status = 401; return; }
-    websocket.accept(rc, .{ onOpen = onOpen, onText = onText, onClose = onClose, ctx = *state });
+    websocket.accept(rc, .{ onOpen = onOpen, onText = onText, onBinary = onBinary, onClose = onClose, ctx = *state });
 }
 ```
 
-- Once the 101 is written the connection leaves the server and runs on a
-  thread of its own: it holds no worker, and no handler, request or
-  keep-alive deadline applies to it. `Server.stop` and `close` leave it
-  alone, and a wss connection's TLS session keeps borrowing `Config.tls`:
-  the acceptor outlives every upgraded connection until its `onClose`
-  returns. The mechanism is `Response.upgrade`, open to any protocol switch:
-  the server calls `Upgrade.take` with the socket, its TLS session and the
+- Once the 101 is written the connection leaves the HTTP server: the
+  server calls `Upgrade.take` with the socket, its TLS session and the
   bytes read past the request, or `Upgrade.drop` for a switch it lets go of
-  before then — exactly one of the two.
-- The callbacks run on that thread, one at a time, each receiving `ctx` as
-  `*void`. `onText` gets whole messages — fragments reassembled, a message
-  past `maxMessage` failing the connection with 1009. `onClose` gets the
-  peer's close code, the code a protocol fault failed the connection with,
-  or 1006 when it ended without a close frame.
+  before then — exactly one of the two. The mechanism is `Response.upgrade`,
+  open to any protocol switch. The take of `websocket.accept` serves the
+  connection on the task that called it, through `context.io`, until the
+  connection ends: no thread or event loop of its own, and no handler,
+  request or keep-alive deadline. On a worker loop the take starts on the
+  reactor fiber, which goes on as the fiber of the connection at its first
+  wait, and the standby reactor takes the loop. `Server.stop` cancels each
+  such task: the connection sends a close frame with 1001 and reaches
+  `onClose` with 1001.
+- The callbacks run on that task, one at a time, each receiving `ctx` as
+  `*void`. `onText` and `onBinary` get whole messages — fragments
+  reassembled, a message past `maxMessage` failing the connection with 1009.
+  A binary message with no `onBinary` fails the connection with 1003.
+  `onClose` gets the peer's close code, the code a protocol fault failed the
+  connection with, 1001 at a stop, or 1006 when it ended without a close
+  frame.
+- The frames that the callbacks send for the messages of one read go out in
+  one write after them, with no lock. A frame that another task sends takes
+  the write lock of the Conn and goes out at once. `sendText` of the message
+  that `onText` holds does not check its UTF-8 again.
 - Every `accept` that answers 101 ends in exactly one `onClose`. A
-  connection that never opens — the client left before the 101 drained, or
-  its thread could not start — gets `onClose` with 1006 and no `onOpen`, on
-  the server's thread that gave it up; that Conn's `sendText` and `close`
-  return `Closed`.
+  connection that never opens — the client left before the 101 drained —
+  gets `onClose` with 1006 and no `onOpen`, on the task that gave it up;
+  that Conn's `sendText`, `sendBinary` and `close` return `Closed`.
 - A `*websocket.Conn` is valid from `onOpen` until `onClose` returns.
-  `sendText` and `close` are safe from any thread in that span and return
-  `Closed` once the peer is gone — never SIGPIPE. Share a Conn across
-  threads under a lock that `onClose` takes to drop it.
+  `sendText`, `sendBinary` and `close` are safe from any task in that span
+  and return `Closed` once the peer is gone — never SIGPIPE. Share a Conn
+  across tasks under a lock that `onClose` takes to drop it.
 - Every `pingIntervalMs` the server pings; a ping still unanswered at the
   next interval ends the connection as 1006, through `onClose`.
-- The Conn and its buffers come from the Server's allocator, which must be
-  thread-safe and outlives every upgraded connection: they return to it on
-  the connection's thread after `onClose` returns, which nothing reports, so
-  once a connection has upgraded the allocator stays live for the rest of
-  the process. The callbacks allocate through the default context of their thread.
+- The buffers of a connection come from the Server's allocator, which is
+  also the `context.allocator` of the callbacks. A read buffer starts at
+  4 KiB, and a buffer past 64 KiB returns to the allocator once it is
+  empty. A wss connection's TLS session borrows `Config.tls` until its
+  `onClose` returns.
 
 The client is blocking and single-threaded:
 
 ```sx
 ws, e := websocket.connect("wss://host/ws", "Authorization: Bearer t\r\n", opts);
 ws.sendText("hi") catch {};
-m, re := ws.recv(3000);        // the next text, or the peer's close
+ws.sendBinary(bytes) catch {};
+m, re := ws.recv(3000);        // the next text or binary message, or the peer's close
 ...
 m.deinit();
 ws.ping("p", 3000) catch {};   // awaits the pong
@@ -1082,7 +1091,7 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   static directory from memory (`staticDir`), and routes to a borrowed
   handler (`handle`).
 - WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
-  handler and the ws:// / wss:// client, text messages only; protocol
+  handler and the ws:// / wss:// client, text and binary messages; protocol
   switches in general through `Response.upgrade`.
 - Underlying `std/socket`, `std/event`, `std/thread`, `std/mem` — the stable
   subset this server stands on; per-OS-correct on macOS + Linux.

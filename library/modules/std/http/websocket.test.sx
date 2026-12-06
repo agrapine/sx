@@ -32,6 +32,47 @@ srvEntry :: (arg: *void) -> *void @abi(.c) {
     return null;
 }
 
+// The `Io` that `entryOn` runs a server under.
+Backend :: enum { evented; threaded; kqueue; uring; epoll; }
+
+backend : Backend = .evented;
+
+// Runs the server under the `Io` of `backend`: a worker loop of a fiber
+// core, or a task for each connection under `io.Threaded`.
+entryOn :: (arg: *void) -> *void @abi(.c) {
+    srv : *http.Server = arg;
+    if backend == .threaded {
+        srv.run();
+        return null;
+    }
+    inline if @host.os == .macos {
+        if backend == .kqueue {
+            ev : io.Kqueue = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Kqueue"); };
+            push .{ io = *ev } { srv.run(); }
+            ev.deinit();
+            return null;
+        }
+    }
+    inline if @host.os == .linux {
+        if backend == .uring {
+            ev : io.Uring = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Uring"); };
+            push .{ io = *ev } { srv.run(); }
+            ev.deinit();
+            return null;
+        }
+        if backend == .epoll {
+            ev : io.Epoll = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Epoll"); };
+            push .{ io = *ev } { srv.run(); }
+            ev.deinit();
+            return null;
+        }
+    }
+    return srvEntry(arg);
+}
+
 // Linux tears a closed io_uring ring down later and then interrupts each
 // thread that made or used it, as a signal does. A test thread made the ring of
 // an earlier test's server, and a read of a socket with a receive timeout fails
@@ -113,14 +154,6 @@ wsClientBounds :: scope {
 }
 
 wsNeverOpens :: scope {
-    libc :: @library "c";
-    Rlimit :: struct { cur: u64; max: u64; }
-    getrlimit :: (resource: i32, r: *Rlimit) -> i32 @extern(libc);
-    setrlimit :: (resource: i32, r: *Rlimit) -> i32 @extern(libc);
-    dup :: (fd: i32) -> i32 @extern(libc);
-
-    FILLERS :: 64;
-
     Seen :: struct {
         inHandler: i64 = 0;
         go: i64 = 0;
@@ -131,8 +164,6 @@ wsNeverOpens :: scope {
     }
 
     seen : Seen = .{};
-    saved : Rlimit = .{ cur = 0, max = 0 };
-    held : [FILLERS]i32 = ---;
 
     onOpen :: (c: *websocket.Conn, ctx: *void) {
         _ := c; _ := ctx;
@@ -176,36 +207,7 @@ wsNeverOpens :: scope {
         c.close(fd);
     }
 
-    rlimitNofile :: () -> i32 {
-        inline if @host.os == .linux { return 7; }
-        return 8;
-    }
-
-    healNone :: (fd: i32) { _ := fd; }
-
-    cutDescriptors :: (fd: i32) {
-        _ := fd;
-        getrlimit(rlimitNofile(), *saved);
-        low : Rlimit = .{ cur = FILLERS, max = saved.max };
-        setrlimit(rlimitNofile(), *low);
-        i := 0;
-        while i < FILLERS {
-            held[i] = dup(0);
-            i += 1;
-        }
-    }
-
-    healDescriptors :: (fd: i32) {
-        i := 0;
-        while i < FILLERS {
-            if held[i] >= 0 { c.close(held[i]); }
-            i += 1;
-        }
-        setrlimit(rlimitNofile(), *saved);
-        c.close(fd);
-    }
-
-    runCase :: (cut: (fd: i32) -> void, heal: (fd: i32) -> void) -> ! {
+    @test("websocket upgrade that never opens ends in one onClose(1006)") {
         seen = .{};
         router := http.Router.init(0);
         defer router.deinit();
@@ -219,8 +221,7 @@ wsNeverOpens :: scope {
         }
         fd := dialUpgrade(srv.cfg.port);
         try test.expect(fd >= 0, "dialUpgrade");
-        cut(fd);
-        defer heal(fd);
+        resetClose(fd);
         @atomicStore(i64, *seen.go, 1, .release);
         awaitCount(*seen.closed, 1);
 
@@ -228,11 +229,6 @@ wsNeverOpens :: scope {
         try test.expectEqual(@atomicLoad(i64, *seen.closed, .acquire), 1);
         try test.expectEqual(@atomicLoad(i64, *seen.code, .acquire), 1006);
         try test.expectEqual(@atomicLoad(i64, *seen.sendClosed, .acquire), 1);
-    }
-
-    @test("websocket upgrade that never opens ends in one onClose(1006)") {
-        try runCase(resetClose, healNone);
-        try runCase(cutDescriptors, healDescriptors);
     }
 }
 
@@ -557,6 +553,7 @@ wsFraming :: scope {
         c.close(fd);
 
         try test.expectEqual(faultCode(port, 1, "x", false) ?? -1, 1002);
+        try test.expectEqual(faultCode(port, 2, "b", true) ?? -1, 1003);
         broken : [2]u8 = .[0xC3, 0x28];
         try test.expectEqual(faultCode(port, 1, broken[..], true) ?? -1, 1007);
         big := mem.alloc(context.allocator, u8, 2000);
@@ -648,12 +645,13 @@ wsUpgradeModes :: scope {
     closedCode : i64 = 0;
 
     onText :: (c: *websocket.Conn, msg: string, ctx: *void) { _ := ctx; c.sendText(msg) catch {}; }
+    onBinary :: (c: *websocket.Conn, msg: []u8, ctx: *void) { _ := ctx; c.sendBinary(msg) catch {}; }
     onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
         _ := c; _ := ctx;
         @atomicStore(i64, *closedCode, code, .release);
     }
 
-    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onClose = onClose }); }
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onBinary = onBinary, onClose = onClose }); }
 
     roundTrip :: (cfg: http.Config) -> ! {
         @atomicStore(i64, *closedCode, 0, .release);
@@ -661,11 +659,12 @@ wsUpgradeModes :: scope {
         defer router.deinit();
         router.get("/ws", hWs);
         srv := try serverInit(cfg, *router);
-        t := try thread.Thread.spawn(srvEntry, *srv);
+        t := try thread.Thread.spawn(entryOn, *srv);
         defer {
             srv.stop();
             t.join();
             serverClose(*srv);
+            backend = .evented;
         }
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
@@ -674,6 +673,12 @@ wsUpgradeModes :: scope {
         m := try ws.recv(3000);
         try test.expectEqual(m.text, "over the switch");
         m.deinit();
+        bytes : [3]u8 = .[0, 0xFF, 7];
+        try ws.sendBinary(bytes[..]);
+        b := try ws.recv(3000);
+        try test.expect(b.kind == .binary, "binary message kind");
+        try test.expectEqual(b.text, string{ ptr = *bytes[0], len = 3 });
+        b.deinit();
         ws.close(1000) catch {};
         waited := 0;
         while @atomicLoad(i64, *closedCode, .acquire) == 0 and waited < 1500 { c.usleep(2000); waited += 1; }
@@ -682,6 +687,30 @@ wsUpgradeModes :: scope {
 
     @test("websocket upgrade echoes and reports close code") {
         try roundTrip(.{ port = 0 });
+    }
+
+    @test("websocket upgrade on a task for each connection echoes and reports close code") {
+        backend = .threaded;
+        try roundTrip(.{ port = 0 });
+    }
+
+    inline if @host.os == .macos {
+        @test("websocket upgrade under io.Kqueue echoes and reports close code") {
+            backend = .kqueue;
+            try roundTrip(.{ port = 0 });
+        }
+    }
+
+    inline if @host.os == .linux {
+        @test("websocket upgrade under io.Uring echoes and reports close code") {
+            backend = .uring;
+            try roundTrip(.{ port = 0 });
+        }
+
+        @test("websocket upgrade under io.Epoll echoes and reports close code") {
+            backend = .epoll;
+            try roundTrip(.{ port = 0 });
+        }
     }
 
     inline if @host.os == .macos {
@@ -856,5 +885,138 @@ wsWssLoopback :: scope {
         while @atomicLoad(i64, *serverCode, .acquire) == 0 and waited < 300 { c.usleep(10000); waited += 1; }
         try test.expectEqual(@atomicLoad(i64, *serverCode, .acquire), 4000);
         try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+wsPipelinedEcho :: scope {
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) { _ := ctx; c.sendText(msg) catch {}; }
+    onBinary :: (c: *websocket.Conn, msg: []u8, ctx: *void) { _ := ctx; c.sendBinary(msg) catch {}; }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onBinary = onBinary }); }
+
+    COUNT :: 80;
+
+    // The payload of message `i`: `i` bytes, binary for an odd `i`.
+    fill :: (i: i64, dst: [*]u8) {
+        k := 0;
+        while k < i {
+            dst[k] = if i % 2 == 1 then ((k * 37 + i) & 255) as u8 else ('a' + (k + i) % 26) as u8;
+            k += 1;
+        }
+    }
+
+    @test("pipelined text and binary frames of every length up to 79 echo in order") {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        a := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
+        fd := try socket.connect(*a);
+        defer c.close(fd);
+        socket.setIoTimeout(fd, 3000);
+        req := "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        c.write(fd, req.ptr, req.len);
+        tail : [4]u8 = .[0, 0, 0, 0];
+        one : [1]u8 = ---;
+        while !(tail[0] == '\r' and tail[1] == '\n' and tail[2] == '\r' and tail[3] == '\n') {
+            try test.expect(readAll(fd, *one[0], 1), "handshake response");
+            tail[0] = tail[1]; tail[1] = tail[2]; tail[2] = tail[3]; tail[3] = one[0];
+        }
+
+        burst := mem.alloc(context.allocator, u8, COUNT * (COUNT + 6));
+        defer mem.free(context.allocator, burst);
+        key : [4]u8 = .[0xA5, 0x3C, 0x0F, 0x96];
+        n := 0;
+        i := 0;
+        while i < COUNT {
+            burst[n] = (if i % 2 == 1 then 0x82 else 0x81) as u8;
+            burst[n + 1] = (0x80 | i) as u8;
+            k := 0;
+            while k < 4 { burst[n + 2 + k] = key[k]; k += 1; }
+            fill(i, *burst[n + 6]);
+            k = 0;
+            while k < i { burst[n + 6 + k] = burst[n + 6 + k] ^ key[k & 3]; k += 1; }
+            n += 6 + i;
+            i += 1;
+        }
+        try test.expectEqual(c.write(fd, burst.ptr, n), n);
+
+        want : [COUNT]u8 = ---;
+        got : [COUNT]u8 = ---;
+        i = 0;
+        while i < COUNT {
+            h : [2]u8 = ---;
+            try test.expect(readAll(fd, *h[0], 2), "echo head");
+            try test.expectEqual(h[0] as i64, if i % 2 == 1 then 0x82 else 0x81);
+            try test.expectEqual(h[1] as i64, i);
+            try test.expect(i == 0 or readAll(fd, *got[0], i), "echo payload");
+            fill(i, *want[0]);
+            try test.expectEqual(string{ ptr = *got[0], len = i }, string{ ptr = *want[0], len = i });
+            i += 1;
+        }
+    }
+}
+
+wsStopGoesAway :: scope {
+    closedCode : i64 = 0;
+    opened : i64 = 0;
+
+    onOpen :: (c: *websocket.Conn, ctx: *void) {
+        _ := c; _ := ctx;
+        @atomicStore(i64, *opened, 1, .release);
+    }
+    onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+        _ := c; _ := ctx;
+        @atomicStore(i64, *closedCode, code, .release);
+    }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpen, onClose = onClose }); }
+
+    stopCase :: () -> ! {
+        @atomicStore(i64, *closedCode, 0, .release);
+        @atomicStore(i64, *opened, 0, .release);
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(entryOn, *srv);
+        a := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
+        fd := try socket.connect(*a);
+        defer c.close(fd);
+        socket.setIoTimeout(fd, 3000);
+        req := "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        c.write(fd, req.ptr, req.len);
+        tail : [4]u8 = .[0, 0, 0, 0];
+        one : [1]u8 = ---;
+        while !(tail[0] == '\r' and tail[1] == '\n' and tail[2] == '\r' and tail[3] == '\n') {
+            try test.expect(readAll(fd, *one[0], 1), "handshake response");
+            tail[0] = tail[1]; tail[1] = tail[2]; tail[2] = tail[3]; tail[3] = one[0];
+        }
+        waited := 0;
+        while @atomicLoad(i64, *opened, .acquire) == 0 and waited < 1500 { c.usleep(2000); waited += 1; }
+        try test.expectEqual(@atomicLoad(i64, *opened, .acquire), 1);
+
+        start := time.monoNs();
+        srv.stop();
+        frame : [4]u8 = ---;
+        try test.expect(readAll(fd, *frame[0], 4) and frame[0] == 0x88, "close frame");
+        try test.expectEqual((frame[2] as i64 << 8) | frame[3] as i64, 1001);
+        t.join();
+        serverClose(*srv);
+        try test.expect(time.monoNs() - start < 2_000_000_000, "the stop does not wait for the peer");
+        try test.expectEqual(@atomicLoad(i64, *closedCode, .acquire), 1001);
+    }
+
+    @test("a server stop closes an open websocket with 1001") {
+        try stopCase();
+        backend = .threaded;
+        defer { backend = .evented; }
+        try stopCase();
     }
 }

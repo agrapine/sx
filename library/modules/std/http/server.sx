@@ -938,6 +938,20 @@ private onInlineDetach :: (ctx: *void) {
     srv.drainWaiting(ir.slot);
 }
 
+// An `Upgrade.take` of `handOver` that did not return, and the fiber that
+// runs it once it parked: a stop cancels that fiber.
+private TakeRec :: struct {
+    srv: *WorkerServer;
+    fiber: ?*evm.evented.Fiber = null;
+    prev: *TakeRec = null;
+    next: *TakeRec = null;
+}
+
+private onTakeDetach :: (ctx: *void) {
+    rec : *TakeRec = ctx;
+    rec.fiber = evm.evented.currentFiber(rec.srv.core?!);
+}
+
 // The HTTP/1.1 stream of the response of a handler on a worker loop: the
 // `Response.h1` of the handler.
 private LiveSink :: struct {
@@ -2246,8 +2260,9 @@ WorkerServer :: struct {
     // slots whose read step runs again (`Conn.redrive`).
     drainingN: i64 = 0;
     redriveHead: ?SlotIx = null;
-    // The `Upgrade.take` calls that did not return.
+    // The `Upgrade.take` calls that did not return, and their records.
     handOverN: i64 = 0;
+    takes: *TakeRec = null;
     // The request arena of the next handler on the reactor fiber, made at
     // its first use, and the free request arenas.
     hotArena: ?*ReqArena = null;
@@ -3986,6 +4001,11 @@ WorkerServer :: struct {
             i += 1;
         }
         self.fiberTasks.cancel();
+        rec := self.takes;
+        while rec != null {
+            if f := rec.fiber { core.requestCancel(f); }
+            rec = rec.next;
+        }
         // `close` frees the ops that the last events of the watches name,
         // and the server that a parked `Upgrade.take` returns to. A
         // detached HTTP/2 handler holds its connection until it returns.
@@ -6727,10 +6747,27 @@ WorkerServer :: struct {
         self.emit(EventKind.UPGRADE, slot, 0);
         self.connClose(slot);
         self.handOverN += 1;
+        rec : TakeRec = .{ srv = self, next = self.takes };
+        if self.takes != null { self.takes.prev = *rec; }
+        self.takes = *rec;
+        w := evm.evented.currentWorker();
+        reactor := onReactor();
+        if reactor {
+            w.inlineDetachFn = onTakeDetach;
+            w.inlineDetachCtx = *rec;
+        } else {
+            rec.fiber = evm.evented.currentFiber(self.core?!);
+        }
         take := sw.upgrade.take;
         push .{ allocator = self.srv.ownAlloc } {
             take(sw.upgrade.state, link);
         }
+        if reactor and rec.fiber == null {
+            w.inlineDetachFn = null;
+            w.inlineDetachCtx = null;
+        }
+        if rec.prev != null { rec.prev.next = rec.next; } else { self.takes = rec.next; }
+        if rec.next != null { rec.next.prev = rec.prev; }
         self.handOverN -= 1;
         if pending.len > 0 { self.srv.ownAlloc.deallocBytes(pending.ptr); }
         endSwitchArena(sw.arena);
@@ -7698,10 +7735,14 @@ private TaskConn :: struct {
         self.tls = null;
         self.upgraded = true;
         sh.emit(EventKind.UPGRADE, -1, 0);
+        // A stop waits for no take: it cancels the task of the take.
+        _ = srv.taskStreams.fetchAdd(1, .seqCst);
+        io.wakeWord(*sh.loopWord);
         take := up.take;
         push .{ allocator = srv.ownAlloc } {
             take(up.state, link);
         }
+        _ = srv.taskStreams.fetchSub(1, .seqCst);
     }
 
     // Serves the connection as HTTP/2 with the bytes of `buf`, on this task.
