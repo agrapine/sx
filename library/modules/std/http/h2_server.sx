@@ -624,14 +624,14 @@ H2ServerConn :: struct {
                 self.readMore = got;
                 reads += 1;
             }
-            self.process() catch {
+            onLoop := self.process() catch {
                 if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
                 self.goaway(self.errorCode);
                 self.write();
                 self.end();
                 return false;
             };
-            if !self.dispatch() { return false; }
+            if !onLoop or !self.dispatch() { return false; }
             self.takeWork();
             if self.draining.load(.acquire) and !self.goawaySent { self.goaway(H2_NO_ERROR); }
             if !self.write() {
@@ -879,7 +879,7 @@ H2ServerConn :: struct {
         core := evm.evented.activeCore();
         worker := evm.evented.currentWorkerIndex();
         while !self.stopping.load(.acquire) {
-            self.process() catch {
+            _ = self.process() catch {
                 if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
                 self.goaway(self.errorCode);
                 self.write();
@@ -1124,17 +1124,24 @@ H2ServerConn :: struct {
         true
     }
 
-    // Takes each whole frame in `inbuf`.
-    process :: (self: *H2ServerConn) -> !H2Err {
+    // Takes each whole frame in `inbuf`. On the reactor fiber of Tier 1 the
+    // handler of a stream starts once the frame that made it ready is
+    // taken, so a request that ends in the read is answered before the next
+    // stream opens, and its stream goes back to `spare` for that stream.
+    // False where a handler parked: the calling fiber is then off the
+    // reactor.
+    process :: (self: *H2ServerConn) -> (bool, !H2Err) {
         if !self.prefaceSeen {
             have := self.inbuf.len - self.inAt;
             n := h2Min(have, H2_PREFACE.len);
             got := string{ ptr = *self.inbuf.items.ptr[self.inAt], len = n };
             if got != H2_PREFACE[0 .. n] { raise .Protocol; }
-            if have < H2_PREFACE.len { return; }
+            if have < H2_PREFACE.len { return true; }
             self.inAt += H2_PREFACE.len;
             self.prefaceSeen = true;
         }
+        w := evm.evented.currentWorker();
+        onReactor := self.opts.kick != null and w != null and w.reactorFiber != null and w.current == w.reactorFiber;
         while self.inbuf.len - self.inAt >= 9 {
             head := self.inbuf.items[self.inAt ..];
             length := h2Length(head);
@@ -1142,11 +1149,15 @@ H2ServerConn :: struct {
                 self.errorCode = H2_FRAME_SIZE_ERROR;
                 raise .Protocol;
             }
-            if head.len < 9 + length { return; }
+            if head.len < 9 + length { return true; }
             frame := h2Frame(head, length);
             self.inAt += 9 + length;
             try self.frame(frame);
+            if onReactor and self.toStartAt < self.toStart.len {
+                if !self.dispatch() { return false; }
+            }
         }
+        true
     }
 
     frame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
