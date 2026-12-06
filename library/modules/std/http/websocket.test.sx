@@ -1487,10 +1487,11 @@ wsResidentWaits :: scope {
         try setup(*st);
         defer { active = null; }
         try serve(.{ port = 0 }, |srv: *http.Server| -> ! {
+            st := active?!;
+            defer st.release.set();
             url := format("ws://127.0.0.1:{}/openwait", srv.cfg.port);
             defer mem.free(context.allocator, url);
             ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
-            st := active?!;
             h := awaitHeld(st);
             try h.sendText("ext");
             try expectMessage(*ws, "ext");
@@ -1521,6 +1522,7 @@ wsResidentWaits :: scope {
             t.join();
             serverClose(*srv);
         }
+        defer st.release.set();
         url := format("wss://127.0.0.1:{}/textwait", srv.cfg.port);
         defer mem.free(context.allocator, url);
         opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000, tls = tcc, tlsHost = "client-transport.test" };
@@ -1598,6 +1600,128 @@ wsResidentWaits :: scope {
     }
 }
 
+wsTlsReadWantsRoom :: scope {
+    // A TLS session in the clear. While `hold` is 1, a read waits for the
+    // socket to take bytes, and `wants` counts these reads.
+    hold : u32 = 0;
+    wants : u32 = 0;
+
+    Session :: struct {
+        fd: i32;
+        a: Allocator;
+    }
+
+    impl http.TlsConn for Session {
+        handshake :: (self: *Session) -> http.TlsStep { http.TlsStep.Done }
+
+        read :: (self: *Session, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+            if @atomicLoad(u32, *hold, .acquire) == 1 {
+                _ = @atomicFetchAdd(u32, *wants, 1, .acqRel);
+                return 0, http.TlsStep.WantWrite;
+            }
+            n, re := socket.readNb(self.fd, buf, cap);
+            if re == .WouldBlock { return 0, http.TlsStep.WantRead; }
+            if re == .Closed { return 0, http.TlsStep.Closed; }
+            if re { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        write :: (self: *Session, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+            n, we := socket.writeNb(self.fd, buf, len);
+            if we == .WouldBlock { return 0, http.TlsStep.WantWrite; }
+            if we { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        writev :: (self: *Session, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p in parts {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
+        alpn :: (self: *Session) -> ?string { null }
+
+        close :: (self: *Session) {
+            a := self.a;
+            mem.free(a, self);
+        }
+    }
+
+    Acceptor :: struct {
+        a: Allocator;
+    }
+
+    impl http.TlsAcceptor for Acceptor {
+        accept :: (self: *Acceptor, fd: i32) -> ?http.TlsConn {
+            s := mem.create(self.a, Session);
+            s.* = .{ fd = fd, a = self.a };
+            return s;
+        }
+    }
+
+    held : atomic.Atomic(?*websocket.Conn) = .{ value = null };
+
+    onOpen :: (c: *websocket.Conn, ctx: *void) {
+        _ := ctx;
+        held.store(c, .release);
+    }
+
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) {
+        _ := ctx;
+        c.sendText(msg) catch {};
+    }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpen, onText = onText }); }
+
+    @test("a TLS read that waits for room reads once the socket takes bytes while a frame of another thread waits") {
+        held.store(null, .release);
+        @atomicStore(u32, *wants, 0, .release);
+        acc : Acceptor = .{ a = mem.kAllocator };
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        cfg : http.Config = .{ port = 0, shutdownTimeoutMs = 1000 };
+        cfg.tls = *acc;
+        srv := try serverInit(cfg, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        defer @atomicStore(u32, *hold, 0, .release);
+        fd := wsFraming.open(srv.cfg.port) ?? { return test.expect(false, "upgrade"); };
+        defer c.close(fd);
+        waited := 0;
+        while held.load(.acquire) == null and waited < 1000 { c.usleep(2000); waited += 1; }
+        h := held.load(.acquire) ?? { return test.expect(false, "onOpen"); };
+
+        @atomicStore(u32, *hold, 1, .release);
+        wsFraming.send(fd, true, 1, "in", true);
+        waited = 0;
+        while @atomicLoad(u32, *wants, .acquire) == 0 and waited < 1000 { c.usleep(2000); waited += 1; }
+        try test.expect(@atomicLoad(u32, *wants, .acquire) > 0, "the read waits for room");
+        try h.sendText("ext");
+        // The loop takes the kick, and the frame waits behind the read.
+        c.usleep(50000);
+        @atomicStore(u32, *hold, 0, .release);
+
+        body : [64]u8 = ---;
+        f1 := wsFraming.recvFrame(fd, body[..]) ?? { return test.expect(false, "the frame of the other thread"); };
+        try test.expectEqual(f1.text, "ext");
+        f2 := wsFraming.recvFrame(fd, body[..]) ?? { return test.expect(false, "the echo of the frame that the read took"); };
+        try test.expectEqual(f2.text, "in");
+    }
+}
+
 wsManyWaiting :: scope {
     Rlimit :: struct {
         cur: u64;
@@ -1646,6 +1770,7 @@ wsManyWaiting :: scope {
             t.join();
             serverClose(*srv);
         }
+        defer release.set();
         port := srv.cfg.port;
         fds := mem.alloc(context.allocator, i32, WAITING);
         defer mem.free(context.allocator, fds);
