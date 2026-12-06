@@ -1,0 +1,68 @@
+// Over HTTP/2, `Response.flush` gives the head of the response to the
+// connection, which sends it while the handler sleeps: the head carries no
+// content-length. A handler that does not flush sends its head after it
+// returns, with the content-length of its body.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+h2s :: @import "modules/std/http/h2_server.sx";
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/flush" {
+        resp.flush() catch { return; };
+        io.sleep(io.ms(100)) catch { return; };
+    }
+    resp.write("done") catch { return; };
+}
+
+// The connection ended by itself: the fd is the caller's to close.
+ended :: (ctx: usize, slot: i64, gen: i64) {}
+
+main :: () -> i64 {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, 16) != 0 or socket.listen(lfd, 4) != 0 { return 1; }
+    port := socket.localPort(lfd) ?? { return 1; };
+    opts : h2s.H2ServeOpts = .{
+        handler = route, maxStreams = 100, idleTimeoutMs = null,
+        writeTimeoutMs = 30000, streamBody = true, maxBody = 1 << 20,
+        maxHeaderBlock = 65536, serverName = "", ended = ended, endedCtx = 0,
+        slot = 0, gen = 0,
+    };
+    a := context.allocator;
+    fd : i32 = -1;
+    pfd := *fd;
+    th : io.Threaded = .{ asyncLimit = 2 };
+    g : io.Group = .{};
+    push .{ io = *th } {
+        g.async(||_{ lfd, opts, a, pfd } {
+            pfd.* = socket.accept(lfd) catch -1;
+            socket.setNonblocking(pfd.*);
+            h := h2s.H2ServerConn.open(a, pfd.*, null, opts, .[]);
+            h2s.h2ServeConn(h);
+            h.release();
+        });
+    }
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        conn, he := http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 20000 });
+        if he { return 1; }
+        paths : [2]string = .["/flush", "/"];
+        for p in paths {
+            res, re := conn.request(.{ method = "GET", authority = "t", path = p });
+            if re {
+                print("call failed\n");
+                continue;
+            }
+            print("{}: {} {}, content-length: {}\n", p, res.status, res.body, res.header("content-length") ?? "none");
+            res.deinit();
+        }
+        conn.close();
+    }
+    push .{ io = *th } { g.await() catch {}; }
+    c.close(fd);
+    c.close(lfd);
+    ev.deinit();
+    th.deinit();
+    0
+}

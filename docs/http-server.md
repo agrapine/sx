@@ -285,7 +285,9 @@ the response.
   get the head alone. To an HTTP/1.0 request the body goes without chunks,
   and the connection closes after it. A flushed response is not
   compressed. A handler that does not call `flush` gets the buffered
-  response with `Content-Length`. Over HTTP/2, `flush` sends the head.
+  response with `Content-Length`. Over HTTP/2, `flush` gives the head to the
+  connection, which sends it with no `content-length` unless the handler
+  returned first.
 
   On a worker loop the read watch of the connection stays on while the
   handler streams. The end of the stream from the client, a write that
