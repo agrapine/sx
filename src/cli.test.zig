@@ -342,6 +342,31 @@ test "sx test of packages prints the sum as failed when a test binary ends on a 
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "  ✗  2 packages: 1 passed") != null);
 }
 
+test "sx test of packages does not lower a package of compile-time tests again when nothing changed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/a.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"compile time\", stage = .comptime) {\n    try test.expectEqual(1, 1);\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/b.sx", .data = "@import \"modules/std.sx\";\n\n@test(\"runtime\") {\n    try test.expectEqual(1, 1);\n}\n" });
+
+    const first = try runSxTest(a, io, abs_tmp, &.{ ".", "--time" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, first.term);
+    try std.testing.expect(std.mem.indexOf(u8, first.stderr, "\n  lower ") != null);
+
+    const second = try runSxTest(a, io, abs_tmp, &.{ ".", "--time" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, second.term);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "\n  lower ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second.stderr, "2 packages: 2 passed") != null);
+}
+
 test "a failed test names the sx test command that runs it alone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

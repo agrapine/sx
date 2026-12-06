@@ -342,17 +342,19 @@ pub fn run(
     const binary_cached = if (cache_bin) |p| fileExists(io, p) else false;
     if (binary_cached) sx.cache_dir.markUsed(io, cache_bin.?);
     // A run whose compile-time tests all passed records them, and a later run
-    // of the same binary with the same selection takes the record in place
-    // of lowering the program to run them again. A verbose run prints each
+    // of the same program with the same selection takes the record in place
+    // of lowering the program to run them again. A selection of runtime tests
+    // takes it only with the binary in the cache. A verbose run prints each
     // test, so it runs them.
     const comptime_record_path: ?[:0]const u8 = if (test_key != null and discovered.has_comptime_stage and !opts.verbose and !opts.nocapture)
         try sx.cache_dir.compilerEntryPath(allocator, io, self_hash.?, comptimeRecordKey(test_key.?, &opts), "test-comptime")
     else
         null;
-    const comptime_record: ?ComptimeRecord = if (binary_cached and comptime_record_path != null and !opts.list_only)
-        readComptimeRecord(allocator, io, comptime_record_path.?)
-    else
-        null;
+    const comptime_record: ?ComptimeRecord = if (comptime_record_path != null and !opts.list_only) record: {
+        const record = readComptimeRecord(allocator, io, comptime_record_path.?) orelse break :record null;
+        break :record if (binary_cached or record.runtime_selected == 0) record else null;
+    } else null;
+    const comptime_only_recorded = if (comptime_record) |record| record.runtime_selected == 0 else false;
     if (opts.show_timing) {
         const lookup: []const u8 = if (opts.no_cache)
             "off (--no-cache)"
@@ -364,7 +366,7 @@ pub fn run(
             "off (--no-run)"
         else if (self_hash == null)
             "off (the compiler hash is unavailable)"
-        else if (binary_cached)
+        else if (binary_cached or comptime_only_recorded)
             "hit"
         else
             "miss";
@@ -380,7 +382,7 @@ pub fn run(
     defer stopCompileProgress(allocator, io, &compile_progress);
 
     if (show_status) {
-        if (binary_cached and !discovered.has_comptime_stage) {
+        if ((binary_cached and !discovered.has_comptime_stage) or comptime_only_recorded) {
             printPhaseHeader(allocator, .cached, target_summary, null, null);
         } else if (is_tty) {
             printCompilingLive(allocator, target_summary);
@@ -519,7 +521,7 @@ pub fn run(
                 printPhaseHeader(allocator, .compiled, target_summary, compile_ns, null);
             }
         }
-    } else if (show_status) {
+    } else if (show_status and !comptime_only_recorded) {
         clearTransientLine(compile_line_live);
         compile_line_live = false;
         stopCompileProgress(allocator, io, &compile_progress);
@@ -1223,11 +1225,17 @@ fn comptimeRecordKey(test_key: u64, opts: *const TestOpts) u64 {
     return Wyhash.hash(key, if (opts.exact) "\x01exact" else "\x01substring");
 }
 
+/// Writes the record to a staging file and renames it to `path`, so that
+/// another `sx test` reads the whole record or none.
 fn writeComptimeRecord(allocator: std.mem.Allocator, io: std.Io, path: []const u8, record: ComptimeRecord) void {
     const text = std.fmt.allocPrint(allocator, "{d} {d} {d} {d}\n", .{ record.comptime_selected, record.runtime_selected, record.passed, record.skipped }) catch return;
     defer allocator.free(text);
-    if (std.fs.path.dirname(path)) |dir| std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
-    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = text }) catch {};
+    const dir = std.fs.path.dirname(path).?;
+    const staged = std.fmt.allocPrint(allocator, "{s}/.tmp-{s}-{d}", .{ dir, std.fs.path.basename(path), std.c.getpid() }) catch return;
+    defer allocator.free(staged);
+    std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
+    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = staged, .data = text }) catch return;
+    std.Io.Dir.rename(.cwd(), staged, .cwd(), path, io) catch std.Io.Dir.deleteFile(.cwd(), io, staged) catch {};
 }
 
 fn readComptimeRecord(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?ComptimeRecord {
