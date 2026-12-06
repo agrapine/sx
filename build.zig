@@ -472,11 +472,11 @@ pub fn build(b: *std.Build) void {
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
     // host-target build alone cannot tell whether that code still compiles
-    // on another OS. Semantically analyze it against each release target on
-    // every host. The root (src/imports.cross_check.zig) references only the
+    // on another OS. Semantically analyze it against Linux, macOS and Windows
+    // targets on every host. The root (src/imports.cross_check.zig) references only the
     // path decls, so this needs libc and nothing else: no LLVM headers, no
     // link step.
-    const cross_step = b.step("test-cross", "Analyze the path layer against each release target");
+    const cross_step = b.step("test-cross", "Analyze the path layer against x86_64 and aarch64 Linux, aarch64 macOS and x86_64 Windows");
     const cross_targets = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
