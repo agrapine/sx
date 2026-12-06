@@ -378,11 +378,12 @@ hWs :: (rc: *http.RouteCtx) {
   open to any protocol switch. The take of `websocket.accept` serves the
   connection on the task that called it, through `context.io`, until the
   connection ends: no thread or event loop of its own, and no handler,
-  request or keep-alive deadline. On a worker loop the take starts on the
-  reactor fiber, which goes on as the fiber of the connection at its first
-  wait, and the standby reactor takes the loop. `Server.stop` cancels each
-  such task: the connection sends a close frame with 1001 and reaches
-  `onClose` with 1001.
+  request or keep-alive deadline. On a worker loop the server calls each
+  take on a new fiber of the worker, and on a task for each connection it
+  calls the take on that task. `Server.stop` cancels each take: the
+  connection sends a close frame with 1001 and reaches `onClose` with 1001.
+  A worker that can make no fiber for a take closes the connection, and the
+  switch ends in `Upgrade.drop`.
 - The callbacks run on that task, one at a time, each receiving `ctx` as
   `*void`. `onText` and `onBinary` get whole messages — fragments
   reassembled, a message past `maxMessage` failing the connection with 1009.
@@ -407,8 +408,8 @@ hWs :: (rc: *http.RouteCtx) {
   1006, through `onClose`.
 - The buffers of a connection come from the Server's allocator, which is
   also the `context.allocator` of the callbacks. A read buffer starts at
-  4 KiB, and a buffer past 64 KiB returns to the allocator once it is
-  empty. A wss connection's TLS session borrows `Config.tls` until its
+  2 KiB, a buffer past 64 KiB returns to the allocator once it is empty, and
+  a connection that waits for bytes holds no write buffer. A wss connection's TLS session borrows `Config.tls` until its
   `onClose` returns.
 
 The client is blocking and single-threaded:
