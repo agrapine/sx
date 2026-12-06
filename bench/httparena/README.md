@@ -23,10 +23,13 @@ sx-lang.org.
 ## The server
 
 The server reads `/data/dataset.json` once at startup, into typed
-`DatasetItem` values. It reads each static file from `/data/static` when a
-request asks for it. It runs one `io.Evented` of
-`--loops` workers (the Dockerfile passes `nproc`) and one `http.Server` with
-`reusePort` on each port. Each worker serves its own listener of each port.
+`DatasetItem` values. `router.staticDir` keeps the files of `/data/static` in
+memory, with their `br` and `gzip` versions and their ETags, and checks a file
+again 2 seconds after its last check. It runs one `io.Evented` of
+`--loops` workers (the Dockerfile passes `nproc`) and one `http.Server` on each
+port. On 8080 and 8081 the server has `reusePort`, and each worker serves its
+own listener. On 8082 and 8443 one listener gives the connections to the
+workers in turn.
 
 | Port | Protocol | Routes |
 |---|---|---|

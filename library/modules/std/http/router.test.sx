@@ -606,3 +606,93 @@ compressMiddleware :: scope {
         try test.expectEqual(tracker.leakCount(), 0);
     }
 }
+
+staticSuite :: scope {
+    // The head of the response to `reqtext`, for a response with no body.
+    roundtripHead :: (h: i64, reqtext: string, scratch: [*]u8, cap: i64) -> string {
+        if !sendAll(h, reqtext) { return ""; }
+        total : i64 = 0;
+        while total < cap {
+            n := readSome(h, *scratch[total], cap - total) ?? { return ""; };
+            if n == 0 { break; }
+            total += n;
+            if contains(string{ ptr = scratch, len = total }, "\r\n\r\n") { break; }
+        }
+        string{ ptr = scratch, len = total }
+    }
+
+    @test("router.staticDir serves cached files with codings, ETag, 304, and a changed file") {
+        cap : i64 = 65536;
+        scratch : [*]u8 = context.allocator.allocBytes(cap, 1);
+        defer context.allocator.deallocBytes(scratch);
+        tmp := try test.tmpDir();
+        defer tmp.deinit();
+        dir := tmp.path;
+        css := "body { color: red; } body { color: red; } body { color: red; } body { color: red; }\n";
+        cssPath := concat(dir, "/site.css");
+        defer mem.free(context.allocator, cssPath);
+        secretPath := concat(dir, "/.secret");
+        defer mem.free(context.allocator, secretPath);
+        latePath := concat(dir, "/late.txt");
+        defer mem.free(context.allocator, latePath);
+        try fs.writeFile(cssPath, css);
+        try fs.writeFile(secretPath, "hidden");
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.staticDir("/static", dir, .{ revalidateMs = 1 });
+
+        cfg : http.Config = .{ port = 0, timeoutRequestMs = 1000, timeoutKeepaliveMs = 1000, requestCount = 100, maxConn = 8 };
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            srv := try http.Server.init(cfg, *router);
+            defer srv.close();
+            sv : Served = .{ srv = *srv };
+            sv.start();
+            defer sv.stop();
+            h := dialPort(srv.cfg.port) ?? { try test.expect(false, "dial failed"); return; };
+            defer {
+                socks : [1]i64 = .[h];
+                context.io.netClose(socks[0 .. 1]);
+            }
+
+            r := roundtripKeepalive(h, "GET /static/site.css HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "Content-Type: text/css") and contains(r, "body { color: red; }"), "identity file");
+            try test.expect(contains(r, "etag: \"") and contains(r, "vary: accept-encoding"), "identity ETag and Vary");
+
+            r = roundtripKeepalive(h, "GET /static/site.css HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip, br\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "content-encoding: br") and !contains(r, "body { color"), "br coding");
+            at := 0;
+            while at < r.len and !(r[at] == 'e' and contains(r[at .. at + 6], "etag: ")) { at += 1; }
+            tagEnd := at + 6;
+            while tagEnd < r.len and r[tagEnd] != '\r' { tagEnd += 1; }
+            tag := mem.clone(context.allocator, r[at + 6 .. tagEnd]);
+            defer mem.free(context.allocator, tag);
+            try test.expect(contains(tag, "-br\""), "br ETag");
+
+            r = roundtripKeepalive(h, "GET /static/site.css HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "content-encoding: gzip"), "gzip coding");
+
+            ask := concat("GET /static/site.css HTTP/1.1\r\nHost: t\r\nAccept-Encoding: br\r\nIf-None-Match: ", tag);
+            defer mem.free(context.allocator, ask);
+            full := concat(ask, "\r\n\r\n");
+            defer mem.free(context.allocator, full);
+            r = roundtripHead(h, full, scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 304"), "304 on a matching ETag");
+
+            r = roundtripKeepalive(h, "GET /static/.secret HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 404"), "a dot file is not served");
+
+            try fs.writeFile(cssPath, "p { margin: 0 }\n");
+            io.sleep(io.ms(20)) catch {};
+            r = roundtripKeepalive(h, "GET /static/site.css HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "p { margin: 0 }"), "a changed file goes out");
+
+            try fs.writeFile(latePath, "late");
+            r = roundtripKeepalive(h, "GET /static/late.txt HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+            try test.expect(contains(r, "HTTP/1.1 200") and contains(r, "late"), "a file added after the start");
+        }
+    }
+}
