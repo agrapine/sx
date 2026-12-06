@@ -115,8 +115,11 @@ pub fn build(b: *std.Build) void {
     // compiles against the same C++ stdlib `libclang-cpp` uses (the std:: ABI
     // must match across the call boundary; zig's bundled libc++ would mismatch).
     // Discover the headers from g++'s version (e.g. 13 → /usr/include/c++/13 +
-    // the arch-specific bits/ dir). Native-Linux build only.
-    if (builtin.os.tag == .linux and target_os == .linux) {
+    // the arch-specific bits/ dir). A host that is not Linux has no libstdc++
+    // of a Linux target: there the shim compiles against zig's libc++, and no
+    // g++ runs.
+    const system_libstdcxx = builtin.os.tag == .linux and target_os == .linux;
+    if (system_libstdcxx) {
         const gxxver = std.mem.trim(u8, b.run(&.{ "g++", "-dumpversion" }), " \t\r\n");
         const host_arch = @tagName(target.result.cpu.arch);
         cpp_flags.appendSlice(b.allocator, &.{
@@ -234,41 +237,24 @@ pub fn build(b: *std.Build) void {
                 mod.addLibraryPath(.{ .cwd_relative = "/usr/lib/" ++ multiarch });
             }
         }
-
-        // LLVM is C++ — link the C++ standard library.
-        // Windows/MSVC: msvcprt already linked above
-        // Linux (apt LLVM): compiled with GCC, needs libstdc++
-        // macOS (Homebrew LLVM): compiled with Clang, needs libc++
-        if (target_os == .linux) {
-            // Link the REAL system libstdc++ to match apt's libclang-cpp and the
-            // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
-            // does not work here: zig special-cases C++ stdlib names
-            // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
-            // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
-            // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
-            const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
-            mod.addObjectFile(.{ .cwd_relative = libstdcxx });
-        } else if (target_os != .windows) {
-            mod.link_libcpp = true;
-        }
     } else {
         mod.linkSystemLibrary("LLVM-22", .{});
         mod.linkSystemLibrary("clang-cpp", .{});
-        // clang-cpp is C++ — link the matching C++ stdlib. macOS Homebrew LLVM
-        // is libc++; Linux apt LLVM is libstdc++ (so clang_shim.cpp, compiled
-        // against libstdc++ above, links the same one — no std:: ABI split).
-        if (target_os == .linux) {
-            // Link the REAL system libstdc++ to match apt's libclang-cpp and the
-            // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
-            // does not work here: zig special-cases C++ stdlib names
-            // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
-            // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
-            // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
-            const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
-            mod.addObjectFile(.{ .cwd_relative = libstdcxx });
-        } else if (target_os != .windows) {
-            mod.link_libcpp = true;
-        }
+    }
+    // LLVM is C++: link the C++ standard library that clang_shim.cpp compiles
+    // against. Linux apt LLVM is libstdc++, macOS Homebrew LLVM is libc++, and
+    // the static Windows link takes msvcprt above.
+    if (system_libstdcxx) {
+        // Link the REAL system libstdc++ to match apt's libclang-cpp and the
+        // clang_shim object (both libstdc++). `linkSystemLibrary("stdc++")`
+        // does not work here: zig special-cases C++ stdlib names
+        // (`isLibCxxLibName`) and silently rewrites that into its OWN libc++
+        // (`-lc++`) — the wrong ABI, and it never links the real lib. So pull
+        // the .so in by path (the `g++ -print-file-name` symlink → .so.6).
+        const libstdcxx = std.mem.trim(u8, b.run(&.{ "g++", "-print-file-name=libstdc++.so" }), " \t\r\n");
+        mod.addObjectFile(.{ .cwd_relative = libstdcxx });
+    } else if (target_os != .windows) {
+        mod.link_libcpp = true;
     }
 
     const exe = b.addExecutable(.{
