@@ -801,68 +801,79 @@ fn readPackageResult(allocator: std.mem.Allocator, io: std.Io, path: []const u8)
     return .{ .binary = .{ .path = bin_path, .temporary = temporary, .args = args.items } };
 }
 
-/// A process of `runPackages` with its stdout and stderr in `log`.
+/// A `sx test --package-result` process with its stdout and stderr in `log`.
 const PackageProcess = struct {
-    argv: []const []const u8 = &.{},
-    log: ?std.Io.File = null,
-    launched: bool = false,
+    argv: []const []const u8,
+    log: std.Io.File,
     term: ?std.process.Child.Term = null,
+    /// Set once the process ended: `term` holds how, or is null when it did
+    /// not start.
+    done: std.atomic.Value(bool) = .init(false),
 };
 
-/// Runs the processes of `procs` on threads. Once one fails and
-/// `stop_on_failure` is set, no other one starts. `run` must not allocate:
-/// `sx.heap.allocator` serves one thread.
+/// Runs the processes of `procs` on threads, up to the CPU count at one
+/// time. `run` must not allocate: `sx.heap.allocator` serves one thread.
 const PackageProcesses = struct {
     io: std.Io,
     procs: []PackageProcess,
-    stop_on_failure: bool,
-    failed: std.atomic.Value(bool) = .init(false),
     next: std.atomic.Value(usize) = .init(0),
+    threads: []std.Thread = &.{},
 
     fn run(self: *PackageProcesses) void {
         while (true) {
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= self.procs.len) return;
             const proc = &self.procs[idx];
-            if (proc.argv.len == 0) continue;
-            if (self.stop_on_failure and self.failed.load(.monotonic)) continue;
+            defer proc.done.store(true, .release);
+            defer proc.log.close(self.io);
             var child = std.process.spawn(self.io, .{
                 .argv = proc.argv,
                 .stdin = .ignore,
-                .stdout = .{ .file = proc.log.? },
-                .stderr = .{ .file = proc.log.? },
-            }) catch {
-                self.failed.store(true, .monotonic);
-                continue;
-            };
-            proc.launched = true;
+                .stdout = .{ .file = proc.log },
+                .stderr = .{ .file = proc.log },
+            }) catch continue;
             proc.term = child.wait(self.io) catch null;
-            const passed = if (proc.term) |term| term == .exited and term.exited == 0 else false;
-            if (!passed) self.failed.store(true, .monotonic);
         }
     }
 
-    fn runAll(allocator: std.mem.Allocator, io: std.Io, procs: []PackageProcess, stop_on_failure: bool, failed: bool) !void {
-        var pool: PackageProcesses = .{ .io = io, .procs = procs, .stop_on_failure = stop_on_failure, .failed = .init(failed) };
+    fn start(self: *PackageProcesses, allocator: std.mem.Allocator) !void {
         const cpus = std.Thread.getCpuCount() catch 1;
-        const threads = try allocator.alloc(std.Thread, @min(procs.len, @max(1, cpus)));
-        defer allocator.free(threads);
+        const threads = try allocator.alloc(std.Thread, @min(self.procs.len, @max(1, cpus)));
         var spawned: usize = 0;
         for (threads) |*t| {
-            t.* = std.Thread.spawn(.{}, PackageProcesses.run, .{&pool}) catch break;
+            t.* = std.Thread.spawn(.{}, PackageProcesses.run, .{self}) catch break;
             spawned += 1;
         }
-        if (spawned == 0) pool.run();
-        for (threads[0..spawned]) |t| t.join();
-        for (procs) |proc| if (proc.log) |log| log.close(io);
+        self.threads = threads[0..spawned];
+        if (spawned == 0) self.run();
+    }
+
+    fn join(self: *PackageProcesses) void {
+        for (self.threads) |t| t.join();
+    }
+
+    /// Waits for a process that ended and that `taken` does not hold, marks
+    /// it taken and returns its index. Of the ended ones, the first in
+    /// `procs` comes first.
+    fn nextDone(self: *PackageProcesses, taken: []bool) usize {
+        while (true) {
+            for (self.procs, taken, 0..) |*proc, *t, idx| {
+                if (t.* or !proc.done.load(.acquire)) continue;
+                t.* = true;
+                return idx;
+            }
+            self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
     }
 };
 
-/// Compiles each package in a `sx test --package-result` process, then runs
-/// the packages' test binaries, each up to the CPU count at one time, and
-/// prints the output of each package in package order and then the sum of
-/// their summaries. With `--direct` or `--nocapture` the binaries run one
-/// after the other on the command's stdout and stderr.
+/// Compiles each package in a `sx test --package-result` process, up to the
+/// CPU count at one time. As each compile ends, prints its output and runs
+/// the package's test binary while the other packages compile, and at the end
+/// prints the sum of the summaries. The binaries run one after the other,
+/// each on its own worker pool: with more tests at one time, a test that
+/// expects a refused connection on a free port can find a listener of another
+/// test there.
 fn runPackages(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -878,64 +889,32 @@ fn runPackages(
     defer std.Io.Dir.deleteTree(.cwd(), io, scratch) catch {};
 
     const builds = try allocator.alloc(PackageProcess, packages.len);
-    const runs = try allocator.alloc(PackageProcess, packages.len);
-    const results = try allocator.alloc(?PackageResult, packages.len);
-    const summary_paths = try allocator.alloc([]const u8, packages.len);
-    for (packages, builds, runs, summary_paths, 0..) |package, *build, *run_proc, *summary_path, idx| {
-        const result_path = try std.fmt.allocPrint(allocator, "{s}/{d}.result", .{ scratch, idx });
-        summary_path.* = try std.fmt.allocPrint(allocator, "{s}/{d}.summary", .{ scratch, idx });
+    for (packages, builds, 0..) |package, *build, idx| {
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(allocator, &.{ self_exe, "test", "--package-result", result_path, "--allow-empty" });
+        try argv.appendSlice(allocator, &.{ self_exe, "test", "--package-result", try packageScratchPath(allocator, scratch, idx, "result"), "--allow-empty" });
         try argv.appendSlice(allocator, opts.package_flags.items);
         try argv.appendSlice(allocator, package.files);
-        build.* = .{ .argv = argv.items, .log = try std.Io.Dir.createFile(.cwd(), io, try std.fmt.allocPrint(allocator, "{s}/{d}.build", .{ scratch, idx }), .{ .read = true }) };
-        run_proc.* = .{};
+        build.* = .{ .argv = argv.items, .log = try std.Io.Dir.createFile(.cwd(), io, try packageScratchPath(allocator, scratch, idx, "build"), .{}) };
     }
 
     const start = std.Io.Timestamp.now(io, .awake);
     timer.mark();
-    try PackageProcesses.runAll(allocator, io, builds, false, false);
-    timer.record("compile");
-
-    var compile_failed = false;
-    for (builds, results, 0..) |build, *result, idx| {
-        const compiled = if (build.term) |term| term == .exited and term.exited == 0 else false;
-        const result_path = try std.fmt.allocPrint(allocator, "{s}/{d}.result", .{ scratch, idx });
-        result.* = if (compiled) readPackageResult(allocator, io, result_path) catch null else null;
-        if (result.* == null) compile_failed = true;
-        if (result.*) |r| if (r == .comptime_counts and r.comptime_counts[1] > 0) {
-            compile_failed = true;
-        };
-    }
-
-    const captured = !opts.direct and !opts.nocapture;
-    for (results, runs, summary_paths, 0..) |result, *run_proc, summary_path, idx| {
-        const bin = switch (result orelse continue) {
-            .binary => |bin| bin,
-            .comptime_counts => continue,
-        };
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(allocator, bin.path);
-        try appendRuntimeArgs(allocator, &argv, opts);
-        try argv.appendSlice(allocator, bin.args);
-        try argv.appendSlice(allocator, &.{ "--allow-empty", "--summary-file", summary_path });
-        if (opts.extra_args.items.len > 0) {
-            try argv.append(allocator, "--");
-            try argv.appendSlice(allocator, opts.extra_args.items);
-        }
-        run_proc.argv = argv.items;
-        if (captured) run_proc.log = try std.Io.Dir.createFile(.cwd(), io, try std.fmt.allocPrint(allocator, "{s}/{d}.run", .{ scratch, idx }), .{ .read = true });
-    }
-
-    timer.mark();
-    if (captured) try PackageProcesses.runAll(allocator, io, runs, opts.fail_fast, opts.fail_fast and compile_failed);
+    var pool: PackageProcesses = .{ .io = io, .procs = builds };
+    try pool.start(allocator);
+    defer pool.join();
+    const taken = try allocator.alloc(bool, packages.len);
+    @memset(taken, false);
 
     var totals: [4]i64 = @splat(0);
     var not_compiled: usize = 0;
     var any_failed = false;
-    for (packages, results, runs, summary_paths, 0..) |package, result, *run_proc, summary_path, idx| {
+    for (0..packages.len) |_| {
+        const idx = pool.nextDone(taken);
         if (opts.fail_fast and any_failed) break;
-        writeStderr(std.Io.Dir.readFileAlloc(.cwd(), io, try std.fmt.allocPrint(allocator, "{s}/{d}.build", .{ scratch, idx }), allocator, .unlimited) catch "");
+        const package = packages[idx];
+        writeStderr(std.Io.Dir.readFileAlloc(.cwd(), io, try packageScratchPath(allocator, scratch, idx, "build"), allocator, .unlimited) catch "");
+        const compiled = if (builds[idx].term) |term| term == .exited and term.exited == 0 else false;
+        const result = if (compiled) readPackageResult(allocator, io, try packageScratchPath(allocator, scratch, idx, "result")) catch null else null;
         switch (result orelse {
             std.debug.print("error: the tests of {s} did not compile\n", .{package.dir});
             not_compiled += 1;
@@ -948,22 +927,22 @@ fn runPackages(
             },
             .binary => |bin| {
                 defer if (bin.temporary) std.Io.Dir.deleteFile(.cwd(), io, bin.path) catch {};
-                if (captured) {
-                    if (!run_proc.launched) {
-                        if (!opts.fail_fast) std.debug.print("error: failed to launch test binary '{s}'\n", .{bin.path});
-                        any_failed = true;
-                        continue;
-                    }
-                    writeStderr(std.Io.Dir.readFileAlloc(.cwd(), io, try std.fmt.allocPrint(allocator, "{s}/{d}.run", .{ scratch, idx }), allocator, .unlimited) catch "");
-                } else {
-                    var child = std.process.spawn(io, .{ .argv = run_proc.argv }) catch {
-                        std.debug.print("error: failed to launch test binary '{s}'\n", .{bin.path});
-                        any_failed = true;
-                        continue;
-                    };
-                    run_proc.term = child.wait(io) catch null;
+                const summary_path = try packageScratchPath(allocator, scratch, idx, "summary");
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.append(allocator, bin.path);
+                try appendRuntimeArgs(allocator, &argv, opts);
+                try argv.appendSlice(allocator, bin.args);
+                try argv.appendSlice(allocator, &.{ "--allow-empty", "--summary-file", summary_path });
+                if (opts.extra_args.items.len > 0) {
+                    try argv.append(allocator, "--");
+                    try argv.appendSlice(allocator, opts.extra_args.items);
                 }
-                const term = run_proc.term orelse {
+                var child = std.process.spawn(io, .{ .argv = argv.items }) catch {
+                    std.debug.print("error: failed to launch test binary '{s}'\n", .{bin.path});
+                    any_failed = true;
+                    continue;
+                };
+                const term = child.wait(io) catch {
                     std.debug.print("error: test binary execution failed\n", .{});
                     any_failed = true;
                     continue;
@@ -980,7 +959,7 @@ fn runPackages(
             },
         }
     }
-    timer.record("exec");
+    timer.record("packages");
 
     if (!opts.list_only) {
         const dur_ns: i64 = @intCast(@max(0, start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds));
@@ -992,6 +971,10 @@ fn runPackages(
     }
     timer.printAll();
     if (any_failed) std.process.exit(1);
+}
+
+fn packageScratchPath(allocator: std.mem.Allocator, scratch: []const u8, idx: usize, ext: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{d}.{s}", .{ scratch, idx, ext });
 }
 
 /// The sum of the packages' summaries: passed, failed, skipped, goldens
