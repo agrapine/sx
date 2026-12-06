@@ -21,9 +21,17 @@ import time
 #   cpu  = least CPU time per request / CPU time per request
 #   p99  = 1 - log10(p99 / least p99) / P99_DECADES, clamped to 0..1
 #   mean = 1 - log10(mean / least mean) / MEAN_DECADES, clamped to 0..1
-FIXED_RATE = {"latency-10k": 9_500.0, "latency-1m": 950_000.0, "8gbit": 47_500.0}
+FIXED_RATE = {"latency-10k": 9_500.0, "latency-1m": 950_000.0, "8gbit": 47_500.0,
+              "connections-1m": 237_500.0, "connections-1m-tls": 237_500.0}
 W_CPU, W_P99, W_MEAN = 0.50, 0.25, 0.25
 P99_DECADES, MEAN_DECADES = 3.0, 1.0
+
+# The held-connection profiles of FIXED_RATE score what holding the fleet
+# costs, with four equal terms in place of the three above:
+#   100 * min(1, rps / full rate) * (cpu + mem + p50 + p99) / 4
+# where mem = least peak RSS / peak RSS, and p50 is scored as p99 is.
+HELD = {"connections-1m", "connections-1m-tls"}
+H_CPU, H_MEM, H_P50, H_P99 = 0.25, 0.25, 0.25, 0.25
 
 # The profiles that score the size of the responses, as HttpArena's own score
 # does: an entry's effective RPS is rps * (min bpr / bpr)^2, where bpr is its
@@ -69,6 +77,7 @@ def metrics(profile, raw):
         "rps": raw.get("rps") or 0,
         "cpu_percent": number(raw.get("cpu"), {"%": 1.0}),
         "p99_ms": number(raw.get("p99_latency"), LATENCY),
+        "p50_ms": number(raw.get("p50_latency"), LATENCY),
         "avg_ms": number(raw.get("avg_latency"), LATENCY),
         "rss_mib": number(raw.get("memory"), MEMORY),
         "status_2xx": raw.get("status_2xx", 0),
@@ -158,10 +167,17 @@ def score_fixed_rate(profile, rows):
     def least(key):
         return min((r[key] for r in rows.values() if r.get(key)), default=None)
     cpu, p99, mean = least("cpu_per_req_us"), least("p99_ms"), least("avg_ms")
+    mem, p50 = least("rss_mib"), least("p50_ms")
     for r in rows.values():
-        quality = (W_CPU * linear(r.get("cpu_per_req_us"), cpu)
-                   + W_P99 * decades(r.get("p99_ms"), p99, P99_DECADES)
-                   + W_MEAN * decades(r.get("avg_ms"), mean, MEAN_DECADES))
+        if profile in HELD:
+            quality = (H_CPU * linear(r.get("cpu_per_req_us"), cpu)
+                       + H_MEM * linear(r.get("rss_mib"), mem)
+                       + H_P50 * decades(r.get("p50_ms"), p50, P99_DECADES)
+                       + H_P99 * decades(r.get("p99_ms"), p99, P99_DECADES))
+        else:
+            quality = (W_CPU * linear(r.get("cpu_per_req_us"), cpu)
+                       + W_P99 * decades(r.get("p99_ms"), p99, P99_DECADES)
+                       + W_MEAN * decades(r.get("avg_ms"), mean, MEAN_DECADES))
         r["score"] = 100.0 * clamp((r["rps"] or 0) / FIXED_RATE[profile]) * quality
 
 
@@ -270,6 +286,10 @@ def main():
                  "CPU is the least CPU time per request of the table divided by that of the entry. "
                  "p99 falls from 1 to 0 over 3 decades above the least p99 of the table, "
                  "and mean over 1 decade above the least mean latency. "
+                 "`connections-1m` and `connections-1m-tls` hold a million connections at 250,000 RPS, "
+                 "and score `100 * min(1, rps / 237,500) * (0.25 * CPU + 0.25 * RSS + 0.25 * p50 + 0.25 * p99)`. "
+                 "RSS is the least peak RSS of the table divided by that of the entry, "
+                 "and p50 falls over 3 decades as p99 does. "
                  "`sx / leader` is the score of sx divided by that of the leader. "
                  "On `json-comp` the rank comes from the effective RPS, `rps * (min B/resp / B/resp)^2`, "
                  "where B/resp is the bytes per response, and `sx / leader` is the effective RPS of sx "
@@ -303,11 +323,12 @@ def main():
             lines.append(f"## {profile}, {conns} connections")
             lines.append("")
             fixed = profile in FIXED_RATE
+            held = profile in HELD
             compressed = profile in COMPRESSED
             head = "| # | Framework | RPS | CPU% | p99 | RSS | 2xx |"
             rule = "|---:|---|---:|---:|---:|---:|---:|"
             if fixed:
-                head += " Mean | CPU µs/req | Rate held | Score |"
+                head += f" {'p50' if held else 'Mean'} | CPU µs/req | Rate held | Score |"
                 rule += "---:|---:|---:|---:|"
             if compressed:
                 head += " B/resp | Effective RPS |"
@@ -325,7 +346,8 @@ def main():
                        f"{fmt(r['p99_ms'], 3 if fixed else 2, ' ms')} | {fmt(r['rss_mib'], 1, ' MiB')} | {fmt(r['status_2xx'])} |")
                 if fixed:
                     ratio = r["rate_ratio"]
-                    row += (f" {fmt(r['avg_ms'], 3, ' ms')} | {fmt(r['cpu_per_req_us'], 3)} | "
+                    middle = r.get("p50_ms") if held else r["avg_ms"]
+                    row += (f" {fmt(middle, 3, ' ms')} | {fmt(r['cpu_per_req_us'], 3)} | "
                             f"{fmt(ratio * 100 if ratio is not None else None, 1, '%')} | {fmt(r['score'], 1)} |")
                 if compressed:
                     row += f" {fmt(r.get('bpr'))} | {fmt(r['effective_rps'])} |"

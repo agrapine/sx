@@ -144,6 +144,31 @@ class Report(unittest.TestCase):
         self.assertIn("| 3 | **sx** | 9,979 | 50.0% | 10.000 ms | 10.0 MiB | 49,895 | 1.000 ms | 10.000 | 99.8% | 48.3 |",
                       report)
 
+    def test_held_connections_score_cpu_memory_p50_and_p99(self):
+        # Least CPU time per request 4, least RSS 100 MiB, least p50 0.1 ms,
+        # least p99 1 ms, and 237,500 RPS for the full rate factor.
+        out, report = self.run_report(
+            {"connections-1m": {"1000000": {
+                "sx": raw(249_000, cpu_per_req_us=4.0, memory="200MiB", p50_latency="1ms",
+                          p99_latency="1ms", rate_ratio=0.996),
+                "proa": raw(249_000, cpu_per_req_us=8.0, memory="100MiB", p50_latency="100us",
+                            p99_latency="100ms", rate_ratio=0.996),
+                "actix": raw(118_750, cpu_per_req_us=4.0, memory="100MiB", p50_latency="100us",
+                             p99_latency="1ms", rate_ratio=0.475),
+            }}},
+            profiles="connections-1m")
+        rows = out["profiles"]["connections-1m"]["1000000"]
+        # 100 * (0.25 * 1 + 0.25 * 100/200 + 0.25 * (1 - log10(10) / 3) + 0.25 * 1)
+        self.assertAlmostEqual(rows["sx"]["score"], 25 * (1 + 0.5 + 2 / 3 + 1))
+        # 100 * (0.25 * 4/8 + 0.25 * 1 + 0.25 * 1 + 0.25 * (1 - log10(100) / 3))
+        self.assertAlmostEqual(rows["proa"]["score"], 25 * (0.5 + 1 + 1 + 1 / 3))
+        # 100 * 118750/237500 * 1
+        self.assertAlmostEqual(rows["actix"]["score"], 50)
+        e = self.summary(out)[("connections-1m", 1000000)]
+        self.assertEqual((e["sx_rank"], e["leader"]), (1, "sx"))
+        self.assertIn("| 1 | **sx** | 249,000 | 50.0% | 1.000 ms | 200.0 MiB | 1,245,000 | 1.000 ms | 4.000 | 99.6% | 79.2 |",
+                      report)
+
     def test_rows_keep_their_provenance(self):
         runs = [{"run": 1, "rps": 90, "p99_latency": "2ms", "avg_latency": "0.6ms", "cpu": "40%",
                  "memory": "9MiB", "status_2xx": 450, "status_4xx": 0, "status_5xx": 0, "bandwidth": "0"},

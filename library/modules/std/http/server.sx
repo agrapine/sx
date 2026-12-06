@@ -348,6 +348,9 @@ private WBUF_RETAIN_CAP :: 65536;
 // shard, and the most buffers of each kind that a pool keeps.
 private WBUF_POOL_SIZE :: 4096;
 private BUF_POOL_MAX :: 256;
+// The most spare ring buffers and free request arenas that a shard keeps.
+// Each handler that parks holds one of each, and both lists start empty.
+private SPARE_MAX :: 4096;
 // The bytes of a resident connection that wait behind the send in flight
 // (`ConnExt.resPending`): from RES_OUT_HIGH its reads pause, and they go on
 // under RES_OUT_LOW.
@@ -375,8 +378,9 @@ private ResPool :: struct {
 }
 
 // The slots of the table of direct descriptors of a worker, which the
-// servers on its ring share, or the most under the descriptor limit.
-private DIRECT_SLOTS :u32: 65536;
+// servers on its ring share, or the most under the descriptor limit. Where
+// the table is full, the shard accepts descriptors of the process.
+private DIRECT_SLOTS :u32: 262144;
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
 private ACCEPT_RETRY_MS :: 50;
@@ -386,11 +390,8 @@ private ACCEPT_RETRY_MS :: 50;
 // connection.
 private HAND_RING :: 256;
 
-// The first chunk of a request arena, and the most request arenas that a
-// shard keeps free: as many as the buffers of its pools, since each send of
-// a body in an arena holds the arena.
+// The first chunk of a request arena.
 private REQ_ARENA_FIRST :: 4096;
-private FREE_ARENAS_MAX :: BUF_POOL_MAX;
 
 // The most bytes of one pull of a producer (`Response.stream`): the server
 // holds one piece of the body, never the whole body. STREAM_BUF_CAP leaves
@@ -961,6 +962,8 @@ private InlineReq :: struct {
     slot: i64;
     gen: i64;
     ra: *ReqArena;
+    // The bytes of the request at the front of the read buffer.
+    total: i64;
     isHead: bool;
     detached: bool = false;
     // The body read found the connection closed or faulted. The slot stays
@@ -997,7 +1000,10 @@ private onInlineDetach :: (ctx: *void) {
     srv.armHandlerDeadline(ir.slot);
     srv.readOff(ir.slot);
     srv.tlsWantDrop(ir.slot);
-    if conn.has(.recvRing) { srv.recvStop(ir.slot); }
+    // With no pipelined bytes after the request, the receive stays on: the
+    // bytes that come while the handler runs go to the read buffer, and
+    // `recvAppend` stops the receive where they do not fit.
+    if conn.has(.recvRing) and conn.readLen as i64 > ir.total { srv.recvStop(ir.slot); }
     srv.drainWaiting(ir.slot);
 }
 
@@ -2720,7 +2726,7 @@ WorkerServer :: struct {
     dateSecs: i64 = -(1 << 62);
     dateCache: DateBuf = .{};
     // On io_uring: buffers of the ring size from the allocator of the ring,
-    // `ringAlloc`, at most `BUF_POOL_MAX`. A detach gives one to the ring in
+    // `ringAlloc`, at most `SPARE_MAX`. A detach gives one to the ring in
     // place of the ring buffer that the parked handler views (`ringHold`),
     // and that memory comes back to the list when the handler returns. A
     // receive is viewed in its ring buffer only where the list holds one.
@@ -4436,6 +4442,13 @@ WorkerServer :: struct {
                 self.placeConn(res);
             } else {
                 e := -res;
+                // A full table of direct descriptors ends the multishot
+                // accept: the shard accepts descriptors of the process.
+                if e == posix.ENFILE and self.direct and !more {
+                    self.direct = false;
+                    self.acceptArm();
+                    return;
+                }
                 if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
                     self.emit(EventKind.ACCEPT_FAULT, -1, 0);
                     if !more { self.holdAccept(); }
@@ -5581,7 +5594,7 @@ WorkerServer :: struct {
     // Puts the ring-size buffer `b` on the spare list, or gives it to the
     // allocator of the ring where the list is full.
     ringGive :: (self: *WorkerServer, b: [*]u8) {
-        if self.ringSpareN < BUF_POOL_MAX {
+        if self.ringSpareN < SPARE_MAX {
             vb : *void = b;
             pb : *PoolBuf = vb as *PoolBuf;
             pb.next = self.ringSpare;
@@ -6343,7 +6356,7 @@ WorkerServer :: struct {
         };
         conn: *Conn = self.slotAt(slot);
         gen := conn.gen;
-        ir : InlineReq = .{ srv = self, slot = slot, gen = gen, ra = ra, isHead = isHead };
+        ir : InlineReq = .{ srv = self, slot = slot, gen = gen, ra = ra, total = total, isHead = isHead };
         if streamed {
             req.bodyReadFn = bodyInlineRead;
             req.bodyReadCtx = @reinterpret(usize, *ir);
@@ -6589,7 +6602,7 @@ WorkerServer :: struct {
             self.hotArena = ra;
             return;
         }
-        if self.freeArenasN < FREE_ARENAS_MAX {
+        if self.freeArenasN < SPARE_MAX {
             ra.next = self.freeArenas;
             self.freeArenas = ra;
             self.freeArenasN += 1;

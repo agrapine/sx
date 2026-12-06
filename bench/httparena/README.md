@@ -42,6 +42,13 @@ The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
 its handlers inline.
 
+A connection that waits for its next request holds only its slot on the loop
+of its worker: no fiber and no read or write buffer. The servers have no
+connection limit, a keep-alive timeout of 120 s and a request timeout of
+60 s, because `connections-1m` takes minutes to connect its million
+connections, and each of them sends one request every 4 s. Fibers keep their
+guard pages.
+
 The `/json` routes of 8080 compress a response of 1024 bytes or more when the
 request accepts it, through the `http.compress()` middleware of their group.
 `Accept-Encoding` selects the coding of the highest weight among `br`, `gzip`
@@ -63,13 +70,29 @@ of `/benchmark.BenchmarkService/{method}`.
 `baseline`, `pipelined`, `limited-conn`, `async`, `latency-10k`, `latency-1m`,
 `json-comp`, `json-tls`, `8gbit`, `static-tls`, `baseline-h2`, `static-h2`,
 `baseline-h2c`, `json-h2c`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`,
-`echo-ws-pipeline` and `echo-ws-limited`.
+`echo-ws-pipeline`, `echo-ws-limited`, `connections-1m` and
+`connections-1m-tls`.
+
+`connections-1m` (8080, zrk) and `connections-1m-tls` (8081, gcannon) hold a
+million connections over the loopback addresses 127.0.0.1 to 127.0.0.32, and
+send 250,000 requests per second across them. They run only with `HELD=1`,
+or when `PROFILES` names them. Before `benchmark.sh`, the script logs each
+host limit that holds the fleet under a million:
+
+- `fs.nr_open` under 2,097,152. A connection of 8081 takes a descriptor of
+  the process. On 8080 io_uring gives each worker a table of up to 262,144
+  direct descriptors, which count against no descriptor limit.
+- `ip_local_port_range` with fewer than 31,250 ports, the connections of
+  one loopback address. zen gives 28,232.
+
+zrk keeps about 41 KiB for each connection, so `connections-1m` needs about
+41 GiB for the load generator alone.
 
 These profiles are not subscribed:
 
 | Profile | Blocker |
 |---|---|
-| `connections-1m`, `connections-1m-tls` | Opt-in: they hold a million connections, so they run only when `PROFILES` names them. They are not validated yet. |
+| `connections-5m` | Reference-only in HttpArena: it runs only for the entries of its allowlist. |
 | `baseline-h3`, `static-h3`, `gateway-h3` | sx has no HTTP/3. |
 | `async-db`, `fortunes`, `gateway-64`, `production-stack` | They need a Postgres client, templates and the compose stacks of HttpArena. |
 
@@ -142,6 +165,7 @@ takes the competitor rows from the result files of the last full run in
 | `THREADS` | `8` | The load generator threads (`THREADS`, `H2THREADS`, `ASYNC_THREADS`). |
 | `RUNS`, `DURATION` | `3`, `5s` | Each measurement keeps the best of `RUNS` runs of `DURATION`. |
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
+| `HELD` | `0` | With `1`, the core profiles include `connections-1m-tls` and `connections-1m`. |
 | `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
 | `PROGRESS_EVERY` | `60` | The seconds between two progress lines of `benchmark.sh` or of an image build. `0` gives no progress lines. |
@@ -224,6 +248,13 @@ gives `entries` (the rows), `scorable` (the rows that have a rank), `unranked`
 (the rows that have no rank), the `leader`, and `sx_rank`, which counts only
 the scorable rows.
 
+- `connections-1m` and `connections-1m-tls` offer 250,000 RPS. A row ranks
+  by its `score`, the formula of `scripts/latency_score.py` for the held
+  connections:
+  `100 * min(1, rps / 237,500) * (0.25 * cpu + 0.25 * mem + 0.25 * p50 + 0.25 * p99)`.
+  `mem` is the least peak RSS of the table divided by that of the row, and
+  `p50` is `1 - log10(p50 / least p50) / 3`, clamped to 0..1. `cpu` and `p99`
+  are as below. The tables show the p50 in place of the mean.
 - `latency-10k`, `latency-1m` and `8gbit` offer a fixed rate. A row ranks by
   its `score`, the formula of `scripts/latency_score.py` of the pinned
   HttpArena commit:
