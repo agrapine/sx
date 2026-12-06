@@ -335,7 +335,8 @@ the response.
     draining; the server then closes the connection after the response.
   - An **early response** (before `readBody` returned 0) always closes the
     connection — the unfinished inbound stream can never pipeline — and the
-    response carries `Connection: close`.
+    response carries `Connection: close`. A `resp.flush()` before the end of
+    the body ends the body: a later `readBody` gives -1.
   - `readBody` returning **-1** means the connection died (peer reset, bad
     chunk framing, eviction): respond-and-return; the response is discarded
     if the socket is already gone.

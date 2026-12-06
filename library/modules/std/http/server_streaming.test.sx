@@ -754,9 +754,17 @@ behindParked :: scope {
 handlerFlush :: scope {
     Seen :: struct {
         deadline: bool = false;
+        earlyRead: i64 = 0;
     }
 
     route :: (seen: *Seen, req: *http.Request, resp: *http.Response) {
+        if req.path == "/early" {
+            resp.write("early") catch { return; };
+            resp.flush() catch { return; };
+            buf : [64]u8 = ---;
+            seen.earlyRead = req.readBody(*buf[0], 64);
+            return;
+        }
         if req.path == "/deadline" {
             resp.flush() catch { return; };
             req.setDeadline(time.monoNs() + 30000000);
@@ -810,8 +818,22 @@ handlerFlush :: scope {
 
     startsWith :: (s: string, p: string) -> bool => s.len >= p.len and s[0 .. p.len] == p;
 
+    // A flush over a streamed upload that did not end: a later read of the
+    // body fails, and the connection closes after the response.
+    early :: (port: i64, seen: *Seen) -> ! {
+        rbuf : [4096]u8 = ---;
+        fd := dialPort(port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        sendAll(fd, "POST /early HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc");
+        got := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
+        try test.expect(contains(got, "Connection: close\r\n") and contains(got, "\r\n\r\n5\r\nearly\r\n0\r\n\r\n"), "the stream closes the connection");
+        try test.expectEqual(seen.earlyRead, -1);
+    }
+
     @test("a handler on a connection task streams chunks after a flush, and the connection serves the next request") {
-        srv := try http.Server.init(.{ port = 0, maxConn = 4 }, handler);
+        seen : Seen = .{};
+        srv := try http.Server.init(.{ port = 0, maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
         defer srv.close();
         srvTask : Served = .{ srv = *srv };
         srvTask.start();
@@ -834,6 +856,7 @@ handlerFlush :: scope {
         n := readResponse(fd, *rbuf[0], 4096);
         next := string{ ptr = *rbuf[0], len = n };
         try test.expect(startsWith(next, "HTTP/1.1 200 OK\r\n") and contains(next, "\r\n\r\nok"), "next request");
+        try early(srv.cfg.port, *seen);
     }
 
     @test("a stop of a server on connection tasks waits for a request in flight and cancels a streaming handler") {
@@ -867,7 +890,7 @@ handlerFlush :: scope {
         ev.setup() catch { @panic("no setup of io.Evented"); };
         defer ev.deinit();
         push .{ io = *ev } {
-            srv := try http.Server.init(.{ port = 0, maxConn = 4 }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+            srv := try http.Server.init(.{ port = 0, maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
             defer srv.close();
             srvTask : Served = .{ srv = *srv };
             srvTask.start();
@@ -886,6 +909,7 @@ handlerFlush :: scope {
             dl := readTail(fd, *rbuf[0], 4096, "\r\n0\r\n\r\n");
             try test.expect(contains(dl, "Transfer-Encoding: chunked\r\n") and !contains(dl, "late"), "the last chunk alone");
             try test.expect(seen.deadline, "Deadline");
+            try early(srv.cfg.port, *seen);
         }
     }
 }

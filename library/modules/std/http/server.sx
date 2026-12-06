@@ -650,6 +650,9 @@ private ConnBits :: enum flags u64 {
     // on: the end of the stream closes the connection, and the close
     // cancels the fiber of the handler.
     liveStream;
+    // The handler of a streamed request body sent its head before the end
+    // of the body: a later read of the body fails.
+    bodyCut;
 }
 
 private Conn :: struct {
@@ -1224,6 +1227,7 @@ private runFiberJob :: (job: *FiberJob) {
             }
             if resp.headSent {
                 conn.off(.liveStream);
+                conn.off(.bodyCut);
                 conn.put(.closeAfter, !keep or !ls.keep);
             } else if resp.upgrade != null {
                 srv.stageSwitch(job.slot, *resp);
@@ -3493,6 +3497,7 @@ WorkerServer :: struct {
         conn.off(.tlsRdWantWrite);
         conn.off(.tlsWrWantRead);
         conn.off(.liveStream);
+        conn.off(.bodyCut);
     }
 
 
@@ -4574,7 +4579,7 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         while true {
             if c.gen != gen { return -1; }
-            if c.state != CONN_BODY { return 0; }
+            if c.state != CONN_BODY { return if c.has(.bodyCut) then -1 else 0; }
             if c.bodyMode == 0 { return -1; }
             seen := @atomicLoad(u32, *c.ext?!.fiberWord, .acquire);
             got := self.pumpBody(slot, dst, cap);
@@ -4705,6 +4710,7 @@ WorkerServer :: struct {
         }
         if c.state == CONN_BODY {
             c.bodyMode = 0;
+            c.on(.bodyCut);
             ls.early = true;
         }
         if ls.early or ls.raw or c.has(.closeAfter) { ls.keep = false; }
@@ -5923,6 +5929,7 @@ WorkerServer :: struct {
             if live and resp.headSent {
                 // The response went out whole while the handler ran.
                 conn.off(.liveStream);
+                conn.off(.bodyCut);
                 conn.put(.closeAfter, !kp or !ls.keep);
                 if !ir.detached { conn.state = CONN_READING; }
             } else if live {
@@ -6680,6 +6687,8 @@ private BodyFault :: enum {
     Framing;
     Read;
     Timeout;
+    // The handler sent its head before the end of the body.
+    Cut;
 }
 
 private taskCount :: (p: *i64, d: i64) {
@@ -6905,7 +6914,11 @@ private TaskConn :: struct {
                 ts.refused = true;
                 raise .Closed;
             }
-            if ts.raw or (ts.streamed and !self.bodyDone) or self.srv.stopping.load(.acquire) { ts.keep = false; }
+            if ts.streamed and !self.bodyDone {
+                ts.keep = false;
+                if self.bodyFault == null { self.bodyFault = .Cut; }
+            }
+            if ts.raw or self.srv.stopping.load(.acquire) { ts.keep = false; }
             noStatus := resp.status == 204 or resp.status == 304;
             ts.noBody = ts.isHead or noStatus;
             date := self.dateNow();
@@ -7370,7 +7383,7 @@ private TaskConn :: struct {
             resp.hold = null;
             if streamed {
                 if f := self.bodyFault {
-                    if f != .Framing { readFault = f; }
+                    if f != .Framing and f != .Cut { readFault = f; }
                 }
             }
             if readFault == null {
