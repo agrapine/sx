@@ -371,6 +371,7 @@ pub fn build(b: *std.Build) void {
         "Run only the named example(s): comma-separated repo-relative .sx paths, directories or globs with * and ? (e.g. examples/0213-foo.sx,examples/std,examples/http/*keep-alive*)",
     );
     const corpus_jobs = b.option(u32, "jobs", "Worker threads of the example sweep (default: SX_CORPUS_JOBS, else cores - 2)");
+    const corpus_shard = b.option([]const u8, "shard", "Run part k of N of the example sweep, as k/N (e.g. 2/4)");
     const corpus_fail_fast = b.option(bool, "fail-fast", "Stop the example sweep at its first failure") orelse false;
     const corpus_timings = b.option(bool, "timings", "Print the 10 slowest examples of the sweep to stdout") orelse false;
     const test_filters = b.option(
@@ -456,6 +457,7 @@ pub fn build(b: *std.Build) void {
     if (update_goldens) run_corpus.addArg("--update-goldens");
     if (name_filter) |filter| run_corpus.addArgs(&.{ "--name", filter });
     if (corpus_jobs) |jobs| run_corpus.addArgs(&.{ "--jobs", b.fmt("{d}", .{jobs}) });
+    if (corpus_shard) |shard| run_corpus.addArgs(&.{ "--shard", shard });
     if (corpus_fail_fast) run_corpus.addArg("--fail-fast");
     if (corpus_timings) run_corpus.addArg("--timings");
     run_corpus.stdio = .inherit;

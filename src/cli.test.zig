@@ -132,6 +132,54 @@ test "a call of an @intrinsic of another architecture than the target's is an er
     try std.testing.expect(std.mem.indexOf(u8, r.stderr, "'llvm.x86.sse2.pmadd.wd' is an intrinsic of 'x86', and the target is not") != null);
 }
 
+test "sx --batch answers each job with the exit, stdout and stderr that the command gives in a process of its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const abs_tmp = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { print(\"hi\\n\"); 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.sx", .data = "@import \"modules/std.sx\";\nmain :: () -> i32 { x : i32 = \"a\"; x }\n" });
+
+    const jobs = [_][]const []const u8{
+        &.{ "ir", "good.sx", "--opt", "0" },
+        &.{ "ir", "bad.sx", "--opt", "0" },
+        &.{ "ir", "good.sx", "--opt", "0" },
+    };
+    var records: std.ArrayList(u8) = .empty;
+    for (jobs) |job| {
+        try records.print(a, "{d}\x00", .{job.len});
+        for (job) |arg| try records.print(a, "{s}\x00", .{arg});
+    }
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ corpus_paths.sx_exe, "--batch" },
+        .cwd = .{ .path = abs_tmp },
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
+    try child.stdin.?.writeStreamingAll(io, records.items);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var buf: [4096]u8 = undefined;
+    var answers = child.stdout.?.readerStreaming(io, &buf);
+    for (jobs) |job| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(a, corpus_paths.sx_exe);
+        try argv.appendSlice(a, job);
+        const alone = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = abs_tmp } });
+        const header = try a.dupe(u8, try answers.interface.takeSentinel('\n'));
+        const stdout = try answers.interface.readAlloc(a, alone.stdout.len);
+        const stderr = try answers.interface.readAlloc(a, alone.stderr.len);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "exit {d} {d} {d}", .{ alone.term.exited, alone.stdout.len, alone.stderr.len }), header);
+        try std.testing.expectEqualStrings(alone.stdout, stdout);
+        try std.testing.expectEqualStrings(alone.stderr, stderr);
+    }
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+}
+
 /// Runs `sx test` in `cwd` with stdout and stderr on pipes. The link of the
 /// test binary needs the host environment, which `testIo` does not pass.
 fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !std.process.RunResult {

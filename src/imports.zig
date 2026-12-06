@@ -1808,22 +1808,23 @@ fn loadFileModule(
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!?ResolvedModule {
-    const imp_source = blk: {
-        const imp_bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024)) catch return null;
-        defer allocator.free(imp_bytes);
-        break :blk try allocator.dupeZ(u8, imp_bytes);
-    };
+    const imp_bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024)) catch return null;
+    const cached = takeParsed(resolved_path, imp_bytes);
+    const imp_source = if (cached) |parsed| parsed.source else try allocator.dupeZ(u8, imp_bytes);
+    allocator.free(imp_bytes);
 
     if (source_map) |sm| {
         sm.put(resolved_path, imp_source) catch {};
     }
 
-    var p = try parser.Parser.init(allocator, imp_source);
-    const imp_root = p.parse() catch {
-        if (diagnostics) |diags| {
-            diags.addFmtInFile(.err, resolved_path, importErrSpan(&p), "parse error in '{s}': {s}", .{ resolved_path, p.err_msg orelse "unknown" });
-        }
-        return error.ImportError;
+    const imp_root = if (cached) |parsed| parsed.root else blk: {
+        var p = try parser.Parser.init(allocator, imp_source);
+        break :blk p.parse() catch {
+            if (diagnostics) |diags| {
+                diags.addFmtInFile(.err, resolved_path, importErrSpan(&p), "parse error in '{s}': {s}", .{ resolved_path, p.err_msg orelse "unknown" });
+            }
+            return error.ImportError;
+        };
     };
 
     const imp_dir = dirName(resolved_path);
@@ -1831,6 +1832,38 @@ fn loadFileModule(
 
     try cache.modules.put(resolved_path, result);
     return result;
+}
+
+/// A file parsed ahead of a compilation, by its resolved path.
+const ParsedFile = struct {
+    source: [:0]const u8,
+    root: *Node,
+    /// Import resolution writes into the tree it is handed, so a tree serves
+    /// one load.
+    taken: bool = false,
+};
+
+/// The files `sx --batch` parses before it forks the process of each job.
+var parse_cache: std.StringHashMapUnmanaged(ParsedFile) = .empty;
+
+/// Parses the file at `resolved_path` into the parse cache. A file that does
+/// not parse stays out of it.
+pub fn cacheParse(allocator: std.mem.Allocator, io: std.Io, resolved_path: []const u8) !void {
+    const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const source = try allocator.dupeZ(u8, bytes);
+    var p = try parser.Parser.init(allocator, source);
+    const root = try p.parse();
+    try parse_cache.put(allocator, try allocator.dupe(u8, resolved_path), .{ .source = source, .root = root });
+}
+
+/// The cached tree of `resolved_path` when the file still holds `bytes` and
+/// no load took the tree yet.
+fn takeParsed(resolved_path: []const u8, bytes: []const u8) ?ParsedFile {
+    const entry = parse_cache.getPtr(resolved_path) orelse return null;
+    if (entry.taken or !std.mem.eql(u8, entry.source, bytes)) return null;
+    entry.taken = true;
+    return entry.*;
 }
 
 /// The module the `@` contracts and the runtime bindings are declared in.

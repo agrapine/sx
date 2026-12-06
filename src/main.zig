@@ -24,6 +24,21 @@ pub fn main(init: std.process.Init) !void {
     // Empty slice on hosts where discovery fails — imports fall back to CWD.
     const stdlib_paths = sx.imports.discoverStdlibPaths(allocator) catch &[_][]const u8{};
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--batch")) {
+        if (args.len != 2) {
+            std.debug.print("error: --batch takes no other argument\n", .{});
+            std.process.exit(1);
+        }
+        @import("batch_cmd.zig").run(allocator, io, stdlib_paths) catch std.process.exit(1);
+        return;
+    }
+
+    try runCommand(allocator, io, args, stdlib_paths);
+}
+
+/// Runs the command of `args` (`args[0]` is the program name) to its end. A
+/// failed command exits the process.
+pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8, stdlib_paths: []const []const u8) !void {
     if (args.len < 2) {
         printUsage();
         return;
@@ -624,6 +639,8 @@ fn printUsage() void {
         \\  --emit-obj          Keep the debuggable object (DWARF; implies -O0) for lldb/gdb
         \\  --time              Show compilation timing breakdown
         \\  --version, -V       Print compiler version
+        \\  --batch             Run the jobs on stdin, each the arguments of one sx command,
+        \\                      and answer each with its exit, stdout and stderr on stdout
         \\
     , .{});
 }

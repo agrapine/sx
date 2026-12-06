@@ -467,6 +467,10 @@ const BuildConfig = struct {
     /// `std.Target.Os.Tag` spelling (`macos` / `linux` / `windows`); `darwin`
     /// is accepted as an alias for `macos`.
     host_os: ?[]const u8 = null,
+    /// Host-CPU gate: the example runs only on a host whose CPU architecture
+    /// matches (`x86_64`, `aarch64`, `arm64` as an alias for `aarch64`). On
+    /// any other host it skips.
+    host_arch: ?[]const u8 = null,
 
     /// Compile-only mode: the example asserts exit code + stderr ONLY — no
     /// `.ir` snapshot exists or is compared, and it is never executed. IR text
@@ -664,6 +668,12 @@ fn rosettaRunsTarget(io: std.Io, value: []const u8) bool {
 fn hostOsMatches(name: []const u8) bool {
     const want = if (std.mem.eql(u8, name, "darwin")) "macos" else name;
     return std.mem.eql(u8, want, @tagName(builtin.os.tag));
+}
+
+/// True when `name` (a `host_arch` directive) names the running host's CPU
+/// architecture.
+fn hostArchMatches(name: []const u8) bool {
+    return std.mem.eql(u8, normalizeArch(name), @tagName(builtin.cpu.arch));
 }
 
 /// The host OS a whole CATEGORY folder is pinned to, or null if the category is
@@ -994,6 +1004,70 @@ fn readExpectedSnapshots(a: std.mem.Allocator, io: std.Io, exp_dir: []const u8, 
     };
 }
 
+/// A `sx --batch` worker of one pool thread. The `sx ir` checks and the
+/// compile phase of the `diagnostics` examples run in it: each job runs in a
+/// forked child of a worker that loaded LLVM and Clang and parsed the stdlib
+/// once. Programs still run in a process of their own.
+const BatchWorker = struct {
+    child: ?std.process.Child = null,
+    reader: std.Io.File.Reader = undefined,
+    reader_buf: [64 * 1024]u8 = undefined,
+
+    /// Runs `args` (the arguments after `sx`) in the worker. A job that the
+    /// worker ended with SIGALRM ran past its deadline: `error.Timeout`. A
+    /// worker that stops answering is stopped, and the next job starts another.
+    fn run(self: *BatchWorker, a: std.mem.Allocator, io: std.Io, repo_root: []const u8, args: []const []const u8) !std.process.RunResult {
+        if (self.child == null) {
+            self.child = try std.process.spawn(io, .{
+                .argv = &.{ corpus_paths.sx_exe, "--batch" },
+                .cwd = .{ .path = repo_root },
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .inherit,
+            });
+            self.reader = self.child.?.stdout.?.readerStreaming(io, &self.reader_buf);
+        }
+        errdefer self.stop(io);
+        var record: std.ArrayList(u8) = .empty;
+        try record.print(a, "{d}\x00", .{args.len});
+        for (args) |arg| {
+            try record.appendSlice(a, arg);
+            try record.append(a, 0);
+        }
+        try self.child.?.stdin.?.writeStreamingAll(io, record.items);
+        const r = &self.reader.interface;
+        var fields = std.mem.tokenizeScalar(u8, try r.takeSentinel('\n'), ' ');
+        const kind = fields.next() orelse return error.BatchProtocol;
+        const value = try std.fmt.parseInt(u32, fields.next() orelse return error.BatchProtocol, 10);
+        const out_len = try std.fmt.parseInt(usize, fields.next() orelse return error.BatchProtocol, 10);
+        const err_len = try std.fmt.parseInt(usize, fields.next() orelse return error.BatchProtocol, 10);
+        const term: std.process.Child.Term = if (std.mem.eql(u8, kind, "exit"))
+            .{ .exited = @intCast(value) }
+        else if (std.mem.eql(u8, kind, "signal"))
+            .{ .signal = @enumFromInt(value) }
+        else
+            return error.BatchProtocol;
+        const stdout = try r.readAlloc(a, out_len);
+        const stderr = try r.readAlloc(a, err_len);
+        if (term == .signal and term.signal == .ALRM) return error.Timeout;
+        return .{ .term = term, .stdout = stdout, .stderr = stderr };
+    }
+
+    fn stop(self: *BatchWorker, io: std.Io) void {
+        var child = self.child orelse return;
+        self.child = null;
+        if (child.stdin) |stdin| stdin.close(io);
+        child.stdin = null;
+        _ = child.wait(io) catch {};
+    }
+};
+
+/// The `diagnostics` examples compile in a batch worker first: one whose
+/// compile fails is checked from that compile alone.
+fn compilesInBatch(rel_prefix: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(rel_prefix), "diagnostics");
+}
+
 fn captureIr(
     results_gpa: std.mem.Allocator,
     a: std.mem.Allocator,
@@ -1002,12 +1076,10 @@ fn captureIr(
     rel_path: []const u8,
     item: *const Item,
     out: *Outcome,
+    batch: *BatchWorker,
 ) !?[]const u8 {
-    const ir_res = std.process.run(a, io, .{
-        .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, item.cfg),
-        .cwd = .{ .path = repo_root },
-        .timeout = deadline(io),
-    }) catch |err| {
+    const ir_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, item.cfg);
+    const ir_res = batch.run(a, io, repo_root, ir_argv[1..]) catch |err| {
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx ir` {s}", .{ item.name, @errorName(err) });
         return null;
     };
@@ -1101,6 +1173,7 @@ fn runOne(
     item: *const Item,
     out: *Outcome,
     deferred_aot: ?*AotBuild,
+    batch: *BatchWorker,
 ) !void {
     var work_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer work_state.deinit();
@@ -1161,6 +1234,13 @@ fn runOne(
         if (!hostOsMatches(want_os)) {
             out.ran = false;
             out.skip_note = try std.fmt.allocPrint(results_gpa, "skip {s} ({s}-host only)", .{ name, want_os });
+            return;
+        }
+    }
+    if (cfg.host_arch) |want_arch| {
+        if (!hostArchMatches(want_arch)) {
+            out.ran = false;
+            out.skip_note = try std.fmt.allocPrint(results_gpa, "skip {s} ({s}-host only)", .{ name, want_arch });
             return;
         }
     }
@@ -1277,11 +1357,8 @@ fn runOne(
             out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `compile_only` example must not keep an .ir snapshot (delete expected/{s}.ir)", .{ name, name });
             return;
         }
-        const ir_res = std.process.run(a, io, .{
-            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg),
-            .cwd = .{ .path = repo_root },
-            .timeout = deadline(io),
-        }) catch |err| {
+        const ir_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg);
+        const ir_res = batch.run(a, io, repo_root, ir_argv[1..]) catch |err| {
             out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx ir` {s}{s}", .{ name, @errorName(err), timeoutNote(err) });
             return;
         };
@@ -1347,7 +1424,7 @@ fn runOne(
             }
             if (deferred_aot) |slot| {
                 const act_ir_copy: ?[]const u8 = if (exp.ir_raw != null or cfg.checksIr()) blk: {
-                    const ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out) orelse return;
+                    const ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out, batch) orelse return;
                     break :blk try results_gpa.dupe(u8, ir);
                 } else null;
                 errdefer if (act_ir_copy) |ir| results_gpa.free(ir);
@@ -1381,7 +1458,15 @@ fn runOne(
         // The key hashes the compiler binary itself, so a rebuilt compiler
         // always recompiles; examples whose compilation reaches the host
         // self-exempt.)
-        const run_res = std.process.run(a, io, .{
+        const compiled: ?std.process.RunResult = if (compilesInBatch(item.rel_prefix)) compile: {
+            const compile_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache", "--compile-only" }, cfg);
+            const res = batch.run(a, io, repo_root, compile_argv[1..]) catch |err| {
+                out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx run --compile-only` {s}{s}", .{ name, @errorName(err), timeoutNote(err) });
+                return;
+            };
+            break :compile if (termCode(res.term) != 0) res else null;
+        } else null;
+        const run_res = if (compiled) |res| res else std.process.run(a, io, .{
             .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache" }, cfg),
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
@@ -1406,7 +1491,7 @@ fn runOne(
     }
 
     if (!ir_only and (exp.ir_raw != null or cfg.checksIr())) {
-        act_ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out) orelse return;
+        act_ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out, batch) orelse return;
     }
 
     try checkSnapshots(results_gpa, a, io, mode, item, ir_only or cross_self_contained, exp, .{
@@ -1473,8 +1558,9 @@ fn runOneCaught(
     item: *const Item,
     out: *Outcome,
     deferred_aot: ?*AotBuild,
+    batch: *BatchWorker,
 ) void {
-    runOne(results_gpa, io, repo_root, mode, item, out, deferred_aot) catch |err| {
+    runOne(results_gpa, io, repo_root, mode, item, out, deferred_aot, batch) catch |err| {
         out.ran = true;
         out.failure = std.fmt.allocPrint(results_gpa, "{s}: internal runner error ({s})", .{ item.name, @errorName(err) }) catch
             "internal runner error (allocation failed formatting it)";
@@ -1542,6 +1628,7 @@ fn prewarmsCache(item: *const Item) bool {
     const cfg = item.cfg;
     if (!cfg.serial or cfg.aot or item.cfg_error != null) return false;
     if (cfg.target != null or cfg.compile_only or cfg.apk != null or cfg.bundle != null) return false;
+    if (cfg.host_arch) |want_arch| if (!hostArchMatches(want_arch)) return false;
     if (cfg.host_os orelse categoryHostOs(item.rel_prefix)) |want_os| return hostOsMatches(want_os);
     return true;
 }
@@ -1670,6 +1757,8 @@ fn workerMain(ctx: *const WorkerCtx) void {
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = currentEnviron() });
     defer threaded.deinit();
     const io = threaded.io();
+    var batch: BatchWorker = .{};
+    defer batch.stop(io);
     while (true) {
         if (ctx.stopped()) return;
         if (ctx.capped_next.load(.monotonic) < ctx.capped.len and ctx.capped_slots.tryAcquire(io)) {
@@ -1677,7 +1766,7 @@ fn workerMain(ctx: *const WorkerCtx) void {
             if (ci < ctx.capped.len) {
                 defer ctx.capped_slots.release(io);
                 const i = ctx.capped[ci];
-                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null);
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null, &batch);
                 ctx.finished(i);
                 continue;
             }
@@ -1689,12 +1778,12 @@ fn workerMain(ctx: *const WorkerCtx) void {
             const i = ctx.queue[qi];
             const item = &ctx.items[i];
             if (item.cfg.serial and item.cfg.aot) {
-                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], &ctx.aot_builds[i]);
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], &ctx.aot_builds[i], &batch);
                 ctx.noteFailure(i);
             } else if (item.cfg.serial) {
                 prewarm(io, ctx.repo_root, item);
             } else {
-                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], null);
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], null, &batch);
                 ctx.finished(i);
             }
             continue;
@@ -1710,7 +1799,7 @@ fn workerMain(ctx: *const WorkerCtx) void {
         {
             defer ctx.capped_slots.release(io);
             const i = ctx.capped[ci];
-            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null);
+            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null, &batch);
             ctx.finished(i);
         }
     }
@@ -1801,8 +1890,28 @@ fn writeTimingReport(
 /// sweep leaves `not_run` of them.
 const Sweep = struct { selected: usize, ran: usize, not_run: usize = 0 };
 
+/// Part `index` (from 1) of `count` parts of the sweep: the examples whose
+/// position in the sorted selection is `index - 1` modulo `count`.
+const Shard = struct {
+    index: usize,
+    count: usize,
+
+    fn parse(text: []const u8) !Shard {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidShard;
+        const index = std.fmt.parseInt(usize, text[0..slash], 10) catch return error.InvalidShard;
+        const count = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return error.InvalidShard;
+        if (index == 0 or index > count) return error.InvalidShard;
+        return .{ .index = index, .count = count };
+    }
+
+    fn holds(shard: Shard, position: usize) bool {
+        return position % shard.count == shard.index - 1;
+    }
+};
+
 const SweepOpts = struct {
     jobs: ?usize = null,
+    shard: ?Shard = null,
     fail_fast: bool = false,
     /// Print the slowest examples to stdout after the sweep.
     timings: bool = false,
@@ -1855,6 +1964,16 @@ fn sweepRoot(
             return std.mem.order(u8, x.name, y.name) == .lt;
         }
     }.lt);
+    if (sweep_opts.shard) |shard| {
+        var kept: usize = 0;
+        for (items.items, 0..) |item, position| {
+            if (!shard.holds(position)) continue;
+            items.items[kept] = item;
+            kept += 1;
+        }
+        items.shrinkRetainingCapacity(kept);
+        if (kept == 0) return .{ .selected = 0, .ran = 0 };
+    }
 
     const outcomes = try a.alloc(Outcome, items.items.len);
     for (outcomes) |*o| o.* = .{};
@@ -1909,6 +2028,8 @@ fn sweepRoot(
 
     // Wall-clock-sensitive examples and serial AOT executions run alone on the
     // quiesced machine.
+    var tail_batch: BatchWorker = .{};
+    defer tail_batch.stop(io);
     for (queues.serial) |i| {
         if (ctx.stopped()) break;
         if (items.items[i].cfg.aot) {
@@ -1917,7 +2038,7 @@ fn sweepRoot(
                 .ready => |built| execAotPhaseCaught(fail_gpa, io, repo_root, mode, &items.items[i], built, &outcomes[i]),
             }
         } else {
-            runOneCaught(fail_gpa, io, repo_root, mode, &items.items[i], &outcomes[i], null);
+            runOneCaught(fail_gpa, io, repo_root, mode, &items.items[i], &outcomes[i], null, &tail_batch);
         }
         ctx.finished(i);
     }
@@ -2188,6 +2309,10 @@ fn parseArgs(args: []const [:0]const u8) !CliOpts {
             const n = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidJobs;
             if (n == 0) return error.InvalidJobs;
             opts.sweep.jobs = n;
+        } else if (std.mem.eql(u8, arg, "--shard")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidShard;
+            opts.sweep.shard = try Shard.parse(args[i]);
         } else if (std.mem.eql(u8, arg, "--fail-fast")) {
             opts.sweep.fail_fast = true;
         } else if (std.mem.eql(u8, arg, "--timings")) {
@@ -2251,6 +2376,25 @@ test "parseArgs: parses --update-goldens and --name and rejects unknown, empty, 
     try std.testing.expect(sweep.sweep.timings);
     try std.testing.expectError(error.InvalidJobs, parseArgs(&[_][:0]const u8{ "corpus", "--jobs", "0" }));
     try std.testing.expectError(error.MissingJobsValue, parseArgs(&[_][:0]const u8{ "corpus", "--jobs" }));
+
+    const sharded = try parseArgs(&[_][:0]const u8{ "corpus", "--shard", "2/3" });
+    try std.testing.expectEqual(Shard{ .index = 2, .count = 3 }, sharded.sweep.shard.?);
+    for ([_][:0]const u8{ "0/3", "4/3", "3", "a/b" }) |bad|
+        try std.testing.expectError(error.InvalidShard, parseArgs(&[_][:0]const u8{ "corpus", "--shard", bad }));
+}
+
+test "hostArchMatches: a host_arch of arm64 names an aarch64 host" {
+    try std.testing.expect(hostArchMatches(@tagName(builtin.cpu.arch)));
+    try std.testing.expectEqual(builtin.cpu.arch == .aarch64, hostArchMatches("arm64"));
+}
+
+test "Shard: the shards of a sweep hold each position once" {
+    const count = 3;
+    for (0..10) |position| {
+        var holders: usize = 0;
+        for (1..count + 1) |index| holders += @intFromBool((Shard{ .index = index, .count = count }).holds(position));
+        try std.testing.expectEqual(@as(usize, 1), holders);
+    }
 }
 
 test "nameMatchesFilter: an entry is a path, a directory that holds the example, or a glob" {
