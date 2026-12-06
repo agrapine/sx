@@ -32,6 +32,8 @@ websocket :: scope {
     @import "modules/std/random.sx";
     @import "modules/std/encoding.sx";
     @import "modules/std/endian.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/bits.sx";
     private evm :: @import "modules/std/evented.sx";
 
     Error :: error {
@@ -104,7 +106,7 @@ websocket :: scope {
         private t: Transport = .{ fd = -1 };
         private out: Bytes = .{};
         // The tag of the task that runs a batch, null between batches.
-        private owner: *void = null;
+        private owner: atomic.Atomic(*void) = .{ value = null };
         // The text message that onText holds, valid UTF-8.
         private checked: string = "";
         // The fields under wmu: another task sends no frame once `shut` is
@@ -123,7 +125,7 @@ websocket :: scope {
         // The fields of the task of the connection. `ended`: the connection
         // can no longer write. `closing`: this side sent its close frame,
         // or queued it.
-        private ended: bool = false;
+        private ended: atomic.Atomic(bool) = .{ value = false };
         private closing: bool = false;
         // The last read filled the read buffer.
         private full: bool = false;
@@ -134,25 +136,25 @@ websocket :: scope {
 
         // Send one text message.
         sendText :: (self: *Conn, text: string) -> !Error {
-            own := self.owner != null and self.owner == taskTag();
+            own := ownedHere(self);
             if !(own and text.ptr == self.checked.ptr and text.len == self.checked.len) and !utf8Valid(text) { raise .Utf8; }
             try connSend(self, own, OP_TEXT, text);
         }
 
         // Send one binary message.
         sendBinary :: (self: *Conn, data: []u8) -> !Error {
-            own := self.owner != null and self.owner == taskTag();
+            own := ownedHere(self);
             try connSend(self, own, OP_BIN, data);
         }
 
         // Start the closing handshake with `code`. The peer's answer, or the
         // connection ending without one, reaches onClose. A code that RFC
-        // 6455 keeps off the wire (1005, 1006, 1015) sends a close frame
-        // with no code.
+        // 6455 keeps off the wire (outside 1000 to 1003, 1007 to 1014 and
+        // 3000 to 4999) sends a close frame with no code.
         close :: (self: *Conn, code: i64) -> !Error {
             if !self.opened { raise .Closed; }
-            if self.owner != null and self.owner == taskTag() {
-                if self.ended or self.closing { raise .Closed; }
+            if ownedHere(self) {
+                if self.ended.load(.relaxed) or self.closing { raise .Closed; }
                 startClose(self, code);
                 return;
             }
@@ -172,7 +174,7 @@ websocket :: scope {
             self.closeSent = true;
             body := closeBody(code);
             if !connFrame(self, OP_CLOSE, body.bytes[0 .. body.len]) {
-                self.ended = true;
+                self.ended.store(true, .relaxed);
                 raise .Closed;
             }
         }
@@ -590,9 +592,7 @@ websocket :: scope {
         if p.len == 0 { return .close{ code = CLOSE_NONE }; }
         if p.len == 1 { return .fault{CLOSE_PROTOCOL}; }
         code := endian.read(u16, p, .big) as i64;
-        sendable := (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014)
-            or (code >= 3000 and code <= 4999);
-        if !sendable { return .fault{CLOSE_PROTOCOL}; }
+        if !sendableCode(code) { return .fault{CLOSE_PROTOCOL}; }
         reason := p[2..];
         if !utf8Valid(reason) { return .fault{CLOSE_INVALID}; }
         return .close{ code = code, reason = reason };
@@ -617,9 +617,7 @@ websocket :: scope {
                 hv = hv | v;
                 i += 32;
             }
-            lanes : [4]u64 = ---;
-            simd.store(*lanes[0], hv);
-            acc = lanes[0] | lanes[1] | lanes[2] | lanes[3];
+            if !simd.none(hv >= 0x80) { acc = 0x80; }
         }
         while i + 8 <= n {
             w : u64 = ---;
@@ -774,6 +772,24 @@ websocket :: scope {
         return w;
     }
 
+    // Wakes each task that waits on `word`.
+    private wakeAll :: (word: *u32) {
+        _ = @atomicFetchAdd(u32, word, 1, .release);
+        context.io.futexWake(word, 0xFFFFFFFF);
+    }
+
+    // The calling task runs the batch of `c`. Only that task stores its
+    // own tag in `owner`.
+    private ownedHere :: (c: *Conn) -> bool {
+        t := taskTag();
+        return t != null and c.owner.load(.relaxed) == t;
+    }
+
+    // A close code that RFC 6455 lets a close frame carry.
+    private sendableCode :: (code: i64) -> bool {
+        return (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014) or (code >= 3000 and code <= 4999);
+    }
+
     // The body of a close frame: the code, or nothing for a code that RFC
     // 6455 keeps off the wire.
     private CloseBody :: struct {
@@ -782,7 +798,7 @@ websocket :: scope {
     }
 
     private closeBody :: (code: i64) -> CloseBody {
-        if code < 1000 or code > 4999 or code == CLOSE_NONE or code == CLOSE_ABNORMAL or code == 1015 { return .{}; }
+        if !sendableCode(code) { return .{}; }
         b := endian.bytes(code as u16, .big);
         return .{ bytes = b, len = 2 };
     }
@@ -801,7 +817,7 @@ websocket :: scope {
 
     // Queue a close frame with `code` unless this side already sent one.
     private answer :: (c: *Conn, code: i64) {
-        if c.ended or c.closing { return; }
+        if c.ended.load(.relaxed) or c.closing { return; }
         startClose(c, code);
     }
 
@@ -811,13 +827,20 @@ websocket :: scope {
         if c.host != null {
             if c.room.len - c.used < need and !resRoom(c, need) { return; }
             dst : [*]u8 = *c.room.ptr[c.used];
+            if payload.len < 126 {
+                dst[0] = 0x80 | op;
+                dst[1] = payload.len as u8;
+                if payload.len > 0 { @memcpy(*dst[2], payload.ptr, payload.len); }
+                c.used += 2 + payload.len;
+                return;
+            }
             n := putHead(op, payload.len, null, dst);
             if payload.len > 0 { @memcpy(*dst[n], payload.ptr, payload.len); }
             c.used += n + payload.len;
             return;
         }
         if !c.out.reserve(c.a, c.out.len + need) {
-            c.ended = true;
+            c.ended.store(true, .relaxed);
             return;
         }
         n := putHead(op, payload.len, null, *c.out.ptr[c.out.len]);
@@ -830,7 +853,7 @@ websocket :: scope {
     private connSend :: (c: *Conn, own: bool, op: u8, payload: []u8) -> !Error {
         if !c.opened { raise .Closed; }
         if own {
-            if c.ended or c.closing { raise .Closed; }
+            if c.ended.load(.relaxed) or c.closing { raise .Closed; }
             putFrame(c, op, payload);
             return;
         }
@@ -840,19 +863,27 @@ websocket :: scope {
             raise .Closed;
         }
         if c.host != null {
-            head : [HEAD_MAX]u8 = ---;
-            n := putHead(op, payload.len, null, *head[0]);
-            ok := c.ext.append(c.a, head[0 .. n]) and c.ext.append(c.a, payload);
-            wait := ok and c.ext.len >= EXT_HIGH;
+            if !c.ext.reserve(c.a, c.ext.len + HEAD_MAX + payload.len) {
+                c.wmu.unlock();
+                raise .Closed;
+            }
+            n := putHead(op, payload.len, null, *c.ext.ptr[c.ext.len]);
+            if payload.len > 0 { @memcpy(*c.ext.ptr[c.ext.len + n], payload.ptr, payload.len); }
+            c.ext.len += n + payload.len;
+            wait := c.ext.len >= EXT_HIGH;
             if wait { c.extWaiters += 1; }
-            c.wmu.unlock();
-            if !ok { raise .Closed; }
+            // Under wmu: `resClose` sets `shut` under it, so the kick
+            // names a connection that has not closed.
             c.host.kick();
+            c.wmu.unlock();
             while wait {
                 seen := @atomicLoad(u32, *c.extWord, .acquire);
                 c.wmu.lockUncancelable();
                 wait = !c.shut and c.ext.len >= EXT_HIGH;
-                if !wait { c.extWaiters -= 1; }
+                if !wait {
+                    c.extWaiters -= 1;
+                    if c.shut and c.extWaiters == 0 { wakeAll(*c.extWord); }
+                }
                 c.wmu.unlock();
                 if wait { context.io.futexWaitUncancelable(*c.extWord, seen); }
             }
@@ -860,7 +891,7 @@ websocket :: scope {
         }
         defer c.wmu.unlock();
         if !connFrame(c, op, payload) {
-            c.ended = true;
+            c.ended.store(true, .relaxed);
             c.shut = true;
             raise .Closed;
         }
@@ -886,7 +917,7 @@ websocket :: scope {
                 f(c, m, c.opts.ctx);
             }
             case .ping: |p| {
-                if !c.ended and !c.closing { putFrame(c, OP_PONG, p); }
+                if !c.ended.load(.relaxed) and !c.closing { putFrame(c, OP_PONG, p); }
             }
             case .pong: { c.pongOwed = false; }
             case .close: |cl| {
@@ -921,8 +952,7 @@ websocket :: scope {
     private resRoom :: (c: *Conn, need: i64) -> bool {
         resCommit(c);
         c.room = c.host.reserveOut(need) ?? {
-            c.ended = true;
-            if c.code == null { c.code = CLOSE_ABNORMAL; }
+            c.ended.store(true, .relaxed);
             c.host.closeNow();
             return false;
         };
@@ -937,9 +967,9 @@ websocket :: scope {
         host.setWriteMs(if c.opts.writeTimeoutMs > 0 then c.opts.writeTimeoutMs else null);
         opened := c.opts.onOpen;
         if opened != null {
-            c.owner = taskTag();
+            c.owner.store(taskTag(), .relaxed);
             opened(c, c.opts.ctx);
-            c.owner = null;
+            c.owner.store(null, .relaxed);
             resCommit(c);
         }
     }
@@ -949,7 +979,7 @@ websocket :: scope {
     private resBytes :: (ctx: *void, data: []u8) -> i64 {
         c : *Conn = ctx;
         if c.code != null or !resRoom(c, data.len + HEAD_MAX) { return data.len; }
-        c.owner = taskTag();
+        c.owner.store(taskTag(), .relaxed);
         at : i64 = 0;
         max := c.opts.maxMessage;
         while at < data.len {
@@ -968,15 +998,27 @@ websocket :: scope {
                     payload := data[(at + 6)..(at + total)];
                     hi := unmask(payload.ptr, len, key);
                     at += total;
-                    ev : Inbound = .binary{payload};
                     if b0 == 0x81 {
-                        ev = .text{payload};
-                        if hi & 0x80 != 0 and !utf8Valid(payload) { ev = .fault{CLOSE_INVALID}; }
+                        if hi & 0x80 != 0 and !utf8Valid(payload) {
+                            answer(c, CLOSE_INVALID);
+                            resEnd(c, CLOSE_INVALID);
+                            return data.len;
+                        }
+                        f := c.opts.onText;
+                        if f != null {
+                            c.checked = payload;
+                            f(c, payload, c.opts.ctx);
+                            c.checked = "";
+                        }
+                        continue;
                     }
-                    if cd := act(c, ev) {
-                        resEnd(c, cd);
+                    f := c.opts.onBinary;
+                    if f == null {
+                        answer(c, CLOSE_UNSUPPORTED);
+                        resEnd(c, CLOSE_UNSUPPORTED);
                         return data.len;
                     }
+                    f(c, payload, c.opts.ctx);
                     continue;
                 }
             }
@@ -988,14 +1030,14 @@ websocket :: scope {
                 return data.len;
             }
         }
-        c.owner = null;
+        c.owner.store(null, .relaxed);
         resCommit(c);
         return at;
     }
 
     // The connection ends with `code` once its frames went out.
     private resEnd :: (c: *Conn, code: i64) {
-        c.owner = null;
+        c.owner.store(null, .relaxed);
         if c.code == null { c.code = code; }
         resCommit(c);
         c.host.closeAfter();
@@ -1007,31 +1049,35 @@ websocket :: scope {
     // A connection that can no longer write takes no frame of another task.
     private resKick :: (ctx: *void) {
         c : *Conn = ctx;
-        resCommit(c);
         c.wmu.lockUncancelable();
+        // After the lock, which can wait: a call that waited and went on
+        // in that time holds room that goes before the frames of `ext`.
+        resCommit(c);
         if c.ext.len > 0 {
-            if !c.closing and !c.ended {
+            if !c.closing and !c.ended.load(.relaxed) {
                 if room := c.host.reserveOut(c.ext.len) {
                     @memcpy(room.ptr, c.ext.ptr, c.ext.len);
                     c.host.commitOut(c.ext.len);
                 } else {
                     c.shut = true;
+                    c.ended.store(true, .relaxed);
+                    c.host.closeNow();
                 }
             }
             c.ext.len = 0;
             if c.ext.cap > KEEP_LIMIT { c.ext.free(c.a); }
         }
-        if c.closing or c.ended { c.shut = true; }
+        if c.closing or c.ended.load(.relaxed) { c.shut = true; }
         code := c.extClose;
         c.extClose = null;
         waiters := c.extWaiters > 0;
         c.wmu.unlock();
-        if waiters { io.wakeWord(*c.extWord); }
+        if waiters { wakeAll(*c.extWord); }
         if cd := code {
-            if !c.closing and !c.ended {
-                owner := c.owner;
+            if !c.closing and !c.ended.load(.relaxed) {
+                owner := c.owner.load(.relaxed);
                 startClose(c, cd);
-                c.owner = owner;
+                c.owner.store(owner, .relaxed);
                 resCommit(c);
             }
         }
@@ -1046,9 +1092,9 @@ websocket :: scope {
             c.host.closeNow();
             return;
         }
-        c.owner = taskTag();
+        c.owner.store(taskTag(), .relaxed);
         putFrame(c, OP_PING, "");
-        c.owner = null;
+        c.owner.store(null, .relaxed);
         resCommit(c);
         c.pongOwed = true;
         c.host.setIdleMs(c.opts.pingIntervalMs);
@@ -1058,23 +1104,32 @@ websocket :: scope {
     // once it went out.
     private resStop :: (ctx: *void) {
         c : *Conn = ctx;
-        c.owner = taskTag();
+        c.owner.store(taskTag(), .relaxed);
         answer(c, CLOSE_GOING_AWAY);
         c.code = CLOSE_GOING_AWAY;
-        c.owner = null;
+        c.owner.store(null, .relaxed);
         resCommit(c);
         c.host.setWriteMs(STOP_FLUSH_MS);
         c.host.closeAfter();
     }
 
+    // The block of `c` goes back to the server after this returns: the
+    // senders that wait on `extWord` leave first.
     private resClose :: (ctx: *void, why: http.ResidentClose) {
         c : *Conn = ctx;
         c.wmu.lockUncancelable();
         c.shut = true;
-        waiters := c.extWaiters > 0;
         c.wmu.unlock();
-        if waiters { io.wakeWord(*c.extWord); }
-        c.ended = true;
+        wakeAll(*c.extWord);
+        while true {
+            seen := @atomicLoad(u32, *c.extWord, .acquire);
+            c.wmu.lockUncancelable();
+            waiters := c.extWaiters;
+            c.wmu.unlock();
+            if waiters == 0 { break; }
+            context.io.futexWaitUncancelable(*c.extWord, seen);
+        }
+        c.ended.store(true, .relaxed);
         code := c.code ?? (if why == .stop then CLOSE_GOING_AWAY else CLOSE_ABNORMAL);
         closed := c.opts.onClose;
         if closed != null { closed(c, code, c.opts.ctx); }
@@ -1113,13 +1168,13 @@ websocket :: scope {
     private serve :: (c: *Conn) {
         opened := c.opts.onOpen;
         if opened != null {
-            c.owner = taskTag();
+            c.owner.store(taskTag(), .relaxed);
             opened(c, c.opts.ctx);
-            c.owner = null;
+            c.owner.store(null, .relaxed);
         }
         code := if flush(c) then pump(c) else CLOSE_ABNORMAL;
         c.wmu.lockUncancelable();
-        c.ended = true;
+        c.ended.store(true, .relaxed);
         c.shut = true;
         c.wmu.unlock();
         c.t.close();
@@ -1146,9 +1201,9 @@ websocket :: scope {
             // An echo fits: a server frame is no longer than the masked
             // client frame it answers.
             if !c.out.reserve(c.a, c.out.len + c.r.unread()) { return CLOSE_ABNORMAL; }
-            c.owner = taskTag();
+            c.owner.store(taskTag(), .relaxed);
             code := drain(c);
-            c.owner = null;
+            c.owner.store(null, .relaxed);
             wrote := flush(c);
             if cd := code { return cd; }
             if !wrote { return CLOSE_ABNORMAL; }
@@ -1259,12 +1314,12 @@ websocket :: scope {
     // longer write. After a close frame of another task, `out` goes
     // nowhere. A large `out` returns to its allocator.
     private flush :: (c: *Conn) -> bool {
-        if c.out.len == 0 { return !c.ended; }
+        if c.out.len == 0 { return !c.ended.load(.relaxed); }
         c.wmu.lockUncancelable();
         if c.closeSent { c.closing = true; }
-        ok := !c.ended and (c.closeSent or connWrite(c, c.out.ptr, c.out.len));
+        ok := !c.ended.load(.relaxed) and (c.closeSent or connWrite(c, c.out.ptr, c.out.len));
         if !ok {
-            c.ended = true;
+            c.ended.store(true, .relaxed);
             c.shut = true;
         }
         c.wmu.unlock();
@@ -1278,10 +1333,10 @@ websocket :: scope {
     private control :: (c: *Conn, op: u8, payload: string) -> bool {
         c.wmu.lockUncancelable();
         defer c.wmu.unlock();
-        if c.ended { return false; }
+        if c.ended.load(.relaxed) { return false; }
         if c.closeSent { return true; }
         if !connFrame(c, op, payload) {
-            c.ended = true;
+            c.ended.store(true, .relaxed);
             c.shut = true;
             return false;
         }
@@ -1293,7 +1348,7 @@ websocket :: scope {
     private goAway :: (c: *Conn) {
         c.wmu.lockUncancelable();
         defer c.wmu.unlock();
-        if c.ended or c.closing or c.closeSent { return; }
+        if c.ended.load(.relaxed) or c.closing or c.closeSent { return; }
         c.closing = true;
         c.shut = true;
         head : [4]u8 = .[0x88, 2, (CLOSE_GOING_AWAY >> 8) as u8, CLOSE_GOING_AWAY as u8];
@@ -1685,7 +1740,7 @@ websocket :: scope {
         input : [60]u8 = ---;
         @memcpy(*input[0], key.ptr, 24);
         @memcpy(*input[24], GUID.ptr, 36);
-        d := sha1(input[..]);
+        d := sha1Key60(*input);
         out : [28]u8 = ---;
         i : i64 = 0;
         o : i64 = 0;
@@ -1706,21 +1761,15 @@ websocket :: scope {
         return out;
     }
 
-    private MASK32 :: 0xFFFFFFFF;
-
-    private rotl :: (x: i64, n: i64) -> i64 {
-        ((x << n) | (x >> (32 - n))) & MASK32
-    }
-
-    private sha1Block :: (h: *[5]i64, block: *[64]u8) {
-        w : [80]i64 = ---;
+    private sha1Block :: (h: *[5]u32, block: *[64]u8) {
+        w : [80]u32 = ---;
         t : i64 = 0;
         while t < 16 {
-            w[t] = endian.read(u32, block.*[t * 4..], .big) as i64;
+            w[t] = endian.read(u32, block.*[t * 4..], .big);
             t += 1;
         }
         while t < 80 {
-            w[t] = rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
+            w[t] = bits.rotateLeft(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
             t += 1;
         }
         a := h[0];
@@ -1730,56 +1779,46 @@ websocket :: scope {
         e := h[4];
         t = 0;
         while t < 80 {
-            f : i64 = 0;
-            k : i64 = 0;
+            f : u32 = 0;
+            k : u32 = 0;
             if t < 20 { f = (b & c) | ((~b) & d); k = 0x5A827999; }
             else if t < 40 { f = b ^ c ^ d; k = 0x6ED9EBA1; }
             else if t < 60 { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
             else { f = b ^ c ^ d; k = 0xCA62C1D6; }
-            temp := (rotl(a, 5) + (f & MASK32) + e + k + w[t]) & MASK32;
+            temp := bits.rotateLeft(a, 5) + f + e + k + w[t];
             e = d;
             d = c;
-            c = rotl(b, 30);
+            c = bits.rotateLeft(b, 30);
             b = a;
             a = temp;
             t += 1;
         }
-        h[0] = (h[0] + a) & MASK32;
-        h[1] = (h[1] + b) & MASK32;
-        h[2] = (h[2] + c) & MASK32;
-        h[3] = (h[3] + d) & MASK32;
-        h[4] = (h[4] + e) & MASK32;
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
     }
 
-    // SHA-1 (FIPS 180-4).
-    private sha1 :: (data: string) -> [20]u8 {
-        h : [5]i64 = .[0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    // SHA-1 (FIPS 180-4) of the 60 bytes of a key and the GUID: two
+    // blocks, the second of them only padding and the length.
+    private sha1Key60 :: (input: *[60]u8) -> [20]u8 {
+        h : [5]u32 = .[0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
         block : [64]u8 = ---;
-        i : i64 = 0;
-        while i + 64 <= data.len {
-            @memcpy(*block[0], *data[i], 64);
-            sha1Block(*h, *block);
-            i += 64;
-        }
-        rest := data.len - i;
+        @memcpy(*block[0], *input[0], 60);
+        block[60] = 0x80;
+        block[61] = 0;
+        block[62] = 0;
+        block[63] = 0;
+        sha1Block(*h, *block);
         @memset(*block[0], 0, 64);
-        if rest > 0 { @memcpy(*block[0], *data[i], rest); }
-        block[rest] = 0x80;
-        if rest >= 56 {
-            sha1Block(*h, *block);
-            @memset(*block[0], 0, 64);
-        }
-        bits := data.len * 8;
-        j : i64 = 0;
-        while j < 8 {
-            block[56 + j] = (bits >> ((7 - j) * 8)) as u8;
-            j += 1;
-        }
+        block[62] = 0x01;
+        block[63] = 0xE0;
         sha1Block(*h, *block);
         out : [20]u8 = ---;
-        j = 0;
+        j : i64 = 0;
         while j < 20 {
-            out[j] = (h[j / 4] >> ((3 - j % 4) * 8)) as u8;
+            out[j] = (h[j / 4] >> ((3 - j % 4) * 8) as u32) as u8;
             j += 1;
         }
         return out;

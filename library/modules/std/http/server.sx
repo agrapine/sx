@@ -715,6 +715,9 @@ private ConnBits :: enum flags u64 {
     resBusy;
     resCloseNow;
     resStopPending;
+    // CONN_RESIDENT: an `onKick` runs beside a call that waited. A close
+    // of the loop waits for its end too.
+    resKicking;
     // CONN_RESIDENT: the connection closes once its bytes went out, and
     // reads no more.
     resCloseAfter;
@@ -1234,6 +1237,36 @@ private h2Kick :: (ctx: usize, h: *H2ServerConn) {
     if cur == null { io.wakeWord(*srv.loopWord); }
 }
 
+// A ring buffer that a resident protocol reads in place (`resRecv`). Where
+// the call parks, a spare buffer takes its place in the ring, and `mem`
+// keeps its memory until the call returns.
+private ResRingHold :: struct {
+    srv: *WorkerServer;
+    bid: u16;
+    mem: [*]u8 = null;
+}
+
+private onResRingDetach :: (ctx: *void) {
+    inline if @host.os == .linux {
+        h : *ResRingHold = ctx;
+        srv := h.srv;
+        br := evm.evented.workerBufRing(srv.core?!, 0, 0)?!;
+        if srv.ringSpare == null {
+            srv.ringAlloc = br.allocator;
+            nb := br.allocator.allocBytes(br.size, @alignOf(PoolBuf));
+            if nb != null { srv.ringGive(nb as [*]u8); }
+        }
+        sp := srv.ringSpare ?? { return; };
+        srv.ringSpare = sp.next;
+        srv.ringSpareN -= 1;
+        h.mem = br.buffer(h.bid);
+        vb : *void = sp;
+        _ = br.replace(h.bid, vb as [*]u8);
+        br.recycle(h.bid);
+        br.publish();
+    }
+}
+
 // The calls of `ResidentHost`, with the `ConnExt` of the connection as
 // `ctx`. A call for a connection that closed does nothing.
 private resLive :: (x: *ConnExt) -> ?*Conn {
@@ -1252,8 +1285,12 @@ private resReserveOut :: (ctx: *void, n: i64) -> ?[]u8 {
 private resCommitOut :: (ctx: *void, n: i64) {
     x : *ConnExt = ctx;
     c := resLive(x) ?? { return; };
-    if x.resInPending { x.resPendingLen += n; }
-    else { c.outLen += n; }
+    if x.resInPending {
+        x.resPendingLen += n;
+        x.resSrv.resPressure(x.resSlot, c, x);
+    } else {
+        c.outLen += n;
+    }
 }
 
 private resPendingOut :: (ctx: *void) -> i64 {
@@ -2838,7 +2875,7 @@ WorkerServer :: struct {
         if hup { c.on(.readHup); }
         // A streaming handler takes the end of the stream, and the read that
         // its TLS write waits for, while its reads are paused.
-        if c.has(.readPaused) and !(c.has(.tlsWrWantRead) and (c.state == CONN_WRITING or c.has(.liveStream))) and !(hup and c.has(.liveStream)) { return; }
+        if c.has(.readPaused) and !(c.has(.tlsWrWantRead) and (c.state == CONN_WRITING or c.state == CONN_RESIDENT or c.has(.liveStream))) and !(hup and c.has(.liveStream)) { return; }
         self.dispatchReady(slot, true, false, hup);
         // A handler that parked in the dispatch goes on here off the reactor.
         if !onReactor() { return; }
@@ -3585,7 +3622,7 @@ WorkerServer :: struct {
         if resident {
             x := conn.ext?!;
             if x.resWhy == null { x.resWhy = if self.stopBegun then .stop else .eof; }
-            if conn.has(.resBusy) {
+            if conn.has(.resBusy) or conn.has(.resKicking) {
                 conn.on(.resCloseNow);
                 return;
             }
@@ -4120,7 +4157,7 @@ WorkerServer :: struct {
             if c.has(.liveStream) { self.connClose(i); }
             st := c.state;
             if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
-            else if st == CONN_RESIDENT and (c.outLen > c.outSent or c.has(.resBusy)) { n += 1; }
+            else if st == CONN_RESIDENT and (c.outLen > c.outSent or c.has(.resBusy) or c.has(.resKicking)) { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
             i += 1;
         }
@@ -7053,6 +7090,8 @@ WorkerServer :: struct {
         x.resHost = .{ ctx = x, reserveOutFn = resReserveOut, commitOutFn = resCommitOut,
                        pendingOutFn = resPendingOut, setIdleMsFn = resSetIdleMs, setWriteMsFn = resSetWriteMs,
                        closeAfterFn = resCloseAfterOut, closeNowFn = resCloseNowOut, kickFn = resKick };
+        // A stop that began before the switch: onStop follows onOpen.
+        if self.stopBegun { c.on(.resStopPending); }
         self.resEnter(c);
         open := res.onOpen;
         push .{ allocator = self.srv.ownAlloc } {
@@ -7065,7 +7104,7 @@ WorkerServer :: struct {
             else: { endSwitchArena(sw.arena); }
         }
         self.resLeave(c, x);
-        if !self.resAfter(slot, c, x) { return; }
+        if !self.resAfter(slot, c, x) or c.has(.resCloseAfter) { return; }
         if c.has(.recvStopped) and !self.recvRestart(slot) { return; }
         if c.has(.readPaused) {
             rae := false;
@@ -7177,15 +7216,16 @@ WorkerServer :: struct {
     // in `resPending` while a send holds `wbuf`. Null where the allocator
     // has no memory.
     resReserve :: (self: *WorkerServer, c: *Conn, x: *ConnExt, n: i64) -> ?[]u8 {
-        held := c.outSent < c.outLen and (c.has(.writeInFlight) or c.has(.tlsWrWantRead));
+        held := c.outSent < c.outLen and (c.has(.writeInFlight) or c.has(.tlsWrWantRead) or c.has(.writeArmed) or c.has(.tls));
         if held or x.resPendingLen > 0 {
             need := x.resPendingLen + n;
             if need > x.resPendingCap {
                 want := if x.resPendingCap * 2 > need then x.resPendingCap * 2 else need;
-                nb := self.srv.ownAlloc.allocBytes(want, 8) as [*]u8;
+                want = ((want + 4095) / 4096) * 4096;
+                nb := self.srv.ownAlloc.allocBytes(want, @alignOf(PoolBuf)) as [*]u8;
                 if nb == null { return null; }
                 if x.resPendingLen > 0 { @memcpy(nb, x.resPending, x.resPendingLen); }
-                if x.resPending != null { self.srv.ownAlloc.deallocBytes(x.resPending); }
+                self.putWbuf(x.resPending, x.resPendingCap);
                 x.resPending = nb;
                 x.resPendingCap = want;
             }
@@ -7209,6 +7249,10 @@ WorkerServer :: struct {
                 if c.has(.writeInFlight) or c.has(.tlsWrWantRead) { return true; }
                 if c.has(.tls) and c.has(.tlsRdWantWrite) { return true; }
                 if c.has(.direct) or c.has(.recvRing) {
+                    if c.has(.writeArmed) {
+                        self.writeOff(slot);
+                        c.off(.writeArmed);
+                    }
                     inline if @host.os == .linux {
                         c.wop.waiter = self;
                         c.wop.done = slot as u32;
@@ -7256,20 +7300,17 @@ WorkerServer :: struct {
             c.outLen = 0;
             c.outSent = 0;
             if x.resPendingLen == 0 { break; }
-            if !self.ensureWbuf(c, x.resPendingLen, 0) {
-                self.resEnd(slot, .writeFault);
-                return false;
-            }
-            @memcpy(c.wbuf, x.resPending, x.resPendingLen);
+            // The bytes that waited become the send: the two buffers swap.
+            sent := c.wbuf;
+            sentCap := c.wbufCap;
+            c.wbuf = x.resPending;
+            c.wbufCap = x.resPendingCap;
+            x.resPending = sent;
+            x.resPendingCap = sentCap;
             c.outBuf = c.wbuf;
             c.off(.outOwned);
             c.outLen = x.resPendingLen;
             x.resPendingLen = 0;
-            if x.resPendingCap > RES_OUT_LOW {
-                self.srv.ownAlloc.deallocBytes(x.resPending);
-                x.resPending = null;
-                x.resPendingCap = 0;
-            }
         }
         x.resWriteAt = null;
         if c.has(.resBackpressure) and x.resPendingLen < RES_OUT_LOW {
@@ -7286,6 +7327,9 @@ WorkerServer :: struct {
             return false;
         }
         if !c.has(.resBusy) and c.outLen == 0 and !c.has(.writeInFlight) {
+            self.putWbuf(x.resPending, x.resPendingCap);
+            x.resPending = null;
+            x.resPendingCap = 0;
             c.outBuf = null;
             c.on(.outOwned);
             if c.wbufCap == WBUF_POOL_SIZE { self.idleWbuf(c); }
@@ -7305,6 +7349,12 @@ WorkerServer :: struct {
             x.resWriteAt = self.deadlineIn(ms);
             self.resArm(slot, c, x);
         }
+        self.resPressure(slot, c, x);
+    }
+
+    // The reads of `slot` pause while the bytes behind its send pass
+    // RES_OUT_HIGH.
+    resPressure :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) {
         if x.resPendingLen >= RES_OUT_HIGH and !c.has(.resBackpressure) {
             c.on(.resBackpressure);
             self.readOff(slot);
@@ -7319,6 +7369,10 @@ WorkerServer :: struct {
         c.off(.writeCanceling);
         if c.state == CONN_FREE or !c.has(.watching) {
             self.settleDrain(slot);
+            return;
+        }
+        if res == -posix.EAGAIN {
+            self.sendLater(slot);
             return;
         }
         if res <= 0 {
@@ -7404,6 +7458,13 @@ WorkerServer :: struct {
             if !self.resFeed(slot, c, x, c.readBuf, c.readLen as i64) { return; }
             if c.has(.resBackpressure) or c.has(.resCloseAfter) { break; }
             if drained and !c.has(.readPending) { break; }
+            if !onReactor() {
+                // A call that waited: the loop reads on at its next turn.
+                c.on(.readPending);
+                self.scheduleRedrive(slot);
+                self.wakeLoop();
+                return;
+            }
         }
         self.resIdleRead(c);
         if self.resFlush(slot, c, x) { self.resArm(slot, c, x); }
@@ -7461,13 +7522,24 @@ WorkerServer :: struct {
             more := evm.evented.ringMore(flags);
             gen := c.gen;
             open := true;
+            // The receive ends with this completion: a call that waits or
+            // a close during the feed finds no receive to cancel.
+            if !more { c.off(.recvLive); }
             if bid := evm.evented.recvBufferId(flags) {
+                hold : ResRingHold = .{ srv = self, bid = bid };
                 if res > 0 and c.has(.watching) {
                     src := br.buffer(bid);
                     if c.readLen == 0 and !c.has(.resBusy) and !c.has(.resBackpressure) and !c.has(.resCloseAfter) and !c.has(.recvEof) {
                         countAdd(*self.stBytesIn, res as i64);
                         c.off(.readPending);
+                        w := evm.evented.currentWorker();
+                        w.inlineDetachFn = onResRingDetach;
+                        w.inlineDetachCtx = *hold;
                         open = self.resFeed(slot, c, x, src, res as i64);
+                        if hold.mem == null {
+                            w.inlineDetachFn = null;
+                            w.inlineDetachCtx = null;
+                        }
                     } else if self.recvKeep(slot, src, res as i64, false) {
                         c.on(.readPending);
                     } else {
@@ -7475,8 +7547,11 @@ WorkerServer :: struct {
                         self.resEnd(slot, .eof);
                     }
                 }
-                br.recycle(bid);
-                br.publish();
+                if hold.mem != null { self.ringGive(hold.mem); }
+                else {
+                    br.recycle(bid);
+                    br.publish();
+                }
             }
             if !more and c.gen == gen {
                 c.off(.recvLive);
@@ -7501,14 +7576,24 @@ WorkerServer :: struct {
                 self.settleDrain(slot);
                 return;
             }
-            if !open or c.gen != gen or c.state != CONN_RESIDENT { 
-                self.redriveAll();
+            // Off the reactor (a call that waited), the loop runs the read
+            // step and the redrive at its next turn.
+            reactor := onReactor();
+            if !open or c.gen != gen or c.state != CONN_RESIDENT {
+                if reactor { self.redriveAll(); }
                 return;
             }
             if res == 0 {
                 c.on(.recvEof);
                 c.on(.readHup);
                 c.on(.readPending);
+            }
+            if !reactor {
+                if c.has(.readPending) and !c.has(.resBusy) {
+                    self.scheduleRedrive(slot);
+                    self.wakeLoop();
+                }
+                return;
             }
             if c.has(.readPending) and !c.has(.resBusy) { self.resRead(slot); }
             self.redriveAll();
@@ -7543,6 +7628,7 @@ WorkerServer :: struct {
         c: *Conn = self.slotAt(slot);
         if c.has(.resBusy) {
             c.on(.resStopPending);
+            if f := c.inlineFiber { self.core?!.requestCancel(f); }
             return;
         }
         self.resCall(slot, c, c.ext?!, .stop);
@@ -7560,10 +7646,17 @@ WorkerServer :: struct {
             if c.state != CONN_RESIDENT or c.gen != x.resGen { continue; }
             if c.has(.resBusy) {
                 // A call that waits: the kick runs beside it, and its bytes
-                // go out, so that a write finds a peer that is gone.
+                // go out, so that a write finds a peer that is gone. A
+                // close that came during the kick waits for its end.
+                c.on(.resKicking);
+                self.handOverN += 1;
                 f := x.resOps?!.onKick;
                 push .{ allocator = self.srv.ownAlloc } { f(x.resCtx); }
-                self.resFlush(x.resSlot, c, x);
+                c.off(.resKicking);
+                self.handOverN -= 1;
+                if c.has(.resBusy) { self.resFlush(x.resSlot, c, x); }
+                else { self.resAfter(x.resSlot, c, x); }
+                if self.handOverN == 0 and self.stopBegun { io.wakeWord(*self.loopWord); }
                 continue;
             }
             self.resCall(x.resSlot, c, x, .kick);
@@ -7591,6 +7684,7 @@ WorkerServer :: struct {
         }
         c.off(.resCloseNow);
         c.off(.resStopPending);
+        c.off(.resKicking);
         c.off(.resCloseAfter);
         c.off(.resBackpressure);
         if o := ops {

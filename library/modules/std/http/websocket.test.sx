@@ -563,6 +563,33 @@ wsFraming :: scope {
         while i < 2000 { big[i] = 'z'; i += 1; }
         try test.expectEqual(faultCode(port, 1, big, true) ?? -1, 1009);
     }
+    @test("a UTF-8 sequence that two fragments split fails with 1007 where it is invalid") {
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        body := mem.alloc(context.allocator, u8, 4096);
+        defer mem.free(context.allocator, body);
+        lead : [1]u8 = .[0xC3];
+        good : [1]u8 = .[0xA9];
+        bad : [1]u8 = .[0x28];
+
+        fd := open(srv.cfg.port) ?? { return test.expect(false, "upgrade"); };
+        send(fd, false, 1, lead[..], true);
+        send(fd, true, 0, good[..], true);
+        f := recvFrame(fd, body) ?? { c.close(fd); return test.expect(false, "text frame"); };
+        try test.expectEqual(f.text, "\xC3\xA9");
+        send(fd, false, 1, lead[..], true);
+        send(fd, true, 0, bad[..], true);
+        try test.expectEqual(closeCode(recvFrame(fd, body)) ?? -1, 1007);
+        c.close(fd);
+    }
 }
 
 wsCloseFrames :: scope {
@@ -1219,5 +1246,102 @@ wsWarmUpgrade :: scope {
         try echo(*w);
         try closeWait(*w, 3);
         try test.expectEqual(tracker.allocCount.load(.acquire) - before, 0);
+    }
+}
+
+wsStopWhileWaiting :: scope {
+    State :: struct {
+        gate: thread.Mutex = .{};
+        wake: thread.Cond = .{};
+        held: ?*websocket.Conn = null;
+        release: io.Event = .{};
+        closedCode: i64 = 0;
+        closes: i64 = 0;
+    }
+
+    active : ?*State = null;
+
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) {
+        st : *State = ctx;
+        st.gate.lock();
+        st.held = c;
+        st.wake.broadcast();
+        st.gate.unlock();
+        st.release.wait() catch {};
+        c.sendText(msg) catch {};
+    }
+
+    onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+        _ := c;
+        st : *State = ctx;
+        st.gate.lock();
+        st.held = null;
+        st.closedCode = code;
+        st.closes += 1;
+        st.wake.broadcast();
+        st.gate.unlock();
+    }
+
+    hWs :: (rc: *http.RouteCtx) {
+        websocket.accept(rc, .{ onText = onText, onClose = onClose, ctx = active?! });
+    }
+
+    @test("a server stop while onText waits, after a send of another thread, closes with 1001") {
+        st : State = .{};
+        try st.gate.setup();
+        try st.wake.setup();
+        active = *st;
+        defer { active = null; }
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0, shutdownTimeoutMs = 1000 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+
+        a := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
+        fd := try socket.connect(*a);
+        defer c.close(fd);
+        socket.setIoTimeout(fd, 3000);
+        req := "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        c.write(fd, req.ptr, req.len);
+        tail : [4]u8 = .[0, 0, 0, 0];
+        one : [1]u8 = ---;
+        while !(tail[0] == '\r' and tail[1] == '\n' and tail[2] == '\r' and tail[3] == '\n') {
+            try test.expect(readAll(fd, *one[0], 1), "handshake response");
+            tail[0] = tail[1]; tail[1] = tail[2]; tail[2] = tail[3]; tail[3] = one[0];
+        }
+        hold : [10]u8 = .[0x81, 0x84, 0, 0, 0, 0, 'w', 'a', 'i', 't'];
+        c.write(fd, *hold[0], 10);
+
+        st.gate.lock();
+        while st.held == null { st.wake.wait(*st.gate); }
+        h := st.held?!;
+        h.sendText("ext") catch {};
+        st.gate.unlock();
+
+        ext : [5]u8 = ---;
+        try test.expect(readAll(fd, *ext[0], 5) and ext[0] == 0x81 and ext[2] == 'e', "the frame of the other thread");
+
+        srv.stop();
+        closeCode : i64 = 0;
+        frames := 0;
+        while frames < 4 {
+            head : [2]u8 = ---;
+            if !readAll(fd, *head[0], 2) { break; }
+            body : [125]u8 = ---;
+            n := (head[1] & 0x7F) as i64;
+            if !readAll(fd, *body[0], n) { break; }
+            if head[0] == 0x88 and n >= 2 {
+                closeCode = (body[0] as i64 << 8) | body[1] as i64;
+                break;
+            }
+            frames += 1;
+        }
+        t.join();
+        serverClose(*srv);
+        try test.expectEqual(closeCode, 1001);
+        try test.expectEqual(st.closes, 1);
+        try test.expectEqual(st.closedCode, 1001);
     }
 }
