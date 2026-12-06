@@ -42,8 +42,9 @@ The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
 its handlers inline.
 
-A connection that waits for its next request holds only its slot on the loop
-of its worker: no fiber and no read or write buffer. The servers have no
+A connection that waits for its next request holds its slot on the loop of
+its worker, and over TLS its session, but no fiber and no read or write
+buffer. The servers have no
 connection limit, a keep-alive timeout of 120 s and a request timeout of
 60 s, because `connections-1m` takes minutes to connect its million
 connections, and each of them sends one request every 4 s. Fibers keep their
