@@ -1,0 +1,64 @@
+// A streaming handler on a worker loop writes 8 MiB in one `Response.write`
+// to a client that reads nothing, so the write waits on the socket with the
+// bytes of the handler. The write raises at once when the client closes, and
+// after `timeoutRequestMs` when the client stays and reads nothing.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+ended := 0;
+failed := 0;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    defer { ended += 1; }
+    resp.flush() catch { return; };
+    big := mem.alloc(context.allocator, u8, 8388608);
+    for i in 0..big.len { big[i] = 'z'; }
+    resp.write(big) catch { failed += 1; };
+}
+
+send :: (fd: i64, text: string) -> ! {
+    _ = try context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] }));
+}
+
+// Waits until `ended` reaches `n`, for at most 2 seconds, and gives the
+// milliseconds it waited.
+waitEnded :: (n: i64) -> i64 {
+    start := time.monoNs();
+    w := 0;
+    while ended < n and w < 400 {
+        io.sleep(io.ms(5)) catch {};
+        w += 1;
+    }
+    (time.monoNs() - start) / 1000000
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, timeoutRequestMs = 300 }, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        gone := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        send(gone.handle, "GET / HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        io.sleep(io.ms(100)) catch {};
+        socks : [1]i64 = .[gone.handle];
+        context.io.netClose(socks[0 .. 1]);
+        took := waitEnded(1);
+        print("a close ends the write within 200 ms: {}\n", ended == 1 and failed == 1 and took < 200);
+        idle := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        send(idle.handle, "GET / HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        took = waitEnded(2);
+        print("a stall ends the write after timeoutRequestMs: {}\n", ended == 2 and failed == 2 and took >= 250 and took < 1500);
+        srv.stop();
+        g.await() catch {};
+        socks[0] = idle.handle;
+        context.io.netClose(socks[0 .. 1]);
+        srv.close();
+    }
+    ev.deinit();
+    0
+}
