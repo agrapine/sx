@@ -572,12 +572,15 @@ mem :: scope {
     }
 
     // Safe from any thread when the parent allocator is safe: the counters
-    // are atomic.
+    // are atomic. A poisoned tracker fills each new block with 0xAA and each
+    // freed block with 0xDD, and panics on a free of a block that is not
+    // live.
     TrackingAllocator :: struct {
         parent: Allocator;
         allocCount: atomic.Atomic(i64);
         deallocCount: atomic.Atomic(i64);
         totalAllocBytes: atomic.Atomic(i64);
+        poison: bool;
 
         init :: (parent: Allocator = context.allocator) -> TrackingAllocator {
             TrackingAllocator{
@@ -585,7 +588,14 @@ mem :: scope {
                 allocCount = atomic.Atomic(i64).init(0),
                 deallocCount = atomic.Atomic(i64).init(0),
                 totalAllocBytes = atomic.Atomic(i64).init(0),
+                poison = false,
             }
+        }
+
+        initPoisoned :: (parent: Allocator = context.allocator) -> TrackingAllocator {
+            t := TrackingAllocator.init(parent);
+            t.poison = true;
+            t
         }
 
         leakCount :: (t: *TrackingAllocator) -> i64 {
@@ -603,10 +613,35 @@ mem :: scope {
         }
     }
 
+    // The bytes in front of each block of a poisoned tracker: three i64, the
+    // size, the offset from the parent's block, and the state.
+    POISON_HEADER :: 24;
+    // A second free reads the state of a freed block. The parent may write
+    // over it, and each value but `POISON_LIVE` panics. A block that the
+    // tracker gave out again reads as live.
+    POISON_LIVE :: 0x4C495645A110C8ED;
+    POISON_FREED :: 0x46524545DEADBEEF;
+
     impl Allocator for TrackingAllocator {
         allocBytes :: (self: *TrackingAllocator, size: i64, align: i64) -> *void {
             if align < 1 or align & (align - 1) != 0 { return null; }
-            ptr := self.parent.allocBytes(size, align);
+            ptr : *void = null;
+            if self.poison {
+                blockAlign := if align < 8 then 8 else align;
+                offset := alignUp(POISON_HEADER, blockAlign);
+                if size < 0 or size > i64.max - offset { return null; }
+                block := self.parent.allocBytes(offset + size, blockAlign);
+                if block == null { return null; }
+                bytes := block as [*]u8;
+                header := (*bytes[offset - POISON_HEADER]) as *void as [*]i64;
+                header[0] = size;
+                header[1] = offset;
+                header[2] = POISON_LIVE;
+                ptr = *bytes[offset];
+                @memset(ptr, 0xAA, size);
+            } else {
+                ptr = self.parent.allocBytes(size, align);
+            }
             if ptr != null {
                 self.allocCount.fetchAdd(1, .relaxed);
                 self.totalAllocBytes.fetchAdd(size, .relaxed);
@@ -615,7 +650,18 @@ mem :: scope {
         }
         deallocBytes :: (self: *TrackingAllocator, ptr: *void) {
             if ptr == null { return; }
-            self.parent.deallocBytes(ptr);
+            if self.poison {
+                bytes := ptr as [*]u8;
+                header := (*bytes[0 - POISON_HEADER]) as *void as [*]i64;
+                if header[2] != POISON_LIVE {
+                    @panic("TrackingAllocator: a free of a block that is not live: a double free, or a block of another allocator");
+                }
+                header[2] = POISON_FREED;
+                @memset(ptr, 0xDD, header[0]);
+                self.parent.deallocBytes(*bytes[0 - header[1]]);
+            } else {
+                self.parent.deallocBytes(ptr);
+            }
             self.deallocCount.fetchAdd(1, .relaxed);
         }
     }
