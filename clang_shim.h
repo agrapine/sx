@@ -124,6 +124,15 @@ char *sx_llvm_check_intrinsic(const char *name, const char *ret,
    Call it right after the JIT is created, before other plugins are added. */
 void sx_jit_prepare_compact_unwind_by_address(LLVMOrcLLJITRef jit);
 
+/* Links the objects for `triple` with JITLink into host memory
+   that is never made executable, through the compact unwind plugin of
+   `sx_jit_prepare_compact_unwind_by_address`. With `register_eh_frames`, the
+   eh-frame registration plugin goes in front of it, as in the JIT of sx.
+   Looks up each symbol that an object defines. Returns null when every
+   object links, else a message that the caller frees with `free`. */
+char *sx_jitlink_dry_run(const char *triple, const LLVMMemoryBufferRef *objects, size_t count,
+                         int register_eh_frames);
+
 /* --- Lifecycle of JIT-linked C objects --- */
 
 typedef struct SxJitCLifecycle SxJitCLifecycle;
