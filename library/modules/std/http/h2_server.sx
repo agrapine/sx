@@ -89,6 +89,16 @@ private H2S_OUT_HIGH :: 262144;
 // The bytes one read of the socket asks for.
 private H2S_READ :: 65536;
 
+// The window of each stream and the largest frame that SETTINGS announces,
+// and the window of the connection that the first WINDOW_UPDATE gives.
+private H2S_WINDOW :: 1048576;
+private H2S_MAX_FRAME :: 65536;
+private H2S_CONN_WINDOW :: 16777216;
+
+// The streams of a connection that `spare` keeps for the next streams, at
+// most `maxStreams`.
+private H2S_SPARE :: 8;
+
 // Bytes read and not yet taken above which the connection reads no more.
 private H2S_IN_MAX :: 1048576;
 
@@ -362,7 +372,7 @@ H2ServerStream :: struct {
     failed: bool = false;
     // The connection's, down to `blocked`.
     // The bytes the peer can still send under the window of the stream.
-    recvWindow: i64 = H2_DEFAULT_WINDOW;
+    recvWindow: i64 = H2S_WINDOW;
     window: H2Window = .{};
     headSent: bool = false;
     sendEnded: bool = false;
@@ -640,7 +650,23 @@ H2ServerConn :: struct {
             if self.attention.load(.seqCst) == null and self.done.load(.seqCst) == null { break; }
             self.waiting.store(0, .relaxed);
         }
+        self.shed();
         true
+    }
+
+    // The connection waits: `inbuf` and `out` go back to the allocator
+    // where they hold no byte, so a connection that waits keeps neither.
+    shed :: (self: *H2ServerConn) {
+        if self.inAt == self.inbuf.len and self.inbuf.cap > 0 {
+            self.inbuf.deinit();
+            self.inbuf = .{ allocator = self.a };
+            self.inAt = 0;
+        }
+        if self.pending() == 0 and self.tlsPending == null and self.out.cap > 0 {
+            self.out.deinit();
+            self.out = .{ allocator = self.a };
+            self.outAt = 0;
+        }
     }
 
     // Tier 1: starts the handler of each stream of `toStart`. A stream
@@ -825,12 +851,16 @@ H2ServerConn :: struct {
     }
 
     queueSettings :: (self: *H2ServerConn) {
-        settings : [12]u8 = ---;
+        settings : [18]u8 = ---;
         put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
         put32(settings[..], 2, self.opts.maxStreams);
         put16(settings[..], 6, H2_SETTINGS_INITIAL_WINDOW_SIZE);
-        put32(settings[..], 8, H2_DEFAULT_WINDOW);
+        put32(settings[..], 8, H2S_WINDOW);
+        put16(settings[..], 12, H2_SETTINGS_MAX_FRAME_SIZE);
+        put32(settings[..], 14, H2S_MAX_FRAME);
         self.queueFrame(H2_SETTINGS, 0, 0, settings[..]);
+        self.windowUpdate(0, H2S_CONN_WINDOW - H2_DEFAULT_WINDOW);
+        self.flow.conn.limit = H2S_CONN_WINDOW;
     }
 
     // The body of the connection's task.
@@ -936,6 +966,7 @@ H2ServerConn :: struct {
                     self.waiting.store(0, .relaxed);
                     continue;
                 }
+                self.shed();
                 waited := true;
                 r := self.waker.wait(self.fd, wantRead, wantWrite, *self.wakeWord, seen, deadline) catch {
                     waited = false;
@@ -1107,7 +1138,7 @@ H2ServerConn :: struct {
         while self.inbuf.len - self.inAt >= 9 {
             head := self.inbuf.items[self.inAt ..];
             length := h2Length(head);
-            if length > H2_DEFAULT_FRAME_SIZE {
+            if length > H2S_MAX_FRAME {
                 self.errorCode = H2_FRAME_SIZE_ERROR;
                 raise .Protocol;
             }
@@ -1362,7 +1393,7 @@ H2ServerConn :: struct {
                 attnQueued = atomic.Atomic(u32).init(0),
                 waitRecv = atomic.Atomic(u32).init(0), waitSend = atomic.Atomic(u32).init(0),
                 recvEnded = atomic.Atomic(bool).init(end), headGiven = atomic.Atomic(bool).init(false),
-                window = .{ send = self.flow.initial },
+                window = .{ send = self.flow.initial, limit = H2S_WINDOW },
             };
             return s;
         }
@@ -1395,8 +1426,8 @@ H2ServerConn :: struct {
         s.recvEnded.store(end, .relaxed);
         s.deadline = null;
         s.failed = false;
-        s.recvWindow = H2_DEFAULT_WINDOW;
-        s.window = .{ send = self.flow.initial };
+        s.recvWindow = H2S_WINDOW;
+        s.window = .{ send = self.flow.initial, limit = H2S_WINDOW };
         s.headSent = false;
         s.sendEnded = false;
         s.reset = false;
@@ -1434,7 +1465,7 @@ H2ServerConn :: struct {
         } else {
             s.meta.clear();
         }
-        if self.spare.len >= self.opts.maxStreams {
+        if self.spare.len >= H2S_SPARE or self.spare.len >= self.opts.maxStreams {
             freeStream(s);
             return;
         }
@@ -2146,7 +2177,7 @@ private drain :: ufcs (self: *H2ServerStream) -> i64 {
 // connection took in for the stream too, as of a padded DATA frame.
 private ask :: ufcs (self: *H2ServerStream) {
     if self.took == 0 or self.recvEnded.load(.relaxed) { return; }
-    if self.took + self.windowUnacked.load(.relaxed) < H2_DEFAULT_WINDOW / 2 { return; }
+    if self.took + self.windowUnacked.load(.relaxed) < H2S_WINDOW / 2 { return; }
     self.inConsumed.store(self.inConsumed.load(.relaxed) + self.took, .release);
     self.took = 0;
     self.attend();
