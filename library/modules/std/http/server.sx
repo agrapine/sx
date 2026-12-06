@@ -364,6 +364,16 @@ private VEC_MIN :: 4096;
 private PoolBuf :: struct {
     next: ?*PoolBuf = null;
 }
+
+// The free context blocks of `size` bytes of the resident protocols of a
+// shard (`Resident.ctxSize`), at most BUF_POOL_MAX.
+private ResPool :: struct {
+    size: i64;
+    head: ?*PoolBuf = null;
+    n: i64 = 0;
+    next: ?*ResPool = null;
+}
+
 // The slots of the table of direct descriptors of a worker, which the
 // servers on its ring share, or the most under the descriptor limit.
 private DIRECT_SLOTS :u32: 65536;
@@ -538,10 +548,9 @@ private ConnExt :: struct {
     vecMsg: sysio.MsgHdr = ---;
     // The stream whose ring send is in flight (`liveSendRing`).
     liveSink: ?*LiveSink = null;
-    // CONN_RESIDENT: the protocol, the context that its onOpen gave, and
-    // the host of its calls, whose `ctx` is this sidecar. `resSrv`,
-    // `resSlot` and `resGen` name the connection for a kick from another
-    // thread.
+    // CONN_RESIDENT: the protocol, the block of its context, and the host
+    // of its calls, whose `ctx` is this sidecar. `resSrv`, `resSlot` and
+    // `resGen` name the connection for a kick from another thread.
     resOps: ?*Resident = null;
     resCtx: *void = null;
     resHost: ResidentHost = .{};
@@ -2435,6 +2444,8 @@ WorkerServer :: struct {
     handlerMs: ?@int(63, .signed) = null;
     wbufPool: ?*PoolBuf = null;
     wbufPoolN: i64 = 0;
+    // The free context blocks of resident protocols, a pool for each size.
+    resPools: ?*ResPool = null;
     // `stopBegun` guards the one-time quiesce (listener removed, idles
     // closed).
     stopBegun: bool = false;
@@ -5572,6 +5583,65 @@ WorkerServer :: struct {
             self.srv.ownAlloc.deallocBytes(b);
         }
         self.wbufPoolN = 0;
+        while p := self.resPools {
+            self.resPools = p.next;
+            while b := p.head {
+                p.head = b.next;
+                self.srv.ownAlloc.deallocBytes(b);
+            }
+            self.srv.ownAlloc.deallocBytes(p);
+        }
+    }
+
+    // A context block of `size` bytes for a resident protocol, from the
+    // pool of its size, else from the allocator. Null where the allocator
+    // has no memory.
+    takeResCtx :: (self: *WorkerServer, size: i64) -> ?*void {
+        p := self.resPools;
+        while q := p {
+            if q.size == size {
+                if b := q.head {
+                    q.head = b.next;
+                    q.n -= 1;
+                    vb : *void = b;
+                    return vb;
+                }
+                break;
+            }
+            p = q.next;
+        }
+        // A free block holds the link of its pool.
+        nb := self.srv.ownAlloc.allocBytes(if size < @sizeOf(PoolBuf) then @sizeOf(PoolBuf) else size, 16);
+        if nb == null { return null; }
+        return nb;
+    }
+
+    // Puts the context block `b` of `size` bytes on the pool of its size,
+    // or gives it to the allocator where the pool is full.
+    putResCtx :: (self: *WorkerServer, b: *void, size: i64) {
+        p := self.resPools;
+        while q := p {
+            if q.size == size { break; }
+            p = q.next;
+        }
+        if p == null {
+            np := mem.create(self.srv.ownAlloc, ResPool);
+            if np != null {
+                np.* = .{ size = size, next = self.resPools };
+                self.resPools = np;
+                p = np;
+            }
+        }
+        if q := p {
+            if q.n < BUF_POOL_MAX {
+                pb : *PoolBuf = b as *PoolBuf;
+                pb.next = q.head;
+                q.head = pb;
+                q.n += 1;
+                return;
+            }
+        }
+        self.srv.ownAlloc.deallocBytes(b);
     }
 
     // CROSS-DIRECTION WANTS: a DATA-phase TLS
@@ -6958,14 +7028,19 @@ WorkerServer :: struct {
     // the protocol `res` of the switch `sw`. The read watch, the receive of
     // the ring and a direct descriptor stay. The bytes past the request in
     // `readBuf` are the first bytes of the protocol. The request scope of
-    // the switch ends once onOpen returns.
+    // the switch ends once onOpen returns. With no memory for the context
+    // block, the close of the connection drops the switch.
     residentOpen :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt, sw: Switch, res: *Resident) {
+        ctx := self.takeResCtx(res.ctxSize) ?? {
+            self.connClose(slot);
+            return;
+        };
         x.switched = null;
         c.state = CONN_RESIDENT;
         self.dropDeadline(slot, c);
         self.emit(EventKind.UPGRADE, slot, 0);
         x.resOps = res;
-        x.resCtx = null;
+        x.resCtx = ctx;
         x.resSrv = self;
         x.resSlot = slot;
         x.resGen = c.gen;
@@ -6980,9 +7055,8 @@ WorkerServer :: struct {
                        closeAfterFn = resCloseAfterOut, closeNowFn = resCloseNowOut, kickFn = resKick };
         self.resEnter(c);
         open := res.onOpen;
-        ctx : *void = null;
         push .{ allocator = self.srv.ownAlloc } {
-            ctx = open(sw.upgrade.state, *x.resHost);
+            open(sw.upgrade.state, *x.resHost, ctx);
         }
         // The request arena of a handler on the reactor goes back to the
         // shard for the next request.
@@ -6991,11 +7065,6 @@ WorkerServer :: struct {
             else: { endSwitchArena(sw.arena); }
         }
         self.resLeave(c, x);
-        x.resCtx = ctx;
-        if ctx == null {
-            x.resOps = null;
-            c.on(.resCloseNow);
-        }
         if !self.resAfter(slot, c, x) { return; }
         if c.has(.recvStopped) and !self.recvRestart(slot) { return; }
         if c.has(.readPaused) {
@@ -7502,7 +7571,8 @@ WorkerServer :: struct {
     }
 
     // Ends the resident state of the slot `c` that `connClose` closed: the
-    // bytes that waited go, then `onClose` of the protocol.
+    // bytes that waited go, then `onClose` of the protocol, then its
+    // context block goes back to the pool.
     resClosed :: (self: *WorkerServer, c: *Conn, x: *ConnExt) {
         ops := x.resOps;
         ctx := x.resCtx;
@@ -7524,13 +7594,12 @@ WorkerServer :: struct {
         c.off(.resCloseAfter);
         c.off(.resBackpressure);
         if o := ops {
-            if ctx != null {
-                f := o.onClose;
-                self.handOverN += 1;
-                push .{ allocator = self.srv.ownAlloc } { f(ctx, why); }
-                self.handOverN -= 1;
-                if self.handOverN == 0 and self.stopBegun { io.wakeWord(*self.loopWord); }
-            }
+            f := o.onClose;
+            self.handOverN += 1;
+            push .{ allocator = self.srv.ownAlloc } { f(ctx, why); }
+            self.putResCtx(ctx, o.ctxSize);
+            self.handOverN -= 1;
+            if self.handOverN == 0 and self.stopBegun { io.wakeWord(*self.loopWord); }
         }
     }
 

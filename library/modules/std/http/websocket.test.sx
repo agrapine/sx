@@ -1162,3 +1162,62 @@ wsStopGoesAway :: scope {
         try stopCase();
     }
 }
+
+wsWarmUpgrade :: scope {
+    closedN : atomic.Atomic(i64) = .{ value = 0 };
+
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) { _ := ctx; c.sendText(msg) catch {}; }
+    onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+        _ := c; _ := ctx;
+        if code == 1000 { closedN.fetchAdd(1, .acqRel); }
+    }
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onClose = onClose }); }
+
+    echo :: (ws: *websocket.Client) -> ! {
+        try ws.sendText("warm");
+        m := try ws.recv(3000);
+        defer m.deinit();
+        try test.expectEqual(m.text, "warm");
+    }
+
+    // Closes `ws` and waits until the server closed `n` connections with
+    // 1000 in all.
+    closeWait :: (ws: *websocket.Client, n: i64) -> ! {
+        ws.close(1000) catch {};
+        waited := 0;
+        while closedN.load(.acquire) < n and waited < 1500 { c.usleep(2000); waited += 1; }
+        try test.expectEqual(closedN.load(.acquire), n);
+    }
+
+    @test("an upgrade on a worker that served upgrades before takes no memory from the server's allocator") {
+        closedN.store(0, .release);
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        tracker := mem.TrackingAllocator.init(mem.kAllocator);
+        srv : http.Server = ---;
+        push .{ allocator = *tracker } { srv = try http.Server.init(.{ port = 0 }, *router); }
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            push .{ allocator = *tracker } { srv.close(); }
+        }
+        url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
+        defer mem.free(context.allocator, url);
+        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        // Two connections at once: the measured one finds a slot that a
+        // connection used and that finished its close.
+        a := try websocket.connect(url, "", opts);
+        b := try websocket.connect(url, "", opts);
+        try echo(*a);
+        try echo(*b);
+        try closeWait(*a, 1);
+        try closeWait(*b, 2);
+        before := tracker.allocCount.load(.acquire);
+        w := try websocket.connect(url, "", opts);
+        try echo(*w);
+        try closeWait(*w, 3);
+        try test.expectEqual(tracker.allocCount.load(.acquire) - before, 0);
+    }
+}

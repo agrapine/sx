@@ -380,11 +380,12 @@ hWs :: (rc: *http.RouteCtx) {
     worker reads the socket into the receive buffers of the slot, and the
     protocol (`http.Resident`) consumes the bytes in place. Its bytes go
     out through the write buffer of the slot, with one send for each read.
-    Its timers are on the deadline wheel of the worker. A task on another
-    thread sends through `ResidentHost.kick`, which runs `onKick` on the
-    worker, also while another call of the connection waits. A resident
-    connection that waits for bytes holds no read buffer and no write
-    buffer.
+    Its timers are on the deadline wheel of the worker. The context of the
+    protocol is a block of `Resident.ctxSize` bytes from a pool of the
+    worker. A task on another thread sends through `ResidentHost.kick`,
+    which runs `onKick` on the worker, also while another call of the
+    connection waits. A resident connection that waits for bytes holds no
+    read buffer and no write buffer.
   - Else the server calls `Upgrade.take` with the socket, its TLS session
     and the bytes read past the request, on the task of the connection, or
     on a new fiber of the worker for an `Upgrade` with no `resident`. The
