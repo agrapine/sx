@@ -6892,6 +6892,9 @@ private TaskConn :: struct {
     trailerLines: i64 = 0;
     date: [time.IMF_DATE_LEN]u8 = ---;
     dateSecs: i64 = 0;
+    // The deadline of the request (`req.setDeadline`) while a streaming
+    // handler writes: it bounds the writes with `timeoutRequestMs`.
+    writeUntil: ?i64 = null;
 
     // Reads bytes of the connection into `dst` before `deadlineNs`.
     readSome :: (self: *TaskConn, dst: [*]u8, cap: i64, deadlineNs: ?i64) -> (i64, !TaskErr) {
@@ -6932,7 +6935,7 @@ private TaskConn :: struct {
         b := body;
         while h.len + b.len > 0 {
             parts : [1][]u8 = .[ b ];
-            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.untilNs(deadlineAfter(srv.cfg.timeoutRequestMs))) catch { raise .Closed; };
+            n := io.operateTimeout(.netWrite(.{ handle = self.fd, header = h, data = parts[0 .. 1] }), io.untilNs(self.writeEnd())) catch { raise .Closed; };
             if n <= 0 { raise .Closed; }
             taskCount(*srv.shard.stBytesOut, n);
             if n < h.len {
@@ -6956,7 +6959,7 @@ private TaskConn :: struct {
             }
             if step == TlsStep.Done or step == TlsStep.WantRead or step == TlsStep.WantWrite {
                 want : FdWant = if step == TlsStep.WantRead then .read else .write;
-                ready := socket.awaitReady(self.fd, want, deadlineAfter(srv.cfg.timeoutRequestMs)) catch { raise .Closed; };
+                ready := socket.awaitReady(self.fd, want, self.writeEnd()) catch { raise .Closed; };
                 if !ready { raise .Closed; }
                 continue;
             }
@@ -7072,7 +7075,10 @@ private TaskConn :: struct {
         if d := ts.sink.deadlineNs {
             if time.monoNs() >= d { raise .Deadline; }
         }
+        self.writeUntil = ts.sink.deadlineNs;
+        defer { self.writeUntil = null; }
         lead := "";
+        failed := false;
         if !resp.headSent {
             if hasHeader(resp.extraHeaders, "content-length") or hasHeader(resp.extraHeaders, "transfer-encoding") {
                 ts.refused = true;
@@ -7098,28 +7104,37 @@ private TaskConn :: struct {
             resp.smallLen = 0;
             _ = self.srv.taskStreams.fetchAdd(1, .seqCst);
             io.wakeWord(*self.srv.shard.loopWord);
-            self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch {
-                ts.fault = true;
-                raise .Closed;
-            };
+            self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch { failed = true; };
         }
         n := lead.len + bytes.len;
-        if ts.noBody or n == 0 { return; }
-        failed := false;
-        if ts.raw {
-            self.writeAll(lead, bytes) catch { failed = true; };
-        } else {
-            hb : [20]u8 = ---;
-            k := hexLenInto(n, *hb[0]);
-            hb[k] = '\r';
-            hb[k + 1] = '\n';
-            self.writeAll(hb[0 .. k + 2], lead) catch { failed = true; };
-            if !failed { self.writeAll(bytes, "\r\n") catch { failed = true; }; }
+        if !failed and !ts.noBody and n > 0 {
+            if ts.raw {
+                self.writeAll(lead, bytes) catch { failed = true; };
+            } else {
+                hb : [20]u8 = ---;
+                k := hexLenInto(n, *hb[0]);
+                hb[k] = '\r';
+                hb[k + 1] = '\n';
+                self.writeAll(hb[0 .. k + 2], lead) catch { failed = true; };
+                if !failed { self.writeAll(bytes, "\r\n") catch { failed = true; }; }
+            }
         }
         if failed {
             ts.fault = true;
+            if d := ts.sink.deadlineNs {
+                if time.monoNs() >= d { raise .Deadline; }
+            }
             raise .Closed;
         }
+    }
+
+    // The end of a write of the connection: `timeoutRequestMs` from now, and
+    // at most `writeUntil`.
+    writeEnd :: (self: *TaskConn) -> ?i64 {
+        at := deadlineAfter(self.srv.cfg.timeoutRequestMs);
+        d := self.writeUntil ?? { return at; };
+        t := at ?? { return d; };
+        return if d < t then d else t;
     }
 
     // The handler of `ts` returned: the last chunk goes out, with the
