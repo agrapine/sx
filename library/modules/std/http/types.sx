@@ -440,8 +440,11 @@ Link :: struct {
 }
 
 // Set by a handler that switches protocols. Once the 101 head is written the
-// server stops serving the connection and calls `take` on its loop thread,
-// with the server's allocator as `context.allocator`; the connection is take's
+// server stops serving the connection and calls `take` on a task of its own
+// (a fiber of the worker loop, or the task of the connection), with the
+// server's allocator as `context.allocator`. A stop of the server cancels
+// that task. A worker that can make no fiber for it gives the switch to
+// `drop` after it closed the connection. The connection is take's
 // from then on. A switch the server gives up before then (the connection
 // ended first, or the request left an unread body) reaches `drop` instead, on
 // the thread that gives it up and under the same allocator: every Upgrade ends
@@ -452,6 +455,132 @@ Upgrade :: struct {
     take: (state: *void, link: Link) -> void;
     drop: (state: *void) -> void;
     state: *void = null;
+    // Set: a worker of a server on a `.pinned` `io.Evented` keeps the
+    // connection on its loop after the 101 and runs these calls instead of
+    // `take`. A worker with no memory for the context of the connection
+    // gives the switch to `drop`. A server with a task for each connection
+    // calls `take`.
+    resident: ?*Resident = null;
+}
+
+// Why a resident connection ended (`Resident.onClose`).
+ResidentClose :: enum {
+    closed;        // the protocol closed it (`closeNow`, or `closeAfter` once its bytes went out)
+    eof;           // the peer ended the stream, or a read failed
+    writeFault;    // a write failed
+    writeTimeout;  // a write made no progress for the time of `setWriteMs`
+    stop;          // the server stopped
+}
+
+// The calls of a protocol that a worker keeps on its loop (`Resident`).
+// Each call except `kick` comes from a call of the `Resident`, on the
+// worker of the connection. After `onClose` began, no call reaches the
+// connection.
+ResidentHost :: struct {
+    ctx: *void = null;
+    ops: *ResidentHostOps = null;
+
+    // The free outbound room, at least `n` bytes: the next bytes the
+    // connection sends go there, and `commitOut` sends them. Null where
+    // the connection closes or the allocator has no memory.
+    reserveOut :: (self: *ResidentHost, n: i64) -> ?[]u8 {
+        f := self.ops.reserveOut;
+        return f(self.ctx, n);
+    }
+
+    // Sends the first `n` bytes of the room of the last `reserveOut`. The
+    // bytes go out once the current call of the `Resident` returns.
+    commitOut :: (self: *ResidentHost, n: i64) {
+        f := self.ops.commitOut;
+        f(self.ctx, n);
+    }
+
+    // The bytes committed that the socket did not take yet.
+    pendingOut :: (self: *ResidentHost) -> i64 {
+        f := self.ops.pendingOut;
+        return f(self.ctx);
+    }
+
+    // `onTimeout` comes after `ms` with no inbound byte. Each read starts
+    // the interval again. Null: no idle timer.
+    setIdleMs :: (self: *ResidentHost, ms: ?i64) {
+        f := self.ops.setIdleMs;
+        f(self.ctx, ms);
+    }
+
+    // A write that makes no progress for `ms` ends the connection with
+    // `.writeTimeout`. Null: no write timer.
+    setWriteMs :: (self: *ResidentHost, ms: ?i64) {
+        f := self.ops.setWriteMs;
+        f(self.ctx, ms);
+    }
+
+    // The connection closes once its committed bytes went out. It reads
+    // no more bytes.
+    closeAfter :: (self: *ResidentHost) {
+        f := self.ops.closeAfter;
+        f(self.ctx);
+    }
+
+    // The connection closes once the current call returns, with the bytes
+    // that the socket did not take.
+    closeNow :: (self: *ResidentHost) {
+        f := self.ops.closeNow;
+        f(self.ctx);
+    }
+
+    // From any thread: `onKick` runs on the worker of the connection soon.
+    // Each kick before that `onKick` gives one call.
+    kick :: (self: *ResidentHost) {
+        f := self.ops.kick;
+        f(self.ctx);
+    }
+}
+
+// The functions of the server behind each `ResidentHost`, which take its
+// `ctx`.
+ResidentHostOps :: struct {
+    reserveOut: (ctx: *void, n: i64) -> ?[]u8;
+    commitOut: (ctx: *void, n: i64) -> void;
+    pendingOut: (ctx: *void) -> i64;
+    setIdleMs: (ctx: *void, ms: ?i64) -> void;
+    setWriteMs: (ctx: *void, ms: ?i64) -> void;
+    closeAfter: (ctx: *void) -> void;
+    closeNow: (ctx: *void) -> void;
+    kick: (ctx: *void) -> void;
+}
+
+// A protocol that the worker of a server keeps on its loop after a 101
+// (`Upgrade.resident`), with no task for the connection. Each call runs on
+// the worker of the connection, under the server's allocator. Only onKick
+// runs while another call of the connection waits: the other calls run
+// one at a time. A call that waits holds the reads of the connection until
+// it returns, and a stop of the server cancels that wait.
+Resident :: struct {
+    // The bytes of the context of a connection. The worker gives onOpen a
+    // block of this size, aligned to 16 bytes, and takes it back after
+    // onClose returns.
+    ctxSize: i64;
+    // The connection switched: `state` is the state of the Upgrade, valid
+    // until onOpen returns. `ctx` is the block of the context, which each
+    // call of the connection gets: onOpen writes it before it can wait. A
+    // connection that onOpen refuses closes through `closeNow`. Each onOpen
+    // ends in one onClose.
+    onOpen: (state: *void, host: *ResidentHost, ctx: *void) -> void;
+    // `data`: the bytes read and not consumed yet. Returns how many of the
+    // first bytes it consumed: the rest comes again, with the next bytes
+    // after it. The call can change `data`, which is valid until it returns.
+    onBytes: (ctx: *void, data: []u8) -> i64;
+    // A `ResidentHost.kick` came. It can run while another call of the
+    // connection waits.
+    onKick: (ctx: *void) -> void;
+    // The interval of `setIdleMs` passed with no inbound byte.
+    onTimeout: (ctx: *void) -> void;
+    // The server stops: the connection has the time of
+    // `Config.shutdownTimeoutMs` to end.
+    onStop: (ctx: *void) -> void;
+    // The connection ended, and the server holds nothing of it.
+    onClose: (ctx: *void, why: ResidentClose) -> void;
 }
 
 // Case-insensitive header lookup in `headers` or `headersRaw`: the value,
