@@ -995,6 +995,15 @@ main :: () -> i32 {
   (`write`, or the producer of `stream`) goes out whole: the server gathers
   its body before it sends the head. A producer that gives a fault turns the
   response into a 500.
+- On a worker of a `.pinned` core the loop of the worker watches the socket,
+  and the handler runs inline on its reactor fiber. A handler that parks
+  goes on as a fiber of the worker with the arena of its request, and the
+  socket serves its other connections in that time. Off a `.pinned` core
+  each handler runs as a task.
+- A body that the request arena holds goes to the stream as a copy. Other
+  memory goes as it is: a handler that lends it sets `Response.hold`, whose
+  `done` runs once the stream is freed (after the peer acknowledged the
+  body, or when the stream or its connection ends first).
 - Each TCP response carries `alt-svc: h3=":<port>"; ma=86400`, unless the
   handler gave an `alt-svc` field of its own.
 - The QUIC context is TLS 1.3 only, with ALPN `h3`, and shares no session
@@ -1005,9 +1014,13 @@ main :: () -> i32 {
   `UDP_GRO`, and sends the packets of each connection in batches with
   `sendmmsg` and `UDP_SEGMENT`. Where the kernel refuses `UDP_SEGMENT`, the
   socket sends each packet alone from then on. Elsewhere it uses `recvfrom`
-  and `sendto`.
+  and `sendto`. Packets that a full socket refuses (`EAGAIN`, `ENOBUFS`)
+  wait until the socket can take bytes.
+- The QUIC engine and its glue take their memory from the allocator of
+  the acceptor (`context.allocator` of `fromPem`).
 - End-to-end tests: `library/modules/std/http/h3.test.sx` (GET, HEAD, a 404,
-  a streamed body, a body of 300 KB, and the `alt-svc` field of a TCP
+  a streamed body, a body of 300 KB, a request that a parked handler does
+  not hold up, the end of a response hold, and the `alt-svc` field of a TCP
   response).
 
 ### Reverse proxy (alternative)
