@@ -991,8 +991,10 @@ main :: () -> i32 {
   its fields in `headers` (names in lower case), and its whole body in
   `body`. The response gives its status, `contentType`, `content-length`,
   the fields of `h2Headers` and `extraHeaders`, and its body. A `HEAD`
-  request, a 204 and a 304 get no body. A streamed response is not sent in
-  parts over HTTP/3: its body is the bytes the handler wrote.
+  request, a 204 and a 304 get no body. A response that the handler streams
+  (`write`, or the producer of `stream`) goes out whole: the server gathers
+  its body before it sends the head. A producer that gives a fault turns the
+  response into a 500.
 - Each TCP response carries `alt-svc: h3=":<port>"; ma=86400`, unless the
   handler gave an `alt-svc` field of its own.
 - The QUIC context is TLS 1.3 only, with ALPN `h3`, and shares no session
@@ -1005,7 +1007,8 @@ main :: () -> i32 {
   socket sends each packet alone from then on. Elsewhere it uses `recvfrom`
   and `sendto`.
 - End-to-end tests: `library/modules/std/http/h3.test.sx` (GET, HEAD, a 404,
-  a body of 300 KB, and the `alt-svc` field of a TCP response).
+  a streamed body, a body of 300 KB, and the `alt-svc` field of a TCP
+  response).
 
 ### Reverse proxy (alternative)
 
