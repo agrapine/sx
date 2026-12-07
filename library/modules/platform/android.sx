@@ -14,8 +14,10 @@
 //   2. Java `SxApp.surfaceCreated(holder)` → `sxAndroidAttachWindow` hands
 //      the holder's ANativeWindow to the render thread, and
 //      `sxAndroidStartRenderThread` `pthread_create`s the thread on first
-//      delivery. `surfaceDestroyed` → `sxAndroidDetachWindow` takes the
-//      window back once the render thread has let go of it.
+//      delivery. `surfaceRedrawNeeded` → `sxAndroidRedrawWindow` waits for
+//      a frame in the window before Android shows it. `surfaceDestroyed` →
+//      `sxAndroidDetachWindow` takes the window back once the render thread
+//      has let go of it.
 //   3. Render thread: brings up EGL and makes its surface on the window,
 //      then calls `sx_app_main()` — the user's entry-point, which sets up
 //      the AndroidPlatform / GPU / pipeline globals and ends in
@@ -24,7 +26,8 @@
 //      follows the window the UI thread handed in, and while the app has no
 //      window the loop waits for the next, drawing nothing. Each frame
 //      drains the touch events queue, invokes `frameFn`, which swaps, and
-//      sleeps out the rest of its budget.
+//      waits out the rest of its budget, which a change of the window, a
+//      redraw or a stop cuts short.
 //   5. Java `onTouchEvent` → `sxAndroidPushMotionEvent`: push each pointer
 //      the MotionEvent names, with its id, onto a mutex-guarded queue.
 //      `pollEvents` drains the queue into the platform's standard event
@@ -201,6 +204,9 @@ SurfaceView :: @JniClass("android/view/SurfaceView", extends = JView) @extern() 
     getHolder  :: (self: *Self) -> *SurfaceHolder;
 }
 SurfaceHolderCallback :: @JniClass("android/view/SurfaceHolder$Callback") @extern() { }
+// A Callback with `surfaceRedrawNeeded`, which Android calls before it shows
+// the window, and returns from before it shows it.
+SurfaceHolderCallback2 :: @JniClass("android/view/SurfaceHolder$Callback2") @extern() { }
 
 MotionEvent :: @JniClass("android/view/MotionEvent") @extern() {
     getActionMasked :: (self: *Self) -> i32;
@@ -450,8 +456,52 @@ inline if @host.os == .android {
     sxAndroidEventfdWrite :: (fd: i32, value: u64) -> i32 @extern();
 }
 
-// EGL. Constants from <EGL/egl.h>. The context is ES3 with a 24-bit RGB
-// framebuffer + 24-bit depth.
+// `surfaceCond` times its waits on the monotonic clock, which a change of the
+// wall clock does not move. macOS, where a host test runs, gives a condition
+// variable no clock, and its waits take a relative time.
+ANDROID_CLOCK_MONOTONIC :i32: 1;
+inline if @host.os == .macos or @host.os == .ios {
+    sxAndroidCondWaitRelative :: (cond: *c.CondBuf, mutex: *c.MutexBuf, rel: *c.Timespec) -> i32 @extern(c.libc, "pthread_cond_timedwait_relative_np");
+
+    sxAndroidMonotonicCond :: (cond: *c.CondBuf) {
+        c.pthread_cond_init(cond, null);
+    }
+
+    // Waits on `cond` for at most `left` nanoseconds.
+    sxAndroidCondWait :: (cond: *c.CondBuf, mutex: *c.MutexBuf, left: i64) {
+        rel : c.Timespec = .{};
+        rel.sec = left / 1_000_000_000;
+        rel.nsec = left % 1_000_000_000;
+        sxAndroidCondWaitRelative(cond, mutex, *rel);
+    }
+} else {
+    // A pthread_condattr_t: bionic's is a long, glibc's an int.
+    sxAndroidCondattrInit     :: (attr: *u64) -> i32 @extern(c.libc, "pthread_condattr_init");
+    sxAndroidCondattrSetclock :: (attr: *u64, clock: i32) -> i32 @extern(c.libc, "pthread_condattr_setclock");
+    sxAndroidCondattrDestroy  :: (attr: *u64) -> i32 @extern(c.libc, "pthread_condattr_destroy");
+    sxAndroidCondTimedwait    :: (cond: *c.CondBuf, mutex: *c.MutexBuf, at: *c.Timespec) -> i32 @extern(c.libc, "pthread_cond_timedwait");
+
+    sxAndroidMonotonicCond :: (cond: *c.CondBuf) {
+        attr : u64 = 0;
+        sxAndroidCondattrInit(*attr);
+        sxAndroidCondattrSetclock(*attr, ANDROID_CLOCK_MONOTONIC);
+        c.pthread_cond_init(cond, *attr);
+        sxAndroidCondattrDestroy(*attr);
+    }
+
+    // Waits on `cond` for at most `left` nanoseconds.
+    sxAndroidCondWait :: (cond: *c.CondBuf, mutex: *c.MutexBuf, left: i64) {
+        at : c.Timespec = .{};
+        c.clock_gettime(ANDROID_CLOCK_MONOTONIC, *at);
+        ns := at.nsec + left % 1_000_000_000;
+        at.sec += left / 1_000_000_000 + ns / 1_000_000_000;
+        at.nsec = ns % 1_000_000_000;
+        sxAndroidCondTimedwait(cond, mutex, *at);
+    }
+}
+
+// EGL. Constants from <EGL/egl.h>. The context is ES3, and its window
+// surfaces RGBX_8888 with a 24-bit depth buffer where EGL offers it.
 EGL_DEFAULT_DISPLAY    :: 0;
 EGL_NO_DISPLAY         :*void: null;
 EGL_NO_CONTEXT         :*void: null;
@@ -469,6 +519,10 @@ EGL_SURFACE_TYPE       :i32: 0x3033;
 EGL_OPENGL_ES3_BIT     :i32: 0x00000040;
 EGL_WINDOW_BIT         :i32: 0x0004;
 EGL_NATIVE_VISUAL_ID   :i32: 0x302E;
+EGL_WIDTH              :i32: 0x3057;
+EGL_HEIGHT             :i32: 0x3056;
+EGL_BAD_NATIVE_WINDOW  :i32: 0x300B;
+EGL_BAD_SURFACE        :i32: 0x300D;
 EGL_CONTEXT_CLIENT_VERSION :i32: 0x3098;
 
 eglGetDisplay          :: (id: u64) -> *void @extern();
@@ -479,6 +533,8 @@ eglCreateContext       :: (d: *void, cfg: *void, share: *void, attrs: *i32) -> *
 eglCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> ?*void @extern();
 eglMakeCurrent         :: (d: *void, draw: *void, read: *void, ctx: *void) -> u32 @extern();
 eglSwapBuffers         :: (d: *void, surface: *void) -> u32 @extern();
+eglQuerySurface        :: (d: *void, surface: *void, attr: i32, value: *i32) -> u32 @extern();
+eglGetError            :: () -> i32 @extern();
 eglSwapInterval        :: (d: *void, interval: i32) -> u32 @extern();
 eglDestroyContext      :: (d: *void, ctx: *void) -> u32 @extern();
 eglDestroySurface      :: (d: *void, surface: *void) -> u32 @extern();
@@ -588,19 +644,31 @@ AndroidPlatform :: struct {
 
     // The window handoff, under `surfaceMutex`: the window the UI thread
     // handed in, null while the app has no surface, and the window the
-    // render thread holds, whose EGL surface `eglSurface` is. The render
-    // thread waits on `surfaceCond` for a window to draw into, and
-    // `sxAndroidDetachWindow` for the render thread to let go of one. Zeroed
-    // bionic pthread_mutex_t and pthread_cond_t are their initializers.
+    // render thread draws into, which it holds once EGL made a surface on it
+    // and the context current on that surface. The render thread waits on
+    // `surfaceCond` for a window to draw into, and `sxAndroidDetachWindow`
+    // for the render thread to let go of one. A zeroed bionic
+    // pthread_mutex_t is PTHREAD_MUTEX_INITIALIZER, and
+    // `sxAndroidStartRenderThread` makes `surfaceCond` time its waits on the
+    // monotonic clock before the render thread waits on it.
     surfaceMutex: c.MutexBuf = .{};
     surfaceCond:  c.CondBuf = .{};
     appWindow:    ?*void = null;
     drawnWindow:  ?*void = null;
 
+    // The redraw handshake, under `surfaceMutex`: the count of the redraws
+    // the UI thread asked for, and the count a frame that began after them
+    // swapped, which the render thread alone writes and so reads without the
+    // lock. `frameRedraws` is the render thread's own: the count asked for
+    // when its frame began.
+    redrawsAsked: u64 = 0;
+    redrawsDrawn: u64 = 0;
+    frameRedraws: u64 = 0;
+
     // EGL state, which the render thread brings up as it starts. One context
     // draws into each window's surface in turn, so the GL objects it holds
-    // outlive the surfaces. `eglSurface` is null while the render thread
-    // holds no window, or EGL made no surface on the one it holds.
+    // outlive the surfaces. `eglSurface` is the surface on `drawnWindow`,
+    // and null while that is.
     eglDisplay: *void = null;
     eglContext: *void = null;
     eglConfig:  *void = null;
@@ -608,8 +676,10 @@ AndroidPlatform :: struct {
 
     // The viewport, under `uiMutex`, which `viewport` reads whole: the
     // window's size in pixels and the scale derived from it (pixelW /
-    // logicalW when logicalW > 0, else 1.0). The UI thread changes it as the
-    // surface changes, and the render thread as it takes a window.
+    // logicalW when logicalW > 0, else 1.0). The UI thread changes it as it
+    // attaches a window and as the surface changes. A frame takes the size
+    // of the EGL surface it draws into, whose buffers follow a change of the
+    // surface a frame or more later.
     pixelW:   i32 = 0;
     pixelH:   i32 = 0;
     dpiScale: f32 = 1.0;
@@ -617,7 +687,7 @@ AndroidPlatform :: struct {
     // Render thread lifecycle. `userMainFn` is the consumer's `main`
     // entry, invoked once EGL is current on the first window.
     // `shouldStop`, under `surfaceMutex`, ends the frame loop; `stop()`
-    // sets it.
+    // sets it, and `shutdown()` as EGL goes down.
     renderThread:         usize = 0;
     renderThreadStarted: bool = false;
     userMainFn:          () -> void = ---;
@@ -653,11 +723,13 @@ AndroidPlatform :: struct {
     wakeFd: ?i32 = null;
 
     // The UI thread's own: the handles of the attached view, the traits its
-    // editor is configured with, and the field its autofill was last told
-    // it entered.
+    // editor is configured with, the field its autofill was last told it
+    // entered, and whether the Activity is paused, from its `onPause` to its
+    // `onResume`.
     textInput: ?AndroidTextInput = null;
     editorTraits:    TextInputTraits = .{};
     autofillEntered: ?AndroidAutofillField = null;
+    paused:          bool = false;
 
     // What crosses between the UI thread and the render thread, under
     // `uiMutex`: the edits and keys of the IME, autofill and the keyboard,
@@ -681,10 +753,12 @@ AndroidPlatform :: struct {
     touchExploring:  bool = false;
     // The text the share sheet is to offer and the interval the background
     // fetch is to run at, for the UI thread; and the links the Activity was
-    // opened with, for the next batch. The text is `imeQueue.gpa`'s.
+    // opened with and its moves to the background and back, for the next
+    // batch. The text is `imeQueue.gpa`'s.
     shareWanted:     ?string = null;
     fetchWanted:     ?f64 = null;
     links:           List(string) = .{};
+    lifecycle:       List(PlatformEvent) = .{};
 
     // Notifications the render thread raised for the UI thread to show or
     // schedule, the ids of ones it is to take away, whether it is to register
@@ -741,19 +815,27 @@ AndroidViewport :: struct {
 // ── User-facing helpers for the consumer's `main = true` Activity ────────
 //
 // The consumer (chess, etc.) writes their own `SxApp :: @JniClass("...")`
-// declaration with `implements = .[SurfaceHolderCallback]` and the
+// declaration with `implements = .[SurfaceHolderCallback2]` and the
 // standard lifecycle methods. This file provides the primitives
 // those methods call:
 //
 //   - `sxAndroidForwardAssets(env, activity)` from onCreate.
 //   - `sxAndroidAttachWindow(plat, env, holder)` from surfaceCreated.
-//   - `sxAndroidDetachWindow(plat)` from surfaceDestroyed.
+//   - `sxAndroidRedrawWindow(plat)` from surfaceRedrawNeeded.
+//   - `sxAndroidDetachWindow(plat, env, holder)` from surfaceDestroyed.
 //   - `sxAndroidSetViewport(plat, w, h)` from surfaceChanged.
 //   - `sxAndroidDensity(env, activity)` from surfaceChanged, for the dp of
 //     the display the Activity shows on.
 //   - `sxAndroidStartRenderThread(plat, mainFn)` from surfaceCreated,
 //     once the window is attached.
+//   - `sxAndroidPause(plat)` from onPause, and `sxAndroidResume(plat)` from
+//     onResume.
 //   - `sxAndroidPushMotionEvent(plat, event)` from onTouchEvent.
+
+// How long `sxAndroidRedrawWindow` waits for a frame, and how long the render
+// thread waits before it tries again to make an EGL surface on a window.
+ANDROID_REDRAW_WAIT_NS   :: 1_000_000_000;
+ANDROID_SURFACE_RETRY_NS :: 100_000_000;
 
 // Installs the Activity's AAssetManager, which `assets.read` reads the APK
 // through. Call this from your Activity's `onCreate`, before any asset read.
@@ -763,31 +845,121 @@ sxAndroidForwardAssets :: (env: *void, activity: *JContext) {
     }
 }
 
-// Hands the holder's ANativeWindow to the render thread, which draws into it
-// from its next frame. Call this from your Activity's `surfaceCreated`.
-sxAndroidAttachWindow :: (plat: *AndroidPlatform, env: *void, holder: *SurfaceHolder) {
+// The ANativeWindow of the holder's surface, which the caller releases; null
+// for a surface that holds no window.
+sxAndroidHolderWindow :: (env: *void, holder: *SurfaceHolder) -> ?*void {
     window : ?*void = null;
     push .{ jni = env } { window = ANativeWindow_fromSurface(env, holder.getSurface()); }
+    window
+}
+
+// Hands the holder's ANativeWindow to the render thread, which draws into it
+// from its next frame, and sets the viewport to the window's size until
+// `surfaceChanged` gives it. A window attached in place of another that had
+// no `surfaceDestroyed` yet lets the other go: this returns once the render
+// thread has let go of it too. Call this from your Activity's
+// `surfaceCreated`.
+sxAndroidAttachWindow :: (plat: *AndroidPlatform, env: *void, holder: *SurfaceHolder) {
+    window := sxAndroidHolderWindow(env, holder) ?? return;
+    sxAndroidSetViewport(plat, ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    plat.appWindow = window;
+    last := plat.appWindow;
+    if last != window {
+        plat.appWindow = window;
+        c.pthread_cond_broadcast(*plat.surfaceCond);
+        if l := last { sxAndroidAwaitLetGo(plat, l); }
+    }
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
+    if last == window {
+        ANativeWindow_release(window);
+    } else if l := last {
+        ANativeWindow_release(l);
+    }
+}
+
+// Takes the holder's window back from the render thread, which draws nothing
+// until the next window comes. Call this from your Activity's
+// `surfaceDestroyed`: it returns once the render thread has finished its
+// frame and let go of the window, which Android may then take back. A window
+// that is not the attached one is let go already.
+sxAndroidDetachWindow :: (plat: *AndroidPlatform, env: *void, holder: *SurfaceHolder) {
+    window := sxAndroidHolderWindow(env, holder) ?? return;
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    attached := plat.appWindow == window;
+    if attached {
+        plat.appWindow = null;
+        c.pthread_cond_broadcast(*plat.surfaceCond);
+        sxAndroidAwaitLetGo(plat, window);
+    }
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
+    if attached { ANativeWindow_release(window); }
+    ANativeWindow_release(window);
+}
+
+// Under `surfaceMutex`: waits until the render thread draws into `window` no
+// more.
+sxAndroidAwaitLetGo :: (plat: *AndroidPlatform, window: *void) {
+    while plat.drawnWindow == window {
+        c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
+    }
+}
+
+// Asks the render thread for a frame, and waits until a frame that began
+// after the ask swapped, for at most `ANDROID_REDRAW_WAIT_NS`. It returns at
+// once when no frame can draw: before the render thread starts, once the
+// platform stops, and while the app has no window. Call this from your
+// Activity's `surfaceRedrawNeeded`: Android shows the window once it
+// returns, and a window shown before its surface holds a frame shows the
+// SurfaceView's black background.
+sxAndroidRedrawWindow :: (plat: *AndroidPlatform) {
+    if !plat.renderThreadStarted { return; }
+    deadline := time.monoNs() + ANDROID_REDRAW_WAIT_NS;
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    plat.redrawsAsked += 1;
+    asked := plat.redrawsAsked;
     c.pthread_cond_broadcast(*plat.surfaceCond);
+    while plat.redrawsDrawn < asked and !plat.shouldStop and plat.appWindow != null {
+        if !sxAndroidSurfaceWait(plat, deadline) { break; }
+    }
     c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
-// Takes the window back from the render thread, which draws nothing until
-// the next window comes. Call this from your Activity's `surfaceDestroyed`:
-// it returns once the render thread has finished its frame and let go of the
-// window, which Android may then take back.
-sxAndroidDetachWindow :: (plat: *AndroidPlatform) {
-    c.pthread_mutex_lock(*plat.surfaceMutex);
-    window := plat.appWindow;
-    plat.appWindow = null;
-    c.pthread_cond_broadcast(*plat.surfaceCond);
-    while window != null and plat.drawnWindow == window {
-        c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
-    }
-    c.pthread_mutex_unlock(*plat.surfaceMutex);
-    if w := window { ANativeWindow_release(w); }
+// Under `surfaceMutex`: waits on `surfaceCond` for a broadcast, or until
+// `deadline` on the clock of `time.monoNs`. False once the deadline passed.
+sxAndroidSurfaceWait :: (plat: *AndroidPlatform, deadline: i64) -> bool {
+    left := deadline - time.monoNs();
+    if left <= 0 { return false; }
+    sxAndroidCondWait(*plat.surfaceCond, *plat.surfaceMutex, left);
+    true
+}
+
+// The Activity paused, and `.background` goes out in the next batch. Call
+// this from your Activity's `onPause`.
+sxAndroidPause :: (plat: *AndroidPlatform) {
+    if plat.paused { return; }
+    plat.paused = true;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.lifecycle.append(.background);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// The Activity resumed. Back from a pause `.foreground` goes out in the next
+// batch; the resume of a launch sends nothing. Call this from your
+// Activity's `onResume`.
+sxAndroidResume :: (plat: *AndroidPlatform) {
+    if !plat.paused { return; }
+    plat.paused = false;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.lifecycle.append(.foreground);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// Render thread: the Activity's moves go out in the batch.
+sxAndroidDrainLifecycle :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    for move in plat.lifecycle.items { plat.events.append(move); }
+    plat.lifecycle.len = 0;
+    c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
 // The window's new size in pixels, and the scale derived from it, which a
@@ -837,6 +1009,7 @@ sxAndroidRefreshRate :: (env: *void, activity: *ActivityClass) -> f32 {
 sxAndroidStartRenderThread :: (plat: *AndroidPlatform, entryFn: () -> void) {
     if plat.renderThreadStarted { return; }
     plat.userMainFn = entryFn;
+    sxAndroidMonotonicCond(*plat.surfaceCond);
     c.pthread_create(*plat.renderThread, null, sxAndroidRenderThreadEntry, plat);
     plat.renderThreadStarted = true;
 }
@@ -866,28 +1039,57 @@ sxAndroidEglInit :: (plat: *AndroidPlatform) -> bool {
     minor : i32 = 0;
     if eglInitialize(plat.eglDisplay, *major, *minor) == EGL_FALSE { return false; }
 
-    cfgAttrs : [13]i32 = .{
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
-        EGL_RED_SIZE,        8,
-        EGL_GREEN_SIZE,      8,
-        EGL_BLUE_SIZE,       8,
-        EGL_DEPTH_SIZE,      24,
-        EGL_NONE,
-    };
-    numCfg : i32 = 0;
-    if eglChooseConfig(plat.eglDisplay, *cfgAttrs[0], *plat.eglConfig, 1, *numCfg) == EGL_FALSE { return false; }
-    if numCfg < 1 { return false; }
-
+    plat.eglConfig = sxAndroidEglConfig(plat.eglDisplay) ?? return false;
     ctxAttrs : [3]i32 = .{ EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     plat.eglContext = eglCreateContext(plat.eglDisplay, plat.eglConfig, EGL_NO_CONTEXT, *ctxAttrs[0]);
     plat.eglContext != EGL_NO_CONTEXT
 }
 
+// The ES3 window config with 8-bit red, green and blue, no alpha and a
+// 24-bit depth buffer: RGBX_8888, whose channels the frame's RGBA8 copies
+// match.
+// EGL sorts the configs by the bits of the color sizes asked for, larger
+// first, so a 10-bit RGB config with a 2-bit alpha comes before RGBX_8888:
+// the first config with exactly these sizes is taken, and EGL's first where
+// none has them. Null where EGL offers no config.
+sxAndroidEglConfig :: (display: *void) -> ?*void {
+    attrs : [15]i32 = .{
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+        EGL_RED_SIZE,        8,
+        EGL_GREEN_SIZE,      8,
+        EGL_BLUE_SIZE,       8,
+        EGL_ALPHA_SIZE,      0,
+        EGL_DEPTH_SIZE,      24,
+        EGL_NONE,
+    };
+    count : i32 = 0;
+    if eglChooseConfig(display, *attrs[0], null, 0, *count) == EGL_FALSE or count < 1 { return null; }
+    configs := context.allocator.alloc(*void, count);
+    defer context.allocator.free(configs);
+    if eglChooseConfig(display, *attrs[0], *configs[0], count, *count) == EGL_FALSE or count < 1 { return null; }
+    for cfg in configs[0..count] {
+        if sxAndroidEglConfigIsRgbx8888(display, cfg) { return cfg; }
+    }
+    configs[0]
+}
+
+sxAndroidEglConfigIsRgbx8888 :: (display: *void, cfg: *void) -> bool {
+    sizes : [4]i32 = .{ 8, 8, 8, 0 };
+    attrs : [4]i32 = .{ EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE };
+    for attr, i in attrs, 0.. {
+        size : i32 = 0;
+        if eglGetConfigAttrib(display, cfg, attr, *size) == EGL_FALSE or size != sizes[i] { return false; }
+    }
+    true
+}
+
 // Render thread, before each frame: the EGL surface follows the window the
 // UI thread handed in. The surface of a window taken back goes, which wakes
 // `sxAndroidDetachWindow`, and while the thread holds no window it can draw
-// into, it waits for the next. False once the platform stops.
+// into, it waits for the next. A window EGL makes no surface on is tried
+// again every `ANDROID_SURFACE_RETRY_NS`. The frame covers the redraws asked
+// for before it begins. False once the platform stops.
 sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
     c.pthread_mutex_lock(*plat.surfaceMutex);
     defer c.pthread_mutex_unlock(*plat.surfaceMutex);
@@ -897,9 +1099,12 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
                 sxAndroidEglReleaseWindow(plat);
                 c.pthread_cond_broadcast(*plat.surfaceCond);
             } else if window := plat.appWindow {
-                sxAndroidEglTakeWindow(plat, window);
+                if !sxAndroidEglTakeWindow(plat, window) {
+                    sxAndroidSurfaceWait(plat, time.monoNs() + ANDROID_SURFACE_RETRY_NS);
+                }
             }
-        } else if plat.eglSurface != null {
+        } else if plat.drawnWindow != null {
+            plat.frameRedraws = plat.redrawsAsked;
             return true;
         } else {
             c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
@@ -908,34 +1113,46 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
     false
 }
 
-// Makes an EGL surface on `window` and the context current on it. A window
-// EGL makes no surface on is held all the same, and no frame draws into it.
+// Render thread, after a frame: waits until `deadline`, the end of the
+// frame's budget, and wakes early as the window changes, a redraw is asked
+// for or the platform stops.
+sxAndroidAwaitNextFrame :: (plat: *AndroidPlatform, deadline: i64) {
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    while !plat.shouldStop and plat.drawnWindow == plat.appWindow and plat.redrawsAsked == plat.frameRedraws {
+        if !sxAndroidSurfaceWait(plat, deadline) { break; }
+    }
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
+}
+
+// Makes an EGL surface on `window` and the context current on it, and the
+// render thread draws into the window from then on. False, the window not
+// held, when EGL makes no surface on it or makes no context current on that.
 // The first frame into the window measures no time from a frame before it.
-sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) {
-    plat.drawnWindow = window;
-    plat.lastFrameNs = null;
+sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) -> bool {
     visualId : i32 = 0;
     eglGetConfigAttrib(plat.eglDisplay, plat.eglConfig, EGL_NATIVE_VISUAL_ID, *visualId);
     ANativeWindow_setBuffersGeometry(window, 0, 0, visualId);
     surface := eglCreateWindowSurface(plat.eglDisplay, plat.eglConfig, window, null) ?? {
         __android_log_print(6, "sxapp".ptr, "EGL cannot draw into the window\n".ptr);
-        return;
+        return false;
     };
     if eglMakeCurrent(plat.eglDisplay, surface, surface, plat.eglContext) == EGL_FALSE {
         __android_log_print(6, "sxapp".ptr, "EGL cannot draw into the window\n".ptr);
         eglDestroySurface(plat.eglDisplay, surface);
-        return;
+        return false;
     }
     // Vsync: pace eglSwapBuffers to the display refresh (the EGL default
     // is 1, but say it out loud — 0 would free-run the frame loop). The
     // interval is the current surface's.
     eglSwapInterval(plat.eglDisplay, 1);
+    plat.drawnWindow = window;
     plat.eglSurface = surface;
-    sxAndroidSetViewport(plat, ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+    plat.lastFrameNs = null;
+    true
 }
 
 // The render thread lets go of the window it holds. The context is current
-// on the window's surface, if EGL made one, and lets go of it as it goes.
+// on the window's surface, and lets go of it as it goes.
 sxAndroidEglReleaseWindow :: (plat: *AndroidPlatform) {
     if surface := plat.eglSurface {
         eglMakeCurrent(plat.eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -945,14 +1162,33 @@ sxAndroidEglReleaseWindow :: (plat: *AndroidPlatform) {
     plat.drawnWindow = null;
 }
 
-// Under `uiMutex`: recompute `dpiScale` from `pixelW / logicalW`. Falls
-// back to 1.0 when consumer didn't set logicalW (1:1 logical/physical mode).
-sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
-    if plat.logicalW > 0.0 and plat.pixelW > 0 {
-        plat.dpiScale = plat.pixelW / plat.logicalW;
-    } else {
-        plat.dpiScale = 1.0;
+// Render thread: the viewport of a frame. Its size is the EGL surface's,
+// where EGL answers it, and its scale is derived from that width as
+// `sxAndroidRecomputeScale` derives it.
+sxAndroidFrameViewport :: (plat: *AndroidPlatform) -> AndroidViewport {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    v := AndroidViewport{ pixelW = plat.pixelW, pixelH = plat.pixelH, dpiScale = plat.dpiScale };
+    logicalW := plat.logicalW;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    if surface := plat.eglSurface {
+        w : i32 = 0;
+        h : i32 = 0;
+        if eglQuerySurface(plat.eglDisplay, surface, EGL_WIDTH, *w) != EGL_FALSE and eglQuerySurface(plat.eglDisplay, surface, EGL_HEIGHT, *h) != EGL_FALSE {
+            v = AndroidViewport{ pixelW = w, pixelH = h, dpiScale = sxAndroidScale(logicalW, w) };
+        }
     }
+    v
+}
+
+// Under `uiMutex`: recompute `dpiScale` from `pixelW / logicalW`.
+sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
+    plat.dpiScale = sxAndroidScale(plat.logicalW, plat.pixelW);
+}
+
+// The scale of a window `pixelW` pixels wide: pixelW / logicalW, and 1.0
+// when the consumer set no logicalW (1:1 logical/physical mode).
+sxAndroidScale :: (logicalW: f32, pixelW: i32) -> f32 {
+    if logicalW > 0.0 and pixelW > 0 then pixelW / logicalW else 1.0
 }
 
 // ── Touch event queue ───────────────────────────────────────────────────
@@ -2047,19 +2283,19 @@ impl Platform for AndroidPlatform {
         // (notably the emulator's host-GPU pipe) swap immediately and let the
         // loop free-run at full CPU/GPU. So each frame is also budgeted to
         // the panel's refresh (`frameHz`): when the frame (swap included)
-        // already ate the budget there is nothing to sleep, otherwise we
-        // yield the remainder instead of spinning.
+        // already ate the budget there is nothing to wait for, otherwise the
+        // thread waits out the remainder instead of spinning.
         budgetNs : i64 = (1000000000.0 / self.frameHz) as i64;
         while sxAndroidFollowWindow(self) {
             t0 := time.monoNs();
             frameFn();
-            remaining := budgetNs - (time.monoNs() - t0);
-            if remaining > 0 { context.io.sleep(.duration(.{ ns = remaining })) catch { return; }; }
+            sxAndroidAwaitNextFrame(self, t0 + budgetNs);
         }
     }
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
         sxAndroidDrainTouches(self, *self.events);
+        sxAndroidDrainLifecycle(self);
         sxAndroidDrainLinks(self);
         sxAndroidDrainPushAnswers(self);
         sxAndroidApplyTyping(self, *self.events);
@@ -2076,7 +2312,7 @@ impl Platform for AndroidPlatform {
         // viewport_* is the logical canvas the renderer + layout see —
         // pixelW/h divided by dpiScale. With logicalW unset (1.0
         // scale) viewport == pixel.
-        v := self.viewport();
+        v := sxAndroidFrameViewport(self);
         inv : f32 = if v.dpiScale > 0.0 then 1.0 / v.dpiScale else 1.0;
         FrameContext{
             viewportW = v.pixelW * inv,
@@ -2089,8 +2325,27 @@ impl Platform for AndroidPlatform {
         }
     }
 
+    // A swap answers the redraws the frame covers. A surface EGL lost goes,
+    // and the next frame makes one again on the window.
     endFrame :: (self: *AndroidPlatform) {
-        if surface := self.eglSurface { eglSwapBuffers(self.eglDisplay, surface); }
+        surface := self.eglSurface ?? return;
+        if eglSwapBuffers(self.eglDisplay, surface) != EGL_FALSE {
+            if self.redrawsDrawn != self.frameRedraws {
+                c.pthread_mutex_lock(*self.surfaceMutex);
+                self.redrawsDrawn = self.frameRedraws;
+                c.pthread_cond_broadcast(*self.surfaceCond);
+                c.pthread_mutex_unlock(*self.surfaceMutex);
+            }
+            return;
+        }
+        code := eglGetError();
+        if code == EGL_BAD_SURFACE or code == EGL_BAD_NATIVE_WINDOW {
+            __android_log_print(6, "sxapp".ptr, "EGL lost the window's surface\n".ptr);
+            c.pthread_mutex_lock(*self.surfaceMutex);
+            sxAndroidEglReleaseWindow(self);
+            c.pthread_cond_broadcast(*self.surfaceCond);
+            c.pthread_mutex_unlock(*self.surfaceMutex);
+        }
     }
 
     // The bottom edge is the keyboard's overlap while it rises above the
@@ -2172,9 +2427,11 @@ impl Platform for AndroidPlatform {
         c.pthread_mutex_unlock(*self.surfaceMutex);
     }
 
-    // The render thread lets go of its window as EGL goes down.
+    // The render thread lets go of its window as EGL goes down, and the
+    // platform stops.
     shutdown :: (self: *AndroidPlatform) {
         c.pthread_mutex_lock(*self.surfaceMutex);
+        self.shouldStop = true;
         if self.eglDisplay != null {
             sxAndroidEglReleaseWindow(self);
             if self.eglContext != null { eglDestroyContext(self.eglDisplay, self.eglContext); self.eglContext = null; }
