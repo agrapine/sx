@@ -998,6 +998,79 @@ wsUpgradedRoute :: scope {
     }
 }
 
+wsClientZeroWait :: scope {
+    // `held` is written before `opened` is stored with release.
+    held : ?*websocket.Conn = null;
+    opened : i64 = 0;
+    polled : i64 = 0;
+
+    onOpen :: (c: *websocket.Conn, ctx: *void) {
+        _ := ctx;
+        held = c;
+        @atomicStore(i64, *opened, 1, .release);
+    }
+    onText :: (c: *websocket.Conn, msg: string, ctx: *void) { _ := ctx; c.sendText(msg) catch {}; }
+
+    hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onOpen = onOpen, onText = onText }); }
+
+    // The server sends "late" once the client polled, or after 5 s: a recv
+    // that waits gets it instead of a timeout.
+    late :: (arg: *void) -> *void @abi(.c) {
+        _ := arg;
+        waited := 0;
+        while (@atomicLoad(i64, *opened, .acquire) == 0 or @atomicLoad(i64, *polled, .acquire) == 0) and waited < 5000 {
+            c.usleep(1000);
+            waited += 1;
+        }
+        if @atomicLoad(i64, *opened, .acquire) == 1 {
+            h := held?!;
+            h.sendText("late") catch {};
+        }
+        return null;
+    }
+
+    @test("websocket client recv with a timeout of 0 or less returns a queued message and else times out at once") {
+        held = null;
+        @atomicStore(i64, *opened, 0, .release);
+        @atomicStore(i64, *polled, 0, .release);
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/ws", hWs);
+        srv := try serverInit(.{ port = 0 }, *router);
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        defer {
+            srv.stop();
+            t.join();
+            serverClose(*srv);
+        }
+        url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
+        defer mem.free(context.allocator, url);
+        ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        pusher := try thread.Thread.spawn(late, null);
+        defer pusher.join();
+
+        _, idle := ws.recv(0);
+        try test.expect(idle == .Timeout, "recv(0) on an idle connection times out");
+        _, past := ws.recv(-1);
+        @atomicStore(i64, *polled, 1, .release);
+        try test.expect(past == .Timeout, "recv(-1) on an idle connection times out");
+        m := try ws.recv(3000);
+        try test.expectEqual(m.text, "late");
+        m.deinit();
+
+        try ws.sendText("a");
+        try ws.sendText("b");
+        try ws.ping("p", 3000);
+        a := try ws.recv(0);
+        try test.expectEqual(a.text, "a");
+        a.deinit();
+        b := try ws.recv(-1);
+        try test.expectEqual(b.text, "b");
+        b.deinit();
+        ws.close(1000) catch {};
+    }
+}
+
 wsWssLoopback :: scope {
     serverCode : i64 = 0;
 
