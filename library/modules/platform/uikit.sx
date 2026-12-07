@@ -1,10 +1,12 @@
-// Pure UIKit + CAEAGLLayer + CADisplayLink backend for iOS.
+// Pure UIKit + CADisplayLink backend for iOS. The frames draw with Metal
+// into a CAMetalLayer, or with OpenGL ES through the context that
+// modules/platform/uikit_gles.sx gives, which alone links OpenGLES.
 //
-// Linking is per-target via the game's build.sx (`opts.addFramework("UIKit")`
-// + `opts.addFramework("OpenGLES")` + `opts.addFramework("QuartzCore")` on
-// `.ios`). iOS-only by nature: platform selection lives at the consumer
-// seam, not per-function here — touching this host on another target
-// fails at link/JIT with the UIKit symbol named.
+// Linking is per-target via the app's build.sx (`opts.addFramework("UIKit")`
+// + `opts.addFramework("QuartzCore")` on `.ios`). iOS-only by nature:
+// platform selection lives at the consumer seam, not per-function here —
+// touching this host on another target fails at link/JIT with the UIKit
+// symbol named.
 
 @import "modules/std.sx";
 @import "modules/std/atomic.sx";
@@ -14,7 +16,6 @@
 @import "modules/ffi/quartzcore.sx";
 @import "modules/ffi/avfaudio.sx";
 @import "modules/build.sx";
-@import "modules/ffi/opengl.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/web.sx";
@@ -30,9 +31,6 @@
 
 UIApplicationMain :: (argc: i32, argv: *void, principalClass: *NSString, delegateClass: *NSString) -> i32 @extern();
 UIAccessibilityIsReduceMotionEnabled :: () -> BOOL @extern();
-
-// kEAGLRenderingAPIOpenGLES3 = 3
-EAGL_API_GLES3 :: 3;
 
 UIEdgeInsets :: struct {
     top: f64;
@@ -127,18 +125,8 @@ CADisplayLink :: @ObjcClass("CADisplayLink", extends = NSObject) @extern() {
     invalidate :: (self: *Self);
 }
 
-// ── View tree + GL drawables ────────────────────────────
-// (Declared before UIView so `layer :: (...) -> *CALayer` can reference it.)
-
 // CALayer / CAEAGLLayer / CAMetalLayer live in modules/ffi/quartzcore.sx
 // (shared with gpu/metal.sx — one decl per runtime class).
-
-EAGLContext :: @ObjcClass("EAGLContext", extends = NSObject) @extern() {
-    initWithAPI                      :: (self: *Self, api: i32) -> *EAGLContext;
-    setCurrentContext                :: (ctx: ?*EAGLContext);
-    renderbufferStorage_fromDrawable :: (self: *Self, target: u32, drawable: *void) -> i8;
-    presentRenderbuffer              :: (self: *Self, target: u32) -> i8;
-}
 
 // ── UIKit chrome ────────────────────────────────────────
 
@@ -519,13 +507,28 @@ UI_KEY_MODIFIER_COMMAND :: 0x100000;
 UIAccessibilityIsVoiceOverRunning :: () -> BOOL @extern();
 UIAccessibilityVoiceOverStatusDidChangeNotification : *NSString @extern();
 
-// Which GPU API the UIKit backend wires up, in a layer the host lays over
-// the view. `.gles` draws through an EAGLContext into a renderbuffer of a
-// CAEAGLLayer; `.metal` hands a CAMetalLayer to MetalGPU. Set before calling
-// `init`; the default is `.gles`.
-GpuMode :: enum {
-    gles;
-    metal;
+// The OpenGL ES side of an app that draws its frames with GLES: an
+// EAGLContext whose renderbuffer takes its storage from a CAEAGLLayer.
+// modules/platform/uikit_gles.sx gives it as an `EaglGles`. The platform
+// reaches EAGL and GL only through it, so an app that draws with Metal sets
+// none and links no OpenGLES.
+UikitGles :: interface {
+    // Makes the context, which is current from then on, loads GL through
+    // it, and makes the color renderbuffer and the framebuffer it is
+    // attached to.
+    makeContext :: (self: *Self);
+    // The CAEAGLLayer the frames draw into, held once for the caller.
+    makeLayer :: (self: *Self) -> *CALayer;
+    // Gives the renderbuffer its storage from `layer`, at the layer's bounds
+    // times its scale rounded down, and binds the framebuffer at that size.
+    storeRenderbuffer :: (self: *Self, layer: *CALayer) -> RenderbufferStorage;
+    presentRenderbuffer :: (self: *Self);
+    // The scene resigns active: the context finishes the commands it holds,
+    // and no context is current, so the GL calls of a frame that runs
+    // before `resume` reach none. No app in the background can use the GPU.
+    pause :: (self: *Self);
+    // The scene becomes active: the context is current again.
+    resume :: (self: *Self);
 }
 
 // A responder flip parked by show/hideKeyboard for the next tick.
@@ -538,23 +541,22 @@ PendingResponder :: enum {
 UIKitPlatform :: struct {
     window: ?*UIWindow = null;
     rootVc: ?*UIViewController = null;
-    // The app shell's view: an SxView (gles mode) or an SxMetalView (metal
-    // mode), reachable as *UIView.
+    // The app shell's view: an SxView (GLES) or an SxMetalView (Metal),
+    // reachable as *UIView.
     glView: ?*UIView = null;
-    // The layer the frames draw into, laid over the view: a CAEAGLLayer
-    // (gles) or a CAMetalLayer (metal). The platform makes it for the first
-    // scene and lays it over the view of each scene that connects after, so
-    // an app's GPU keeps drawing into the one layer.
+    // The layer the frames draw into, laid over the view: the CAEAGLLayer
+    // of `gles`, or else an SxMetalLayer. The platform makes it for the
+    // first scene and lays it over the view of each scene that connects
+    // after, so an app's GPU keeps drawing into the one layer.
     glLayer: ?*CALayer = null;
     // The frame size, in points, the GL layer was last sized for; null
     // until the first frame.
     layerSize: ?Size = null;
-    glCtx: ?*EAGLContext = null;
     displayLink: ?*CADisplayLink = null;
-    colorRenderbuffer: u32 = 0;
-    framebuffer: u32 = 0;
     renderbuffer: ?RenderbufferStorage = null;
-    gpuMode: GpuMode = .gles;
+    // The GLES side of an app that draws with GLES, set before `init`. An
+    // app that draws with Metal sets none.
+    gles: ?UikitGles = null;
     // The Obj-C class handed to UIApplicationMain as the app delegate.
     // The host ships no app class names: the shell's boot
     // (platform/uikit_app.sx `uikitAppRun`) sets its own, an app with
@@ -829,13 +831,10 @@ impl Platform for UIKitPlatform {
         // game's relative `fopen("assets/...")` calls find their data — must
         // happen BEFORE any code that loads fonts/textures from disk.
         uikitChdirToBundle();
-        if self.gpuMode == .gles {
-            self.createGlContext();
-        } else {
-            // Metal mode: skip EAGL. dpiScale still needs to be known
-            // before the window exists so callers can size resources.
-            self.readScreenScale();
-        }
+        // The scale is known before the window exists, so callers can size
+        // font caches and textures with the right DPI.
+        self.readScreenScale();
+        if gles := self.gles { gles.makeContext(); }
         true
     }
 
@@ -876,12 +875,11 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    // A scene that is not active presents nothing. Metal mode: caller's
-    // gpu.endFrame() handles present.
+    // A scene that is not active presents nothing. A Metal app's
+    // gpu.endFrame() presents its frame.
     endFrame :: (self: *UIKitPlatform) {
-        if self.gpuMode == .gles and self.active {
-            self.presentRenderbuffer();
-        }
+        if !self.active { return; }
+        if gles := self.gles { gles.presentRenderbuffer(); }
     }
 
     safeInsets :: (self: *UIKitPlatform) -> EdgeInsets {
@@ -1091,31 +1089,6 @@ impl Platform for UIKitPlatform {
         self.dpiScale = screen.nativeScale() as f32;
     }
 
-    createGlContext :: (self: *UIKitPlatform) {
-        // Read the screen scale up-front so callers can size font caches and
-        // textures with the right DPI before the window even exists.
-        screen := UIScreen.mainScreen();
-        self.dpiScale = screen.nativeScale() as f32;
-
-        ctx := EAGLContext.alloc().initWithAPI(EAGL_API_GLES3);
-        self.glCtx = ctx;
-        EAGLContext.setCurrentContext(ctx);
-
-        loadGl(iosGlProc);
-        self.createRenderbuffer();
-    }
-
-    // The color renderbuffer and the framebuffer it is attached to, made
-    // with the context. The layer of each scene gives the renderbuffer its
-    // storage.
-    createRenderbuffer :: (self: *UIKitPlatform) {
-        glGenFramebuffers(1, *self.framebuffer);
-        glGenRenderbuffers(1, *self.colorRenderbuffer);
-        glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
-        glBindRenderbuffer(GL_RENDERBUFFER, self.colorRenderbuffer);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, self.colorRenderbuffer);
-    }
-
     // The GL layer takes the frame's pixel size over the scale in the
     // transaction that presents the frame, so its contents fill it pixel
     // for pixel. A frame that presents nothing leaves the last frame's
@@ -1135,44 +1108,16 @@ impl Platform for UIKitPlatform {
             }
         }
         glLayer := self.glLayer ?? return;
-        if self.gpuMode == .gles {
+        if gles := self.gles {
             glLayer.setBounds(CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = size.width as f64, height = size.height as f64 } });
-            self.storeRenderbuffer(glLayer);
+            storage := gles.storeRenderbuffer(glLayer);
+            self.renderbuffer = storage;
+            self.pixelW = storage.w;
+            self.pixelH = storage.h;
         }
         scale := self.dpiScale as f64;
         glLayer.setBounds(CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = self.pixelW as f64 / scale, height = self.pixelH as f64 / scale } });
         self.layerSize = size;
-    }
-
-    // The renderbuffer takes its storage from the GL layer, at the layer's
-    // bounds times its scale rounded down. The frame's pixel size is the
-    // storage's.
-    storeRenderbuffer :: (self: *UIKitPlatform, glLayer: *CALayer) {
-        glCtx := self.glCtx ?? return;
-        glBindRenderbuffer(GL_RENDERBUFFER, self.colorRenderbuffer);
-        glCtx.renderbufferStorage_fromDrawable(GL_RENDERBUFFER, glLayer);
-        pw : i32 = 0;
-        ph : i32 = 0;
-        GL_RENDERBUFFER_WIDTH  :u32: 0x8D42;
-        GL_RENDERBUFFER_HEIGHT :u32: 0x8D43;
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH,  *pw);
-        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, *ph);
-        self.renderbuffer = .{ w = pw, h = ph };
-        self.pixelW = pw;
-        self.pixelH = ph;
-
-        glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
-        glViewport(0, 0, pw, ph);
-        if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-            NSLog(nsstring("[sx] framebuffer incomplete after renderbuffer storage\n"));
-        }
-    }
-
-    presentRenderbuffer :: (self: *UIKitPlatform) {
-        glBindRenderbuffer(GL_RENDERBUFFER, self.colorRenderbuffer);
-        if glCtx := self.glCtx {
-            glCtx.presentRenderbuffer(GL_RENDERBUFFER);
-        }
     }
 
     // ── Obj-C class-method callbacks ────────────────────────────────────
@@ -1328,7 +1273,7 @@ impl Platform for UIKitPlatform {
 
         // A display this commit paints the first spring frame without
         // waiting for the next tick; a scene that is not active draws none.
-        if self.gpuMode == .metal and self.active { view.layer().setNeedsDisplay(); }
+        if self.gles == null and self.active { view.layer().setNeedsDisplay(); }
     }
 
     // UIWindowDidBecomeVisible: holds the window when it is the keyboard's.
@@ -1389,11 +1334,11 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    // First scene-connect: builds the window, the GL layer and its EAGL
-    // props (if gles) and the display link around the app shell's view and
-    // root view controller. Called from the scene delegate
-    // (platform/uikit_app.sx), which allocates both — the shell owns the
-    // classes: the view controller hands the platform each size transition.
+    // First scene-connect: builds the window, the GL layer and the display
+    // link around the app shell's view and root view controller. Called
+    // from the scene delegate (platform/uikit_app.sx), which allocates both
+    // — the shell owns the classes: the view controller hands the platform
+    // each size transition.
     // The platform takes the caller's reference to the view and to the view
     // controller, and `disconnectScene` lets them go. iOS reads the window
     // back through the delegate's `-window` (`self.window` here backs it).
@@ -1486,26 +1431,8 @@ impl Platform for UIKitPlatform {
     // The GL layer, which the platform holds from here on.
     makeGlLayer :: (self: *UIKitPlatform) -> *CALayer {
         glLayer : *CALayer = ---;
-        if self.gpuMode == .gles {
-            eaglLayer := CAEAGLLayer.alloc().init();
-            eaglLayer.setPresentsWithTransaction(1);
-            // EAGL drawable properties dict required by
-            // EAGLContext.renderbufferStorage:fromDrawable: (color format,
-            // non-retained backing). Without this dict the renderbuffer
-            // allocation silently fails and the framebuffer reports INCOMPLETE.
-            nsNo := NSNumber.numberWithBool(0);
-
-            retainedKey    := uikitExternNsstring("kEAGLDrawablePropertyRetainedBacking");
-            colorformatKey := uikitExternNsstring("kEAGLDrawablePropertyColorFormat");
-            rgba8Value     := uikitExternNsstring("kEAGLColorFormatRGBA8");
-
-            dict := NSMutableDictionary.dictionary();
-            dict.setObject_forKey(nsNo, retainedKey);
-            dict.setObject_forKey(rgba8Value, colorformatKey);
-            // The renderbuffer takes its storage from the layer in each
-            // frame's `beginFrame`.
-            eaglLayer.setDrawableProperties(dict);
-            glLayer = eaglLayer;
+        if gles := self.gles {
+            glLayer = gles.makeLayer();
         } else {
             metalLayer := SxMetalLayer.alloc().init();
             metalLayer.plat = self;
@@ -1568,7 +1495,7 @@ impl Platform for UIKitPlatform {
         if !self.hasFrameClosure { return; }
         if self.bounds == null { return; }
 
-        if self.gpuMode == .metal {
+        if self.gles == null {
             if view := self.glView { view.layer().setNeedsDisplay(); }
             return;
         }
@@ -2089,7 +2016,7 @@ impl Platform for UIKitPlatform {
     // time is now until the display link's first tick, and the link runs.
     becomeActive :: (self: *UIKitPlatform) {
         self.active = true;
-        if glCtx := self.glCtx { EAGLContext.setCurrentContext(glCtx); }
+        if gles := self.gles { gles.resume(); }
         self.lastTargetTs = CACurrentMediaTime();
         if link := self.displayLink { link.setPaused(0); }
     }
@@ -2103,11 +2030,7 @@ impl Platform for UIKitPlatform {
         self.active = false;
         self.cancelAllTouches();
         if link := self.displayLink { link.setPaused(1); }
-        if glCtx := self.glCtx {
-            EAGLContext.setCurrentContext(glCtx);
-            glFinish();
-            EAGLContext.setCurrentContext(null);
-        }
+        if gles := self.gles { gles.pause(); }
     }
 
     // The scene entered the background. The system can suspend the app
@@ -3070,22 +2993,6 @@ uikitPointer :: (pointer: PointerId, pos: Point) -> PointerEvent {
         kind = .touch,
         position = pos,
     }
-}
-
-// dlsym(RTLD_DEFAULT, name) — Apple platforms. RTLD_DEFAULT is (void*)-2.
-// @abi(.c) so this is callable from `loadGl`'s C-conv proc-loader slot.
-iosGlProc :: (name: [*:0]u8) -> *void @abi(.c) {
-    rtldDefault : *void = @reinterpret(*void, 0 - 2);
-    c.dlsym(rtldDefault, name) ?? null
-}
-
-// Read a `extern NSString * const k...` global from the loaded image. The
-// extern variable holds a pointer to the NSString instance — dlsym returns
-// the address of that variable, which we dereference.
-uikitExternNsstring :: (name: [*:0]u8) -> *void {
-    rtldDefault : *void = @reinterpret(*void, 0 - 2);
-    if p := c.dlsym(rtldDefault, name) { return (p as **void).*; }
-    null
 }
 
 // ───────────────────────────────────────────────────────────────────────────
