@@ -1,0 +1,249 @@
+// HTML escaping, and templates that escape what they put in.
+//
+//     safe := html.escape("<b>"); // "&lt;b&gt;"
+//     html.writeEscaped(w, text); // into any Writer
+//
+// `escape` and `writeEscaped` replace `&`, `<`, `>`, `"` and `'` with
+// `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`. They scan 16 bytes at a
+// time and write each run of bytes that need no escape in one write.
+//
+// A `Template` is text with tags:
+//   {{name}}               the field `name` of the data, escaped
+//   {{{name}}}             the field `name`, as it is
+//   {{.}}                  the data itself, escaped
+//   {{#each name}}…{{/each}}  the text between, once for each element of
+//                          the slice field `name`, with the element as the data
+//   {{#if name}}…{{/if}}   the text between where the bool field `name` is true
+// A field that a value tag names is a string, an integer or a bool: one of
+// any other type writes nothing. `Template.parse` reads the text once, and
+// `render` writes it for one value of a struct type.
+html :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/bits.sx";
+    @import "modules/std/strconv.sx";
+    @import "modules/std/writer.sx";
+    @import "modules/std/simd.sx";
+
+    // The escape of `c`, or null for a byte that goes out as it is.
+    escapeOf :: (c: u8) -> ?string {
+        if c == '&' { return "&amp;"; }
+        if c == '<' { return "&lt;"; }
+        if c == '>' { return "&gt;"; }
+        if c == '"' { return "&quot;"; }
+        if c == '\'' { return "&#39;"; }
+        null
+    }
+
+    // The index of the first byte of `s` at or after `from` that takes an
+    // escape, or null.
+    nextEscape :: (s: string, from: i64) -> ?@int(63, .signed) {
+        i := from;
+        while i + 16 <= s.len {
+            v := simd.load(@Vector(16, u8), *s.ptr[i]);
+            m := simd.mask((v == '&') | (v == '<') | (v == '>') | (v == '"') | (v == '\''));
+            if m != 0 { return (i + bits.trailingZeros(m)) as @int(63, .signed); }
+            i += 16;
+        }
+        while i < s.len {
+            c := s[i];
+            if c == '&' or c == '<' or c == '>' or c == '"' or c == '\'' { return i as @int(63, .signed); }
+            i += 1;
+        }
+        null
+    }
+
+    // Writes `s` to `w` with each of `&`, `<`, `>`, `"` and `'` escaped.
+    writeEscaped :: ufcs (w: Writer, s: string) {
+        run : i64 = 0;
+        while true {
+            at := nextEscape(s, run) ?? {
+                if run < s.len { w.write(s[run ..]); }
+                return;
+            };
+            if at > run { w.write(s[run .. at]); }
+            w.write(escapeOf(s[at])?!);
+            run = at + 1;
+        }
+    }
+
+    // `s` with each of `&`, `<`, `>`, `"` and `'` escaped: `s` itself where
+    // no byte takes an escape, else a string of `context.allocator`.
+    escape :: (s: string) -> string {
+        first := nextEscape(s, 0) ?? { return s; };
+        b := StringBuilder.init();
+        b.reserve(s.len + s.len / 4 + 8);
+        if first > 0 { b.write(s[0 .. first]); }
+        writeEscaped(*b, s[first ..]);
+        b.finish()
+    }
+
+    TemplateError :: error {
+        // A `{{` with no `}}`.
+        Unclosed;
+        // A `{{/each}}` or `{{/if}}` with no section to end, or a section
+        // with no end.
+        Section;
+    }
+
+    PartKind :: enum { text; value; raw; each; when; end; }
+
+    Part :: struct {
+        kind: PartKind = .text;
+        // The text, or the name of the field.
+        text: string = "";
+        // For `each` and `when`: the index of the part that ends it.
+        end: i64 = 0;
+    }
+
+    Template :: struct {
+        parts: []Part = .[];
+
+        // The parts of `text`. They are views of `text`, which must outlive
+        // the template; the slice comes from `context.allocator`.
+        parse :: (text: string) -> (Template, !TemplateError) {
+            parts : List(Part) = .{};
+            open : List(i64) = .{};
+            defer open.deinit();
+            i : i64 = 0;
+            run : i64 = 0;
+            while i + 1 < text.len {
+                if text[i] != '{' or text[i + 1] != '{' {
+                    i += 1;
+                    continue;
+                }
+                if i > run { parts.append(Part{ text = text[run .. i] }); }
+                raw := i + 2 < text.len and text[i + 2] == '{';
+                start := if raw then i + 3 else i + 2;
+                close := if raw then "}}}" else "}}";
+                e := start;
+                while e + close.len <= text.len and text[e .. e + close.len] != close { e += 1; }
+                if e + close.len > text.len {
+                    parts.deinit();
+                    raise .Unclosed;
+                }
+                tag := trim(text[start .. e]);
+                if raw {
+                    parts.append(Part{ kind = .raw, text = tag });
+                } else if tag.len > 6 and tag[0 .. 6] == "#each " {
+                    open.append(parts.len);
+                    parts.append(Part{ kind = .each, text = trim(tag[6 ..]) });
+                } else if tag.len > 4 and tag[0 .. 4] == "#if " {
+                    open.append(parts.len);
+                    parts.append(Part{ kind = .when, text = trim(tag[4 ..]) });
+                } else if tag == "/each" or tag == "/if" {
+                    at := open.pop() ?? {
+                        parts.deinit();
+                        raise .Section;
+                    };
+                    want : PartKind = if tag == "/each" then .each else .when;
+                    if parts.items[at].kind != want {
+                        parts.deinit();
+                        raise .Section;
+                    }
+                    parts.items[at].end = parts.len;
+                    parts.append(Part{ kind = .end });
+                } else {
+                    parts.append(Part{ kind = .value, text = tag });
+                }
+                i = e + close.len;
+                run = i;
+            }
+            if run < text.len { parts.append(Part{ text = text[run ..] }); }
+            if open.len > 0 {
+                parts.deinit();
+                raise .Section;
+            }
+            Template{ parts = parts.items }
+        }
+
+        deinit :: (self: *Template) { mem.free(context.allocator, self.parts); }
+
+        render :: (self: *Template, w: Writer, data: $T) {
+            renderRange(self, w, data, 0, self.parts.len);
+        }
+
+        // The template for `data`, in a string of `context.allocator`.
+        renderString :: (self: *Template, data: $T) -> string {
+            b := StringBuilder.init();
+            renderRange(self, *b, data, 0, self.parts.len);
+            b.finish()
+        }
+    }
+
+    private trim :: (s: string) -> string {
+        a := 0;
+        e := s.len;
+        while a < e and (s[a] == ' ' or s[a] == '\t' or s[a] == '\n') { a += 1; }
+        while e > a and (s[e - 1] == ' ' or s[e - 1] == '\t' or s[e - 1] == '\n') { e -= 1; }
+        s[a .. e]
+    }
+
+    private renderRange :: (t: *Template, w: Writer, data: $T, from: i64, to: i64) {
+        i := from;
+        while i < to {
+            p := t.parts[i];
+            if p.kind == .text {
+                w.write(p.text);
+                i += 1;
+            } else if p.kind == .value or p.kind == .raw {
+                esc := p.kind == .value;
+                if p.text == "." {
+                    writeValue(w, data, esc);
+                } else {
+                    inline match T {
+                        case struct: {
+                            inline for f in @typeInfo(T).struct.fields {
+                                if f.name == p.text { writeValue(w, @field(data, f.index), esc); }
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                i += 1;
+            } else if p.kind == .each or p.kind == .when {
+                inline match T {
+                    case struct: {
+                        inline for f in @typeInfo(T).struct.fields {
+                            if f.name == p.text { section(t, w, data, @field(data, f.index), p.kind == .each, i + 1, p.end); }
+                        }
+                    }
+                    else: {}
+                }
+                i = p.end + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // The parts `from` to `to` of the section of the field `v` of `data`: once
+    // for each element of a slice, or once with `data` where a bool is true.
+    private section :: (t: *Template, w: Writer, data: $T, v: $V, each: bool, from: i64, to: i64) {
+        inline match V {
+            case bool: { if !each and v { renderRange(t, w, data, from, to); } }
+            case string: {}
+            case slice: { if each { for item in v { renderRange(t, w, item, from, to); } } }
+            else: {}
+        }
+    }
+
+    private writeValue :: (w: Writer, v: $V, esc: bool) {
+        inline match V {
+            case string: {
+                if esc { writeEscaped(w, v); } else { w.write(v); }
+            }
+            case bool: w.write(if v then "true" else "false");
+            case signed: {
+                buf : [24]u8 = ---;
+                w.write(strconv.formatInt(buf[..], v as i64) ?? "");
+            }
+            case unsigned: {
+                buf : [24]u8 = ---;
+                w.write(strconv.formatInt(buf[..], v as u64) ?? "");
+            }
+            else: {}
+        }
+    }
+}

@@ -18,6 +18,13 @@ HTTPARENA_DIR="$HTTPARENA_CACHE"
 SERVER_CPUS="${SERVER_CPUS:-0-7}"
 LOADGEN_CPUS="${LOADGEN_CPUS:-8-15}"
 THREADS="${THREADS:-8}"
+# The database profiles (async-db, fortunes) split zen three ways: the
+# server, the load generator and Postgres each get 6 CPUs, where HttpArena's
+# profiles.sh names CPUs up to 127.
+DB_SERVER_CPUS="${DB_SERVER_CPUS:-0-5}"
+DB_LOADGEN_CPUS="${DB_LOADGEN_CPUS:-6-11}"
+DB_POSTGRES_CPUS="${DB_POSTGRES_CPUS:-12-17}"
+DB_THREADS="${DB_THREADS:-6}"
 RUNS="${RUNS:-3}"
 DURATION="${DURATION:-5s}"
 # zen's ip_local_port_range (32768-60999) holds 28232 ports, fewer than the
@@ -41,7 +48,7 @@ REPORT_COMPETITORS="${REPORT_COMPETITORS:-$DEFAULT_COMPETITORS}"
 REPORT_COMPETITORS="${REPORT_COMPETITORS//,/ }"
 KEEP_RESULTS="${KEEP_RESULTS:-0}"
 SKIP_SX="${SKIP_SX:-0}"
-CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,baseline-h3,static-h3,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
+CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,baseline-h3,static-h3,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async-db,fortunes,gateway-64,gateway-h3,async"
 # The held-connection profiles, last as in HttpArena's PROFILE_ORDER. HELD=1
 # adds them to the core profiles. README.md says what they need of the host.
 HELD_PROFILES="connections-1m-tls,connections-1m"
@@ -312,6 +319,14 @@ build_sx() {
     rm -rf "$fw"
     mkdir -p "$fw"
     cp "$HERE/sx/meta.json" "$HERE/sx/Dockerfile" "$fw/"
+    # The gateway stacks join the network namespace of the toolbox, as every
+    # other container of the run does.
+    local f
+    for f in compose.gateway.yml compose.gateway-h3.yml; do
+        sed "s/network_mode: host/network_mode: \"container:$NETNS\"/" "$HERE/sx/$f" > "$fw/$f"
+        grep -q "network_mode: \"container:$NETNS\"" "$fw/$f" \
+            || { echo "$f did not take the network edit" >&2; exit 1; }
+    done
     log "building bench/httparena/sx/server.sx"
     (cd "$REPO" && "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --self-contained --opt 3 \
         bench/httparena/sx/server.sx -o "$fw/server")
@@ -359,6 +374,8 @@ arena() { # script args...
     docker exec \
         -e GCANNON_CPUS="$LOADGEN_CPUS" -e THREADS="$THREADS" -e H2THREADS="$THREADS" \
         -e ASYNC_THREADS="$THREADS" -e H3THREADS="$THREADS" -e LOADGEN_DOCKER=true \
+        -e DB_SERVER_CPUS="$DB_SERVER_CPUS" -e DB_LOADGEN_CPUS="$DB_LOADGEN_CPUS" \
+        -e DB_POSTGRES_CPUS="$DB_POSTGRES_CPUS" -e DB_THREADS="$DB_THREADS" \
         -e SKIP_TUNE=true -e RUNS="$RUNS" -e DURATION="$DURATION" \
         -e VALIDATE_SKIP_BUILD=1 -e REBUILD_IMAGES=0 \
         "$NETNS" "$@"

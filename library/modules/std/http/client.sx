@@ -40,10 +40,11 @@ ClientErr :: error {
     Connect;    // socket()/connect()/resolve failed; or the connect timed out
     Tls;        // the TLS dial failed (setup/handshake/VERIFICATION); or an
                 // https URL was fetched without a dialer configured
-    Send;       // write() failed: the server has gone, an io timeout expired,
-                // or the socket faulted
-    Recv;       // read() failed or timed out; the peer closed before a full
-                // response; or chunked framing was malformed
+    Send;       // write() failed: the server has gone, or the socket faulted
+    Recv;       // read() failed; the peer closed before a full response; or
+                // chunked framing was malformed
+    Timeout;    // the io timeout of the connection passed in a wait of a read
+                // or a write
     TooLarge;   // the response passed the connection's maxResponseBytes
     BadStatus;  // the status line was malformed / no header terminator
     Url;        // fetch: the URL did not parse (scheme/host/port)
@@ -71,7 +72,7 @@ ClientOpts :: struct {
     // together. 0 = unbounded.
     connectTimeoutMs: i64 = 0;
     // Bound each wait of a read or a write after the connect (per OPERATION,
-    // not per response; an expiry surfaces as Send/Recv). 0 = unbounded.
+    // not per response; an expiry is `ClientErr.Timeout`). 0 = unbounded.
     ioTimeoutMs: i64 = 0;
     // Client TLS provider (e.g. a std/http/tls.sx Client). null =
     // plaintext. The provider must outlive every connection it minted.
@@ -156,13 +157,30 @@ private handshakeWait :: (tc: TlsConn, fd: i32, end: ?i64) -> bool {
     return false;
 }
 
+// The failure of one read or write step of a connection.
+private StepErr :: error {
+    // The peer reset the connection.
+    Reset;
+    // The io timeout of the connection passed.
+    Timeout;
+    // The socket or the TLS session faulted, or the task was canceled.
+    Fault;
+}
+
 // Waits until `conn.fd` is ready for `want`, for at most the io timeout of the
-// connection. False when the timeout passed or the task was canceled.
-private connWait :: (conn: *ClientConn, want: FdWant) -> bool {
+// connection.
+private connWait :: (conn: *ClientConn, want: FdWant) -> !StepErr {
     end : ?i64 = null;
     if conn.ioTimeoutMs > 0 { end = time.monoNs() + conn.ioTimeoutMs * 1000000; }
-    return socket.awaitReady(conn.fd, want, end) catch false;
+    ready := socket.awaitReady(conn.fd, want, end) catch { raise .Fault; };
+    if !ready { raise .Timeout; }
 }
+
+// The ClientErr of a failed write step.
+private sendErr :: (e: StepErr) -> ClientErr => if e == .Timeout then ClientErr.Timeout else ClientErr.Send;
+
+// The ClientErr of a failed read step.
+private recvErr :: (e: StepErr) -> ClientErr => if e == .Timeout then ClientErr.Timeout else ClientErr.Recv;
 
 // Resolve `host` (DNS or numeric) and open a connection to the first of its
 // addresses that takes one; the last address gives its error. The TLS
@@ -193,74 +211,71 @@ private closeConn :: (conn: *ClientConn) {
     }
 }
 
-// One write step through the session. A step that would block waits for the
-// socket; a wait that the io timeout ends is a Send failure.
-private connWriteStep :: (c: *ClientConn, buf: [*]u8, len: i64) -> i64 {
+// One write step through the session: the count of bytes written, at least
+// 1. A step that would block waits for the socket.
+private connWriteStep :: (c: *ClientConn, buf: [*]u8, len: i64) -> (i64, !StepErr) {
     while true {
         if tls := c.tls {
             n, step := tls.write(buf, len);
-            if step == TlsStep.Done { return n; }
+            if step == TlsStep.Done {
+                if n <= 0 { raise .Fault; }
+                return n;
+            }
             if step == TlsStep.WantRead {
-                if !connWait(c, .read) { return -1; }
+                try connWait(c, .read);
             } else if step == TlsStep.WantWrite {
-                if !connWait(c, .write) { return -1; }
+                try connWait(c, .write);
             } else {
-                return -1;
+                raise .Fault;
             }
         } else {
             n := socket.sendNoSigpipe(c.fd, buf, len);
             if n > 0 { return n; }
-            if n == 0 { return -1; }
+            if n == 0 { raise .Fault; }
             e := socket.errno();
             if socket.isWouldblock(e) {
-                if !connWait(c, .write) { return -1; }
+                try connWait(c, .write);
             } else if e != posix.EINTR {
-                return -1;
+                raise .Fault;
             }
         }
     }
-    return -1;
+    raise .Fault;
 }
 
-// `connReadStep` sentinel: the read failed because the peer RST the conn.
-// Distinct from -1 (any other read fault) so the caller can tell a stale
-// keep-alive apart from a genuine receipt failure.
-private READ_RESET :i64: -2;
-
-// One read step: > 0 bytes, 0 = orderly end of stream, READ_RESET = the peer
-// reset the conn, -1 = any other fault/timeout. A step that would block waits
-// for the socket.
-private connReadStep :: (conn: *ClientConn, buf: [*]u8, cap: i64) -> i64 {
+// One read step: the count of bytes read, or 0 at the orderly end of the
+// stream. A step that would block waits for the socket.
+private connReadStep :: (conn: *ClientConn, buf: [*]u8, cap: i64) -> (i64, !StepErr) {
     while true {
         if tls := conn.tls {
             n, step := tls.read(buf, cap);
             if step == TlsStep.Done { return n; }
             if step == TlsStep.Closed { return 0; }
             if step == TlsStep.WantRead {
-                if !connWait(conn, .read) { return -1; }
+                try connWait(conn, .read);
             } else if step == TlsStep.WantWrite {
-                if !connWait(conn, .write) { return -1; }
+                try connWait(conn, .write);
             } else {
-                return -1;
+                raise .Fault;
             }
         } else {
             n := c.read(conn.fd, buf, cap);
             if n >= 0 { return n; }
             e := socket.errno();
             if socket.isWouldblock(e) {
-                if !connWait(conn, .read) { return -1; }
+                try connWait(conn, .read);
             } else if e != posix.EINTR {
-                // READ_RESET, not a generic fault: an idle keep-alive conn the peer
-                // has closed answers the request we just wrote with an RST, and the
-                // RST discards the queued EOF — so this read reports ECONNRESET where
-                // a hair earlier it would have reported a clean 0. Same "never
+                // An idle keep-alive conn the peer has closed answers the
+                // request we just wrote with an RST, and the RST discards the
+                // queued EOF — so this read reports ECONNRESET where a hair
+                // earlier it would have reported a clean 0. Same "never
                 // executed" fact; `recvOn` must not let the timing decide.
-                if socket.isConnReset(e) { return READ_RESET; }
-                return -1;
+                if socket.isConnReset(e) { raise .Reset; }
+                raise .Fault;
             }
         }
     }
-    return -1;
+    raise .Fault;
 }
 
 // The body of a request.
@@ -276,7 +291,7 @@ ClientBody :: enum {
 // Each part is the bytes that the buffer of `source` holds, so the length
 // of that buffer bounds a part. ClientOpts.ioTimeoutMs bounds each wait for
 // the connection to take a part: a body on which no byte moves for that
-// long fails with `ClientErr.Send`.
+// long fails with `ClientErr.Timeout`.
 ClientParts :: struct {
     source: *Reader;
     // The count of bytes of the body, sent as its Content-Length: the
@@ -424,9 +439,9 @@ private sendOn :: (c: *ClientConn, req: ClientRequest, credentials: bool = true)
     w = put(p, w, "\r\n");
     w = put(p, w, bytes);
 
-    wrote := connWriteAll(c, p, w);
+    we := connWriteAll(c, p, w);
     context.allocator.deallocBytes(p);
-    if !wrote { raise .Send; }
+    if we { raise sendErr(we); }
     if req.body == .parts { try sendParts(c, req.body.parts); }
     c.requestWasHead = ceAsciiIeq(req.method, "head");
     return;
@@ -464,13 +479,12 @@ private sendParts :: (c: *ClientConn, parts: *ClientParts) -> !ClientErr {
             at := if inChunk then put(*line[0], 0, "\r\n") else 0;
             at = putDigits(*line[0], at, n, 16);
             at = put(*line[0], at, "\r\n");
-            if !connWriteAll(c, *line[0], at) { raise .Send; }
+            connWriteAll(c, *line[0], at) catch |e| { raise sendErr(e); };
             inChunk = true;
         }
         end := r.seek + n;
         while r.seek < end {
-            m := connWriteStep(c, *r.buffer[r.seek], end - r.seek);
-            if m <= 0 { raise .Send; }
+            m := connWriteStep(c, *r.buffer[r.seek], end - r.seek) catch |e| { raise sendErr(e); };
             r.seek += m;
             parts.sent += m;
         }
@@ -481,19 +495,14 @@ private sendParts :: (c: *ClientConn, parts: *ClientParts) -> !ClientErr {
     if chunked {
         at := if inChunk then put(*line[0], 0, "\r\n") else 0;
         at = put(*line[0], at, "0\r\n\r\n");
-        if !connWriteAll(c, *line[0], at) { raise .Send; }
+        connWriteAll(c, *line[0], at) catch |e| { raise sendErr(e); };
     }
 }
 
-// Writes `len` bytes at `buf` to `c`. False when a write failed.
-private connWriteAll :: (c: *ClientConn, buf: [*]u8, len: i64) -> bool {
+// Writes `len` bytes at `buf` to `c`.
+private connWriteAll :: (c: *ClientConn, buf: [*]u8, len: i64) -> !StepErr {
     at : i64 = 0;
-    while at < len {
-        n := connWriteStep(c, *buf[at], len - at);
-        if n <= 0 { return false; }
-        at += n;
-    }
-    true
+    while at < len { at += try connWriteStep(c, *buf[at], len - at); }
 }
 
 // Append `s` into the request build at offset `w`, returning the new offset.
@@ -1032,9 +1041,10 @@ private readHead :: (conn: *ClientConn) -> (ResponseHead, !ClientErr) {
         buf = try growResponse(buf, total + 1, limit);
         room := buf.len - total;
         if room > CLIENT_WIRE_PIECE { room = CLIENT_WIRE_PIECE; }
-        n := connReadStep(conn, *buf[total], room);
-        if n == READ_RESET and total == 0 and !sawInformational { raise .Closed; }
-        if n < 0 { raise .Recv; }
+        n := connReadStep(conn, *buf[total], room) catch |e| {
+            if e == .Reset and total == 0 and !sawInformational { raise .Closed; }
+            raise recvErr(e);
+        };
         if n == 0 {
             if total == 0 {
                 if sawInformational { raise .Recv; }
@@ -1174,8 +1184,7 @@ private take :: ufcs (self: *ClientStream, n: i64) {
 // Reads the next wire bytes into the empty window. The end of the
 // stream ends a close-delimited body, and cuts any other.
 private fill :: ufcs (self: *ClientStream) -> !ClientErr {
-    n := connReadStep(*self.conn, *self.storage[self.wire], CLIENT_WIRE_PIECE);
-    if n < 0 { raise .Recv; }
+    n := connReadStep(*self.conn, *self.storage[self.wire], CLIENT_WIRE_PIECE) catch |e| { raise recvErr(e); };
     if n == 0 {
         if self.framing != .close { raise .Recv; }
         self.transferDone = true;

@@ -528,7 +528,7 @@ res := try http.Client.fetch("PUT", url, "", .parts{*parts}, .{ ioTimeoutMs = 30
   raises `ClientErr.Source`.
 - `ClientOpts.ioTimeoutMs` bounds each wait for the connection to take a
   part, so a body on which no byte moves for that time fails with
-  `ClientErr.Send`.
+  `ClientErr.Timeout`.
 - After a raise, the connection can carry part of a request: `fetch` and
   `ClientPool` close it, and a caller of `sendOn` closes its own.
 - A 307 or 308 after a body in parts comes back to the caller, because its
