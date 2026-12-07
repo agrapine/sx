@@ -85,7 +85,10 @@ host limit that holds the fleet under a million:
   direct descriptors, which count against no descriptor limit. A worker
   keeps 65,536 of them free (the backlog and one). With no more free slots
   than that, it accepts descriptors of the process until twice as many
-  slots are free.
+  slots are free. A smaller table switches back when the reserve and half
+  of its other slots are free. A burst of more connections than the
+  reserve loses one connection: the kernel closes the connection that finds
+  the table full.
 - `ip_local_port_range` with fewer than 31,250 ports, the connections of
   one loopback address. zen gives 28,232.
 
