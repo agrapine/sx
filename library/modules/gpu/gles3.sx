@@ -85,6 +85,15 @@ Gles3RenderTarget :: struct {
     hiddenDepth: u32 = 0;
 }
 
+// A vertex or instance buffer. `readIn` is the last serial whose draws read
+// it, and `readBefore` the serial that read it before that one (see
+// `Gles3Gpu.fenced`).
+Gles3BufferSlot :: struct {
+    name: u32;
+    readIn: i64 = 0;
+    readBefore: i64 = 0;
+}
+
 Gles3ShaderSlot :: struct {
     program: u32 = 0;
     projLoc: i32 = 0 - 1;
@@ -124,9 +133,12 @@ Gles3Gpu :: struct {
     instanceVao: u32 = 0;
 
     currentShader: u32 = 0;
-    currentVbo: u32 = 0;
+    // The buffer the draws read vertices from, and the one
+    // drawIndexedInstanced reads instances from; each a live entry of
+    // `buffers`.
+    vertices: ?BufferHandle = null;
+    instances: ?BufferHandle = null;
     currentIbo: u32 = 0;
-    currentInstances: u32 = 0;
     depthMode: DepthMode = .disabled;
     blendMode: BlendMode = .alpha;
     cullMode: CullMode = .none;
@@ -167,8 +179,17 @@ Gles3Gpu :: struct {
     offscreenColor: u32 = 0;
     offscreenDepth: u32 = 0;
 
+    // endFrame, and the endPass of a pass outside a frame, arm a GL fence
+    // after the draws issued so far. The draws between two fences share a
+    // serial: the draws issued now carry `fenced + 1`. `fenced` counts the
+    // fences armed and `drawn` those that signaled; `fences` holds the
+    // rest, oldest first.
+    fenced: i64 = 0;
+    drawn: i64 = 0;
+    fences: List(*void) = .{};
+
     shaders:  List(Gles3ShaderSlot)  = .{};
-    buffers:  List(u32)              = .{};
+    buffers:  List(?Gles3BufferSlot) = .{};
     indices:  List(u32)              = .{};
     textures: List(Gles3TextureSlot) = .{};
     targets:  List(?Gles3RenderTarget) = .{};
@@ -182,6 +203,44 @@ Gles3Gpu :: struct {
         self.indices.allocator = a;
         self.textures.allocator = a;
         self.targets.allocator = a;
+        self.fences.allocator = a;
+    }
+
+    // Arms a fence after the draws issued so far. When GL makes no fence,
+    // the next fence covers these draws too.
+    fence :: (self: *Gles3Gpu) {
+        self.settle();
+        f := glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) ?? { return; };
+        self.fences.append(f);
+        self.fenced += 1;
+    }
+
+    // Deletes the fences that signaled, without waiting for the others. GL
+    // completes commands in order, so the fences signal oldest first.
+    settle :: (self: *Gles3Gpu) {
+        while self.fences.len > 0 {
+            status := glClientWaitSync(self.fences.items[0], 0, 0);
+            if status != GL_ALREADY_SIGNALED and status != GL_CONDITION_SATISFIED { return; }
+            glDeleteSync(self.fences.remove(0));
+            self.drawn += 1;
+        }
+    }
+
+    // Records that the draws issued now read `slot`.
+    markRead :: (self: *Gles3Gpu, slot: *Gles3BufferSlot) {
+        serial := self.fenced + 1;
+        if slot.readIn == serial { return; }
+        slot.readBefore = slot.readIn;
+        slot.readIn = serial;
+    }
+
+    // Whether draws behind a fence that has not signaled read `slot`. The
+    // draws issued since the last fence are not counted.
+    fencedReadPending :: (self: *Gles3Gpu, slot: *Gles3BufferSlot) -> bool {
+        last := if slot.readIn == self.fenced + 1 then slot.readBefore else slot.readIn;
+        if last <= self.drawn { return false; }
+        self.settle();
+        last > self.drawn
     }
 
     // Offscreen init: every frame renders into a framebuffer object with
@@ -401,9 +460,14 @@ impl GPU for Gles3Gpu {
         true
     }
 
-    // eglSwapBuffers happens in AndroidPlatform.endFrame.
+    // eglSwapBuffers happens in AndroidPlatform.endFrame, and flushes the
+    // frame's fence with the frame.
     endFrame :: (self: *Gles3Gpu, targetTime: f64) {
         self.frameOpen = false;
+        self.fence();
+        // No swap flushes an offscreen frame, and a fence that GL does not
+        // flush can stay unsignaled.
+        if self.offscreenFbo != 0 { glFlush(); }
     }
 
     beginPass :: (self: *Gles3Gpu, rt: RenderTargetHandle, clear: ClearColor) -> bool {
@@ -414,7 +478,10 @@ impl GPU for Gles3Gpu {
     }
 
     endPass :: (self: *Gles3Gpu) {
-        if !self.frameOpen { return; }
+        if !self.frameOpen {
+            self.fence();
+            return;
+        }
         self.passFbo = self.offscreenFbo;
         self.passH = self.pixelH;
         glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
@@ -486,7 +553,7 @@ impl GPU for Gles3Gpu {
         glGenBuffers(1, *b);
         glBindBuffer(GL_ARRAY_BUFFER, b);
         glBufferData(GL_ARRAY_BUFFER, sizeBytes, null, GL_DYNAMIC_DRAW);
-        self.buffers.append(b);
+        self.buffers.append(.{ name = b });
         self.buffers.len as u32
     }
 
@@ -514,26 +581,39 @@ impl GPU for Gles3Gpu {
     }
 
     updateBuffer :: (self: *Gles3Gpu, handle: BufferHandle, data: *void, sizeBytes: i64) {
-        buf := gles3LookupBuffer(self, handle);
-        if buf == 0 { return; }
+        slot := gles3LookupBuffer(self, handle) ?? { return; };
         if data == null { return; }
         if sizeBytes <= 0 { return; }
-        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        glBindBuffer(GL_ARRAY_BUFFER, slot.name);
         glBufferSubData(GL_ARRAY_BUFFER, 0, sizeBytes, data);
     }
 
+    // GL does not wait for the draws issued before an unsynchronized map,
+    // so a write to a slice that such a draw reads changes what it draws.
+    // While draws behind an earlier fence read the buffer, the write goes
+    // through glBufferSubData, which GL orders after them.
     updateBufferAt :: (self: *Gles3Gpu, handle: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
-        buf := gles3LookupBuffer(self, handle);
-        if buf == 0 { return; }
+        slot := gles3LookupBuffer(self, handle) ?? { return; };
         if data == null { return; }
         if sizeBytes <= 0 { return; }
         if byteOffset < 0 { return; }
-        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        glBindBuffer(GL_ARRAY_BUFFER, slot.name);
+        if !self.fencedReadPending(slot) {
+            if dst := glMapBufferRange(GL_ARRAY_BUFFER, byteOffset, sizeBytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT) {
+                @memcpy(dst, data, sizeBytes);
+                glUnmapBuffer(GL_ARRAY_BUFFER);
+                return;
+            }
+        }
         glBufferSubData(GL_ARRAY_BUFFER, byteOffset, sizeBytes, data);
     }
 
-    // GL hands a draw the bytes its buffer held when the draw was issued.
-    bufferInFlight :: (self: *Gles3Gpu, handle: BufferHandle) -> bool { false }
+    bufferInFlight :: (self: *Gles3Gpu, handle: BufferHandle) -> bool {
+        slot := gles3LookupBuffer(self, handle) ?? { return false; };
+        if slot.readIn <= self.drawn { return false; }
+        self.settle();
+        slot.readIn > self.drawn
+    }
 
     createTexture :: (self: *Gles3Gpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
         self.newTexture(w, h, format, pixels, false) ?? 0
@@ -605,12 +685,11 @@ impl GPU for Gles3Gpu {
     destroyShader  :: (self: *Gles3Gpu, sh:  ShaderHandle) { }
 
     destroyBuffer  :: (self: *Gles3Gpu, handle: BufferHandle) {
-        buf := gles3LookupBuffer(self, handle);
-        if buf == 0 { return; }
-        if self.currentVbo == buf { self.currentVbo = 0; }
-        if self.currentInstances == buf { self.currentInstances = 0; }
-        glDeleteBuffers(1, *buf);
-        self.buffers.items[handle - 1] = 0;
+        slot := gles3LookupBuffer(self, handle) ?? { return; };
+        if self.vertices == handle { self.vertices = null; }
+        if self.instances == handle { self.instances = null; }
+        glDeleteBuffers(1, *slot.name);
+        self.buffers.items[handle - 1] = null;
     }
 
     destroyIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle) {
@@ -653,11 +732,10 @@ impl GPU for Gles3Gpu {
     }
 
     setVertexBuffer :: (self: *Gles3Gpu, handle: BufferHandle) {
-        buf := gles3LookupBuffer(self, handle);
-        if buf == 0 { return; }
-        self.currentVbo = buf;
+        slot := gles3LookupBuffer(self, handle) ?? { return; };
+        self.vertices = handle;
         glBindVertexArray(self.vao);
-        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        glBindBuffer(GL_ARRAY_BUFFER, slot.name);
         // glVertexAttribPointer captures the currently-bound
         // GL_ARRAY_BUFFER into the VAO state. Reconfigure each frame
         // so the VAO knows about the live buffer; otherwise drawing
@@ -679,7 +757,8 @@ impl GPU for Gles3Gpu {
     }
 
     setInstanceBuffer :: (self: *Gles3Gpu, handle: BufferHandle) {
-        self.currentInstances = gles3LookupBuffer(self, handle);
+        self.instances = null;
+        if gles3LookupBuffer(self, handle) != null { self.instances = handle; }
     }
 
     setTexture :: (self: *Gles3Gpu, slot: u32, handle: TextureHandle) {
@@ -764,6 +843,7 @@ impl GPU for Gles3Gpu {
 
     drawTriangles :: (self: *Gles3Gpu, vertexOffset: i32, vertexCount: i32) {
         if vertexCount <= 0 { return; }
+        if vbo := gles3BoundBuffer(self, self.vertices) { self.markRead(vbo); }
         glBindVertexArray(self.vao);
         glDrawArrays(GL_TRIANGLES, vertexOffset, vertexCount);
     }
@@ -771,11 +851,12 @@ impl GPU for Gles3Gpu {
     drawIndexed :: (self: *Gles3Gpu, indexOffset: i32, indexCount: i32) {
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
-        if self.currentVbo == 0 { return; }
+        vbo := gles3BoundBuffer(self, self.vertices) ?? { return; };
         if self.currentIbo == 0 { return; }
+        self.markRead(vbo);
 
         glBindVertexArray(self.meshVao);
-        glBindBuffer(GL_ARRAY_BUFFER, self.currentVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
         // MeshVertex: position at 0, normal at 12, uv at 24, stride 32.
         glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
         glEnableVertexAttribArray(0);
@@ -792,12 +873,14 @@ impl GPU for Gles3Gpu {
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if instanceCount <= 0 { return; }
-        if self.currentVbo == 0 { return; }
+        vbo := gles3BoundBuffer(self, self.vertices) ?? { return; };
         if self.currentIbo == 0 { return; }
-        if self.currentInstances == 0 { return; }
+        instances := gles3BoundBuffer(self, self.instances) ?? { return; };
+        self.markRead(vbo);
+        self.markRead(instances);
 
         glBindVertexArray(self.instanceVao);
-        glBindBuffer(GL_ARRAY_BUFFER, self.currentVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
         glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(1, 3, GL_FLOAT, 0, 32, glOffset(12));
@@ -807,7 +890,7 @@ impl GPU for Gles3Gpu {
 
         // MeshInstance: transform columns at 0, 16, 32, 48, colour at 64,
         // stride 80.
-        glBindBuffer(GL_ARRAY_BUFFER, self.currentInstances);
+        glBindBuffer(GL_ARRAY_BUFFER, instances.name);
         loc : u32 = 3;
         while loc < 8 {
             glVertexAttribPointer(loc, 4, GL_FLOAT, 0, 80, glOffset(((loc - 3) * 16) as usize));
@@ -824,11 +907,12 @@ impl GPU for Gles3Gpu {
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if self.boneCount <= 0 { return; }
-        if self.currentVbo == 0 { return; }
+        vbo := gles3BoundBuffer(self, self.vertices) ?? { return; };
         if self.currentIbo == 0 { return; }
+        self.markRead(vbo);
 
         glBindVertexArray(self.skinVao);
-        glBindBuffer(GL_ARRAY_BUFFER, self.currentVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
         // SkinnedVertex: position at 0, normal at 12, uv at 24, joints at
         // 32, weights at 48, stride 64.
         glVertexAttribPointer(0, 3, GL_FLOAT, 0, 64, null);
@@ -932,10 +1016,19 @@ gles3BonesLoc :: (self: *Gles3Gpu) -> i32 {
     self.shaders.items[self.currentShader - 1].bonesLoc
 }
 
-gles3LookupBuffer :: (self: *Gles3Gpu, handle: u32) -> u32 {
-    if handle == 0 { return 0; }
-    if handle > self.buffers.len { return 0; }
-    self.buffers.items[handle - 1]
+// The entry of buffer `handle`; null for 0, a handle past the table or a
+// destroyed buffer.
+gles3LookupBuffer :: (self: *Gles3Gpu, handle: BufferHandle) -> ?*Gles3BufferSlot {
+    if handle == 0 { return null; }
+    if handle > self.buffers.len { return null; }
+    if self.buffers.items[handle - 1] == null { return null; }
+    *self.buffers.items[handle - 1]?!
+}
+
+// The entry of `vertices` or `instances`, which destroyBuffer clears.
+gles3BoundBuffer :: (self: *Gles3Gpu, handle: ?BufferHandle) -> ?*Gles3BufferSlot {
+    h := handle ?? { return null; };
+    *self.buffers.items[h - 1]?!
 }
 
 gles3LookupIndex :: (self: *Gles3Gpu, handle: u32) -> u32 {

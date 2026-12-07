@@ -7,6 +7,7 @@
 inline if @host.os == .macos {
     @import "modules/gpu/metal.sx";
 }
+@import "modules/ffi/opengl.sx";
 @import "modules/gpu/offscreen_gles3.sx";
 
 gpuPixelsTest :: scope {
@@ -1203,6 +1204,47 @@ GLSL;
         gpu.destroyBuffer(vb);
         true
     }
+
+    // ── 7. Vertex slices streamed into one buffer ─────────────────────────
+    STREAM_SIDE :i32: 32;
+    SLICE_BYTES :i64: 6 * VERTEX_FLOATS * 4;
+    QUADRANT_RGB : [4][3]u8 : .[.[255, 0, 0], .[0, 255, 0], .[0, 0, 255], .[255, 255, 255]];
+    BLACK :: ClearColor{ r = 0.0, g = 0.0, b = 0.0, a = 1.0 };
+
+    // glBufferSubData, counting its calls.
+    subDataCalls : i64 = 0;
+    realSubData : (u32, isize, isize, *void) -> void @abi(.c) = ---;
+    countSubData :: (target: u32, offset: isize, size: isize, data: *void) @abi(.c) {
+        subDataCalls += 1;
+        realSubData(target, offset, size, data);
+    }
+
+    // Draws quadrant k of a STREAM_SIDE frame in QUADRANT_RGB[(k + shift) % 4]
+    // from slice k of `vb`, which updateBufferAt writes before the draw.
+    drawQuadrants :: (gpu: GPU, shader: ShaderHandle, tex: TextureHandle, vb: BufferHandle, shift: i64) {
+        verts := mem.alloc(context.allocator, f32, 6 * VERTEX_FLOATS);
+        defer mem.free(context.allocator, verts);
+        @memset(verts.ptr, 0, SLICE_BYTES);
+        gpu.setShader(shader);
+        gpu.setTexture(0, tex);
+        gpu.setVertexBuffer(vb);
+        for k in 0..4 {
+            rgb := QUADRANT_RGB[(k + shift) % 4];
+            color : [4]f32 = .[(rgb[0] as f32) / 255.0, (rgb[1] as f32) / 255.0, (rgb[2] as f32) / 255.0, 1.0];
+            x := ((k % 2) * 16) as f32;
+            y := ((k / 2) * 16) as f32;
+            quad2d(verts, 0, 32.0, x, y, x + 16.0, y + 16.0, 0.0, 1.0, color);
+            gpu.updateBufferAt(vb, verts.ptr, SLICE_BYTES, k * SLICE_BYTES);
+            gpu.drawTriangles((k * 6) as i32, 6);
+        }
+    }
+
+    verifyQuadrants :: (px: []u8, shift: i64) -> !test.TestError {
+        for k in 0..4 {
+            rgb := QUADRANT_RGB[(k + shift) % 4];
+            try expectRgb(px, STREAM_SIDE, (k % 2) * 16 + 8, (k / 2) * 16 + 8, rgb[0], rgb[1], rgb[2]);
+        }
+    }
 }
 
 @test("gpu metal: pass inside a frame samples frameColor and resumes frame") {
@@ -1513,5 +1555,81 @@ GLSL;
         px := pxOpt?!;
         try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
             "expected/pixels/gpu-render-targets-gles3.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+    }
+}
+
+@test("GLES3 bufferInFlight holds a drawn buffer until the fence after its frame or pass signals") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.STREAM_SIDE, gpuPixelsTest.STREAM_SIDE));
+        gpu := host.gpu as GPU;
+        sh := gpu.createShader(gpuPixelsTest.QUAD_VERT_ES, gpuPixelsTest.QUAD_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        whitePixel : [4]u8 = .[255, 255, 255, 255];
+        white := gpu.createTexture(1, 1, .rgba8, *whitePixel[0]);
+        drawnVb := gpu.createBuffer(4 * gpuPixelsTest.SLICE_BYTES);
+        idleVb := gpu.createBuffer(4 * gpuPixelsTest.SLICE_BYTES);
+        try test.expect(white != 0 and drawnVb != 0 and idleVb != 0);
+
+        try test.expect(gpu.beginFrame(gpuPixelsTest.BLACK));
+        gpuPixelsTest.drawQuadrants(gpu, sh, white, drawnVb, 0);
+        try test.expect(gpu.bufferInFlight(drawnVb));
+        try test.expect(!gpu.bufferInFlight(idleVb));
+        gpu.endFrame(0.0);
+        glFinish();
+        try test.expect(!gpu.bufferInFlight(drawnVb));
+        try test.expectEqual(host.gpu.fences.len, 0);
+
+        target := try test.expectNonNull(gpu.createRenderTarget(16, 16, .rgba8, .none));
+        try test.expect(gpu.beginPass(target, gpuPixelsTest.BLACK));
+        gpuPixelsTest.drawQuadrants(gpu, sh, white, idleVb, 0);
+        try test.expect(gpu.bufferInFlight(idleVb));
+        gpu.endPass();
+        glFinish();
+        try test.expect(!gpu.bufferInFlight(idleVb));
+        try test.expectEqual(host.gpu.fences.len, 0);
+    }
+}
+
+@test("GLES3 updateBufferAt writes the slice of each draw through a map when no ended frame reads the buffer") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.STREAM_SIDE, gpuPixelsTest.STREAM_SIDE));
+        gpu := host.gpu as GPU;
+        sh := gpu.createShader(gpuPixelsTest.QUAD_VERT_ES, gpuPixelsTest.QUAD_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        whitePixel : [4]u8 = .[255, 255, 255, 255];
+        white := gpu.createTexture(1, 1, .rgba8, *whitePixel[0]);
+        vb := gpu.createBuffer(4 * gpuPixelsTest.SLICE_BYTES);
+        try test.expect(white != 0 and vb != 0);
+
+        gpuPixelsTest.subDataCalls = 0;
+        gpuPixelsTest.realSubData = glBufferSubData;
+        glBufferSubData = gpuPixelsTest.countSubData;
+        defer { glBufferSubData = gpuPixelsTest.realSubData; }
+
+        for frame in 0..2 {
+            try test.expect(gpu.beginFrame(gpuPixelsTest.BLACK));
+            gpuPixelsTest.drawQuadrants(gpu, sh, white, vb, frame);
+            gpu.endFrame(0.0);
+            px := try test.expectNonNull(host.gpu.readOffscreen());
+            try gpuPixelsTest.verifyQuadrants(px, frame);
+            glFinish();
+        }
+        try test.expectEqual(gpuPixelsTest.subDataCalls, 0);
     }
 }
