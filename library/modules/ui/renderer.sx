@@ -147,6 +147,28 @@ private Ink :: struct {
 private NO_INK :: Ink{ r = 0.0, g = 0.0, b = 0.0, a = 0.0 };
 private WHITE_INK :: Ink{ r = 1.0, g = 1.0, b = 1.0, a = 1.0 };
 
+// The pipeline the GPU draws in: the 2D batches', or the depth-tested 3D
+// pass of the `.mesh` or the `.skinnedMesh` nodes.
+private Pipeline :: enum {
+    ui;
+    mesh;
+    skinned;
+}
+
+// Whether a node of `type` draws in the UI pipeline. A mesh node binds its
+// own, and clips and opacity markers draw nothing.
+private drawsIn2d :: (type: RenderNodeType) -> bool {
+    match type {
+        case .mesh: false;
+        case .skinnedMesh: false;
+        case .clipPush: false;
+        case .clipPop: false;
+        case .opacityPush: false;
+        case .opacityPop: false;
+        else: true
+    }
+}
+
 UIRenderer :: struct {
     // GL-side handles. Used when `gpu == null`.
     vao: u32;
@@ -205,8 +227,11 @@ UIRenderer :: struct {
     skinIbuf:   IndexHandle = 0;
     skinIndexCount: i32 = 0;
 
-    // Re-bound after every mesh range so the 2D batches that follow keep
-    // drawing through the UI pipeline.
+    // The pipeline the GPU draws in. A mesh node binds its 3D pass, and the
+    // pass stays bound until a node draws in 2D or `process` returns; the 2D
+    // batch is empty while it is bound.
+    pipeline: Pipeline = .ui;
+    // The projection of the 2D batches, bound with the UI pipeline.
     uiProj: math.Mat4 = .{};
 
     // Tessellates path nodes at `dpiScale`; `init` makes it.
@@ -456,6 +481,7 @@ UIRenderer :: struct {
 
         proj := math.Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
+        self.pipeline = .ui;
 
         if self.gpu != null {
             self.takeVertexBuffer();
@@ -631,6 +657,7 @@ UIRenderer :: struct {
         i := 0;
         while i < tree.nodes.len {
             node := tree.nodes.items[i];
+            if drawsIn2d(node.type) { self.usePipeline(.ui); }
             match node.type {
                 case .rect: {
                     self.reserveGradients(tree, node.fill, node.stroke);
@@ -655,10 +682,10 @@ UIRenderer :: struct {
                     self.pushQuadUv(node.frame, WHITE_INK, NO_INK, IMAGE_MODE, 0.0, node.uvMin, node.uvMax);
                 }
                 case .mesh: {
-                    self.drawMesh(node);
+                    self.drawMesh(node, .mesh);
                 }
                 case .skinnedMesh: {
-                    self.drawSkinnedMesh(node);
+                    self.drawMesh(node, .skinned);
                 }
                 case .fillPath: {
                     self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
@@ -707,6 +734,7 @@ UIRenderer :: struct {
             }
             i += 1;
         }
+        self.usePipeline(.ui);
     }
 
     // Takes the next place of `clips` for a clip to `frame`, its corners
@@ -978,68 +1006,61 @@ UIRenderer :: struct {
         self.gpu.setVertexBuffer(self.mtlVbuf);
     }
 
-    drawMesh :: (self: *UIRenderer, node: RenderNode) {
+    // Draws the triangle range of a mesh node in the 3D pass of `pipeline`,
+    // `.mesh` or `.skinned`.
+    drawMesh :: (self: *UIRenderer, node: RenderNode, pipeline: Pipeline) {
         if self.gpu == null { return; }
-        if self.meshShader == 0 { return; }
+        shader := if pipeline == .mesh then self.meshShader else self.skinShader;
+        held := if pipeline == .mesh then self.meshIndexCount else self.skinIndexCount;
+        if shader == 0 { return; }
         if node.meshIndexCount <= 0 { return; }
         if node.meshIndexFirst < 0 { return; }
-        if node.meshIndexFirst + node.meshIndexCount > self.meshIndexCount { return; }
+        if node.meshIndexFirst + node.meshIndexCount > held { return; }
 
-        // The pending 2D batch belongs under the mesh in paint order, and the
-        // pipeline swap below would otherwise draw it with the mesh shader.
+        // The pending 2D batch belongs under the mesh in paint order, and
+        // would otherwise draw in the 3D pass.
         self.flush();
         self.sendClips();
+        self.usePipeline(pipeline);
 
         col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
         mvp := node.meshTransform;
-
-        self.gpu.setDepthMode(.less);
-        self.gpu.setShader(self.meshShader);
-        self.gpu.setVertexBuffer(self.meshVbuf);
-        self.gpu.setIndexBuffer(self.meshIbuf);
         self.gpu.setVertexConstants(1, *mvp.data[0], 64);
         self.gpu.setVertexConstants(2, *tint[0], 16);
-        self.gpu.drawIndexed(node.meshIndexFirst, node.meshIndexCount);
+        if pipeline == .mesh {
+            self.gpu.drawIndexed(node.meshIndexFirst, node.meshIndexCount);
+        } else {
+            self.gpu.drawSkinned(node.meshIndexFirst, node.meshIndexCount);
+        }
         self.drawCalls += 1;
-
-        self.gpu.setDepthMode(.disabled);
-        self.gpu.setShader(self.mtlShader);
-        self.gpu.setVertexBuffer(self.mtlVbuf);
-        self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
-        self.gpu.setTexture(0, self.currentTexture);
     }
 
-    drawSkinnedMesh :: (self: *UIRenderer, node: RenderNode) {
-        if self.gpu == null { return; }
-        if self.skinShader == 0 { return; }
-        if node.meshIndexCount <= 0 { return; }
-        if node.meshIndexFirst < 0 { return; }
-        if node.meshIndexFirst + node.meshIndexCount > self.skinIndexCount { return; }
-
-        // The pending 2D batch belongs under the mesh in paint order, and the
-        // pipeline swap below would otherwise draw it with the mesh shader.
-        self.flush();
-        self.sendClips();
-
-        col := node.meshTint;
-        tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
-        mvp := node.meshTransform;
-
-        self.gpu.setDepthMode(.less);
-        self.gpu.setShader(self.skinShader);
-        self.gpu.setVertexBuffer(self.skinVbuf);
-        self.gpu.setIndexBuffer(self.skinIbuf);
-        self.gpu.setVertexConstants(1, *mvp.data[0], 64);
-        self.gpu.setVertexConstants(2, *tint[0], 16);
-        self.gpu.drawSkinned(node.meshIndexFirst, node.meshIndexCount);
-        self.drawCalls += 1;
-
-        self.gpu.setDepthMode(.disabled);
-        self.gpu.setShader(self.mtlShader);
-        self.gpu.setVertexBuffer(self.mtlVbuf);
-        self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
-        self.gpu.setTexture(0, self.currentTexture);
+    // Makes the GPU draw in `pipeline`, binding its state only when the GPU
+    // draws in another. Both 3D passes test depth by `.less`.
+    usePipeline :: (self: *UIRenderer, pipeline: Pipeline) {
+        if self.pipeline == pipeline { return; }
+        match pipeline {
+            case .ui: {
+                self.gpu.setDepthMode(.disabled);
+                self.gpu.setShader(self.mtlShader);
+                self.gpu.setVertexBuffer(self.mtlVbuf);
+                self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
+            }
+            case .mesh: {
+                if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
+                self.gpu.setShader(self.meshShader);
+                self.gpu.setVertexBuffer(self.meshVbuf);
+                self.gpu.setIndexBuffer(self.meshIbuf);
+            }
+            case .skinned: {
+                if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
+                self.gpu.setShader(self.skinShader);
+                self.gpu.setVertexBuffer(self.skinVbuf);
+                self.gpu.setIndexBuffer(self.skinIbuf);
+            }
+        }
+        self.pipeline = pipeline;
     }
 
     // The triangles `paths` holds, batched with the rest of the 2D pass.
