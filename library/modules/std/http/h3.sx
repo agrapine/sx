@@ -1,0 +1,429 @@
+// The HTTP/3 provider of std/http: Acceptor (an http.H3Acceptor) serves
+// HTTP/3 over QUIC, with ngtcp2 and nghttp3 on AWS-LC, on UDP sockets with
+// SO_REUSEPORT, one for each shard of an http.Server. On Linux a socket takes
+// its datagrams in batches with recvmmsg and UDP_GRO, and sends the packets of
+// each connection in batches with sendmmsg and UDP_SEGMENT. Importing it
+// compiles the QUIC engine; the HTTP facade itself does not.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/c.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/io.sx";
+@import "modules/std/time.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/list.sx";
+@import "vendors/ngtcp2/ngtcp2.sx";
+
+Err :: error {
+    Read;    // a file of fromFiles does not read
+    Cert;    // the chain or the key does not parse, or the key does not match
+}
+
+// The datagrams of one receive call. A datagram that GRO joined holds up to
+// 64 KiB.
+private RX_BATCH :: 16;
+private RX_CAP :: 65536;
+// The batches of packets of one send call. The kernel takes at most 64
+// segments and 65535 bytes in one UDP_SEGMENT send.
+private TX_BATCH :: 16;
+private TX_CAP :: 65000;
+// The first chunk of the arena of the handlers of a shard.
+private ARENA_FIRST :: 16384;
+
+// The QUIC server context: the certificate chain, the key and a dedicated
+// TLS 1.3 context that offers only h3. It MUST outlive each Server that
+// borrows it through Config.h3.
+Acceptor :: struct {
+    ctx: *void = ---;
+    a: Allocator = ---;
+    // The connections of each shard. Null gives no limit.
+    maxConns: ?i64 = null;
+
+    // An acceptor of the PEM certificate chain `certPem` and the private key
+    // `keyPem`, from `context.allocator`. A connection with no packet for
+    // `idleTimeoutMs` closes. Null gives no idle timeout.
+    fromPem :: (certPem: []u8, keyPem: []u8, idleTimeoutMs: ?i64 = 30000) -> (*Acceptor, !Err) {
+        idle := idleTimeoutMs ?? 0;
+        ctx := ngtcp2.sx_h3_ctx_server(certPem.ptr, certPem.len as usize, keyPem.ptr, keyPem.len as usize, idle) ?? { raise .Cert; };
+        a := context.allocator;
+        s := mem.create(a, Acceptor);
+        s.* = .{ ctx = ctx, a = a };
+        return s;
+    }
+
+    // `fromPem` of the PEM files at `certPath` and `keyPath`.
+    fromFiles :: (certPath: string, keyPath: string, idleTimeoutMs: ?i64 = 30000) -> (*Acceptor, !Err) {
+        cert := fs.readFile(certPath) catch { raise .Read; };
+        defer mem.free(context.allocator, cert);
+        key := fs.readFile(keyPath) catch { raise .Read; };
+        defer mem.free(context.allocator, key);
+        return Acceptor.fromPem(.{ ptr = cert.ptr, len = cert.len }, .{ ptr = key.ptr, len = key.len }, idleTimeoutMs);
+    }
+
+    deinit :: (self: *Acceptor) {
+        ngtcp2.sx_h3_ctx_free(self.ctx);
+        mem.free(self.a, self);
+    }
+}
+
+// The UDP socket of one shard, its QUIC connections and its buffers.
+private Shard :: struct {
+    fd: i32 = -1;
+    q: *void = null;
+    rx: [*]u8 = null;
+    tx: [*]u8 = null;
+    // Set where the kernel refused a UDP_SEGMENT send: each packet then goes
+    // in a datagram of its own.
+    gsoRefused: bool = false;
+}
+
+// The shards of one Server.
+Runner :: struct {
+    acc: *Acceptor;
+    a: Allocator;
+    handler: http.Handler;
+    shards: [*]*Shard = null;
+    n: i64 = 0;
+    stopping: atomic.Atomic(bool) = .{ value = false };
+}
+
+impl http.H3Acceptor for Acceptor {
+    bind :: (self: *Acceptor, bindAddr: string, port: i64, shards: i64, handler: http.Handler) -> ?http.H3Runner {
+        if shards < 1 { return null; }
+        a := self.a;
+        arr : [*]*Shard = mem.alloc(a, *Shard, shards).ptr;
+        if arr == null { return null; }
+        r := mem.create(a, Runner);
+        r.* = .{ acc = self, a = a, handler = handler, shards = arr };
+        while r.n < shards {
+            sh := mem.create(a, Shard);
+            sh.* = .{};
+            arr[r.n] = sh;
+            r.n += 1;
+            if !openShard(sh, self, bindAddr, port) {
+                closeRunner(r);
+                return null;
+            }
+        }
+        return r;
+    }
+}
+
+impl http.H3Runner for Runner {
+    serve :: (self: *Runner, index: i64) {
+        if index < 0 or index >= self.n { return; }
+        serveShard(self, self.shards[index]);
+    }
+
+    stop :: (self: *Runner) {
+        self.stopping.store(true, .seqCst);
+    }
+
+    close :: (self: *Runner) {
+        closeRunner(self);
+    }
+}
+
+private closeRunner :: (r: *Runner) {
+    k : i64 = 0;
+    while k < r.n {
+        sh := r.shards[k];
+        if sh.q != null { ngtcp2.sx_h3_shard_free(sh.q); }
+        if sh.fd >= 0 { c.close(sh.fd); }
+        if sh.rx != null { r.a.deallocBytes(sh.rx); }
+        if sh.tx != null { r.a.deallocBytes(sh.tx); }
+        mem.free(r.a, sh);
+        k += 1;
+    }
+    r.a.deallocBytes(r.shards);
+    mem.free(r.a, r);
+}
+
+private setInt :: (fd: i32, level: i32, name: i32, v: i32) -> bool {
+    return socket.setsockopt(fd, level, name, *v, 4) == 0;
+}
+
+// Binds the UDP socket of `sh` and makes its QUIC shard. False where a step
+// fails; `closeRunner` frees what it made.
+private openShard :: (sh: *Shard, acc: *Acceptor, bindAddr: string, port: i64) -> bool {
+    text := if bindAddr.len > 0 then bindAddr else "0.0.0.0";
+    addr, ok := socket.parseAddr(text, port);
+    if !ok { return false; }
+    fd := socket.socket(sysio.familyOf(*addr), socket.SOCK_DGRAM, 0);
+    if fd < 0 { return false; }
+    sh.fd = fd;
+    socket.setCloexec(fd);
+    if !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, 1) { return false; }
+    if socket.bindTo(fd, *addr) != 0 or !socket.setNonblocking(fd) { return false; }
+    _ = setInt(fd, socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20);
+    _ = setInt(fd, socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20);
+    inline if @host.os == .linux {
+        // A kernel without UDP_GRO gives each datagram alone.
+        _ = setInt(fd, sysio.SOL_UDP, sysio.UDP_GRO, 1);
+    }
+    local := sysio.localOf(fd);
+    sh.q = ngtcp2.sx_h3_shard_new(acc.ctx, *local.buf[0], local.len, acc.maxConns ?? 0) ?? { return false; };
+    sh.rx = mem.alloc(acc.a, u8, RX_BATCH * RX_CAP).ptr;
+    sh.tx = mem.alloc(acc.a, u8, TX_BATCH * TX_CAP).ptr;
+    return sh.rx != null and sh.tx != null;
+}
+
+// Serves `sh` until a stop or a cancel: takes the datagrams that wait, runs
+// the handler of each complete request, runs the due timers, sends, then
+// waits for a datagram or the next timer.
+private serveShard :: (r: *Runner, sh: *Shard) {
+    arena := mem.LocalArena.init(ARENA_FIRST, r.a);
+    defer arena.deinit();
+    while !r.stopping.load(.acquire) {
+        receive(sh);
+        dispatch(r, sh, *arena);
+        ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
+        send(sh);
+        at : u64 = 0;
+        deadline : ?i64 = null;
+        if ngtcp2.sx_h3_shard_expiry(sh.q, *at) != 0 and at < (i64.max as u64) { deadline = at as i64; }
+        _, e := socket.awaitReady(sh.fd, .read, deadline);
+        if e { return; }
+    }
+}
+
+// Gives each datagram that waits in the socket to the QUIC shard.
+private receive :: (sh: *Shard) {
+    inline if @host.os == .linux {
+        msgs : [RX_BATCH]sysio.MMsgHdr = ---;
+        iov : [RX_BATCH]sysio.IoVec = ---;
+        names : [RX_BATCH]NetAddress = ---;
+        ctl : [RX_BATCH][8]u64 = ---;
+        while true {
+            for i in 0..RX_BATCH {
+                iov[i] = .{ base = *sh.rx[i * RX_CAP], len = RX_CAP };
+                msgs[i] = .{ hdr = .{ name = *names[i].buf[0], nameLen = 128, iov = *iov[i], iovLen = 1, control = *ctl[i][0], controlLen = 64 } };
+            }
+            n := sysio.recvmmsg(sh.fd, *msgs[0], RX_BATCH, 0, null);
+            if n <= 0 { return; }
+            ts := time.monoNs() as u64;
+            for i in 0..n {
+                len := msgs[i].len as i64;
+                seg := groSize(*msgs[i].hdr) ?? len;
+                if seg <= 0 { seg = len; }
+                off : i64 = 0;
+                while off < len {
+                    m := if len - off < seg then len - off else seg;
+                    ngtcp2.sx_h3_shard_recv(sh.q, *sh.rx[i * RX_CAP + off], m, *names[i].buf[0], msgs[i].hdr.nameLen, 0, ts);
+                    off += m;
+                }
+            }
+            if n < RX_BATCH { return; }
+        }
+    } else {
+        from : NetAddress = .{};
+        while true {
+            from.len = 128;
+            n := sysio.recvfrom(sh.fd, sh.rx, RX_CAP, 0, *from.buf[0], *from.len);
+            if n <= 0 { return; }
+            ngtcp2.sx_h3_shard_recv(sh.q, sh.rx, n as i64, *from.buf[0], from.len, 0, time.monoNs() as u64);
+        }
+    }
+}
+
+inline if @host.os == .linux {
+    // The segment size of a datagram that GRO joined, from its control
+    // messages; null where the kernel did not join it.
+    private groSize :: (m: *sysio.MsgHdr) -> ?i64 {
+        base : [*]u8 = m.control;
+        off : i64 = 0;
+        total := m.controlLen as i64;
+        while off + sysio.CMSG_HDR <= total {
+            h := @reinterpret(*sysio.CmsgHdr, *base[off]);
+            if h.len < sysio.CMSG_HDR { return null; }
+            if h.level == sysio.SOL_UDP and h.kind == sysio.UDP_GRO {
+                return @reinterpret(*i32, *base[off + sysio.CMSG_HDR]).* as i64;
+            }
+            off += (h.len as i64 + 7) & ~7;
+        }
+        return null;
+    }
+}
+
+// Sends the packets that the QUIC shard has for its connections.
+private send :: (sh: *Shard) {
+    outs : [TX_BATCH]ngtcp2.Out = ---;
+    lens : [TX_BATCH]i64 = ---;
+    while true {
+        ts := time.monoNs() as u64;
+        k : i64 = 0;
+        while k < TX_BATCH {
+            n := ngtcp2.sx_h3_shard_flush(sh.q, *sh.tx[k * TX_CAP], TX_CAP, *outs[k], ts);
+            if n <= 0 { break; }
+            lens[k] = n;
+            k += 1;
+        }
+        if k == 0 { return; }
+        sendBatches(sh, outs[0 .. k], lens[0 .. k]);
+        if k < TX_BATCH { return; }
+    }
+}
+
+// Sends the segments of batch `k` one datagram each.
+private sendSplit :: (sh: *Shard, out: *ngtcp2.Out, k: i64, len: i64) {
+    seg := if out.gso > 0 then out.gso else len;
+    off : i64 = 0;
+    while off < len {
+        m := if len - off < seg then len - off else seg;
+        _ = sysio.sendto(sh.fd, *sh.tx[k * TX_CAP + off], m, 0, *out.addr[0], out.addrLen);
+        off += m;
+    }
+}
+
+// Sends the batches of `outs`. A datagram that the socket does not take is
+// lost, and QUIC sends its frames again.
+private sendBatches :: (sh: *Shard, outs: []ngtcp2.Out, lens: []i64) {
+    inline if @host.os == .linux {
+        msgs : [TX_BATCH]sysio.MMsgHdr = ---;
+        iov : [TX_BATCH]sysio.IoVec = ---;
+        ctl : [TX_BATCH][3]u64 = ---;
+        n := outs.len;
+        for i in 0..n {
+            iov[i] = .{ base = *sh.tx[i * TX_CAP], len = lens[i] };
+            msgs[i] = .{ hdr = .{ name = *outs[i].addr[0], nameLen = outs[i].addrLen, iov = *iov[i], iovLen = 1 } };
+            if !sh.gsoRefused and outs[i].gso > 0 and lens[i] > outs[i].gso {
+                p := @reinterpret([*]u8, *ctl[i][0]);
+                h := @reinterpret(*sysio.CmsgHdr, p);
+                h.* = .{ len = (sysio.CMSG_HDR + 2) as usize, level = sysio.SOL_UDP, kind = sysio.UDP_SEGMENT };
+                @reinterpret(*u16, *p[sysio.CMSG_HDR]).* = outs[i].gso as u16;
+                msgs[i].hdr.control = p;
+                msgs[i].hdr.controlLen = 24;
+            }
+        }
+        at : i64 = 0;
+        while at < n {
+            m := sysio.sendmmsg(sh.fd, *msgs[at], (n - at) as u32, 0);
+            if m > 0 {
+                at += m as i64;
+                continue;
+            }
+            err := posix.errno();
+            if (err == posix.EIO or err == posix.EINVAL) and msgs[at].hdr.controlLen > 0 {
+                // The device or the kernel takes no UDP_SEGMENT send.
+                sh.gsoRefused = true;
+                while at < n {
+                    sendSplit(sh, *outs[at], at, lens[at]);
+                    at += 1;
+                }
+                return;
+            }
+            if err == posix.EINTR { continue; }
+            // Skip the batch the socket refused.
+            at += 1;
+        }
+    } else {
+        for i in 0..outs.len { sendSplit(sh, *outs[i], i, lens[i]); }
+    }
+}
+
+// Runs the handler of each complete request, and gives its response to the
+// QUIC shard.
+private dispatch :: (r: *Runner, sh: *Shard, arena: *mem.LocalArena) {
+    q : ngtcp2.Req = ---;
+    while ngtcp2.sx_h3_shard_next(sh.q, *q) != 0 {
+        push .{ allocator = arena } {
+            respond(r, *q);
+        }
+        arena.reset();
+    }
+}
+
+private lowerInto :: (s: string) -> string {
+    for i in 0..s.len {
+        ch := s[i];
+        if ch >= 'A' and ch <= 'Z' {
+            out : [*]u8 = mem.alloc(context.allocator, u8, s.len).ptr;
+            for j in 0..s.len {
+                b := s[j];
+                out[j] = if b >= 'A' and b <= 'Z' then b + ' ' else b;
+            }
+            return .{ ptr = out, len = s.len };
+        }
+    }
+    return s;
+}
+
+private trimOws :: (s: string) -> string {
+    a : i64 = 0;
+    b := s.len;
+    while a < b and (s[a] == ' ' or s[a] == '\t') { a += 1; }
+    while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t' or s[b - 1] == '\r') { b -= 1; }
+    return s[a .. b];
+}
+
+private decimalOf :: (n: i64) -> string {
+    digits : [20]u8 = ---;
+    i : i64 = 20;
+    v := n;
+    while true {
+        i -= 1;
+        digits[i] = ('0' + (v % 10) as u8);
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    out : [*]u8 = mem.alloc(context.allocator, u8, 20 - i).ptr;
+    for j in 0..(20 - i) { out[j] = digits[i + j]; }
+    return .{ ptr = out, len = 20 - i };
+}
+
+// Runs the handler on the request `q` in the current arena, and submits its
+// response: the status, content-type, content-length, the fields of
+// `h2Headers` and of `extraHeaders`, and the body. A HEAD request, a 204 and
+// a 304 get no body.
+private respond :: (r: *Runner, q: *ngtcp2.Req) {
+    heads : [*]http.H2Header = mem.alloc(context.allocator, http.H2Header, q.nfields + 1).ptr;
+    for i in 0..q.nfields { heads[i] = .{ name = q.fields[2 * i], value = q.fields[2 * i + 1] }; }
+    req : http.Request = .{
+        method = q.method, path = q.path, version = "HTTP/3",
+        authority = q.authority,
+        headers = heads[0 .. q.nfields],
+        body = q.body,
+    };
+    resp : http.Response = .{};
+    resp.h2Headers.allocator = context.allocator;
+    h := r.handler;
+    h(*req, *resp);
+    body := resp.content();
+    if resp.joined.len > 0 { body = resp.joined.items; }
+    fields : List(string) = .{ allocator = context.allocator };
+    if resp.contentType.len > 0 {
+        fields.append("content-type");
+        fields.append(resp.contentType);
+    }
+    noBody := resp.status == 204 or resp.status == 304 or (resp.status >= 100 and resp.status < 200);
+    if !noBody {
+        fields.append("content-length");
+        fields.append(decimalOf(body.len));
+    }
+    for f in resp.h2Headers.items {
+        fields.append(lowerInto(f.name));
+        fields.append(f.value);
+    }
+    x := resp.extraHeaders;
+    at : i64 = 0;
+    while at < x.len {
+        e := at;
+        while e < x.len and x[e] != '\n' { e += 1; }
+        line := x[at .. e];
+        colon : i64 = 0;
+        while colon < line.len and line[colon] != ':' { colon += 1; }
+        if colon > 0 and colon < line.len {
+            fields.append(lowerInto(trimOws(line[0 .. colon])));
+            fields.append(trimOws(line[colon + 1 .. line.len]));
+        }
+        at = e + 1;
+    }
+    withBody : i32 = if noBody or req.method == "HEAD" then 0 else 1;
+    _ = ngtcp2.sx_h3_respond(q.stream, resp.status as i32, fields.items.ptr, fields.len / 2, body.ptr, body.len, withBody);
+    http.releaseHold(resp.hold);
+    resp.hold = null;
+}

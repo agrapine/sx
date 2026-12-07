@@ -1,0 +1,151 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/test.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/core.sx";
+@import "vendors/ngtcp2/ngtcp2.sx";
+h3 :: @import "modules/std/http/h3.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-https/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-https/key.pem";
+
+// Runs the server of a test as a task of `context.io`.
+Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+Reply :: struct {
+    status: i64 = 0;
+    body: string = "";
+}
+
+// Sends one request over HTTP/3 to 127.0.0.1:`port` from a UDP socket of its
+// own, and gives the reply; null where none came in 5 seconds.
+h3Request :: (port: i64, method: string, path: string) -> ?Reply {
+    ctx := ngtcp2.sx_h3_ctx_client() ?? { return null; };
+    defer ngtcp2.sx_h3_ctx_free(ctx);
+    local, lok := socket.parseAddr("127.0.0.1", 0);
+    if !lok { return null; }
+    fd := socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 0);
+    if fd < 0 { return null; }
+    defer c.close(fd);
+    if socket.bindTo(fd, *local) != 0 or !socket.setNonblocking(fd) { return null; }
+    la := sysio.localOf(fd);
+    sh := ngtcp2.sx_h3_shard_new(ctx, *la.buf[0], la.len, 0) ?? { return null; };
+    defer ngtcp2.sx_h3_shard_free(sh);
+    remote, rok := socket.parseAddr("127.0.0.1", port);
+    if !rok { return null; }
+    host : [10]u8 = .[ 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0 ];
+    if ngtcp2.sx_h3_client_connect(sh, *remote.buf[0], remote.len, *host[0], time.monoNs() as u64) != 0 { return null; }
+    buf : [*]u8 = mem.alloc(context.allocator, u8, 65536).ptr;
+    defer context.allocator.deallocBytes(buf);
+    out : ngtcp2.Out = ---;
+    from : NetAddress = .{};
+    authority := "localhost";
+    deadline := time.monoNs() + 5000000000;
+    while time.monoNs() < deadline {
+        _ = ngtcp2.sx_h3_client_request(sh, method.ptr, method.len, path.ptr, path.len, authority.ptr, authority.len);
+        while true {
+            n := ngtcp2.sx_h3_shard_flush(sh, buf, 65000, *out, time.monoNs() as u64);
+            if n <= 0 { break; }
+            seg := if out.gso > 0 then out.gso else n;
+            off : i64 = 0;
+            while off < n {
+                m := if n - off < seg then n - off else seg;
+                _ = sysio.sendto(fd, *buf[off], m, 0, *out.addr[0], out.addrLen);
+                off += m;
+            }
+        }
+        st : i32 = 0;
+        body : string = "";
+        if ngtcp2.sx_h3_client_response(sh, *st, *body) != 0 {
+            return Reply{ status = st as i64, body = mem.clone(context.allocator, body) };
+        }
+        wait := time.monoNs() + 20000000;
+        at : u64 = 0;
+        if ngtcp2.sx_h3_shard_expiry(sh, *at) != 0 and at < (wait as u64) { wait = at as i64; }
+        _ = socket.awaitReady(fd, .read, wait) catch { false };
+        while true {
+            from.len = 128;
+            n := sysio.recvfrom(fd, buf, 65536, 0, *from.buf[0], *from.len);
+            if n <= 0 { break; }
+            ngtcp2.sx_h3_shard_recv(sh, buf, n as i64, *from.buf[0], from.len, 0, time.monoNs() as u64);
+        }
+        ngtcp2.sx_h3_shard_expire(sh, time.monoNs() as u64);
+    }
+    return null;
+}
+
+BIG :: 300000;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/hello" {
+        resp.body = "hello h3";
+        resp.addHeader("X-Proto", req.version);
+        return;
+    }
+    if req.path == "/big" {
+        p : [*]u8 = mem.alloc(context.allocator, u8, BIG).ptr;
+        for i in 0..BIG { p[i] = ('a' + (i % 26) as u8); }
+        resp.body = .{ ptr = p, len = BIG };
+        return;
+    }
+    if req.path == "/agent" {
+        resp.body = http.findHeader(req, "user-agent");
+        return;
+    }
+    resp.status = 404;
+    resp.body = "missing";
+}
+
+@test("HTTP/3 serves GET, HEAD, a 404 and a body of several hundred KiB over QUIC") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        hello := h3Request(srv.cfg.port, "GET", "/hello") ?? { @panic("no reply to GET /hello"); };
+        defer mem.free(context.allocator, hello.body);
+        try test.expectEqual(hello.status, 200);
+        try test.expect(hello.body == "hello h3", "GET /hello body");
+
+        head := h3Request(srv.cfg.port, "HEAD", "/hello") ?? { @panic("no reply to HEAD /hello"); };
+        defer mem.free(context.allocator, head.body);
+        try test.expectEqual(head.status, 200);
+        try test.expectEqual(head.body.len, 0);
+
+        missing := h3Request(srv.cfg.port, "GET", "/nope") ?? { @panic("no reply to GET /nope"); };
+        defer mem.free(context.allocator, missing.body);
+        try test.expectEqual(missing.status, 404);
+        try test.expect(missing.body == "missing", "404 body");
+
+        big := h3Request(srv.cfg.port, "GET", "/big") ?? { @panic("no reply to GET /big"); };
+        defer mem.free(context.allocator, big.body);
+        try test.expectEqual(big.status, 200);
+        try test.expectEqual(big.body.len, BIG);
+        ok := true;
+        for i in 0..BIG { if big.body[i] != ('a' + (i % 26) as u8) { ok = false; break; } }
+        try test.expect(ok, "GET /big bytes");
+    }
+}
