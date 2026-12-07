@@ -1,0 +1,260 @@
+@import "modules/std.sx";
+@import "modules/std/pg.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/test.sx";
+
+private expectHex :: (b: []u8, want: string) -> !test.TestError {
+    out : [64]u8 = ---;
+    for i in 0..b.len {
+        out[i * 2] = encoding.hexDigit(((b[i] >> 4) & 0xF) as i64);
+        out[i * 2 + 1] = encoding.hexDigit((b[i] & 0xF) as i64);
+    }
+    try test.expectEqual(out[0 .. b.len * 2], want);
+}
+
+@test("HMAC-SHA-256 and PBKDF2-HMAC-SHA-256 give the RFC 4231 and RFC 7914 vectors") {
+    mac := pg.hmacSha256("Jefe", "what do ya want for nothing?");
+    try expectHex(mac[..], "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    long : [131]u8 = ---;
+    for i in 0..131 { long[i] = 0xaa; }
+    mac2 := pg.hmacSha256(long[..], "Test Using Larger Than Block-Size Key - Hash Key First");
+    try expectHex(mac2[..], "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    k1 := pg.pbkdf2Sha256("password", "salt", 1);
+    try expectHex(k1[..], "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    k2 := pg.pbkdf2Sha256("password", "salt", 4096);
+    try expectHex(k2[..], "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+}
+
+@test("a query parses its statement once on a connection") {
+    cn : pg.Conn = .{ alloc = context.allocator };
+    defer cn.deinit();
+    first := pg.putQuery(*cn, "SELECT $1", .[.integer(7)]);
+    try test.expect(first);
+    try test.expectEqual(cn.wbuf.items[0], 'P');
+    // Parse: "s0\0" "SELECT $1\0", one parameter of the type int8.
+    try test.expectEqual(cn.wbuf.items[5 .. 8], "s0\x00");
+    try test.expectEqual(pg.readInt(cn.wbuf.items[20 .. 24]), 20);
+    cn.wbuf.clear();
+    again := pg.putQuery(*cn, "SELECT $1", .[.integer(7)]);
+    try test.expect(!again);
+    try test.expectEqual(cn.wbuf.items[0], 'B');
+    try test.expectEqual(cn.stmts.len, 1);
+}
+
+@test("a DataRow gives each column, and -1 for a NULL") {
+    cn : pg.Conn = .{ alloc = context.allocator };
+    defer cn.deinit();
+    row : [16]u8 = .[0, 2, 0, 0, 0, 4, 0xff, 0xff, 0xff, 0xd6, 0xff, 0xff, 0xff, 0xff, 0, 0];
+    try test.expect(pg.takeRow(*cn, row[0 .. 14]));
+    try test.expectEqual(cn.fields.len, 2);
+    f := cn.fields.items[0];
+    try test.expectEqual(pg.readInt(row[f.at .. f.at + f.len]), -42);
+    try test.expectEqual(cn.fields.items[1].len, -1);
+    try test.expect(!pg.takeRow(*cn, row[0 .. 9]));
+}
+
+// A PostgreSQL server of one connection, which answers four queries as the
+// test expects them, and keeps the type of each message of the client.
+FakeServer :: struct {
+    listener: i32;
+    alloc: Allocator;
+    seen: List(u8);
+    password: string = "";
+}
+
+// Reads `n` bytes into `buf`, from its start, and gives them.
+private readExact :: (fd: i32, buf: []u8, n: i64) -> ?[]u8 {
+    if n > buf.len { return null; }
+    at : i64 = 0;
+    while at < n {
+        k := c.read(fd, *buf[at], n - at);
+        if k <= 0 { return null; }
+        at += k;
+    }
+    buf[0 .. n]
+}
+
+private send :: (fd: i32, b: *List(u8)) {
+    at : i64 = 0;
+    while at < b.len {
+        k := c.write(fd, *b.items[at], b.len - at);
+        if k <= 0 { return; }
+        at += k;
+    }
+    b.clear();
+}
+
+// Reads messages up to a Sync, and adds their types to `seen`.
+private readBatch :: (fd: i32, seen: *List(u8)) -> bool {
+    head : [5]u8 = ---;
+    body : [512]u8 = ---;
+    while true {
+        _ = readExact(fd, head[..], 5) ?? { return false; };
+        n := pg.readInt(head[1 .. 5]);
+        _ = readExact(fd, body[..], n - 4) ?? { return false; };
+        seen.append(head[0]);
+        if head[0] == 'S' {
+            seen.append('|');
+            return true;
+        }
+    }
+    false
+}
+
+private rowsOf :: (b: *List(u8), parsed: bool, names: []string) {
+    if parsed {
+        at := pg.beginMsg(b, '1');
+        pg.endMsg(b, at);
+    }
+    at := pg.beginMsg(b, '2');
+    pg.endMsg(b, at);
+    at = pg.beginMsg(b, 'T');
+    pg.putI16(b, 2);
+    pg.putStr(b, "id");
+    pg.putI32(b, 0);
+    pg.putI16(b, 0);
+    pg.putI32(b, pg.OID_INT4);
+    pg.putI16(b, 4);
+    pg.putI32(b, -1);
+    pg.putI16(b, 1);
+    pg.putStr(b, "name");
+    pg.putI32(b, 0);
+    pg.putI16(b, 0);
+    pg.putI32(b, pg.OID_TEXT);
+    pg.putI16(b, -1);
+    pg.putI32(b, -1);
+    pg.putI16(b, 1);
+    pg.endMsg(b, at);
+    for name, i in names, 0.. {
+        at = pg.beginMsg(b, 'D');
+        pg.putI16(b, 2);
+        pg.putI32(b, 4);
+        pg.putI32(b, i + 1);
+        if name.len == 0 {
+            pg.putI32(b, -1);
+        } else {
+            pg.putI32(b, name.len);
+            pg.putBytes(b, name);
+        }
+        pg.endMsg(b, at);
+    }
+    at = pg.beginMsg(b, 'C');
+    pg.putStr(b, "SELECT 2");
+    pg.endMsg(b, at);
+    at = pg.beginMsg(b, 'Z');
+    b.append('I');
+    pg.endMsg(b, at);
+}
+
+fakeEntry :: (arg: *void) -> *void @abi(.c) {
+    s : *FakeServer = arg;
+    fd := socket.accept(s.listener) catch -1;
+    if fd < 0 { return null; }
+    defer c.close(fd);
+    b : List(u8) = .{};
+    defer b.deinit();
+    buf : [512]u8 = ---;
+    head := readExact(fd, buf[..], 4) ?? { return null; };
+    _ = readExact(fd, buf[..], pg.readInt(head) - 4) ?? { return null; };
+    at := pg.beginMsg(*b, 'R');
+    pg.putI32(*b, 3);
+    pg.endMsg(*b, at);
+    send(fd, *b);
+    ph := readExact(fd, buf[..], 5) ?? { return null; };
+    pw := readExact(fd, buf[..], pg.readInt(ph[1 .. 5]) - 4) ?? { return null; };
+    s.password = mem.clone(s.alloc, pw[0 .. pw.len - 1]);
+    at = pg.beginMsg(*b, 'R');
+    pg.putI32(*b, 0);
+    pg.endMsg(*b, at);
+    at = pg.beginMsg(*b, 'S');
+    pg.putStr(*b, "server_version");
+    pg.putStr(*b, "18.0");
+    pg.endMsg(*b, at);
+    at = pg.beginMsg(*b, 'Z');
+    b.append('I');
+    pg.endMsg(*b, at);
+    send(fd, *b);
+    // A new statement, then the same one, then one the server refuses, then
+    // that one again.
+    if !readBatch(fd, *s.seen) { return null; }
+    rowsOf(*b, true, .["ada", "bo"]);
+    send(fd, *b);
+    if !readBatch(fd, *s.seen) { return null; }
+    rowsOf(*b, false, .[""]);
+    send(fd, *b);
+    if !readBatch(fd, *s.seen) { return null; }
+    at = pg.beginMsg(*b, 'E');
+    b.append('S');
+    pg.putStr(*b, "ERROR");
+    b.append('M');
+    pg.putStr(*b, "boom");
+    b.append(0);
+    pg.endMsg(*b, at);
+    at = pg.beginMsg(*b, 'Z');
+    b.append('I');
+    pg.endMsg(*b, at);
+    send(fd, *b);
+    if !readBatch(fd, *s.seen) { return null; }
+    rowsOf(*b, true, .["cy"]);
+    send(fd, *b);
+    return null;
+}
+
+@test("a pool authenticates, prepares, reads binary rows, and parses a refused statement again") {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    try test.expect(lfd >= 0, "listener socket");
+    defer c.close(lfd);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+    try test.expectEqual(socket.listen(lfd, 4), 0);
+    port := socket.localPort(lfd) ?? { return test.expect(false, "localPort"); };
+    fake := FakeServer{ listener = lfd, alloc = context.allocator, seen = .{} };
+    defer {
+        fake.seen.deinit();
+        if fake.password.len > 0 { mem.free(context.allocator, fake.password); }
+    }
+    t := try thread.Thread.spawn(fakeEntry, *fake);
+
+    digits := intToString(port);
+    url := concat("postgres://u:s%33cret@127.0.0.1:", digits, "/db");
+    mem.free(context.allocator, digits);
+    pool := try pg.Pool.connect(.{ url = url, maxConns = 1 });
+    mem.free(context.allocator, url);
+    rows := try pool.query("SELECT id, name FROM t", .[]);
+    try test.expect(rows.next());
+    try test.expectEqual(rows.get(i64, 0), 1);
+    try test.expectEqual(rows.get(string, 1), "ada");
+    try test.expect(rows.next());
+    try test.expectEqual(rows.get(i32, 0), 2);
+    try test.expectEqual(rows.get(string, 1), "bo");
+    try test.expect(!rows.next());
+    try test.expect(rows.err == null);
+    try test.expectEqual(rows.affected, 2);
+
+    again := try pool.query("SELECT id, name FROM t", .[]);
+    try test.expect(again.next());
+    try test.expect(again.isNull(1));
+    again.close();
+
+    bad := try pool.query("SELECT nope", .[.text("x")]);
+    try test.expect(!bad.next());
+    be := bad.err ?? { return test.expect(false, "the refused statement has no error"); };
+    try test.expect(be == .Server);
+    try test.expectEqual(bad.message, "boom");
+
+    one := try pool.queryAll(FakeRow, "SELECT nope", .[.text("x")]);
+    try test.expectEqual(one.len, 1);
+    try test.expectEqual(one[0].name, "cy");
+    mem.free(context.allocator, one[0].name);
+    mem.free(context.allocator, one);
+    t.join();
+    try test.expectEqual(fake.password, "s3cret");
+    try test.expectEqual(fake.seen.items, "PBDES|BDES|PBDES|PBDES|");
+    pool.close();
+}
+
+FakeRow :: struct {
+    id: i64;
+    name: string;
+}

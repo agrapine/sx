@@ -1,0 +1,116 @@
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/proxy.sx";
+@import "modules/std/test.sx";
+
+private echo :: (rc: *http.RouteCtx) {
+    rc.resp.addHeader("x-upstream", "1");
+    rc.resp.contentType = "text/x-echo";
+    rc.resp.body = concat(rc.req.method, " ", rc.req.path, " ", rc.req.body, " ", http.findHeader(rc.req, "x-client"), " ", http.findHeader(rc.req, "connection"));
+}
+
+private contains :: (hay: string, needle: string) -> bool {
+    i := 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    false
+}
+
+private teapot :: (rc: *http.RouteCtx) { rc.text(418, "short and stout"); }
+
+up : ?*proxy.Upstream = null;
+
+private viaForward :: (rc: *http.RouteCtx) {
+    u := up ?? { return; };
+    u.forward(rc) catch { rc.text(599, "forward failed"); };
+}
+
+private fetch :: (method: string, port: i64, path: string, headers: string, body: string) -> (http.ClientResponse, !http.ClientErr) {
+    digits := intToString(port);
+    defer mem.free(context.allocator, digits);
+    url := concat("http://127.0.0.1:", digits, path);
+    defer mem.free(context.allocator, url);
+    b : http.ClientBody = .none;
+    if body.len > 0 { b = .bytes(body); }
+    http.Client.fetch(method, url, headers, b, .{ acceptCompression = false })
+}
+
+@test("an upstream forwards each method under a * route and through forward, and keeps its connections") {
+    ev : io.Evented = .{ threadLimit = 1 };
+    try ev.setup();
+    defer ev.deinit();
+    push .{ io = *ev } {
+        ur := http.Router.init(0);
+        defer ur.deinit();
+        ur.get("/api/:a/:b", echo);
+        ur.post("/api/:a", echo);
+        ur.get("/tea", teapot);
+        upstream := try http.Server.init(.{ bindAddr = "127.0.0.1", port = 0 }, *ur);
+        upPort := upstream.cfg.port;
+        digits := intToString(upPort);
+        target := concat("http://127.0.0.1:", digits);
+        mem.free(context.allocator, digits);
+        u := try proxy.Upstream.init(.{ upstream = target, maxConnsPerHost = 2, maxIdlePerHost = 2 });
+        up = u;
+        pr := http.Router.init(0);
+        defer pr.deinit();
+        pr.`any("/api/*", u.handler());
+        pr.get("/tea", viaForward);
+        edge := try http.Server.init(.{ bindAddr = "127.0.0.1", port = 0 }, *pr);
+        edgePort := edge.cfg.port;
+        pu := *upstream;
+        pe := *edge;
+        g : io.Group = .{};
+        g.async(||_{ pu } { pu.run(); });
+        g.async(||_{ pe } { pe.run(); });
+        defer {
+            pu.stop();
+            pe.stop();
+            g.await() catch {};
+            pu.close();
+            pe.close();
+            u.close();
+            up = null;
+            mem.free(context.allocator, target);
+        }
+
+        for k in 0..3 {
+            r := try fetch("GET", edgePort, "/api/x/y?q=1", "X-Client: c1\r\nConnection: keep-alive\r\n", "");
+            try test.expectEqual(r.status, 200);
+            try test.expectEqual(r.body, "GET /api/x/y?q=1  c1 ");
+            try test.expect(contains(r.headersRaw, "x-upstream: 1\r\n"), "the header of the upstream comes back");
+            try test.expect(contains(r.headersRaw, "Content-Type: text/x-echo\r\n"), "the content type of the upstream comes back");
+            r.deinit();
+        }
+        // Three requests in a row open at most one connection on each
+        // worker, and each goes back to its shard.
+        idle := 0;
+        opened := 0;
+        for *sh in u.shards {
+            idle += sh.idle.len;
+            opened += sh.open;
+        }
+        try test.expect(idle == opened and opened >= 1 and opened <= u.shards.len, "each upstream connection goes back to the shard of its worker");
+        r2 := try fetch("POST", edgePort, "/api/z", "", "payload");
+        try test.expectEqual(r2.body, "POST /api/z payload  ");
+        r2.deinit();
+        r3 := try fetch("GET", edgePort, "/api/only/three/segs", "", "");
+        try test.expectEqual(r3.status, 404);
+        r3.deinit();
+        r4 := try fetch("GET", edgePort, "/tea", "", "");
+        try test.expectEqual(r4.status, 418);
+        try test.expectEqual(r4.body, "short and stout");
+        r4.deinit();
+        r5 := try fetch("GET", edgePort, "/elsewhere", "", "");
+        try test.expectEqual(r5.status, 404);
+        r5.deinit();
+
+        // The upstream goes away: the edge answers 502.
+        pu.stop();
+        r6 := try fetch("GET", edgePort, "/api/x/y", "", "");
+        try test.expectEqual(r6.status, 502);
+        r6.deinit();
+    }
+}
