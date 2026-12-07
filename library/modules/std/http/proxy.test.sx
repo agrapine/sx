@@ -1,6 +1,8 @@
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 @import "modules/std/http/proxy.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/thread.sx";
 @import "modules/std/test.sx";
 
 private echo :: (rc: *http.RouteCtx) {
@@ -113,4 +115,84 @@ private fetch :: (method: string, port: i64, path: string, headers: string, body
         try test.expectEqual(r6.status, 502);
         r6.deinit();
     }
+}
+
+// An upstream of two connections, on a thread. On the first it answers the
+// request with a Content-Length of 100 and 3 bytes of the body, and
+// closes. On the second it answers nothing, and closes when the client
+// closes.
+Faulty :: struct {
+    listener: i32 = 0;
+    thread: thread.Thread = .{};
+}
+
+// Reads from `fd` up to the end of a request head.
+private readHead :: (fd: i32, buf: []u8) {
+    at : i64 = 0;
+    while at < buf.len {
+        n := c.read(fd, *buf[at], buf.len - at);
+        if n <= 0 { return; }
+        at += n;
+        if at >= 4 and buf[at - 4 .. at] == "\r\n\r\n" { return; }
+    }
+}
+
+faultyEntry :: (arg: *void) -> *void @abi(.c) {
+    f : *Faulty = arg;
+    buf : [4096]u8 = ---;
+    cut := socket.accept(f.listener) catch { return null; };
+    readHead(cut, buf[..]);
+    reply := "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
+    _ = c.write(cut, reply.ptr, reply.len);
+    c.close(cut);
+    mute := socket.accept(f.listener) catch { return null; };
+    while c.read(mute, *buf[0], buf.len) > 0 {}
+    c.close(mute);
+    null
+}
+
+@test("an upstream that closes in a body answers 502, and one that does not answer in time 504") {
+    f : Faulty = .{};
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    try test.expect(lfd >= 0, "listener socket");
+    f.listener = lfd;
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+    try test.expectEqual(socket.listen(lfd, 4), 0);
+    port := try test.expectNonNull(socket.localPort(lfd));
+    t, te := thread.Thread.spawn(faultyEntry, *f);
+    try test.expect(!te, "the upstream thread starts");
+    f.thread = t;
+    ev : io.Evented = .{ threadLimit = 1 };
+    try ev.setup();
+    defer ev.deinit();
+    push .{ io = *ev } {
+        digits := intToString(port);
+        target := concat("http://127.0.0.1:", digits);
+        mem.free(context.allocator, digits);
+        u := try proxy.Upstream.init(.{ upstream = target, responseTimeoutMs = 300 });
+        pr := http.Router.init(0);
+        defer pr.deinit();
+        pr.any("/*", u.handler());
+        edge := try http.Server.init(.{ bindAddr = "127.0.0.1", port = 0 }, *pr);
+        edgePort := edge.cfg.port;
+        pe := *edge;
+        g : io.Group = .{};
+        g.async(||_{ pe } { pe.run(); });
+        defer {
+            pe.stop();
+            g.await() catch {};
+            pe.close();
+            u.close();
+            mem.free(context.allocator, target);
+        }
+        cut := try fetch("GET", edgePort, "/cut", "", "");
+        try test.expectEqual(cut.status, 502);
+        cut.deinit();
+        mute := try fetch("GET", edgePort, "/mute", "", "");
+        try test.expectEqual(mute.status, 504);
+        mute.deinit();
+    }
+    f.thread.join();
+    c.close(lfd);
 }
