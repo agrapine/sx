@@ -987,41 +987,63 @@ main :: () -> i32 {
   socket with `SO_REUSEPORT` for each worker of the `.pinned` core of the
   caller (else one), and `run` serves each socket on its worker. A refused
   UDP bind is `HttpErr.Bind`. `Config.h3` with `unixPath` is `HttpErr.Config`.
+  An `AF_INET6` socket sets `IPV6_V6ONLY` from `Config.ipv6Only`. A socket
+  whose task does not start closes, and the kernel gives its datagrams to
+  the other sockets. `Server.stop` ends HTTP/3 at once, while the TCP
+  connections drain.
+- A request whose head holds more than `readBufCap` bytes of names and
+  values, or more than `maxHeaders` fields, gets a 431, and one whose body
+  holds more than `maxBody` bytes (else `readBufCap`) gets a 413. Its handler
+  does not run.
 - The handler is that of the TCP port: a request has `version` `"HTTP/3"`,
   its fields in `headers` (names in lower case), and its whole body in
-  `body`. The response gives its status, `contentType`, `content-length`,
-  the fields of `h2Headers` and `extraHeaders`, and its body. A `HEAD`
-  request, a 204 and a 304 get no body. A response that the handler streams
-  (`write`, or the producer of `stream`) goes out whole: the server gathers
-  its body before it sends the head. A producer that gives a fault turns the
-  response into a 500.
+  `body`. The response gives its status, `contentType` (where the handler
+  gave no `content-type` field), `content-length`, the fields of `h2Headers`
+  and `extraHeaders`, and its body. The fields of the connection
+  (`connection`, `keep-alive`, `proxy-connection`, `upgrade`) are left out.
+  A `HEAD` request, a 204 and a 304 get no body. A response that the handler
+  streams (`write`, or the producer of `stream`) goes out whole: the server
+  gathers its body before it sends the head. The response is a 500 where
+  its status is outside 200 to 599, where the handler gave a
+  `content-length` or `transfer-encoding` field, where it sets `upgrade`, or
+  where its producer gives a fault.
 - On a worker of a `.pinned` core the loop of the worker watches the socket,
   and the handler runs inline on its reactor fiber. A handler that parks
   goes on as a fiber of the worker with the arena of its request, and the
   socket serves its other connections in that time. Off a `.pinned` core
   each handler runs as a task.
-- A body that the request arena holds goes to the stream as a copy. Other
-  memory goes as it is: a handler that lends it sets `Response.hold`, whose
-  `done` runs once the stream is freed (after the peer acknowledged the
-  body, or when the stream or its connection ends first).
+- A body that the request arena holds goes to the stream as a copy (one of
+  at most 512 bytes in the stream itself). Other memory goes as it is: a
+  handler that lends it sets `Response.hold`, whose `done` runs once the
+  stream is freed (after the peer acknowledged the body, or when the stream
+  or its connection ends first, as after a `STOP_SENDING` of the peer).
+- A response that the stream cannot take (no memory) resets the stream with
+  `H3_INTERNAL_ERROR`. A socket keeps up to 256 freed streams with their
+  buffers for the next requests.
 - Each TCP response carries `alt-svc: h3=":<port>"; ma=86400`, unless the
   handler gave an `alt-svc` field of its own.
 - The QUIC context is TLS 1.3 only, with ALPN `h3`, and shares no session
   state with `Config.tls`. `Acceptor.fromFiles(cert, key, idleTimeoutMs)`
   and `fromPem` take an idle timeout (30 s by default, null for none).
-  `acceptor.maxConns` bounds the connections of each socket.
+  `acceptor.maxConns` bounds the connections of each socket (4096 by
+  default, null for no bound).
 - On Linux a socket takes its datagrams in batches of 16 with `recvmmsg` and
-  `UDP_GRO`, and sends the packets of each connection in batches with
+  `UDP_GRO`, at most 4 batches in one turn of a fiber, and sends the packets
+  of each connection in batches with
   `sendmmsg` and `UDP_SEGMENT`. Where the kernel refuses `UDP_SEGMENT`, the
   socket sends each packet alone from then on. Elsewhere it uses `recvfrom`
   and `sendto`. Packets that a full socket refuses (`EAGAIN`, `ENOBUFS`)
-  wait until the socket can take bytes.
+  wait until the socket can take bytes. A QUIC timer less than 1 ms away
+  (pacing) goes off on the next turn of the worker, and does not wait for
+  the whole-millisecond timeout of the loop.
 - The QUIC engine and its glue take their memory from the allocator of
   the acceptor (`context.allocator` of `fromPem`).
 - End-to-end tests: `library/modules/std/http/h3.test.sx` (GET, HEAD, a 404,
   a streamed body, a body of 300 KB, a request that a parked handler does
-  not hold up, the end of a response hold, and the `alt-svc` field of a TCP
-  response).
+  not hold up, the end of a response hold, the 500 of a framing field and
+  of a status out of range, the 431 and the 413 of the limits, a
+  `STOP_SENDING` of the client, `router.staticDir` with its 304, a `POST`
+  body, and the `alt-svc` field of a TCP response).
 
 ### Reverse proxy (alternative)
 
