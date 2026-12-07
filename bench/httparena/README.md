@@ -86,11 +86,12 @@ sorts them by the bytes of their message, and renders `sx/fortunes.sx` with
 `html.Template`, which escapes each message.
 
 The gateway stacks run the server twice. The `server` service runs
-`--backend 8085`: HTTP/1.1 on 8085 with `/baseline2`, `/json/{count}` and
-`/async-db`. The `proxy` service runs `--edge http://127.0.0.1:8085`: HTTP/2
+`--backend 8080`: HTTP/1.1 on 8080 with `/baseline2`, `/json/{count}` and
+`/async-db`, and `/baseline11`, which `benchmark.sh` probes on 8080 before it
+measures a stack. The `proxy` service runs `--edge http://127.0.0.1:8080`: HTTP/2
 over TLS on TCP 8443 and HTTP/3 on UDP 8443, `/static` from `/data/static`,
 and the other routes through a `proxy.Upstream` of `std/http/proxy`, which
-keeps HTTP/1.1 connections to 8085 for each worker. The proxy gets the CPUs
+keeps HTTP/1.1 connections to 8080 for each worker. The proxy gets the CPUs
 0 to 3 and the server 4 to 7 (`PROXY_CPUSET`, `SERVER_CPUSET`).
 
 ## Profiles
