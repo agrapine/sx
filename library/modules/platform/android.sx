@@ -562,7 +562,7 @@ AndroidPlatform :: struct {
 
     // Set by consumer code BEFORE `init` if a fixed design width is wanted.
     // When 0, the platform reports viewport = pixel (1:1 logical/physical),
-    // i.e. `dpiScale = 1.0`.
+    // i.e. `dpiScale = 1.0`. Read under `uiMutex` once the platform runs.
     logicalW: f32 = 0.0;
 
     // Panel refresh rate in Hz, used to pace runFrameLoop. Consumers
@@ -596,8 +596,10 @@ AndroidPlatform :: struct {
     eglConfig:  *void = null;
     eglSurface: ?*void = null;
 
-    // Pixel-size from ANativeWindow_get{Width,Height}; derived dpiScale
-    // (pixelW / logicalW when logicalW > 0, else 1.0).
+    // The viewport, under `uiMutex`, which `viewport` reads whole: the
+    // window's size in pixels and the scale derived from it (pixelW /
+    // logicalW when logicalW > 0, else 1.0). The UI thread changes it as the
+    // surface changes, and the render thread as it takes a window.
     pixelW:   i32 = 0;
     pixelH:   i32 = 0;
     dpiScale: f32 = 1.0;
@@ -711,6 +713,20 @@ AndroidPlatform :: struct {
         c.pthread_mutex_unlock(*self.uiMutex);
         on
     }
+
+    viewport :: (self: *AndroidPlatform) -> AndroidViewport {
+        c.pthread_mutex_lock(*self.uiMutex);
+        v := AndroidViewport{ pixelW = self.pixelW, pixelH = self.pixelH, dpiScale = self.dpiScale };
+        c.pthread_mutex_unlock(*self.uiMutex);
+        v
+    }
+}
+
+// The window's size in pixels and its scale, as one surface change left them.
+AndroidViewport :: struct {
+    pixelW:   i32;
+    pixelH:   i32;
+    dpiScale: f32;
 }
 
 // ── User-facing helpers for the consumer's `main = true` Activity ────────
@@ -763,10 +779,14 @@ sxAndroidDetachWindow :: (plat: *AndroidPlatform) {
     if w := window { ANativeWindow_release(w); }
 }
 
+// The window's new size in pixels, and the scale derived from it, which a
+// frame sees together. Call this from your Activity's `surfaceChanged`.
 sxAndroidSetViewport :: (plat: *AndroidPlatform, w: i32, h: i32) {
+    c.pthread_mutex_lock(*plat.uiMutex);
     plat.pixelW = w;
     plat.pixelH = h;
     sxAndroidRecomputeScale(plat);
+    c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
 // Query the panel's refresh rate (Activity.getWindow → getWindowManager
@@ -883,9 +903,7 @@ sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) {
     // interval is the current surface's.
     eglSwapInterval(plat.eglDisplay, 1);
     plat.eglSurface = surface;
-    plat.pixelW = ANativeWindow_getWidth(window);
-    plat.pixelH = ANativeWindow_getHeight(window);
-    sxAndroidRecomputeScale(plat);
+    sxAndroidSetViewport(plat, ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
 }
 
 // The render thread lets go of the window it holds. The context is current
@@ -899,9 +917,8 @@ sxAndroidEglReleaseWindow :: (plat: *AndroidPlatform) {
     plat.drawnWindow = null;
 }
 
-// Recompute `dpiScale` from `pixelW / logicalW`. Called on viewport
-// changes and as the render thread takes a window. Falls back to 1.0
-// when consumer didn't set logicalW (1:1 logical/physical mode).
+// Under `uiMutex`: recompute `dpiScale` from `pixelW / logicalW`. Falls
+// back to 1.0 when consumer didn't set logicalW (1:1 logical/physical mode).
 sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
     if plat.logicalW > 0.0 and plat.pixelW > 0 {
         plat.dpiScale = plat.pixelW / plat.logicalW;
@@ -945,9 +962,10 @@ sxAndroidTouchPhase :: (action: i32) -> ?AndroidTouchPhase {
 // in as physical pixels; divide by dpiScale so hit testing matches the
 // logical-coord frames.
 sxAndroidDrainTouches :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
+    scale := plat.viewport().dpiScale;
+    inv : f32 = if scale > 0.0 then 1.0 / scale else 1.0;
     sxAndroidEnsureTouchMutex(plat);
     c.pthread_mutex_lock(*plat.touchMutex);
-    inv : f32 = if plat.dpiScale > 0.0 then 1.0 / plat.dpiScale else 1.0;
     now := time.monoNs();
     for t in plat.touches {
         pos := Point{ x = t.x * inv, y = t.y * inv };
@@ -1526,14 +1544,15 @@ sxAndroidAutofillField :: (plat: *AndroidPlatform, session: ?*TextInputSession) 
     if s := session {
         if contentType := plat.traits.contentType {
             f := s.fieldFrame;
+            scale := plat.viewport().dpiScale;
             return AndroidAutofillField{
                 id = plat.focusSerial,
                 contentType = contentType,
                 inputType = sxAndroidInputType(plat.traits),
-                left = (f.origin.x * plat.dpiScale) as i32,
-                top = (f.origin.y * plat.dpiScale) as i32,
-                width = (f.size.width * plat.dpiScale) as i32,
-                height = (f.size.height * plat.dpiScale) as i32,
+                left = (f.origin.x * scale) as i32,
+                top = (f.origin.y * scale) as i32,
+                width = (f.size.width * scale) as i32,
+                height = (f.size.height * scale) as i32,
             };
         }
     }
@@ -1980,7 +1999,9 @@ impl Platform for AndroidPlatform {
         self.title = title;
         self.width = w;
         self.height = h;
+        c.pthread_mutex_lock(*self.uiMutex);
         sxAndroidRecomputeScale(self);
+        c.pthread_mutex_unlock(*self.uiMutex);
         true
     }
 
@@ -2030,13 +2051,14 @@ impl Platform for AndroidPlatform {
         // viewport_* is the logical canvas the renderer + layout see —
         // pixelW/h divided by dpiScale. With logicalW unset (1.0
         // scale) viewport == pixel.
-        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
+        v := self.viewport();
+        inv : f32 = if v.dpiScale > 0.0 then 1.0 / v.dpiScale else 1.0;
         FrameContext{
-            viewportW = self.pixelW * inv,
-            viewportH = self.pixelH * inv,
-            pixelW = self.pixelW,
-            pixelH = self.pixelH,
-            dpiScale = self.dpiScale,
+            viewportW = v.pixelW * inv,
+            viewportH = v.pixelH * inv,
+            pixelW = v.pixelW,
+            pixelH = v.pixelH,
+            dpiScale = v.dpiScale,
             deltaTime = deltaTime,
             targetPresentTime = 0.0,
         }
@@ -2049,8 +2071,8 @@ impl Platform for AndroidPlatform {
     // The bottom edge is the keyboard's overlap while it rises above the
     // system bar.
     safeInsets :: (self: *AndroidPlatform) -> EdgeInsets {
-        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
         c.pthread_mutex_lock(*self.uiMutex);
+        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
         bottom := if self.keyboardPx > self.insetBottomPx then self.keyboardPx else self.insetBottomPx;
         insets := EdgeInsets{
             top = self.insetTopPx * inv,
@@ -2063,8 +2085,8 @@ impl Platform for AndroidPlatform {
     }
 
     keyboard :: (self: *AndroidPlatform) -> KeyboardState {
-        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
         c.pthread_mutex_lock(*self.uiMutex);
+        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
         px := self.keyboardPx;
         c.pthread_mutex_unlock(*self.uiMutex);
         KeyboardState{ visible = px > 0, height = px * inv }
