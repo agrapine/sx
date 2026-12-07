@@ -956,6 +956,57 @@ main :: () -> i32 {
 
 Native TLS and a terminating reverse proxy are **both** supported — pick one.
 
+### HTTP/3 (QUIC)
+
+Serve HTTP/3 next to TCP by handing `Config.h3` an `h3.Acceptor`. Only a
+program that imports `std/http/h3.sx` compiles the QUIC engine (vendored
+ngtcp2 1.26.0 and nghttp3 1.19.0 on AWS-LC). Any other program links none
+of it.
+
+```sx
+@import "modules/std/http.sx";
+tls :: @import "modules/std/http/tls.sx";
+h3 :: @import "modules/std/http/h3.sx";
+
+main :: () -> i32 {
+    ts := tls.Server.fromFiles("cert.pem", "key.pem", .{ alpn = .["h2", "http/1.1"] }) catch { return 1; };
+    defer ts.deinit();
+    quic := h3.Acceptor.fromFiles("cert.pem", "key.pem") catch { return 1; };
+    defer quic.deinit();
+    cfg : http.Config = .{ port = 443 };
+    cfg.tls = ts;
+    cfg.h3 = quic;                              // null (the default) = no HTTP/3
+    srv, e := http.Server.init(cfg, handler);
+    if e { return 1; }
+    srv.run();
+    0
+}
+```
+
+- `Server.init` binds the UDP port of the same number as the TCP port, one
+  socket with `SO_REUSEPORT` for each worker of the `.pinned` core of the
+  caller (else one), and `run` serves each socket on its worker. A refused
+  UDP bind is `HttpErr.Bind`. `Config.h3` with `unixPath` is `HttpErr.Config`.
+- The handler is that of the TCP port: a request has `version` `"HTTP/3"`,
+  its fields in `headers` (names in lower case), and its whole body in
+  `body`. The response gives its status, `contentType`, `content-length`,
+  the fields of `h2Headers` and `extraHeaders`, and its body. A `HEAD`
+  request, a 204 and a 304 get no body. A streamed response is not sent in
+  parts over HTTP/3: its body is the bytes the handler wrote.
+- Each TCP response carries `alt-svc: h3=":<port>"; ma=86400`, unless the
+  handler gave an `alt-svc` field of its own.
+- The QUIC context is TLS 1.3 only, with ALPN `h3`, and shares no session
+  state with `Config.tls`. `Acceptor.fromFiles(cert, key, idleTimeoutMs)`
+  and `fromPem` take an idle timeout (30 s by default, null for none).
+  `acceptor.maxConns` bounds the connections of each socket.
+- On Linux a socket takes its datagrams in batches of 16 with `recvmmsg` and
+  `UDP_GRO`, and sends the packets of each connection in batches with
+  `sendmmsg` and `UDP_SEGMENT`. Where the kernel refuses `UDP_SEGMENT`, the
+  socket sends each packet alone from then on. Elsewhere it uses `recvfrom`
+  and `sendto`.
+- End-to-end tests: `library/modules/std/http/h3.test.sx` (GET, HEAD, a 404,
+  a body of 300 KB, and the `alt-svc` field of a TCP response).
+
 ### Reverse proxy (alternative)
 
 Run behind nginx / Caddy / HAProxy / a cloud LB for any internet-facing service.
