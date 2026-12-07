@@ -68,19 +68,27 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
 }
 
 /// The class method `Alias.method` names: one the runtime class the head
-/// `Alias` resolves to declares without `self: *Self`. A head that binds a
-/// value names no class.
+/// `Alias` resolves to declares without `self: *Self`, or one an `extends =`
+/// ancestor of an Obj-C class declares. `fcd` is the head's class, the class
+/// the call goes to and the one `Self` in the method's signature names. A
+/// Java constructor is not inherited, so a JNI class has only its own class
+/// methods. A head that binds a value names no class.
 pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
     if (self.callResolver().objectIsValue(head)) return null;
     const fcd = switch (self.staticStructHead(head)) {
         .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
         .ambiguous, .not_visible, .none => return null,
     };
-    for (fcd.members) |m| switch (m) {
-        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
-        else => {},
-    };
-    return null;
+    var current = fcd;
+    while (true) {
+        for (current.members) |m| switch (m) {
+            .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
+            else => {},
+        };
+        if (fcd.runtime != .objc_class) return null;
+        const parent = lower_ffi.extendsAlias(current.members) orelse return null;
+        current = self.program_index.lookup(.runtime_class, parent) orelse return null;
+    }
 }
 
 /// Walk the `extends =` chain looking for a `@ObjcProperty` field by
