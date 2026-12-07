@@ -22,10 +22,11 @@
 // The pool has one shard for each worker of the `.pinned` core of the
 // caller of `connect` (one where there is none). A shard holds at most its
 // part of `maxConns` connections, and a task takes a connection of the
-// shard of its own worker, so the connections of a shard are used by one
-// thread. A task that finds every connection of its shard in use waits for
-// one. A connection opens on its first use, with the `context.allocator`
-// that was current at `connect`.
+// shard of its own worker. On a `.pinned` core the pool is thus used only
+// from its workers, and each shard by one worker, with no lock. A task that
+// finds every connection of its shard in use waits for one. A connection
+// opens on its first use, with the `context.allocator` that was current at
+// `connect`.
 pg :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/mem.sx";
@@ -126,12 +127,43 @@ pg :: scope {
         }
     }
 
+    // The connections of one worker. Where one worker has the shard, it
+    // takes no lock: its fibers switch only where one parks, and a waiter
+    // parks on `word`. Where several threads share it, `mu` guards it.
     Shard :: struct {
+        locked: bool = true;
         mu: io.Mutex = .{};
-        cv: io.Condition = .{};
+        word: u32 = 0;
+        waiters: i64 = 0;
         idle: List(*Conn) = .{};
         open: i64 = 0;
         cap: i64 = 1;
+
+        enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
+
+        leave :: (self: *Shard) { if self.locked { self.mu.unlock(); } }
+
+        // Waits in the shard for a `wake`. False where the task was canceled.
+        wait :: (self: *Shard) -> bool {
+            w := @atomicLoad(u32, *self.word, .acquire);
+            self.waiters += 1;
+            self.leave();
+            r := context.io.futexWait(*self.word, w, .none);
+            self.enter();
+            self.waiters -= 1;
+            r catch {
+                self.wake();
+                return false;
+            };
+            true
+        }
+
+        // Wakes a waiter: a connection came back or closed.
+        wake :: (self: *Shard) {
+            if self.waiters == 0 { return; }
+            _ = @atomicFetchAdd(u32, *self.word, 1, .release);
+            context.io.futexWake(*self.word, 1);
+        }
     }
 
     Pool :: struct {
@@ -165,16 +197,21 @@ pg :: scope {
             p.addrs = mem.clone(a, found);
             mem.free(context.allocator, found);
             n : i64 = 1;
+            locked := true;
             if core := evm.evented.activeCore() {
-                if core.workerCount > 1 { n = core.workerCount; }
+                n = core.workerCount;
+                locked = false;
             }
             total := if cfg.maxConns < 1 then 1 else cfg.maxConns;
-            if n > total { n = total; }
+            if n > total {
+                n = total;
+                locked = true;
+            }
             p.shards = mem.alloc(a, Shard, n);
             for i in 0..n {
                 part := total / n;
                 if i < total % n { part += 1; }
-                p.shards[i] = Shard{ cap = part };
+                p.shards[i] = Shard{ cap = part, locked = locked };
                 p.shards[i].idle = List(*Conn){ allocator = a };
             }
             p
@@ -458,43 +495,43 @@ pg :: scope {
 
     private acquire :: (p: *Pool) -> (*Conn, !Error) {
         sh := shardOf(p);
-        sh.mu.lock() catch { raise .Canceled; };
+        sh.enter();
         while true {
             if cn := sh.idle.pop() {
-                sh.mu.unlock();
+                sh.leave();
                 return cn;
             }
             if sh.open < sh.cap {
                 sh.open += 1;
-                sh.mu.unlock();
+                sh.leave();
                 cn, e := openConn(p, sh);
                 if e {
-                    sh.mu.lockUncancelable();
+                    sh.enter();
                     sh.open -= 1;
-                    sh.cv.signal();
-                    sh.mu.unlock();
+                    sh.wake();
+                    sh.leave();
                     raise e;
                 }
                 return cn;
             }
-            sh.cv.wait(*sh.mu) catch {
-                sh.mu.unlock();
+            if !sh.wait() {
+                sh.leave();
                 raise .Canceled;
-            };
+            }
         }
         raise .Closed;
     }
 
     private release :: (p: *Pool, cn: *Conn, broken: bool) {
         sh := cn.shard;
-        sh.mu.lockUncancelable();
+        sh.enter();
         if broken {
             sh.open -= 1;
         } else {
             sh.idle.append(cn);
         }
-        sh.cv.signal();
-        sh.mu.unlock();
+        sh.wake();
+        sh.leave();
         if broken { closeConn(cn); }
     }
 
