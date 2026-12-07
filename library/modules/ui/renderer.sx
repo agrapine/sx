@@ -32,7 +32,8 @@ private SHADOW_REACH :f32: 3.0;
 
 // `params.x` of the quads a backdrop blur draws, each reading the texture
 // at slot 0 around `uv`. A shrink quad averages the square of texels
-// `params.y` a side, SHRINK_STEP at most. A blur quad blurs along x by a
+// `params.y` a side, SHRINK_STEP at most, and reads none past the texel
+// centres from `color.rg` to `color.ba`. A blur quad blurs along x by a
 // Gaussian of deviation `params.y` texels and reads no texel past the
 // first `params.zw` of the texture. A backdrop quad blurs along y
 // likewise, inside the first `color.xy` texels, and covers the box of size
@@ -70,6 +71,16 @@ private SHRINK_STEP :f32: 8.0;
 // The texels a backdrop blur's passes hold around its box: the ten a blur
 // reads to a side, and one more the pixels on the box's edge read between.
 private BLUR_MARGIN :f32: 11.0;
+
+// The uv of the centres of the first and last of the `w` × `h` texels at
+// `x`, `y` of a texture `tw` × `th`: low u, low v, high u, high v. Rows
+// count from the texture's top, which v = 1 samples where `flip`.
+private texelBounds :: (x: f32, y: f32, w: f32, h: f32, tw: f32, th: f32, flip: bool) -> Ink {
+    v0 := (y + 0.5) / th;
+    v1 := (y + h - 0.5) / th;
+    if flip { return Ink{ r = (x + 0.5) / tw, g = 1.0 - v1, b = (x + w - 0.5) / tw, a = 1.0 - v0 }; }
+    Ink{ r = (x + 0.5) / tw, g = v0, b = (x + w - 0.5) / tw, a = v1 }
+}
 
 // A texture a pass draws into, and the pass's target: GL names where the
 // renderer draws through GL, GPU handles otherwise.
@@ -316,7 +327,7 @@ UIRenderer :: struct {
             glGenBuffers(1, *self.vbo);
             glBindVertexArray(self.vao);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-            glBufferData(GL_ARRAY_BUFFER, bufSize, null, GL_DYNAMIC_DRAW);
+            glBufferData(GL_ARRAY_BUFFER, bufSize as isize, null, GL_DYNAMIC_DRAW);
 
             // pos (2 floats)
             glVertexAttribPointer(0, 2, GL_FLOAT, 0, UI_VERTEX_BYTES, null);
@@ -661,18 +672,18 @@ UIRenderer :: struct {
             match node.type {
                 case .rect: {
                     self.reserveGradients(tree, node.fill, node.stroke);
-                    self.pushQuad(node.frame, self.ink(tree, node.fill, 1.0), NO_INK, 0.0, 0.0);
+                    self.pushQuad(node.frame, self.ink(tree, node.fill, node.opacity), NO_INK, 0.0, 0.0);
                 }
                 case .roundedRect: {
                     self.reserveGradients(tree, node.fill, node.stroke);
-                    fill := self.ink(tree, node.fill, 1.0);
-                    stroke := self.ink(tree, node.stroke, 1.0);
+                    fill := self.ink(tree, node.fill, node.opacity);
+                    stroke := self.ink(tree, node.stroke, node.opacity);
                     self.pushQuad(node.frame, fill, stroke, node.cornerRadius, node.strokeWidth);
                 }
                 case .text: {
                     if face := node.face {
                         self.reserveGradients(tree, node.fill, node.stroke);
-                        self.renderText(node, face, self.ink(tree, node.fill, 1.0));
+                        self.renderText(node, face, self.ink(tree, node.fill, node.opacity));
                     }
                 }
                 case .image: {
@@ -800,7 +811,7 @@ UIRenderer :: struct {
 
     // Draws the frame's pixels a scissor to `box` leaves into the target
     // of the mask at `depth`. Null when the frame holds none of them, or
-    // the GPU makes no target.
+    // the GPU makes no target or opens no pass on it.
     keepFrame :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Kept {
         fw := self.frameWidth();
         fh := self.frameHeight();
@@ -831,14 +842,17 @@ UIRenderer :: struct {
             uvMax.y = 1.0 - uvMax.y;
         }
         prevTexture := self.currentTexture;
-        self.beginPass(target);
-        self.currentTexture = source;
-        self.pushQuadUv(Frame.make(0.0, 0.0, at.w as f32, at.h as f32), WHITE_INK, NO_INK, IMAGE_MODE, 0.0, uvMin, uvMax);
-        self.flush();
-        self.endPass();
+        opened := self.beginPass(target);
+        if opened {
+            self.currentTexture = source;
+            self.pushQuadUv(Frame.make(0.0, 0.0, at.w as f32, at.h as f32), WHITE_INK, NO_INK, IMAGE_MODE, 0.0, uvMin, uvMax);
+            self.flush();
+            self.endPass();
+        }
         self.resumeFrame(glFrame);
         self.currentTexture = prevTexture;
         self.clipCount = clipCount;
+        if !opened { return null; }
         Kept{ at = at, target = target }
     }
 
@@ -896,15 +910,15 @@ UIRenderer :: struct {
         (self.screenHeight * self.dpiScale + 0.5) as i32
     }
 
-    // The pixels a scissor to `frame` leaves, unbounded by the frame's.
+    // The pixels a scissor to `frame` leaves, unbounded by the frame's: its
+    // edges rounded to the nearest pixel edge.
     pixelsOf :: (self: *UIRenderer, frame: Frame) -> PixelRect {
         k := self.dpiScale;
-        PixelRect{
-            x = (frame.origin.x * k) as i32,
-            y = (frame.origin.y * k) as i32,
-            w = (frame.size.width * k) as i32,
-            h = (frame.size.height * k) as i32,
-        }
+        x0 := math.round(frame.origin.x * k) as i32;
+        y0 := math.round(frame.origin.y * k) as i32;
+        x1 := math.round(frame.maxX() * k) as i32;
+        y1 := math.round(frame.maxY() * k) as i32;
+        PixelRect{ x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
     }
 
     // Cuts the draws that follow to `frame`.
@@ -921,6 +935,8 @@ UIRenderer :: struct {
 
     flush :: (self: *UIRenderer) {
         if self.vertexCount == 0 { return; }
+        // The batch may sample glyphs rasterized since the atlas took rows.
+        if gFont != null { gFont.flush(); }
 
         uploadSize : i64 = self.vertexCount * UI_VERTEX_BYTES;
 
@@ -966,7 +982,7 @@ UIRenderer :: struct {
             // already bound in begin()). glBufferData orphans the old buffer
             // to avoid GPU sync stalls.
             glBindTexture(GL_TEXTURE_2D, self.currentTexture);
-            glBufferData(GL_ARRAY_BUFFER, uploadSize, self.vertices, GL_DYNAMIC_DRAW);
+            glBufferData(GL_ARRAY_BUFFER, uploadSize as isize, self.vertices, GL_DYNAMIC_DRAW);
             glDrawArrays(GL_TRIANGLES, 0, self.vertexCount as i32);
         }
 
@@ -1164,7 +1180,7 @@ UIRenderer :: struct {
     // deviation is at most BLUR_MAX_SIGMA of them: passes shrink the frame
     // by up to SHRINK_STEP each, the last into `blurShrunk`. One more
     // blurs the squares along x into `blurAcross`, and the box draws that
-    // blurred along y.
+    // blurred along y. The box draws nothing when the GPU opens no pass.
     drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
         seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
         if self.clipCount > 0 { seen = seen.intersection(self.clips[self.clipCount - 1].box); }
@@ -1228,6 +1244,9 @@ UIRenderer :: struct {
             uvMin.y = 1.0 - uvMin.y;
             uvMax.y = 1.0 - uvMax.y;
         }
+        // The texels of `source` the pass before wrote: first the frame's
+        // pixels under the squares.
+        bounds := texelBounds(px as f32, py as f32, pw as f32, ph as f32, fw as f32, fh as f32, self.rowsRunUp());
         passes := 1;
         left := shrink;
         while left > SHRINK_STEP {
@@ -1235,30 +1254,38 @@ UIRenderer :: struct {
             passes += 1;
         }
         left = shrink;
+        opened := true;
         for i in 0..passes {
             step := math.min(left, SHRINK_STEP);
             left /= step;
             into := if (passes - 1 - i) % 2 == 0 then shrunk else across;
             held := Frame.make(0.0, 0.0, tw * left, th * left);
-            self.beginPass(into);
+            opened = self.beginPass(into);
+            if !opened { break; }
             self.currentTexture = source;
-            self.pushQuadUv(held, NO_INK, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
+            self.pushQuadUv(held, bounds, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
             self.flush();
             self.endPass();
             source = into.texture;
             uvMin = .{ x = 0.0, y = 0.0 };
             uvMax = .{ x = held.size.width / into.w as f32, y = held.size.height / into.h as f32 };
+            bounds = texelBounds(0.0, 0.0, held.size.width, held.size.height, into.w as f32, into.h as f32, false);
         }
-
-        self.beginPass(across);
-        self.currentTexture = shrunk.texture;
-        self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
-        self.flush();
-        self.endPass();
+        if opened { opened = self.beginPass(across); }
+        if opened {
+            self.currentTexture = shrunk.texture;
+            self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
+            self.flush();
+            self.endPass();
+        }
 
         self.resumeFrame(glFrame);
         self.clipCount = clipCount;
         self.applyClips();
+        if !opened {
+            self.currentTexture = prevTexture;
+            return;
+        }
 
         // The box's corners in `across`, a square `shrink / k` points wide.
         box := node.frame;
@@ -1385,13 +1412,14 @@ UIRenderer :: struct {
 
     // Opens a pass that draws over `target` unblended, a unit of the scene
     // a texel, row 0 the row that v = 0 samples. On the GPU it suspends
-    // the frame.
-    beginPass :: (self: *UIRenderer, target: PassTarget) {
+    // the frame. False when the GPU opens no pass: the frame takes draws
+    // again once `resumeFrame` sets its state.
+    beginPass :: (self: *UIRenderer, target: PassTarget) -> bool {
         w := target.w as f32;
         h := target.h as f32;
         proj := if self.rowsRunUp() then math.Mat4.ortho(0.0, w, 0.0, h, -1.0, 1.0) else math.Mat4.ortho(0.0, w, h, 0.0, -1.0, 1.0);
         if self.gpu != null {
-            self.gpu.beginPass(target.target, ClearColor.black());
+            if !self.gpu.beginPass(target.target, ClearColor.black()) { return false; }
             self.gpu.setBlendMode(.opaque);
             self.gpu.setShader(self.mtlShader);
             self.gpu.setVertexBuffer(self.mtlVbuf);
@@ -1404,6 +1432,7 @@ UIRenderer :: struct {
             glDisable(GL_BLEND);
             glUniformMatrix4fv(self.projLoc, 1, 0, *proj.data[0]);
         }
+        true
     }
 
     endPass :: (self: *UIRenderer) {
@@ -1441,6 +1470,8 @@ UIRenderer :: struct {
             vMax := cached.uvY + cached.uvH;
 
             self.bindTexture(font.textureOf(cached.color));
+            // bindTexture drew any batch on an atlas texture the glyph grew past.
+            font.releaseRetired();
             if self.vertexCount + 6 > MAX_UI_VERTICES {
                 self.flush();
             }
@@ -1455,9 +1486,6 @@ UIRenderer :: struct {
             self.writeVertex(gx1 + lean1, gy1, uMax, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
             self.writeVertex(gx0 + lean1, gy1, uMin, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
         }
-
-        // Flush any glyphs rasterized during this text draw
-        font.flush();
     }
 }
 
@@ -1553,6 +1581,13 @@ float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The width of the antialiased edge across the distance `d`. fwidth is 0
+// where `d` does not change across the pixel, and smoothstep is undefined
+// for equal edges.
+float aaWidth(float d) {
+    return max(fwidth(d), 0.0001);
+}
+
 // How much of the pixel at vPos the clips in force leave. They are uClip.x
 // many: clip i is the box of centre and half size uClips[2i], its corners
 // rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
@@ -1646,7 +1681,7 @@ void main() {
             vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
             vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), border, bounds);
             float dist = roundedBoxSDF(vPos - vStroke.yz, rectSize * 0.5, vStroke.x);
-            float aa = fwidth(dist);
+            float aa = aaWidth(dist);
             FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
         } else if (mode < -6.5) {
             // Blur mode (mode == -7.0): uTex blurred across vParams.y
@@ -1656,13 +1691,14 @@ void main() {
         } else {
             // Shrink mode (mode == -6.0): the mean of the square of uTex
             // vParams.y texels a side, 8 at most, from taps between four
-            // texels each.
+            // texels each, none outside the texel centres from vColor.xy
+            // to vColor.zw.
             int n = int(clamp(border * 0.5, 1.0, 4.0));
             vec4 sum = vec4(0.0);
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < n; i++) {
                     vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
-                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
+                    sum += textureLod(uTex, clamp(at, vColor.xy, vColor.zw), 0.0);
                 }
             }
             FragColor = sum / float(n * n);
@@ -1678,7 +1714,7 @@ void main() {
         vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
         float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
         float dist = roundedBoxSDF(vUV, vParams.zw, radius);
-        float aa = fwidth(dist);
+        float aa = aaWidth(dist);
         float outside = smoothstep(-aa, aa, dist);
         float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
         FragColor = vec4(vColor.rgb, vColor.a * cover);
@@ -1694,18 +1730,16 @@ void main() {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
     } else if (mode < 0.0) {
-        // Text mode (mode == -1.0): sample glyph atlas .r as alpha
+        // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
         float alpha = texture(uTex, vUV).r;
-        float ew = fwidth(alpha) * 0.7;
-        alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
         vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
+        FragColor = vec4(ink.rgb, ink.a * alpha);
     } else if (mode > 0.0 || border > 0.0) {
         // Rounded rect: SDF alpha over its paints (no texture sample)
         vec2 half_size = rectSize * 0.5;
         vec2 center = (vUV - vec2(0.5)) * rectSize;
         float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
+        float aa = aaWidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
 
         vec4 body = paint(vColor);
@@ -1811,6 +1845,13 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The width of the antialiased edge across the distance `d`. fwidth is 0
+// where `d` does not change across the pixel, and smoothstep is undefined
+// for equal edges.
+highp float aaWidth(highp float d) {
+    return max(fwidth(d), 0.0001);
+}
+
 // How much of the pixel at vPos the clips in force leave. They are uClip.x
 // many: clip i is the box of centre and half size uClips[2i], its corners
 // rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
@@ -1886,9 +1927,9 @@ highp vec4 blurredAlong(highp vec2 uv, highp vec2 texel, highp float sigma, high
 }
 
 void main() {
-    float mode = vParams.x;
-    float border = vParams.y;
-    vec2 rectSize = vParams.zw;
+    highp float mode = vParams.x;
+    highp float border = vParams.y;
+    highp vec2 rectSize = vParams.zw;
 
     if (mode < -5.5) {
         highp vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
@@ -1904,7 +1945,7 @@ void main() {
             highp vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
             highp vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), vParams.y, bounds);
             highp float dist = roundedBoxSDF(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x);
-            highp float aa = fwidth(dist);
+            highp float aa = aaWidth(dist);
             FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
         } else if (mode < -6.5) {
             // Blur mode (mode == -7.0): uTex blurred across vParams.y
@@ -1914,13 +1955,14 @@ void main() {
         } else {
             // Shrink mode (mode == -6.0): the mean of the square of uTex
             // vParams.y texels a side, 8 at most, from taps between four
-            // texels each.
+            // texels each, none outside the texel centres from vColor.xy
+            // to vColor.zw.
             int n = int(clamp(vParams.y * 0.5, 1.0, 4.0));
             highp vec4 sum = vec4(0.0);
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < n; i++) {
                     highp vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * vParams.y * texel;
-                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
+                    sum += textureLod(uTex, clamp(at, vColor.xy, vColor.zw), 0.0);
                 }
             }
             FragColor = sum / float(n * n);
@@ -1936,14 +1978,14 @@ void main() {
         highp vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
         highp float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
         highp float dist = roundedBoxSDF(vUV, vParams.zw, radius);
-        highp float aa = fwidth(dist);
+        highp float aa = aaWidth(dist);
         float outside = smoothstep(-aa, aa, dist);
         float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
         FragColor = vec4(vColor.rgb, vColor.a * cover);
     } else if (mode < -2.5) {
         // Path mode (mode == -3.0): coverage from the distances in vUV and
         // vParams.w, vParams.y the reach and vParams.z pixels per unit.
-        float k = vParams.z;
+        highp float k = vParams.z;
         float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
             * clamp(vParams.w * k + 0.5, 0.0, 1.0);
         vec4 ink = paint(vColor);
@@ -1952,25 +1994,23 @@ void main() {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
     } else if (mode < 0.0) {
-        // Text mode (mode == -1.0): sample glyph atlas .r as alpha
+        // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
         float alpha = texture(uTex, vUV).r;
-        float ew = fwidth(alpha) * 0.7;
-        alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
         vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
+        FragColor = vec4(ink.rgb, ink.a * alpha);
     } else if (mode > 0.0 || border > 0.0) {
         // Rounded rect: SDF alpha over its paints
-        vec2 half_size = rectSize * 0.5;
-        vec2 center = (vUV - vec2(0.5)) * rectSize;
-        float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
+        highp vec2 half_size = rectSize * 0.5;
+        highp vec2 center = (vUV - vec2(0.5)) * rectSize;
+        highp float dist = roundedBoxSDF(center, half_size, mode);
+        highp float aa = aaWidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
 
         vec4 body = paint(vColor);
         if (border > 0.0) {
             // Stroke ring composited OVER the fill, source-over in straight
             // alpha so a transparent fill leaves no dark halo at the seam.
-            float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
+            highp float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
             float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
             vec4 edge = paint(vStroke);
             float sa = edge.a * ring;
@@ -2076,6 +2116,13 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The width of the antialiased edge across the distance `d`. fwidth is 0
+// where `d` does not change across the pixel, and smoothstep is undefined
+// for equal edges.
+static float aaWidth(float d) {
+    return max(fwidth(d), 0.0001);
+}
+
 // How much of the pixel at the scene point `p` the clips in force leave.
 // They are head.x many: clip i is the box of centre and half size
 // clips[2i], its corners rounded by clips[2i + 1].x. A unit of `p` is head.y
@@ -2173,7 +2220,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
             float4 bounds = float4(0.5 * texel, (in.color.xy - 0.5) * texel);
             float4 under = blurredAlong(tex, s, in.uv, float2(0.0, texel.y), border, bounds);
             float dist = roundedBoxSDF(in.scene - in.stroke.yz, rectSize * 0.5, in.stroke.x);
-            float aa = fwidth(dist);
+            float aa = aaWidth(dist);
             return float4(under.rgb, in.stroke.w * (1.0 - smoothstep(-aa, aa, dist)));
         } else if (mode < -6.5) {
             // Blur mode (mode == -7.0): tex blurred across params.y texels
@@ -2183,13 +2230,14 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         } else {
             // Shrink mode (mode == -6.0): the mean of the square of tex
             // params.y texels a side, 8 at most, from taps between four
-            // texels each.
+            // texels each, none outside the texel centres from color.xy
+            // to color.zw.
             int n = int(clamp(border * 0.5, 1.0, 4.0));
             float4 sum = float4(0.0);
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < n; i++) {
                     float2 at = in.uv + ((float2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
-                    sum += tex.sample(s, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), level(0.0));
+                    sum += tex.sample(s, clamp(at, in.color.xy, in.color.zw), level(0.0));
                 }
             }
             return sum / float(n * n);
@@ -2205,7 +2253,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         float2 cast_half = max(in.params.zw + float2(grow), float2(0.0));
         float blurred = blurredBox(in.uv - in.stroke.yz, cast_half, grownRadius(radius, grow), in.params.y);
         float dist = roundedBoxSDF(in.uv, in.params.zw, radius);
-        float aa = fwidth(dist);
+        float aa = aaWidth(dist);
         float outside = smoothstep(-aa, aa, dist);
         float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
         return float4(in.color.rgb, in.color.a * cover);
@@ -2230,7 +2278,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         float2 half_size = rectSize * 0.5;
         float2 center = (in.uv - float2(0.5)) * rectSize;
         float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
+        float aa = aaWidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
         float4 body = paint(in.color, in.scene, table);
         if (border > 0.0) {
@@ -2278,7 +2326,7 @@ layout(location = 2) in vec2 aUV;
 uniform mat4 uProj;
 uniform vec4 uTint;
 
-out vec3 vNormal;
+out highp vec3 vNormal;
 out vec4 vColor;
 
 void main() {
@@ -2291,7 +2339,7 @@ GLSL;
 MESH_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-in vec3 vNormal;
+in highp vec3 vNormal;
 in vec4 vColor;
 
 layout(std140) uniform uFrag1 {
@@ -2321,7 +2369,9 @@ highp float clipCover() {
 }
 
 void main() {
-    vec3 n = normalize(vNormal);
+    // A zero normal takes the ambient light alone.
+    highp float len = length(vNormal);
+    vec3 n = len > 0.0 ? vNormal / len : vec3(0.0);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
@@ -2385,7 +2435,9 @@ vertex VOut vmain(uint vid [[vertex_id]],
 
 fragment float4 fmain(VOut in [[stage_in]],
                       constant ClipTable& clips [[buffer(1)]]) {
-    float3 n = normalize(in.normal);
+    // A zero normal takes the ambient light alone.
+    float len = length(in.normal);
+    float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
@@ -2401,9 +2453,13 @@ MSL;
 // Vertex data is SkinnedVertex (position / normal / uv / joints / weights,
 // 64 bytes); slots 1 and 2 carry the same matrix and tint the rigid mesh
 // pass uses. Bone `i` of the palette is the three rows `i*3+0..2` of a
-// row-major affine transform: position dots each row against
-// `vec4(position, 1.0)`, the normal against the row's xyz alone so the
-// translation does not reach it.
+// row-major affine transform. A vertex takes the rows of its bones blended
+// by its weights: its position dots each blended row against
+// `vec4(position, 1.0)`. Its normal takes the inverse transpose of the
+// blend's 3 × 3 part, so the translation does not reach it and a bone that
+// scales unevenly keeps it perpendicular to the surface. That is the
+// blend's cofactors, negated where the blend mirrors: the fragment stage
+// normalizes it.
 
 SKINNED_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -2418,26 +2474,28 @@ uniform mat4 uProj;
 uniform vec4 uTint;
 uniform vec4 uBones[240];
 
-out vec3 vNormal;
+out highp vec3 vNormal;
 out vec4 vColor;
 
 void main() {
     vec4 p = vec4(aPos, 1.0);
-    vec3 pos = vec3(0.0);
-    vec3 nrm = vec3(0.0);
+    highp vec4 r0 = vec4(0.0);
+    highp vec4 r1 = vec4(0.0);
+    highp vec4 r2 = vec4(0.0);
     for (int k = 0; k < 4; ++k) {
         float w = aWeights[k];
         if (w == 0.0) { continue; }
         int b = int(aJoints[k]) * 3;
-        pos += w * vec3(dot(uBones[b + 0], p),
-                        dot(uBones[b + 1], p),
-                        dot(uBones[b + 2], p));
-        nrm += w * vec3(dot(uBones[b + 0].xyz, aNormal),
-                        dot(uBones[b + 1].xyz, aNormal),
-                        dot(uBones[b + 2].xyz, aNormal));
+        r0 += w * uBones[b + 0];
+        r1 += w * uBones[b + 1];
+        r2 += w * uBones[b + 2];
     }
-    gl_Position = uProj * vec4(pos, 1.0);
-    vNormal = nrm;
+    highp vec3 c0 = cross(r1.xyz, r2.xyz);
+    highp vec3 c1 = cross(r2.xyz, r0.xyz);
+    highp vec3 c2 = cross(r0.xyz, r1.xyz);
+    highp vec3 nrm = vec3(dot(c0, aNormal), dot(c1, aNormal), dot(c2, aNormal));
+    gl_Position = uProj * vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+    vNormal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     vColor = uTint;
 }
 GLSL;
@@ -2445,7 +2503,7 @@ GLSL;
 SKINNED_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-in vec3 vNormal;
+in highp vec3 vNormal;
 in vec4 vColor;
 
 layout(std140) uniform uFrag1 {
@@ -2475,7 +2533,9 @@ highp float clipCover() {
 }
 
 void main() {
-    vec3 n = normalize(vNormal);
+    // A zero normal takes the ambient light alone.
+    highp float len = length(vNormal);
+    vec3 n = len > 0.0 ? vNormal / len : vec3(0.0);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
@@ -2538,29 +2598,33 @@ vertex VOut vmain(uint vid [[vertex_id]],
     float4 j = float4(verts[vid].joints);
     float4 w = float4(verts[vid].weights);
 
-    float3 pos = float3(0.0);
-    float3 nrm = float3(0.0);
+    float4 r0 = float4(0.0);
+    float4 r1 = float4(0.0);
+    float4 r2 = float4(0.0);
     for (uint k = 0; k < 4; ++k) {
         if (w[k] == 0.0) { continue; }
         uint b = uint(j[k]) * 3;
-        pos += w[k] * float3(dot(bones[b + 0], p),
-                             dot(bones[b + 1], p),
-                             dot(bones[b + 2], p));
-        nrm += w[k] * float3(dot(bones[b + 0].xyz, n),
-                             dot(bones[b + 1].xyz, n),
-                             dot(bones[b + 2].xyz, n));
+        r0 += w[k] * bones[b + 0];
+        r1 += w[k] * bones[b + 1];
+        r2 += w[k] * bones[b + 2];
     }
+    float3 c0 = cross(r1.xyz, r2.xyz);
+    float3 c1 = cross(r2.xyz, r0.xyz);
+    float3 c2 = cross(r0.xyz, r1.xyz);
+    float3 nrm = float3(dot(c0, n), dot(c1, n), dot(c2, n));
 
     VOut o;
-    o.position = mvp * float4(pos, 1.0);
-    o.normal = nrm;
+    o.position = mvp * float4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+    o.normal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     o.color = tint;
     return o;
 }
 
 fragment float4 fmain(VOut in [[stage_in]],
                       constant ClipTable& clips [[buffer(1)]]) {
-    float3 n = normalize(in.normal);
+    // A zero normal takes the ambient light alone.
+    float len = length(in.normal);
+    float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
