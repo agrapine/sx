@@ -84,23 +84,16 @@ pg :: scope {
     OID_FLOAT8  :: 701;
     OID_JSONB   :: 3802;
 
-    // A column of the current row: its bytes are `buf[at .. at + len]` of the
-    // read buffer, and `len` is -1 for a NULL.
-    Field :: struct {
-        at: i64 = 0;
-        len: i64 = 0;
-    }
-
     private Stmt :: struct {
         sql: string;
         name: string;
     }
 
     Conn :: struct {
-        fd: i32 = -1;
-        shard: *Shard = null;
+        fd: i32;
+        shard: *Shard;
         alloc: Allocator;
-        rbuf: []u8 = .[];
+        rbuf: []u8;
         rpos: i64 = 0;
         rend: i64 = 0;
         wbuf: List(u8) = .{};
@@ -110,14 +103,17 @@ pg :: scope {
         unconfirmed: i64 = 0;
         // The type OID of each column of the current result.
         types: List(u32) = .{};
-        fields: List(Field) = .{};
+        // The bytes of each column of the current row, in `rbuf`, or null
+        // for a NULL.
+        fields: List(?[]u8) = .{};
         message: List(u8) = .{};
 
-        // Frees the buffers and the statements of the connection. It does
-        // not close `fd`.
+        // Closes the socket, and frees the buffers and the statements of the
+        // connection.
         deinit :: (self: *Conn) {
+            c.close(self.fd);
             a := self.alloc;
-            if self.rbuf.len > 0 { mem.free(a, self.rbuf); }
+            mem.free(a, self.rbuf);
             for s in self.stmts.items {
                 mem.free(a, s.sql);
                 mem.free(a, s.name);
@@ -354,8 +350,6 @@ pg :: scope {
         // The rows end at the ReadyForQuery of the Sync.
         last: bool = false;
         done: bool = false;
-        // The DataRow of the current row, in the read buffer.
-        row: []u8 = .[];
         message: string = "";
 
         next :: (self: *Rows) -> bool {
@@ -375,7 +369,6 @@ pg :: scope {
                         self.fail(.Protocol);
                         return false;
                     }
-                    self.row = body;
                     return true;
                 }
                 if t == '1' {
@@ -434,7 +427,7 @@ pg :: scope {
         isNull :: (self: *Rows, col: i64) -> bool {
             cn := self.conn ?? { return true; };
             if col < 0 or col >= cn.fields.len { return true; }
-            cn.fields.items[col].len < 0
+            cn.fields.items[col] == null
         }
 
         // The column `col` of the current row as a `T`: a signed or
@@ -444,7 +437,6 @@ pg :: scope {
         // zero of `T`.
         get :: (self: *Rows, $T: Type, col: i64) -> T {
             b := self.bytes(col);
-            oid := self.typeOf(col);
             inline match T {
                 case bool: return b.len == 1 and b[0] != 0;
                 case signed: return readInt(b) as T;
@@ -455,7 +447,7 @@ pg :: scope {
                     return 0.0 as T;
                 }
                 case string: {
-                    if oid == OID_JSONB and b.len > 0 { return b[1 ..]; }
+                    if b.len > 0 and self.typeOf(col) == OID_JSONB { return b[1 ..]; }
                     return b;
                 }
                 else: @error("pg: Rows.get reads integers, floats, bools and strings");
@@ -473,14 +465,14 @@ pg :: scope {
         bytes :: (self: *Rows, col: i64) -> []u8 {
             cn := self.conn ?? { return .[]; };
             if col < 0 or col >= cn.fields.len { return .[]; }
-            f := cn.fields.items[col];
-            if f.len < 0 { return .[]; }
-            self.row[f.at .. f.at + f.len]
+            cn.fields.items[col] ?? .[]
         }
 
-        typeOf :: (self: *Rows, col: i64) -> u32 {
-            cn := self.conn ?? { return 0; };
-            if col < 0 or col >= cn.types.len { return 0; }
+        // The type OID of the column `col`, or null where the result has no
+        // such column.
+        typeOf :: (self: *Rows, col: i64) -> ?u32 {
+            cn := self.conn ?? { return null; };
+            if col < 0 or col >= cn.types.len { return null; }
             cn.types.items[col]
         }
 
@@ -543,7 +535,6 @@ pg :: scope {
     }
 
     private closeConn :: (cn: *Conn) {
-        if cn.fd >= 0 { c.close(cn.fd); }
         cn.deinit();
         mem.free(cn.alloc, cn);
     }
@@ -552,26 +543,25 @@ pg :: scope {
         a := p.alloc;
         end : ?i64 = null;
         if p.connectTimeoutMs > 0 { end = time.monoNs() + p.connectTimeoutMs * 1000000; }
-        fd : i32 = -1;
+        connected : ?i32 = null;
         for *ad in p.addrs {
-            if fd < 0 {
+            if connected == null {
                 s, e := context.io.netConnectIp(ad, .{ timeout = io.untilNs(end) });
-                if !e { fd = s.handle as i32; }
+                if !e { connected = s.handle as i32; }
             }
         }
-        if fd < 0 { raise .Connect; }
+        fd := connected ?? { raise .Connect; };
         if !socket.setNoSigpipe(fd) or !socket.setNonblocking(fd) or !socket.setNoDelay(fd) {
             c.close(fd);
             raise .Connect;
         }
         cn := mem.create(a, Conn);
-        cn.* = Conn{ fd = fd, shard = sh, alloc = a };
+        cn.* = Conn{ fd = fd, shard = sh, alloc = a, rbuf = mem.alloc(a, u8, 65536) };
         cn.wbuf = List(u8){ allocator = a };
         cn.stmts = List(Stmt){ allocator = a };
         cn.types = List(u32){ allocator = a };
-        cn.fields = List(Field){ allocator = a };
+        cn.fields = List(?[]u8){ allocator = a };
         cn.message = List(u8){ allocator = a };
-        cn.rbuf = mem.alloc(a, u8, 65536);
         startup(p, cn) catch |e| {
             closeConn(cn);
             raise e;
@@ -775,24 +765,25 @@ pg :: scope {
     // Describe and Execute in the write buffer.
     putQuery :: (cn: *Conn, sql: string, params: []Param) {
         b := *cn.wbuf;
-        name : string = "";
+        prepared : ?string = null;
         for s in cn.stmts.items {
-            if name.len == 0 and s.sql == sql { name = s.name; }
+            if prepared == null and s.sql == sql { prepared = s.name; }
         }
-        if name.len == 0 {
+        name := prepared ?? {
             buf : [24]u8 = ---;
             buf[0] = 's';
-            digits := strconv.formatInt(buf[1 ..], cn.stmts.len) ?? "";
-            name = mem.clone(cn.alloc, buf[0 .. 1 + digits.len]);
-            cn.stmts.append(Stmt{ sql = mem.clone(cn.alloc, sql), name = name });
+            digits := strconv.formatInt(buf[1 ..], cn.stmts.len)?!;
+            fresh := mem.clone(cn.alloc, buf[0 .. 1 + digits.len]);
+            cn.stmts.append(Stmt{ sql = mem.clone(cn.alloc, sql), name = fresh });
             cn.unconfirmed += 1;
             at := beginMsg(b, 'P');
-            putStr(b, name);
+            putStr(b, fresh);
             putStr(b, sql);
             putI16(b, params.len);
             for p in params { putI32(b, oidOf(p)); }
             endMsg(b, at);
-        }
+            fresh
+        };
         at := beginMsg(b, 'B');
         b.append(0);
         putStr(b, name);
@@ -925,7 +916,8 @@ pg :: scope {
         true
     }
 
-    // The columns of a DataRow, into `cn.fields`.
+    // The columns of a DataRow, into `cn.fields`: a view of `body` for each,
+    // or null for a NULL.
     takeRow :: (cn: *Conn, body: []u8) -> bool {
         if body.len < 2 { return false; }
         n := readInt(body[0 .. 2]);
@@ -936,10 +928,10 @@ pg :: scope {
             len := readInt(body[at .. at + 4]);
             at += 4;
             if len < 0 {
-                cn.fields.append(Field{ at = at, len = -1 });
+                cn.fields.append(null);
             } else {
                 if at + len > body.len { return false; }
-                cn.fields.append(Field{ at = at, len = len });
+                cn.fields.append(body[at .. at + len]);
                 at += len;
             }
         }
@@ -1065,12 +1057,12 @@ pg :: scope {
         while slash < rest.len and rest[slash] != '/' { slash += 1; }
         authority := rest[0 .. slash];
         db := if slash < rest.len then rest[slash + 1 ..] else "";
-        at := -1;
-        for i in 0..authority.len { if authority[i] == '@' { at = i; } }
+        lastAt : ?i64 = null;
+        for i in 0..authority.len { if authority[i] == '@' { lastAt = i; } }
         user := "";
         password := "";
         hostport := authority;
-        if at >= 0 {
+        if at := lastAt {
             info := authority[0 .. at];
             hostport = authority[at + 1 ..];
             colon := 0;
@@ -1079,11 +1071,13 @@ pg :: scope {
             if colon < info.len { password = info[colon + 1 ..]; }
         }
         host := hostport;
-        colon := hostport.len;
-        for i in 0..hostport.len { if hostport[i] == ':' { colon = i; } }
-        if colon < hostport.len and (hostport.len == 0 or hostport[hostport.len - 1] != ']') {
-            host = hostport[0 .. colon];
-            p.port = strconv.parseInt(i64, hostport[colon + 1 ..]) catch { return false; };
+        lastColon : ?i64 = null;
+        for i in 0..hostport.len { if hostport[i] == ':' { lastColon = i; } }
+        if colon := lastColon {
+            if hostport[hostport.len - 1] != ']' {
+                host = hostport[0 .. colon];
+                p.port = strconv.parseInt(i64, hostport[colon + 1 ..]) catch { return false; };
+            }
         }
         if host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']' { host = host[1 .. host.len - 1]; }
         if host.len == 0 { host = "localhost"; }
