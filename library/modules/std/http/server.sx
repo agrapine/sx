@@ -379,7 +379,8 @@ private ResPool :: struct {
 
 // The slots of the table of direct descriptors of a worker, which the
 // servers on its ring share, or the most under the descriptor limit. Where
-// the table is full, the shard accepts descriptors of the process.
+// the free slots fall to the reserve of a shard (`directReserve`), the
+// shard accepts descriptors of the process.
 private DIRECT_SLOTS :u32: 262144;
 // The wait before a multishot accept that found no free descriptor is
 // armed again.
@@ -2752,9 +2753,14 @@ WorkerServer :: struct {
     // The kernel refused a SEND_ZC of the shard: each ring send copies.
     zcRefused: bool = false;
     // On io_uring with no TLS, where the listener of the shard hands no
-    // connection to another shard, the accept makes each connection a
-    // direct descriptor (`ConnBits.direct`).
+    // connection to another shard (`directable`), the accept makes each
+    // connection a direct descriptor (`ConnBits.direct`) while the direct
+    // table of the worker has more free slots than `directReserve`.
+    // `acceptTo`: a cancel ends the accept, and its last completion arms
+    // the accept of this kind.
+    directable: bool = false;
     direct: bool = false;
+    acceptTo: ?bool = null;
     gap1: [park.LINE]u8 = ---;
 
     // The current Date header value for a response serialized on the loop
@@ -4229,9 +4235,10 @@ WorkerServer :: struct {
             // A direct descriptor names a file only in the ring of this
             // worker: a shard that gives its connections to other workers
             // accepts descriptors of the process.
-            self.direct = self.srv.cfg.tls == null and !self.srv.handsOn(core)
+            self.directable = self.srv.cfg.tls == null and !self.srv.handsOn(core)
                 and evm.evented.workerBufRing(core, RECV_BUF_COUNT, RECV_BUF_SIZE) != null
-                and evm.evented.workerDirect(core, DIRECT_SLOTS)
+                and evm.evented.workerDirect(core, DIRECT_SLOTS);
+            self.direct = self.directable and self.directWanted(core)
                 and evm.evented.acceptMultiDirect(core, self.lfd, *self.lop);
             self.lopMulti = self.direct or evm.evented.acceptMulti(core, self.lfd, *self.lop);
         }
@@ -4464,6 +4471,7 @@ WorkerServer :: struct {
     acceptDone :: (self: *WorkerServer, res: i32, flags: u32) {
         inline if @host.os == .linux {
             more := evm.evented.ringMore(flags);
+            if res >= 0 and self.direct { evm.evented.directTaken(self.core?!); }
             if !self.lopWatching {
                 if res >= 0 { self.closeAccepted(res); }
                 if !more {
@@ -4478,29 +4486,70 @@ WorkerServer :: struct {
             }
             if res >= 0 {
                 self.placeConn(res);
+                self.steerAccept(more);
             } else {
                 e := -res;
-                // A full table of direct descriptors ends the multishot
-                // accept: the shard accepts descriptors of the process.
-                if e == posix.ENFILE and self.direct and !more {
-                    self.direct = false;
-                    self.acceptArm();
-                    return;
-                }
-                if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
+                // The kernel accepted the connection, found the direct
+                // table full and closed it: a burst passed the reserve.
+                if e == posix.ENFILE and self.direct {
+                    self.acceptTo = false;
+                } else if e == posix.ECANCELED and self.acceptTo != null {
+                    // The cancel of `steerAccept` ended the accept.
+                } else if e == posix.EMFILE or e == posix.ENFILE or e == posix.ENOMEM {
                     self.emit(EventKind.ACCEPT_FAULT, -1, 0);
-                    if !more { self.holdAccept(); }
+                    if !more {
+                        self.takeAcceptTo();
+                        self.holdAccept();
+                    }
                     return;
-                }
-                if !socket.acceptGoesOn(e) and e != posix.EAGAIN {
+                } else if !socket.acceptGoesOn(e) and e != posix.EAGAIN {
                     if !more { self.lopWatching = false; }
                     self.emit(EventKind.LISTEN_ERROR, -1, 0);
                     self.srv.stop();
                     return;
                 }
             }
-            if !more { self.acceptArm(); }
+            if !more {
+                self.takeAcceptTo();
+                self.acceptArm();
+            }
             self.redriveAll();
+        }
+    }
+
+    // The free slots of the direct table that a shard of direct
+    // descriptors keeps: the connections that the accept queue of the
+    // listener holds, which one run of the multishot accept takes before
+    // the cancel of the accept.
+    directReserve :: (self: *WorkerServer) -> i64 {
+        return (self.srv.cfg.backlog as i64) + 1;
+    }
+
+    // Whether the next accept of the shard makes direct descriptors: the
+    // direct table of the worker of `core` has more free slots than
+    // `directReserve` while the shard accepts direct descriptors, and twice
+    // as many otherwise.
+    directWanted :: (self: *WorkerServer, core: *evm.evented.Core) -> bool {
+        free := evm.evented.directFree(core) ?? { return false; };
+        reserve := self.directReserve();
+        return if self.direct then free > reserve else free >= 2 * reserve;
+    }
+
+    // Switches the accept between direct descriptors and descriptors of
+    // the process where `directWanted` changed. The accept of `more` goes
+    // on until the cancel ends it.
+    steerAccept :: (self: *WorkerServer, more: bool) {
+        if !self.directable or self.acceptTo != null { return; }
+        want := self.directWanted(self.core?!);
+        if want == self.direct { return; }
+        if !more or evm.evented.cancelMulti(self.core?!, *self.lop) { self.acceptTo = want; }
+    }
+
+    // The accept ended: the next accept makes the descriptors of `acceptTo`.
+    takeAcceptTo :: (self: *WorkerServer) {
+        if to := self.acceptTo {
+            self.acceptTo = null;
+            self.direct = to;
         }
     }
 

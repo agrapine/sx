@@ -82,7 +82,10 @@ host limit that holds the fleet under a million:
 
 - `fs.nr_open` under 2,097,152. A connection of 8081 takes a descriptor of
   the process. On 8080 io_uring gives each worker a table of up to 262,144
-  direct descriptors, which count against no descriptor limit.
+  direct descriptors, which count against no descriptor limit. A worker
+  keeps 65,536 of them free (the backlog and one). With no more free slots
+  than that, it accepts descriptors of the process until twice as many
+  slots are free.
 - `ip_local_port_range` with fewer than 31,250 ports, the connections of
   one loopback address. zen gives 28,232.
 
