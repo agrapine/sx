@@ -61,6 +61,31 @@ class Report(unittest.TestCase):
     def summary(latest):
         return {(e["profile"], e["connections"]): e for e in latest["summary"]}
 
+    def test_composite_sums_the_families_against_the_best_of_each_profile(self):
+        latest, report = self.run_report(
+            {"baseline": {"4096": {"sx": 200, "proa": 100}, "16384": {"sx": 1, "proa": 900}},
+             "baseline-h3": {"64": {"sx": 50, "proa": 100}},
+             "echo-ws": {"512": {"sx": 300, "actix": 600}}},
+            profiles="baseline,baseline-h3,echo-ws")
+        families, overall = latest["composite"]["families"], latest["composite"]["overall"]
+        self.assertAlmostEqual(families["h1"]["sx"], 1000.0)
+        self.assertAlmostEqual(families["h1"]["proa"], 500.0)
+        self.assertAlmostEqual(families["h3"]["sx"], 500.0)
+        self.assertAlmostEqual(families["ws"]["actix"], 1000.0)
+        self.assertAlmostEqual(overall["sx"], 2000.0)
+        self.assertAlmostEqual(overall["proa"], 1500.0)
+        self.assertAlmostEqual(overall["actix"], 1000.0)
+        self.assertIn("League: flagship/emerging\n\n| # | Framework |", report)
+        self.assertIn("| 1 | **sx** | 1,000 | 0 | 500 | 0 | 500 | 2,000 |", report)
+
+    def test_composite_scores_async_at_the_24000_connections_of_zen(self):
+        latest, _ = self.run_report({"async": {"24000": {"sx": 300, "proa": 600}}}, profiles="async")
+        self.assertAlmostEqual(latest["composite"]["families"]["h1"]["sx"], 500.0)
+
+    def test_composite_weighs_a_weight_group_by_its_scored_profiles(self):
+        latest, _ = self.run_report({"json-tls": {"4096": {"sx": 100, "proa": 100}}}, profiles="json-tls")
+        self.assertAlmostEqual(latest["composite"]["overall"]["sx"], 500.0)
+
     def test_measured_at_is_utc_iso8601(self):
         out, _ = self.run_report({"baseline": {"512": {"sx": 100}}})
         self.assertRegex(out["meta"]["measured_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")

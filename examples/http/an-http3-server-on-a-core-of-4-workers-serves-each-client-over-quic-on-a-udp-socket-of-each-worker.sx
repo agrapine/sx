@@ -1,0 +1,111 @@
+// An `http.Server` with `Config.h3` that runs on a worker of an `io.Evented`
+// core of 4 workers binds a UDP socket of its port for each worker, and each
+// worker serves HTTP/3 on its socket through the handler of the server. The
+// kernel gives the datagrams of each client to one of the sockets
+// (SO_REUSEPORT), and each client gets its answer over QUIC.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/core.sx";
+@import "vendors/ngtcp2/ngtcp2.sx";
+h3 :: @import "modules/std/http/h3.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-https/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-https/key.pem";
+CLIENTS :: 8;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    resp.body = concat(req.version, " ", req.path);
+}
+
+Reply :: struct {
+    status: i32;
+    body: string;
+}
+
+// A client lends no response body.
+noHold :: (ud: *void, token: *void) @abi(.c) {}
+
+// The reply to one GET of `path` over HTTP/3 to 127.0.0.1:`port`, from a UDP
+// socket of its own. Null where no reply came in 5 seconds.
+get :: (port: i64, path: string) -> ?Reply {
+    a := context.allocator;
+    qm := ngtcp2.memOf(*a, noHold);
+    ctx := ngtcp2.sx_h3_ctx_client(*qm) ?? { return null; };
+    defer ngtcp2.sx_h3_ctx_free(ctx);
+    local, lok := socket.parseAddr("127.0.0.1", 0);
+    fd := socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 0);
+    defer c.close(fd);
+    if !lok or socket.bindTo(fd, *local) != 0 or !socket.setNonblocking(fd) { return null; }
+    la := sysio.localOf(fd);
+    sh := ngtcp2.sx_h3_shard_new(ctx, *la.buf[0], la.len, null, 1 << 20, 100, 1 << 20) ?? { return null; };
+    defer ngtcp2.sx_h3_shard_free(sh);
+    remote, _ := socket.parseAddr("127.0.0.1", port);
+    host : [10]u8 = .[ 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0 ];
+    if ngtcp2.sx_h3_client_connect(sh, *remote.buf[0], remote.len, *host[0], time.monoNs() as u64) != 0 { return null; }
+    buf : [*]u8 = mem.alloc(context.allocator, u8, 65536).ptr;
+    defer context.allocator.deallocBytes(buf);
+    out : ngtcp2.Out = ---;
+    from : NetAddress = .{};
+    method := "GET";
+    authority := "localhost";
+    none := "";
+    deadline := time.monoNs() + 5000000000;
+    while time.monoNs() < deadline {
+        _ = ngtcp2.sx_h3_client_request(sh, *method, *path, *authority, null, 0, *none);
+        while true {
+            n := ngtcp2.sx_h3_shard_flush(sh, buf, 65000, *out, time.monoNs() as u64);
+            if n <= 0 { break; }
+            seg := if out.gso > 0 then out.gso else n;
+            off : i64 = 0;
+            while off < n {
+                m := if n - off < seg then n - off else seg;
+                _ = sysio.sendto(fd, *buf[off], m, 0, *out.addr[0], out.addrLen);
+                off += m;
+            }
+        }
+        st : i32 = 0;
+        body : string = "";
+        if ngtcp2.sx_h3_client_response(sh, *st, *body) != 0 { return Reply{ status = st, body = mem.clone(context.allocator, body) }; }
+        wait := time.monoNs() + 20000000;
+        _ = socket.awaitReady(fd, .read, wait) catch { false };
+        while true {
+            from.len = 128;
+            n := sysio.recvfrom(fd, buf, 65536, 0, *from.buf[0], *from.len);
+            if n <= 0 { break; }
+            ngtcp2.sx_h3_shard_recv(sh, buf, n as i64, *from.buf[0], from.len, 0, time.monoNs() as u64);
+        }
+        ngtcp2.sx_h3_shard_expire(sh, time.monoNs() as u64);
+    }
+    return null;
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 3 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        quic := h3.Acceptor.fromFiles(CERT, KEY) catch { print("no QUIC context\n"); return 1; };
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = quic;
+        srv, e := http.Server.init(cfg, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        print("UDP sockets: {}\n", srv.h3N);
+        answers := 0;
+        for i in 0..CLIENTS {
+            if r := get(srv.cfg.port, "/hello") {
+                if r.status == 200 and r.body == "HTTP/3 /hello" { answers += 1; }
+                mem.free(context.allocator, r.body);
+            }
+        }
+        print("answers over HTTP/3: {}\n", answers);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+        quic.deinit();
+    }
+    ev.deinit();
+    0
+}

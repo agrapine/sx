@@ -19,6 +19,7 @@ private evm :: @import "modules/std/evented.sx";
 @import "modules/std/http/wire.sx";
 @import "modules/std/http/h2.sx";
 @import "modules/std/http/h2_server.sx";
+@import "modules/std/http/h3_conn.sx";
 
 // Decode before removing dot segments; both passes write behind the read cursor.
 // Encoded '/' changes segmentation; encoded '?' cannot fit Request.path.
@@ -253,6 +254,15 @@ Config :: struct {
     // Supplied by an opt-in provider module so non-TLS programs never
     // compile the crypto. The acceptor's state must outlive the Server.
     tls: ?TlsAcceptor = null;
+    // HTTP/3: when set, `init` binds UDP sockets on the TCP port through
+    // this acceptor (see H3Acceptor), one for each worker of the `.pinned`
+    // core of `init`, and `run` serves HTTP/3 on each through the handler.
+    // The TCP responses then carry an `alt-svc` field that names the port.
+    // A request over HTTP/3 has the limits `maxBody` (else `readBufCap`),
+    // `readBufCap` for the bytes of its head, and `maxHeaders`. The opt-in
+    // std/http/h3.sx gives the acceptor. Its state must outlive the Server.
+    // With `unixPath` it is `HttpErr.Config`.
+    h3: ?H3Acceptor = null;
     // bind the listener with SO_REUSEPORT so SEVERAL Servers (each
     // its own thread + event loop + slots + stats) can share one port —
     // the kernel distributes incoming connections across the listeners
@@ -2041,6 +2051,27 @@ private narrowMs :: (v: ?i64) -> ?@int(63, .signed) {
     return n as @int(63, .signed);
 }
 
+// The alt-svc value that names HTTP/3 on `port`, from `a`.
+private altSvcOf :: (a: Allocator, port: i64) -> string {
+    digits : [20]u8 = ---;
+    d : i64 = 20;
+    v := port;
+    while true {
+        d -= 1;
+        digits[d] = '0' + (v % 10) as u8;
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    head := "h3=\":";
+    tail := "\"; ma=86400";
+    n := head.len + (20 - d) + tail.len;
+    p : [*]u8 = mem.alloc(a, u8, n).ptr;
+    @memcpy(*p[0], head.ptr, head.len);
+    @memcpy(*p[head.len], *digits[d], 20 - d);
+    @memcpy(*p[head.len + 20 - d], tail.ptr, tail.len);
+    return .{ ptr = p, len = n };
+}
+
 // A `Handler` that calls the callable that `p` points to.
 private borrowHandler :: (p: *$T) -> Handler {
     return .{ fnPtr = @callPtr(T), env = p };
@@ -2080,6 +2111,14 @@ Server :: struct {
     // The tasks whose handler streams its response (`TaskSink`): a stop
     // waits for the other tasks alone, and cancels these.
     taskStreams: atomic.Atomic(i64) = .{ value = 0 };
+    // The UDP sockets of Config.h3, `h3N` of them, and the tasks of `run`
+    // that serve them.
+    h3Runner: ?H3Runner = null;
+    h3N: i64 = 0;
+    h3Tasks: io.Group = .{};
+    // The value of the alt-svc field of the TCP responses, from
+    // `ownAlloc`, where Config.h3 is set.
+    altSvc: ?string = null;
 
     // Sums the counters of the shards. activeConns is a derived gauge
     // (accepted - closed).
@@ -2117,6 +2156,7 @@ Server :: struct {
         // A receive that no step reads grows a read buffer past
         // `readBufCap`, up to `READ_BUF_LIMIT`.
         if cfg.readBufCap < 1 or cfg.readBufCap > (1 << 30) { raise .Config; }
+        if cfg.h3 != null and cfg.unixPath.len > 0 { raise .Config; }
         // the listener address — AF_UNIX on a path, or TCP on the
         // family bindAddr picks ("" is v4 INADDR_ANY).
         lfd : i32 = -1;
@@ -2144,11 +2184,11 @@ Server :: struct {
         };
 
         inline if H is closure {
-            return Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh };
+            return try Server.withH3(Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh });
         } else if H is (*Request, *Response) -> void {
-            return Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh };
+            return try Server.withH3(Server{ cfg = cfg, ownAlloc = oa, handler = handler, shard = sh });
         } else if H is pointer {
-            return Server{ cfg = cfg, ownAlloc = oa, handler = borrowHandler(handler), shard = sh };
+            return try Server.withH3(Server{ cfg = cfg, ownAlloc = oa, handler = borrowHandler(handler), shard = sh });
         } else {
             h := mem.closure(handler, oa);
             if @sizeOf(H) > 0 and h.env == null {
@@ -2158,8 +2198,34 @@ Server :: struct {
                 closeListener(lfd, cfg.unixPath);
                 raise .Memory;
             }
-            return Server{ cfg = cfg, ownAlloc = oa, handler = h, ownsHandlerEnv = @sizeOf(H) > 0, shard = sh };
+            return try Server.withH3(Server{ cfg = cfg, ownAlloc = oa, handler = h, ownsHandlerEnv = @sizeOf(H) > 0, shard = sh });
         }
+    }
+
+    // `srv` with the UDP sockets of Config.h3 bound, one for each worker of
+    // the `.pinned` core of the caller, else one. A refused bind closes
+    // `srv` and is `HttpErr.Bind`.
+    withH3 :: (srv: Server) -> (Server, !HttpErr) {
+        acc := srv.cfg.h3 ?? { return srv; };
+        s := srv;
+        n : i64 = 1;
+        if core := evm.evented.activeCore() {
+            if core.workerCount > 1 { n = core.workerCount; }
+        }
+        opts : H3Bind = .{
+            bindAddr = s.cfg.bindAddr, port = s.cfg.port, shards = n,
+            ipv6Only = s.cfg.ipv6Only,
+            maxBody = s.cfg.maxBody ?? s.cfg.readBufCap,
+            maxHeaderBlock = s.cfg.readBufCap, maxHeaders = s.cfg.maxHeaders,
+        };
+        r := acc.bind(opts, s.handler) ?? {
+            s.close();
+            raise .Bind;
+        };
+        s.h3Runner = r;
+        s.h3N = n;
+        s.altSvc = altSvcOf(s.ownAlloc, s.cfg.port);
+        return s;
     }
 
     // Frees what init and the shards hold: the connections, buffers, slot
@@ -2191,6 +2257,14 @@ Server :: struct {
             self.ownAlloc.deallocBytes(self.handler.env);
             self.ownsHandlerEnv = false;
         }
+        if r := self.h3Runner {
+            r.close();
+            self.h3Runner = null;
+        }
+        if v := self.altSvc {
+            self.ownAlloc.deallocBytes(v.ptr);
+            self.altSvc = null;
+        }
     }
 
     // ── graceful shutdown ────────────────────────────────────────────
@@ -2203,6 +2277,7 @@ Server :: struct {
     // tear down — close() does that, and the caller of run() owns it.
     stop :: (self: *Server) {
         self.stopping.store(true, .seqCst);
+        if r := self.h3Runner { r.stop(); }
         // Break the wait of each shard so it observes the flag. A shard that
         // `run` stores after this load sees `stopping` before its first wait.
         io.wakeWord(*self.shard.loopWord);
@@ -2232,13 +2307,47 @@ Server :: struct {
         sh.srv = self;
         if core := evm.evented.activeCore() {
             if sh.attachWorker(core) {
+                self.startH3(core);
                 self.startShards(core);
                 sh.serveWorker(core);
                 self.awaitShards();
+                self.endH3();
                 return;
             }
         }
+        self.startH3(null);
         self.runTasks();
+        self.endH3();
+    }
+
+    // Starts a task for each UDP socket of Config.h3: on the worker of the
+    // same index of `core`, else on `context.io`. A socket whose task does
+    // not start closes, and the kernel gives its datagrams to the others.
+    startH3 :: (self: *Server, core: ?*evm.evented.Core) {
+        r := self.h3Runner ?? { return; };
+        k : i64 = 0;
+        while k < self.h3N {
+            i := k;
+            started := true;
+            if co := core {
+                if i < co.workerCount {
+                    self.h3Tasks.concurrentOnWorker(co, i, ||_{ r, i } { r.serve(i); }) catch { started = false; };
+                } else {
+                    started = false;
+                }
+            } else {
+                self.h3Tasks.concurrent(||_{ r, i } { r.serve(i); }) catch { started = false; };
+            }
+            if !started { r.drop(i); }
+            k += 1;
+        }
+    }
+
+    // Ends the tasks of `startH3`.
+    endH3 :: (self: *Server) {
+        r := self.h3Runner ?? { return; };
+        r.stop();
+        self.h3Tasks.cancel();
     }
 
     // Whether each shard of `run` on a core binds a listener of its own.
@@ -3928,7 +4037,7 @@ WorkerServer :: struct {
             handlerTimeoutMs = self.srv.cfg.handlerTimeoutMs,
             streamBody = self.srv.cfg.streamRequestBody, maxBody = maxBody,
             maxHeaderBlock = self.srv.cfg.readBufCap,
-            serverName = self.srv.cfg.serverName,
+            serverName = self.srv.cfg.serverName, altSvc = self.srv.altSvc,
             ended = h2SlotEnded, endedCtx = @reinterpret(usize, self),
             slot = slot, gen = c.gen,
             kick = h2Kick, kickCtx = @reinterpret(usize, self),
@@ -5028,7 +5137,7 @@ WorkerServer :: struct {
             }
             try self.liveStart(ls, resp);
             date = self.dateNow();
-            hl = respHeadCap(resp, date, self.srv.cfg.serverName);
+            hl = respHeadCap(resp, date, self.srv.cfg.serverName, self.srv.altSvc);
         }
         lead := if first then resp.content() else "";
         n : i64 = if ls.noBody then 0 else lead.len + bytes.len;
@@ -5045,7 +5154,7 @@ WorkerServer :: struct {
         w := base;
         if first {
             noStatus := resp.status == 204 or resp.status == 304;
-            w += respHeadWrite(resp, ls.keep, date, self.srv.cfg.serverName, noStatus or ls.raw, !noStatus and !ls.raw, *c.wbuf[w]);
+            w += respHeadWrite(resp, ls.keep, date, self.srv.cfg.serverName, self.srv.altSvc, noStatus or ls.raw, !noStatus and !ls.raw, *c.wbuf[w]);
         }
         if n > 0 {
             if !ls.raw {
@@ -6816,7 +6925,7 @@ WorkerServer :: struct {
         conn: *Conn = self.slotAt(slot);
         noBody := resp.status == 204 or resp.status == 304;
         date := self.dateNow();
-        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
+        hl := respHeadCap(resp, date, self.srv.cfg.serverName, self.srv.altSvc);
         body := resp.content();
         bodyLen : i64 = if headOnly or noBody then 0 else body.len;
         base := conn.waitingOut();
@@ -6830,7 +6939,7 @@ WorkerServer :: struct {
                 return;
             }
         }
-        w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, noBody, false, *conn.wbuf[base]);
+        w := base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, self.srv.altSvc, noBody, false, *conn.wbuf[base]);
         if bodyLen > 0 { @memcpy(*conn.wbuf[w], body.ptr, bodyLen); }
         conn.outBuf = conn.wbuf;
         conn.outLen = w + bodyLen;
@@ -6867,14 +6976,14 @@ WorkerServer :: struct {
         vs := self.ensureVec(x) ?? { return false; };
         date := self.dateNow();
         base := conn.waitingOut();
-        hl := respHeadCap(resp, date, self.srv.cfg.serverName);
+        hl := respHeadCap(resp, date, self.srv.cfg.serverName, self.srv.altSvc);
         // No memory for the head: the responses before it go out, and the
         // connection closes.
         if !self.ensureWbuf(conn, base + hl, base) {
             WorkerServer.noWbuf(conn, base);
             return true;
         }
-        conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, false, false, *conn.wbuf[base]);
+        conn.outLen = base + respHeadWrite(resp, keep, date, self.srv.cfg.serverName, self.srv.altSvc, false, false, *conn.wbuf[base]);
         conn.outBuf = conn.wbuf;
         if base == 0 { conn.outSent = 0; }
         conn.off(.outOwned);
@@ -8163,9 +8272,9 @@ private TaskConn :: struct {
         if streamed and !headOnly {
             return try self.writeStream(resp, keep, encoding);
         }
-        hl := respHeadCap(resp, date, srv.cfg.serverName);
+        hl := respHeadCap(resp, date, srv.cfg.serverName, srv.altSvc);
         if !self.wbufFor(hl) { raise .Closed; }
-        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, noBody, streamed, self.wbuf);
+        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, srv.altSvc, noBody, streamed, self.wbuf);
         body : []u8 = if headOnly or noBody or streamed then "" else resp.content();
         try self.writeAll(string{ ptr = self.wbuf, len = w }, body);
         return true;
@@ -8197,11 +8306,11 @@ private TaskConn :: struct {
             noStatus := resp.status == 204 or resp.status == 304;
             ts.noBody = ts.isHead or noStatus;
             date := self.dateNow();
-            if !self.wbufFor(respHeadCap(resp, date, self.srv.cfg.serverName)) {
+            if !self.wbufFor(respHeadCap(resp, date, self.srv.cfg.serverName, self.srv.altSvc)) {
                 ts.fault = true;
                 raise .Closed;
             }
-            w := respHeadWrite(resp, ts.keep, date, self.srv.cfg.serverName, noStatus or ts.raw, !noStatus and !ts.raw, self.wbuf);
+            w := respHeadWrite(resp, ts.keep, date, self.srv.cfg.serverName, self.srv.altSvc, noStatus or ts.raw, !noStatus and !ts.raw, self.wbuf);
             resp.headSent = true;
             lead = resp.content();
             resp.body = "";
@@ -8281,13 +8390,13 @@ private TaskConn :: struct {
             }
         }
         date := self.dateNow();
-        hl := respHeadCap(resp, date, srv.cfg.serverName);
+        hl := respHeadCap(resp, date, srv.cfg.serverName, srv.altSvc);
         need := if hl > STREAM_BUF_CAP then hl else STREAM_BUF_CAP;
         if !self.wbufFor(need) {
             destroyEncodedProducer(encoded, a);
             raise .Closed;
         }
-        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, false, true, self.wbuf);
+        w := respHeadWrite(resp, keep, date, srv.cfg.serverName, srv.altSvc, false, true, self.wbuf);
         sent := false;
         self.writeAll(string{ ptr = self.wbuf, len = w }, "") catch { sent = true; };
         if sent {
@@ -8805,7 +8914,7 @@ private TaskConn :: struct {
             keepaliveTimeoutMs = cfg.h2KeepaliveTimeoutMs,
             streamBody = cfg.streamRequestBody, maxBody = maxBody,
             maxHeaderBlock = cfg.readBufCap,
-            serverName = cfg.serverName,
+            serverName = cfg.serverName, altSvc = srv.altSvc,
             ended = taskH2Ended, endedCtx = @reinterpret(usize, self),
             slot = -1, gen = 0,
         };

@@ -39,6 +39,54 @@ H_CPU, H_MEM, H_P50, H_P99 = 0.25, 0.25, 0.25, 0.25
 # connection count. An entry with no bpr is unranked.
 COMPRESSED = {"json-comp"}
 
+# The composite of HttpArena's board (scripts/gen_leaderboard_data.py of the
+# pinned commit). Each profile of a family adds
+#   1000 * value / (best value of the league) * weight
+# to the composite of an entry, where value is the RPS (the effective RPS on
+# json-comp, the score on a fixed-rate profile) averaged over the connection
+# counts of SCORED_CONNS, and weight is 1, or 1 over the profiles of its
+# WEIGHT_GROUP that the entry's type scores. A profile that the type does not
+# score adds nothing. The composite of the H/1.1, H/2 and H/3 families is then
+# multiplied by 1 - 0.025 for each of routing, middleware, request and response
+# that the entry's meta.json declares false. The overall composite is the sum
+# of the composites of OVERALL_FAMILIES. The best value is taken over the
+# entries of the run in the same league (LEAGUES, from the type of meta.json).
+FAMILY = {"baseline-h2": "h2", "static-h2": "h2", "baseline-h2c": "h2", "json-h2c": "h2",
+          "baseline-h3": "h3", "static-h3": "h3",
+          "unary-grpc": "grpc", "unary-grpc-tls": "grpc",
+          "echo-ws": "ws", "echo-ws-pipeline": "ws", "echo-ws-limited": "ws",
+          "gateway-64": "gw", "gateway-h3": "gw", "production-stack": "gw",
+          "async-db": "db", "fortunes": "db"}
+# (scored for frameworks, scored for engines, the connection counts it scores).
+# A profile that is not here is not scored. The board scores async at 32000
+# connections, and the run on zen holds 24000 (ASYNC_CONNS of
+# run-httparena-flow.sh).
+SCORED = {
+    "baseline": (True, True, [4096]), "limited-conn": (True, True, [4096]),
+    "async": (True, True, [24000, 32000]),
+    "connections-1m": (True, True, [1000000]), "connections-1m-tls": (True, True, [1000000]),
+    "latency-10k": (True, True, [1024]), "latency-1m": (True, True, [1024]),
+    "json-comp": (True, False, [4096, 16384]), "json-tls": (True, True, [4096]),
+    "8gbit": (True, True, [512]),
+    "async-db": (True, True, [1024]), "fortunes": (True, True, [1024]),
+    "baseline-h2": (True, True, [256, 1024]), "static-h2": (True, True, [256, 1024]),
+    "baseline-h2c": (True, True, [256, 1024, 4096]), "json-h2c": (True, False, [1024, 4096]),
+    "baseline-h3": (True, True, [64]), "static-h3": (True, True, [64]),
+    "unary-grpc": (True, True, [256, 1024]), "unary-grpc-tls": (True, True, [256, 1024]),
+    "gateway-64": (True, True, [512, 1024]), "gateway-h3": (True, True, [64, 256]),
+    "production-stack": (True, True, [256, 1024]),
+    "echo-ws": (True, True, [512, 4096, 16384]), "echo-ws-pipeline": (True, True, [512, 4096, 16384]),
+    "echo-ws-limited": (True, True, [512, 4096]),
+}
+WEIGHT_GROUP = {"connections-1m": "connections", "connections-1m-tls": "connections",
+                "latency-1m": "latency", "latency-10k": "latency",
+                "json-comp": "json", "json-tls": "json"}
+LEAGUES = [("flagship", "emerging"), ("engine",), ("experimental",), ("infrastructure",)]
+FAMILY_LABEL = {"h1": "H/1.1", "h2": "H/2", "h3": "H/3", "grpc": "gRPC", "ws": "WebSocket"}
+OVERALL_FAMILIES = ("h1", "h2", "h3", "grpc", "ws")
+CMP_AXES = ("routing", "middleware", "request", "response")
+CMP_TYPES = ("flagship", "emerging", "experimental")
+
 
 def number(text, units):
     """The value of a text like '1.5ms' or '230MiB' in the base unit of
@@ -201,6 +249,83 @@ def ranked(profile, rows):
     return order, unranked
 
 
+def scored_for(profile, kind):
+    """Whether the composite of an entry of type `kind` counts `profile`."""
+    if profile not in SCORED or kind == "infrastructure":
+        return False
+    s, es, _ = SCORED[profile]
+    return es if kind == "engine" else s
+
+
+def weight(profile, kind):
+    group = WEIGHT_GROUP.get(profile)
+    if not group:
+        return 1.0
+    return 1.0 / sum(1 for p, g in WEIGHT_GROUP.items() if g == group and scored_for(p, kind))
+
+
+def league(kind):
+    return next((l for l in LEAGUES if kind in l), (kind,))
+
+
+def framework_meta(root, frameworks):
+    """{framework: meta.json of frameworks/<framework>} under the HttpArena
+    tree; {} for an entry that has none."""
+    out = {}
+    for fw in frameworks:
+        try:
+            with open(os.path.join(root, "frameworks", fw, "meta.json")) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            m = {}
+        out[fw] = m if isinstance(m, dict) else {}
+    return out
+
+
+def composites(data, metas):
+    """{family: {framework: composite}} of the families of OVERALL_FAMILIES,
+    and {framework: overall composite}, for each framework with a result in
+    a family."""
+    kind = {fw: m.get("type", "emerging") for fw, m in metas.items()}
+    avg = {}
+    for profile, by_conns in data.items():
+        if profile not in SCORED:
+            continue
+        sums, counts = {}, {}
+        for conns, rows in by_conns.items():
+            if int(conns) not in SCORED[profile][2]:
+                continue
+            for fw, r in rows.items():
+                v = value(profile, r) or 0.0
+                sums[fw] = sums.get(fw, 0.0) + v
+                counts[fw] = counts.get(fw, 0) + 1
+        avg[profile] = {fw: sums[fw] / counts[fw] for fw in sums}
+    families = {}
+    for family in OVERALL_FAMILIES:
+        scores = {}
+        for profile, by_fw in avg.items():
+            if FAMILY.get(profile, "h1") != family:
+                continue
+            for fw, v in by_fw.items():
+                k = kind.get(fw, "emerging")
+                best = max((x for f, x in by_fw.items() if kind.get(f, "emerging") in league(k)), default=0.0)
+                scores.setdefault(fw, 0.0)
+                if v > 0 and best > 0 and scored_for(profile, k):
+                    scores[fw] += v / best * 1000.0 * weight(profile, k)
+        for fw in scores:
+            m = metas.get(fw, {})
+            if family not in ("ws", "grpc") and kind.get(fw, "emerging") in CMP_TYPES:
+                c = m.get("completeness")
+                missing = sum(1 for a in CMP_AXES if isinstance(c, dict) and c.get(a) is False)
+                scores[fw] *= 1.0 - 0.025 * missing
+        families[family] = scores
+    overall = {}
+    for scores in families.values():
+        for fw, v in scores.items():
+            overall[fw] = overall.get(fw, 0.0) + v
+    return families, overall
+
+
 def fmt(v, digits=0, suffix=""):
     if v is None:
         return "-"
@@ -269,9 +394,14 @@ def main():
                 entry["sx_vs_leader"] = value(profile, rows["sx"]) / lead if lead else None
             summary.append(entry)
 
+    metas = framework_meta(a.httparena, frameworks)
+    families, overall = composites(data, metas)
+    composite = {"families": families, "overall": overall}
+
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "latest.json"), "w") as f:
-        json.dump({"meta": meta, "summary": summary, "profiles": data}, f, indent=2, sort_keys=True)
+        json.dump({"meta": meta, "summary": summary, "composite": composite, "profiles": data},
+                  f, indent=2, sort_keys=True)
         f.write("\n")
 
     lines = ["# HttpArena: sx against the top 10 entries", ""]
@@ -317,6 +447,33 @@ def main():
     if missing:
         lines.append("")
         lines.append("No result: " + ", ".join(f"`{p}`" for p in missing) + ".")
+    if overall:
+        lines.append("")
+        lines.append("## Composite")
+        lines.append("")
+        lines.append("The composite of HttpArena's board, from the profiles of this run: each scored profile "
+                     "of a family adds `1000 * value / best value of the league * weight`, where value is the "
+                     "RPS (the effective RPS on `json-comp`, the score on a fixed-rate profile), averaged over "
+                     "the connection counts that the board scores. A profile of a weight group (`connections-1m` "
+                     "and `connections-1m-tls`, `latency-10k` and `latency-1m`, `json-comp` and `json-tls`) has "
+                     "a weight of 1 over the scored profiles of its group, any other profile a weight of 1. "
+                     "On H/1.1, H/2 and H/3 each completeness axis that an entry declares false takes 2.5% off. "
+                     "Overall is the sum of the five families. A family with no profile in the run reads 0. "
+                     "Each league has a table of its own, ranked against the best of that league.")
+        by_league = {}
+        for fw in overall:
+            label = "/".join(league(metas.get(fw, {}).get("type", "emerging")))
+            by_league.setdefault(label, []).append(fw)
+        for label in sorted(by_league):
+            lines.append("")
+            lines.append(f"League: {label}")
+            lines.append("")
+            lines.append("| # | Framework | " + " | ".join(FAMILY_LABEL[f] for f in OVERALL_FAMILIES) + " | Overall |")
+            lines.append("|---:|---|" + "---:|" * (len(OVERALL_FAMILIES) + 1))
+            for i, fw in enumerate(sorted(by_league[label], key=lambda fw: (-overall[fw], fw)), 1):
+                name = f"**{fw}**" if fw == "sx" else fw
+                cells = " | ".join(fmt(families[f].get(fw, 0.0)) for f in OVERALL_FAMILIES)
+                lines.append(f"| {i} | {name} | {cells} | {fmt(overall[fw])} |")
     for profile in profiles:
         for conns, rows in data.get(profile, {}).items():
             lines.append("")

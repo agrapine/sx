@@ -1,0 +1,557 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/http.sx";
+@import "modules/std/test.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/core.sx";
+@import "vendors/ngtcp2/ngtcp2.sx";
+h3 :: @import "modules/std/http/h3.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-https/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-https/key.pem";
+
+// Runs the server of a test as a task of `context.io`.
+Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+Reply :: struct {
+    status: i64 = 0;
+    body: string = "";
+    // The fields of the response named `Ask.field`, and the value of the
+    // first of them.
+    fieldCount: i64 = 0;
+    fieldValue: string = "";
+}
+
+// One request of a test.
+Ask :: struct {
+    method: string = "GET";
+    path: string;
+    // (name, value) pairs.
+    fields: []string = .[];
+    body: string = "";
+    // The name of a response field that the reply counts.
+    field: string = "";
+    // The client sends STOP_SENDING once the head of the response came in,
+    // and the reply holds no body.
+    stopAfterHead: bool = false;
+}
+
+// A client lends no response body.
+noHold :: (ud: *void, token: *void) @abi(.c) {}
+
+h3Request :: (port: i64, method: string, path: string) -> ?Reply {
+    return h3Ask(port, .{ method = method, path = path });
+}
+
+// Sends the request `ask` over HTTP/3 to 127.0.0.1:`port` from a UDP socket
+// of its own, and gives the reply. Null where none came in 5 seconds.
+h3Ask :: (port: i64, ask: Ask) -> ?Reply {
+    a := context.allocator;
+    qm := ngtcp2.memOf(*a, noHold);
+    ctx := ngtcp2.sx_h3_ctx_client(*qm) ?? { return null; };
+    defer ngtcp2.sx_h3_ctx_free(ctx);
+    local, lok := socket.parseAddr("127.0.0.1", 0);
+    if !lok { return null; }
+    fd := socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 0);
+    if fd < 0 { return null; }
+    defer c.close(fd);
+    if socket.bindTo(fd, *local) != 0 or !socket.setNonblocking(fd) { return null; }
+    la := sysio.localOf(fd);
+    sh := ngtcp2.sx_h3_shard_new(ctx, *la.buf[0], la.len, null, 1 << 20, 100, 1 << 30) ?? { return null; };
+    defer ngtcp2.sx_h3_shard_free(sh);
+    remote, rok := socket.parseAddr("127.0.0.1", port);
+    if !rok { return null; }
+    host : [10]u8 = .[ 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0 ];
+    if ngtcp2.sx_h3_client_connect(sh, *remote.buf[0], remote.len, *host[0], time.monoNs() as u64) != 0 { return null; }
+    buf : [*]u8 = mem.alloc(context.allocator, u8, 65536).ptr;
+    defer context.allocator.deallocBytes(buf);
+    out : ngtcp2.Out = ---;
+    from : NetAddress = .{};
+    authority := "localhost";
+    method := ask.method;
+    path := ask.path;
+    body := ask.body;
+    deadline := time.monoNs() + 5000000000;
+    stopped : ?i64 = null;
+    while time.monoNs() < deadline {
+        _ = ngtcp2.sx_h3_client_request(sh, *method, *path, *authority, ask.fields.ptr, ask.fields.len / 2, *body);
+        while true {
+            n := ngtcp2.sx_h3_shard_flush(sh, buf, 65000, *out, time.monoNs() as u64);
+            if n <= 0 { break; }
+            seg := if out.gso > 0 then out.gso else n;
+            off : i64 = 0;
+            while off < n {
+                m := if n - off < seg then n - off else seg;
+                _ = sysio.sendto(fd, *buf[off], m, 0, *out.addr[0], out.addrLen);
+                off += m;
+            }
+        }
+        st : i32 = 0;
+        got : string = "";
+        if ngtcp2.sx_h3_client_response(sh, *st, *got) != 0 {
+            reply := Reply{ status = st as i64, body = mem.clone(context.allocator, got) };
+            if ask.field.len > 0 {
+                name := ask.field;
+                value : string = "";
+                reply.fieldCount = ngtcp2.sx_h3_client_field(sh, *name, *value);
+                reply.fieldValue = mem.clone(context.allocator, value);
+            }
+            return reply;
+        }
+        if ask.stopAfterHead {
+            if at := stopped {
+                // The STOP_SENDING and the acks of the client go out first.
+                if time.monoNs() > at + 300000000 {
+                    _ = ngtcp2.sx_h3_client_status(sh, *st);
+                    return Reply{ status = st as i64 };
+                }
+            } else if ngtcp2.sx_h3_client_status(sh, *st) != 0 {
+                ngtcp2.sx_h3_client_stop(sh);
+                stopped = time.monoNs();
+            }
+        }
+        wait := time.monoNs() + 20000000;
+        at : u64 = 0;
+        if ngtcp2.sx_h3_shard_expiry(sh, *at) != 0 and at < (wait as u64) { wait = at as i64; }
+        _ = socket.awaitReady(fd, .read, wait) catch { false };
+        while true {
+            from.len = 128;
+            n := sysio.recvfrom(fd, buf, 65536, 0, *from.buf[0], *from.len);
+            if n <= 0 { break; }
+            ngtcp2.sx_h3_shard_recv(sh, buf, n as i64, *from.buf[0], from.len, 0, time.monoNs() as u64);
+        }
+        ngtcp2.sx_h3_shard_expire(sh, time.monoNs() as u64);
+    }
+    return null;
+}
+
+BIG :: 300000;
+SLOW_MS :: 1500;
+
+// The `done` calls of the holds of /fault, /held and /huge.
+faultHolds : i64 = 0;
+heldHolds : i64 = 0;
+hugeHolds : i64 = 0;
+HUGE :: 8388608;
+huge : ?[*]u8 = null;
+
+countDone :: (state: *void) {
+    n : *i64 = state;
+    n.* += 1;
+}
+
+// A producer that gives a fault at once.
+failing :: (ctx: usize, offset: i64, dst: [*]u8, cap: i64) -> i64 {
+    return -1;
+}
+
+// Gives "part 0;part 1;part 2;", one part on each call.
+countdown :: (ctx: usize, offset: i64, dst: [*]u8, cap: i64) -> i64 {
+    part := offset / 7;
+    if part == 3 { return 0; }
+    text := "part 0;";
+    for i in 0..7 { dst[i] = text[i]; }
+    dst[5] = '0' + part as u8;
+    return 7;
+}
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/hello" {
+        resp.body = "hello h3";
+        resp.addHeader("X-Proto", req.version);
+        return;
+    }
+    if req.path == "/big" {
+        p : [*]u8 = mem.alloc(context.allocator, u8, BIG).ptr;
+        for i in 0..BIG { p[i] = ('a' + (i % 26) as u8); }
+        resp.body = .{ ptr = p, len = BIG };
+        return;
+    }
+    if req.path == "/stream" {
+        resp.stream(countdown, 0);
+        return;
+    }
+    if req.path == "/agent" {
+        resp.body = http.findHeader(req, "user-agent");
+        return;
+    }
+    if req.path == "/slow" {
+        context.io.sleep(io.ms(SLOW_MS)) catch {};
+        resp.body = "slow";
+        return;
+    }
+    if req.path == "/fast" {
+        resp.body = "fast";
+        return;
+    }
+    if req.path == "/fault" {
+        resp.hold = .{ done = countDone, state = *faultHolds };
+        resp.stream(failing, 0);
+        return;
+    }
+    if req.path == "/held" {
+        resp.body = "lent body";
+        resp.hold = .{ done = countDone, state = *heldHolds };
+        return;
+    }
+    if req.path == "/huge" {
+        resp.body = .{ ptr = huge?!, len = HUGE };
+        resp.hold = .{ done = countDone, state = *hugeHolds };
+        return;
+    }
+    if req.path == "/framed" {
+        resp.extraHeaders = "Content-Length: 5\r\n";
+        resp.body = "hello world";
+        return;
+    }
+    if req.path == "/status" {
+        resp.status = 1000;
+        return;
+    }
+    if req.path == "/conn" {
+        resp.extraHeaders = "Connection: close\r\nX-Kept: yes\r\n";
+        resp.body = "no connection field";
+        return;
+    }
+    if req.path == "/echo" {
+        resp.body = req.body;
+        return;
+    }
+    resp.status = 404;
+    resp.body = "missing";
+}
+
+@test("HTTP/3 serves GET, HEAD, a 404, a streamed body and a body of several hundred KiB over QUIC") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        hello := h3Request(srv.cfg.port, "GET", "/hello") ?? { @panic("no reply to GET /hello"); };
+        defer mem.free(context.allocator, hello.body);
+        try test.expectEqual(hello.status, 200);
+        try test.expect(hello.body == "hello h3", "GET /hello body");
+
+        head := h3Request(srv.cfg.port, "HEAD", "/hello") ?? { @panic("no reply to HEAD /hello"); };
+        defer mem.free(context.allocator, head.body);
+        try test.expectEqual(head.status, 200);
+        try test.expectEqual(head.body.len, 0);
+
+        missing := h3Request(srv.cfg.port, "GET", "/nope") ?? { @panic("no reply to GET /nope"); };
+        defer mem.free(context.allocator, missing.body);
+        try test.expectEqual(missing.status, 404);
+        try test.expect(missing.body == "missing", "404 body");
+
+        streamed := h3Request(srv.cfg.port, "GET", "/stream") ?? { @panic("no reply to GET /stream"); };
+        defer mem.free(context.allocator, streamed.body);
+        try test.expectEqual(streamed.status, 200);
+        try test.expect(streamed.body == "part 0;part 1;part 2;", "GET /stream body");
+
+        big := h3Request(srv.cfg.port, "GET", "/big") ?? { @panic("no reply to GET /big"); };
+        defer mem.free(context.allocator, big.body);
+        try test.expectEqual(big.status, 200);
+        try test.expectEqual(big.body.len, BIG);
+        ok := true;
+        for i in 0..BIG { if big.body[i] != ('a' + (i % 26) as u8) { ok = false; break; } }
+        try test.expect(ok, "GET /big bytes");
+    }
+}
+
+// The time of a GET of /fast over HTTP/3 that starts while the handler of a
+// GET of /slow sleeps, in ms, on `ev`.
+fastDuringSlow :: (ev: *io.Evented) -> i64 {
+    took : i64 = 0;
+    push .{ io = ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := http.Server.init(cfg, route) catch { @panic("no server"); };
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+        port := srv.cfg.port;
+        slowOk := false;
+        ok := *slowOk;
+        g : io.Group = .{};
+        g.async(||_{ port, ok } {
+            if r := h3Request(port, "GET", "/slow") {
+                ok.* = r.status == 200 and r.body == "slow";
+                mem.free(context.allocator, r.body);
+            }
+        });
+        context.io.sleep(io.ms(300)) catch {};
+        t0 := time.monoNs();
+        fast := h3Request(port, "GET", "/fast") ?? { @panic("no reply to GET /fast"); };
+        took = (time.monoNs() - t0) / 1000000;
+        mem.free(context.allocator, fast.body);
+        g.await() catch {};
+        if !slowOk { @panic("no reply to GET /slow"); }
+    }
+    took
+}
+
+@test("HTTP/3 answers a request while the handler of another one parks, on a worker loop and off it") {
+    pinned : io.Evented = .{ threadLimit = 0 };
+    pinned.setup() catch { @panic("no setup of io.Evented"); };
+    onLoop := fastDuringSlow(*pinned);
+    pinned.deinit();
+    try test.expect(onLoop < SLOW_MS / 2, "a fast answer on a worker loop while a handler sleeps");
+
+    stealing : io.Evented = .{ threadLimit = 0, mode = .stealing };
+    stealing.setup() catch { @panic("no setup of io.Evented"); };
+    offLoop := fastDuringSlow(*stealing);
+    stealing.deinit();
+    try test.expect(offLoop < SLOW_MS / 2, "a fast answer off a worker loop while a handler sleeps");
+}
+
+@test("HTTP/3 ends the hold of a response once, on a producer fault and when the stream ends") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY, 200) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        fault := h3Request(srv.cfg.port, "GET", "/fault") ?? { @panic("no reply to GET /fault"); };
+        defer mem.free(context.allocator, fault.body);
+        try test.expectEqual(fault.status, 500);
+        try test.expectEqual(faultHolds, 1);
+
+        held := h3Request(srv.cfg.port, "GET", "/held") ?? { @panic("no reply to GET /held"); };
+        defer mem.free(context.allocator, held.body);
+        try test.expectEqual(held.status, 200);
+        try test.expect(held.body == "lent body", "GET /held body");
+        // The connection ends 200 ms after its last packet, and its stream
+        // with it.
+        tries : i64 = 0;
+        while heldHolds == 0 and tries < 300 {
+            context.io.sleep(io.ms(10)) catch {};
+            tries += 1;
+        }
+        try test.expectEqual(heldHolds, 1);
+    }
+}
+
+@test("HTTP/3 answers 500 to a framing field or a status out of range, and leaves out a field of the connection") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        framed := h3Request(srv.cfg.port, "GET", "/framed") ?? { @panic("no reply to GET /framed"); };
+        defer mem.free(context.allocator, framed.body);
+        try test.expectEqual(framed.status, 500);
+
+        status := h3Request(srv.cfg.port, "GET", "/status") ?? { @panic("no reply to GET /status"); };
+        defer mem.free(context.allocator, status.body);
+        try test.expectEqual(status.status, 500);
+
+        conn := h3Ask(srv.cfg.port, .{ path = "/conn", field = "connection" }) ?? { @panic("no reply to GET /conn"); };
+        defer mem.free(context.allocator, conn.body);
+        defer mem.free(context.allocator, conn.fieldValue);
+        try test.expectEqual(conn.status, 200);
+        try test.expect(conn.body == "no connection field", "GET /conn body");
+        try test.expectEqual(conn.fieldCount, 0);
+    }
+}
+
+@test("HTTP/3 answers 431 to a head past readBufCap and 413 to a body past maxBody") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", readBufCap = 4096, maxBody = 1024 };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        big : [*]u8 = mem.alloc(context.allocator, u8, 6000).ptr;
+        defer context.allocator.deallocBytes(big);
+        for i in 0..6000 { big[i] = 'h'; }
+        fields : [2]string = .[ "x-big", .{ ptr = big, len = 6000 } ];
+        head := h3Ask(srv.cfg.port, .{ path = "/hello", fields = fields[..] }) ?? { @panic("no reply to a big head"); };
+        defer mem.free(context.allocator, head.body);
+        try test.expectEqual(head.status, 431);
+
+        body := h3Ask(srv.cfg.port, .{ method = "POST", path = "/echo", body = .{ ptr = big, len = 2048 } }) ?? { @panic("no reply to a big body"); };
+        defer mem.free(context.allocator, body.body);
+        try test.expectEqual(body.status, 413);
+
+        fits := h3Ask(srv.cfg.port, .{ method = "POST", path = "/echo", body = .{ ptr = big, len = 1024 } }) ?? { @panic("no reply to a body that fits"); };
+        defer mem.free(context.allocator, fits.body);
+        try test.expectEqual(fits.status, 200);
+        try test.expectEqual(fits.body.len, 1024);
+    }
+}
+
+@test("HTTP/3 ends the response and its hold where the client stops reading the stream") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    huge = mem.alloc(context.allocator, u8, HUGE).ptr;
+    defer context.allocator.deallocBytes(huge?!);
+    for i in 0..HUGE { huge?![i] = 'z'; }
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        stop := h3Ask(srv.cfg.port, .{ path = "/huge", stopAfterHead = true }) ?? { @panic("no head of GET /huge"); };
+        try test.expectEqual(stop.status, 200);
+        // The idle timeout of the connection is 30 s: only the end of the
+        // stream ends the hold this soon.
+        tries : i64 = 0;
+        while hugeHolds == 0 and tries < 300 {
+            context.io.sleep(io.ms(10)) catch {};
+            tries += 1;
+        }
+        try test.expectEqual(hugeHolds, 1);
+    }
+}
+
+hEcho :: (rc: *http.RouteCtx) { rc.resp.body = rc.req.body; }
+
+@test("HTTP/3 serves a file of router.staticDir and its 304, and the body of a POST") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    css := "body { color: red; }\n";
+    cssPath := concat(tmp.path, "/site.css");
+    defer mem.free(context.allocator, cssPath);
+    try fs.writeFile(cssPath, css);
+    router := http.Router.init(0);
+    defer router.deinit();
+    router.staticDir("/static", tmp.path);
+    router.post("/echo", hEcho);
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, *router);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        file := h3Ask(srv.cfg.port, .{ path = "/static/site.css", field = "etag" }) ?? { @panic("no reply to GET /static/site.css"); };
+        defer mem.free(context.allocator, file.body);
+        defer mem.free(context.allocator, file.fieldValue);
+        try test.expectEqual(file.status, 200);
+        try test.expect(file.body == css, "the file");
+        try test.expectEqual(file.fieldCount, 1);
+
+        fields : [2]string = .[ "if-none-match", file.fieldValue ];
+        same := h3Ask(srv.cfg.port, .{ path = "/static/site.css", fields = fields[..] }) ?? { @panic("no reply to a GET with If-None-Match"); };
+        defer mem.free(context.allocator, same.body);
+        try test.expectEqual(same.status, 304);
+        try test.expectEqual(same.body.len, 0);
+
+        posted := h3Ask(srv.cfg.port, .{ method = "POST", path = "/echo", body = "posted bytes" }) ?? { @panic("no reply to POST /echo"); };
+        defer mem.free(context.allocator, posted.body);
+        try test.expectEqual(posted.status, 200);
+        try test.expect(posted.body == "posted bytes", "POST /echo body");
+    }
+}
+
+@test("A TCP response of a server with HTTP/3 names the UDP port in alt-svc") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
+        fd := socket.connect(*addr) catch { @panic("no TCP connect"); };
+        defer c.close(fd);
+        try test.expect(socket.setNonblocking(fd), "non-blocking socket");
+        req := "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        c.write(fd, req.ptr, req.len);
+        buf : [2048]u8 = ---;
+        total : i64 = 0;
+        tries : i64 = 0;
+        while total < 2048 and tries < 5000 {
+            n := c.read(fd, *buf[total], 2048 - total);
+            if n == 0 { break; }
+            if n > 0 { total += n as i64; } else { context.io.sleep(io.ms(1)) catch {}; }
+            tries += 1;
+        }
+        got := string{ ptr = *buf[0], len = total };
+        portText := intToString(srv.cfg.port);
+        defer mem.free(context.allocator, portText);
+        want := concat("Alt-Svc: h3=\":", portText, "\"; ma=86400\r\n");
+        defer mem.free(context.allocator, want);
+        try test.expect(contains(got, want), "alt-svc names the port");
+        try test.expect(contains(got, "hello h3"), "TCP body");
+    }
+}
+
+contains :: (hay: string, needle: string) -> bool {
+    i : i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
