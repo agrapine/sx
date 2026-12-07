@@ -2619,6 +2619,10 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
 - An `@extern` imports no symbol that the program exports, except that an
   `@extern` function with the signature of an `@export` function names that
   function. Any other such pair is a compile error.
+- An `@ObjcClass` has the class methods and the instance methods that it or
+  an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
+  to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
+  `@JniClass` takes only the instance methods of its ancestors.
 
 ### Alignment and Sections
 
