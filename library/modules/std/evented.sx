@@ -238,6 +238,17 @@ evented :: scope {
     GROUP_COUNT   : u32 : 0x7fffffff;
     GROUP_WAITERS : u32 : 0x80000000;
 
+    // A call that the loop of a worker makes on its reactor fiber, as it
+    // calls a completion handler, once no fiber of the worker is ready and
+    // before the loop waits (`hookLocal`). `queued` is true while the hook
+    // is on the list of the worker.
+    LoopHook :: struct {
+        fn: ?((*void) -> void) = null;
+        ctx: *void = null;
+        next: *LoopHook = null;
+        queued: bool = false;
+    }
+
     // The fields that other threads write come first. A gap of one cache
     // line keeps them off the lines of the fields of the thread, and off the
     // lines of the next worker.
@@ -312,6 +323,9 @@ evented :: scope {
         // The watches held on the loop of this worker (`holdWatch`). Only
         // its thread touches the list while the core runs.
         holds: *WatchHold = null;
+        // The hooks that the loop calls before its next wait, newest first.
+        // Only the thread of the worker touches the list.
+        hooks: *LoopHook = null;
         // The registers of the thread of a worker past 0 while its reactor
         // fiber runs.
         exitCtx: fib.fiber.FiberCtx = ---;
@@ -527,6 +541,7 @@ evented :: scope {
                 w.cancels = .{ value = null };
                 w.ends = .{ value = null };
                 w.holds = null;
+                w.hooks = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -3332,6 +3347,10 @@ evented :: scope {
                 w.turns += 1;
                 run(w, f);
             }
+            if w.hooks != null and w.turns < POLL_EVERY {
+                if !runHooks(w, me) { return; }
+                continue;
+            }
             if w.index != 0 and core.stopping.load(.acquire) == 1 { return; }
             busy := w.turns >= POLL_EVERY;
             w.turns = 0;
@@ -3402,9 +3421,57 @@ evented :: scope {
         return true;
     }
 
+    // Calls each hook of `w` on `me`, the reactor fiber, as `takeEvents`
+    // calls a completion handler. Each call counts as a turn. False where a
+    // hook parked `me`: `me` went on as a fiber.
+    runHooks :: (w: *Worker, me: *Fiber) -> bool {
+        while w.turns < POLL_EVERY {
+            h := w.hooks;
+            if h == null { break; }
+            w.hooks = h.next;
+            h.next = null;
+            h.queued = false;
+            w.turns += 1;
+            if w.standbyReactor != null { setCurrent(w, me); }
+            beat(w);
+            fn := h.fn?!;
+            fn(h.ctx);
+            if w.reactorFiber != me { return false; }
+            w.inlineDetachFn = null;
+            w.inlineDetachCtx = null;
+            w.activeReqArena = null;
+            setCurrent(w, null);
+        }
+        return true;
+    }
+
+    // The thread of `w`: the loop of `w` calls `h` before its next wait. A
+    // hook that is on the list stays there once.
+    hookLocal :: (w: *Worker, h: *LoopHook) {
+        if h.queued { return; }
+        h.queued = true;
+        h.next = w.hooks;
+        w.hooks = h;
+    }
+
+    // The thread of `w`: takes `h` off the list of `w`.
+    unhookLocal :: (w: *Worker, h: *LoopHook) {
+        if !h.queued { return; }
+        h.queued = false;
+        at := *w.hooks;
+        while at.* != null {
+            if at.* == h {
+                at.* = h.next;
+                break;
+            }
+            at = *at.*.next;
+        }
+        h.next = null;
+    }
+
     // In `.pinned` no thread writes `ready`, `home` or the inject queue.
     hasWork :: (w: *Worker) -> bool {
-        if w.runHead != null or w.yieldHead != null { return true; }
+        if w.runHead != null or w.yieldHead != null or w.hooks != null { return true; }
         // Only the other workers leave their loop at `stopping`.
         if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
         if w.core.mode == .pinned {
