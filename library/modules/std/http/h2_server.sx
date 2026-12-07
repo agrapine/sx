@@ -407,6 +407,11 @@ H2ServerStream :: struct {
     // Tier 1: the fiber of a handler that runs off the reactor fiber, until
     // it returns.
     fiber: ?*evm.evented.Fiber = null;
+    // Tier 1: that fiber runs on the thread of the connection, on a
+    // `.pinned` core, so the connection runs only while the handler parks.
+    // The handler then queues its DATA frames in `conn.out` itself
+    // (`sendDirect`).
+    local: bool = false;
     // Tier 1: the time of `handlerTimeoutMs` on the clock of `time.monoNs`,
     // from the start of a handler off the reactor until it returned.
     handlerDeadline: ?i64 = null;
@@ -603,6 +608,16 @@ H2ServerConn :: struct {
 
     pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
 
+    // Tier 1: the calling fiber runs on the worker whose loop drives the
+    // connection, on a `.pinned` core, where no fiber moves to another
+    // thread.
+    onLoopThread :: (self: *H2ServerConn) -> bool {
+        core := self.opts.core;
+        if self.opts.kick == null or core == null or core.mode != .pinned { return false; }
+        w := evm.evented.currentWorker();
+        w != null and w.core == core and w.index == self.opts.worker
+    }
+
     // Tier 1: the start of the connection on the reactor of its worker.
     begin :: (self: *H2ServerConn) {
         self.queueSettings();
@@ -739,6 +754,7 @@ H2ServerConn :: struct {
     // worker of the connection.
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.fiber = null;
+        s.local = false;
         s.handlerDeadline = null;
         self.offReactor -= 1;
         if self.dead.load(.acquire) {
@@ -1441,6 +1457,7 @@ H2ServerConn :: struct {
         s.complete = false;
         s.group = .{};
         s.fiber = null;
+        s.local = false;
         s.handlerDeadline = null;
         s.gone = false;
         s.doneNext = null;
@@ -2169,7 +2186,7 @@ impl BodyStream for H2ServerStream {
             self.stage.clear();
             return self.stage.items;
         }
-        if self.method != "HEAD" {
+        if self.method != "HEAD" and !self.directOpen() {
             if p := self.outRing.reserveSpan(n) {
                 self.reserved = n;
                 return string{ ptr = p, len = n };
@@ -2286,12 +2303,51 @@ private wakeRecv :: ufcs (self: *H2ServerStream) {
     }
 }
 
+// The handler of a `local` stream: no byte of the stream waits in
+// `outRing` or for a window, so its next bytes can go straight to
+// `conn.out`.
+private directOpen :: ufcs (self: *H2ServerStream) -> bool {
+    self.local and !self.blocked and self.outRing.w.load(.relaxed) == self.outRing.r.load(.relaxed)
+}
+
+// The handler of a `local` stream: queues `bytes` in one DATA frame in
+// `conn.out`, after the head of `resp` where it is the first, and kicks the
+// connection to write them. False where they go through `outRing`: bytes of
+// the stream wait there or for a window, the windows or the frame size
+// take fewer bytes, or `out` holds H2S_OUT_HIGH bytes.
+private sendDirect :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8) -> bool {
+    n := bytes.len;
+    if n == 0 or !self.directOpen() { return false; }
+    conn := self.conn;
+    if conn.pending() + 9 + n > H2S_OUT_HIGH or conn.flow.room(*self.window, conn.peerMaxFrame) < n { return false; }
+    if !self.headSent {
+        conn.sendHead(self, resp.status, resp.contentType, resp.h2Headers.items, resp.extraHeaders, null, false);
+    }
+    conn.out.ensureCapacity(conn.out.len + 9 + n);
+    o := *conn.out.items.ptr[conn.out.len];
+    o[0] = (n >> 16) as u8;
+    o[1] = (n >> 8) as u8;
+    o[2] = n as u8;
+    o[3] = H2_DATA as u8;
+    o[4] = 0;
+    o[5] = (self.id >> 24) as u8;
+    o[6] = (self.id >> 16) as u8;
+    o[7] = (self.id >> 8) as u8;
+    o[8] = self.id as u8;
+    @memcpy(*o[9], bytes.ptr, n);
+    conn.out.items.len += 9 + n;
+    conn.flow.spend(*self.window, n);
+    conn.rouse();
+    true
+}
+
 // Gives `bytes` of the body of `resp` to the connection, with the head of
 // `resp` where it is the first. `reserved` gives the count of bytes of the
 // last `reserve` in `outRing` instead. Parks while the bytes of the stream
 // that wait reach H2S_OUT_HIGH.
 private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, reserved: ?i64) -> !BodyErr {
     conn := self.conn;
+    if reserved == null and self.sendDirect(resp, bytes) { return; }
     if !self.headGiven.load(.relaxed) {
         self.given = H2GivenHead{
             status = resp.status, contentType = resp.contentType,
@@ -2525,6 +2581,7 @@ private h2RunStream :: (s: *H2ServerStream) {
 private h2RunTask :: (s: *H2ServerStream) {
     conn := s.conn;
     s.fiber = evm.evented.currentFiber(conn.opts.core);
+    s.local = conn.onLoopThread();
     if !s.canceled.load(.acquire) { h2Handle(s); }
     conn.offReactorDone(s);
 }
@@ -2543,6 +2600,7 @@ private h2OnInlineDetach :: (ctx: *void) {
     conn := il.conn;
     il.detached = true;
     il.s.fiber = evm.evented.currentFiber(conn.opts.core);
+    il.s.local = conn.onLoopThread();
     conn.opts.live.* += 1;
     conn.offReactor += 1;
     conn.timeHandler(il.s);
