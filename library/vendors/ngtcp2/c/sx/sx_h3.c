@@ -1487,10 +1487,10 @@ int64_t sx_h3_shard_flush(sx_h3_shard *sh, uint8_t *buf, int64_t cap, sx_h3_out 
 }
 
 /* Gives 1 and the earliest timer of the connections in `at`, or 0 where
- * the shard holds no connection. */
+ * no connection has a timer (ngtcp2 gives UINT64_MAX for none). */
 int sx_h3_shard_expiry(sx_h3_shard *sh, uint64_t *at)
 {
-    if (sh->heap_len == 0) {
+    if (sh->heap_len == 0 || sh->heap[0]->heap_key == UINT64_MAX) {
         return 0;
     }
     *at = sh->heap[0]->heap_key;
