@@ -58,10 +58,12 @@ FAMILY = {"baseline-h2": "h2", "static-h2": "h2", "baseline-h2c": "h2", "json-h2
           "gateway-64": "gw", "gateway-h3": "gw", "production-stack": "gw",
           "async-db": "db", "fortunes": "db"}
 # (scored for frameworks, scored for engines, the connection counts it scores).
-# A profile that is not here is not scored.
+# A profile that is not here is not scored. The board scores async at 32000
+# connections, and the run on zen holds 24000 (ASYNC_CONNS of
+# run-httparena-flow.sh).
 SCORED = {
     "baseline": (True, True, [4096]), "limited-conn": (True, True, [4096]),
-    "async": (True, True, [32000]),
+    "async": (True, True, [24000, 32000]),
     "connections-1m": (True, True, [1000000]), "connections-1m-tls": (True, True, [1000000]),
     "latency-10k": (True, True, [1024]), "latency-1m": (True, True, [1024]),
     "json-comp": (True, False, [4096, 16384]), "json-tls": (True, True, [4096]),
@@ -456,14 +458,22 @@ def main():
                      "and `connections-1m-tls`, `latency-10k` and `latency-1m`, `json-comp` and `json-tls`) has "
                      "a weight of 1 over the scored profiles of its group, any other profile a weight of 1. "
                      "On H/1.1, H/2 and H/3 each completeness axis that an entry declares false takes 2.5% off. "
-                     "Overall is the sum of the five families. A family with no profile in the run reads 0.")
-        lines.append("")
-        lines.append("| # | Framework | " + " | ".join(FAMILY_LABEL[f] for f in OVERALL_FAMILIES) + " | Overall |")
-        lines.append("|---:|---|" + "---:|" * (len(OVERALL_FAMILIES) + 1))
-        for i, fw in enumerate(sorted(overall, key=lambda fw: (-overall[fw], fw)), 1):
-            name = f"**{fw}**" if fw == "sx" else fw
-            cells = " | ".join(fmt(families[f].get(fw, 0.0)) for f in OVERALL_FAMILIES)
-            lines.append(f"| {i} | {name} | {cells} | {fmt(overall[fw])} |")
+                     "Overall is the sum of the five families. A family with no profile in the run reads 0. "
+                     "Each league has a table of its own, ranked against the best of that league.")
+        by_league = {}
+        for fw in overall:
+            label = "/".join(league(metas.get(fw, {}).get("type", "emerging")))
+            by_league.setdefault(label, []).append(fw)
+        for label in sorted(by_league):
+            lines.append("")
+            lines.append(f"League: {label}")
+            lines.append("")
+            lines.append("| # | Framework | " + " | ".join(FAMILY_LABEL[f] for f in OVERALL_FAMILIES) + " | Overall |")
+            lines.append("|---:|---|" + "---:|" * (len(OVERALL_FAMILIES) + 1))
+            for i, fw in enumerate(sorted(by_league[label], key=lambda fw: (-overall[fw], fw)), 1):
+                name = f"**{fw}**" if fw == "sx" else fw
+                cells = " | ".join(fmt(families[f].get(fw, 0.0)) for f in OVERALL_FAMILIES)
+                lines.append(f"| {i} | {name} | {cells} | {fmt(overall[fw])} |")
     for profile in profiles:
         for conns, rows in data.get(profile, {}).items():
             lines.append("")

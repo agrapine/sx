@@ -75,7 +75,12 @@ class Report(unittest.TestCase):
         self.assertAlmostEqual(overall["sx"], 2000.0)
         self.assertAlmostEqual(overall["proa"], 1500.0)
         self.assertAlmostEqual(overall["actix"], 1000.0)
+        self.assertIn("League: flagship/emerging\n\n| # | Framework |", report)
         self.assertIn("| 1 | **sx** | 1,000 | 0 | 500 | 0 | 500 | 2,000 |", report)
+
+    def test_composite_scores_async_at_the_24000_connections_of_zen(self):
+        latest, _ = self.run_report({"async": {"24000": {"sx": 300, "proa": 600}}}, profiles="async")
+        self.assertAlmostEqual(latest["composite"]["families"]["h1"]["sx"], 500.0)
 
     def test_composite_weighs_a_weight_group_by_its_scored_profiles(self):
         latest, _ = self.run_report({"json-tls": {"4096": {"sx": 100, "proa": 100}}}, profiles="json-tls")
