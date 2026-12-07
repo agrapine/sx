@@ -4,9 +4,13 @@
 // its datagrams in batches with recvmmsg and UDP_GRO, and sends the packets of
 // each connection in batches with sendmmsg and UDP_SEGMENT. On a worker of a
 // `.pinned` core the loop of the worker watches the socket, and a handler
-// runs inline on its reactor fiber; one that parks goes on as a fiber of the
-// worker while the shard serves on. Elsewhere each handler runs as a task.
-// Importing it compiles the QUIC engine; the HTTP facade itself does not.
+// runs inline on its reactor fiber. A handler that parks goes on as a fiber
+// of the worker while the shard serves on. Elsewhere each handler runs as a
+// task. Importing this module compiles the QUIC engine. The HTTP facade
+// itself does not.
+inline if !((@host.os == .linux or @host.os == .macos) and (@host.arch == .x86_64 or @host.arch == .aarch64)) {
+    @error("std/http/h3.sx: HTTP/3 builds for Linux and macOS on x86-64 and aarch64 only.");
+}
 @import "modules/std/core.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
@@ -33,6 +37,11 @@ Err :: error {
 // 64 KiB.
 private RX_BATCH :: 16;
 private RX_CAP :: 65536;
+// The receive calls of one turn of a fiber of the shard.
+private RX_TURN :: 4;
+// A timer closer than this goes off on the next turn of the worker: the
+// loop of a worker waits in whole milliseconds.
+private NEAR_NS :: 1000000;
 // The batches of packets of one send call. The kernel takes at most 64
 // segments and 65535 bytes in one UDP_SEGMENT send.
 private TX_BATCH :: 16;
@@ -59,7 +68,7 @@ Acceptor :: struct {
     // The allocator of the QUIC engine and of its glue: `a`.
     mem: ngtcp2.Mem = ---;
     // The connections of each shard. Null gives no limit.
-    maxConns: ?i64 = null;
+    maxConns: ?i64 = 4096;
 
     // An acceptor of the PEM certificate chain `certPem` and the private key
     // `keyPem`, from `context.allocator`. A connection with no packet for
@@ -67,8 +76,7 @@ Acceptor :: struct {
     fromPem :: (certPem: []u8, keyPem: []u8, idleTimeoutMs: ?i64 = 30000) -> (*Acceptor, !Err) {
         a := context.allocator;
         s := mem.create(a, Acceptor);
-        s.a = a;
-        s.maxConns = null;
+        s.* = .{ a = a };
         s.mem = ngtcp2.memOf(*s.a, memRelease);
         idle : i64 = 0;
         idleAt : ?*i64 = null;
@@ -125,8 +133,8 @@ private Loop :: struct {
 }
 
 private ShardOp :: struct {
-    op: event.RingOp = .{};
-    sh: *Shard = null;
+    op: event.RingOp;
+    sh: *Shard;
 }
 
 // The UDP socket of one shard, its QUIC connections and its buffers. Only
@@ -153,8 +161,12 @@ private Shard :: struct {
     txN: i64 = 0;
     txOff: i64 = 0;
     loop: ?Loop = null;
-    rop: ShardOp = .{};
-    wop: ShardOp = .{};
+    // The ops of the watch of `loop`, which `serveOnLoop` sets.
+    rop: ShardOp = ---;
+    wop: ShardOp = ---;
+    // The last receive of a fiber of the shard stopped at RX_TURN calls:
+    // more datagrams can wait.
+    rxMore: bool = false;
     rdLive: bool = false;
     wrLive: bool = false;
     ending: bool = false;
@@ -176,23 +188,23 @@ private Shard :: struct {
     tasks: io.Group = .{};
 }
 
-// The shards of one Server.
+// The shards of one Server. A shard that `drop` closed is null.
 Runner :: struct {
     acc: *Acceptor;
     a: Allocator;
     handler: http.Handler;
-    shards: List(*Shard);
+    shards: List(?*Shard);
     stopping: atomic.Atomic(bool) = .{ value = false };
 }
 
 impl http.H3Acceptor for Acceptor {
-    bind :: (self: *Acceptor, bindAddr: string, port: i64, shards: i64, handler: http.Handler) -> ?http.H3Runner {
-        if shards < 1 { return null; }
+    bind :: (self: *Acceptor, opts: http.H3Bind, handler: http.Handler) -> ?http.H3Runner {
+        if opts.shards < 1 { return null; }
         a := self.a;
         r := mem.create(a, Runner);
         r.* = .{ acc = self, a = a, handler = handler, shards = .{ allocator = a } };
-        while r.shards.len < shards {
-            sh := openShard(r, bindAddr, port) ?? {
+        while r.shards.len < opts.shards {
+            sh := openShard(r, *opts) ?? {
                 closeRunner(r);
                 return null;
             };
@@ -205,12 +217,22 @@ impl http.H3Acceptor for Acceptor {
 impl http.H3Runner for Runner {
     serve :: (self: *Runner, index: i64) {
         if index < 0 or index >= self.shards.len { return; }
-        serveShard(self, self.shards.items[index]);
+        if sh := self.shards.items[index] { serveShard(self, sh); }
     }
 
     stop :: (self: *Runner) {
         self.stopping.store(true, .seqCst);
-        for sh in self.shards.items { wakeShard(sh); }
+        for it in self.shards.items {
+            if sh := it { wakeShard(sh); }
+        }
+    }
+
+    drop :: (self: *Runner, index: i64) {
+        if index < 0 or index >= self.shards.len { return; }
+        if sh := self.shards.items[index] {
+            self.shards.items[index] = null;
+            freeShard(self, sh);
+        }
     }
 
     close :: (self: *Runner) {
@@ -218,20 +240,24 @@ impl http.H3Runner for Runner {
     }
 }
 
+private freeShard :: (r: *Runner, sh: *Shard) {
+    ngtcp2.sx_h3_shard_free(sh.q);
+    c.close(sh.fd);
+    sh.waker.close();
+    r.a.deallocBytes(sh.rx);
+    r.a.deallocBytes(sh.tx);
+    if j := sh.hot { freeJob(r, j); }
+    while j := sh.spare {
+        sh.spare = j.next;
+        freeJob(r, j);
+    }
+    sh.parked.deinit();
+    mem.free(r.a, sh);
+}
+
 private closeRunner :: (r: *Runner) {
-    for sh in r.shards.items {
-        ngtcp2.sx_h3_shard_free(sh.q);
-        c.close(sh.fd);
-        sh.waker.close();
-        r.a.deallocBytes(sh.rx);
-        r.a.deallocBytes(sh.tx);
-        if j := sh.hot { freeJob(r, j); }
-        while j := sh.spare {
-            sh.spare = j.next;
-            freeJob(r, j);
-        }
-        sh.parked.deinit();
-        mem.free(r.a, sh);
+    for it in r.shards.items {
+        if sh := it { freeShard(r, sh); }
     }
     r.shards.deinit();
     mem.free(r.a, r);
@@ -246,18 +272,20 @@ private setInt :: (fd: i32, level: i32, name: i32, v: i32) -> bool {
     return socket.setsockopt(fd, level, name, *v, 4) == 0;
 }
 
-// A shard of `r` on a UDP socket bound to `port`, with its QUIC state and
-// its buffers; null where a step fails.
-private openShard :: (r: *Runner, bindAddr: string, port: i64) -> ?*Shard {
+// A shard of `r` on a UDP socket bound as `opts` gives, with its QUIC state
+// and its buffers. Null where a step fails.
+private openShard :: (r: *Runner, opts: *http.H3Bind) -> ?*Shard {
     acc := r.acc;
     a := r.a;
-    text := if bindAddr.len > 0 then bindAddr else "0.0.0.0";
-    addr, ok := socket.parseAddr(text, port);
+    text := if opts.bindAddr.len > 0 then opts.bindAddr else "0.0.0.0";
+    addr, ok := socket.parseAddr(text, opts.port);
     if !ok { return null; }
-    fd := socket.socket(sysio.familyOf(*addr), socket.SOCK_DGRAM, 0);
+    family := sysio.familyOf(*addr);
+    fd := socket.socket(family, socket.SOCK_DGRAM, 0);
     if fd < 0 { return null; }
     socket.setCloexec(fd);
-    if !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, 1) or socket.bindTo(fd, *addr) != 0 or !socket.setNonblocking(fd) {
+    v6only := family != socket.AF_INET6 or setInt(fd, socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, if opts.ipv6Only then 1 else 0);
+    if !v6only or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, 1) or socket.bindTo(fd, *addr) != 0 or !socket.setNonblocking(fd) {
         c.close(fd);
         return null;
     }
@@ -275,7 +303,7 @@ private openShard :: (r: *Runner, bindAddr: string, port: i64) -> ?*Shard {
         limitAt = *limit;
     }
     waker : hw.H2Wake = .{};
-    q := ngtcp2.sx_h3_shard_new(acc.ctx, *local.buf[0], local.len, limitAt) ?? {
+    q := ngtcp2.sx_h3_shard_new(acc.ctx, *local.buf[0], local.len, limitAt, opts.maxHeaderBlock, opts.maxHeaders, opts.maxBody) ?? {
         c.close(fd);
         return null;
     };
@@ -314,10 +342,8 @@ private serveShard :: (r: *Runner, sh: *Shard) {
 // handlers left after one that parked, and the responses of those handlers.
 // False where the loop refuses the socket.
 private serveOnLoop :: (r: *Runner, sh: *Shard, core: *evm.evented.Core) -> bool {
-    sh.rop.sh = sh;
-    sh.rop.op.handler = onShardRead;
-    sh.wop.sh = sh;
-    sh.wop.op.handler = onShardWrite;
+    sh.rop = .{ op = .{ handler = onShardRead }, sh = sh };
+    sh.wop = .{ op = .{ handler = onShardWrite }, sh = sh };
     sh.loop = Loop{ core = core, worker = evm.evented.currentWorkerIndex()?! };
     if !evm.evented.watchReady(core, sh.fd, *sh.rop.op) {
         sh.loop = null;
@@ -327,8 +353,13 @@ private serveOnLoop :: (r: *Runner, sh: *Shard, core: *evm.evented.Core) -> bool
     evm.evented.holdWatch(core, *sh.hold, endShardWatch);
     while !r.stopping.load(.acquire) {
         seen := @atomicLoad(u32, *sh.word, .acquire);
+        if sh.rxMore { receive(sh); }
         ownerTurn(sh);
         sh.waitUntil = expiryOf(sh);
+        if sh.rxMore or nearOf(sh, sh.waitUntil) {
+            io.yield();
+            continue;
+        }
         sh.sleeping = true;
         canceled := false;
         context.io.futexWait(*sh.word, seen, io.untilNs(sh.waitUntil)) catch { canceled = true; };
@@ -337,6 +368,9 @@ private serveOnLoop :: (r: *Runner, sh: *Shard, core: *evm.evented.Core) -> bool
     }
     evm.evented.endHeldWatch(*sh.hold);
     endJobs(sh);
+    // The watch has ended: a full socket arms no write watch.
+    sh.loop = null;
+    send(sh);
     return true;
 }
 
@@ -349,11 +383,24 @@ private serveAlone :: (r: *Runner, sh: *Shard) {
         receive(sh);
         ownerTurn(sh);
         if r.stopping.load(.acquire) { break; }
+        until := expiryOf(sh);
+        if sh.rxMore or nearOf(sh, until) {
+            io.yield();
+            continue;
+        }
         waited := true;
-        _ = sh.waker.wait(sh.fd, true, sh.txAt < sh.txN, *sh.word, seen, expiryOf(sh)) catch { waited = false; .timedOut };
+        _ = sh.waker.wait(sh.fd, true, sh.txAt < sh.txN, *sh.word, seen, until) catch { waited = false; .timedOut };
         if !waited { break; }
     }
     endJobs(sh);
+    send(sh);
+}
+
+// Whether the timer `at` goes off within NEAR_NS while the socket can take
+// the packets of the shard.
+private nearOf :: (sh: *Shard, at: ?i64) -> bool {
+    t := at ?? { return false; };
+    return sh.txAt >= sh.txN and t - time.monoNs() < NEAR_NS;
 }
 
 // Ends the handlers of `sh` that run off its fibers, and submits their
@@ -375,7 +422,7 @@ private endJobs :: (sh: *Shard) {
 }
 
 // The earliest timer of the connections of `sh` on the clock of
-// `time.monoNs`; null where it holds none.
+// `time.monoNs`. Null where it holds none.
 private expiryOf :: (sh: *Shard) -> ?i64 {
     at : u64 = 0;
     if ngtcp2.sx_h3_shard_expiry(sh.q, *at) == 0 { return null; }
@@ -404,12 +451,17 @@ private ownerTurn :: (sh: *Shard) {
 }
 
 // The turn of the reactor fiber of a loop where the socket has datagrams.
+// Datagrams past RX_TURN receive calls wait for the serve fiber.
 private reactorTurn :: (sh: *Shard) {
     receive(sh);
     takeDone(sh);
     if !dispatchInline(sh) { return; }
     ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
     send(sh);
+    if sh.rxMore {
+        io.wakeWord(*sh.word);
+        return;
+    }
     wakeIfLate(sh);
 }
 
@@ -446,14 +498,16 @@ private endShardWatch :: (h: *evm.evented.WatchHold) {
     if !sh.rdLive and !sh.wrLive { evm.evented.heldWatchEnded(h); }
 }
 
-// Gives each datagram that waits in the socket to the QUIC shard.
+// Gives the datagrams that wait in the socket to the QUIC shard, in at most
+// RX_TURN receive calls. Sets `rxMore` where the last call was full.
 private receive :: (sh: *Shard) {
+    sh.rxMore = false;
     inline if @host.os == .linux {
         msgs : [RX_BATCH]sysio.MMsgHdr = ---;
         iov : [RX_BATCH]sysio.IoVec = ---;
         names : [RX_BATCH]NetAddress = ---;
         ctl : [RX_BATCH][8]u64 = ---;
-        while true {
+        for turn in 0..RX_TURN {
             for i in 0..RX_BATCH {
                 iov[i] = .{ base = *sh.rx[i * RX_CAP], len = RX_CAP };
                 msgs[i] = .{ hdr = .{ name = *names[i].buf[0], nameLen = 128, iov = *iov[i], iovLen = 1, control = *ctl[i][0], controlLen = 64 } };
@@ -475,29 +529,35 @@ private receive :: (sh: *Shard) {
         }
     } else {
         from : NetAddress = .{};
-        while true {
+        for turn in 0..(RX_TURN * RX_BATCH) {
             from.len = 128;
             n := sysio.recvfrom(sh.fd, sh.rx, RX_CAP, 0, *from.buf[0], *from.len);
             if n <= 0 { return; }
             ngtcp2.sx_h3_shard_recv(sh.q, sh.rx, n as i64, *from.buf[0], from.len, 0, time.monoNs() as u64);
         }
     }
+    sh.rxMore = true;
 }
 
 inline if @host.os == .linux {
     // The segment size of a datagram that GRO joined, from its control
-    // messages; null where the kernel did not join it.
+    // messages. Null where the kernel did not join it, or gave no size
+    // above 0.
     private groSize :: (m: *sysio.MsgHdr) -> ?i64 {
         base : [*]u8 = m.control;
         off : i64 = 0;
         total := m.controlLen as i64;
         while off + sysio.CMSG_HDR <= total {
             h := @reinterpret(*sysio.CmsgHdr, *base[off]);
-            if h.len < sysio.CMSG_HDR { return null; }
+            len := h.len as i64;
+            if len < sysio.CMSG_HDR or len > total - off { return null; }
             if h.level == sysio.SOL_UDP and h.kind == sysio.UDP_GRO {
-                return @reinterpret(*i32, *base[off + sysio.CMSG_HDR]).* as i64;
+                if len < sysio.CMSG_HDR + 4 { return null; }
+                g := @reinterpret(*i32, *base[off + sysio.CMSG_HDR]).* as i64;
+                if g < 1 { return null; }
+                return g;
             }
-            off += (h.len as i64 + 7) & ~7;
+            off += (len + 7) & ~7;
         }
         return null;
     }
@@ -553,6 +613,7 @@ private flushPending :: (sh: *Shard) -> bool {
                     iov[j] = .{ base = *sh.tx[i * TX_CAP], len = sh.lens[i] };
                     msgs[j] = .{ hdr = .{ name = *out.addr[0], nameLen = out.addrLen, iov = *iov[j], iovLen = 1 } };
                     if out.gso > 0 and sh.lens[i] > out.gso {
+                        ctl[j][2] = 0;
                         p := @reinterpret([*]u8, *ctl[j][0]);
                         h := @reinterpret(*sysio.CmsgHdr, p);
                         h.* = .{ len = (sysio.CMSG_HDR + 2) as usize, level = sysio.SOL_UDP, kind = sysio.UDP_SEGMENT };
@@ -604,7 +665,7 @@ private sendSplit :: (sh: *Shard) -> bool {
     true
 }
 
-// A job of `sh` with an empty arena; null where the memory is short.
+// A job of `sh` with an empty arena. Null where the memory is short.
 private takeJob :: (sh: *Shard) -> ?*Job {
     if j := sh.spare {
         sh.spare = j.next;
@@ -750,7 +811,7 @@ private takeDone :: (sh: *Shard) {
 }
 
 // Gives the response of `job` to its stream. A body that the arena holds
-// goes as a copy; other memory goes as it is, under the hold of the handler
+// goes as a copy. Other memory goes as it is, under the hold of the handler
 // where it set one, which ends when the stream is freed.
 private submit :: (sh: *Shard, job: *Job) {
     token : ?*void = null;
@@ -808,11 +869,11 @@ private decimalOf :: (n: i64) -> string {
     return .{ ptr = out, len = 20 - i };
 }
 
-// Gathers the body of the producer of `resp` into `resp.joined`, from the
-// current allocator. False where the producer gave a fault.
+// Gathers the body of the producer of `resp` into a new `resp.joined`, from
+// the current allocator. False where the producer gave a fault.
 private pullAll :: (resp: *http.Response) -> bool {
     produce := resp.producer;
-    resp.joined.allocator = context.allocator;
+    resp.joined = .{ allocator = context.allocator };
     chunk : i64 = 16384;
     while true {
         resp.joined.ensureCapacity(resp.joined.len + chunk);
@@ -838,10 +899,59 @@ private arenaHolds :: (arena: *mem.LocalArena, s: string) -> bool {
     false
 }
 
+// Whether `name`, in lower case, is a field of the connection, which an
+// HTTP/3 message does not carry (RFC 9114, section 4.2).
+private connectionField :: (name: string) -> bool {
+    return name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade";
+}
+
+// Each "Name: value" line of `x` as a (lowercase name, value) pair.
+private extraFields :: (x: string, out: *List(string)) {
+    at : i64 = 0;
+    while at < x.len {
+        e := at;
+        while e < x.len and x[e] != '\n' { e += 1; }
+        line := x[at .. e];
+        colon : i64 = 0;
+        while colon < line.len and line[colon] != ':' { colon += 1; }
+        if colon > 0 and colon < line.len {
+            out.append(lowerInto(trimOws(line[0 .. colon])));
+            out.append(trimOws(line[colon + 1 .. line.len]));
+        }
+        at = e + 1;
+    }
+}
+
+// The fields of the handler in `resp`, as (lowercase name, value) pairs,
+// with no field of the connection. Null where one is content-length: the
+// server owns the framing.
+private handlerFields :: (resp: *http.Response) -> ?List(string) {
+    given : List(string) = .{ allocator = context.allocator };
+    for f in resp.h2Headers.items {
+        given.append(lowerInto(f.name));
+        given.append(f.value);
+    }
+    extraFields(resp.extraHeaders, *given);
+    kept : List(string) = .{ allocator = context.allocator };
+    k : i64 = 0;
+    while k < given.len {
+        name := given.items[k];
+        if name == "content-length" or name == "transfer-encoding" { return null; }
+        if !connectionField(name) {
+            kept.append(name);
+            kept.append(given.items[k + 1]);
+        }
+        k += 2;
+    }
+    return kept;
+}
+
 // Runs the handler on the request of `job` in the current arena, and keeps
 // its response in `job`: the status, content-type, content-length, the
 // fields of `h2Headers` and of `extraHeaders`, and the body. A HEAD request,
-// a 204 and a 304 get no body.
+// a 204 and a 304 get no body. A response that HTTP/3 cannot carry becomes a
+// 500: a status outside 200 to 599, a content-length or transfer-encoding
+// field of the handler, an `upgrade`, or a producer fault.
 private handle :: (r: *Runner, job: *Job) {
     q := *job.q;
     heads : [*]http.H2Header = mem.alloc(context.allocator, http.H2Header, q.nfields + 1).ptr;
@@ -856,43 +966,44 @@ private handle :: (r: *Runner, job: *Job) {
     resp.h2Headers.allocator = context.allocator;
     h := r.handler;
     h(*req, *resp);
-    if resp.streamed and resp.producer != null {
-        if !pullAll(*resp) {
-            http.releaseHold(resp.hold);
-            resp = .{ status = 500, body = http.reasonFor(500) };
-        }
+    fault := false;
+    if up := resp.upgrade {
+        drop := up.drop;
+        drop(up.state);
+        fault = true;
+    } else if resp.status < 200 or resp.status > 599 {
+        fault = true;
+    } else if resp.streamed and resp.producer != null {
+        fault = !pullAll(*resp);
     }
+    given := handlerFields(*resp);
+    if given == null { fault = true; }
+    if fault {
+        http.releaseHold(resp.hold);
+        resp = .{ status = 500, body = http.reasonFor(500) };
+        given = List(string){ allocator = context.allocator };
+    }
+    kept := given?!;
     body := resp.content();
     // The bytes of `small` live in `resp`.
     if resp.body.len == 0 and body.len > 0 { body = mem.clone(context.allocator, body); }
     fields : List(string) = .{ allocator = context.allocator };
-    if resp.contentType.len > 0 {
+    typed := false;
+    k : i64 = 0;
+    while k < kept.len {
+        if kept.items[k] == "content-type" { typed = true; }
+        k += 2;
+    }
+    if resp.contentType.len > 0 and !typed {
         fields.append("content-type");
         fields.append(resp.contentType);
     }
-    noBody := resp.status == 204 or resp.status == 304 or (resp.status >= 100 and resp.status < 200);
+    noBody := resp.status == 204 or resp.status == 304;
     if !noBody {
         fields.append("content-length");
         fields.append(decimalOf(body.len));
     }
-    for f in resp.h2Headers.items {
-        fields.append(lowerInto(f.name));
-        fields.append(f.value);
-    }
-    x := resp.extraHeaders;
-    at : i64 = 0;
-    while at < x.len {
-        e := at;
-        while e < x.len and x[e] != '\n' { e += 1; }
-        line := x[at .. e];
-        colon : i64 = 0;
-        while colon < line.len and line[colon] != ':' { colon += 1; }
-        if colon > 0 and colon < line.len {
-            fields.append(lowerInto(trimOws(line[0 .. colon])));
-            fields.append(trimOws(line[colon + 1 .. line.len]));
-        }
-        at = e + 1;
-    }
+    for f in kept.items { fields.append(f); }
     job.status = resp.status as i32;
     job.fields = fields.items;
     job.withBody = !noBody and req.method != "HEAD" and body.len > 0;

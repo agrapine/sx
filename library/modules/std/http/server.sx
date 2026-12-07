@@ -258,8 +258,10 @@ Config :: struct {
     // this acceptor (see H3Acceptor), one for each worker of the `.pinned`
     // core of `init`, and `run` serves HTTP/3 on each through the handler.
     // The TCP responses then carry an `alt-svc` field that names the port.
-    // Supplied by the opt-in std/http/h3.sx; its state must outlive the
-    // Server. With `unixPath` it is `HttpErr.Config`.
+    // A request over HTTP/3 has the limits `maxBody` (else `readBufCap`),
+    // `readBufCap` for the bytes of its head, and `maxHeaders`. The opt-in
+    // std/http/h3.sx gives the acceptor. Its state must outlive the Server.
+    // With `unixPath` it is `HttpErr.Config`.
     h3: ?H3Acceptor = null;
     // bind the listener with SO_REUSEPORT so SEVERAL Servers (each
     // its own thread + event loop + slots + stats) can share one port —
@@ -2210,7 +2212,13 @@ Server :: struct {
         if core := evm.evented.activeCore() {
             if core.workerCount > 1 { n = core.workerCount; }
         }
-        r := acc.bind(s.cfg.bindAddr, s.cfg.port, n, s.handler) ?? {
+        opts : H3Bind = .{
+            bindAddr = s.cfg.bindAddr, port = s.cfg.port, shards = n,
+            ipv6Only = s.cfg.ipv6Only,
+            maxBody = s.cfg.maxBody ?? s.cfg.readBufCap,
+            maxHeaderBlock = s.cfg.readBufCap, maxHeaders = s.cfg.maxHeaders,
+        };
+        r := acc.bind(opts, s.handler) ?? {
             s.close();
             raise .Bind;
         };
@@ -2269,6 +2277,7 @@ Server :: struct {
     // tear down — close() does that, and the caller of run() owns it.
     stop :: (self: *Server) {
         self.stopping.store(true, .seqCst);
+        if r := self.h3Runner { r.stop(); }
         // Break the wait of each shard so it observes the flag. A shard that
         // `run` stores after this load sees `stopping` before its first wait.
         io.wakeWord(*self.shard.loopWord);
@@ -2312,19 +2321,24 @@ Server :: struct {
     }
 
     // Starts a task for each UDP socket of Config.h3: on the worker of the
-    // same index of `core`, else on `context.io`.
+    // same index of `core`, else on `context.io`. A socket whose task does
+    // not start closes, and the kernel gives its datagrams to the others.
     startH3 :: (self: *Server, core: ?*evm.evented.Core) {
         r := self.h3Runner ?? { return; };
         k : i64 = 0;
         while k < self.h3N {
             i := k;
+            started := true;
             if co := core {
                 if i < co.workerCount {
-                    self.h3Tasks.concurrentOnWorker(co, i, ||_{ r, i } { r.serve(i); }) catch {};
+                    self.h3Tasks.concurrentOnWorker(co, i, ||_{ r, i } { r.serve(i); }) catch { started = false; };
+                } else {
+                    started = false;
                 }
             } else {
-                self.h3Tasks.concurrent(||_{ r, i } { r.serve(i); }) catch {};
+                self.h3Tasks.concurrent(||_{ r, i } { r.serve(i); }) catch { started = false; };
             }
+            if !started { r.drop(i); }
             k += 1;
         }
     }
