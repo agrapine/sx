@@ -373,6 +373,12 @@ private attaches :: (cp: i64) -> bool {
         (0x1F3FB <= cp and cp <= 0x1F3FF) or (0xE0020 <= cp and cp <= 0xE007F)
 }
 
+// The rows of an atlas from `top` to before `bottom`.
+RowSpan :: struct {
+    top: i32;
+    bottom: i32;
+}
+
 // A texture glyphs pack into on shelves, and the copy of its pixels the
 // cache writes.
 Atlas :: struct {
@@ -384,14 +390,31 @@ Atlas :: struct {
     shelfY: i32 = 0;
     shelfHeight: i32 = 0;
     cursorX: i32 = 0;
-    // The pixels changed since the texture last took them.
-    dirty: bool = false;
+    // The rows whose pixels changed since the texture last took them; null
+    // while the texture holds every pixel.
+    dirty: ?RowSpan = null;
 
     bytesPerPixel :: (self: *Atlas) -> i64 {
         if self.format == .rgba8 then 4 else 1
     }
 
     isOpen :: (self: *Atlas) -> bool { self.bitmap != null }
+
+    // Adds the `rows` rows from `top` to the dirty rows.
+    touch :: (self: *Atlas, top: i32, rows: i32) {
+        span := RowSpan{ top = top, bottom = top + rows };
+        if d := self.dirty {
+            if d.top < span.top { span.top = d.top; }
+            if d.bottom > span.bottom { span.bottom = d.bottom; }
+        }
+        self.dirty = span;
+    }
+
+    // The pixels of the first row of `rows`: full rows follow each other in
+    // the bitmap, so the rows of a span are one region of the texture.
+    rowPixels :: (self: *Atlas, rows: RowSpan) -> *u8 {
+        *self.bitmap[rows.top * self.width * self.bytesPerPixel()]
+    }
 }
 
 private ATLAS_PADDING :i32: 1;
@@ -425,15 +448,12 @@ private tryPack :: (atlas: *Atlas, w: i32, h: i32) -> ?PackResult {
 }
 
 private flushGl :: (atlas: *Atlas) {
-    if !atlas.dirty { return; }
+    rows := atlas.dirty ?? return;
     glBindTexture(GL_TEXTURE_2D, atlas.textureId);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if atlas.format == .rgba8 {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, atlas.width, atlas.height, GL_RGBA, GL_UNSIGNED_BYTE, atlas.bitmap);
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, atlas.width, atlas.height, GL_RED, GL_UNSIGNED_BYTE, atlas.bitmap);
-    }
-    atlas.dirty = false;
+    format : u32 = if atlas.format == .rgba8 then GL_RGBA else GL_RED;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, rows.top, atlas.width, rows.bottom - rows.top, format, GL_UNSIGNED_BYTE, atlas.rowPixels(rows));
+    atlas.dirty = null;
 }
 
 // Dynamic glyph cache with on-demand rasterization and texture atlas packing.
@@ -507,7 +527,7 @@ GlyphCache :: struct {
         @memset(atlas.bitmap, 0, size);
         if self.gpu != null {
             atlas.textureId = self.gpu.createTexture(atlas.width, atlas.height, atlas.format, null);
-            atlas.dirty = true;
+            atlas.touch(0, atlas.height);
         } else {
             atlas.textureId = self.glTexture(atlas);
         }
@@ -764,7 +784,7 @@ GlyphCache :: struct {
             scale, scale,
             glyphIndex
         );
-        self.glyphs.dirty = true;
+        self.glyphs.touch(pack.y, glyphH);
         self.addEntry(GlyphEntry{
             key = key,
             glyph = self.placed(*self.glyphs, pack, glyphW, glyphH, x0, y0, false),
@@ -797,7 +817,7 @@ GlyphCache :: struct {
             rowBytes : i64 = atlas.width * bpp;
             at : i64 = pack.y * rowBytes + pack.x * bpp;
             coretext.drawGlyph(font, glyphIndex, em, scale, box, *atlas.bitmap[at], rowBytes, face.color);
-            atlas.dirty = true;
+            atlas.touch(pack.y, box.height);
             self.addEntry(GlyphEntry{
                 key = key,
                 glyph = self.placed(atlas, pack, box.width, box.height, box.left, -box.top, face.color),
@@ -879,24 +899,25 @@ GlyphCache :: struct {
         slots
     }
 
-    // Upload dirty atlases to GL. On the Metal path, defer the upload to
-    // end-of-frame (`uploadAtlasToGpu`) — calling `replaceRegion:` against
-    // the same R8 MTLTexture multiple times within one frame garbles the
-    // contents on iOS-sim Metal. The dirty flag carries over so the final
-    // end-of-frame upload picks up every rasterization that happened during
-    // the frame's render pass.
+    // Upload the dirty rows of the atlases to GL. On the Metal path, defer
+    // the upload to end-of-frame (`uploadAtlasToGpu`) — calling
+    // `replaceRegion:` against the same R8 MTLTexture multiple times within
+    // one frame garbles the contents on iOS-sim Metal. The dirty rows carry
+    // over so the final end-of-frame upload picks up every rasterization
+    // that happened during the frame's render pass.
     flush :: (self: *GlyphCache) {
         if self.gpu != null { return; }
         flushGl(*self.glyphs);
         flushGl(*self.colors);
     }
 
+    // Uploads the dirty rows of each atlas, one region an atlas.
     uploadAtlasToGpu :: (self: *GlyphCache) {
         if self.gpu == null { return; }
         for atlas in .[*self.glyphs, *self.colors] {
-            if !atlas.dirty { continue; }
-            self.gpu.updateTextureRegion(atlas.textureId, 0, 0, atlas.width, atlas.height, atlas.bitmap);
-            atlas.dirty = false;
+            rows := atlas.dirty ?? continue;
+            self.gpu.updateTextureRegion(atlas.textureId, 0, rows.top, atlas.width, rows.bottom - rows.top, atlas.rowPixels(rows));
+            atlas.dirty = null;
         }
     }
 
@@ -948,7 +969,7 @@ GlyphCache :: struct {
             i += 1;
         }
 
-        atlas.dirty = false;
+        atlas.dirty = null;
         print("GlyphCache atlas grown\n");
     }
 
