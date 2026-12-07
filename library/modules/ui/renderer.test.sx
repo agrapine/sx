@@ -4,6 +4,7 @@
 @import "modules/std/test.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
 inline if @host.os == .macos {
     @import "modules/ffi/objc.sx";
     @import "modules/gpu/metal.sx";
@@ -12,6 +13,7 @@ inline if @host.os == .macos {
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/glyph_cache.sx";
+@import "modules/ui/paragraph.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/renderer.sx";
 @import "modules/ui/fluent.sx";
@@ -170,6 +172,46 @@ rendererTest :: scope {
             .{ position = .[x + 0.4, -0.9, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[1.0, 0.0] },
             .{ position = .[x, -0.1, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.5, 1.0] },
         ]
+    }
+
+    ARIAL_PATH :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+
+    // Opens `host` on the ANGLE libEGL at `eglPath`, `renderer` on it with
+    // the GLES3 shaders whatever the host, and `font` on it with Arial as
+    // its one face and the global font. False when ANGLE or Arial does not
+    // load.
+    openGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, eglPath: string, w: i32, h: i32) -> bool {
+        if !host.open(eglPath, w, h) { return false; }
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        renderer.mtlShader = host.gpu.createShader(UI_VERT_SRC_ES, UI_FRAG_SRC_ES);
+        if renderer.mtlShader == 0 { return false; }
+        font.gpu = host.gpu as GPU;
+        font.init();
+        if !font.addFace(ARIAL_PATH, "Arial") { return false; }
+        setGlobalFont(font);
+        true
+    }
+
+    // The frame `tree` draws on GLES3, top-down RGBA.
+    drawGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, tree: *RenderTree, w: f32, h: f32) -> ?[]u8 {
+        if !host.gpu.beginFrame(ClearColor.black()) { return null; }
+        renderer.begin(w, h, font.textureId());
+        renderer.process(tree);
+        font.uploadAtlasToGpu();
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        host.gpu.readOffscreen()
+    }
+
+    // Whether a pixel of the columns [x0, x1) carries ink.
+    inkedColumns :: (px: []u8, w: i64, h: i64, x0: i64, x1: i64) -> bool {
+        for y in 0..h {
+            for x in x0..x1 {
+                if px[(y * w + x) * 4] > 128 { return true; }
+            }
+        }
+        false
     }
 
     // A GPU that draws nothing and counts the state it is given. It makes
@@ -1291,5 +1333,51 @@ rendererTest :: scope {
         renderer.flush();
         try test.expectEqual(gpu.triangleDraws, 1);
         try test.expectEqual(renderer.vertexBuffers.len, 1);
+    }
+}
+
+@test("ui renderer on GLES3 draws each pixel of a glyph at the coverage its atlas holds") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 48, 32) {
+            try test.skip("no GLES3 context or no Arial");
+            return;
+        }
+        face := font.faces.items[0];
+        shaped := List(ShapedGlyph){};
+        font.shapeInto(face, "a", 13.0, @default, false, *shaped);
+        glyphs : [1]PositionedGlyph = .[.{ glyphIndex = shaped.items[0].glyphIndex, face = face, byteOffset = 0, byteEnd = 1, x = 0.0, y = 20.0, advance = shaped.items[0].advance, rtl = false }];
+        tree := RenderTree.init();
+        tree.add(.{ type = .text, frame = Frame.make(8.0, 4.0, 32.0, 24.0), glyphs = glyphs[..], face = face, fontSize = 13.0, fill = .color(COLOR_WHITE), opacity = 1.0 });
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 48.0, 32.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        // The glyph's quad lies on whole pixels, each sampling the centre
+        // of its texel.
+        cached := font.getOrRasterize(face, glyphs[0].glyphIndex, 13.0);
+        atlas := *font.glyphs;
+        ax := (cached.uvX * atlas.width as f32 + 0.5) as i64;
+        ay := (cached.uvY * atlas.height as f32 + 0.5) as i64;
+        x0 := 8 + cached.offsetX as i64;
+        y0 := 24 + cached.offsetY as i64;
+        try test.expect(cached.width > 0.0);
+        for j in 0..cached.height as i64 {
+            for i in 0..cached.width as i64 {
+                coverage := atlas.bitmap[(ay + j) * atlas.width + ax + i];
+                try rendererTest.expectNear(px[((y0 + j) * 48 + x0 + i) * 4], coverage as i64, 1);
+            }
+        }
+        try test.expectGoldenPng(px, 48, 32, "expected/pixels/a-glyph-on-gles3-draws-the-coverage-of-its-atlas.png");
     }
 }
