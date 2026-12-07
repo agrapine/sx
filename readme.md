@@ -459,6 +459,14 @@ fluent.Label{ text = "184.25", features = .tnum };
 fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
+**Fluent scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A `fluent.Mod` with `scalingText = true` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+
+```sx
+fluent.place(popup, fluent.Mod{ scalingText = grow.isAnimating() });
+```
+
+Code that draws on a render context sets `rc.scalingText` while it adds such text.
+
 **Fluent rich text** — a `fluent.RichText` builds a paragraph a run at a time, each run in its own `fluent.TextStyle`: a `size`, a `fluent.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `fluent.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
 
 ```sx

@@ -8,7 +8,18 @@
 @import "modules/platform/testdata/android_stubs.sx";
 
 androidRenderThreadTest :: scope {
-    FakeWindow :: struct { name: string; width: i32; height: i32; }
+    FrameSpan :: struct { before: i64; after: i64; }
+    // The frame times are the render thread's own while it draws into the
+    // window: the deltaTime of the first frame, the clock reads around the
+    // latest `beginFrame`, and the first later deltaTime out of its bounds.
+    FakeWindow :: struct {
+        name: string;
+        width: i32;
+        height: i32;
+        first: ?f32 = null;
+        latest: ?FrameSpan = null;
+        stray: ?f32 = null;
+    }
     FakeSurface :: struct { window: *FakeWindow; }
 
     gFirst := FakeWindow{ name = "the first window", width = 1080, height = 2400 };
@@ -104,8 +115,25 @@ androidRenderThreadTest :: scope {
     fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void @abi(.c) { obj }
     fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
 
+    // `beginFrame` reads the clock between `before` and `after`. The deltaTime
+    // of a later frame is thus at least the time from the `after` of the
+    // frame before to this `before`, and at most the time from the `before`
+    // of the frame before to this `after`. A microsecond either way holds the
+    // rounding to f32.
     frame :: () {
+        window := gPlat.drawnWindow?! as *FakeWindow;
+        before := time.monoNs();
         fc := gPlat.beginFrame();
+        after := time.monoNs();
+        if span := window.latest {
+            ns := fc.deltaTime as f64 * 1000000000.0;
+            least := (before - span.after - 1000) as f64;
+            most := (after - span.before + 1000) as f64;
+            if window.stray == null and (ns < least or ns > most) { window.stray = fc.deltaTime; }
+        } else {
+            window.first = fc.deltaTime;
+        }
+        window.latest = .{ before = before, after = after };
         gFrameW.store(fc.pixelW, .seqCst);
         gFrameH.store(fc.pixelH, .seqCst);
         gPlat.endFrame();
@@ -144,10 +172,28 @@ androidRenderThreadTest :: scope {
         }
     }
 
+    // The render thread draws no frame into `window` once
+    // `sxAndroidDetachWindow` takes it back.
+    frameTimes :: (window: *FakeWindow) {
+        refresh : f32 = 1.0 / gPlat.frameHz;
+        if first := window.first {
+            if first == refresh {
+                log("  the first frame into {} reports one refresh, 1/120 s\n", window.name);
+            } else {
+                log("  the first frame into {} reports {} s\n", window.name, first);
+            }
+        }
+        if stray := window.stray {
+            log("  a later frame into {} reports {} s, not the time since the frame before\n", window.name, stray);
+        } else {
+            log("  each later frame into {} reports the time since the frame before\n", window.name);
+        }
+    }
+
     drawn :: () -> i64 { gFirstFrames.load(.seqCst) + gSecondFrames.load(.seqCst) }
 }
 
-@test("Android render thread pauses without a surface and resumes into the next window") {
+@test("Android render thread pauses without a surface and resumes into the next window, whose first frame reports one refresh") {
     arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
@@ -172,9 +218,10 @@ androidRenderThreadTest :: scope {
         androidRenderThreadTest.gTablePtr = (*androidRenderThreadTest.gTable[0]) as *void;
         env := (*androidRenderThreadTest.gTablePtr) as *void;
 
-        plat := mem.make(context.allocator, AndroidPlatform{});
+        plat := mem.make(context.allocator, AndroidPlatform{ frameHz = 120.0 });
         c.pthread_mutex_init(*plat.surfaceMutex, null);
         c.pthread_cond_init(*plat.surfaceCond, null);
+        c.pthread_mutex_init(*plat.uiMutex, null);
         androidRenderThreadTest.gPlat = plat;
         defer { androidRenderThreadTest.gPlat = null; }
 
@@ -182,6 +229,7 @@ androidRenderThreadTest :: scope {
         androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gFirstFrames, *androidRenderThreadTest.gFirst);
 
         androidRenderThreadTest.surfaceDestroyed();
+        androidRenderThreadTest.frameTimes(*androidRenderThreadTest.gFirst);
         before := androidRenderThreadTest.drawn();
         c.usleep(100000);
         if androidRenderThreadTest.drawn() == before {
@@ -194,6 +242,7 @@ androidRenderThreadTest :: scope {
         androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gSecondFrames, *androidRenderThreadTest.gSecond);
 
         androidRenderThreadTest.surfaceDestroyed();
+        androidRenderThreadTest.frameTimes(*androidRenderThreadTest.gSecond);
         androidRenderThreadTest.log("stop:\n");
         plat.stop();
         c.pthread_join(plat.renderThread, null);
