@@ -41,7 +41,7 @@ REPORT_COMPETITORS="${REPORT_COMPETITORS:-$DEFAULT_COMPETITORS}"
 REPORT_COMPETITORS="${REPORT_COMPETITORS//,/ }"
 KEEP_RESULTS="${KEEP_RESULTS:-0}"
 SKIP_SX="${SKIP_SX:-0}"
-CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
+CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,baseline-h3,static-h3,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
 # The held-connection profiles, last as in HttpArena's PROFILE_ORDER. HELD=1
 # adds them to the core profiles. README.md says what they need of the host.
 HELD_PROFILES="connections-1m-tls,connections-1m"
@@ -271,6 +271,9 @@ build_loadgen_images() {
     local d="$HTTPARENA_DIR/docker"
     build_image gcannon:latest "$d/gcannon.Dockerfile" "$d"
     build_image h2load:1.69.0 "$d/h2load.Dockerfile" "$d"
+    # benchmark.sh runs h2load-h3:local, and validate.sh h2load-h3.
+    build_image h2load-h3:local "$d/h2load-h3.Dockerfile" "$d"
+    docker tag h2load-h3:local h2load-h3
     build_image wrk:local "$d/wrk.Dockerfile" "$d"
     build_image zrk:local "$d/zrk.Dockerfile" "$d"
     build_image "$TOOLBOX_IMAGE" "$HERE/toolbox.Dockerfile" "$HERE"

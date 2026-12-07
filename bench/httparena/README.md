@@ -29,7 +29,11 @@ again 1 second after its last check. It runs one `io.Evented` of
 `--loops` workers (the Dockerfile passes `nproc`) and one `http.Server` on each
 port. On 8080 and 8081 the server has `reusePort`, and each worker serves its
 own listener. On 8082 and 8443 one listener gives the connections to the
-workers in turn.
+workers in turn. The server of 8443 also serves HTTP/3 over QUIC on UDP 8443
+through `Config.h3` and `std/http/h3.sx`: each worker has its own UDP socket
+with `SO_REUSEPORT`, which takes datagrams in batches with `recvmmsg` and
+`UDP_GRO`, and sends the packets of each connection with `sendmmsg` and
+`UDP_SEGMENT`. The TCP responses of 8443 carry `alt-svc: h3=":8443"`.
 
 | Port | Protocol | Routes |
 |---|---|---|
@@ -37,6 +41,7 @@ workers in turn.
 | 8081 | HTTP/1.1 over TLS, ALPN `http/1.1` | `GET`/`POST /baseline11`, `GET /json/{count}?m=`, `POST /echo`, `GET /static/{name}` |
 | 8082 | HTTP/2 over h2c | `GET /baseline2`, `GET /json/{count}?m=` |
 | 8443 | HTTP/2 over TLS, ALPN `h2` | `GET /baseline2`, `GET /static/{name}`, `POST /benchmark.BenchmarkService/{method}` |
+| UDP 8443 | HTTP/3 over QUIC, ALPN `h3` | the routes of 8443 |
 
 The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
@@ -70,7 +75,8 @@ of `/benchmark.BenchmarkService/{method}`.
 `sx/meta.json` subscribes to each profile that passes `./scripts/validate.sh sx`:
 `baseline`, `pipelined`, `limited-conn`, `async`, `latency-10k`, `latency-1m`,
 `json-comp`, `json-tls`, `8gbit`, `static-tls`, `baseline-h2`, `static-h2`,
-`baseline-h2c`, `json-h2c`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`,
+`baseline-h3`, `static-h3`, `baseline-h2c`, `json-h2c`, `unary-grpc`,
+`unary-grpc-tls`, `echo-ws`,
 `echo-ws-pipeline`, `echo-ws-limited`, `connections-1m` and
 `connections-1m-tls`.
 
@@ -100,8 +106,7 @@ These profiles are not subscribed:
 | Profile | Blocker |
 |---|---|
 | `connections-5m` | Reference-only in HttpArena: it runs only for the entries of its allowlist. |
-| `baseline-h3`, `static-h3`, `gateway-h3` | sx has no HTTP/3. |
-| `async-db`, `fortunes`, `gateway-64`, `production-stack` | They need a Postgres client, templates and the compose stacks of HttpArena. |
+| `async-db`, `fortunes`, `gateway-64`, `gateway-h3`, `production-stack` | They need a Postgres client, templates and the compose stacks of HttpArena. |
 
 ## run-httparena-flow.sh
 
@@ -111,7 +116,7 @@ The script does these steps:
    `HTTPARENA_CACHE` (default `/home/zen/.cache/sx-httparena/HttpArena`).
 2. It edits the scripts of that copy (see below), and it puts `sx/` into
    `frameworks/sx/`.
-3. It builds the load generator images (`gcannon`, `h2load`, `wrk`, `zrk`), the
+3. It builds the load generator images (`gcannon`, `h2load`, `h2load-h3`, `wrk`, `zrk`), the
    toolbox, and each competitor image `httparena-<name>`, when the image is
    missing or `REBUILD_IMAGES=1`. A competitor that does not build is skipped,
    and the log says why.
@@ -187,7 +192,7 @@ takes the competitor rows from the result files of the last full run in
 
 The core profiles are `baseline`, `limited-conn`, `json-comp`, `json-tls`,
 `8gbit`, `latency-10k`, `latency-1m`, `baseline-h2`, `static-h2`, `baseline-h2c`,
-`json-h2c`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`, `echo-ws-pipeline`,
+`json-h2c`, `baseline-h3`, `static-h3`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`, `echo-ws-pipeline`,
 `echo-ws-limited` and `async`. An entry runs only the profiles that its
 `meta.json` subscribes to.
 
@@ -281,6 +286,30 @@ the scorable rows.
   as, for example, `2 of 2 scorable (8 unranked)`. `sx_vs_leader` is the
   effective RPS of sx divided by that of the leader.
 - The other profiles rank by RPS.
+
+### Composite
+
+`latest.json` holds `composite`: `families`, the composite of each framework
+in H/1.1, H/2, H/3, gRPC and WebSocket, and `overall`, their sum. `REPORT.md`
+shows them in the table `Composite`. The formula is that of the board of the
+pinned HttpArena commit (`badge_composite` of
+`scripts/gen_leaderboard_data.py`), on the profiles of the run:
+
+- A profile counts where the type of the framework (`type` of its
+  `meta.json`, `emerging` where it has none) is scored on it. A profile adds
+  `1000 * value / best * weight`. `value` is the RPS, the effective RPS on
+  `json-comp`, or the score on a fixed-rate profile, averaged over the
+  connection counts that the board scores. `best` is the greatest `value` of
+  the frameworks of the run in the same league (flagship and emerging are one
+  league).
+- `weight` is 1 over the scored profiles of a weight group
+  (`connections-1m` and `connections-1m-tls`, `latency-10k` and `latency-1m`,
+  `json-comp` and `json-tls`), and 1 for any other profile.
+- On H/1.1, H/2 and H/3, each of `routing`, `middleware`, `request` and
+  `response` that `completeness` of `meta.json` gives as `false` takes 2.5%
+  off the family composite.
+
+A family with no profile in the run adds 0.
 
 ### Provenance
 
