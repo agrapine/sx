@@ -11,10 +11,12 @@
 // under `io.Evented` a wait parks the fiber of the request. The upstream has
 // one shard of idle connections for each worker of the `.pinned` core of
 // the caller of `init` (one where there is none), and a request takes and
-// gives back the connections of the shard of its own worker. A request with
-// no idle connection opens one, and a shard keeps at most its part of
-// `maxIdlePerHost` idle connections. A request that fails on a reused
-// connection before any byte of the response goes again on a new one.
+// gives back the connections of the shard of its own worker. A shard opens
+// at most its part of `maxConnsPerHost` connections, and keeps at most its
+// part of `maxIdlePerHost` of them idle. A request with no idle connection
+// opens one, or waits for one where its shard has all it may open. A
+// request that fails on a reused connection before any byte of the
+// response goes again on a new one.
 //
 // The request goes up with its method, path, query and body, and with its
 // headers but the hop-by-hop ones (Connection, Keep-Alive, TE,
@@ -30,10 +32,11 @@ proxy :: scope {
     @import "modules/std/strconv.sx";
     @import "modules/std/writer.sx";
     @import "modules/std/http.sx";
+    @import "modules/std/socket.sx";
     private evm :: @import "modules/std/evented.sx";
 
     Error :: error {
-        // The upstream URL does not parse.
+        // The upstream URL does not parse, or its host has no address.
         Url;
         // The upstream refused the connection, closed it, or sent no
         // well-formed response.
@@ -45,7 +48,8 @@ proxy :: scope {
     Options :: struct {
         // http://host:port
         upstream: string;
-        maxIdlePerHost: i64 = 64;
+        maxConnsPerHost: i64 = 512;
+        maxIdlePerHost: i64 = 512;
         // The bound of each wait for the upstream, after the connect.
         responseTimeoutMs: i64 = 30000;
         connectTimeoutMs: i64 = 5000;
@@ -53,8 +57,11 @@ proxy :: scope {
 
     Shard :: struct {
         mu: io.Mutex = .{};
+        cv: io.Condition = .{};
         idle: List(http.ClientConn) = .{};
-        cap: i64 = 1;
+        open: i64 = 0;
+        max: i64 = 1;
+        idleMax: i64 = 1;
     }
 
     Upstream :: struct {
@@ -62,6 +69,8 @@ proxy :: scope {
         port: i64 = 80;
         // host:port, the Host of the requests that go up.
         authority: string = "";
+        // The address of the host, which `init` resolves.
+        addr: socket.Addr = .{};
         opts: Options;
         alloc: Allocator;
         shards: []Shard = .[];
@@ -81,8 +90,10 @@ proxy :: scope {
                 port = strconv.parseInt(i64, authority[colon + 1 ..]) catch { raise .Url; };
             }
             if colon == 0 { raise .Url; }
+            addrs := socket.resolve(authority[0 .. colon], port) catch { raise .Url; };
             up := mem.create(a, Upstream);
-            up.* = Upstream{ opts = o, alloc = a, port = port };
+            up.* = Upstream{ opts = o, alloc = a, port = port, addr = addrs[0] };
+            mem.free(context.allocator, addrs);
             up.host = mem.clone(a, authority[0 .. colon]);
             up.authority = mem.clone(a, authority);
             n : i64 = 1;
@@ -90,11 +101,8 @@ proxy :: scope {
                 if core.workerCount > 1 { n = core.workerCount; }
             }
             up.shards = mem.alloc(a, Shard, n);
-            total := if o.maxIdlePerHost < 1 then 1 else o.maxIdlePerHost;
             for i in 0..n {
-                part := total / n;
-                if i < total % n { part += 1; }
-                up.shards[i] = Shard{ cap = if part < 1 then 1 else part };
+                up.shards[i] = Shard{ max = partOf(o.maxConnsPerHost, n, i), idleMax = partOf(o.maxIdlePerHost, n, i) };
                 up.shards[i].idle = List(http.ClientConn){ allocator = a };
             }
             up
@@ -135,10 +143,21 @@ proxy :: scope {
             while true {
                 cn : http.ClientConn = .{};
                 reused := false;
-                sh.mu.lockUncancelable();
-                if idle := sh.idle.pop() {
-                    cn = idle;
-                    reused = true;
+                sh.mu.lock() catch { raise .Upstream; };
+                while true {
+                    if idle := sh.idle.pop() {
+                        cn = idle;
+                        reused = true;
+                        break;
+                    }
+                    if sh.open < sh.max {
+                        sh.open += 1;
+                        break;
+                    }
+                    sh.cv.wait(*sh.mu) catch {
+                        sh.mu.unlock();
+                        raise .Upstream;
+                    };
                 }
                 sh.mu.unlock();
                 if !reused {
@@ -147,7 +166,12 @@ proxy :: scope {
                         ioTimeoutMs = self.opts.responseTimeoutMs,
                         acceptCompression = false, maxRedirects = 0,
                     };
-                    cn = http.Client.open(self.host, self.port, opts) catch { raise .Upstream; };
+                    opened, oe := http.Client.openAddr(*self.addr, opts);
+                    if oe {
+                        drop(sh);
+                        raise .Upstream;
+                    }
+                    cn = opened;
                 }
                 failed : ?http.ClientErr = null;
                 http.Client.sendOn(*cn, creq) catch |e| { failed = e; };
@@ -158,6 +182,7 @@ proxy :: scope {
                 }
                 if f := failed {
                     http.Client.closeConn(*cn);
+                    drop(sh);
                     if reused and retry and (f == .Send or f == .Closed) {
                         retry = false;
                         continue;
@@ -166,18 +191,15 @@ proxy :: scope {
                     raise .Upstream;
                 }
                 keep := respond(resp, *r);
-                if keep {
-                    sh.mu.lockUncancelable();
-                    if sh.idle.len < sh.cap {
-                        sh.idle.append(cn);
-                        keep = false;
-                        sh.mu.unlock();
-                    } else {
-                        sh.mu.unlock();
-                        http.Client.closeConn(*cn);
-                    }
+                sh.mu.lockUncancelable();
+                if keep and sh.idle.len < sh.idleMax {
+                    sh.idle.append(cn);
+                    sh.cv.signal();
+                    sh.mu.unlock();
                 } else {
+                    sh.mu.unlock();
                     http.Client.closeConn(*cn);
+                    drop(sh);
                 }
                 return;
             }
@@ -192,6 +214,21 @@ proxy :: scope {
                 resp.body = if e == .Timeout then "the upstream did not answer in time" else "the upstream failed";
             };
         }
+    }
+
+    // Part `i` of `total` over `n` shards, at least 1.
+    private partOf :: (total: i64, n: i64, i: i64) -> i64 {
+        part := total / n;
+        if i < total % n { part += 1; }
+        if part < 1 then 1 else part
+    }
+
+    // A connection of `sh` closed: a waiter may open one.
+    private drop :: (sh: *Shard) {
+        sh.mu.lockUncancelable();
+        sh.open -= 1;
+        sh.cv.signal();
+        sh.mu.unlock();
     }
 
     private shardOf :: (up: *Upstream) -> *Shard {
