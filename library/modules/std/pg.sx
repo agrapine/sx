@@ -105,6 +105,9 @@ pg :: scope {
         rend: i64 = 0;
         wbuf: List(u8) = .{};
         stmts: List(Stmt) = .{};
+        // The count of Parse messages that the server did not confirm with a
+        // ParseComplete yet: their statements are the last of `stmts`.
+        unconfirmed: i64 = 0;
         // The type OID of each column of the current result.
         types: List(u32) = .{};
         fields: List(Field) = .{};
@@ -237,7 +240,7 @@ pg :: scope {
             cn := try acquire(self);
             rows := Rows{ pool = self, conn = cn, last = true };
             cn.wbuf.clear();
-            rows.parsed = putQuery(cn, sql, params);
+            putQuery(cn, sql, params);
             putSync(cn);
             if !writeAll(cn) {
                 release(self, cn, true);
@@ -296,7 +299,7 @@ pg :: scope {
 
         add :: (self: *Pipeline, sql: string, params: []Param) {
             cn := self.rows.conn ?? { return; };
-            _ = putQuery(cn, sql, params);
+            putQuery(cn, sql, params);
             self.queued += 1;
         }
 
@@ -348,8 +351,6 @@ pg :: scope {
         err: ?Error = null;
         // The row count of the command tag of the query.
         affected: i64 = 0;
-        // The query sent a Parse that the server did not confirm yet.
-        parsed: bool = false;
         // The rows end at the ReadyForQuery of the Sync.
         last: bool = false;
         done: bool = false;
@@ -378,7 +379,7 @@ pg :: scope {
                     return true;
                 }
                 if t == '1' {
-                    self.parsed = false;
+                    cn.unconfirmed -= 1;
                 } else if t == 'T' {
                     if !takeColumns(cn, body) {
                         self.fail(.Protocol);
@@ -396,12 +397,13 @@ pg :: scope {
                     takeError(cn, body);
                     self.message = cn.message.items;
                     self.err = .Server;
-                    if self.parsed {
-                        if st := cn.stmts.pop() {
-                            mem.free(cn.alloc, st.sql);
-                            mem.free(cn.alloc, st.name);
-                        }
-                        self.parsed = false;
+                    // The server skips each message up to the Sync, so it
+                    // has no statement whose Parse it did not confirm.
+                    while cn.unconfirmed > 0 {
+                        st := cn.stmts.pop()?!;
+                        mem.free(cn.alloc, st.sql);
+                        mem.free(cn.alloc, st.name);
+                        cn.unconfirmed -= 1;
                     }
                 } else if t == 'Z' {
                     self.done = true;
@@ -770,12 +772,10 @@ pg :: scope {
     }
 
     // Puts Parse (where the connection has no statement of `sql`), Bind,
-    // Describe and Execute in the write buffer, and gives true where it put
-    // a Parse.
-    putQuery :: (cn: *Conn, sql: string, params: []Param) -> bool {
+    // Describe and Execute in the write buffer.
+    putQuery :: (cn: *Conn, sql: string, params: []Param) {
         b := *cn.wbuf;
         name : string = "";
-        parsed := false;
         for s in cn.stmts.items {
             if name.len == 0 and s.sql == sql { name = s.name; }
         }
@@ -785,7 +785,7 @@ pg :: scope {
             digits := strconv.formatInt(buf[1 ..], cn.stmts.len) ?? "";
             name = mem.clone(cn.alloc, buf[0 .. 1 + digits.len]);
             cn.stmts.append(Stmt{ sql = mem.clone(cn.alloc, sql), name = name });
-            parsed = true;
+            cn.unconfirmed += 1;
             at := beginMsg(b, 'P');
             putStr(b, name);
             putStr(b, sql);
@@ -811,7 +811,6 @@ pg :: scope {
         b.append(0);
         putI32(b, 0);
         endMsg(b, at);
-        parsed
     }
 
     putSync :: (cn: *Conn) {
