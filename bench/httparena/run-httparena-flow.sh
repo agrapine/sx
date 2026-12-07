@@ -42,6 +42,11 @@ REPORT_COMPETITORS="${REPORT_COMPETITORS//,/ }"
 KEEP_RESULTS="${KEEP_RESULTS:-0}"
 SKIP_SX="${SKIP_SX:-0}"
 CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
+# The held-connection profiles, last as in HttpArena's PROFILE_ORDER. HELD=1
+# adds them to the core profiles. README.md says what they need of the host.
+HELD_PROFILES="connections-1m-tls,connections-1m"
+HELD="${HELD:-0}"
+if [ "$HELD" = 1 ]; then CORE_PROFILES="$CORE_PROFILES,$HELD_PROFILES"; fi
 # PROFILES is the name of an array in HttpArena's profiles.sh. The HttpArena
 # scripts run in the toolbox with only the variables that `arena` passes, so
 # they do not get it.
@@ -81,7 +86,7 @@ case "$MODE" in
     full|sx-only|validate-only|images-only) ;;
     *) echo "MODE must be full, sx-only, validate-only or images-only, not '$MODE'" >&2; exit 2 ;;
 esac
-for flag in KEEP_RESULTS SKIP_SX; do
+for flag in KEEP_RESULTS SKIP_SX HELD; do
     case "${!flag}" in
         0|1) ;;
         *) echo "$flag must be 0 or 1, not '${!flag}'" >&2; exit 2 ;;
@@ -412,6 +417,25 @@ clear_results() { # framework...
     done
 }
 
+# Logs each host limit that holds a held-connection profile under its million
+# connections. The run does not tune the host (SKIP_TUNE=true).
+check_held_limits() {
+    case ",$RUN_PROFILES," in
+        *,connections-1m,*|*,connections-1m-tls,*) ;;
+        *) return 0 ;;
+    esac
+    local nr_open ports lo hi
+    nr_open=$(cat /proc/sys/fs/nr_open 2>/dev/null || echo 0)
+    read -r lo hi < /proc/sys/net/ipv4/ip_local_port_range
+    ports=$((hi - lo + 1))
+    if [ "$nr_open" -lt 2097152 ]; then
+        log "held connections: fs.nr_open is $nr_open, so a server holds at most $nr_open descriptors of the process"
+    fi
+    if [ $((ports * 32)) -lt 1000000 ]; then
+        log "held connections: ip_local_port_range gives $ports ports, so 32 loopback addresses hold $((ports * 32)) connections"
+    fi
+}
+
 bench_one() { # framework
     record_image_digest "$1"
     log "benchmark.sh $1 $RUN_PROFILES"
@@ -533,6 +557,7 @@ if [ "$MODE" = full ] && [ "$KEEP_RESULTS" = 1 ]; then
 elif [ "$MODE" = full ]; then
     rm -rf "$HTTPARENA_DIR/results" "$IMAGE_DIGESTS"
 fi
+check_held_limits
 if [ "$SKIP_SX" = 0 ]; then
     clear_results sx
     printf '%s\n' "$SX_COMMIT" > "$SX_COMMIT_FILE"

@@ -4,6 +4,7 @@
 @import "modules/std/http.sx";
 @import "modules/std/test.sx";
 dupSide :: @import "testdata/duplicate_import_side.sx";
+limits :: @import "testdata/nofile.sx";
 evm :: @import "modules/std/evented.sx";
 inline if @host.os == .linux {
     ur :: @import "modules/std/net/uring.sx";
@@ -896,6 +897,153 @@ nodelayCloexec :: scope {
                 reap += 1;
             }
         }
+    }
+}
+
+directTable :: scope {
+    RLIMIT_NOFILE :i32: 7;
+
+    GET :: "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "slot"; }
+
+    // Reads one response from `fd`. False where the connection closes
+    // before it, or where it does not come in 2000 waits.
+    answered :: (fd: i32, buf: [*]u8, cap: i64) -> bool {
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 {
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re {
+                total += n;
+                if respComplete(buf, total) { return true; }
+                continue;
+            }
+            if re != .WouldBlock { return false; }
+            pump(1);
+            tries += 1;
+        }
+        false
+    }
+
+    // The direct and the process descriptors of the live slots of the
+    // shard of `srv`.
+    Kinds :: struct {
+        direct: i64 = 0;
+        process: i64 = 0;
+    }
+
+    kinds :: (srv: *http.Server) -> Kinds {
+        sh := srv.shard;
+        k : Kinds = .{};
+        i : i64 = 0;
+        while i < sh.slotHigh {
+            s := sh.slotAt(i);
+            if s.state != 0 {
+                if s.has(.direct) { k.direct += 1; } else { k.process += 1; }
+            }
+            i += 1;
+        }
+        k
+    }
+
+    // Starts a shard of `backlog` while the soft descriptor limit is 256,
+    // which gives its worker a direct table of 256 slots and the shard a
+    // reserve of `backlog + 1` of them. Opens `conns` connections, reads one
+    // response from each, closes them, and opens 2 more.
+    ramp :: (backlog: i32, conns: i64) -> ! {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            if !evm.evented.ringReady(*ev, ur.IORING_OP_READV_FIXED) { return; }
+            rl : limits.Rlimit = .{ cur = 0, max = 0 };
+            try test.expectEqual(limits.getrlimit(RLIMIT_NOFILE, *rl), 0);
+            was := rl.cur;
+            defer {
+                rl.cur = was;
+                _ = limits.setrlimit(RLIMIT_NOFILE, *rl);
+            }
+            cap : i64 = 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+
+            cfg : http.Config = .{ port = 0, backlog = backlog, timeoutRequestMs = 600000, timeoutKeepaliveMs = 600000 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            rl.cur = 256;
+            try test.expectEqual(limits.setrlimit(RLIMIT_NOFILE, *rl), 0);
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            pump(20);
+            rl.cur = if was > 4096 then was else 4096;
+            try test.expectEqual(limits.setrlimit(RLIMIT_NOFILE, *rl), 0);
+
+            fds := mem.alloc(context.allocator, i32, conns);
+            defer mem.free(context.allocator, fds);
+            n := 0;
+            defer {
+                i := 0;
+                while i < n {
+                    c.close(fds[i]);
+                    i += 1;
+                }
+            }
+            while n < conns {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                fds[n] = fd;
+                n += 1;
+                c.write(fd, GET.ptr, GET.len);
+                if n % 16 == 0 { pump(5); }
+            }
+            got := 0;
+            i := 0;
+            while i < conns {
+                if answered(fds[i], rbuf, cap) { got += 1; }
+                i += 1;
+            }
+            try test.expectEqual(got, conns);
+            k := kinds(*srv);
+            try test.expectEqual(k.direct + k.process, conns);
+            try test.expect(k.direct > 0 and k.process > 0, "direct descriptors and descriptors of the process");
+
+            while n > 0 {
+                n -= 1;
+                c.close(fds[n]);
+            }
+            tries := 0;
+            while tries < 2000 {
+                left := kinds(*srv);
+                if left.direct + left.process == 0 { break; }
+                pump(1);
+                tries += 1;
+            }
+            // The first connection takes a descriptor of the process, and
+            // its accept turns the shard back to direct descriptors.
+            while n < 2 {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                fds[n] = fd;
+                n += 1;
+                c.write(fd, GET.ptr, GET.len);
+                try test.expect(answered(fd, rbuf, cap), "a response after the close of the others");
+                pump(5);
+            }
+            again := kinds(*srv);
+            try test.expectEqual(again.process, 1);
+            try test.expectEqual(again.direct, 1);
+        }
+    }
+
+    @test("a shard whose direct table runs low accepts descriptors of the process, each connection gets its response, and the shard accepts direct descriptors again once the slots are free") {
+        inline if @host.os == .linux { try ramp(16, 400); }
+    }
+
+    // A reserve of 201 slots: the table holds fewer than twice the reserve.
+    @test("a shard whose reserve is more than half of its direct table accepts direct descriptors again once the slots are free") {
+        inline if @host.os == .linux { try ramp(200, 100); }
     }
 }
 

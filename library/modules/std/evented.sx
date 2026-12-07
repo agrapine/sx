@@ -51,9 +51,9 @@ evented :: scope {
     fib :: @import "modules/std/fiber.sx";
 
     MAX_STEAL :: 4;
-    MAXEV :: 256;
+    MAXEV :: 512;
     // The free fibers that a worker keeps. A fiber past it is freed.
-    FREE_MAX :: 256;
+    FREE_MAX :: 4096;
     // The fibers that a thread runs before it polls its loop with no wait.
     POLL_EVERY :: 256;
     // The context and result bytes of a task that the top of the stack of
@@ -302,9 +302,13 @@ evented :: scope {
         // kernel refused it.
         bufRing: *void = null;
         bufRingRefused: bool = false;
-        // The ring has the file table of `workerDirect`, or refused it.
+        // The ring has the file table of `workerDirect`, or refused it, the
+        // slots of that table (`directSize`) and its free slots
+        // (`directFree`).
         directTable: bool = false;
         directRefused: bool = false;
+        directSizeN: i64 = 0;
+        directFreeN: i64 = 0;
         // The watches held on the loop of this worker (`holdWatch`). Only
         // its thread touches the list while the core runs.
         holds: *WatchHold = null;
@@ -513,6 +517,8 @@ evented :: scope {
                 w.bufRingRefused = false;
                 w.directTable = false;
                 w.directRefused = false;
+                w.directSizeN = 0;
+                w.directFreeN = 0;
                 w.evAt = 0;
                 w.evCount = 0;
                 w.tickStale = true;
@@ -2577,11 +2583,40 @@ evented :: scope {
             }
             n := count;
             while n >= DIRECT_MIN and !w.directTable {
-                w.directTable = ur.registerSparseFiles(w.loop.ring?!.fd, n);
-                n = n / 2;
+                if ur.registerSparseFiles(w.loop.ring?!.fd, n) {
+                    w.directTable = true;
+                    w.directSizeN = n as i64;
+                    w.directFreeN = n as i64;
+                } else {
+                    n = n / 2;
+                }
             }
             w.directRefused = !w.directTable;
             return w.directTable;
+        }
+
+        // The free slots of the table of `workerDirect` on the worker of the
+        // calling fiber, as `directTaken` and `closeDirect` count them. Null
+        // where the ring has no such table.
+        directFree :: (core: *Core) -> ?i64 {
+            w := tierWorker(core) ?? { return null; };
+            if !w.directTable { return null; }
+            return w.directFreeN;
+        }
+
+        // The slots of the table of `workerDirect` on the worker of the
+        // calling fiber. Null where the ring has no such table.
+        directSize :: (core: *Core) -> ?i64 {
+            w := tierWorker(core) ?? { return null; };
+            if !w.directTable { return null; }
+            return w.directSizeN;
+        }
+
+        // Counts the slot of the table of `workerDirect` that a completion
+        // of `acceptMultiDirect` took.
+        directTaken :: (core: *Core) {
+            w := tierWorker(core) ?? { return; };
+            if w.directTable { w.directFreeN -= 1; }
         }
 
         // The fewest slots of the table of `workerDirect`.
@@ -2610,7 +2645,9 @@ evented :: scope {
         closeDirect :: (core: *Core, slot: i32) -> bool {
             if slot < 0 or slot == i32.max { return false; }
             w := tierWorker(core) ?? { return false; };
-            return w.loop.pushQuiet(.{ opcode = ur.IORING_OP_CLOSE, flags = ur.IOSQE_CQE_SKIP_SUCCESS, spliceFdIn = slot + 1 });
+            if !w.loop.pushQuiet(.{ opcode = ur.IORING_OP_CLOSE, flags = ur.IOSQE_CQE_SKIP_SUCCESS, spliceFdIn = slot + 1 }) { return false; }
+            if w.directTable { w.directFreeN += 1; }
+            return true;
         }
 
         // Makes a descriptor of the process for the direct descriptor `slot`
