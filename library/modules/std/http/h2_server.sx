@@ -408,10 +408,13 @@ H2ServerStream :: struct {
     // it returns.
     fiber: ?*evm.evented.Fiber = null;
     // Tier 1: that fiber runs on the thread of the connection, on a
-    // `.pinned` core, so the connection runs only while the handler parks.
-    // The handler then queues its DATA frames in `conn.out` itself
-    // (`sendDirect`).
+    // `.pinned` core whose workers hold an inbox, so the connection runs
+    // only while the handler parks. The handler then queues its DATA frames
+    // in `conn.out` itself (`sendDirect`), and waits for bytes in
+    // `evm.evented.parkBare`, which the connection ends by the fiber.
     local: bool = false;
+    // The handler of a `local` stream waits for bytes in `parkBare`.
+    parked: bool = false;
     // Tier 1: the time of `handlerTimeoutMs` on the clock of `time.monoNs`,
     // from the start of a handler off the reactor until it returned.
     handlerDeadline: ?i64 = null;
@@ -615,7 +618,7 @@ H2ServerConn :: struct {
         core := self.opts.core;
         if self.opts.kick == null or core == null or core.mode != .pinned { return false; }
         w := evm.evented.currentWorker();
-        w != null and w.core == core and w.index == self.opts.worker
+        w != null and w.core == core and w.index == self.opts.worker and w.local
     }
 
     // Tier 1: the start of the connection on the reactor of its worker.
@@ -755,6 +758,7 @@ H2ServerConn :: struct {
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.fiber = null;
         s.local = false;
+        s.parked = false;
         s.handlerDeadline = null;
         self.offReactor -= 1;
         if self.dead.load(.acquire) {
@@ -1458,6 +1462,7 @@ H2ServerConn :: struct {
         s.group = .{};
         s.fiber = null;
         s.local = false;
+        s.parked = false;
         s.handlerDeadline = null;
         s.gone = false;
         s.doneNext = null;
@@ -2150,6 +2155,17 @@ impl BodyStream for H2ServerStream {
         if self.inRing.w.load(.relaxed) != self.inRing.r.load(.relaxed) { moved = self.drain(); }
         if self.took != 0 { self.ask(); }
         if moved > 0 { return; }
+        if self.local {
+            if self.inRing.w.load(.relaxed) != self.inRing.r.load(.relaxed) or self.recvEnded.load(.relaxed) { return; }
+            self.parked = true;
+            _ = evm.evented.parkBare(self.fiber?!, io.untilNs(self.deadline)) catch {
+                self.parked = false;
+                raise .Canceled;
+            };
+            self.parked = false;
+            try self.check();
+            return;
+        }
         seen := @atomicLoad(u32, *self.word, .acquire);
         // The `.seqCst` pair with `wakeRecv`: either the connection sees the
         // wait, or this load sees its bytes or its end.
@@ -2286,9 +2302,14 @@ private attend :: ufcs (self: *H2ServerStream) {
     if cur == null { conn.rouse(); }
 }
 
-// The connection: wakes the handler of `s` from its wait on `word`. Only
-// the connection writes `word`.
+// The connection: wakes the handler of `s` from its wait on `word`, or
+// from `parkBare`. Only the connection writes `word`.
 private bump :: ufcs (self: *H2ServerStream) {
+    if self.parked {
+        self.parked = false;
+        evm.evented.wakeBare(self.fiber?!);
+        return;
+    }
     h2Bump(*self.word);
 }
 
@@ -2297,6 +2318,10 @@ private bump :: ufcs (self: *H2ServerStream) {
 // wait: a wake bumps the word, so a wait that the handler marked after the
 // load here ends too.
 private wakeRecv :: ufcs (self: *H2ServerStream) {
+    if self.parked {
+        self.bump();
+        return;
+    }
     if self.waitRecv.load(.seqCst) != 0 {
         self.waitRecv.store(0, .relaxed);
         self.bump();
