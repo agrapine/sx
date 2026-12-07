@@ -463,15 +463,6 @@ private tryPack :: (atlas: *Atlas, w: i32, h: i32) -> ?PackResult {
     null
 }
 
-private flushGl :: (atlas: *Atlas) {
-    rows := atlas.dirty ?? return;
-    glBindTexture(GL_TEXTURE_2D, atlas.textureId);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    format : u32 = if atlas.format == .rgba8 then GL_RGBA else GL_RED;
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, rows.top, atlas.width, rows.bottom - rows.top, format, GL_UNSIGNED_BYTE, atlas.rowPixels(rows));
-    atlas.dirty = null;
-}
-
 // Dynamic glyph cache with on-demand rasterization and texture atlas packing.
 // The coverage of the glyphs of every face it holds packs into its one glyph
 // atlas, and the glyphs of colour faces into its colour atlas.
@@ -511,6 +502,10 @@ GlyphCache :: struct {
     // GPU protocol backend. When set, atlas creation + dirty uploads route
     // through `gpu` instead of raw GL.
     gpu: ?GPU = null;
+
+    // The textures `grow` replaced, which a batch the renderer holds may
+    // still sample.
+    retired: List(u32) = .{};
 
     // Opens the glyph atlas with no face in it; `addFace` loads each one.
     init :: (self: *GlyphCache) {
@@ -915,30 +910,62 @@ GlyphCache :: struct {
         slots
     }
 
-    // Upload the dirty rows of the atlases to GL. On the Metal path, defer
-    // the upload to end-of-frame (`uploadAtlasToGpu`) — calling
+    // Uploads the dirty rows of the atlases where a draw samples a texture
+    // as the uploads before it left it: through GL, and on a GPU that
+    // updates textures in draw order. The renderer calls it before each
+    // draw. Elsewhere `uploadAtlasToGpu` uploads them at the end of the
+    // frame, which every draw of the frame samples on Metal: calling
     // `replaceRegion:` against the same R8 MTLTexture multiple times within
-    // one frame garbles the contents on iOS-sim Metal. The dirty rows carry
-    // over so the final end-of-frame upload picks up every rasterization
-    // that happened during the frame's render pass.
+    // one frame garbles the contents on iOS-sim Metal.
     flush :: (self: *GlyphCache) {
-        if self.gpu != null { return; }
-        flushGl(*self.glyphs);
-        flushGl(*self.colors);
+        if self.gpu != null {
+            if !self.gpu.updatesInDrawOrder() { return; }
+        }
+        self.upload(*self.glyphs);
+        self.upload(*self.colors);
     }
 
-    // Uploads the dirty rows of each atlas, one region an atlas.
+    // Uploads the dirty rows of each atlas to the GPU, one region an atlas.
     uploadAtlasToGpu :: (self: *GlyphCache) {
         if self.gpu == null { return; }
-        for atlas in .[*self.glyphs, *self.colors] {
-            rows := atlas.dirty ?? continue;
-            self.gpu.updateTextureRegion(atlas.textureId, 0, rows.top, atlas.width, rows.bottom - rows.top, atlas.rowPixels(rows));
-            atlas.dirty = null;
-        }
+        self.upload(*self.glyphs);
+        self.upload(*self.colors);
     }
 
-    // Grow the atlas by doubling dimensions
+    // Uploads the dirty rows of `atlas` to its texture as one region.
+    upload :: (self: *GlyphCache, atlas: *Atlas) {
+        rows := atlas.dirty ?? return;
+        if self.gpu != null {
+            self.gpu.updateTextureRegion(atlas.textureId, 0, rows.top, atlas.width, rows.bottom - rows.top, atlas.rowPixels(rows));
+        } else {
+            glBindTexture(GL_TEXTURE_2D, atlas.textureId);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            format : u32 = if atlas.format == .rgba8 then GL_RGBA else GL_RED;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, rows.top, atlas.width, rows.bottom - rows.top, format, GL_UNSIGNED_BYTE, atlas.rowPixels(rows));
+        }
+        atlas.dirty = null;
+    }
+
+    // Destroys the textures `grow` replaced. The renderer calls it once no
+    // batch it holds samples them.
+    releaseRetired :: (self: *GlyphCache) {
+        for tex in self.retired {
+            if self.gpu != null {
+                self.gpu.destroyTexture(tex);
+            } else {
+                name := tex;
+                glDeleteTextures(1, *name);
+            }
+        }
+        self.retired.clear();
+    }
+
+    // Doubles the size of `atlas`. The texture it replaces first takes the
+    // rows that changed, for the batches that sample it, and goes to
+    // `retired`.
     grow :: (self: *GlyphCache, atlas: *Atlas) {
+        self.upload(atlas);
+        self.retired.append(atlas.textureId);
         bpp := atlas.bytesPerPixel();
         newW := atlas.width * 2;
         newH := atlas.height * 2;
@@ -960,12 +987,9 @@ GlyphCache :: struct {
         atlas.width = newW;
         atlas.height = newH;
 
-        // Recreate atlas at the new size.
         if self.gpu != null {
-            self.gpu.destroyTexture(atlas.textureId);
             atlas.textureId = self.gpu.createTexture(newW, newH, atlas.format, newBitmap);
         } else {
-            glDeleteTextures(1, *atlas.textureId);
             atlas.textureId = self.glTexture(atlas);
         }
 
@@ -1003,8 +1027,8 @@ GlyphCache :: struct {
     // for, or one before a variation selector 16, goes to its
     // `systemFallback`. Each run of one face is shaped at the em of `face`.
     // Pure left-to-right ASCII of a font file that names no feature takes
-    // the fast path, stbtt byte by byte, which applies none of the face's
-    // features, kerning included.
+    // the fast path, stbtt byte by byte, which applies the face's kerning
+    // pairs and none of its other features.
     shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if text.len == 0 { return; }
         if face.system != null {
@@ -1072,6 +1096,8 @@ GlyphCache :: struct {
         p
     }
 
+    // The glyph of each byte of `text`, each pair kerned as the shaper kerns
+    // it: into the advance of the first glyph.
     shapeAscii :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, into: *List(ShapedGlyph)) {
         scale := stb_truetype.stbtt_ScaleForPixelHeight(face.fontInfo, fontSize);
         total : f32 = 0.0;
@@ -1079,6 +1105,12 @@ GlyphCache :: struct {
         while i < text.len {
             ch : i32 = text[i] as i32;
             glyphIndex : u16 = (stb_truetype.stbtt_FindGlyphIndex(face.fontInfo, ch)) as u16;
+            if i > 0 {
+                last := into.len - 1;
+                kern : f32 = stb_truetype.stbtt_GetGlyphKernAdvance(face.fontInfo, into.items[last].glyphIndex, glyphIndex) * scale;
+                into.items[last].advance += kern;
+                total += kern;
+            }
 
             advanceI : i32 = 0;
             lsbI : i32 = 0;

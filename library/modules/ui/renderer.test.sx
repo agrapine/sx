@@ -4,6 +4,7 @@
 @import "modules/std/test.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
 inline if @host.os == .macos {
     @import "modules/ffi/objc.sx";
     @import "modules/gpu/metal.sx";
@@ -12,6 +13,7 @@ inline if @host.os == .macos {
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/glyph_cache.sx";
+@import "modules/ui/paragraph.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/renderer.sx";
 @import "modules/ui/fluent.sx";
@@ -172,19 +174,87 @@ rendererTest :: scope {
         ]
     }
 
-    // A GPU that draws nothing and counts the state it is given.
+    ARIAL_PATH :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+
+    // Opens `host` on the ANGLE libEGL at `eglPath`, `renderer` on it with
+    // the GLES3 shaders whatever the host, and `font` on it with Arial as
+    // its one face and the global font. False when ANGLE or Arial does not
+    // load.
+    openGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, eglPath: string, w: i32, h: i32) -> bool {
+        if !host.open(eglPath, w, h) { return false; }
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        renderer.mtlShader = host.gpu.createShader(UI_VERT_SRC_ES, UI_FRAG_SRC_ES);
+        if renderer.mtlShader == 0 { return false; }
+        font.gpu = host.gpu as GPU;
+        font.init();
+        if !font.addFace(ARIAL_PATH, "Arial") { return false; }
+        setGlobalFont(font);
+        true
+    }
+
+    // The frame `tree` draws on GLES3, top-down RGBA.
+    drawGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, tree: *RenderTree, w: f32, h: f32) -> ?[]u8 {
+        if !host.gpu.beginFrame(ClearColor.black()) { return null; }
+        renderer.begin(w, h, font.textureId());
+        renderer.process(tree);
+        font.uploadAtlasToGpu();
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        host.gpu.readOffscreen()
+    }
+
+    // Whether a pixel of the columns [x0, x1) carries ink.
+    inkedColumns :: (px: []u8, w: i64, h: i64, x0: i64, x1: i64) -> bool {
+        for y in 0..h {
+            for x in x0..x1 {
+                if px[(y * w + x) * 4] > 128 { return true; }
+            }
+        }
+        false
+    }
+
+    // A GPU that draws nothing and counts the state it is given. It makes
+    // no buffer for the next `bufferFailures` createBuffer calls. It makes
+    // render targets and copies of the frame while `makesTargets`, and
+    // opens a pass on them while `opensPasses`.
     RecordingGpu :: struct {
         handles: u32 = 0;
+        bufferFailures: i64 = 0;
+        triangleDraws: i64 = 0;
         shader: ShaderHandle = 0;
         shaderBinds: i64 = 0;
         depthMode: DepthMode = .disabled;
         depthModeSets: i64 = 0;
         skinnedDraws: i64 = 0;
+        makesTargets: bool = false;
+        blendMode: BlendMode = .alpha;
+        // The draws in the `.opaque` blend mode, which only a pass draws in.
+        opaqueDraws: i64 = 0;
+        texture: TextureHandle = 0;
+        destroyed: List(TextureHandle) = .{};
+        // The draws that sample a texture destroyTexture destroyed.
+        destroyedTextureDraws: i64 = 0;
+        scissor: PixelBox = .{};
+        opensPasses: bool = false;
+        // The colour of each shrink quad's vertices, its bounds in uv.
+        shrinkBounds: List([4]f32) = .{};
 
         nextHandle :: (self: *RecordingGpu) -> u32 {
             self.handles += 1;
             self.handles
         }
+
+        sampled :: (self: *RecordingGpu) {
+            if self.blendMode == .opaque { self.opaqueDraws += 1; }
+            for t in self.destroyed {
+                if t == self.texture { self.destroyedTextureDraws += 1; }
+            }
+        }
+    }
+
+    PixelBox :: struct {
+        x, y, w, h: i32;
     }
 
     impl GPU for RecordingGpu {
@@ -194,26 +264,50 @@ rendererTest :: scope {
         beginFrame :: (self: *RecordingGpu, clear: ClearColor) -> bool => true;
         endFrame :: (self: *RecordingGpu, targetTime: f64) {}
         createShader :: (self: *RecordingGpu, vsrc: string, fsrc: string) -> ShaderHandle => self.nextHandle();
-        createBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> BufferHandle => self.nextHandle();
+        createBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> BufferHandle {
+            if self.bufferFailures > 0 {
+                self.bufferFailures -= 1;
+                return 0;
+            }
+            self.nextHandle()
+        }
         createIndexBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> IndexHandle => self.nextHandle();
         updateIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle, data: *void, sizeBytes: i64) {}
         updateBuffer :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64) {}
-        updateBufferAt :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {}
+        updateBufferAt :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
+            v := data as [*]f32;
+            for i in 0..sizeBytes / UI_VERTEX_BYTES {
+                at := i * UI_VERTEX_FLOATS;
+                if v[at + 8] == -6.0 { self.shrinkBounds.append(.[v[at + 4], v[at + 5], v[at + 6], v[at + 7]]); }
+            }
+        }
         bufferInFlight :: (self: *RecordingGpu, buf: BufferHandle) -> bool => false;
         createTexture :: (self: *RecordingGpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle => self.nextHandle();
         createTextureMipmapped :: (self: *RecordingGpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> ?TextureHandle => self.nextHandle();
         updateTextureRegion :: (self: *RecordingGpu, tex: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {}
-        createRenderTarget :: (self: *RecordingGpu, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle => null;
-        renderTargetColor :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle => null;
+        updatesInDrawOrder :: (self: *RecordingGpu) -> bool => false;
+        createRenderTarget :: (self: *RecordingGpu, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle {
+            if !self.makesTargets { return null; }
+            self.nextHandle()
+        }
+        renderTargetColor :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle {
+            if !self.makesTargets { return null; }
+            rt
+        }
         renderTargetDepth :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle => null;
         destroyShader :: (self: *RecordingGpu, sh: ShaderHandle) {}
         destroyBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
         destroyIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle) {}
-        destroyTexture :: (self: *RecordingGpu, tex: TextureHandle) {}
+        destroyTexture :: (self: *RecordingGpu, tex: TextureHandle) {
+            self.destroyed.append(tex);
+        }
         destroyRenderTarget :: (self: *RecordingGpu, rt: RenderTargetHandle) {}
-        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ClearColor) -> bool => false;
+        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ClearColor) -> bool => self.opensPasses;
         endPass :: (self: *RecordingGpu) {}
-        frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle => null;
+        frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
+            if !self.makesTargets { return null; }
+            self.nextHandle()
+        }
         setShader :: (self: *RecordingGpu, sh: ShaderHandle) {
             self.shader = sh;
             self.shaderBinds += 1;
@@ -221,20 +315,29 @@ rendererTest :: scope {
         setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
         setIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle) {}
         setInstanceBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
-        setTexture :: (self: *RecordingGpu, slot: u32, tex: TextureHandle) {}
+        setTexture :: (self: *RecordingGpu, slot: u32, tex: TextureHandle) {
+            if slot == 0 { self.texture = tex; }
+        }
         setTextureAddress :: (self: *RecordingGpu, slot: u32, mode: TextureAddress) {}
         setVertexConstants :: (self: *RecordingGpu, slot: u32, data: *void, sizeBytes: i64) {}
         setFragmentConstants :: (self: *RecordingGpu, slot: u32, data: *void, sizeBytes: i64) {}
-        setScissor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) {}
+        setScissor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) {
+            self.scissor = .{ x = x, y = y, w = w, h = h };
+        }
         disableScissor :: (self: *RecordingGpu) {}
         setDepthMode :: (self: *RecordingGpu, mode: DepthMode) {
             self.depthMode = mode;
             self.depthModeSets += 1;
         }
-        setBlendMode :: (self: *RecordingGpu, mode: BlendMode) {}
+        setBlendMode :: (self: *RecordingGpu, mode: BlendMode) {
+            self.blendMode = mode;
+        }
         setCullMode :: (self: *RecordingGpu, mode: CullMode) {}
         setBonePalette :: (self: *RecordingGpu, data: *void, count: i32) {}
-        drawTriangles :: (self: *RecordingGpu, vertexOffset: i32, vertexCount: i32) {}
+        drawTriangles :: (self: *RecordingGpu, vertexOffset: i32, vertexCount: i32) {
+            self.triangleDraws += 1;
+            self.sampled();
+        }
         drawIndexed :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32) {}
         drawIndexedInstanced :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32, instanceCount: i32) {}
         drawSkinned :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32) {
@@ -1250,6 +1353,373 @@ rendererTest :: scope {
             try test.expect(renderer.maskTargets[0] == null);
             try rendererTest.expectRgb(px, 64, 16, 16, 255, 0, 0);
             try rendererTest.expectRgb(px, 64, 48, 16, 128, 0, 0, 1);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer draws no batch of a frame the GPU makes no vertex buffer for, and takes one the next frame") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+
+        gpu.bufferFailures = 1;
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 0);
+        try test.expectEqual(renderer.vertexBuffers.len, 0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 1);
+        try test.expectEqual(renderer.vertexBuffers.len, 1);
+    }
+}
+
+@test("ui renderer fades rects, stroked rounded rects and text by the opacity around them") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(128, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addSystemFaces());
+            setGlobalFont(*font);
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.pushOpacity(0.5);
+            ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), COLOR_WHITE);
+            ctx.addStrokedRect(Frame.make(32.0, 0.0, 32.0, 32.0), COLOR_WHITE, rendererTest.RED, 4.0, 8.0);
+            ctx.popOpacity(1.0);
+            ctx.pushOpacity(0.0);
+            ctx.addText(Frame.make(68.0, 0.0, 28.0, 32.0), "M", 24.0, COLOR_WHITE);
+            ctx.popOpacity(1.0);
+            ctx.addText(Frame.make(100.0, 0.0, 28.0, 32.0), "M", 24.0, COLOR_WHITE);
+
+            px := mem.alloc(context.allocator, u8, 128 * 32 * 4);
+            try test.expect(rendererTest.drawTreeWithFont(*gpu, *renderer, *font, *tree, 128.0, 32.0, px));
+            try rendererTest.expectRgb(px, 128, 16, 16, 128, 128, 128, 1);
+            try rendererTest.expectRgb(px, 128, 48, 16, 128, 128, 128, 1);
+            // The ring at half its alpha over the fill at half its alpha.
+            try rendererTest.expectRgb(px, 128, 34, 16, 191, 64, 64, 1);
+            try test.expect(!rendererTest.inkedColumns(px, 128, 32, 64, 96));
+            try test.expect(rendererTest.inkedColumns(px, 128, 32, 96, 128));
+            try test.expectGoldenPng(px, 128, 32, "expected/pixels/rects-and-text-in-a-fading-container-fade-with-it.png");
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 draws each pixel of a glyph at the coverage its atlas holds") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 48, 32) {
+            try test.skip("no GLES3 context or no Arial");
+            return;
+        }
+        face := font.faces.items[0];
+        shaped := List(ShapedGlyph){};
+        font.shapeInto(face, "a", 13.0, @default, false, *shaped);
+        glyphs : [1]PositionedGlyph = .[.{ glyphIndex = shaped.items[0].glyphIndex, face = face, byteOffset = 0, byteEnd = 1, x = 0.0, y = 20.0, advance = shaped.items[0].advance, rtl = false }];
+        tree := RenderTree.init();
+        tree.add(.{ type = .text, frame = Frame.make(8.0, 4.0, 32.0, 24.0), glyphs = glyphs[..], face = face, fontSize = 13.0, fill = .color(COLOR_WHITE), opacity = 1.0 });
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 48.0, 32.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        // The glyph's quad lies on whole pixels, each sampling the centre
+        // of its texel.
+        cached := font.getOrRasterize(face, glyphs[0].glyphIndex, 13.0);
+        atlas := *font.glyphs;
+        ax := (cached.uvX * atlas.width as f32 + 0.5) as i64;
+        ay := (cached.uvY * atlas.height as f32 + 0.5) as i64;
+        x0 := 8 + cached.offsetX as i64;
+        y0 := 24 + cached.offsetY as i64;
+        try test.expect(cached.width > 0.0);
+        for j in 0..cached.height as i64 {
+            for i in 0..cached.width as i64 {
+                coverage := atlas.bitmap[(ay + j) * atlas.width + ax + i];
+                try rendererTest.expectNear(px[((y0 + j) * 48 + x0 + i) * 4], coverage as i64, 1);
+            }
+        }
+        try test.expectGoldenPng(px, 48, 32, "expected/pixels/a-glyph-on-gles3-draws-the-coverage-of-its-atlas.png");
+    }
+}
+
+@test("ui renderer on GLES3 draws text in the frame that rasterizes its glyphs when a clip flushes its batch") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 64, 32) {
+            try test.skip("no GLES3 context or no Arial");
+            return;
+        }
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addText(Frame.make(4.0, 4.0, 56.0, 24.0), "Gems", 16.0, COLOR_WHITE);
+        ctx.pushClip(Frame.make(0.0, 0.0, 64.0, 32.0));
+        ctx.popClip();
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 64.0, 32.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        try test.expect(rendererTest.inkedColumns(px, 64, 32, 0, 64));
+        try test.expectGoldenPng(px, 64, 32, "expected/pixels/text-on-gles3-shows-in-the-frame-that-rasterizes-its-glyphs.png");
+    }
+}
+
+@test("ui renderer draws the glyphs it queued before the glyph atlas grows in the middle of a text") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(16 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addSystemFaces());
+            setGlobalFont(*font);
+
+            // The last shelf of the atlas has room for the "A" alone.
+            atlas := *font.glyphs;
+            atlas.shelfY = atlas.height - 40;
+            atlas.shelfHeight = 40;
+            atlas.cursorX = atlas.width - 30;
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addText(Frame.make(0.0, 0.0, 64.0, 32.0), "A  B", 24.0, COLOR_WHITE);
+            px := mem.alloc(context.allocator, u8, 64 * 32 * 4);
+            try test.expect(rendererTest.drawTreeWithFont(*gpu, *renderer, *font, *tree, 64.0, 32.0, px));
+            try test.expectEqual(atlas.width, GLYPH_ATLAS_W * 2);
+            try test.expect(rendererTest.inkedColumns(px, 64, 32, 0, 16));
+            try test.expect(rendererTest.inkedColumns(px, 64, 32, 28, 48));
+            try test.expectGoldenPng(px, 64, 32, "expected/pixels/glyphs-queued-before-the-atlas-grows-mid-text-still-draw.png");
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("the glyph cache keeps the atlas texture it grows past until the renderer has drawn the batch that samples it") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(16 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : rendererTest.RecordingGpu = .{};
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addFace(rendererTest.ARIAL_PATH, "Arial"));
+            setGlobalFont(*font);
+
+            atlas := *font.glyphs;
+            atlas.shelfY = atlas.height - 40;
+            atlas.shelfHeight = 40;
+            atlas.cursorX = atlas.width - 30;
+            first := font.textureId();
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addText(Frame.make(0.0, 0.0, 64.0, 32.0), "A  B", 24.0, COLOR_WHITE);
+            renderer.begin(64.0, 64.0, font.textureId());
+            renderer.process(*tree);
+            font.uploadAtlasToGpu();
+            renderer.flush();
+            try test.expect(font.textureId() != first);
+            try test.expectEqual(gpu.triangleDraws, 2);
+            try test.expectEqual(gpu.destroyedTextureDraws, 0);
+            try test.expectEqual(gpu.destroyed.len, 1);
+            try test.expectEqual(gpu.destroyed.items[0], first);
+        }
+    } else {
+        try test.skip("Arial loads on macOS");
+    }
+}
+
+@test("ui renderer keeps no frame under a mask and blurs no backdrop when the GPU opens no pass") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushMask(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.FADE_MASK);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+        ctx.popMask();
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 4.0, 2.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.opaqueDraws, 0);
+        try test.expectEqual(gpu.triangleDraws, 1);
+    }
+}
+
+@test("ui renderer rounds the edges of a clip to the nearest pixel edges for its scissor") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        renderer.dpiScale = 2.0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushClip(Frame.make(5.3, 0.2, 10.3, 5.1));
+        ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.RED);
+        ctx.popClip();
+
+        renderer.begin(32.0, 32.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.scissor.x, 11);
+        try test.expectEqual(gpu.scissor.y, 0);
+        try test.expectEqual(gpu.scissor.w, 20);
+        try test.expectEqual(gpu.scissor.h, 11);
+    }
+}
+
+@test("a backdrop blur's shrink pass reads no texel outside the frame's pixels it copied") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 0.0, 2.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        // The squares the pass reads, the blur's box and BLUR_MARGIN around
+        // it, are the frame's pixels 5 to 58 across and down.
+        try test.expectEqual(gpu.shrinkBounds.len, 6);
+        for b in gpu.shrinkBounds {
+            try test.expectEqual(b[0], 5.5 / 64.0);
+            try test.expectEqual(b[1], 5.5 / 64.0);
+            try test.expectEqual(b[2], 58.5 / 64.0);
+            try test.expectEqual(b[3], 58.5 / 64.0);
+        }
+    }
+}
+
+@test("ui renderer lights a mesh pixel of zero normal by the ambient light alone") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(32, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            verts : [3]MeshVertex = .[
+                .{ position = .[-0.8, -0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[0.0, 0.0] },
+                .{ position = .[0.8, -0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[1.0, 0.0] },
+                .{ position = .[0.0, 0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[0.5, 1.0] },
+            ];
+            idx : [3]u32 = .[0, 1, 2];
+            try test.expect(renderer.setMesh(verts[..], idx[..]));
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+
+            px := mem.alloc(context.allocator, u8, 32 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 32.0, 32.0, px));
+            try rendererTest.expectRgb(px, 32, 16, 16, 0, 77, 0, 1);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer lights a skinned normal by the inverse transpose of a bone that scales unevenly") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(32, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            // A normal halfway between x and z, on a bone that scales x by
+            // 4: the surface it stands on leans toward z.
+            n : f32 = 0.70710678;
+            verts : [3]SkinnedVertex = .[
+                .{ position = .[-0.2, -0.8, 0.5], normal = .[n, 0.0, n], uv = .[0.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[0.2, -0.8, 0.5], normal = .[n, 0.0, n], uv = .[1.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[0.0, 0.8, 0.5], normal = .[n, 0.0, n], uv = .[0.5, 1.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+            ];
+            idx : [3]u32 = .[0, 1, 2];
+            try test.expect(renderer.setSkinnedMesh(verts[..], idx[..]));
+            wide : [1]BoneMatrix = .[
+                .{ rows = .[ .[4.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            ];
+            renderer.setBonePalette(wide[..]);
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+
+            px := mem.alloc(context.allocator, u8, 32 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 32.0, 32.0, px));
+            try rendererTest.expectRgb(px, 32, 16, 16, 0, 216, 0, 1);
+            try test.expectGoldenPng(px, 32, 32, "expected/pixels/a-skinned-normal-stays-perpendicular-under-an-uneven-bone-scale.png");
         }
     } else {
         try test.skip("Metal UI renderer tests run on macOS");
