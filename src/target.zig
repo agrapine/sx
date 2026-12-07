@@ -1219,6 +1219,41 @@ pub fn uefiLinkArgv(
     }
 }
 
+/// The NDK `clang` argv of an Android link: a shared library whose segments
+/// align to 16 KiB pages, which a 16 KiB-page device (Android 15 on) maps
+/// and a 4 KiB-page one maps too. The NativeActivity glue object, when
+/// given, keeps its `ANativeActivity_onCreate`. Then the objects, the
+/// libraries every Android runtime has, and the `--lflags`.
+pub fn androidLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    clang: []const u8,
+    output_obj: []const u8,
+    glue_obj: ?[]const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.append(allocator, clang);
+    if (tc.triple) |t| try argv.appendSlice(allocator, &.{ "-target", std.mem.span(t) });
+    try argv.appendSlice(allocator, &.{ "-shared", "-fPIC", "-Wl,-z,max-page-size=16384" });
+    if (glue_obj != null) try argv.appendSlice(allocator, &.{ "-u", "ANativeActivity_onCreate" });
+    try argv.append(allocator, output_obj);
+    if (glue_obj) |go| try argv.append(allocator, go);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    try argv.appendSlice(allocator, &.{ "-o", output_bin });
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
+    }
+    // `@library` directives mostly name Apple libraries, so an Android link
+    // takes only these, and the libraries `opts.addLinkFlag("-l...")` adds.
+    try argv.appendSlice(allocator, &.{ "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lm", "-ldl" });
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
 pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, extra_objects: []const []const u8, output_bin: []const u8, libraries: []const []const u8, frameworks: []const []const u8, target_config: TargetConfig, has_jni_main: bool, tmp_dir: []const u8) !void {
     var argv = std.ArrayList([]const u8).empty;
 
@@ -1342,34 +1377,7 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
             break :blk glue_obj;
         };
 
-        try argv.append(allocator, clang);
-        if (target_config.triple) |t| {
-            try argv.append(allocator, "-target");
-            try argv.append(allocator, std.mem.span(t));
-        }
-        try argv.append(allocator, "-shared");
-        try argv.append(allocator, "-fPIC");
-        if (!has_jni_main) {
-            try argv.appendSlice(allocator, &.{ "-u", "ANativeActivity_onCreate" });
-        }
-        try argv.append(allocator, output_obj);
-        if (glue_obj_opt) |go| try argv.append(allocator, go);
-        for (extra_objects) |eo| try argv.append(allocator, eo);
-        try argv.append(allocator, "-o");
-        try argv.append(allocator, output_bin);
-        for (target_config.lib_paths) |lp| {
-            try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
-        }
-        // Default libs available on every Android runtime; linker drops
-        // unreferenced ones automatically. `@library` directives are
-        // intentionally NOT auto-emitted here (most assume Apple targets);
-        // users opt in per-target via `opts.addLinkFlag("-l...")` in
-        // their build.sx.
-        try argv.appendSlice(allocator, &.{ "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lm", "-ldl" });
-        for (target_config.extra_link_flags) |flag| {
-            var it = std.mem.tokenizeScalar(u8, flag, ' ');
-            while (it.next()) |part| try argv.append(allocator, part);
-        }
+        try androidLinkArgv(&argv, allocator, clang, output_obj, glue_obj_opt, extra_objects, output_bin, target_config);
     } else if (target_config.isEmscripten()) {
         // Emscripten: use emcc as the linker/driver
         const linker = target_config.linker orelse "emcc";
