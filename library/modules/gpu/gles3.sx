@@ -221,11 +221,17 @@ Gles3Gpu :: struct {
     }
 
     // Deletes the fences that signaled, without waiting for the others. GL
-    // completes commands in order, so the fences signal oldest first.
+    // completes commands in order, so the fences signal oldest first. A
+    // fence GL fails to wait on never signals: glFinish completes the draws
+    // before it, and it is deleted as signaled.
     settle :: (self: *Gles3Gpu) {
         while self.fences.len > 0 {
             status := glClientWaitSync(self.fences.items[0], 0, 0);
-            if status != GL_ALREADY_SIGNALED and status != GL_CONDITION_SATISFIED { return; }
+            if status == GL_WAIT_FAILED {
+                glFinish();
+            } else if status != GL_ALREADY_SIGNALED and status != GL_CONDITION_SATISFIED {
+                return;
+            }
             glDeleteSync(self.fences.remove(0));
             self.drawn += 1;
         }
@@ -364,14 +370,20 @@ Gles3Gpu :: struct {
     }
 
     // The texture frameColor copies into, the frame's size: the one held,
-    // or a new one in its entry once the frame's size has changed.
-    frameCopyTexture :: (self: *Gles3Gpu) -> TextureHandle {
+    // or a new one in its entry once the frame's size has changed. Null for
+    // a frame of no pixels, or when the framebuffer over a new texture is
+    // not complete. The entry then holds no texture, and the next call makes
+    // one again.
+    frameCopyTexture :: (self: *Gles3Gpu) -> ?TextureHandle {
+        if self.pixelW <= 0 or self.pixelH <= 0 { return null; }
         if held := self.frameCopy {
             if self.frameCopyW == self.pixelW and self.frameCopyH == self.pixelH { return held; }
             glDeleteTextures(1, *self.textures.items[held - 1].tex);
-        } else {
-            glGenFramebuffers(1, *self.frameCopyFbo);
+            self.textures.items[held - 1] = .{ target = true };
+            self.frameCopyW = 0;
+            self.frameCopyH = 0;
         }
+        if self.frameCopyFbo == 0 { glGenFramebuffers(1, *self.frameCopyFbo); }
 
         t : u32 = 0;
         glGenTextures(1, *t);
@@ -381,7 +393,12 @@ Gles3Gpu :: struct {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, self.frameCopyFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        complete := glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         glBindFramebuffer(GL_FRAMEBUFFER, self.passFbo);
+        if !complete {
+            glDeleteTextures(1, *t);
+            return null;
+        }
 
         slot : Gles3TextureSlot = .{ tex = t, target = true };
         self.frameCopyW = self.pixelW;
@@ -457,9 +474,10 @@ impl GPU for Gles3Gpu {
     }
 
     // eglMakeCurrent lives in AndroidPlatform.runFrameLoop; beginFrame
-    // binds the frame's framebuffer and clears it. Returns true so callers
-    // don't bail out.
+    // binds the frame's framebuffer and clears it. False for a frame of no
+    // pixels.
     beginFrame :: (self: *Gles3Gpu, clear: ClearColor) -> bool {
+        if self.pixelW <= 0 or self.pixelH <= 0 { return false; }
         gles3Clear(self, self.offscreenFbo, self.pixelW, self.pixelH, clear);
         self.frameOpen = true;
         true
@@ -484,7 +502,10 @@ impl GPU for Gles3Gpu {
 
     endPass :: (self: *Gles3Gpu) {
         if !self.frameOpen {
+            // No swap follows to flush the fence, and a fence GL does not
+            // flush can stay unsignaled.
             self.fence();
+            glFlush();
             return;
         }
         self.passFbo = self.offscreenFbo;
@@ -497,7 +518,7 @@ impl GPU for Gles3Gpu {
 
     frameColor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
         if !self.frameOpen { return null; }
-        copy := self.frameCopyTexture();
+        copy := self.frameCopyTexture() ?? { return null; };
 
         x0 := math.max(x, 0);
         x1 := math.min(x + w, self.pixelW);
@@ -557,7 +578,10 @@ impl GPU for Gles3Gpu {
         b : u32 = 0;
         glGenBuffers(1, *b);
         glBindBuffer(GL_ARRAY_BUFFER, b);
-        glBufferData(GL_ARRAY_BUFFER, sizeBytes, null, GL_DYNAMIC_DRAW);
+        if !gles3Store(GL_ARRAY_BUFFER, sizeBytes) {
+            glDeleteBuffers(1, *b);
+            return 0;
+        }
         self.buffers.append(.{ name = b });
         self.buffers.len as u32
     }
@@ -570,7 +594,10 @@ impl GPU for Gles3Gpu {
         // element-buffer touch to meshVao so `vao` keeps its own.
         glBindVertexArray(self.meshVao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeBytes, null, GL_DYNAMIC_DRAW);
+        if !gles3Store(GL_ELEMENT_ARRAY_BUFFER, sizeBytes) {
+            glDeleteBuffers(1, *b);
+            return 0;
+        }
         self.indices.append(b);
         self.indices.len as u32
     }
@@ -596,7 +623,9 @@ impl GPU for Gles3Gpu {
     // GL does not wait for the draws issued before an unsynchronized map,
     // so a write to a slice that such a draw reads changes what it draws.
     // While draws behind an earlier fence read the buffer, the write goes
-    // through glBufferSubData, which GL orders after them.
+    // through glBufferSubData, which GL orders after them. It does so too
+    // when the map fails, or the unmap reports that the store's contents
+    // became undefined.
     updateBufferAt :: (self: *Gles3Gpu, handle: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
         slot := gles3LookupBuffer(self, handle) ?? { return; };
         if data == null { return; }
@@ -606,8 +635,7 @@ impl GPU for Gles3Gpu {
         if !self.fencedReadPending(slot) {
             if dst := glMapBufferRange(GL_ARRAY_BUFFER, byteOffset, sizeBytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT) {
                 @memcpy(dst, data, sizeBytes);
-                glUnmapBuffer(GL_ARRAY_BUFFER);
-                return;
+                if glUnmapBuffer(GL_ARRAY_BUFFER) != 0 { return; }
             }
         }
         glBufferSubData(GL_ARRAY_BUFFER, byteOffset, sizeBytes, data);
@@ -685,9 +713,15 @@ impl GPU for Gles3Gpu {
         if slot.mipmapped { glGenerateMipmap(GL_TEXTURE_2D); }
     }
 
-    // A no-op on Android: opengl.sx's loader carries no glDeleteProgram,
-    // and programs free on EGL context teardown.
-    destroyShader  :: (self: *Gles3Gpu, sh:  ShaderHandle) { }
+    destroyShader  :: (self: *Gles3Gpu, sh:  ShaderHandle) {
+        if sh == 0 { return; }
+        if sh > self.shaders.len { return; }
+        slot: *Gles3ShaderSlot = *self.shaders.items[sh - 1];
+        if slot.program == 0 { return; }
+        glDeleteProgram(slot.program);
+        slot.program = 0;
+        if self.currentShader == sh { self.currentShader = 0; }
+    }
 
     destroyBuffer  :: (self: *Gles3Gpu, handle: BufferHandle) {
         slot := gles3LookupBuffer(self, handle) ?? { return; };
@@ -811,9 +845,13 @@ impl GPU for Gles3Gpu {
         glBindBufferBase(GL_UNIFORM_BUFFER, slot, ubo);
     }
 
+    // GL takes no negative width or height, so such a scissor cuts
+    // everything as an empty one does.
     setScissor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) {
+        cutW := math.max(w, 0);
+        cutH := math.max(h, 0);
         glEnable(GL_SCISSOR_TEST);
-        glScissor(x, self.passH - (y + h), w, h);
+        glScissor(x, self.passH - (y + cutH), cutW, cutH);
         self.scissorOn = true;
     }
 
@@ -961,6 +999,15 @@ gles3Clear :: (self: *Gles3Gpu, fbo: u32, w: i32, h: i32, clear: ClearColor) {
     gles3ApplyDepthMode(self);
 }
 
+// Gives the buffer bound at `target` a store of `sizeBytes`; false when GL
+// reports an error for it. GL holds an error until glGetError reads it, so
+// the errors of earlier calls are read first.
+gles3Store :: (target: u32, sizeBytes: i64) -> bool {
+    while glGetError() != GL_NO_ERROR { }
+    glBufferData(target, sizeBytes, null, GL_DYNAMIC_DRAW);
+    glGetError() == GL_NO_ERROR
+}
+
 gles3ApplyDepthMode :: (self: *Gles3Gpu) {
     if self.depthMode == .disabled {
         glDisable(GL_DEPTH_TEST);
@@ -987,7 +1034,7 @@ gles3ApplyBlendMode :: (self: *Gles3Gpu) {
     } else if self.blendMode == .additive {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 }
 
