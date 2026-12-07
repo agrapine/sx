@@ -6,7 +6,6 @@
  * system calls and the handler. A shard is used from one thread only. */
 
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -31,11 +30,94 @@ typedef struct sx_str {
     int64_t len;
 } sx_str;
 
+/* The allocator of the sx side: `alloc` gives `n` bytes aligned to 16, or
+ * null; `free` takes them back. `release` ends the hold `token` of a
+ * response body once the stream reads it no more. */
+typedef struct sx_h3_mem {
+    void *ud;
+    void *(*alloc)(void *ud, size_t n);
+    void (*free)(void *ud, void *p);
+    void (*release)(void *ud, void *token);
+} sx_h3_mem;
+
+/* Each block holds its size in the 16 bytes before it, for realloc. */
+#define SX_H3_HEAD 16
+
+static void *h3_malloc(const sx_h3_mem *m, size_t n)
+{
+    uint8_t *p = m->alloc(m->ud, n + SX_H3_HEAD);
+    if (p == NULL) {
+        return NULL;
+    }
+    memcpy(p, &n, sizeof(n));
+    return p + SX_H3_HEAD;
+}
+
+static void h3_free(const sx_h3_mem *m, void *p)
+{
+    if (p != NULL) {
+        m->free(m->ud, (uint8_t *) p - SX_H3_HEAD);
+    }
+}
+
+static void *h3_calloc(const sx_h3_mem *m, size_t nmemb, size_t size)
+{
+    if (size != 0 && nmemb > SIZE_MAX / size) {
+        return NULL;
+    }
+    void *p = h3_malloc(m, nmemb * size);
+    if (p != NULL) {
+        memset(p, 0, nmemb * size);
+    }
+    return p;
+}
+
+static void *h3_realloc(const sx_h3_mem *m, void *p, size_t n)
+{
+    if (p == NULL) {
+        return h3_malloc(m, n);
+    }
+    size_t old;
+    memcpy(&old, (uint8_t *) p - SX_H3_HEAD, sizeof(old));
+    void *q = h3_malloc(m, n);
+    if (q == NULL) {
+        return NULL;
+    }
+    memcpy(q, p, old < n ? old : n);
+    h3_free(m, p);
+    return q;
+}
+
+static void *q_malloc(size_t size, void *ud)
+{
+    return h3_malloc(ud, size);
+}
+
+static void q_free(void *ptr, void *ud)
+{
+    h3_free(ud, ptr);
+}
+
+static void *q_calloc(size_t nmemb, size_t size, void *ud)
+{
+    return h3_calloc(ud, nmemb, size);
+}
+
+static void *q_realloc(void *ptr, size_t size, void *ud)
+{
+    return h3_realloc(ud, ptr, size);
+}
+
 typedef struct sx_h3_ctx {
     SSL_CTX *ssl;
     uint8_t secret[32];
+    /* Absent where connections have no idle timeout. */
     uint64_t idle_ns;
+    int has_idle;
     int client;
+    sx_h3_mem mem;
+    ngtcp2_mem qmem;
+    nghttp3_mem hmem;
 } sx_h3_ctx;
 
 typedef struct sx_h3_buf {
@@ -44,14 +126,14 @@ typedef struct sx_h3_buf {
     size_t cap;
 } sx_h3_buf;
 
-static int buf_put(sx_h3_buf *b, const uint8_t *src, size_t n)
+static int buf_put(const sx_h3_mem *m, sx_h3_buf *b, const uint8_t *src, size_t n)
 {
     if (b->len + n > b->cap) {
         size_t cap = b->cap ? b->cap * 2 : 256;
         while (cap < b->len + n) {
             cap *= 2;
         }
-        uint8_t *p = realloc(b->p, cap);
+        uint8_t *p = h3_realloc(m, b->p, cap);
         if (p == NULL) {
             return -1;
         }
@@ -68,21 +150,31 @@ static int buf_put(sx_h3_buf *b, const uint8_t *src, size_t n)
 struct sx_h3_conn;
 
 /* One request stream. `head` holds the field names and values, `field`
- * their offsets (name offset, name length, value offset, value length). */
+ * their offsets (name offset, name length, value offset, value length).
+ * From `sx_h3_shard_next` to `sx_h3_respond` the sx side holds the stream
+ * (`held`): a close of the stream or of its connection in that time only
+ * unlinks it (`conn` becomes null), and `sx_h3_respond` frees it. The
+ * response body is `resp`: a copy that the stream owns where `resp_owned`,
+ * else memory that the sx side lends until the stream is freed, under the
+ * hold `token` where it is not null. */
 typedef struct sx_h3_stream {
     int64_t id;
+    sx_h3_ctx *ctx;
     struct sx_h3_conn *conn;
     struct sx_h3_stream *prev, *next;
     struct sx_h3_stream *ready_next;
     int ready;
+    int held;
     sx_h3_buf head;
     sx_h3_buf field;
     sx_h3_buf body;
     uint32_t pseudo[4][2];
     int32_t status;
-    uint8_t *resp;
+    const uint8_t *resp;
     size_t resp_len;
+    int resp_owned;
     int resp_sent;
+    void *token;
 } sx_h3_stream;
 
 typedef struct sx_h3_cid {
@@ -113,8 +205,8 @@ typedef struct sx_h3_conn {
     size_t close_len;
     int send_close;
     sx_h3_stream *streams;
-    /* client: the response of the one request */
-    int64_t req_stream;
+    /* client: the one request is out, and its response is complete */
+    int requested;
     int done;
 } sx_h3_conn;
 
@@ -132,7 +224,9 @@ typedef struct sx_h3_shard {
     size_t heap_len, heap_cap;
     sx_h3_conn *dirty_head, *dirty_tail;
     sx_h3_stream *ready_head, *ready_tail;
+    /* Absent where the connections have no bound. */
     int64_t max_conns;
+    int has_max;
 } sx_h3_shard;
 
 /* One batch of packets of one connection: `len` bytes in segments of
@@ -179,11 +273,30 @@ static int alpn_select(SSL *ssl, const uint8_t **out, uint8_t *outlen, const uin
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-/* Gives a server context with the PEM chain and key, or null where one of
- * them does not parse. */
-sx_h3_ctx *sx_h3_ctx_server(const uint8_t *cert, size_t cert_len, const uint8_t *key, size_t key_len, int64_t idle_ms)
+static sx_h3_ctx *ctx_new(const sx_h3_mem *mem)
 {
-    sx_h3_ctx *ctx = calloc(1, sizeof(*ctx));
+    sx_h3_ctx *ctx = h3_calloc(mem, 1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return NULL;
+    }
+    ctx->mem = *mem;
+    ctx->qmem = (ngtcp2_mem) { &ctx->mem, q_malloc, q_free, q_calloc, q_realloc };
+    ctx->hmem = (nghttp3_mem) { &ctx->mem, q_malloc, q_free, q_calloc, q_realloc };
+    return ctx;
+}
+
+static void ctx_del(sx_h3_ctx *ctx)
+{
+    sx_h3_mem mem = ctx->mem;
+    h3_free(&mem, ctx);
+}
+
+/* Gives a server context with the PEM chain and key, from the allocator
+ * `mem`, or null where one of them does not parse. A connection with no
+ * packet for `*idle_ms` closes; null gives no idle timeout. */
+sx_h3_ctx *sx_h3_ctx_server(const sx_h3_mem *mem, const uint8_t *cert, size_t cert_len, const uint8_t *key, size_t key_len, const int64_t *idle_ms)
+{
+    sx_h3_ctx *ctx = ctx_new(mem);
     if (ctx == NULL) {
         return NULL;
     }
@@ -195,7 +308,7 @@ sx_h3_ctx *sx_h3_ctx_server(const uint8_t *cert, size_t cert_len, const uint8_t 
         if (ctx->ssl != NULL) {
             SSL_CTX_free(ctx->ssl);
         }
-        free(ctx);
+        ctx_del(ctx);
         ERR_clear_error();
         return NULL;
     }
@@ -203,14 +316,18 @@ sx_h3_ctx *sx_h3_ctx_server(const uint8_t *cert, size_t cert_len, const uint8_t 
     SSL_CTX_set_session_cache_mode(ctx->ssl, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_alpn_select_cb(ctx->ssl, alpn_select, NULL);
     RAND_bytes(ctx->secret, sizeof(ctx->secret));
-    ctx->idle_ns = idle_ms > 0 ? (uint64_t) idle_ms * NGTCP2_MILLISECONDS : 0;
+    if (idle_ms != NULL) {
+        ctx->idle_ns = (uint64_t) *idle_ms * NGTCP2_MILLISECONDS;
+        ctx->has_idle = 1;
+    }
     return ctx;
 }
 
-/* Gives a client context that offers h3 and verifies no certificate. */
-sx_h3_ctx *sx_h3_ctx_client(void)
+/* Gives a client context, from the allocator `mem`, that offers h3 and
+ * verifies no certificate. */
+sx_h3_ctx *sx_h3_ctx_client(const sx_h3_mem *mem)
 {
-    sx_h3_ctx *ctx = calloc(1, sizeof(*ctx));
+    sx_h3_ctx *ctx = ctx_new(mem);
     if (ctx == NULL) {
         return NULL;
     }
@@ -219,11 +336,12 @@ sx_h3_ctx *sx_h3_ctx_client(void)
         if (ctx->ssl != NULL) {
             SSL_CTX_free(ctx->ssl);
         }
-        free(ctx);
+        ctx_del(ctx);
         return NULL;
     }
     SSL_CTX_set_verify(ctx->ssl, SSL_VERIFY_NONE, NULL);
     ctx->idle_ns = 10 * NGTCP2_SECONDS;
+    ctx->has_idle = 1;
     ctx->client = 1;
     return ctx;
 }
@@ -231,7 +349,7 @@ sx_h3_ctx *sx_h3_ctx_client(void)
 void sx_h3_ctx_free(sx_h3_ctx *ctx)
 {
     SSL_CTX_free(ctx->ssl);
-    free(ctx);
+    ctx_del(ctx);
 }
 
 /* ── the shard: CID map, timer heap and queues ───────────────────────── */
@@ -260,7 +378,7 @@ static int cid_add(sx_h3_shard *sh, const uint8_t *data, size_t len, sx_h3_conn 
 {
     if (sh->ncids >= sh->nbuckets) {
         size_t n = sh->nbuckets * 2;
-        sx_h3_cid **b = calloc(n, sizeof(*b));
+        sx_h3_cid **b = h3_calloc(&sh->ctx->mem, n, sizeof(*b));
         if (b == NULL) {
             return -1;
         }
@@ -274,11 +392,11 @@ static int cid_add(sx_h3_shard *sh, const uint8_t *data, size_t len, sx_h3_conn 
                 e = next;
             }
         }
-        free(sh->buckets);
+        h3_free(&sh->ctx->mem, sh->buckets);
         sh->buckets = b;
         sh->nbuckets = n;
     }
-    sx_h3_cid *e = malloc(sizeof(*e));
+    sx_h3_cid *e = h3_malloc(&sh->ctx->mem, sizeof(*e));
     if (e == NULL) {
         return -1;
     }
@@ -299,7 +417,7 @@ static void cid_remove(sx_h3_shard *sh, const uint8_t *data, size_t len)
         sx_h3_cid *e = *pp;
         if (e->len == len && memcmp(e->data, data, len) == 0) {
             *pp = e->next;
-            free(e);
+            h3_free(&sh->ctx->mem, e);
             sh->ncids--;
             return;
         }
@@ -314,7 +432,7 @@ static void cid_remove_conn(sx_h3_shard *sh, sx_h3_conn *c)
             sx_h3_cid *e = *pp;
             if (e->conn == c) {
                 *pp = e->next;
-                free(e);
+                h3_free(&sh->ctx->mem, e);
                 sh->ncids--;
             } else {
                 pp = &e->next;
@@ -403,6 +521,24 @@ static void unready(sx_h3_shard *sh, sx_h3_stream *s)
     }
 }
 
+/* Frees `s` and ends the hold of its response body. */
+static void stream_del(sx_h3_stream *s)
+{
+    const sx_h3_mem *m = &s->ctx->mem;
+    h3_free(m, s->head.p);
+    h3_free(m, s->field.p);
+    h3_free(m, s->body.p);
+    if (s->resp_owned) {
+        h3_free(m, (void *) s->resp);
+    }
+    if (s->token != NULL) {
+        m->release(m->ud, s->token);
+    }
+    h3_free(m, s);
+}
+
+/* Takes `s` out of its connection, and frees it where the sx side does
+ * not hold it. */
 static void stream_free(sx_h3_stream *s)
 {
     sx_h3_conn *c = s->conn;
@@ -417,11 +553,12 @@ static void stream_free(sx_h3_stream *s)
     if (s->next != NULL) {
         s->next->prev = s->prev;
     }
-    free(s->head.p);
-    free(s->field.p);
-    free(s->body.p);
-    free(s->resp);
-    free(s);
+    s->conn = NULL;
+    s->prev = NULL;
+    s->next = NULL;
+    if (!s->held) {
+        stream_del(s);
+    }
 }
 
 static void conn_free(sx_h3_conn *c)
@@ -463,15 +600,15 @@ static void conn_free(sx_h3_conn *c)
     if (c->ssl != NULL) {
         SSL_free(c->ssl);
     }
-    free(c->close_pkt);
-    free(c);
+    h3_free(&sh->ctx->mem, c->close_pkt);
+    h3_free(&sh->ctx->mem, c);
 }
 
-/* Gives a shard whose packets come in on `local`. `max_conns` bounds its
- * connections: a new one past it is dropped. */
-sx_h3_shard *sx_h3_shard_new(sx_h3_ctx *ctx, const struct sockaddr *local, uint32_t local_len, int64_t max_conns)
+/* Gives a shard whose packets come in on `local`. `*max_conns` bounds its
+ * connections: a new one past it is dropped. Null gives no bound. */
+sx_h3_shard *sx_h3_shard_new(sx_h3_ctx *ctx, const struct sockaddr *local, uint32_t local_len, const int64_t *max_conns)
 {
-    sx_h3_shard *sh = calloc(1, sizeof(*sh));
+    sx_h3_shard *sh = h3_calloc(&ctx->mem, 1, sizeof(*sh));
     if (sh == NULL) {
         return NULL;
     }
@@ -479,10 +616,13 @@ sx_h3_shard *sx_h3_shard_new(sx_h3_ctx *ctx, const struct sockaddr *local, uint3
     memcpy(&sh->local, local, local_len);
     sh->local_len = local_len;
     sh->nbuckets = 64;
-    sh->buckets = calloc(sh->nbuckets, sizeof(*sh->buckets));
-    sh->max_conns = max_conns;
+    sh->buckets = h3_calloc(&ctx->mem, sh->nbuckets, sizeof(*sh->buckets));
+    if (max_conns != NULL) {
+        sh->max_conns = *max_conns;
+        sh->has_max = 1;
+    }
     if (sh->buckets == NULL) {
-        free(sh);
+        h3_free(&ctx->mem, sh);
         return NULL;
     }
     return sh;
@@ -493,9 +633,9 @@ void sx_h3_shard_free(sx_h3_shard *sh)
     while (sh->conns != NULL) {
         conn_free(sh->conns);
     }
-    free(sh->buckets);
-    free(sh->heap);
-    free(sh);
+    h3_free(&sh->ctx->mem, sh->buckets);
+    h3_free(&sh->ctx->mem, sh->heap);
+    h3_free(&sh->ctx->mem, sh);
 }
 
 int64_t sx_h3_shard_conns(sx_h3_shard *sh)
@@ -688,7 +828,7 @@ static int h3_recv_data(nghttp3_conn *h3, int64_t stream_id, const uint8_t *data
 {
     (void) h3;
     sx_h3_stream *s = stream_user_data;
-    if (s == NULL || s->body.len + datalen > SX_H3_MAX_BODY || buf_put(&s->body, data, datalen) != 0) {
+    if (s == NULL || s->body.len + datalen > SX_H3_MAX_BODY || buf_put(&s->ctx->mem, &s->body, data, datalen) != 0) {
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     return h3_consume(conn_user_data, stream_id, datalen);
@@ -707,11 +847,12 @@ static int h3_begin_headers(nghttp3_conn *h3, int64_t stream_id, void *conn_user
     if (stream_user_data != NULL) {
         return 0;
     }
-    sx_h3_stream *s = calloc(1, sizeof(*s));
+    sx_h3_stream *s = h3_calloc(&c->shard->ctx->mem, 1, sizeof(*s));
     if (s == NULL) {
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     s->id = stream_id;
+    s->ctx = c->shard->ctx;
     s->conn = c;
     s->next = c->streams;
     if (c->streams != NULL) {
@@ -719,6 +860,19 @@ static int h3_begin_headers(nghttp3_conn *h3, int64_t stream_id, void *conn_user
     }
     c->streams = s;
     nghttp3_conn_set_stream_user_data(h3, stream_id, s);
+    return 0;
+}
+
+/* Keeps the value `v` of the pseudo-header field `slot` (method, path,
+ * authority, scheme) in the head of `s`. */
+static int pseudo_put(sx_h3_stream *s, int slot, nghttp3_vec v)
+{
+    uint32_t vo = (uint32_t) s->head.len;
+    if (buf_put(&s->ctx->mem, &s->head, v.base, v.len) != 0) {
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    s->pseudo[slot][0] = vo;
+    s->pseudo[slot][1] = (uint32_t) v.len;
     return 0;
 }
 
@@ -744,40 +898,27 @@ static int h3_recv_header(nghttp3_conn *h3, int64_t stream_id, int32_t token, ng
         }
         return 0;
     }
-    int slot = -1;
+    const sx_h3_mem *m = &c->shard->ctx->mem;
     switch (token) {
     case NGHTTP3_QPACK_TOKEN__METHOD:
-        slot = 0;
-        break;
+        return pseudo_put(s, 0, v);
     case NGHTTP3_QPACK_TOKEN__PATH:
-        slot = 1;
-        break;
+        return pseudo_put(s, 1, v);
     case NGHTTP3_QPACK_TOKEN__AUTHORITY:
-        slot = 2;
-        break;
+        return pseudo_put(s, 2, v);
     case NGHTTP3_QPACK_TOKEN__SCHEME:
-        slot = 3;
-        break;
-    }
-    uint32_t vo = (uint32_t) s->head.len;
-    if (slot >= 0) {
-        if (buf_put(&s->head, v.base, v.len) != 0) {
-            return NGHTTP3_ERR_CALLBACK_FAILURE;
-        }
-        s->pseudo[slot][0] = vo;
-        s->pseudo[slot][1] = (uint32_t) v.len;
-        return 0;
+        return pseudo_put(s, 3, v);
     }
     uint32_t no = (uint32_t) s->head.len;
-    if (buf_put(&s->head, n.base, n.len) != 0) {
+    if (buf_put(m, &s->head, n.base, n.len) != 0) {
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
-    vo = (uint32_t) s->head.len;
-    if (buf_put(&s->head, v.base, v.len) != 0) {
+    uint32_t vo = (uint32_t) s->head.len;
+    if (buf_put(m, &s->head, v.base, v.len) != 0) {
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     uint32_t f[4] = { no, (uint32_t) n.len, vo, (uint32_t) v.len };
-    return buf_put(&s->field, (const uint8_t *) f, sizeof(f)) == 0 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    return buf_put(m, &s->field, (const uint8_t *) f, sizeof(f)) == 0 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
 static int h3_end_stream(nghttp3_conn *h3, int64_t stream_id, void *conn_user_data, void *stream_user_data)
@@ -844,8 +985,9 @@ static int h3_setup(sx_h3_conn *c)
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity = 0;
     settings.qpack_blocked_streams = 0;
-    int rv = c->shard->ctx->client ? nghttp3_conn_client_new(&c->h3, &cb, &settings, NULL, c)
-                                   : nghttp3_conn_server_new(&c->h3, &cb, &settings, NULL, c);
+    const nghttp3_mem *hmem = &c->shard->ctx->hmem;
+    int rv = c->shard->ctx->client ? nghttp3_conn_client_new(&c->h3, &cb, &settings, hmem, c)
+                                   : nghttp3_conn_server_new(&c->h3, &cb, &settings, hmem, c);
     if (rv != 0) {
         return -1;
     }
@@ -914,15 +1056,15 @@ static const ngtcp2_callbacks client_callbacks = {
 
 static sx_h3_conn *conn_alloc(sx_h3_shard *sh)
 {
-    sx_h3_conn *c = calloc(1, sizeof(*c));
+    sx_h3_conn *c = h3_calloc(&sh->ctx->mem, 1, sizeof(*c));
     if (c == NULL) {
         return NULL;
     }
     if (sh->heap_len == sh->heap_cap) {
         size_t cap = sh->heap_cap ? sh->heap_cap * 2 : 64;
-        sx_h3_conn **h = realloc(sh->heap, cap * sizeof(*h));
+        sx_h3_conn **h = h3_realloc(&sh->ctx->mem, sh->heap, cap * sizeof(*h));
         if (h == NULL) {
-            free(c);
+            h3_free(&sh->ctx->mem, c);
             return NULL;
         }
         sh->heap = h;
@@ -931,7 +1073,6 @@ static sx_h3_conn *conn_alloc(sx_h3_shard *sh)
     c->shard = sh;
     c->ref.get_conn = get_conn;
     c->ref.user_data = c;
-    c->req_stream = -1;
     ngtcp2_ccerr_default(&c->ccerr);
     c->next = sh->conns;
     if (sh->conns != NULL) {
@@ -958,13 +1099,15 @@ static void settings_of(ngtcp2_settings *settings, ngtcp2_transport_params *para
     params->initial_max_data = 16 * 1024 * 1024;
     params->initial_max_streams_bidi = ctx->client ? 0 : 256;
     params->initial_max_streams_uni = 3;
-    params->max_idle_timeout = ctx->idle_ns;
+    if (ctx->has_idle) {
+        params->max_idle_timeout = ctx->idle_ns;
+    }
     params->active_connection_id_limit = 7;
 }
 
 static sx_h3_conn *accept_conn(sx_h3_shard *sh, const uint8_t *data, size_t len, const ngtcp2_path *path, const ngtcp2_pkt_hd *hd)
 {
-    if (sh->max_conns > 0 && (int64_t) sh->nconns >= sh->max_conns) {
+    if (sh->has_max && (int64_t) sh->nconns >= sh->max_conns) {
         return NULL;
     }
     sx_h3_conn *c = conn_alloc(sh);
@@ -983,7 +1126,7 @@ static sx_h3_conn *accept_conn(sx_h3_shard *sh, const uint8_t *data, size_t len,
     params.original_dcid_present = 1;
     params.stateless_reset_token_present = 1;
     if (ngtcp2_crypto_generate_stateless_reset_token(params.stateless_reset_token, sh->ctx->secret, sizeof(sh->ctx->secret), &scid) != 0 ||
-        ngtcp2_conn_server_new(&c->q, &hd->scid, &scid, path, hd->version, &server_callbacks, &settings, &params, NULL, c) != 0) {
+        ngtcp2_conn_server_new(&c->q, &hd->scid, &scid, path, hd->version, &server_callbacks, &settings, &params, &sh->ctx->qmem, c) != 0) {
         conn_free(c);
         return NULL;
     }
@@ -1042,7 +1185,7 @@ static void close_conn(sx_h3_conn *c, int liberr, uint64_t ts)
     ngtcp2_ssize n = ngtcp2_conn_write_connection_close(c->q, &ps.path, &pi, buf, sizeof(buf), &c->ccerr, ts);
     start_close(c, ts);
     if (n > 0) {
-        c->close_pkt = malloc((size_t) n);
+        c->close_pkt = h3_malloc(&c->shard->ctx->mem, (size_t) n);
         if (c->close_pkt != NULL) {
             memcpy(c->close_pkt, buf, (size_t) n);
             c->close_len = (size_t) n;
@@ -1114,6 +1257,7 @@ int sx_h3_shard_next(sx_h3_shard *sh, sx_h3_req *out)
         sh->ready_tail = NULL;
     }
     s->ready = 0;
+    s->held = 1;
     const uint8_t *h = s->head.p;
     out->stream = s;
     out->method = (sx_str) { h + s->pseudo[0][0], s->pseudo[0][1] };
@@ -1126,7 +1270,7 @@ int sx_h3_shard_next(sx_h3_shard *sh, sx_h3_req *out)
     uint32_t *off = (uint32_t *) s->field.p;
     sx_str *f = NULL;
     if (nf > 0) {
-        f = malloc(nf * 2 * sizeof(sx_str));
+        f = h3_malloc(&s->ctx->mem, nf * 2 * sizeof(sx_str));
         if (f == NULL) {
             nf = 0;
         }
@@ -1135,7 +1279,7 @@ int sx_h3_shard_next(sx_h3_shard *sh, sx_h3_req *out)
         f[2 * i] = (sx_str) { h + off[4 * i], off[4 * i + 1] };
         f[2 * i + 1] = (sx_str) { h + off[4 * i + 2], off[4 * i + 3] };
     }
-    free(s->field.p);
+    h3_free(&s->ctx->mem, s->field.p);
     s->field.p = (uint8_t *) f;
     s->field.len = nf * 2 * sizeof(sx_str);
     s->field.cap = s->field.len;
@@ -1157,7 +1301,7 @@ static nghttp3_ssize read_body(nghttp3_conn *h3, int64_t stream_id, nghttp3_vec 
         return 0;
     }
     s->resp_sent = 1;
-    vec[0].base = s->resp;
+    vec[0].base = (uint8_t *) s->resp;
     vec[0].len = s->resp_len;
     return 1;
 }
@@ -1165,20 +1309,36 @@ static nghttp3_ssize read_body(nghttp3_conn *h3, int64_t stream_id, nghttp3_vec 
 static const nghttp3_data_reader body_reader = { .read_data = read_body };
 
 /* Answers the request of `s` with `status`, the fields `fields` (name,
- * value pairs, names in lower case) and, where `with_body` is set, a copy
- * of the `body_len` bytes at `body`. Gives 0, or -1 where the stream
- * cannot take the response. */
-int sx_h3_respond(sx_h3_stream *s, int32_t status, const sx_str *fields, int64_t nfields, const uint8_t *body, int64_t body_len, int32_t with_body)
+ * value pairs, names in lower case) and, where `with_body` is set, the
+ * `body_len` bytes at `body`: a copy where `copy` is set, else the bytes
+ * that the sx side lends until the stream is freed. `token`, where it is
+ * not null, is the hold of those bytes, which `release` of the allocator
+ * ends when the stream is freed. The sx side holds `s` no more. Gives 1,
+ * or 0 where the stream closed while the sx side held it, or cannot take
+ * the response. */
+int sx_h3_respond(sx_h3_stream *s, int32_t status, const sx_str *fields, int64_t nfields, const uint8_t *body, int64_t body_len, int32_t with_body, int32_t copy, void *token)
 {
+    const sx_h3_mem *m = &s->ctx->mem;
+    s->held = 0;
     sx_h3_conn *c = s->conn;
+    if (c == NULL) {
+        if (token != NULL) {
+            m->release(m->ud, token);
+        }
+        stream_del(s);
+        return 0;
+    }
     char st[4] = { (char) ('0' + status / 100 % 10), (char) ('0' + status / 10 % 10), (char) ('0' + status % 10), 0 };
     nghttp3_nv stack[32];
     nghttp3_nv *nv = stack;
     size_t n = (size_t) nfields + 1;
     if (n > 32) {
-        nv = malloc(n * sizeof(*nv));
+        nv = h3_malloc(m, n * sizeof(*nv));
         if (nv == NULL) {
-            return -1;
+            if (token != NULL) {
+                m->release(m->ud, token);
+            }
+            return 0;
         }
     }
     nv[0] = (nghttp3_nv) { (const uint8_t *) ":status", (const uint8_t *) st, 7, 3, NGHTTP3_NV_FLAG_NONE };
@@ -1187,26 +1347,36 @@ int sx_h3_respond(sx_h3_stream *s, int32_t status, const sx_str *fields, int64_t
     }
     const nghttp3_data_reader *dr = NULL;
     if (with_body && body_len > 0) {
-        s->resp = malloc((size_t) body_len);
-        if (s->resp == NULL) {
-            if (nv != stack) {
-                free(nv);
+        if (copy) {
+            uint8_t *p = h3_malloc(m, (size_t) body_len);
+            if (p == NULL) {
+                if (nv != stack) {
+                    h3_free(m, nv);
+                }
+                if (token != NULL) {
+                    m->release(m->ud, token);
+                }
+                return 0;
             }
-            return -1;
+            memcpy(p, body, (size_t) body_len);
+            s->resp = p;
+            s->resp_owned = 1;
+        } else {
+            s->resp = body;
         }
-        memcpy(s->resp, body, (size_t) body_len);
         s->resp_len = (size_t) body_len;
         dr = &body_reader;
     }
+    s->token = token;
     int rv = nghttp3_conn_submit_response(c->h3, s->id, nv, n, dr);
     if (nv != stack) {
-        free(nv);
+        h3_free(m, nv);
     }
     if (rv != 0) {
-        return -1;
+        return 0;
     }
     mark_dirty(c);
-    return 0;
+    return 1;
 }
 
 static ngtcp2_ssize write_pkt(ngtcp2_conn *q, ngtcp2_path *path, ngtcp2_pkt_info *pi, uint8_t *dest, size_t destlen, ngtcp2_tstamp ts, void *user_data)
@@ -1379,7 +1549,7 @@ int sx_h3_client_connect(sx_h3_shard *sh, const struct sockaddr *remote, uint32_
         .local = { .addr = (ngtcp2_sockaddr *) &sh->local, .addrlen = sh->local_len },
         .remote = { .addr = (ngtcp2_sockaddr *) remote, .addrlen = remote_len },
     };
-    if (ngtcp2_conn_client_new(&c->q, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &client_callbacks, &settings, &params, NULL, c) != 0) {
+    if (ngtcp2_conn_client_new(&c->q, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &client_callbacks, &settings, &params, &sh->ctx->qmem, c) != 0) {
         conn_free(c);
         return -1;
     }
@@ -1411,7 +1581,7 @@ int sx_h3_client_request(sx_h3_shard *sh, const uint8_t *method, int64_t method_
     if (c == NULL || c->h3 == NULL || c->closing) {
         return 0;
     }
-    if (c->req_stream >= 0) {
+    if (c->requested) {
         return 1;
     }
     int64_t sid;
@@ -1427,7 +1597,7 @@ int sx_h3_client_request(sx_h3_shard *sh, const uint8_t *method, int64_t method_
     if (h3_begin_headers(c->h3, sid, c, NULL) != 0 || nghttp3_conn_submit_request(c->h3, sid, nv, 4, NULL, c->streams) != 0) {
         return 0;
     }
-    c->req_stream = sid;
+    c->requested = 1;
     mark_dirty(c);
     return 1;
 }

@@ -31,10 +31,15 @@ Reply :: struct {
     body: string = "";
 }
 
+// A client lends no response body.
+noHold :: (ud: *void, token: *void) @abi(.c) {}
+
 // Sends one request over HTTP/3 to 127.0.0.1:`port` from a UDP socket of its
 // own, and gives the reply; null where none came in 5 seconds.
 h3Request :: (port: i64, method: string, path: string) -> ?Reply {
-    ctx := ngtcp2.sx_h3_ctx_client() ?? { return null; };
+    a := context.allocator;
+    qm := ngtcp2.memOf(*a, noHold);
+    ctx := ngtcp2.sx_h3_ctx_client(*qm) ?? { return null; };
     defer ngtcp2.sx_h3_ctx_free(ctx);
     local, lok := socket.parseAddr("127.0.0.1", 0);
     if !lok { return null; }
@@ -43,7 +48,7 @@ h3Request :: (port: i64, method: string, path: string) -> ?Reply {
     defer c.close(fd);
     if socket.bindTo(fd, *local) != 0 or !socket.setNonblocking(fd) { return null; }
     la := sysio.localOf(fd);
-    sh := ngtcp2.sx_h3_shard_new(ctx, *la.buf[0], la.len, 0) ?? { return null; };
+    sh := ngtcp2.sx_h3_shard_new(ctx, *la.buf[0], la.len, null) ?? { return null; };
     defer ngtcp2.sx_h3_shard_free(sh);
     remote, rok := socket.parseAddr("127.0.0.1", port);
     if !rok { return null; }
@@ -89,6 +94,21 @@ h3Request :: (port: i64, method: string, path: string) -> ?Reply {
 }
 
 BIG :: 300000;
+SLOW_MS :: 1500;
+
+// The `done` calls of the holds of /fault and of /held.
+faultHolds : i64 = 0;
+heldHolds : i64 = 0;
+
+countDone :: (state: *void) {
+    n : *i64 = state;
+    n.* += 1;
+}
+
+// A producer that gives a fault at once.
+failing :: (ctx: usize, offset: i64, dst: [*]u8, cap: i64) -> i64 {
+    return -1;
+}
 
 // Gives "part 0;part 1;part 2;", one part on each call.
 countdown :: (ctx: usize, offset: i64, dst: [*]u8, cap: i64) -> i64 {
@@ -118,6 +138,25 @@ route :: (req: *http.Request, resp: *http.Response) {
     }
     if req.path == "/agent" {
         resp.body = http.findHeader(req, "user-agent");
+        return;
+    }
+    if req.path == "/slow" {
+        context.io.sleep(io.ms(SLOW_MS)) catch {};
+        resp.body = "slow";
+        return;
+    }
+    if req.path == "/fast" {
+        resp.body = "fast";
+        return;
+    }
+    if req.path == "/fault" {
+        resp.hold = .{ done = countDone, state = *faultHolds };
+        resp.stream(failing, 0);
+        return;
+    }
+    if req.path == "/held" {
+        resp.body = "lent body";
+        resp.hold = .{ done = countDone, state = *heldHolds };
         return;
     }
     resp.status = 404;
@@ -166,6 +205,90 @@ route :: (req: *http.Request, resp: *http.Response) {
         ok := true;
         for i in 0..BIG { if big.body[i] != ('a' + (i % 26) as u8) { ok = false; break; } }
         try test.expect(ok, "GET /big bytes");
+    }
+}
+
+// The time of a GET of /fast over HTTP/3 that starts while the handler of a
+// GET of /slow sleeps, in ms, on `ev`.
+fastDuringSlow :: (ev: *io.Evented) -> i64 {
+    took : i64 = 0;
+    push .{ io = ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := http.Server.init(cfg, route) catch { @panic("no server"); };
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+        port := srv.cfg.port;
+        slowOk := false;
+        ok := *slowOk;
+        g : io.Group = .{};
+        g.async(||_{ port, ok } {
+            if r := h3Request(port, "GET", "/slow") {
+                ok.* = r.status == 200 and r.body == "slow";
+                mem.free(context.allocator, r.body);
+            }
+        });
+        context.io.sleep(io.ms(300)) catch {};
+        t0 := time.monoNs();
+        fast := h3Request(port, "GET", "/fast") ?? { @panic("no reply to GET /fast"); };
+        took = (time.monoNs() - t0) / 1000000;
+        mem.free(context.allocator, fast.body);
+        g.await() catch {};
+        if !slowOk { @panic("no reply to GET /slow"); }
+    }
+    took
+}
+
+@test("HTTP/3 answers a request while the handler of another one parks, on a worker loop and off it") {
+    pinned : io.Evented = .{ threadLimit = 0 };
+    pinned.setup() catch { @panic("no setup of io.Evented"); };
+    onLoop := fastDuringSlow(*pinned);
+    pinned.deinit();
+    try test.expect(onLoop < SLOW_MS / 2, "a fast answer on a worker loop while a handler sleeps");
+
+    stealing : io.Evented = .{ threadLimit = 0, mode = .stealing };
+    stealing.setup() catch { @panic("no setup of io.Evented"); };
+    offLoop := fastDuringSlow(*stealing);
+    stealing.deinit();
+    try test.expect(offLoop < SLOW_MS / 2, "a fast answer off a worker loop while a handler sleeps");
+}
+
+@test("HTTP/3 ends the hold of a response once, on a producer fault and when the stream ends") {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        acc := h3.Acceptor.fromFiles(CERT, KEY, 200) catch { @panic("no h3 acceptor"); };
+        defer acc.deinit();
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1" };
+        cfg.h3 = acc;
+        srv := try http.Server.init(cfg, route);
+        defer srv.close();
+        task : Served = .{ srv = *srv };
+        task.start();
+        defer task.stop();
+
+        fault := h3Request(srv.cfg.port, "GET", "/fault") ?? { @panic("no reply to GET /fault"); };
+        defer mem.free(context.allocator, fault.body);
+        try test.expectEqual(fault.status, 500);
+        try test.expectEqual(faultHolds, 1);
+
+        held := h3Request(srv.cfg.port, "GET", "/held") ?? { @panic("no reply to GET /held"); };
+        defer mem.free(context.allocator, held.body);
+        try test.expectEqual(held.status, 200);
+        try test.expect(held.body == "lent body", "GET /held body");
+        // The connection ends 200 ms after its last packet, and its stream
+        // with it.
+        tries : i64 = 0;
+        while heldHolds == 0 and tries < 300 {
+            context.io.sleep(io.ms(10)) catch {};
+            tries += 1;
+        }
+        try test.expectEqual(heldHolds, 1);
     }
 }
 

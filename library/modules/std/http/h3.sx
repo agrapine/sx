@@ -2,8 +2,11 @@
 // HTTP/3 over QUIC, with ngtcp2 and nghttp3 on AWS-LC, on UDP sockets with
 // SO_REUSEPORT, one for each shard of an http.Server. On Linux a socket takes
 // its datagrams in batches with recvmmsg and UDP_GRO, and sends the packets of
-// each connection in batches with sendmmsg and UDP_SEGMENT. Importing it
-// compiles the QUIC engine; the HTTP facade itself does not.
+// each connection in batches with sendmmsg and UDP_SEGMENT. On a worker of a
+// `.pinned` core the loop of the worker watches the socket, and a handler
+// runs inline on its reactor fiber; one that parks goes on as a fiber of the
+// worker while the shard serves on. Elsewhere each handler runs as a task.
+// Importing it compiles the QUIC engine; the HTTP facade itself does not.
 @import "modules/std/core.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
@@ -16,7 +19,10 @@
 @import "modules/std/sysio.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/list.sx";
+@import "modules/std/event.sx";
 @import "vendors/ngtcp2/ngtcp2.sx";
+private evm :: @import "modules/std/evented.sx";
+private hw :: @import "modules/std/http/h2_wake.sx";
 
 Err :: error {
     Read;    // a file of fromFiles does not read
@@ -31,8 +37,18 @@ private RX_CAP :: 65536;
 // segments and 65535 bytes in one UDP_SEGMENT send.
 private TX_BATCH :: 16;
 private TX_CAP :: 65000;
-// The first chunk of the arena of the handlers of a shard.
+// The first chunk of the arena of a handler.
 private ARENA_FIRST :: 16384;
+
+// Ends the hold that `submit` boxed for a stream: `ud` is the *Allocator of
+// the Acceptor.
+private memRelease :: (ud: *void, token: *void) @abi(.c) {
+    a : *Allocator = ud;
+    box : *http.ResponseHold = token;
+    hold := box.*;
+    a.deallocBytes(box);
+    http.releaseHold(hold);
+}
 
 // The QUIC server context: the certificate chain, the key and a dedicated
 // TLS 1.3 context that offers only h3. It MUST outlive each Server that
@@ -40,6 +56,8 @@ private ARENA_FIRST :: 16384;
 Acceptor :: struct {
     ctx: *void = ---;
     a: Allocator = ---;
+    // The allocator of the QUIC engine and of its glue: `a`.
+    mem: ngtcp2.Mem = ---;
     // The connections of each shard. Null gives no limit.
     maxConns: ?i64 = null;
 
@@ -47,11 +65,21 @@ Acceptor :: struct {
     // `keyPem`, from `context.allocator`. A connection with no packet for
     // `idleTimeoutMs` closes. Null gives no idle timeout.
     fromPem :: (certPem: []u8, keyPem: []u8, idleTimeoutMs: ?i64 = 30000) -> (*Acceptor, !Err) {
-        idle := idleTimeoutMs ?? 0;
-        ctx := ngtcp2.sx_h3_ctx_server(certPem.ptr, certPem.len as usize, keyPem.ptr, keyPem.len as usize, idle) ?? { raise .Cert; };
         a := context.allocator;
         s := mem.create(a, Acceptor);
-        s.* = .{ ctx = ctx, a = a };
+        s.a = a;
+        s.maxConns = null;
+        s.mem = ngtcp2.memOf(*s.a, memRelease);
+        idle : i64 = 0;
+        idleAt : ?*i64 = null;
+        if v := idleTimeoutMs {
+            idle = v;
+            idleAt = *idle;
+        }
+        s.ctx = ngtcp2.sx_h3_ctx_server(*s.mem, certPem.ptr, certPem.len as usize, keyPem.ptr, keyPem.len as usize, idleAt) ?? {
+            mem.free(a, s);
+            raise .Cert;
+        };
         return s;
     }
 
@@ -70,15 +98,82 @@ Acceptor :: struct {
     }
 }
 
-// The UDP socket of one shard, its QUIC connections and its buffers.
+// A request of a shard, the arena of its handler and the response that the
+// handler gave, until the shard submits it.
+private Job :: struct {
+    sh: *Shard;
+    arena: mem.LocalArena;
+    q: ngtcp2.Req = ---;
+    status: i32 = 200;
+    // (name, value) pairs, in the arena.
+    fields: []string = .[];
+    body: string = "";
+    withBody: bool = false;
+    // The body is in the arena or in the Response: the stream takes a copy.
+    copy: bool = false;
+    hold: ?http.ResponseHold = null;
+    // The fiber of a handler that parked on the reactor fiber.
+    fiber: ?*evm.evented.Fiber = null;
+    // The next job of `Shard.done` or of `Shard.spare`.
+    next: ?*Job = null;
+}
+
+// The worker of a `.pinned` core whose loop watches the socket of a shard.
+private Loop :: struct {
+    core: *evm.evented.Core;
+    worker: i64;
+}
+
+private ShardOp :: struct {
+    op: event.RingOp = .{};
+    sh: *Shard = null;
+}
+
+// The UDP socket of one shard, its QUIC connections and its buffers. Only
+// the fibers of the shard touch the QUIC state: the serve fiber and, on a
+// loop, the reactor fiber of the worker. `hold` is the first field:
+// `endShardWatch` finds the shard from it.
 private Shard :: struct {
-    fd: i32 = -1;
-    q: *void = null;
-    rx: [*]u8 = null;
-    tx: [*]u8 = null;
+    hold: evm.evented.WatchHold = .{};
+    r: *Runner;
+    fd: i32;
+    q: *void;
+    rx: [*]u8;
+    tx: [*]u8;
+    // Ends the wait of the serve fiber off a loop.
+    waker: hw.H2Wake;
     // Set where the kernel refused a UDP_SEGMENT send: each packet then goes
     // in a datagram of its own.
     gsoRefused: bool = false;
+    // The batches of `tx` that the socket did not take yet: `txAt` up to
+    // `txN`, with `txOff` bytes of batch `txAt` sent.
+    outs: [TX_BATCH]ngtcp2.Out = ---;
+    lens: [TX_BATCH]i64 = ---;
+    txAt: i64 = 0;
+    txN: i64 = 0;
+    txOff: i64 = 0;
+    loop: ?Loop = null;
+    rop: ShardOp = .{};
+    wop: ShardOp = .{};
+    rdLive: bool = false;
+    wrLive: bool = false;
+    ending: bool = false;
+    // A wake of the serve fiber moves it. `sleeping` while it waits, until
+    // `waitUntil`.
+    word: u32 = 0;
+    sleeping: bool = false;
+    waitUntil: ?i64 = null;
+    // The job whose arena the next inline handler takes, and the jobs to
+    // reuse.
+    hot: ?*Job = null;
+    spare: ?*Job = null;
+    // The jobs whose handler returned off the fibers of the shard.
+    done: atomic.Atomic(?*Job) = .{ value = null };
+    // The jobs whose handler runs off the fibers of the shard, and those
+    // of them that parked on the reactor fiber.
+    live: i64 = 0;
+    parked: List(*Job);
+    tasks: io.Group = .{};
 }
 
 // The shards of one Server.
@@ -86,8 +181,7 @@ Runner :: struct {
     acc: *Acceptor;
     a: Allocator;
     handler: http.Handler;
-    shards: [*]*Shard = null;
-    n: i64 = 0;
+    shards: List(*Shard);
     stopping: atomic.Atomic(bool) = .{ value = false };
 }
 
@@ -95,19 +189,14 @@ impl http.H3Acceptor for Acceptor {
     bind :: (self: *Acceptor, bindAddr: string, port: i64, shards: i64, handler: http.Handler) -> ?http.H3Runner {
         if shards < 1 { return null; }
         a := self.a;
-        arr : [*]*Shard = mem.alloc(a, *Shard, shards).ptr;
-        if arr == null { return null; }
         r := mem.create(a, Runner);
-        r.* = .{ acc = self, a = a, handler = handler, shards = arr };
-        while r.n < shards {
-            sh := mem.create(a, Shard);
-            sh.* = .{};
-            arr[r.n] = sh;
-            r.n += 1;
-            if !openShard(sh, self, bindAddr, port) {
+        r.* = .{ acc = self, a = a, handler = handler, shards = .{ allocator = a } };
+        while r.shards.len < shards {
+            sh := openShard(r, bindAddr, port) ?? {
                 closeRunner(r);
                 return null;
-            }
+            };
+            r.shards.append(sh);
         }
         return r;
     }
@@ -115,12 +204,13 @@ impl http.H3Acceptor for Acceptor {
 
 impl http.H3Runner for Runner {
     serve :: (self: *Runner, index: i64) {
-        if index < 0 or index >= self.n { return; }
-        serveShard(self, self.shards[index]);
+        if index < 0 or index >= self.shards.len { return; }
+        serveShard(self, self.shards.items[index]);
     }
 
     stop :: (self: *Runner) {
         self.stopping.store(true, .seqCst);
+        for sh in self.shards.items { wakeShard(sh); }
     }
 
     close :: (self: *Runner) {
@@ -129,36 +219,48 @@ impl http.H3Runner for Runner {
 }
 
 private closeRunner :: (r: *Runner) {
-    k : i64 = 0;
-    while k < r.n {
-        sh := r.shards[k];
-        if sh.q != null { ngtcp2.sx_h3_shard_free(sh.q); }
-        if sh.fd >= 0 { c.close(sh.fd); }
-        if sh.rx != null { r.a.deallocBytes(sh.rx); }
-        if sh.tx != null { r.a.deallocBytes(sh.tx); }
+    for sh in r.shards.items {
+        ngtcp2.sx_h3_shard_free(sh.q);
+        c.close(sh.fd);
+        sh.waker.close();
+        r.a.deallocBytes(sh.rx);
+        r.a.deallocBytes(sh.tx);
+        if j := sh.hot { freeJob(r, j); }
+        while j := sh.spare {
+            sh.spare = j.next;
+            freeJob(r, j);
+        }
+        sh.parked.deinit();
         mem.free(r.a, sh);
-        k += 1;
     }
-    r.a.deallocBytes(r.shards);
+    r.shards.deinit();
     mem.free(r.a, r);
+}
+
+private freeJob :: (r: *Runner, j: *Job) {
+    j.arena.deinit();
+    mem.free(r.a, j);
 }
 
 private setInt :: (fd: i32, level: i32, name: i32, v: i32) -> bool {
     return socket.setsockopt(fd, level, name, *v, 4) == 0;
 }
 
-// Binds the UDP socket of `sh` and makes its QUIC shard. False where a step
-// fails; `closeRunner` frees what it made.
-private openShard :: (sh: *Shard, acc: *Acceptor, bindAddr: string, port: i64) -> bool {
+// A shard of `r` on a UDP socket bound to `port`, with its QUIC state and
+// its buffers; null where a step fails.
+private openShard :: (r: *Runner, bindAddr: string, port: i64) -> ?*Shard {
+    acc := r.acc;
+    a := r.a;
     text := if bindAddr.len > 0 then bindAddr else "0.0.0.0";
     addr, ok := socket.parseAddr(text, port);
-    if !ok { return false; }
+    if !ok { return null; }
     fd := socket.socket(sysio.familyOf(*addr), socket.SOCK_DGRAM, 0);
-    if fd < 0 { return false; }
-    sh.fd = fd;
+    if fd < 0 { return null; }
     socket.setCloexec(fd);
-    if !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, 1) { return false; }
-    if socket.bindTo(fd, *addr) != 0 or !socket.setNonblocking(fd) { return false; }
+    if !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) or !setInt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, 1) or socket.bindTo(fd, *addr) != 0 or !socket.setNonblocking(fd) {
+        c.close(fd);
+        return null;
+    }
     _ = setInt(fd, socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20);
     _ = setInt(fd, socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20);
     inline if @host.os == .linux {
@@ -166,29 +268,182 @@ private openShard :: (sh: *Shard, acc: *Acceptor, bindAddr: string, port: i64) -
         _ = setInt(fd, sysio.SOL_UDP, sysio.UDP_GRO, 1);
     }
     local := sysio.localOf(fd);
-    sh.q = ngtcp2.sx_h3_shard_new(acc.ctx, *local.buf[0], local.len, acc.maxConns ?? 0) ?? { return false; };
-    sh.rx = mem.alloc(acc.a, u8, RX_BATCH * RX_CAP).ptr;
-    sh.tx = mem.alloc(acc.a, u8, TX_BATCH * TX_CAP).ptr;
-    return sh.rx != null and sh.tx != null;
+    limit : i64 = 0;
+    limitAt : ?*i64 = null;
+    if v := acc.maxConns {
+        limit = v;
+        limitAt = *limit;
+    }
+    waker : hw.H2Wake = .{};
+    q := ngtcp2.sx_h3_shard_new(acc.ctx, *local.buf[0], local.len, limitAt) ?? {
+        c.close(fd);
+        return null;
+    };
+    rx : [*]u8 = mem.alloc(a, u8, RX_BATCH * RX_CAP).ptr;
+    tx : [*]u8 = mem.alloc(a, u8, TX_BATCH * TX_CAP).ptr;
+    sh := mem.create(a, Shard);
+    if rx == null or tx == null or sh == null or !waker.open() {
+        ngtcp2.sx_h3_shard_free(q);
+        c.close(fd);
+        if rx != null { a.deallocBytes(rx); }
+        if tx != null { a.deallocBytes(tx); }
+        if sh != null { mem.free(a, sh); }
+        return null;
+    }
+    sh.* = .{ r = r, fd = fd, q = q, rx = rx, tx = tx, waker = waker, parked = .{ allocator = a } };
+    return sh;
 }
 
-// Serves `sh` until a stop or a cancel: takes the datagrams that wait, runs
-// the handler of each complete request, runs the due timers, sends, then
-// waits for a datagram or the next timer.
+// Ends the wait of the serve fiber of `sh`. Any thread can call it.
+private wakeShard :: (sh: *Shard) {
+    io.wakeWord(*sh.word);
+    if sh.loop == null { sh.waker.wake(); }
+}
+
+// Serves `sh` until a stop or a cancel: on the loop of the calling worker
+// of a `.pinned` core, else with each handler as a task.
 private serveShard :: (r: *Runner, sh: *Shard) {
-    arena := mem.LocalArena.init(ARENA_FIRST, r.a);
-    defer arena.deinit();
-    while !r.stopping.load(.acquire) {
-        receive(sh);
-        dispatch(r, sh, *arena);
-        ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
-        send(sh);
-        at : u64 = 0;
-        deadline : ?i64 = null;
-        if ngtcp2.sx_h3_shard_expiry(sh.q, *at) != 0 and at < (i64.max as u64) { deadline = at as i64; }
-        _, e := socket.awaitReady(sh.fd, .read, deadline);
-        if e { return; }
+    if core := evm.evented.activeCore() {
+        if serveOnLoop(r, sh, core) { return; }
     }
+    serveAlone(r, sh);
+}
+
+// The loop of the worker watches the socket, and its reactor fiber takes
+// the datagrams and runs the handlers. The serve fiber runs the timers, the
+// handlers left after one that parked, and the responses of those handlers.
+// False where the loop refuses the socket.
+private serveOnLoop :: (r: *Runner, sh: *Shard, core: *evm.evented.Core) -> bool {
+    sh.rop.sh = sh;
+    sh.rop.op.handler = onShardRead;
+    sh.wop.sh = sh;
+    sh.wop.op.handler = onShardWrite;
+    sh.loop = Loop{ core = core, worker = evm.evented.currentWorkerIndex()?! };
+    if !evm.evented.watchReady(core, sh.fd, *sh.rop.op) {
+        sh.loop = null;
+        return false;
+    }
+    sh.rdLive = true;
+    evm.evented.holdWatch(core, *sh.hold, endShardWatch);
+    while !r.stopping.load(.acquire) {
+        seen := @atomicLoad(u32, *sh.word, .acquire);
+        ownerTurn(sh);
+        sh.waitUntil = expiryOf(sh);
+        sh.sleeping = true;
+        canceled := false;
+        context.io.futexWait(*sh.word, seen, io.untilNs(sh.waitUntil)) catch { canceled = true; };
+        sh.sleeping = false;
+        if canceled { break; }
+    }
+    evm.evented.endHeldWatch(*sh.hold);
+    endJobs(sh);
+    return true;
+}
+
+// Off a loop the serve fiber takes the datagrams, starts a task for each
+// complete request, and waits on the socket, on its word and on the next
+// timer.
+private serveAlone :: (r: *Runner, sh: *Shard) {
+    while !r.stopping.load(.acquire) {
+        seen := @atomicLoad(u32, *sh.word, .acquire);
+        receive(sh);
+        ownerTurn(sh);
+        if r.stopping.load(.acquire) { break; }
+        waited := true;
+        _ = sh.waker.wait(sh.fd, true, sh.txAt < sh.txN, *sh.word, seen, expiryOf(sh)) catch { waited = false; .timedOut };
+        if !waited { break; }
+    }
+    endJobs(sh);
+}
+
+// Ends the handlers of `sh` that run off its fibers, and submits their
+// responses.
+private endJobs :: (sh: *Shard) {
+    sh.tasks.cancel();
+    takeDone(sh);
+    if lp := sh.loop {
+        for j in sh.parked.items {
+            if f := j.fiber { lp.core.requestCancel(f); }
+        }
+    }
+    while sh.live > 0 {
+        seen := @atomicLoad(u32, *sh.word, .acquire);
+        takeDone(sh);
+        if sh.live == 0 { break; }
+        context.io.futexWaitUncancelable(*sh.word, seen);
+    }
+}
+
+// The earliest timer of the connections of `sh` on the clock of
+// `time.monoNs`; null where it holds none.
+private expiryOf :: (sh: *Shard) -> ?i64 {
+    at : u64 = 0;
+    if ngtcp2.sx_h3_shard_expiry(sh.q, *at) == 0 or at >= (i64.max as u64) { return null; }
+    return at as i64;
+}
+
+// The serve fiber of a loop sleeps past the next timer of `sh`: it wakes.
+private wakeIfLate :: (sh: *Shard) {
+    if !sh.sleeping { return; }
+    at := expiryOf(sh) ?? { return; };
+    if until := sh.waitUntil {
+        if until <= at { return; }
+    }
+    sh.sleeping = false;
+    io.wakeWord(*sh.word);
+}
+
+// The turn of the serve fiber: the responses of the handlers that ran off
+// the fibers of the shard, a task for each request that waits, the timers
+// and the packets.
+private ownerTurn :: (sh: *Shard) {
+    takeDone(sh);
+    dispatchTasks(sh);
+    ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
+    send(sh);
+}
+
+// The turn of the reactor fiber of a loop where the socket has datagrams.
+private reactorTurn :: (sh: *Shard) {
+    receive(sh);
+    takeDone(sh);
+    if !dispatchInline(sh) { return; }
+    ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
+    send(sh);
+    wakeIfLate(sh);
+}
+
+private onShardRead :: (op: *event.RingOp, res: i32, flags: u32) {
+    sh := (op as *void as *ShardOp).sh;
+    if flags & event.READY_MORE == 0 { sh.rdLive = false; }
+    if sh.ending {
+        if !sh.rdLive and !sh.wrLive { evm.evented.heldWatchEnded(*sh.hold); }
+        return;
+    }
+    if !sh.rdLive { sh.rdLive = evm.evented.watchReady(sh.loop?!.core, sh.fd, op); }
+    reactorTurn(sh);
+}
+
+private onShardWrite :: (op: *event.RingOp, res: i32, flags: u32) {
+    sh := (op as *void as *ShardOp).sh;
+    sh.wrLive = false;
+    if sh.ending {
+        if !sh.rdLive and !sh.wrLive { evm.evented.heldWatchEnded(*sh.hold); }
+        return;
+    }
+    send(sh);
+    wakeIfLate(sh);
+}
+
+// The thread of the worker of the watch: ends its ops. The last event, or
+// this call where none follows, ends the hold.
+private endShardWatch :: (h: *evm.evented.WatchHold) {
+    sh := h as *void as *Shard;
+    core := sh.loop?!.core;
+    sh.ending = true;
+    if sh.rdLive { sh.rdLive = evm.evented.unwatchReady(core, sh.fd, *sh.rop.op); }
+    if sh.wrLive { sh.wrLive = evm.evented.unwatchWriteOnce(core, sh.fd, *sh.wop.op); }
+    if !sh.rdLive and !sh.wrLive { evm.evented.heldWatchEnded(h); }
 }
 
 // Gives each datagram that waits in the socket to the QUIC shard.
@@ -248,92 +503,271 @@ inline if @host.os == .linux {
     }
 }
 
-// Sends the packets that the QUIC shard has for its connections.
+// Sends the packets that wait in `tx`, then those that the QUIC shard has
+// for its connections, until the socket is full.
 private send :: (sh: *Shard) {
-    outs : [TX_BATCH]ngtcp2.Out = ---;
-    lens : [TX_BATCH]i64 = ---;
+    if !flushPending(sh) { return; }
     while true {
         ts := time.monoNs() as u64;
         k : i64 = 0;
         while k < TX_BATCH {
-            n := ngtcp2.sx_h3_shard_flush(sh.q, *sh.tx[k * TX_CAP], TX_CAP, *outs[k], ts);
+            n := ngtcp2.sx_h3_shard_flush(sh.q, *sh.tx[k * TX_CAP], TX_CAP, *sh.outs[k], ts);
             if n <= 0 { break; }
-            lens[k] = n;
+            sh.lens[k] = n;
             k += 1;
         }
         if k == 0 { return; }
-        sendBatches(sh, outs[0 .. k], lens[0 .. k]);
+        sh.txAt = 0;
+        sh.txN = k;
+        sh.txOff = 0;
+        if !flushPending(sh) { return; }
         if k < TX_BATCH { return; }
     }
 }
 
-// Sends the segments of batch `k` one datagram each.
-private sendSplit :: (sh: *Shard, out: *ngtcp2.Out, k: i64, len: i64) {
-    seg := if out.gso > 0 then out.gso else len;
-    off : i64 = 0;
-    while off < len {
-        m := if len - off < seg then len - off else seg;
-        _ = sysio.sendto(sh.fd, *sh.tx[k * TX_CAP + off], m, 0, *out.addr[0], out.addrLen);
-        off += m;
+// The socket is full: the packets of `tx` wait until it can take bytes.
+// Gives false.
+private blocked :: (sh: *Shard) -> bool {
+    if lp := sh.loop {
+        if !sh.wrLive { sh.wrLive = evm.evented.watchWriteOnce(lp.core, sh.fd, *sh.wop.op); }
     }
+    return false;
 }
 
-// Sends the batches of `outs`. A datagram that the socket does not take is
-// lost, and QUIC sends its frames again.
-private sendBatches :: (sh: *Shard, outs: []ngtcp2.Out, lens: []i64) {
-    inline if @host.os == .linux {
-        msgs : [TX_BATCH]sysio.MMsgHdr = ---;
-        iov : [TX_BATCH]sysio.IoVec = ---;
-        ctl : [TX_BATCH][3]u64 = ---;
-        n := outs.len;
-        for i in 0..n {
-            iov[i] = .{ base = *sh.tx[i * TX_CAP], len = lens[i] };
-            msgs[i] = .{ hdr = .{ name = *outs[i].addr[0], nameLen = outs[i].addrLen, iov = *iov[i], iovLen = 1 } };
-            if !sh.gsoRefused and outs[i].gso > 0 and lens[i] > outs[i].gso {
-                p := @reinterpret([*]u8, *ctl[i][0]);
-                h := @reinterpret(*sysio.CmsgHdr, p);
-                h.* = .{ len = (sysio.CMSG_HDR + 2) as usize, level = sysio.SOL_UDP, kind = sysio.UDP_SEGMENT };
-                @reinterpret(*u16, *p[sysio.CMSG_HDR]).* = outs[i].gso as u16;
-                msgs[i].hdr.control = p;
-                msgs[i].hdr.controlLen = 24;
-            }
-        }
-        at : i64 = 0;
-        while at < n {
-            m := sysio.sendmmsg(sh.fd, *msgs[at], (n - at) as u32, 0);
-            if m > 0 {
-                at += m as i64;
+private full :: (err: i32) -> bool => err == posix.EAGAIN or err == posix.ENOBUFS;
+
+// Sends the batches of `tx` from `txAt`. False where the socket is full: the
+// rest waits. A datagram that the socket refuses for another cause is lost,
+// and QUIC sends its frames again.
+private flushPending :: (sh: *Shard) -> bool {
+    while sh.txAt < sh.txN {
+        inline if @host.os == .linux {
+            if !sh.gsoRefused and sh.txOff == 0 {
+                msgs : [TX_BATCH]sysio.MMsgHdr = ---;
+                iov : [TX_BATCH]sysio.IoVec = ---;
+                ctl : [TX_BATCH][3]u64 = ---;
+                n := sh.txN - sh.txAt;
+                for j in 0..n {
+                    i := sh.txAt + j;
+                    out : *ngtcp2.Out = *sh.outs[i];
+                    iov[j] = .{ base = *sh.tx[i * TX_CAP], len = sh.lens[i] };
+                    msgs[j] = .{ hdr = .{ name = *out.addr[0], nameLen = out.addrLen, iov = *iov[j], iovLen = 1 } };
+                    if out.gso > 0 and sh.lens[i] > out.gso {
+                        p := @reinterpret([*]u8, *ctl[j][0]);
+                        h := @reinterpret(*sysio.CmsgHdr, p);
+                        h.* = .{ len = (sysio.CMSG_HDR + 2) as usize, level = sysio.SOL_UDP, kind = sysio.UDP_SEGMENT };
+                        @reinterpret(*u16, *p[sysio.CMSG_HDR]).* = out.gso as u16;
+                        msgs[j].hdr.control = p;
+                        msgs[j].hdr.controlLen = 24;
+                    }
+                }
+                m := sysio.sendmmsg(sh.fd, *msgs[0], n as u32, 0);
+                if m > 0 {
+                    sh.txAt += m as i64;
+                    continue;
+                }
+                err := posix.errno();
+                if err == posix.EINTR { continue; }
+                if full(err) { return blocked(sh); }
+                if (err == posix.EIO or err == posix.EINVAL) and msgs[0].hdr.controlLen > 0 {
+                    // The device or the kernel takes no UDP_SEGMENT send.
+                    sh.gsoRefused = true;
+                    continue;
+                }
+                sh.txAt += 1;
                 continue;
             }
-            err := posix.errno();
-            if (err == posix.EIO or err == posix.EINVAL) and msgs[at].hdr.controlLen > 0 {
-                // The device or the kernel takes no UDP_SEGMENT send.
-                sh.gsoRefused = true;
-                while at < n {
-                    sendSplit(sh, *outs[at], at, lens[at]);
-                    at += 1;
-                }
-                return;
-            }
-            if err == posix.EINTR { continue; }
-            // Skip the batch the socket refused.
-            at += 1;
         }
-    } else {
-        for i in 0..outs.len { sendSplit(sh, *outs[i], i, lens[i]); }
+        if !sendSplit(sh) { return blocked(sh); }
+        sh.txAt += 1;
+    }
+    true
+}
+
+// Sends the segments of batch `txAt` from `txOff`, one datagram each. False
+// where the socket is full.
+private sendSplit :: (sh: *Shard) -> bool {
+    k := sh.txAt;
+    out : *ngtcp2.Out = *sh.outs[k];
+    len := sh.lens[k];
+    seg := if out.gso > 0 then out.gso else len;
+    while sh.txOff < len {
+        m := if len - sh.txOff < seg then len - sh.txOff else seg;
+        if sysio.sendto(sh.fd, *sh.tx[k * TX_CAP + sh.txOff], m, 0, *out.addr[0], out.addrLen) < 0 {
+            err := posix.errno();
+            if err == posix.EINTR { continue; }
+            if full(err) { return false; }
+        }
+        sh.txOff += m;
+    }
+    sh.txOff = 0;
+    true
+}
+
+// A job of `sh` with an empty arena; null where the memory is short.
+private takeJob :: (sh: *Shard) -> ?*Job {
+    if j := sh.spare {
+        sh.spare = j.next;
+        j.next = null;
+        return j;
+    }
+    a := sh.r.a;
+    j := mem.create(a, Job);
+    if j == null { return null; }
+    j.* = .{ sh = sh, arena = mem.LocalArena.init(ARENA_FIRST, a) };
+    return j;
+}
+
+// Empties the arena and the response of `j`.
+private resetJob :: (sh: *Shard, j: *Job) {
+    j.arena.reset();
+    j.* = .{ sh = sh, arena = j.arena };
+}
+
+private giveJob :: (sh: *Shard, j: *Job) {
+    resetJob(sh, j);
+    j.next = sh.spare;
+    sh.spare = j;
+}
+
+// The context of a handler that runs inline on the reactor fiber.
+private Inline :: struct {
+    sh: *Shard;
+    job: *Job;
+    detached: bool = false;
+}
+
+// The inline handler of `ctx` parks: it goes on as a fiber of the worker
+// with the arena of its job, and the serve fiber takes the turn of the
+// shard.
+private onShardDetach :: (ctx: *void) {
+    il : *Inline = ctx;
+    sh := il.sh;
+    il.detached = true;
+    sh.hot = null;
+    il.job.fiber = evm.evented.currentFiber(sh.loop?!.core);
+    sh.parked.append(il.job);
+    sh.live += 1;
+    io.wakeWord(*sh.word);
+}
+
+// Runs the handler of each complete request inline on the reactor fiber,
+// and submits its response. False where a handler parked: the calling
+// fiber is then off the reactor, and touches the shard no more.
+private dispatchInline :: (sh: *Shard) -> bool {
+    w := evm.evented.currentWorker();
+    while true {
+        job := sh.hot ?? takeJob(sh) ?? { return true; };
+        sh.hot = job;
+        if ngtcp2.sx_h3_shard_next(sh.q, *job.q) == 0 { return true; }
+        il : Inline = .{ sh = sh, job = job };
+        w.inlineDetachFn = onShardDetach;
+        w.inlineDetachCtx = *il;
+        w.activeReqArena = *job.arena;
+        push .{ allocator = *job.arena } {
+            handle(sh.r, job);
+        }
+        if il.detached {
+            finishJob(job);
+            return false;
+        }
+        w.inlineDetachFn = null;
+        w.inlineDetachCtx = null;
+        w.activeReqArena = null;
+        submit(sh, job);
+        resetJob(sh, job);
+    }
+    true
+}
+
+// Starts a task for each complete request.
+private dispatchTasks :: (sh: *Shard) {
+    while true {
+        job := takeJob(sh) ?? { return; };
+        if ngtcp2.sx_h3_shard_next(sh.q, *job.q) == 0 {
+            giveJob(sh, job);
+            return;
+        }
+        sh.live += 1;
+        refused := false;
+        push .{ allocator = sh.r.a } {
+            if lp := sh.loop {
+                sh.tasks.concurrentOnWorker(lp.core, lp.worker, ||_{ job } { runJob(job); }) catch { refused = true; };
+            } else {
+                sh.tasks.concurrent(||_{ job } { runJob(job); }) catch { refused = true; };
+            }
+        }
+        if refused {
+            sh.live -= 1;
+            job.status = 503;
+            submit(sh, job);
+            giveJob(sh, job);
+        }
     }
 }
 
-// Runs the handler of each complete request, and gives its response to the
-// QUIC shard.
-private dispatch :: (r: *Runner, sh: *Shard, arena: *mem.LocalArena) {
-    q : ngtcp2.Req = ---;
-    while ngtcp2.sx_h3_shard_next(sh.q, *q) != 0 {
-        push .{ allocator = arena } {
-            respond(r, *q);
-        }
-        arena.reset();
+private runJob :: (job: *Job) {
+    push .{ allocator = *job.arena } {
+        handle(job.sh.r, job);
     }
+    finishJob(job);
+}
+
+// The handler of `job` returned off the fibers of its shard: the shard
+// submits the response. Any thread can call it.
+private finishJob :: (job: *Job) {
+    sh := job.sh;
+    while true {
+        cur := sh.done.load(.acquire);
+        job.next = cur;
+        if sh.done.compareExchange(cur, job, .seqCst, .relaxed) == null { break; }
+    }
+    wakeShard(sh);
+}
+
+// Submits the response of each job in `done`.
+private takeDone :: (sh: *Shard) {
+    if sh.done.load(.relaxed) == null { return; }
+    it := sh.done.swap(null, .acqRel);
+    while j := it {
+        it = j.next;
+        j.next = null;
+        if j.fiber != null {
+            k : i64 = 0;
+            while k < sh.parked.len {
+                if sh.parked.items[k] == j {
+                    sh.parked.items[k] = sh.parked.items[sh.parked.len - 1];
+                    sh.parked.len = sh.parked.len - 1;
+                    break;
+                }
+                k += 1;
+            }
+        }
+        submit(sh, j);
+        sh.live -= 1;
+        giveJob(sh, j);
+    }
+}
+
+// Gives the response of `job` to its stream. A body that the arena or the
+// Response holds goes as a copy; other memory goes as it is, under the hold
+// of the handler where it set one, which ends when the stream is freed.
+private submit :: (sh: *Shard, job: *Job) {
+    token : ?*void = null;
+    copy := job.copy;
+    late : ?http.ResponseHold = null;
+    if h := job.hold {
+        box := mem.create(sh.r.acc.a, http.ResponseHold);
+        if box == null {
+            copy = true;
+            late = h;
+        } else {
+            box.* = h;
+            token = box;
+        }
+    }
+    _ = ngtcp2.sx_h3_respond(job.q.stream, job.status, job.fields.ptr, job.fields.len / 2, job.body.ptr, job.body.len, if job.withBody then 1 else 0, if copy then 1 else 0, token);
+    http.releaseHold(late);
 }
 
 private lowerInto :: (s: string) -> string {
@@ -392,11 +826,24 @@ private pullAll :: (resp: *http.Response) -> bool {
     return true;
 }
 
-// Runs the handler on the request `q` in the current arena, and submits its
-// response: the status, content-type, content-length, the fields of
-// `h2Headers` and of `extraHeaders`, and the body. A HEAD request, a 204 and
-// a 304 get no body.
-private respond :: (r: *Runner, q: *ngtcp2.Req) {
+// Whether `s` starts in a chunk of `arena`.
+private arenaHolds :: (arena: *mem.LocalArena, s: string) -> bool {
+    it := arena.head.load(.acquire);
+    while chunk := it {
+        vb : *void = chunk;
+        lo : [*]u8 = vb as [*]u8;
+        if s.ptr >= lo and s.ptr < *lo[chunk.allocCap] { return true; }
+        it = chunk.next;
+    }
+    false
+}
+
+// Runs the handler on the request of `job` in the current arena, and keeps
+// its response in `job`: the status, content-type, content-length, the
+// fields of `h2Headers` and of `extraHeaders`, and the body. A HEAD request,
+// a 204 and a 304 get no body.
+private handle :: (r: *Runner, job: *Job) {
+    q := *job.q;
     heads : [*]http.H2Header = mem.alloc(context.allocator, http.H2Header, q.nfields + 1).ptr;
     for i in 0..q.nfields { heads[i] = .{ name = q.fields[2 * i], value = q.fields[2 * i + 1] }; }
     req : http.Request = .{
@@ -411,10 +858,13 @@ private respond :: (r: *Runner, q: *ngtcp2.Req) {
     h(*req, *resp);
     if resp.streamed and resp.producer != null {
         if !pullAll(*resp) {
+            http.releaseHold(resp.hold);
             resp = .{ status = 500, body = http.reasonFor(500) };
         }
     }
     body := resp.content();
+    // The bytes of `small` live in `resp`.
+    if resp.body.len == 0 and body.len > 0 { body = mem.clone(context.allocator, body); }
     fields : List(string) = .{ allocator = context.allocator };
     if resp.contentType.len > 0 {
         fields.append("content-type");
@@ -443,8 +893,10 @@ private respond :: (r: *Runner, q: *ngtcp2.Req) {
         }
         at = e + 1;
     }
-    withBody : i32 = if noBody or req.method == "HEAD" then 0 else 1;
-    _ = ngtcp2.sx_h3_respond(q.stream, resp.status as i32, fields.items.ptr, fields.len / 2, body.ptr, body.len, withBody);
-    http.releaseHold(resp.hold);
-    resp.hold = null;
+    job.status = resp.status as i32;
+    job.fields = fields.items;
+    job.withBody = !noBody and req.method != "HEAD" and body.len > 0;
+    job.body = body;
+    job.copy = arenaHolds(*job.arena, body);
+    job.hold = resp.hold;
 }
