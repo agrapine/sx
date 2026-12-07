@@ -347,6 +347,28 @@ test "uefiLinkArgv: an EFI application with no C library and the entry" {
     for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
 }
 
+test "androidLinkArgv: a shared library on 16 KiB pages, keeping the NativeActivity glue's entry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = std.ArrayList([]const u8).empty;
+    const tc: TargetConfig = .{
+        .triple = "aarch64-linux-android26",
+        .lib_paths = &.{"lib"},
+        .extra_link_flags = &.{"-lc++_shared"},
+    };
+    try target.androidLinkArgv(&argv, a, "clang", "main.o", "glue.o", &.{"c.o"}, "libapp.so", tc);
+    const want = [_][]const u8{
+        "clang",                      "-target", "aarch64-linux-android26",  "-shared", "-fPIC",
+        "-Wl,-z,max-page-size=16384", "-u",      "ANativeActivity_onCreate", "main.o",  "glue.o",
+        "c.o",                        "-o",      "libapp.so",                "-Llib",   "-llog",
+        "-landroid",                  "-lEGL",   "-lGLESv3",                 "-lm",     "-ldl",
+        "-lc++_shared",
+    };
+    try std.testing.expectEqual(want.len, argv.items.len);
+    for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
 test "cCodegenFlags: C sources take the relocation model, the code model, --no-builtins and the red zone of the sx code" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
