@@ -925,6 +925,22 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     _ = try emitAndLinkCompilation(allocator, io, &comp, output_path, target_config, timer, false);
 }
 
+/// Write each `@BuildOptions` field that a build flag gives over the value
+/// `@run` set. A field whose flag is absent keeps the `@run` value.
+fn writeBuildFlags(allocator: std.mem.Allocator, bc: *sx.ir.compiler_hooks.BuildConfig, table: *const sx.ir.TypeTable, cfg: sx.target.TargetConfig) !void {
+    if (cfg.bundle_path orelse cfg.apk_path) |v| try bc.setString(allocator, table, "bundlePath", v);
+    if (cfg.bundle_id) |v| try bc.setString(allocator, table, "bundleId", v);
+    if (cfg.app_version) |v| try bc.setString(allocator, table, "appVersion", v);
+    if (cfg.build_number) |v| try bc.setString(allocator, table, "buildNumber", v);
+    if (cfg.uses_non_exempt_encryption) |v| try bc.setOptionalBool(allocator, table, "usesNonExemptEncryption", v);
+    if (cfg.codesign_identity) |v| try bc.setString(allocator, table, "codesignIdentity", v);
+    if (cfg.provisioning_profile) |v| try bc.setString(allocator, table, "provisioningProfile", v);
+    if (cfg.manifest_path) |v| try bc.setString(allocator, table, "manifestPath", v);
+    if (cfg.keystore_path) |v| try bc.setString(allocator, table, "keystorePath", v);
+    if (cfg.linker_script) |v| try bc.setString(allocator, table, "linkerScript", v);
+    if (cfg.entry) |v| try bc.setString(allocator, table, "entry", v);
+}
+
 /// Emit object(s), compile C imports, and invoke the sx build driver
 /// (`defaultPipeline` or `@onBuild`) to link a codegen'd `Compilation` into
 /// `output_path`. Returns the resolved final output path.
@@ -993,15 +1009,9 @@ pub fn emitAndLinkCompilation(
         merged_config.wasm_shell_path = shell;
     }
 
-    // `--linker-script` and `--entry` fill the `@BuildOptions` fields that
-    // `@run` left null. The link takes the fields, else the flags when the
-    // program has no `@BuildOptions`.
-    if (comp.ir_module) |mod| {
-        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "linkerScript", target_config.linker_script);
-        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "entry", target_config.entry);
-    }
-    merged_config.linker_script = comp.getBuildOptionalString("linkerScript") orelse target_config.linker_script;
-    merged_config.entry = comp.getBuildOptionalString("entry") orelse target_config.entry;
+    if (comp.ir_module) |mod| try writeBuildFlags(allocator, &mod.build_config, &mod.types, target_config);
+    merged_config.linker_script = target_config.linker_script orelse comp.getBuildOptionalString("linkerScript");
+    merged_config.entry = target_config.entry orelse comp.getBuildOptionalString("entry");
 
     // Ensure output directory exists
     if (std.mem.lastIndexOfScalar(u8, final_output, '/')) |sep| {
@@ -1037,22 +1047,14 @@ pub fn emitAndLinkCompilation(
         .link = BuildHooksCtx.link,
     };
 
-    // The `@BuildOptions` snapshot the post-link callback reads: the linked
-    // binary's path, the target facts, and the CLI bundle flags (which fill a
-    // field the `@run` configuration left unset), so the sx bundler has one
-    // state to read.
+    // The `@BuildOptions` snapshot the post-link callback reads: the build
+    // flags, the linked binary's path and the target facts, so the sx bundler
+    // has one state to read.
     if (comp.ir_module) |mod| {
         const table = &mod.types;
         const bc = &mod.build_config;
         try bc.setString(allocator, table, "binaryPath", final_output);
         bc.build_hooks = &build_hooks;
-        try bc.setStringIfUnset(allocator, table, "bundlePath", merged_config.bundle_path orelse merged_config.apk_path);
-        try bc.setStringIfUnset(allocator, table, "bundleId", merged_config.bundle_id);
-        try bc.setOptionalStringIfNull(allocator, table, "appVersion", merged_config.app_version);
-        try bc.setOptionalStringIfNull(allocator, table, "buildNumber", merged_config.build_number);
-        try bc.setOptionalBoolIfNull(allocator, table, "usesNonExemptEncryption", merged_config.uses_non_exempt_encryption);
-        try bc.setStringIfUnset(allocator, table, "codesignIdentity", merged_config.codesign_identity);
-        try bc.setStringIfUnset(allocator, table, "provisioningProfile", merged_config.provisioning_profile);
         // Target triple + framework lists drive the sx bundler's per-platform
         // branching (iOS device vs simulator vs macOS) and `Frameworks/`
         // embedding. A host build (no `--target`) exposes the HOST triple so the
@@ -1069,8 +1071,6 @@ pub fn emitAndLinkCompilation(
         bc.link_libraries = try linkLibraries(allocator, libs, comp.ir_module.?);
         try bc.setString(allocator, table, "outputPath", final_output);
         bc.merged_link_flags = merged_config.extra_link_flags;
-        try bc.setStringIfUnset(allocator, table, "manifestPath", merged_config.manifest_path);
-        try bc.setStringIfUnset(allocator, table, "keystorePath", merged_config.keystore_path);
         // sx-defined `@JniClass` decls flow from the compiler's lowering
         // pass — pre-rendered Java sources + the runtime_path for each.
         const jni_decls = comp.getJniClassEmissions();

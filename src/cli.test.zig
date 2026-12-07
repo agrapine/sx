@@ -98,6 +98,85 @@ test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>ITSAppUsesNonExemptEncryption</key>\n    <false/>") != null);
 }
 
+test "a build flag sets its @BuildOptions field over the value of @run, and a field without its flag keeps the @run value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "options.sx",
+        .data =
+        \\@import "modules/std.sx";
+        \\@import "modules/build.sx";
+        \\
+        \\configure :: () {
+        \\    opts := @buildOptions();
+        \\    opts.outputPath = "run-out";
+        \\    opts.bundlePath = "run.app";
+        \\    opts.bundleId = "run.id";
+        \\    opts.appVersion = "1.0.0";
+        \\    opts.buildNumber = "1";
+        \\    opts.usesNonExemptEncryption = true;
+        \\    opts.codesignIdentity = "run-identity";
+        \\    opts.provisioningProfile = "run.mobileprovision";
+        \\    opts.manifestPath = "run.xml";
+        \\    opts.keystorePath = "run.keystore";
+        \\    opts.linkerScript = "run.ld";
+        \\    opts.entry = "run_entry";
+        \\}
+        \\@run configure();
+        \\
+        \\build :: (opt: *@BuildOptions) -> bool {
+        \\    print("{} {} {} {} {} {}\n", opt.outputPath, opt.bundlePath, opt.bundleId, opt.appVersion, opt.buildNumber, opt.usesNonExemptEncryption);
+        \\    print("{} {} {} {} {} {}\n", opt.codesignIdentity, opt.provisioningProfile, opt.manifestPath, opt.keystorePath, opt.linkerScript, opt.entry);
+        \\    return true;
+        \\}
+        \\@run @onBuild(build);
+        \\
+        \\main :: () { }
+        \\
+        ,
+    });
+    for ([_]struct { flags: []const []const u8, stdout: []const u8 }{
+        .{
+            .flags = &.{},
+            .stdout = "run-out run.app run.id 1.0.0 1 true\nrun-identity run.mobileprovision run.xml run.keystore run.ld run_entry\n",
+        },
+        .{
+            .flags = &.{
+                "-o",                           "cli-out",
+                "--bundle",                     "cli.app",
+                "--bundle-id",                  "cli.id",
+                "--app-version",                "2.0.0",
+                "--build-number",               "2",
+                "--uses-non-exempt-encryption", "false",
+                "--codesign-identity",          "cli-identity",
+                "--provisioning-profile",       "cli.mobileprovision",
+                "--manifest",                   "cli.xml",
+                "--keystore",                   "cli.keystore",
+                "--linker-script",              "cli.ld",
+                "--entry",                      "cli_entry",
+            },
+            .stdout = "cli-out cli.app cli.id 2.0.0 2 false\ncli-identity cli.mobileprovision cli.xml cli.keystore cli.ld cli_entry\n",
+        },
+        .{
+            .flags = &.{ "--apk", "cli.apk" },
+            .stdout = "run-out cli.apk run.id 1.0.0 1 true\nrun-identity run.mobileprovision run.xml run.keystore run.ld run_entry\n",
+        },
+    }) |case| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(a, &.{ corpus_paths.sx_exe, "build", "options.sx" });
+        try argv.appendSlice(a, case.flags);
+        const r = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = dir } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        try std.testing.expectEqualStrings(case.stdout, r.stdout);
+    }
+}
+
 test "a call of an @intrinsic of another architecture than the target's is an error at the call" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

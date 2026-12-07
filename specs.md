@@ -7239,8 +7239,8 @@ last registration wins, and a `false` return fails the build. The CLI bundle
 flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--app-version`,
 `--build-number`, `--uses-non-exempt-encryption <true|false>`,
 `--codesign-identity`, `--provisioning-profile`, `--manifest`, `--keystore`)
-fill the matching field when the `@run` configuration left it `""` or null, so
-the bundler reads one state whichever way it was set.
+set the matching `@BuildOptions` field, so the bundler reads one state whichever
+way it was set.
 
 ### @BuildOptions surface
 
@@ -7251,8 +7251,11 @@ the evaluation that asks, the build callback receives it as its argument, and
 what an evaluation wrote is what the next one reads. The compiler reads and
 writes fields by name (the linker takes `linkFlags`; the compiler fills
 `mainDir` before the first `@buildOptions()`, and the driver fills
-`binaryPath`, `targetTriple`, the target lists and the CLI fallbacks before the
-callback runs); the field order is the `@BuildOptions` contract.
+`binaryPath`, `targetTriple` and the target lists before the callback runs);
+the field order is the `@BuildOptions` contract. Before the callback runs, a
+build flag (`-o`, `--bundle`, `--keystore`, `--linker-script`, …) sets its field
+over the value that `@run` wrote; a field whose flag is not given keeps the
+`@run` value.
 
 The callback itself is an ordinary sx function — default ABI, implicit Context —
 registered with `@onBuild`. Nothing marks it compile-time: it stays out of the
