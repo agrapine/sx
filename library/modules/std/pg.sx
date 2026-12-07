@@ -13,9 +13,11 @@
 //     if e := rows.err { ... }
 //
 // A query is one write of `Parse` (the first time a connection sees its
-// SQL), `Bind`, `Describe`, `Execute` and `Sync`. Each connection keeps its
-// prepared statements, named by the order it parsed them in, so a
-// statement's parameter types are those of its first call. Parameters go
+// SQL), `Bind`, `Describe`, `Execute` and `Sync`. Each connection keeps at
+// most `MAX_STMTS` prepared statements, by their SQL text, so a
+// statement's parameter types are those of its first call. A new statement
+// past that bound closes the one that the connection used least recently,
+// in the same write. Parameters go
 // in the binary format, and each result column comes in the binary format:
 // `rows.get` reads the integer, float, bool or text of a column in place in
 // the read buffer of the connection.
@@ -32,6 +34,7 @@ pg :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/list.sx";
+    @import "modules/std/map.sx";
     @import "modules/std/c.sx";
     @import "modules/std/posix.sx";
     @import "modules/std/socket.sx";
@@ -85,9 +88,13 @@ pg :: scope {
     OID_FLOAT8  :: 701;
     OID_JSONB   :: 3802;
 
+    MAX_STMTS :: 256;
+
+    // A prepared statement of a connection, named "s" and its `id`.
     private Stmt :: struct {
-        sql: string;
-        name: string;
+        id: i64;
+        // The `clock` of the connection at the last query of the statement.
+        used: i64;
     }
 
     Conn :: struct {
@@ -98,10 +105,18 @@ pg :: scope {
         rpos: i64 = 0;
         rend: i64 = 0;
         wbuf: List(u8) = .{};
-        stmts: List(Stmt) = .{};
-        // The count of Parse messages that the server did not confirm with a
-        // ParseComplete yet: their statements are the last of `stmts`.
-        unconfirmed: i64 = 0;
+        // The prepared statements, by their SQL text, which the map owns.
+        stmts: HashMap(string, Stmt) = .{};
+        // The count of the statements that the connection named.
+        named: i64 = 0;
+        // The count of the queries that the connection put.
+        clock: i64 = 0;
+        // The id of each statement whose Parse the server did not confirm
+        // with a ParseComplete yet, in the order of the Parse messages.
+        parsing: List(i64) = .{};
+        // The id of each statement whose Close the server did not confirm
+        // with a CloseComplete yet, in the order of the Close messages.
+        closing: List(i64) = .{};
         // The type OID of each column of the current result.
         types: List(u32) = .{};
         // The bytes of each column of the current row, in `rbuf`, or null
@@ -115,11 +130,14 @@ pg :: scope {
             c.close(self.fd);
             a := self.alloc;
             mem.free(a, self.rbuf);
-            for s in self.stmts.items {
-                mem.free(a, s.sql);
-                mem.free(a, s.name);
+            at := 0;
+            while i := self.stmts.nextUsed(at) {
+                mem.free(a, self.stmts.keys[i]);
+                at = i + 1;
             }
             self.stmts.deinit();
+            self.parsing.deinit();
+            self.closing.deinit();
             self.wbuf.deinit();
             self.types.deinit();
             self.fields.deinit();
@@ -236,7 +254,7 @@ pg :: scope {
         query :: (self: *Pool, sql: string, params: []Param) -> (Rows, !Error) {
             cn := try acquire(self);
             rows := Rows{ pool = self, conn = cn, last = true };
-            cn.wbuf.clear();
+            begin(cn);
             putQuery(cn, sql, params);
             putSync(cn);
             if !writeAll(cn) {
@@ -283,7 +301,7 @@ pg :: scope {
         // with one Sync, and their results come back in order.
         pipeline :: (self: *Pool) -> (Pipeline, !Error) {
             cn := try acquire(self);
-            cn.wbuf.clear();
+            begin(cn);
             Pipeline{ pool = self, rows = Rows{ pool = self, conn = cn } }
         }
     }
@@ -376,7 +394,17 @@ pg :: scope {
                     return true;
                 }
                 if t == '1' {
-                    cn.unconfirmed -= 1;
+                    if cn.parsing.len == 0 {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                    _ = cn.parsing.remove(0);
+                } else if t == '3' {
+                    if cn.closing.len == 0 {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                    _ = cn.closing.remove(0);
                 } else if t == 'T' {
                     if !takeColumns(cn, body) {
                         self.fail(.Protocol);
@@ -395,13 +423,11 @@ pg :: scope {
                     self.message = cn.message.items;
                     self.err = .Server;
                     // The server skips each message up to the Sync, so it
-                    // has no statement whose Parse it did not confirm.
-                    while cn.unconfirmed > 0 {
-                        st := cn.stmts.pop()?!;
-                        mem.free(cn.alloc, st.sql);
-                        mem.free(cn.alloc, st.name);
-                        cn.unconfirmed -= 1;
-                    }
+                    // has no statement whose Parse it did not confirm. The
+                    // next write of the connection closes each statement
+                    // whose Close it skipped.
+                    for id in cn.parsing.items { forget(cn, id); }
+                    cn.parsing.clear();
                 } else if t == 'Z' {
                     self.done = true;
                     release(self.pool, cn, false);
@@ -606,7 +632,9 @@ pg :: scope {
         cn := mem.create(a, Conn);
         cn.* = Conn{ fd = fd, shard = sh, alloc = a, rbuf = mem.alloc(a, u8, 65536) };
         cn.wbuf = List(u8){ allocator = a };
-        cn.stmts = List(Stmt){ allocator = a };
+        cn.stmts = HashMap(string, Stmt){ allocator = a };
+        cn.parsing = List(i64){ allocator = a };
+        cn.closing = List(i64){ allocator = a };
         cn.types = List(u32){ allocator = a };
         cn.fields = List(?[]u8){ allocator = a };
         cn.message = List(u8){ allocator = a };
@@ -809,32 +837,38 @@ pg :: scope {
         out
     }
 
+    // Clears the write buffer of `cn`, and puts in it a Close of each
+    // statement whose Close the server skipped after an error.
+    begin :: (cn: *Conn) {
+        cn.wbuf.clear();
+        for id in cn.closing.items { putClose(*cn.wbuf, id); }
+    }
+
     // Puts Parse (where the connection has no statement of `sql`), Bind,
     // Describe and Execute in the write buffer.
     putQuery :: (cn: *Conn, sql: string, params: []Param) {
         b := *cn.wbuf;
-        prepared : ?string = null;
-        for s in cn.stmts.items {
-            if prepared == null and s.sql == sql { prepared = s.name; }
-        }
-        name := prepared ?? {
-            buf : [24]u8 = ---;
-            buf[0] = 's';
-            digits := strconv.formatInt(buf[1 ..], cn.stmts.len)?!;
-            fresh := mem.clone(cn.alloc, buf[0 .. 1 + digits.len]);
-            cn.stmts.append(Stmt{ sql = mem.clone(cn.alloc, sql), name = fresh });
-            cn.unconfirmed += 1;
+        cn.clock += 1;
+        id : i64 = 0;
+        if st := cn.stmts.getPtr(sql) {
+            st.used = cn.clock;
+            id = st.id;
+        } else {
+            if cn.stmts.len >= MAX_STMTS { closeOldest(cn); }
+            id = cn.named;
+            cn.named += 1;
+            cn.stmts.put(mem.clone(cn.alloc, sql), Stmt{ id = id, used = cn.clock });
+            cn.parsing.append(id);
             at := beginMsg(b, 'P');
-            putStr(b, fresh);
+            putName(b, id);
             putStr(b, sql);
             putI16(b, params.len);
             for p in params { putI32(b, oidOf(p)); }
             endMsg(b, at);
-            fresh
-        };
+        }
         at := beginMsg(b, 'B');
         b.append(0);
-        putStr(b, name);
+        putName(b, id);
         putI16(b, 1);
         putI16(b, 1);
         putI16(b, params.len);
@@ -849,6 +883,59 @@ pg :: scope {
         at = beginMsg(b, 'E');
         b.append(0);
         putI32(b, 0);
+        endMsg(b, at);
+    }
+
+    // Forgets the statement that `cn` used least recently, and puts a Close
+    // of it in the write buffer.
+    private closeOldest :: (cn: *Conn) {
+        oldest : ?i64 = null;
+        at := 0;
+        while i := cn.stmts.nextUsed(at) {
+            if o := oldest {
+                if cn.stmts.values[i].used < cn.stmts.values[o].used { oldest = i; }
+            } else {
+                oldest = i;
+            }
+            at = i + 1;
+        }
+        i := oldest?!;
+        id := cn.stmts.values[i].id;
+        drop(cn, i);
+        cn.closing.append(id);
+        putClose(*cn.wbuf, id);
+    }
+
+    // Forgets the statement `id` of `cn`, where `cn` has it.
+    private forget :: (cn: *Conn, id: i64) {
+        at := 0;
+        while i := cn.stmts.nextUsed(at) {
+            if cn.stmts.values[i].id == id {
+                drop(cn, i);
+                return;
+            }
+            at = i + 1;
+        }
+    }
+
+    // Removes the statement of the bucket `i` of `cn.stmts`.
+    private drop :: (cn: *Conn, i: i64) {
+        sql := cn.stmts.keys[i];
+        _ = cn.stmts.remove(sql);
+        mem.free(cn.alloc, sql);
+    }
+
+    // The name of the statement `id`.
+    private putName :: (b: *List(u8), id: i64) {
+        digits : [24]u8 = ---;
+        b.append('s');
+        putStr(b, strconv.formatInt(digits[..], id)?!);
+    }
+
+    private putClose :: (b: *List(u8), id: i64) {
+        at := beginMsg(b, 'C');
+        b.append('S');
+        putName(b, id);
         endMsg(b, at);
     }
 

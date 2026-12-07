@@ -43,16 +43,39 @@ private idleConn :: (sh: *pg.Shard) -> pg.Conn {
     cn := idleConn(*sh);
     defer cn.deinit();
     pg.putQuery(*cn, "SELECT $1", .[.integer(7)]);
-    try test.expectEqual(cn.unconfirmed, 1);
+    try test.expectEqual(cn.parsing.len, 1);
     try test.expectEqual(cn.wbuf.items[0], 'P');
     // Parse: "s0\0" "SELECT $1\0", one parameter of the type int8.
     try test.expectEqual(cn.wbuf.items[5 .. 8], "s0\x00");
     try test.expectEqual(pg.readInt(cn.wbuf.items[20 .. 24]), 20);
     cn.wbuf.clear();
     pg.putQuery(*cn, "SELECT $1", .[.integer(7)]);
-    try test.expectEqual(cn.unconfirmed, 1);
+    try test.expectEqual(cn.parsing.len, 1);
     try test.expectEqual(cn.wbuf.items[0], 'B');
     try test.expectEqual(cn.stmts.len, 1);
+}
+
+@test("a new statement past MAX_STMTS closes the one that the connection used least recently, in the same write") {
+    sh : pg.Shard = .{};
+    cn := idleConn(*sh);
+    defer cn.deinit();
+    for i in 0..pg.MAX_STMTS {
+        sql := intToString(i);
+        pg.putQuery(*cn, sql, .[]);
+        mem.free(context.allocator, sql);
+    }
+    cn.wbuf.clear();
+    pg.putQuery(*cn, "0", .[]);
+    try test.expectEqual(cn.wbuf.items[0], 'B');
+    cn.wbuf.clear();
+    pg.putQuery(*cn, "new", .[]);
+    // A Close of the statement s1, then the Parse of s256.
+    try test.expectEqual(cn.wbuf.items[0], 'C');
+    try test.expectEqual(cn.wbuf.items[5 .. 9], "Ss1\x00");
+    try test.expectEqual(cn.wbuf.items[9], 'P');
+    try test.expectEqual(cn.wbuf.items[14 .. 19], "s256\x00");
+    try test.expectEqual(cn.stmts.len, pg.MAX_STMTS);
+    try test.expectEqual(cn.closing.items, .[1]);
 }
 
 @test("get of an optional type gives null for a NULL column, and the value of one that is not NULL") {
@@ -98,6 +121,9 @@ Script :: enum {
     one;
     // One query whose Execute fails after two rows.
     broken;
+    // MAX_STMTS queries of one row each, a pipeline whose first query
+    // fails, and a query of one row.
+    evicting;
 }
 
 // A PostgreSQL server of one connection. It checks the password of the
@@ -405,6 +431,25 @@ fakeEntry :: (arg: *void) -> *void @abi(.c) {
             ready(*b);
             send(fd, *b);
         }
+        case .evicting: {
+            for i in 0..pg.MAX_STMTS {
+                if !readBatch(fd, *s.seen) { return null; }
+                result(*b, true, .["x"]);
+                ready(*b);
+                send(fd, *b);
+            }
+            if !readBatch(fd, *s.seen) { return null; }
+            header(*b, false);
+            failure(*b, "division by zero");
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            at := pg.beginMsg(*b, '3');
+            pg.endMsg(*b, at);
+            result(*b, false, .["two"]);
+            ready(*b);
+            send(fd, *b);
+        }
         case .broken: {
             if !readBatch(fd, *s.seen) { return null; }
             header(*b, true);
@@ -526,6 +571,36 @@ fakeEntry :: (arg: *void) -> *void @abi(.c) {
     try test.expect(e == .Server, "the query fails");
     fake.thread.join();
     c.close(fake.listener);
+    pool.close();
+}
+
+@test("a Close that the server skipped after an error goes in the next write of the connection") {
+    fake := FakeServer{ password = "pw", auth = .cleartext, script = .evicting };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "pw");
+    for i in 0..pg.MAX_STMTS {
+        sql := intToString(i);
+        rows := try pool.query(sql, .[]);
+        mem.free(context.allocator, sql);
+        rows.close();
+    }
+    p := try pool.pipeline();
+    p.add("1", .[]);
+    p.add("new", .[]);
+    r := try test.expectNonNull(p.next());
+    try test.expect(!r.next());
+    try test.expect(r.err != null, "the first query of the pipeline fails");
+    try test.expect(p.next() == null);
+    p.close();
+    two := try pool.query("2", .[]);
+    try test.expect(two.next());
+    try test.expectEqual(two.get(string, 1), "two");
+    try test.expect(!two.next());
+    try test.expect(two.err == null);
+    fake.thread.join();
+    c.close(fake.listener);
+    seen := fake.seen.items;
+    try test.expectEqual(seen[seen.len - 16 ..], "BDECPBDES|CBDES|");
     pool.close();
 }
 
