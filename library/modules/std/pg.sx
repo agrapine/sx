@@ -8,6 +8,7 @@
 //     while rows.next() {
 //         id := rows.get(i64, 0);
 //         name := rows.get(string, 1);    // a view, valid until the next `next`
+//         note := rows.get(?string, 2);   // null for a NULL
 //     }
 //     if e := rows.err { ... }
 //
@@ -427,33 +428,26 @@ pg :: scope {
             cn.fields.len
         }
 
-        isNull :: (self: *Rows, col: i64) -> bool {
-            cn := self.conn ?? { return true; };
-            if col < 0 or col >= cn.fields.len { return true; }
-            cn.fields.items[col] == null
-        }
+        isNull :: (self: *Rows, col: i64) -> bool => columnOf(self, col) == null;
 
         // The column `col` of the current row as a `T`: a signed or
-        // unsigned integer, a float, a bool or a string. A string is a view
-        // of the read buffer, valid until the next `next`; for a jsonb
-        // column it is the JSON text. A NULL or a missing column gives the
-        // zero of `T`.
+        // unsigned integer, a float, a bool or a string, or an optional of
+        // one, which is null for a NULL. A string is a view of the read
+        // buffer, valid until the next `next`; for a jsonb column it is the
+        // JSON text. A get panics for a NULL where `T` is not optional, for
+        // a column that the row does not have, and for a column whose binary
+        // form is not of the size of `T`.
         get :: (self: *Rows, $T: Type, col: i64) -> T {
-            b := self.bytes(col);
             inline match T {
-                case bool: return b.len == 1 and b[0] != 0;
-                case signed: return readInt(b) as T;
-                case unsigned: return readInt(b) as T;
-                case float: {
-                    if b.len == 8 { return @reinterpret(f64, readInt(b) as u64) as T; }
-                    if b.len == 4 { return @reinterpret(f32, readInt(b) as u32) as T; }
-                    return 0.0 as T;
+                case optional: {
+                    v : T = null;
+                    decodeOptional(self, col, *v);
+                    return v;
                 }
-                case string: {
-                    if b.len > 0 and self.typeOf(col) == OID_JSONB { return b[1 ..]; }
-                    return b;
+                else: {
+                    b := columnOf(self, col) ?? { @panic("pg: Rows.get of a NULL column as a type that is not optional"); };
+                    return decode(self, T, col, b);
                 }
-                else: @error("pg: Rows.get reads integers, floats, bools and strings");
             }
         }
 
@@ -461,14 +455,12 @@ pg :: scope {
         readInto :: (self: *Rows, col: i64, out: *$U) {
             inline match U {
                 case string: out.* = mem.clone(context.allocator, self.get(string, col));
+                case ?string: {
+                    out.* = null;
+                    if s := self.get(?string, col) { out.* = mem.clone(context.allocator, s); }
+                }
                 else: out.* = self.get(U, col);
             }
-        }
-
-        bytes :: (self: *Rows, col: i64) -> []u8 {
-            cn := self.conn ?? { return .[]; };
-            if col < 0 or col >= cn.fields.len { return .[]; }
-            cn.fields.items[col] ?? .[]
         }
 
         // The type OID of the column `col`, or null where the result has no
@@ -489,10 +481,55 @@ pg :: scope {
         }
     }
 
+    // The bytes of the column `col` of the current row of `self`, or null
+    // for a NULL.
+    private columnOf :: (self: *Rows, col: i64) -> ?[]u8 {
+        cn := self.conn ?? { @panic("pg: Rows has no current row"); };
+        if col < 0 or col >= cn.fields.len { @panic("pg: the row has no such column"); }
+        cn.fields.items[col]
+    }
+
+    // The bytes `b` of the column `col` of `self` as a `T`.
+    private decode :: (self: *Rows, $T: Type, col: i64, b: []u8) -> T {
+        inline match T {
+            case bool: {
+                if b.len != 1 { @panic("pg: Rows.get of a column that is not a bool as a bool"); }
+                return b[0] != 0;
+            }
+            case signed: {
+                if !intSized(b) { @panic("pg: Rows.get of a column that is not an integer as an integer"); }
+                return readInt(b) as T;
+            }
+            case unsigned: {
+                if !intSized(b) { @panic("pg: Rows.get of a column that is not an integer as an integer"); }
+                return readInt(b) as T;
+            }
+            case float: {
+                if b.len == 8 { return @reinterpret(f64, readInt(b) as u64) as T; }
+                if b.len != 4 { @panic("pg: Rows.get of a column that is not a float as a float"); }
+                return @reinterpret(f32, readInt(b) as u32) as T;
+            }
+            case string: {
+                if b.len > 0 and self.typeOf(col) == OID_JSONB { return b[1 ..]; }
+                return b;
+            }
+            else: @error("pg: Rows.get reads integers, floats, bools and strings");
+        }
+    }
+
+    // The column `col` of `self` into `out`, which a NULL leaves null.
+    private decodeOptional :: (self: *Rows, col: i64, out: *?$U) {
+        if b := columnOf(self, col) { out.* = decode(self, U, col, b); }
+    }
+
+    // The bytes `b` have the size of an integer that `readInt` reads.
+    private intSized :: (b: []u8) -> bool => b.len == 1 or b.len == 2 or b.len == 4 or b.len == 8;
+
     // Frees what `Rows.readInto` copied to `out`.
     private freeInto :: (out: *$U) {
         inline match U {
             case string: mem.free(context.allocator, out.*);
+            case ?string: { if s := out.* { mem.free(context.allocator, s); } }
             else: {}
         }
     }
