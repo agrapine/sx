@@ -1028,8 +1028,9 @@ main :: () -> i32 {
   `acceptor.maxConns` bounds the connections of each socket (4096 by
   default, null for no bound).
 - On Linux a socket takes its datagrams in batches of 16 with `recvmmsg` and
-  `UDP_GRO`, at most 4 batches in one turn of a fiber, and sends the packets
-  of each connection in batches with
+  `UDP_GRO`, at most 64 batches in one turn of the loop (the next batches
+  wait for the next turn, after the other events of the loop), and sends the
+  packets of each connection in batches with
   `sendmmsg` and `UDP_SEGMENT`. Where the kernel refuses `UDP_SEGMENT`, the
   socket sends each packet alone from then on. Elsewhere it uses `recvfrom`
   and `sendto`. Packets that a full socket refuses (`EAGAIN`, `ENOBUFS`)

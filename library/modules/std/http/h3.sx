@@ -38,7 +38,7 @@ Err :: error {
 private RX_BATCH :: 16;
 private RX_CAP :: 65536;
 // The receive calls of one turn of a fiber of the shard.
-private RX_TURN :: 4;
+private RX_TURN :: 64;
 // A timer closer than this goes off on the next turn of the worker: the
 // loop of a worker waits in whole milliseconds.
 private NEAR_NS :: 1000000;
@@ -353,10 +353,10 @@ private serveOnLoop :: (r: *Runner, sh: *Shard, core: *evm.evented.Core) -> bool
     evm.evented.holdWatch(core, *sh.hold, endShardWatch);
     while !r.stopping.load(.acquire) {
         seen := @atomicLoad(u32, *sh.word, .acquire);
-        if sh.rxMore { receive(sh); }
+        if sh.rxMore and !nextReactorTurn(sh) { receive(sh); }
         ownerTurn(sh);
         sh.waitUntil = expiryOf(sh);
-        if sh.rxMore or nearOf(sh, sh.waitUntil) {
+        if (sh.rxMore and !sh.wrLive) or nearOf(sh, sh.waitUntil) {
             io.yield();
             continue;
         }
@@ -451,18 +451,24 @@ private ownerTurn :: (sh: *Shard) {
 }
 
 // The turn of the reactor fiber of a loop where the socket has datagrams.
-// Datagrams past RX_TURN receive calls wait for the serve fiber.
+// Datagrams past RX_TURN receive calls wait for the next turn, which
+// `nextReactorTurn` gives after the other events of the loop.
 private reactorTurn :: (sh: *Shard) {
     receive(sh);
     takeDone(sh);
     if !dispatchInline(sh) { return; }
     ngtcp2.sx_h3_shard_expire(sh.q, time.monoNs() as u64);
     send(sh);
-    if sh.rxMore {
-        io.wakeWord(*sh.word);
-        return;
-    }
+    if sh.rxMore and !nextReactorTurn(sh) { io.wakeWord(*sh.word); }
     wakeIfLate(sh);
+}
+
+// Arms the write watch of the socket of `sh`, whose event comes on the next
+// pass of the loop (a UDP socket can take bytes), and runs a reactor turn.
+// False where the loop refuses it.
+private nextReactorTurn :: (sh: *Shard) -> bool {
+    if !sh.wrLive { sh.wrLive = evm.evented.watchWriteOnce(sh.loop?!.core, sh.fd, *sh.wop.op); }
+    return sh.wrLive;
 }
 
 private onShardRead :: (op: *event.RingOp, res: i32, flags: u32) {
@@ -481,6 +487,10 @@ private onShardWrite :: (op: *event.RingOp, res: i32, flags: u32) {
     sh.wrLive = false;
     if sh.ending {
         if !sh.rdLive and !sh.wrLive { evm.evented.heldWatchEnded(*sh.hold); }
+        return;
+    }
+    if sh.rxMore {
+        reactorTurn(sh);
         return;
     }
     send(sh);
