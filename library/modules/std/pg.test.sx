@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/std/pg.sx";
 @import "modules/std/socket.sx";
+@import "modules/std/strconv.sx";
 @import "modules/std/thread.sx";
 @import "modules/std/test.sx";
 
@@ -54,13 +55,57 @@ private expectHex :: (b: []u8, want: string) -> !test.TestError {
     try test.expect(!pg.takeRow(*cn, row[0 .. 9]));
 }
 
-// A PostgreSQL server of one connection, which answers four queries as the
-// test expects them, and keeps the type of each message of the client.
+Auth :: enum { cleartext; scram; }
+
+// The batches that a fake server answers after the startup.
+Script :: enum {
+    // A new statement, the same one, one that the server refuses, and that
+    // one again.
+    queries;
+    // A pipeline of two queries, of three rows and of one row.
+    partial;
+    // A pipeline of two new statements, where the first fails at its
+    // Execute, then a query of each.
+    skipped;
+    // One query of one row.
+    one;
+}
+
+// A PostgreSQL server of one connection. It checks the password of the
+// client, answers the batches of its script, and keeps the type of each
+// message of the client, with a `|` after each Sync.
 FakeServer :: struct {
-    listener: i32;
-    alloc: Allocator;
-    seen: List(u8);
-    password: string = "";
+    password: string;
+    auth: Auth;
+    script: Script;
+    listener: i32 = 0;
+    thread: thread.Thread = .{};
+    seen: List(u8) = .{};
+    // The client gave the password, or proved it with SCRAM-SHA-256.
+    authed: bool = false;
+}
+
+// Serves `fake` on a thread, on a free port of 127.0.0.1, and gives a pool
+// of one connection to it, as the user `u` with the password `secret` of
+// the URL.
+private serve :: (fake: *FakeServer, secret: string) -> (*pg.Pool, !test.TestError) {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    try test.expect(lfd >= 0, "listener socket");
+    fake.listener = lfd;
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+    try test.expectEqual(socket.listen(lfd, 4), 0);
+    port := try test.expectNonNull(socket.localPort(lfd));
+    t, te := thread.Thread.spawn(fakeEntry, fake);
+    try test.expect(!te, "the server thread starts");
+    fake.thread = t;
+    digits := intToString(port);
+    url := concat("postgres://u:", secret, "@127.0.0.1:", digits, "/db");
+    mem.free(context.allocator, digits);
+    defer mem.free(context.allocator, url);
+    pool, pe := pg.Pool.connect(.{ url = url, maxConns = 1 });
+    try test.expect(!pe, "the URL parses and resolves");
+    pool
 }
 
 // Reads `n` bytes into `buf`, from its start, and gives them.
@@ -73,6 +118,12 @@ private readExact :: (fd: i32, buf: []u8, n: i64) -> ?[]u8 {
         at += k;
     }
     buf[0 .. n]
+}
+
+// Reads the body of a message of the client into `buf`.
+private readBody :: (fd: i32, buf: []u8) -> ?[]u8 {
+    head := readExact(fd, buf, 5) ?? { return null; };
+    readExact(fd, buf, pg.readInt(head[1 .. 5]) - 4)
 }
 
 private send :: (fd: i32, b: *List(u8)) {
@@ -102,7 +153,9 @@ private readBatch :: (fd: i32, seen: *List(u8)) -> bool {
     false
 }
 
-private rowsOf :: (b: *List(u8), parsed: bool, names: []string) {
+// A ParseComplete where `parsed`, a BindComplete, and the RowDescription of
+// the columns `id int4` and `name text`.
+private header :: (b: *List(u8), parsed: bool) {
     if parsed {
         at := pg.beginMsg(b, '1');
         pg.endMsg(b, at);
@@ -126,8 +179,14 @@ private rowsOf :: (b: *List(u8), parsed: bool, names: []string) {
     pg.putI32(b, -1);
     pg.putI16(b, 1);
     pg.endMsg(b, at);
+}
+
+// The `header`, a DataRow of the id `i + 1` and the name `names[i]` for each
+// name, and the CommandComplete. An empty name is a NULL.
+private result :: (b: *List(u8), parsed: bool, names: []string) {
+    header(b, parsed);
     for name, i in names, 0.. {
-        at = pg.beginMsg(b, 'D');
+        at := pg.beginMsg(b, 'D');
         pg.putI16(b, 2);
         pg.putI32(b, 4);
         pg.putI32(b, i + 1);
@@ -139,88 +198,187 @@ private rowsOf :: (b: *List(u8), parsed: bool, names: []string) {
         }
         pg.endMsg(b, at);
     }
-    at = pg.beginMsg(b, 'C');
-    pg.putStr(b, "SELECT 2");
+    at := pg.beginMsg(b, 'C');
+    pg.putBytes(b, "SELECT ");
+    digits : [24]u8 = ---;
+    pg.putStr(b, strconv.formatInt(digits[..], names.len) ?? "");
     pg.endMsg(b, at);
-    at = pg.beginMsg(b, 'Z');
+}
+
+private failure :: (b: *List(u8), text: string) {
+    at := pg.beginMsg(b, 'E');
+    b.append('S');
+    pg.putStr(b, "ERROR");
+    b.append('M');
+    pg.putStr(b, text);
+    b.append(0);
+    pg.endMsg(b, at);
+}
+
+private ready :: (b: *List(u8)) {
+    at := pg.beginMsg(b, 'Z');
     b.append('I');
     pg.endMsg(b, at);
+}
+
+private authRequest :: (b: *List(u8), code: i64, data: []u8) {
+    at := pg.beginMsg(b, 'R');
+    pg.putI32(b, code);
+    pg.putBytes(b, data);
+    pg.endMsg(b, at);
+}
+
+// The server side of SCRAM-SHA-256 (RFC 5802, RFC 7677): it sets `authed`
+// where the proof of the client matches the password.
+private scramServer :: (fd: i32, s: *FakeServer, b: *List(u8)) -> bool {
+    authRequest(b, 10, "SCRAM-SHA-256\x00\x00");
+    send(fd, b);
+    buf : [512]u8 = ---;
+    initial := readBody(fd, buf[..]) ?? { return false; };
+    i := 0;
+    while i < initial.len and initial[i] != 0 { i += 1; }
+    if initial[0 .. i] != "SCRAM-SHA-256" or i + 8 > initial.len or initial[i + 5 .. i + 8] != "n,," { return false; }
+    bare : List(u8) = .{};
+    defer bare.deinit();
+    pg.putBytes(*bare, initial[i + 8 ..]);
+    salt := "pepper";
+    iters := 64;
+    salt64 := encoding.encodeBase64(salt);
+    defer mem.free(context.allocator, salt64);
+    first : List(u8) = .{};
+    defer first.deinit();
+    pg.putBytes(*first, "r=");
+    pg.putBytes(*first, bare.items[5 ..]);
+    pg.putBytes(*first, "srv,s=");
+    pg.putBytes(*first, salt64);
+    pg.putBytes(*first, ",i=64");
+    authRequest(b, 11, first.items);
+    send(fd, b);
+    final := readBody(fd, buf[..]) ?? { return false; };
+    p := final.len;
+    while p > 0 and final[p - 1] != ',' { p -= 1; }
+    if p < 1 or p + 2 > final.len or final[p .. p + 2] != "p=" { return false; }
+    proof := encoding.decodeBase64(final[p + 2 ..]) ?? { return false; };
+    defer mem.free(context.allocator, proof);
+    message : List(u8) = .{};
+    defer message.deinit();
+    pg.putBytes(*message, bare.items);
+    message.append(',');
+    pg.putBytes(*message, first.items);
+    message.append(',');
+    pg.putBytes(*message, final[0 .. p - 1]);
+    salted := pg.pbkdf2Sha256(s.password, salt, iters);
+    clientKey := pg.hmacSha256(salted[..], "Client Key");
+    h := hash.init();
+    h.update(clientKey[..]);
+    stored := h.finalBytes();
+    sig := pg.hmacSha256(stored[..], message.items);
+    want : [32]u8 = ---;
+    for k in 0..32 { want[k] = clientKey[k] ^ sig[k]; }
+    if proof.len != 32 or proof != want[..] { return false; }
+    serverKey := pg.hmacSha256(salted[..], "Server Key");
+    serverSig := pg.hmacSha256(serverKey[..], message.items);
+    v64 := encoding.encodeBase64(serverSig[..]);
+    defer mem.free(context.allocator, v64);
+    verifier : List(u8) = .{};
+    defer verifier.deinit();
+    pg.putBytes(*verifier, "v=");
+    pg.putBytes(*verifier, v64);
+    authRequest(b, 12, verifier.items);
+    send(fd, b);
+    true
+}
+
+// The startup message, the authentication, and the first ReadyForQuery.
+private startup :: (fd: i32, s: *FakeServer, b: *List(u8)) -> bool {
+    buf : [512]u8 = ---;
+    head := readExact(fd, buf[..], 4) ?? { return false; };
+    _ = readExact(fd, buf[..], pg.readInt(head) - 4) ?? { return false; };
+    match s.auth {
+        case .cleartext: {
+            authRequest(b, 3, "");
+            send(fd, b);
+            pw := readBody(fd, buf[..]) ?? { return false; };
+            if pw[0 .. pw.len - 1] != s.password { return false; }
+        }
+        case .scram: { if !scramServer(fd, s, b) { return false; } }
+    }
+    s.authed = true;
+    authRequest(b, 0, "");
+    at := pg.beginMsg(b, 'S');
+    pg.putStr(b, "server_version");
+    pg.putStr(b, "18.0");
+    pg.endMsg(b, at);
+    ready(b);
+    send(fd, b);
+    true
 }
 
 fakeEntry :: (arg: *void) -> *void @abi(.c) {
     s : *FakeServer = arg;
-    fd := socket.accept(s.listener) catch -1;
-    if fd < 0 { return null; }
+    fd := socket.accept(s.listener) catch { return null; };
     defer c.close(fd);
     b : List(u8) = .{};
     defer b.deinit();
-    buf : [512]u8 = ---;
-    head := readExact(fd, buf[..], 4) ?? { return null; };
-    _ = readExact(fd, buf[..], pg.readInt(head) - 4) ?? { return null; };
-    at := pg.beginMsg(*b, 'R');
-    pg.putI32(*b, 3);
-    pg.endMsg(*b, at);
-    send(fd, *b);
-    ph := readExact(fd, buf[..], 5) ?? { return null; };
-    pw := readExact(fd, buf[..], pg.readInt(ph[1 .. 5]) - 4) ?? { return null; };
-    s.password = mem.clone(s.alloc, pw[0 .. pw.len - 1]);
-    at = pg.beginMsg(*b, 'R');
-    pg.putI32(*b, 0);
-    pg.endMsg(*b, at);
-    at = pg.beginMsg(*b, 'S');
-    pg.putStr(*b, "server_version");
-    pg.putStr(*b, "18.0");
-    pg.endMsg(*b, at);
-    at = pg.beginMsg(*b, 'Z');
-    b.append('I');
-    pg.endMsg(*b, at);
-    send(fd, *b);
-    // A new statement, then the same one, then one the server refuses, then
-    // that one again.
-    if !readBatch(fd, *s.seen) { return null; }
-    rowsOf(*b, true, .["ada", "bo"]);
-    send(fd, *b);
-    if !readBatch(fd, *s.seen) { return null; }
-    rowsOf(*b, false, .[""]);
-    send(fd, *b);
-    if !readBatch(fd, *s.seen) { return null; }
-    at = pg.beginMsg(*b, 'E');
-    b.append('S');
-    pg.putStr(*b, "ERROR");
-    b.append('M');
-    pg.putStr(*b, "boom");
-    b.append(0);
-    pg.endMsg(*b, at);
-    at = pg.beginMsg(*b, 'Z');
-    b.append('I');
-    pg.endMsg(*b, at);
-    send(fd, *b);
-    if !readBatch(fd, *s.seen) { return null; }
-    rowsOf(*b, true, .["cy"]);
-    send(fd, *b);
+    if !startup(fd, s, *b) { return null; }
+    match s.script {
+        case .queries: {
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, true, .["ada", "bo"]);
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, false, .[""]);
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            failure(*b, "boom");
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, true, .["cy"]);
+            ready(*b);
+            send(fd, *b);
+        }
+        case .partial: {
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, true, .["a1", "a2", "a3"]);
+            result(*b, true, .["b1"]);
+            ready(*b);
+            send(fd, *b);
+        }
+        case .skipped: {
+            // The Execute of the first statement fails, so the server skips
+            // the Parse of the second.
+            if !readBatch(fd, *s.seen) { return null; }
+            header(*b, true);
+            failure(*b, "division by zero");
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, true, .["seven"]);
+            ready(*b);
+            send(fd, *b);
+            if !readBatch(fd, *s.seen) { return null; }
+            header(*b, false);
+            failure(*b, "division by zero");
+            ready(*b);
+            send(fd, *b);
+        }
+        case .one: {
+            if !readBatch(fd, *s.seen) { return null; }
+            result(*b, true, .["ada"]);
+            ready(*b);
+            send(fd, *b);
+        }
+    }
     return null;
 }
 
 @test("a pool authenticates, prepares, reads binary rows, and parses a refused statement again") {
-    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
-    try test.expect(lfd >= 0, "listener socket");
-    defer c.close(lfd);
-    addr := socket.sockaddrIn(0, 0x0100007F);
-    try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
-    try test.expectEqual(socket.listen(lfd, 4), 0);
-    port := socket.localPort(lfd) ?? { return test.expect(false, "localPort"); };
-    fake := FakeServer{ listener = lfd, alloc = context.allocator, seen = .{} };
-    defer {
-        fake.seen.deinit();
-        if fake.password.len > 0 { mem.free(context.allocator, fake.password); }
-    }
-    t := try thread.Thread.spawn(fakeEntry, *fake);
-
-    digits := intToString(port);
-    url := concat("postgres://u:s%33cret@127.0.0.1:", digits, "/db");
-    mem.free(context.allocator, digits);
-    pool := try pg.Pool.connect(.{ url = url, maxConns = 1 });
-    mem.free(context.allocator, url);
+    fake := FakeServer{ password = "s3cret", auth = .cleartext, script = .queries };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "s%33cret");
     rows := try pool.query("SELECT id, name FROM t", .[]);
     try test.expect(rows.next());
     try test.expectEqual(rows.get(i64, 0), 1);
@@ -248,9 +406,24 @@ fakeEntry :: (arg: *void) -> *void @abi(.c) {
     try test.expectEqual(one[0].name, "cy");
     mem.free(context.allocator, one[0].name);
     mem.free(context.allocator, one);
-    t.join();
-    try test.expectEqual(fake.password, "s3cret");
+    fake.thread.join();
+    c.close(fake.listener);
+    try test.expect(fake.authed, "the server takes the password");
     try test.expectEqual(fake.seen.items, "PBDES|BDES|PBDES|PBDES|");
+    pool.close();
+}
+
+@test("a SCRAM-SHA-256 exchange proves the password and frees its buffers") {
+    fake := FakeServer{ password = "pencil", auth = .scram, script = .one };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "pencil");
+    rows := try pool.query("SELECT id, name FROM t", .[]);
+    try test.expect(rows.next());
+    try test.expectEqual(rows.get(string, 1), "ada");
+    rows.close();
+    fake.thread.join();
+    c.close(fake.listener);
+    try test.expect(fake.authed, "the proof of the client matches the password");
     pool.close();
 }
 

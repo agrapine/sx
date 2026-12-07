@@ -589,6 +589,7 @@ pg :: scope {
         setI32(b, 0, b.len);
         if !writeAll(cn) { raise .Closed; }
         scram : ?Scram = null;
+        defer { if s := scram { mem.free(context.allocator, s.first); } }
         while true {
             t, body := try readMsg(cn);
             if t == 'R' {
@@ -602,6 +603,7 @@ pg :: scope {
                     endMsg(b, at);
                     if !writeAll(cn) { raise .Closed; }
                 } else if code == 10 {
+                    if scram != null { raise .Protocol; }
                     if !hasMechanism(body[4 ..], "SCRAM-SHA-256") { raise .Auth; }
                     s := Scram{};
                     io.randomSecure(s.raw[..]);
@@ -648,12 +650,10 @@ pg :: scope {
     // The state of a SCRAM-SHA-256 exchange (RFC 5802, RFC 7677).
     private Scram :: struct {
         raw: [18]u8 = ---;
-        // client-first-message-bare
+        // client-first-message-bare, of `context.allocator`
         first: string = "";
-        // AuthMessage, and the salted password, for the check of the
-        // server signature.
-        auth: string = "";
-        salted: [32]u8 = ---;
+        // The ServerSignature that the server-final-message must give.
+        serverSig: [32]u8 = ---;
     }
 
     private hasMechanism :: (list: []u8, name: string) -> bool {
@@ -725,15 +725,23 @@ pg :: scope {
         if nonce.len < clientNonce.len or nonce[0 .. clientNonce.len] != clientNonce or iters < 1 { return null; }
         salt := encoding.decodeBase64(salt64) ?? { return null; };
         defer mem.free(context.allocator, salt);
-        s.salted = pbkdf2Sha256(password, salt, iters);
-        clientKey := hmacSha256(s.salted[..], "Client Key");
+        salted := pbkdf2Sha256(password, salt, iters);
+        clientKey := hmacSha256(salted[..], "Client Key");
         h := hash.init();
         h.update(clientKey[..]);
         stored := h.finalBytes();
         withoutProof := concat3("c=biws,r=", nonce, "");
         defer mem.free(context.allocator, withoutProof);
-        s.auth = concat3(s.first, ",", concat3(serverFirst, ",", withoutProof));
-        sig := hmacSha256(stored[..], s.auth);
+        auth := List(u8){};
+        defer auth.deinit();
+        putBytes(*auth, s.first);
+        auth.append(',');
+        putBytes(*auth, serverFirst);
+        auth.append(',');
+        putBytes(*auth, withoutProof);
+        serverKey := hmacSha256(salted[..], "Server Key");
+        s.serverSig = hmacSha256(serverKey[..], auth.items);
+        sig := hmacSha256(stored[..], auth.items);
         proof : [32]u8 = ---;
         for i in 0..32 { proof[i] = clientKey[i] ^ sig[i]; }
         p64 := encoding.encodeBase64(proof[..]);
@@ -745,9 +753,7 @@ pg :: scope {
         v64 := attr(serverFinal, 'v') ?? { return false; };
         v := encoding.decodeBase64(v64) ?? { return false; };
         defer mem.free(context.allocator, v);
-        serverKey := hmacSha256(s.salted[..], "Server Key");
-        sig := hmacSha256(serverKey[..], s.auth);
-        v.len == 32 and v == sig[..]
+        v.len == 32 and v == s.serverSig[..]
     }
 
     private concat3 :: (a: []u8, b: []u8, d: []u8) -> string {
