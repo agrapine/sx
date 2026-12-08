@@ -403,11 +403,11 @@ fn emitJavaType(
 
 /// The Java types a method descriptor names: one for each parameter, and
 /// the return type. Each is the caller's.
-const Signature = struct {
+pub const Signature = struct {
     params: []const []const u8,
     ret: []const u8,
 
-    fn deinit(self: Signature, allocator: Allocator) void {
+    pub fn deinit(self: Signature, allocator: Allocator) void {
         for (self.params) |p| allocator.free(p);
         allocator.free(self.params);
         allocator.free(self.ret);
@@ -416,7 +416,7 @@ const Signature = struct {
 
 /// The Java types of the method `md` from its
 /// `@JniMethod(descriptor = "(…)R")`; null for a method that gives none.
-fn descriptorSignature(allocator: Allocator, md: ast.RuntimeMethodDecl) EmitError!?Signature {
+pub fn descriptorSignature(allocator: Allocator, md: ast.RuntimeMethodDecl) EmitError!?Signature {
     const desc = md.jni_descriptor_override orelse return null;
     if (desc.len == 0 or desc[0] != '(') return EmitError.BadDescriptor;
     var params: std.ArrayList([]const u8) = .empty;

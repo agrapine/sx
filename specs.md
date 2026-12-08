@@ -2627,6 +2627,11 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   `@Override`. A method with `@JniMethod(annotation = "pkg.Name")` after its
   return type carries `@pkg.Name` in its place and is a method of its own:
   `postMessage :: (self: *Self, m: *JString) @JniMethod(annotation = "android.webkit.JavascriptInterface") { … }`.
+  A method with `@JniMethod(descriptor = "(…)R")` takes its Java parameter
+  and return types from the descriptor, so it overrides a method that takes
+  an array: `onBufferReceived :: (self: *Self, b: *JObject) @JniMethod(descriptor = "([B)V") { … }`
+  is `void onBufferReceived(byte[] b)`. A descriptor that names another count
+  of parameters than the method takes is a compile error.
 
 ### Alignment and Sections
 
