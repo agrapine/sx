@@ -83,6 +83,10 @@ free the page, and the app does not use the page after.
 
 - The WebView has no file access and no content access. A file URL and a
   file path fail.
+- A page from an `http` or `https` URL loads only in an app that claims the
+  permission `android.permission.INTERNET` at build time, with
+  `@buildOptions().addAndroidPermission`. In an app with no such claim, the
+  load fails.
 - The WebView provider runs the bridge and then `script` before the scripts
   of each page, as the document start script of the WebView support library.
   They run in each frame of the page.
