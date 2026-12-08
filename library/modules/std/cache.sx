@@ -21,6 +21,11 @@
 // after `epoch` gave `at`, so a value read from the source before a `drop`
 // is never kept after it. A write to the source thus goes before the
 // removal of the key from a shared cache, and that removal before `drop`.
+//
+// An entry that expired or whose epoch moved is stale. `get` frees a stale
+// entry that it finds. `put` frees each stale entry of the map of its
+// worker where the map holds twice the entries that it held after the last
+// such sweep, so a map holds its live entries, not each key it ever kept.
 cache :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/mem.sx";
@@ -33,6 +38,9 @@ cache :: scope {
     // are equal to it modulo EPOCHS.
     EPOCHS :: 4096;
 
+    // The count of entries of a map at which `put` sweeps it first.
+    private SWEEP_MIN :: 64;
+
     private Entry :: struct {
         text: string;
         // The `time.monoNs` after which the entry is a miss.
@@ -44,6 +52,8 @@ cache :: scope {
         locked: bool = true;
         mu: io.Mutex = .{};
         entries: HashMap(i64, Entry) = .{};
+        // The count of entries at which `put` sweeps the map.
+        sweepAt: i64 = SWEEP_MIN;
 
         enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
 
@@ -105,7 +115,11 @@ cache :: scope {
             sh.enter();
             defer sh.leave();
             e := sh.entries.getPtr(key) ?? { return null; };
-            if e.expires <= time.monoNs() or e.epoch != self.epoch(key) { return null; }
+            if stale(self, key, e, time.monoNs()) {
+                mem.free(self.alloc, e.text);
+                _ = sh.entries.remove(key);
+                return null;
+            }
             mem.clone(context.allocator, e.text)
         }
 
@@ -116,6 +130,7 @@ cache :: scope {
             sh := shardOf(self);
             sh.enter();
             defer sh.leave();
+            if sh.entries.len >= sh.sweepAt { sweep(self, sh); }
             copy := mem.clone(self.alloc, text);
             expires := time.monoNs() + self.ttlNs;
             if e := sh.entries.getPtr(key) {
@@ -137,6 +152,26 @@ cache :: scope {
     }
 
     private epochOf :: (l: *Local, key: i64) -> *u64 => *l.epochs[key & (EPOCHS - 1)];
+
+    private stale :: (l: *Local, key: i64, e: *Entry, now: i64) -> bool {
+        e.expires <= now or e.epoch != l.epoch(key)
+    }
+
+    private sweep :: (l: *Local, sh: *Shard) {
+        now := time.monoNs();
+        at := 0;
+        while i := sh.entries.nextUsed(at) {
+            key := sh.entries.keys[i];
+            e : *Entry = *sh.entries.values[i];
+            if stale(l, key, e, now) {
+                mem.free(l.alloc, e.text);
+                _ = sh.entries.remove(key);
+            }
+            at = i + 1;
+        }
+        sh.sweepAt = 2 * sh.entries.len;
+        if sh.sweepAt < SWEEP_MIN { sh.sweepAt = SWEEP_MIN; }
+    }
 
     private shardOf :: (l: *Local) -> *Shard {
         i : i64 = 0;
