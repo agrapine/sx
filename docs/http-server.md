@@ -541,7 +541,7 @@ See `examples/http/an-http-client-sends-a-request-body-in-parts-and-reports-each
 of the EventSource of the WHATWG HTML standard:
 
 ```sx
-es := sse.open("https://host/events", "Authorization: Bearer t\r\n", opts);
+es := sse.open("https://host/events", "Authorization: Bearer t\r\n", lastEventId, opts);
 while true {
     part := es.next() catch |e| { … break; };   // Refused, Url, Header, Canceled
     match part {
@@ -554,11 +554,16 @@ es.close();
 ```
 
 - The first `next` connects. Each request sends `Accept: text/event-stream`
-  and `Cache-Control: no-cache`, and `Last-Event-ID` once an event set one.
-  A header line of the caller that names one of these is `Error.Header`.
+  and `Cache-Control: no-cache`, and `Last-Event-ID` where the last event ID
+  is not empty. The last event ID is the `lastEventId` given to `open` until
+  an event sets one. A header line of the caller that names one of these
+  fields, or a `lastEventId` that holds CR, LF or NUL, is `Error.Header`.
 - A status other than 200, or a Content-Type other than
   `text/event-stream`, closes the client and raises `Error.Refused` with the
-  status. A later `next` raises `Error.Closed`.
+  status. A later `next` raises `Error.Closed`. `es.lastEventId()` gives the
+  ID that the next connection sends, and
+  `sse.open(url, headers, es.lastEventId(), opts)` gives a client that goes
+  on after the last event of the closed one.
 - A connection that ends, or that cannot be made, gives `.lost`. The next
   `next` waits `retryMs` (3000 at `open`, set by a `retry` field) through
   `context.io`, then connects again. The last event ID carries over to the
@@ -572,8 +577,9 @@ es.close();
   `ClientOpts.maxResponseBytes` bounds the event that the client parses:
   past it, the connection is `.lost` with `ClientErr.TooLarge`.
 
-See `library/modules/std/http/client.test.sx` and
-`library/modules/std/http/sse.test.sx`.
+See `library/modules/std/http/client.test.sx`,
+`library/modules/std/http/sse.test.sx` and
+`examples/http/an-sse-client-follows-a-stream-after-a-given-event-id-and-after-a-refusal.sx`.
 
 ---
 
