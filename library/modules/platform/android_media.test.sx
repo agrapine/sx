@@ -15,7 +15,9 @@
 // of android.media.MediaPlayer, MediaExtractor and the AssetManager, and a
 // fake AImageReader. It prints what the UI thread and the probe do with each
 // MediaPlayer. A MediaExtractor finds an audio track and a video track that
-// turns 90 degrees.
+// turns 90 degrees. The setDataSource of a MediaExtractor throws an
+// IOException for an asset of a .wmv or a .bin file, and the one of a
+// MediaPlayer for an asset of a .bin file.
 mediaTest :: scope {
     Fake :: struct {
         kind: string;
@@ -37,6 +39,10 @@ mediaTest :: scope {
     // The image that the reader gives next, and whether the probe may run.
     gImage : ?*FakeImage = null;
     gProbeGo : atomic.Atomic(i32) = .{ value = 0 };
+    // The exception that a call threw and that no caller took yet.
+    gThrown : ?*void = null;
+    // The AssetFileDescriptors that openFd gave and that are not closed.
+    gOpenAssets : i64 = 0;
 
     gTable : [229]*void = ---;
     gTablePtr : *void = null;
@@ -65,9 +71,9 @@ mediaTest :: scope {
     fakeIsSame :: (env: *void, a: *void, b: *void) -> u8 @abi(.c) { if a == b then 1 else 0 }
     fakePushFrame :: (env: *void, capacity: i32) -> i32 @abi(.c) { 0 }
     fakePopFrame :: (env: *void, result: *void) -> *void @abi(.c) { null }
-    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
-    fakeExceptionOccurred :: (env: *void) -> ?*void @abi(.c) { null }
-    fakeExceptionClear :: (env: *void) @abi(.c) { }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { if gThrown != null then 1 else 0 }
+    fakeExceptionOccurred :: (env: *void) -> ?*void @abi(.c) { gThrown }
+    fakeExceptionClear :: (env: *void) @abi(.c) { gThrown = null; }
     fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
     fakeFieldId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internField(name, sig) }
     // Build.VERSION.SDK_INT.
@@ -121,7 +127,10 @@ mediaTest :: scope {
         self := obj as *Fake;
         if name == "getContext" { return *gContext; }
         if name == "getAssets" { return keep(Fake{ kind = "assets" }); }
-        if name == "openFd" { return keep(Fake{ kind = "asset", text = @vaArg(*Fake, *ap).text }); }
+        if name == "openFd" {
+            gOpenAssets += 1;
+            return keep(Fake{ kind = "asset", text = @vaArg(*Fake, *ap).text });
+        }
         if name == "getFileDescriptor" { return keep(Fake{ kind = "fd", text = self.text }); }
         if name == "getTrackFormat" {
             k := @vaArg(i32, *ap);
@@ -168,7 +177,10 @@ mediaTest :: scope {
         if self.kind == "extractor" {
             if name == "setDataSource" {
                 source := @vaArg(*Fake, *ap);
-                if source.kind == "fd" {
+                if source.kind == "fd" and (slice.endsWith(source.text, ".wmv") or slice.endsWith(source.text, ".bin")) {
+                    gOut.print("  the probe cannot read the asset {}\n", source.text);
+                    gThrown = keep(Fake{ kind = "java/io/IOException" });
+                } else if source.kind == "fd" {
                     offset := @vaArg(i64, *ap);
                     gOut.print("  the probe reads the asset {} at {}, {} bytes\n", source.text, offset, @vaArg(i64, *ap));
                 } else {
@@ -180,6 +192,7 @@ mediaTest :: scope {
             return;
         }
         if self.kind == "asset" {
+            gOpenAssets -= 1;
             gOut.print("  the asset {} closes\n", self.text);
             return;
         }
@@ -188,7 +201,10 @@ mediaTest :: scope {
             gOut.print("  player {}: {} to the {}\n", self.number, name, @vaArg(*Fake, *ap).kind);
         } else if name == "setDataSource" {
             source := @vaArg(*Fake, *ap);
-            if source.kind == "fd" {
+            if source.kind == "fd" and slice.endsWith(source.text, ".bin") {
+                gOut.print("  player {} cannot read the asset {}\n", self.number, source.text);
+                gThrown = keep(Fake{ kind = "java/io/IOException" });
+            } else if source.kind == "fd" {
                 offset := @vaArg(i64, *ap);
                 gOut.print("  player {} reads the asset {} at {}, {} bytes\n", self.number, source.text, offset, @vaArg(i64, *ap));
             } else {
@@ -316,6 +332,8 @@ mediaTest :: scope {
         gPlayers = .{};
         gReaders = 0;
         gImage = null;
+        gThrown = null;
+        gOpenAssets = 0;
         gProbeGo.store(0, .release);
         e := install();
         plat.wakeFd = androidStubs.WAKE_FD;
@@ -541,5 +559,28 @@ mediaTest :: scope {
             mediaTest.picture(p.frame?!);
         }
         try g.expect("expected/android_media_frame_turns.txt");
+    }
+}
+
+@test("an Android media player closes an asset that it or its probe cannot read") {
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := AndroidPlatform{};
+        mediaTest.start(*g, *plat);
+        defer mediaTest.stop();
+        noise := AndroidMediaPlayer.open(*plat, "assets/noise.wmv")?!;
+        mediaTest.serve(*plat, "the UI thread makes the player of an asset that the probe cannot read");
+        mediaTest.probe(*plat, noise);
+        junk := AndroidMediaPlayer.open(*plat, "assets/junk.bin")?!;
+        mediaTest.serve(*plat, "the UI thread makes the player of an asset that it cannot read");
+        mediaTest.said(junk);
+        try test.expectEqual(mediaTest.gOpenAssets, 0);
+        noise.close();
+        junk.close();
+        mediaTest.serve(*plat, "the app closes the players");
+        try g.expect("expected/android_media_unreadable_assets.txt");
     }
 }
