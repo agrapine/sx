@@ -3,7 +3,8 @@
 // `audio.openOutput(rate, channels, fill)` opens the default output
 // device and calls `fill` from the device's own audio thread for each
 // buffer of interleaved `f32` frames. macOS drives it through a CoreAudio
-// output unit; on other targets it raises `.Unsupported`.
+// output unit, and Android from API 26 through an AAudio stream; on other
+// targets, and on Android before API 26, it raises `.Unsupported`.
 //
 // `fill` runs on a real-time thread under the default context: it must
 // write every sample of `frames` and return without blocking, locking or
@@ -23,6 +24,8 @@ audio :: scope {
     @import "modules/std/mem.sx";
     @import "modules/std/fs.sx";
     @import "modules/std/list.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/thread.sx";
     libopus :: @import "vendors/opus/opus.sx";
 
     Error :: error {
@@ -41,11 +44,14 @@ audio :: scope {
         // What the device took: callbacks come at `rate`, with
         // `channels` interleaved samples per frame, `bufferFrames` frames
         // per device buffer (a callback's count can differ by a few
-        // frames when the device runs at another rate).
+        // frames when the device runs at another rate). On Android,
+        // `bufferFrames` is the burst of the stream, the frames that a
+        // callback usually gets.
         rate: i32;
         channels: i32;
         bufferFrames: i32;
         fill: Fill;
+        // The CoreAudio unit on macOS, and the `AAudioOutput` on Android.
         unit: *void;
         alloc: Allocator;
 
@@ -55,6 +61,9 @@ audio :: scope {
                 AudioOutputUnitStop(self.unit);
                 AudioUnitUninitialize(self.unit);
                 AudioComponentInstanceDispose(self.unit);
+            }
+            inline if @host.os == .android {
+                closeAAudio(self);
             }
             mem.free(self.alloc, self);
         }
@@ -66,7 +75,11 @@ audio :: scope {
         inline if @host.os == .macos {
             return openCoreAudio(rate, channels, fill, bufferFrames);
         } else {
-            raise .Unsupported;
+            inline if @host.os == .android {
+                return openAAudio(rate, channels, fill, bufferFrames);
+            } else {
+                raise .Unsupported;
+            }
         }
     }
 
@@ -193,6 +206,201 @@ audio :: scope {
         if AudioOutputUnitStart(unit) != 0 {
             AudioUnitUninitialize(unit);
             raise .Device;
+        }
+    }
+
+    // ── AAudio ───────────────────────────────────────────────────────────
+    //
+    // libaaudio.so exists from API 26, and an app with a lower minimum SDK
+    // loads on a device without it: the functions come through dlopen.
+    // AAudio calls the data callback on a thread of its own. When the
+    // stream disconnects, as when the user removes headphones, the error
+    // callback starts a thread that opens a stream again on the device that
+    // plays now: a callback of the stream must not close it.
+
+    inline if @host.os == .android {
+        AAUDIO_OK                        :i32: 0;
+        AAUDIO_FORMAT_PCM_FLOAT          :i32: 2;
+        AAUDIO_PERFORMANCE_MODE_LOW_LATENCY :i32: 12;
+        AAUDIO_CALLBACK_RESULT_CONTINUE  :i32: 0;
+        AAUDIO_ERROR_DISCONNECTED        :i32: -899;
+
+        DataCallback  :: (stream: *void, user: *void, data: *void, frames: i32) -> i32 @abi(.c);
+        ErrorCallback :: (stream: *void, user: *void, result: i32) -> void @abi(.c);
+
+        // The functions of libaaudio.so that the output calls.
+        AAudioLib :: struct {
+            createStreamBuilder: (builder: **void) -> i32 @abi(.c);
+            setSampleRate: (builder: *void, rate: i32) -> void @abi(.c);
+            setChannelCount: (builder: *void, channels: i32) -> void @abi(.c);
+            setFormat: (builder: *void, format: i32) -> void @abi(.c);
+            setPerformanceMode: (builder: *void, mode: i32) -> void @abi(.c);
+            setDataCallback: (builder: *void, callback: DataCallback, user: *void) -> void @abi(.c);
+            setErrorCallback: (builder: *void, callback: ErrorCallback, user: *void) -> void @abi(.c);
+            openStream: (builder: *void, stream: **void) -> i32 @abi(.c);
+            deleteBuilder: (builder: *void) -> i32 @abi(.c);
+            requestStart: (stream: *void) -> i32 @abi(.c);
+            requestStop: (stream: *void) -> i32 @abi(.c);
+            close: (stream: *void) -> i32 @abi(.c);
+            getSampleRate: (stream: *void) -> i32 @abi(.c);
+            getChannelCount: (stream: *void) -> i32 @abi(.c);
+            getFramesPerBurst: (stream: *void) -> i32 @abi(.c);
+            setBufferSizeInFrames: (stream: *void, frames: i32) -> i32 @abi(.c);
+        }
+
+        private gAAudio : ?AAudioLib = null;
+        private gAAudioTried : bool = false;
+
+        // The functions of libaaudio.so; null on a device before API 26.
+        aaudioLib :: () -> ?AAudioLib {
+            if gAAudioTried { return gAAudio; }
+            gAAudioTried = true;
+            lib := c.dlopen("libaaudio.so", c.RTLD_NOW) ?? return null;
+            gAAudio = AAudioLib{
+                createStreamBuilder = (c.dlsym(lib, "AAudio_createStreamBuilder") ?? return null) as (**void) -> i32 @abi(.c),
+                setSampleRate = (c.dlsym(lib, "AAudioStreamBuilder_setSampleRate") ?? return null) as (*void, i32) -> void @abi(.c),
+                setChannelCount = (c.dlsym(lib, "AAudioStreamBuilder_setChannelCount") ?? return null) as (*void, i32) -> void @abi(.c),
+                setFormat = (c.dlsym(lib, "AAudioStreamBuilder_setFormat") ?? return null) as (*void, i32) -> void @abi(.c),
+                setPerformanceMode = (c.dlsym(lib, "AAudioStreamBuilder_setPerformanceMode") ?? return null) as (*void, i32) -> void @abi(.c),
+                setDataCallback = (c.dlsym(lib, "AAudioStreamBuilder_setDataCallback") ?? return null) as (*void, DataCallback, *void) -> void @abi(.c),
+                setErrorCallback = (c.dlsym(lib, "AAudioStreamBuilder_setErrorCallback") ?? return null) as (*void, ErrorCallback, *void) -> void @abi(.c),
+                openStream = (c.dlsym(lib, "AAudioStreamBuilder_openStream") ?? return null) as (*void, **void) -> i32 @abi(.c),
+                deleteBuilder = (c.dlsym(lib, "AAudioStreamBuilder_delete") ?? return null) as (*void) -> i32 @abi(.c),
+                requestStart = (c.dlsym(lib, "AAudioStream_requestStart") ?? return null) as (*void) -> i32 @abi(.c),
+                requestStop = (c.dlsym(lib, "AAudioStream_requestStop") ?? return null) as (*void) -> i32 @abi(.c),
+                close = (c.dlsym(lib, "AAudioStream_close") ?? return null) as (*void) -> i32 @abi(.c),
+                getSampleRate = (c.dlsym(lib, "AAudioStream_getSampleRate") ?? return null) as (*void) -> i32 @abi(.c),
+                getChannelCount = (c.dlsym(lib, "AAudioStream_getChannelCount") ?? return null) as (*void) -> i32 @abi(.c),
+                getFramesPerBurst = (c.dlsym(lib, "AAudioStream_getFramesPerBurst") ?? return null) as (*void) -> i32 @abi(.c),
+                setBufferSizeInFrames = (c.dlsym(lib, "AAudioStream_setBufferSizeInFrames") ?? return null) as (*void, i32) -> i32 @abi(.c),
+            };
+            gAAudio
+        }
+
+        // The stream of an output and what opens it again. `stream`,
+        // `closed`, `reopening` and `reopener` are under `mutex`.
+        AAudioOutput :: struct {
+            lib: AAudioLib;
+            stream: ?*void = null;
+            // The frames of the buffer that the app asked for.
+            asked: i32;
+            mutex: c.MutexBuf = .{};
+            closed: bool = false;
+            reopening: bool = false;
+            reopener: ?thread.Thread = null;
+        }
+
+        aaudioData :: (stream: *void, user: *void, data: *void, frames: i32) -> i32 @abi(.c) {
+            out := user as *Output;
+            samples : []f32 = ---;
+            samples.ptr = data;
+            samples.len = frames as i64 * out.channels as i64;
+            fill := out.fill;
+            fill(samples, out.channels);
+            AAUDIO_CALLBACK_RESULT_CONTINUE
+        }
+
+        aaudioError :: (stream: *void, user: *void, result: i32) @abi(.c) {
+            if result != AAUDIO_ERROR_DISCONNECTED { return; }
+            out := user as *Output;
+            state := out.unit as *AAudioOutput;
+            c.pthread_mutex_lock(*state.mutex);
+            defer c.pthread_mutex_unlock(*state.mutex);
+            if state.closed or state.reopening { return; }
+            if t := state.reopener {
+                done := t;
+                done.join();
+                state.reopener = null;
+            }
+            state.reopening = true;
+            state.reopener = thread.Thread.spawn(aaudioReopen, out) catch {
+                state.reopening = false;
+                return;
+            };
+        }
+
+        aaudioReopen :: (arg: *void) -> *void @abi(.c) {
+            out := arg as *Output;
+            state := out.unit as *AAudioOutput;
+            c.pthread_mutex_lock(*state.mutex);
+            if !state.closed {
+                if s := state.stream {
+                    state.lib.requestStop(s);
+                    state.lib.close(s);
+                    state.stream = null;
+                }
+                if s := startAAudio(out, state) { state.stream = s; }
+            }
+            state.reopening = false;
+            c.pthread_mutex_unlock(*state.mutex);
+            null
+        }
+
+        // Opens and starts a stream at the rate and with the channels of
+        // `out`, and sets what `out` says of the stream. Null where AAudio
+        // refuses.
+        startAAudio :: (out: *Output, state: *AAudioOutput) -> ?*void {
+            lib := state.lib;
+            builder : *void = ---;
+            if lib.createStreamBuilder(*builder) != AAUDIO_OK { return null; }
+            lib.setSampleRate(builder, out.rate);
+            lib.setChannelCount(builder, out.channels);
+            lib.setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+            lib.setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            lib.setDataCallback(builder, aaudioData, out);
+            lib.setErrorCallback(builder, aaudioError, out);
+            stream : *void = ---;
+            opened := lib.openStream(builder, *stream);
+            lib.deleteBuilder(builder);
+            if opened != AAUDIO_OK { return null; }
+            burst := lib.getFramesPerBurst(stream);
+            if burst > 0 {
+                bursts := (state.asked + burst - 1) / burst;
+                lib.setBufferSizeInFrames(stream, (if bursts < 1 then 1 else bursts) * burst);
+                out.bufferFrames = burst;
+            }
+            out.rate = lib.getSampleRate(stream);
+            out.channels = lib.getChannelCount(stream);
+            if lib.requestStart(stream) != AAUDIO_OK {
+                lib.close(stream);
+                return null;
+            }
+            stream
+        }
+
+        openAAudio :: (rate: i32, channels: i32, fill: Fill, bufferFrames: i32) -> (*Output, !Error) {
+            lib := aaudioLib() ?? { raise .Unsupported; };
+            state := mem.make(context.allocator, AAudioOutput{ lib = lib, asked = bufferFrames });
+            out := mem.make(context.allocator, Output{ rate = rate, channels = channels, bufferFrames = bufferFrames, fill = fill, unit = state, alloc = context.allocator });
+            c.pthread_mutex_lock(*state.mutex);
+            stream := startAAudio(out, state);
+            state.stream = stream;
+            c.pthread_mutex_unlock(*state.mutex);
+            if stream == null {
+                mem.free(context.allocator, state);
+                mem.free(context.allocator, out);
+                raise .Device;
+            }
+            return out;
+        }
+
+        // Ends the thread that opens the stream again, and then the stream.
+        closeAAudio :: (out: *Output) {
+            state := out.unit as *AAudioOutput;
+            c.pthread_mutex_lock(*state.mutex);
+            state.closed = true;
+            reopener := state.reopener;
+            state.reopener = null;
+            c.pthread_mutex_unlock(*state.mutex);
+            if t := reopener {
+                running := t;
+                running.join();
+            }
+            if s := state.stream {
+                state.lib.requestStop(s);
+                state.lib.close(s);
+            }
+            mem.free(out.alloc, state);
         }
     }
 
