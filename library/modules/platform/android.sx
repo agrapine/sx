@@ -648,10 +648,12 @@ AndroidPress :: struct {
     held: bool = false;
 }
 
-// The text toolbar over the focused field. `serial` is one more for each
-// toolbar the render thread opens. The box is the caret's, in the view's
-// pixels. `cut` is whether Cut and Copy show, and `selectAll` whether Select
-// all shows; Paste shows while the clipboard holds a clip.
+// The text toolbar over the focused field, or over the selection of text
+// that is not editable that the root offers. `serial` is one more for each
+// toolbar the render thread opens. The box is the caret's, or the one of the
+// selection and its handles, in the view's pixels. `cut`, `copy` and
+// `selectAll` are whether Cut, Copy and Select all show, and `paste` whether
+// Paste shows while the clipboard holds a clip.
 AndroidTextMenu :: struct {
     serial: i32;
     left: i32;
@@ -659,6 +661,8 @@ AndroidTextMenu :: struct {
     right: i32;
     bottom: i32;
     cut: bool;
+    copy: bool;
+    paste: bool;
     selectAll: bool;
 }
 
@@ -820,6 +824,14 @@ AndroidPlatform :: struct {
     longPress:   ?Point = null;
     menuOpen:    ?i32 = null;
     menuSerial:  i32 = 0;
+
+    // The render thread's own: the selection of text that is not editable
+    // that the root offered last, whether that offer asked for the text
+    // toolbar, and the serial of the toolbar over the selection while the
+    // offers ask for it and it did not end.
+    offer:       ?SelectionOffer = null;
+    offerAsked:  bool = false;
+    offerMenu:   ?i32 = null;
 
     // The system clipboard, which the first `sxAndroidAttachTextInput` takes
     // and which any thread reads and writes.
@@ -2179,12 +2191,15 @@ sxAndroidAutofill :: (plat: *AndroidPlatform, values: *SparseArray) {
 //
 // The text toolbar is the floating ActionMode of the view, from API 23. The
 // render thread opens it for a long press on the focused field, and posts the
-// caret's box and the items the field takes as they change. The UI thread
+// caret's box and the items the field takes as they change. A touch that goes
+// down, an edit that types, a key of the keyboard and a focus that moves
+// close the field's toolbar. While no field has the focus, the render thread
+// opens it over the selection of text that is not editable as the root's
+// offer asks for it, and closes it as the offer stops asking. The UI thread
 // starts the toolbar through the shell's callback, and each item it picks
-// reaches the render thread as the key of its edit. A touch that goes down,
-// an edit that types, a key of the keyboard and a focus that moves close the
-// toolbar. The toolbar ends on the UI thread as the user picks Cut, Copy or
-// Paste or presses Back, and the render thread hears it.
+// reaches the render thread as the key of its edit. The toolbar ends on the
+// UI thread as the user picks Cut, Copy or Paste or presses Back, and the
+// render thread hears it.
 
 // The edits of the text toolbar, in the order its items show.
 private ANDROID_TEXT_EDITS :: .[LogicalKey.cut, LogicalKey.copy, LogicalKey.paste, LogicalKey.selectAll];
@@ -2216,8 +2231,7 @@ private sxAndroidClipText :: (board: AndroidClipboard) -> ?string {
 
 // Render thread, from `focusSession`: a long press that went down on the
 // focused field opens the text toolbar, and commits a live mark, so the IME
-// starts over. A toolbar the UI thread ended is closed. The toolbar the
-// render thread wants goes to the UI thread as it changes.
+// starts over.
 sxAndroidFollowTextMenu :: (plat: *AndroidPlatform, session: ?*TextInputSession) {
     if at := plat.longPress {
         plat.longPress = null;
@@ -2232,17 +2246,43 @@ sxAndroidFollowTextMenu :: (plat: *AndroidPlatform, session: ?*TextInputSession)
             }
         }
     }
+    sxAndroidPostTextMenu(plat);
+}
+
+// Render thread, from `offerSelection`: an offer that asks for the text
+// toolbar after one that did not opens it over the selection, and an offer
+// that does not ask closes it. An offer asks while its `menu` is set over a
+// frame.
+sxAndroidFollowOffer :: (plat: *AndroidPlatform, offer: ?SelectionOffer) {
+    asks := false;
+    if o := offer { asks = o.menu and o.frame != null; }
+    if asks and !plat.offerAsked {
+        plat.menuSerial += 1;
+        plat.offerMenu = plat.menuSerial;
+    }
+    if !asks { plat.offerMenu = null; }
+    plat.offer = offer;
+    plat.offerAsked = asks;
+    sxAndroidPostTextMenu(plat);
+}
+
+// Render thread: a toolbar the UI thread ended is closed. The toolbar the
+// render thread wants goes to the UI thread as it changes: the one over the
+// focused field, and while no field has the focus, the one over the offered
+// selection.
+sxAndroidPostTextMenu :: (plat: *AndroidPlatform) {
     fd := plat.wakeFd ?? return;
     scale := plat.viewport().dpiScale;
     c.pthread_mutex_lock(*plat.uiMutex);
-    if open := plat.menuOpen {
-        if ended := plat.menuEnded {
-            if ended == open { plat.menuOpen = null; }
-        }
+    if ended := plat.menuEnded {
+        if open := plat.menuOpen { if ended == open { plat.menuOpen = null; } }
+        if open := plat.offerMenu { if ended == open { plat.offerMenu = null; } }
     }
     wanted : ?AndroidTextMenu = null;
-    if open := plat.menuOpen {
-        if s := session { wanted = sxAndroidTextMenuOf(plat, open, s, scale); }
+    if s := plat.session {
+        if open := plat.menuOpen { wanted = sxAndroidTextMenuOf(plat, open, s, scale); }
+    } else if open := plat.offerMenu {
+        wanted = sxAndroidSelectionMenuOf(open, plat.offer?!, scale);
     }
     changed := wanted != plat.menuWanted;
     plat.menuWanted = wanted;
@@ -2263,7 +2303,29 @@ sxAndroidTextMenuOf :: (plat: *AndroidPlatform, serial: i32, session: *TextInput
         right = ((f.origin.x + f.size.width) * scale) as i32,
         bottom = ((f.origin.y + f.size.height) * scale) as i32,
         cut = !secure and session.hasSelection(),
+        copy = !secure and session.hasSelection(),
+        paste = true,
         selectAll = !secure and (session.anchor > 0 or session.caret < session.committed.len),
+    }
+}
+
+// The toolbar `serial` over the offered selection and its handles, which
+// asks for it, in the view's pixels. As on a TextView whose text is not
+// editable, Copy shows, and Select all while some of the text is not
+// selected.
+sxAndroidSelectionMenuOf :: (serial: i32, offer: SelectionOffer, scale: f32) -> AndroidTextMenu {
+    f := offer.frame?!;
+    if handles := offer.handles { f = f.union(handles); }
+    AndroidTextMenu{
+        serial = serial,
+        left = (f.origin.x * scale) as i32,
+        top = (f.origin.y * scale) as i32,
+        right = (f.maxX() * scale) as i32,
+        bottom = (f.maxY() * scale) as i32,
+        cut = false,
+        copy = true,
+        paste = false,
+        selectAll = !offer.whole,
     }
 }
 
@@ -2282,7 +2344,9 @@ sxAndroidServeTextMenu :: (plat: *AndroidPlatform, view: *JView, wanted: ?Androi
         if shown.serial == w.serial {
             if mode := plat.menuMode {
                 plat.menuShown = w;
-                if w.cut != shown.cut or w.selectAll != shown.selectAll { (mode as *ActionMode).invalidate(); }
+                if w.cut != shown.cut or w.copy != shown.copy or w.paste != shown.paste or w.selectAll != shown.selectAll {
+                    (mode as *ActionMode).invalidate();
+                }
                 if w.left != shown.left or w.top != shown.top or w.right != shown.right or w.bottom != shown.bottom {
                     (mode as *ActionMode).invalidateContentRect();
                 }
@@ -2318,16 +2382,18 @@ sxAndroidCreateTextMenu :: (plat: *AndroidPlatform, menu: *JMenu) -> bool {
 }
 
 // UI thread, from the callback's onPrepareActionMode: Cut, Copy and Select
-// all show as the render thread said, and Paste while the clipboard holds a
-// clip.
+// all show as the render thread said, and Paste where it said so while the
+// clipboard holds a clip.
 sxAndroidPrepareTextMenu :: (plat: *AndroidPlatform, menu: *JMenu) {
     shown := plat.menuShown ?? return;
     paste := false;
-    if board := plat.clipboard { paste = (board.manager as *ClipboardManager).hasPrimaryClip(); }
+    if shown.paste {
+        if board := plat.clipboard { paste = (board.manager as *ClipboardManager).hasPrimaryClip(); }
+    }
     for edit in ANDROID_TEXT_EDITS {
         visible := match edit {
             case .cut: shown.cut;
-            case .copy: shown.cut;
+            case .copy: shown.copy;
             case .paste: paste;
             else: shown.selectAll;
         };
@@ -2352,8 +2418,8 @@ sxAndroidTextMenuItem :: (plat: *AndroidPlatform, mode: *ActionMode, item: *JMen
     false
 }
 
-// UI thread, from the callback's onGetContentRect: the caret's box, which the
-// toolbar shows over.
+// UI thread, from the callback's onGetContentRect: the box the toolbar shows
+// over.
 sxAndroidTextMenuRect :: (plat: *AndroidPlatform, rect: *JRect) {
     if shown := plat.menuShown { rect.set(shown.left, shown.top, shown.right, shown.bottom); }
 }
@@ -2916,5 +2982,17 @@ impl Platform for AndroidPlatform {
         }
         sxAndroidPostAutofill(self, sxAndroidAutofillField(self, session));
         sxAndroidFollowTextMenu(self, session);
+    }
+
+    // Takes the selection of text that is not editable that the root offers,
+    // which the app hands on after each frame. While the offer asks for the
+    // copy menu and no field has the focus, the text toolbar shows over the
+    // selection and its handles: Copy, and Select all while some of the text
+    // is not selected. Each reaches the root as its key. The toolbar closes
+    // as the offer stops asking, which it does while a finger moves the
+    // selection. One that Copy or Back closed opens again once the offer
+    // stops asking and asks again.
+    offerSelection :: (self: *AndroidPlatform, offer: ?SelectionOffer) {
+        sxAndroidFollowOffer(self, offer);
     }
 }
