@@ -258,6 +258,55 @@ test "a method with an annotation carries it in place of @Override" {
     try std.testing.expect(std.mem.indexOf(u8, out, "@Override") == null);
 }
 
+test "a method's descriptor gives its Java types, arrays included" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const int_ty = try makeTypeExpr(aa, "i32");
+    const object_ty = try makePointer(aa, try makeTypeExpr(aa, "void"));
+    const body = try makeBodyMarker(aa);
+
+    const member: ast.RuntimeClassMember = .{ .method = .{
+        .name = "onRequestPermissionsResult",
+        .params = &.{ self_ty, int_ty, object_ty, object_ty },
+        .param_names = &.{ "self", "requestCode", "permissions", "grantResults" },
+        .return_type = null,
+        .jni_descriptor_override = "(I[Ljava/lang/String;[I)V",
+        .body = body,
+    } };
+    const fcd: ast.RuntimeClassDecl = .{
+        .name = "SxApp",
+        .runtime_path = "co/sample/SxApp",
+        .runtime = .jni_class,
+        .is_main = true,
+        .members = &.{member},
+    };
+    const out = try emit.emitJavaSource(a, &fcd, .{});
+    defer a.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "    @Override\n    public void onRequestPermissionsResult(int requestCode, java.lang.String[] permissions, int[] grantResults) {\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "private native void sx_onRequestPermissionsResult(int requestCode, java.lang.String[] permissions, int[] grantResults);") != null);
+
+    const short: ast.RuntimeClassMember = .{ .method = .{
+        .name = "onBufferReceived",
+        .params = &.{ self_ty, object_ty },
+        .param_names = &.{ "self", "buffer" },
+        .return_type = null,
+        .jni_descriptor_override = "([B[B)V",
+        .body = body,
+    } };
+    const mismatched: ast.RuntimeClassDecl = .{
+        .name = "SxListener",
+        .runtime_path = "co/sample/SxListener",
+        .runtime = .jni_class,
+        .members = &.{short},
+    };
+    try std.testing.expectError(emit.EmitError.BadDescriptor, emit.emitJavaSource(a, &mismatched, .{}));
+}
+
 test "declaration-only methods are skipped" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
