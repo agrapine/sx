@@ -454,6 +454,8 @@ glyphs.addSystemFaces();
 fluent.Label{ text = "Price 184.25", family = UI_MONOSPACE };
 ```
 
+On Android, `addSystemFaces()` loads the fonts that the device's `/system/etc/fonts.xml` names: the family `sans-serif` as `SYSTEM_UI` and `monospace` as `UI_MONOSPACE`, at the weights, styles and axis values that fonts.xml gives. The variable Roboto of Android 14 thus draws at the weights 100 to 900, upright and italic. `addAndroidFaces(system)` loads the same faces from an `AndroidSystem`: the files of the device, or those of an `AndroidImage`, the system image of an emulator. The families that fonts.xml gives no name are the fallback chain. A code point that a face of a font file holds no glyph for is set in the first family that holds one, in its font nearest to the face's weight and italic. A code point before a variation selector 16 tries the emoji families first, and one before a variation selector 15 tries the other families first. The cache draws the fonts of outlines and of colour bitmaps (CBDT). It passes over a font of colour layers (COLR), such as the `NotoColorEmoji.ttf` of Android 14, and sets emoji in the CBDT `NotoColorEmojiLegacy.ttf`. `addFace` takes the index of a font of a collection, such as Noto CJK's `.ttc`. The GLES3 offscreen target sets its text in the fonts of the API 34 system image of the Android SDK, as a device of that image sets it.
+
 Text names the OpenType features it is shaped with the same way, as a component's `features` and a `fluent.Font`'s: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
 
 ```sx
