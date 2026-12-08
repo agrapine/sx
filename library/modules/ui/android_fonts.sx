@@ -1,0 +1,297 @@
+// The system fonts of an Android system as its `/system/etc/fonts.xml`
+// names them, read from the files of the device or from the system image of
+// an emulator.
+@import "modules/std.sx";
+@import "modules/std/strconv.sx";
+@import "modules/platform/android_image.sx";
+@import "modules/ui/opentype.sx";
+
+// The files of an Android system: the device's own where `image` is null,
+// else those of the `system` partition of `image`.
+AndroidSystem :: struct {
+    image: ?*AndroidImage = null;
+
+    // The bytes of the file at `path`, from context.allocator; null where
+    // there is none.
+    read :: (self: *AndroidSystem, path: string) -> ?string {
+        if image := self.image { return image.read(path); }
+        bytes, err := fs.readFile(path);
+        if err { return null; }
+        bytes
+    }
+
+    // The bytes `from` to `from + len` of the file at `path`, from
+    // context.allocator; null where there is no such file, or it ends before
+    // them.
+    readRange :: (self: *AndroidSystem, path: string, from: i64, len: i64) -> ?string {
+        if image := self.image { return image.readRange(path, from, len); }
+        file, err := fs.openFile(path, .read);
+        if err { return null; }
+        defer file.close();
+        out := context.allocator.alloc(u8, len);
+        got := 0;
+        while got < len {
+            n := file.readAt(out[got..len], from + got) catch 0;
+            if n == 0 {
+                context.allocator.free(out);
+                return null;
+            }
+            got += n;
+        }
+        out
+    }
+}
+
+ANDROID_FONTS_XML :: "/system/etc/fonts.xml";
+ANDROID_FONTS_DIR :: "/system/fonts/";
+
+// A font of a family of fonts.xml: the font `index` of the collection, or
+// the font, in the file `file` of `ANDROID_FONTS_DIR`, at the instance of
+// `axes` where it is a variable font. A font that is `fallbackFor` a family
+// stands in for that family alone.
+AndroidFont :: struct {
+    file: string;
+    index: i64 = 0;
+    weight: i64 = 400;
+    italic: bool = false;
+    fallbackFor: ?string = null;
+    axes: List(FontAxis) = .{};
+}
+
+// A family of fonts.xml: a named one, or a fallback, which has no name. A
+// fallback's `lang` names the languages and scripts it is for, `und-Zsye`
+// emoji; null where fonts.xml names none.
+AndroidFamily :: struct {
+    name: ?string = null;
+    lang: ?string = null;
+    fonts: List(AndroidFont) = .{};
+
+    // Gives back the family's fonts and their axes.
+    deinit :: (self: *AndroidFamily) {
+        for *font in self.fonts.items { font.axes.deinit(); }
+        self.fonts.deinit();
+    }
+}
+
+// The value of the attribute `name` of the tag `tag`, the text from its name
+// to its `>`; null where it has none.
+private attribute :: (tag: string, name: string) -> ?string {
+    i := 0;
+    while i + name.len + 2 <= tag.len {
+        before := if i == 0 then ' ' else tag[i - 1];
+        if (before == ' ' or before == '\n' or before == '\t') and tag[i..i + name.len] == name and tag[i + name.len] == '=' {
+            quote := tag[i + name.len + 1];
+            start := i + name.len + 2;
+            end := start;
+            while end < tag.len and tag[end] != quote { end += 1; }
+            return tag[start..end];
+        }
+        i += 1;
+    }
+    null
+}
+
+private isSpace :: (c: u8) -> bool => c == ' ' or c == '\n' or c == '\t' or c == '\r';
+
+private trim :: (s: string) -> string {
+    start := 0;
+    end := s.len;
+    while start < end and isSpace(s[start]) { start += 1; }
+    while end > start and isSpace(s[end - 1]) { end -= 1; }
+    s[start..end]
+}
+
+private number :: (s: ?string, otherwise: i64) -> i64 {
+    text := s ?? return otherwise;
+    n := 0;
+    for c in text {
+        if c < '0' or c > '9' { return otherwise; }
+        n = n * 10 + (c - '0') as i64;
+    }
+    n
+}
+
+// The families of the fonts.xml `xml`, in its order. Their strings are
+// slices of `xml`.
+parseFontsXml :: (xml: string) -> List(AndroidFamily) {
+    families := List(AndroidFamily){};
+    // The font whose file name the text after its tag gives.
+    font : ?AndroidFont = null;
+    // The tag of the last font of the last family is open: an `<axis>` tag
+    // gives an axis of that font.
+    fontOpen := false;
+    textStart := 0;
+    i := 0;
+    while i < xml.len {
+        if xml[i] != '<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= xml.len and xml[i..i + 4] == "<!--" {
+            end := i + 4;
+            while end + 3 <= xml.len and xml[end..end + 3] != "-->" { end += 1; }
+            i = end + 3;
+            continue;
+        }
+        end := i;
+        while end < xml.len and xml[end] != '>' { end += 1; }
+        tag := xml[i + 1..end];
+        if f := font {
+            // The file name ends where the font's first child or its end
+            // tag begins.
+            f.file = trim(xml[textStart..i]);
+            fontOpen = families.len > 0 and f.file.len > 0;
+            if fontOpen { families.items[families.len - 1].fonts.append(f); }
+            font = null;
+        }
+        nameStart := if tag.len > 0 and tag[0] == '/' then 1 else 0;
+        nameEnd := nameStart;
+        while nameEnd < tag.len and !isSpace(tag[nameEnd]) and tag[nameEnd] != '/' { nameEnd += 1; }
+        name := tag[nameStart..nameEnd];
+        if nameStart == 1 {
+            if name == "font" { fontOpen = false; }
+        } else if name == "axis" {
+            if fontOpen {
+                if axisTag := attribute(tag, "tag") {
+                    fonts := *families.items[families.len - 1].fonts;
+                    value, err := strconv.parseFloat(f32, attribute(tag, "stylevalue") ?? "");
+                    if !err { fonts.items[fonts.len - 1].axes.append(FontAxis{ tag = axisTag, value = value }); }
+                }
+            }
+        } else if name == "family" {
+            families.append(AndroidFamily{
+                name = attribute(tag, "name"),
+                lang = attribute(tag, "lang"),
+            });
+        } else if name == "font" {
+            font = AndroidFont{
+                file = "",
+                index = number(attribute(tag, "index"), 0),
+                weight = number(attribute(tag, "weight"), 400),
+                italic = (attribute(tag, "style") ?? "") == "italic",
+                fallbackFor = attribute(tag, "fallbackFor"),
+            };
+            fontOpen = false;
+            textStart = end + 1;
+        }
+        i = end + 1;
+    }
+    families
+}
+
+private beU16 :: (b: string, at: i64) -> i64 => (b[at] as i64 << 8) | b[at + 1] as i64;
+private beU32 :: (b: string, at: i64) -> i64 => (beU16(b, at) << 16) | beU16(b, at + 2);
+
+// The table directory of the font `index` of the font or collection at
+// `path`: where each table is in the file.
+FontTables :: struct {
+    records: string;
+
+    // Where the table `tag` is in the file and how long it is; null where
+    // the font has none.
+    find :: (self: *FontTables, tag: string) -> ?TableSpan {
+        at := 0;
+        while at + 16 <= self.records.len {
+            if self.records[at..at + 4] == tag {
+                return TableSpan{ offset = beU32(self.records, at + 8), len = beU32(self.records, at + 12) };
+            }
+            at += 16;
+        }
+        null
+    }
+}
+
+TableSpan :: struct {
+    offset: i64;
+    len: i64;
+}
+
+// The table directory of the font `index` of the file at `path` of
+// `system`, its records from context.allocator; null where it is no font.
+readFontTables :: (system: *AndroidSystem, path: string, index: i64) -> ?FontTables {
+    head := system.readRange(path, 0, 16) ?? return null;
+    defer context.allocator.free(head);
+    start := 0;
+    if head[0..4] == "ttcf" {
+        if index >= beU32(head, 8) { return null; }
+        at := system.readRange(path, 12 + index * 4, 4) ?? return null;
+        start = beU32(at, 0);
+        context.allocator.free(at);
+    }
+    offsets := system.readRange(path, start, 12) ?? return null;
+    count := beU16(offsets, 4);
+    context.allocator.free(offsets);
+    records := system.readRange(path, start + 12, count * 16) ?? return null;
+    FontTables{ records = records }
+}
+
+// The glyph a `cmap` table maps `cp` to; null where it maps none, or maps
+// it to glyph 0, the missing glyph. It reads the table's Unicode subtable of
+// format 12, else of format 4.
+cmapGlyph :: (cmap: string, cp: i64) -> ?@int(63, .unsigned) {
+    if cmap.len < 4 { return null; }
+    count := beU16(cmap, 2);
+    full : ?i64 = null;
+    basic : ?i64 = null;
+    i := 0;
+    while i < count and 4 + i * 8 + 8 <= cmap.len {
+        r := 4 + i * 8;
+        i += 1;
+        platform := beU16(cmap, r);
+        encoding := beU16(cmap, r + 2);
+        at := beU32(cmap, r + 4);
+        if at + 2 > cmap.len { continue; }
+        format := beU16(cmap, at);
+        unicode := platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10));
+        if !unicode { continue; }
+        if format == 12 and full == null { full = at; }
+        if format == 4 and basic == null { basic = at; }
+    }
+    if at := full {
+        groups := beU32(cmap, at + 12);
+        lo := 0;
+        hi := groups;
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            g := at + 16 + mid * 12;
+            if cp < beU32(cmap, g) {
+                hi = mid;
+            } else if cp > beU32(cmap, g + 4) {
+                lo = mid + 1;
+            } else {
+                return present(beU32(cmap, g + 8) + cp - beU32(cmap, g));
+            }
+        }
+        return null;
+    }
+    at := basic ?? return null;
+    if cp > 0xFFFF { return null; }
+    segments := beU16(cmap, at + 6) / 2;
+    ends := at + 14;
+    starts := ends + segments * 2 + 2;
+    deltas := starts + segments * 2;
+    ranges := deltas + segments * 2;
+    s := 0;
+    while s < segments {
+        if cp <= beU16(cmap, ends + s * 2) {
+            first := beU16(cmap, starts + s * 2);
+            if cp < first { return null; }
+            delta := beU16(cmap, deltas + s * 2);
+            rangeOffset := beU16(cmap, ranges + s * 2);
+            if rangeOffset == 0 { return present((cp + delta) & 0xFFFF); }
+            g := ranges + s * 2 + rangeOffset + (cp - first) * 2;
+            if g + 2 > cmap.len { return null; }
+            glyph := beU16(cmap, g);
+            if glyph == 0 { return null; }
+            return present((glyph + delta) & 0xFFFF);
+        }
+        s += 1;
+    }
+    null
+}
+
+// The glyph `glyph` of a cmap; null where it is glyph 0, the missing glyph.
+private present :: (glyph: i64) -> ?@int(63, .unsigned) {
+    if glyph == 0 { return null; }
+    glyph as @int(63, .unsigned)
+}

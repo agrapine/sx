@@ -24,6 +24,15 @@ and glyphs are opaque pointers on the sx side
 `examples/1627-vendor-kbts-shape-context.sx` pins context + font
 creation in the sx suite).
 
+`c/kb/kb_text_shape.h` differs from upstream in one place:
+`kbts_LoadFont` reads a table of a font that lies before the font's
+table directory. The fonts of a collection after the first share
+tables with the first, as in the CJK collections of Android, and
+upstream reads none of those tables.
+`examples/ui/a-font-of-a-collection-sets-text-in-the-tables-it-shares-with-the-font-before-it.sx`
+pins it.
+
 To upgrade: replace `c/kb/kb_text_shape.h` with a newer upstream copy,
+keep the change above where upstream has none of its own,
 extend `c/kbts_api.h` if the bound surface grows, update this file,
 and rebuild (the object cache keys on source bytes).

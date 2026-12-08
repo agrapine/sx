@@ -6509,7 +6509,9 @@ compiles for every target). The condition folds for comparisons, an `is`
 over a static type, `and` / `or`, `not`, bool literals, module consts with a
 bool-literal value (`ENABLED :: false`), and a field read of a comptime
 struct; an unfoldable condition falls back to a runtime `if`, where both
-branches are checked as usual.
+branches are checked as usual. Each `else if` of an `inline if` is an `inline
+if` too, so `inline if A { … } else if B { … } else { @error("…"); }` lowers
+the one arm its host selects.
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 

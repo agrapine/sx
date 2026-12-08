@@ -9,6 +9,7 @@
 @import "vendors/stb_image/stb_image.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/opentype.sx";
+@import "modules/ui/android_fonts.sx";
 
 inline if @host.os == .macos or @host.os == .ios {
     @import "modules/ui/coretext.sx";
@@ -305,6 +306,14 @@ private featureTag :: (name: string) -> u32 {
 SYSTEM_UI :: "system-ui";
 UI_MONOSPACE :: "ui-monospace";
 
+// The CSS name the fonts.xml family `family` loads under; null for a family
+// that loads under none.
+private androidCssName :: (family: string) -> ?string {
+    if family == "sans-serif" { return SYSTEM_UI; }
+    if family == "monospace" { return UI_MONOSPACE; }
+    null
+}
+
 // A font loaded under the family and weight its app names it by: a font file,
 // or on the Apple hosts a font CoreText gives. Whether a font file is italic
 // and whether it is monospace are read from the file: italic where its OS/2
@@ -322,6 +331,13 @@ Face :: struct {
 
     fontInfo: *void = null;   // heap-allocated stbtt_fontinfo (256 bytes)
     fontData: string = "";    // the font file's bytes, which stbtt and the shaper read in place
+    // The font of a collection the face is, and where its table directory
+    // starts in `fontData`.
+    fontIndex: i64 = 0;
+    fontStart: i64 = 0;
+    // The `CBLC` and `CBDT` tables of a face whose glyphs are colour
+    // bitmaps; null for a face of outlines.
+    bitmaps: ?ColorBitmaps = null;
     // The instance of a variable font the face draws and sets its glyphs
     // at; null for a face of the font's default.
     instance: ?FontInstance = null;
@@ -342,7 +358,7 @@ Face :: struct {
     underline: ?Rule = null;
     strikeout: ?Rule = null;
 
-    // Text shaping (kb_text_shape)
+    // Text shaping (kb_text_shape), made the first time the face shapes.
     shapeCtx: *void = null;
     shapeFont: *void = null;
     unitsPerEm: u16 = 0;
@@ -381,6 +397,7 @@ Face :: struct {
 
 // The font file of `face` holds a glyph for the code point `cp`.
 private fileHolds :: (face: *Face, cp: i64) -> bool {
+    if b := face.bitmaps { return cmapGlyph(b.cmap, cp) != null; }
     stb_truetype.stbtt_FindGlyphIndex(face.fontInfo, cp as i32) != 0
 }
 
@@ -442,7 +459,58 @@ private codepointAt :: (text: string, at: i64) -> Codepoint {
     Codepoint{ cp = 0xFFFD, len = 1 }
 }
 
+private VARIATION_SELECTOR_15 :: 0xFE0E;
 private VARIATION_SELECTOR_16 :: 0xFE0F;
+
+// How a code point shows, as the variation selector after it asks: as an
+// emoji (16), as text (15), or as its font gives it (none).
+private Presentation :: enum { default; emoji; text; }
+
+// The presentation of the code point of `text` that ends at byte `next`.
+private presentationBefore :: (text: string, next: i64) -> Presentation {
+    if next >= text.len { return .default; }
+    cp := codepointAt(text, next).cp;
+    if cp == VARIATION_SELECTOR_16 { return .emoji; }
+    if cp == VARIATION_SELECTOR_15 { return .text; }
+    .default
+}
+
+// The families of the fallback chain a search goes through.
+private ChainFamilies :: enum { all; emoji; text; }
+
+// A family of the fallback chain: its fonts, and whether it is an emoji
+// family.
+FallbackFamily :: struct {
+    emoji: bool;
+    fonts: List(FallbackFont) = .{};
+}
+
+// A font of the fallback chain, and its face once the cache set a code point
+// in it.
+FallbackFont :: struct {
+    font: AndroidFont;
+    // The cache read the font's `cmap`, the first time it asked the font
+    // for a code point.
+    cmapRead: bool = false;
+    // The `cmap` it read; null where the font has none, or its glyphs are
+    // none the cache draws.
+    cmap: ?string = null;
+    face: ?*Face = null;
+}
+
+// The bytes of a font file of the Android system.
+AndroidFile :: struct {
+    file: string;
+    data: string;
+}
+
+// The tables of a font of colour bitmaps: its `CBLC` index of strikes, its
+// `CBDT` bitmaps, and the `cmap` the cache reads its code points from.
+ColorBitmaps :: struct {
+    cblc: string;
+    cbdt: string;
+    cmap: string;
+}
 
 // Bytes `start` to `end` of a text, set in `face`.
 private FaceRun :: struct {
@@ -458,6 +526,93 @@ private attaches :: (cp: i64) -> bool {
     (0x0300 <= cp and cp <= 0x036F) or cp == 0x200C or cp == 0x200D or
         (0xFE00 <= cp and cp <= 0xFE0F) or cp == 0x20E3 or
         (0x1F3FB <= cp and cp <= 0x1F3FF) or (0xE0020 <= cp and cp <= 0xE007F)
+}
+
+// The PNG of a glyph of a font of colour bitmaps, the pixels to the em of its
+// strike, and where its top left is from its origin in the strike's pixels,
+// `bearingY` up from the baseline.
+private BitmapGlyph :: struct {
+    png: string;
+    ppem: f32;
+    bearingX: f32;
+    bearingY: f32;
+}
+
+// The bitmap of `glyph` of the strike of the most pixels to the em that holds
+// it; null where no strike holds it as a PNG.
+private colorBitmap :: (b: ColorBitmaps, glyph: u16) -> ?BitmapGlyph {
+    cblc := b.cblc;
+    if cblc.len < 8 { return null; }
+    g : i64 = glyph;
+    best : ?i64 = null;
+    sizes := beU32(cblc, 4) as i64;
+    i : i64 = 0;
+    while i < sizes and 8 + i * 48 + 48 <= cblc.len {
+        r := 8 + i * 48;
+        i += 1;
+        if g < beU16(cblc, r + 40) or g > beU16(cblc, r + 42) { continue; }
+        if bb := best { if cblc[r + 45] <= cblc[bb + 45] { continue; } }
+        best = r;
+    }
+    r := best ?? return null;
+    arrayAt : i64 = beU32(cblc, r);
+    subtables : i64 = beU32(cblc, r + 8);
+    k : i64 = 0;
+    while k < subtables {
+        e := arrayAt + k * 8;
+        k += 1;
+        first : i64 = beU16(cblc, e);
+        if g < first or g > beU16(cblc, e + 2) { continue; }
+        sub := arrayAt + beU32(cblc, e + 4) as i64;
+        indexFormat := beU16(cblc, sub);
+        imageFormat := beU16(cblc, sub + 2);
+        imageAt : i64 = beU32(cblc, sub + 4);
+        // Where the glyph's data is in CBDT, and the big metrics a constant
+        // size subtable gives.
+        dataAt : ?i64 = null;
+        metrics : ?i64 = null;
+        if indexFormat == 1 {
+            dataAt = imageAt + beU32(cblc, sub + 8 + (g - first) * 4) as i64;
+        } else if indexFormat == 3 {
+            dataAt = imageAt + beU16(cblc, sub + 8 + (g - first) * 2) as i64;
+        } else if indexFormat == 2 {
+            dataAt = imageAt + beU32(cblc, sub + 8) as i64 * (g - first);
+            metrics = sub + 12;
+        } else if indexFormat == 4 {
+            pairs : i64 = beU32(cblc, sub + 8);
+            p : i64 = 0;
+            while p < pairs {
+                if beU16(cblc, sub + 12 + p * 4) == g { dataAt = imageAt + beU16(cblc, sub + 14 + p * 4) as i64; }
+                p += 1;
+            }
+        } else if indexFormat == 5 {
+            count : i64 = beU32(cblc, sub + 20);
+            p : i64 = 0;
+            while p < count {
+                if beU16(cblc, sub + 24 + p * 2) == g { dataAt = imageAt + beU32(cblc, sub + 8) as i64 * p; }
+                p += 1;
+            }
+            metrics = sub + 12;
+        }
+        at := dataAt ?? return null;
+        ppem : f32 = cblc[r + 45] as f32;
+        cbdt := b.cbdt;
+        if imageFormat == 17 {
+            len : i64 = beU32(cbdt, at + 5);
+            return BitmapGlyph{ png = cbdt[at + 9..at + 9 + len], ppem = ppem, bearingX = cbdt[at + 2] as i8 as f32, bearingY = cbdt[at + 3] as i8 as f32 };
+        }
+        if imageFormat == 18 {
+            len : i64 = beU32(cbdt, at + 8);
+            return BitmapGlyph{ png = cbdt[at + 12..at + 12 + len], ppem = ppem, bearingX = cbdt[at + 2] as i8 as f32, bearingY = cbdt[at + 3] as i8 as f32 };
+        }
+        if imageFormat == 19 {
+            m := metrics ?? return null;
+            len : i64 = beU32(cbdt, at);
+            return BitmapGlyph{ png = cbdt[at + 4..at + 4 + len], ppem = ppem, bearingX = cblc[m + 2] as i8 as f32, bearingY = cblc[m + 3] as i8 as f32 };
+        }
+        return null;
+    }
+    null
 }
 
 // The rows of an atlas from `top` to before `bottom`.
@@ -541,8 +696,15 @@ GlyphCache :: struct {
     // The faces loaded, in the order they were.
     faces: List(*Face);
     // The faces of the fonts CoreText set text of a system face in other
-    // than that face's, in the order it first did.
+    // than that face's, and those of the Android fallback chain, in the order
+    // the cache first set text in them.
     fallbacks: List(*Face);
+
+    // The Android system whose fonts `addAndroidFaces` loaded, its fallback
+    // chain, and the font files read from it.
+    android: AndroidSystem = .{};
+    chain: List(FallbackFamily) = .{};
+    androidFiles: List(AndroidFile) = .{};
 
     // The atlas of glyph coverage, one byte a pixel.
     glyphs: Atlas = .{ format = .r8 };
@@ -633,13 +795,13 @@ GlyphCache :: struct {
     }
 
     // Loads the font file at `path` as the face of `family` at `weight`: an
-    // asset of the bundle, or by an absolute path a file of the device. A
-    // variable font of TrueType outlines draws and sets the face's glyphs at
-    // the instance of `axes`, and the default of an axis `axes` does not
-    // name. Of a font of no axes, or of no `glyf` outlines, the face is the
-    // font's default. False when the file does not load, and the cache holds
-    // no face for it.
-    addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR, axes: []FontAxis = .[]) -> bool {
+    // asset of the bundle, or by an absolute path a file of the device. Of a
+    // collection, the face is its font `index`. A variable font of TrueType
+    // outlines draws and sets the face's glyphs at the instance of `axes`,
+    // and the default of an axis `axes` does not name. Of a font of no axes,
+    // or of no `glyf` outlines, the face is the font's default. False when
+    // the file does not load, and the cache holds no face for it.
+    addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR, axes: []FontAxis = .[], index: i64 = 0) -> bool {
         loaded : ?string = null;
         push .{ allocator = self.parentAllocator } {
             if path.len > 0 and path[0] == '/' {
@@ -653,17 +815,29 @@ GlyphCache :: struct {
             print("Failed to load font: {}\n", path);
             return false;
         };
+        self.faces.append(self.fileFace(fontData, index, self.parentAllocator.clone(family), weight, axes));
+        true
+    }
 
+    // The face of the font `index` of the font file or collection `fontData`,
+    // which it reads in place, under `family` at `weight`, at the instance
+    // of `axes` where the font is variable.
+    fileFace :: (self: *GlyphCache, fontData: string, index: i64, family: string, weight: i64, axes: []FontAxis = .[]) -> *Face {
+        start := stb_truetype.stbtt_GetFontOffsetForIndex(fontData.ptr, index as i32) as i64;
         face := self.parentAllocator.make(Face{
-            family = self.parentAllocator.clone(family),
+            family = family,
             weight = weight,
             index = self.faceCount(),
             fontData = fontData,
+            fontIndex = index,
+            fontStart = start,
         });
 
         face.fontInfo = self.parentAllocator.allocBytes(FONTINFO_SIZE, 16);
         @memset(face.fontInfo, 0, FONTINFO_SIZE);
-        stb_truetype.stbtt_InitFont(face.fontInfo, fontData.ptr, 0);
+        // A font of colour bitmaps has no outlines, which stbtt reads
+        // alone; it reads the font's metrics all the same.
+        stb_truetype.stbtt_InitFont(face.fontInfo, fontData.ptr, start as i32);
 
         ascentI : i32 = 0;
         descentI : i32 = 0;
@@ -673,19 +847,171 @@ GlyphCache :: struct {
         face.descent = descentI;
         face.lineGap = linegapI;
         face.unitsPerEm = (1.0 / stb_truetype.stbtt_ScaleForMappingEmToPixels(face.fontInfo, 1.0) + 0.5) as u16;
-        start := firstFontStart(fontData);
         readStyleTables(face, fontTable(fontData, start, "post"), fontTable(fontData, start, "OS/2"));
         if axes.len > 0 {
             push .{ allocator = self.parentAllocator } { face.instance = instanceOf(fontData, start, axes); }
         }
-
-        face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
-        if face.shapeCtx != null {
-            face.shapeFont = kb_text_shape.kbts_ShapePushFontFromMemory(face.shapeCtx, fontData.ptr, fontData.len as i32, 0);
+        if bitmaps := fontTable(fontData, start, "CBDT") {
+            if fontTable(fontData, start, "glyf") == null {
+                if cblc := fontTable(fontData, start, "CBLC") {
+                    if cmap := fontTable(fontData, start, "cmap") {
+                        face.bitmaps = ColorBitmaps{ cblc = cblc, cbdt = bitmaps, cmap = cmap };
+                        face.color = true;
+                    }
+                }
+            }
         }
+        face
+    }
 
-        self.faces.append(face);
-        true
+    // The shape context of `face`, made the first time it is asked for;
+    // null where kb_text_shape reads no font from the face's file.
+    shaper :: (self: *GlyphCache, face: *Face) -> ?*void {
+        if face.shapeCtx == null {
+            face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
+            if face.shapeCtx == null { return null; }
+            face.shapeFont = kb_text_shape.kbts_ShapePushFontFromMemory(face.shapeCtx, face.fontData.ptr, face.fontData.len as i32, face.fontIndex as i32);
+        }
+        if face.shapeFont == null { return null; }
+        face.shapeCtx
+    }
+
+    // Loads the system fonts of the Android system `system` as its
+    // `/system/etc/fonts.xml` names them: the family `sans-serif` as
+    // `SYSTEM_UI` and `monospace` as `UI_MONOSPACE`, at the weights, styles
+    // and axis values fonts.xml gives, and the families with no name as the
+    // fallback chain. A face of a font file falls back through the chain: a
+    // code point the face holds no glyph for is set in the first family that
+    // holds one, in its font nearest the face's weight and italic. An emoji,
+    // a code point before a variation selector 16, tries the emoji families
+    // (`und-Zsye`) first, and one before a variation selector 15 tries the
+    // other families first. Of the fonts of the chain, the cache draws those
+    // of outlines and of colour bitmaps (CBDT), the emoji font that fonts.xml
+    // marks `ignore` included, and passes over a font of colour layers
+    // (COLR), whose outlines draw none of its glyphs. It reads a
+    // font's `cmap` the first time it asks the font for a code point, and
+    // loads the font the first time it sets one in it. False where the
+    // system has no fonts.xml, or it names no `sans-serif` font that loads.
+    addAndroidFaces :: (self: *GlyphCache, system: AndroidSystem) -> bool {
+        self.android = system;
+        xml := "";
+        push .{ allocator = self.parentAllocator } {
+            xml = self.android.read(ANDROID_FONTS_XML) ?? return false;
+        }
+        families := List(AndroidFamily){};
+        push .{ allocator = self.parentAllocator } { families = parseFontsXml(xml); }
+        for *family in families.items {
+            if name := family.name {
+                if cssName := androidCssName(name) {
+                    for font in family.fonts {
+                        if font.fallbackFor != null { continue; }
+                        data := self.androidFile(font.file) ?? continue;
+                        face := self.fileFace(data, font.index, cssName, font.weight, font.axes.items);
+                        face.italic = font.italic;
+                        self.faces.append(face);
+                    }
+                }
+                family.deinit();
+                continue;
+            }
+            // The chain keeps the axes of each font it holds.
+            chain := FallbackFamily{ emoji = family.lang == "und-Zsye" };
+            for *font in family.fonts.items {
+                if font.fallbackFor == null {
+                    chain.fonts.append(FallbackFont{ font = font.* });
+                } else {
+                    font.axes.deinit();
+                }
+            }
+            family.fonts.deinit();
+            if chain.fonts.len > 0 { self.chain.append(chain); }
+        }
+        families.deinit();
+        self.faceFor(SYSTEM_UI, WEIGHT_REGULAR) != null
+    }
+
+    // The bytes of the font file `file` of the Android system's fonts, read
+    // once for every face of it.
+    androidFile :: (self: *GlyphCache, file: string) -> ?string {
+        for loaded in self.androidFiles {
+            if loaded.file == file { return loaded.data; }
+        }
+        data := "";
+        push .{ allocator = self.parentAllocator } {
+            path := pathJoin(ANDROID_FONTS_DIR, file);
+            defer self.parentAllocator.free(path);
+            data = self.android.read(path) ?? return null;
+        }
+        self.androidFiles.append(AndroidFile{ file = file, data = data });
+        data
+    }
+
+    // The face of the chain's font `f`, loaded the first time; null where
+    // its file does not load.
+    chainFace :: (self: *GlyphCache, f: *FallbackFont) -> ?*Face {
+        if face := f.face { return face; }
+        data := self.androidFile(f.font.file) ?? return null;
+        face := self.fileFace(data, f.font.index, "", f.font.weight, f.font.axes.items);
+        face.italic = f.font.italic;
+        self.fallbacks.append(face);
+        f.face = face;
+        face
+    }
+
+    // The chain's font `f` holds a glyph for `cp` that the cache draws.
+    chainHolds :: (self: *GlyphCache, f: *FallbackFont, cp: i64) -> bool {
+        if !f.cmapRead {
+            f.cmapRead = true;
+            push .{ allocator = self.parentAllocator } {
+                path := pathJoin(ANDROID_FONTS_DIR, f.font.file);
+                defer self.parentAllocator.free(path);
+                if tables := readFontTables(*self.android, path, f.font.index) {
+                    defer self.parentAllocator.free(tables.records);
+                    // A font of colour layers paints its glyphs in `COLR`,
+                    // and its outlines draw none of them.
+                    outlines := tables.find("glyf") != null or tables.find("CFF ") != null;
+                    drawn := (outlines and tables.find("COLR") == null) or tables.find("CBDT") != null;
+                    if span := tables.find("cmap") {
+                        if drawn { f.cmap = self.android.readRange(path, span.offset, span.len); }
+                    }
+                }
+            }
+        }
+        cmap := f.cmap ?? return false;
+        cmapGlyph(cmap, cp) != null
+    }
+
+    // The face of the chain that `face` sets `cp` in: of the first family
+    // that holds `cp`, the font nearest the weight and italic of `face`.
+    // An emoji `presentation` tries the emoji families first, and a text one
+    // the other families first.
+    chainFallback :: (self: *GlyphCache, face: *Face, cp: i64, presentation: Presentation) -> ?*Face {
+        if presentation == .emoji {
+            if found := self.chainSearch(face, cp, .emoji) { return found; }
+        }
+        if presentation == .text {
+            if found := self.chainSearch(face, cp, .text) { return found; }
+        }
+        self.chainSearch(face, cp, .all)
+    }
+
+    chainSearch :: (self: *GlyphCache, face: *Face, cp: i64, families: ChainFamilies) -> ?*Face {
+        for *family in self.chain.items {
+            if families == .emoji and !family.emoji { continue; }
+            if families == .text and family.emoji { continue; }
+            best : ?*FallbackFont = null;
+            for *f in family.fonts.items {
+                if !self.chainHolds(f, cp) { continue; }
+                if b := best {
+                    if (f.font.italic == face.italic) == (b.font.italic == face.italic) {
+                        if weightDistance(face.weight, f.font.weight) >= weightDistance(face.weight, b.font.weight) { continue; }
+                    } else if b.font.italic == face.italic { continue; }
+                }
+                best = f;
+            }
+            if b := best { return self.chainFace(b); }
+        }
+        null
     }
 
     // How many faces and fallbacks the cache holds.
@@ -693,12 +1019,16 @@ GlyphCache :: struct {
         (self.faces.len + self.fallbacks.len) as u64
     }
 
-    // Loads the system fonts of the host: SF Pro as `SYSTEM_UI` and SF Mono
-    // as `UI_MONOSPACE`, each upright and italic at the weights 100 to 900.
-    // CoreText finds each, and shapes and draws its text. False when
-    // CoreText gives no system font, and the cache holds no face for it.
+    // Loads the system fonts of the host. On the Apple hosts, SF Pro as
+    // `SYSTEM_UI` and SF Mono as `UI_MONOSPACE`, each upright and italic at
+    // the weights 100 to 900: CoreText finds each, and shapes and draws its
+    // text. False when CoreText gives no system font, and the cache holds no
+    // face for it. On Android, the fonts of the device's fonts.xml, as
+    // `addAndroidFaces` loads them.
     addSystemFaces :: (self: *GlyphCache) -> bool {
-        inline if @host.os == .macos or @host.os == .ios {
+        inline if @host.os == .android {
+            return self.addAndroidFaces(AndroidSystem{});
+        } else if @host.os == .macos or @host.os == .ios {
             for italic in .[false, true] {
                 weight : i64 = 100;
                 while weight <= 900 {
@@ -837,6 +1167,9 @@ GlyphCache :: struct {
                 return self.rasterizeSystem(face, font, glyphIndex, dequantizeSize(sizeQ), key);
             }
         }
+        if b := face.bitmaps {
+            return self.rasterizeBitmap(face, b, glyphIndex, dequantizeSize(sizeQ), key);
+        }
 
         if instance := face.instance {
             return self.rasterizeInstance(face, instance, glyphIndex, dequantizeSize(sizeQ), key);
@@ -919,6 +1252,78 @@ GlyphCache :: struct {
         } else {
             @error("rasterizeSystem: CoreText is on the Apple hosts alone");
         }
+    }
+
+    // A glyph of a face of colour bitmaps: the PNG of its strike of the most
+    // pixels to the em, scaled to the em of `fontSize` into the colour atlas.
+    rasterizeBitmap :: (self: *GlyphCache, face: *Face, b: ColorBitmaps, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
+        empty := GlyphEntry{
+            key = key,
+            glyph = CachedGlyph{
+                uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
+                width = 0.0, height = 0.0,
+                offsetX = 0.0, offsetY = 0.0,
+                color = true,
+            },
+        };
+        found := colorBitmap(b, glyphIndex) ?? return self.addEntry(empty);
+        w : i32 = 0;
+        h : i32 = 0;
+        channels : i32 = 0;
+        decoded := stb_image.stbi_load_from_memory(found.png.ptr, found.png.len as i32, *w, *h, *channels, 4);
+        if decoded == null or w <= 0 or h <= 0 { return self.addEntry(empty); }
+        pixels := decoded;
+        scale := face.emForSize(fontSize) / found.ppem;
+        outW : i32 = math.max((w * scale + 0.5) as i32, 1);
+        outH : i32 = math.max((h * scale + 0.5) as i32, 1);
+        atlas := *self.colors;
+        if !atlas.isOpen() { self.openAtlas(atlas); }
+        pack := self.pack(atlas, outW, outH);
+        rowBytes : i64 = atlas.width * 4;
+        y : i64 = 0;
+        while y < outH {
+            sy0 := math.min(y * h / outH, h - 1);
+            sy1 := math.max((y + 1) * h / outH, sy0 + 1);
+            x : i64 = 0;
+            while x < outW {
+                sx0 := math.min(x * w / outW, w - 1);
+                sx1 := math.max((x + 1) * w / outW, sx0 + 1);
+                // The mean of the source pixels, their colours weighted by
+                // their alpha, which the atlas holds straight.
+                sum : [4]i64 = .[0, 0, 0, 0];
+                n : i64 = 0;
+                sy := sy0;
+                while sy < sy1 {
+                    sx := sx0;
+                    while sx < sx1 {
+                        p := (sy * w + sx) * 4;
+                        a := pixels[p + 3] as i64;
+                        sum[0] += pixels[p] as i64 * a;
+                        sum[1] += pixels[p + 1] as i64 * a;
+                        sum[2] += pixels[p + 2] as i64 * a;
+                        sum[3] += a;
+                        n += 1;
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+                at := (pack.y + y) * rowBytes + (pack.x + x) * 4;
+                if sum[3] > 0 {
+                    atlas.bitmap[at] = (sum[0] / sum[3]) as u8;
+                    atlas.bitmap[at + 1] = (sum[1] / sum[3]) as u8;
+                    atlas.bitmap[at + 2] = (sum[2] / sum[3]) as u8;
+                }
+                atlas.bitmap[at + 3] = (sum[3] / n) as u8;
+                x += 1;
+            }
+            y += 1;
+        }
+        stb_image.stbi_image_free(decoded);
+        atlas.touch(pack.y, outH);
+        self.addEntry(GlyphEntry{
+            key = key,
+            glyph = self.placed(atlas, pack, outW, outH, (found.bearingX * scale) as i32, (0.0 - found.bearingY * scale) as i32, true),
+        })
     }
 
     // A glyph of a face of a variable font: its outline at the face's
@@ -1194,9 +1599,13 @@ GlyphCache :: struct {
                 runs.items[runs.len - 1].end = next;
             } else {
                 f := face;
-                if system := fallback {
-                    emoji := next < text.len and codepointAt(text, next).cp == VARIATION_SELECTOR_16;
-                    if emoji or !fileHolds(face, at.cp) { f = system; }
+                presentation := presentationBefore(text, next);
+                if self.chain.len > 0 {
+                    if (presentation == .emoji and !face.color) or !fileHolds(face, at.cp) {
+                        f = self.chainFallback(face, at.cp, presentation) ?? face;
+                    }
+                } else if system := fallback {
+                    if presentation == .emoji or !fileHolds(face, at.cp) { f = system; }
                 }
                 if runs.len > 0 and runs.items[runs.len - 1].face == f {
                     runs.items[runs.len - 1].end = next;
@@ -1275,7 +1684,7 @@ GlyphCache :: struct {
     }
 
     shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
-        if face.shapeCtx == null {
+        if self.shaper(face) == null {
             self.shapeAscii(face, text, fontSize, into);
             return;
         }

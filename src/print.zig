@@ -514,32 +514,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try printBlockStatements(node, writer);
             try writer.writeAll(" }");
         },
-        .if_expr => |ie| {
-            if (ie.is_comptime) try writer.writeAll("inline ");
-            try writer.writeAll("if ");
-            if (ie.binding_name) |name| {
-                try writeName(name, ie.binding_is_raw, writer);
-                try writer.writeAll(" := ");
-                try printHeader(ie.condition, Level.open, writer);
-            } else {
-                try printHeader(ie.condition, Level.logical_or, writer);
-            }
-            if (ie.is_inline) {
-                try writer.writeAll(" then ");
-                try emit(ie.then_branch, Level.logical_or, writer);
-                if (ie.else_branch) |eb| {
-                    try writer.writeAll(" else ");
-                    try emit(eb, Level.open, writer);
-                }
-            } else {
-                try writer.writeByte(' ');
-                try emitBare(ie.then_branch, writer);
-                if (ie.else_branch) |eb| {
-                    try writer.writeAll(" else ");
-                    try emitBare(eb, writer);
-                }
-            }
-        },
+        .if_expr => |*ie| try printIf(ie, ie.is_comptime, writer),
         .match_expr => |m| {
             if (m.is_comptime) try writer.writeAll("inline ");
             try writer.writeAll("match ");
@@ -1006,6 +981,37 @@ fn emitObject(node: *const Node, dot_led: bool, writer: Writer) anyerror!void {
         return;
     }
     try emit(node, Level.postfix, writer);
+}
+
+/// An `if`, `inline` before it where `inline_prefix`. Each `else if` of an
+/// `inline if` is selected at compile time as the head is, and takes no
+/// `inline` of its own.
+fn printIf(ie: *const ast.IfExpr, inline_prefix: bool, writer: Writer) anyerror!void {
+    if (inline_prefix) try writer.writeAll("inline ");
+    try writer.writeAll("if ");
+    if (ie.binding_name) |name| {
+        try writeName(name, ie.binding_is_raw, writer);
+        try writer.writeAll(" := ");
+        try printHeader(ie.condition, Level.open, writer);
+    } else {
+        try printHeader(ie.condition, Level.logical_or, writer);
+    }
+    if (ie.is_inline) {
+        try writer.writeAll(" then ");
+        try emit(ie.then_branch, Level.logical_or, writer);
+    } else {
+        try writer.writeByte(' ');
+        try emitBare(ie.then_branch, writer);
+    }
+    const eb = ie.else_branch orelse return;
+    try writer.writeAll(" else ");
+    if (ie.is_comptime and eb.data == .if_expr) {
+        try printIf(&eb.data.if_expr, false, writer);
+    } else if (ie.is_inline) {
+        try emit(eb, Level.open, writer);
+    } else {
+        try emitBare(eb, writer);
+    }
 }
 
 /// Print a statement header's expression (`if`, `while`, `for`, `match`,

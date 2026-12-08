@@ -220,7 +220,7 @@ pub const Parser = struct {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
                 const expr = try self.parseIfExpr(.bit_or, .module);
-                expr.data.if_expr.is_comptime = true;
+                markComptimeIfChain(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
@@ -3642,7 +3642,7 @@ pub const Parser = struct {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
                 const expr = try self.parseIfExpr(.bit_or, .local);
-                expr.data.if_expr.is_comptime = true;
+                markComptimeIfChain(expr);
                 try self.endExprStatement(expr);
                 return expr;
             }
@@ -4683,6 +4683,18 @@ pub const Parser = struct {
             .return_type = ret_type,
             .args = try args.toOwnedSlice(self.allocator),
         } });
+    }
+
+    /// An `inline if` selects each `else if` of its chain at compile time as
+    /// well: the arms it does not select are never lowered.
+    fn markComptimeIfChain(expr: *Node) void {
+        var node = expr;
+        while (true) {
+            node.data.if_expr.is_comptime = true;
+            const next = node.data.if_expr.else_branch orelse return;
+            if (next.data != .if_expr) return;
+            node = next;
+        }
     }
 
     fn parseIfExpr(self: *Parser, pipe: PipeRole, placement: Placement) anyerror!*Node {
