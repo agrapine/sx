@@ -1,7 +1,8 @@
 # Video and audio
 
 `ui/fluent` plays video and audio through a player that the host gives. On
-iOS and macOS, the player is AVFoundation's. A video view draws the picture
+iOS and macOS, the player is AVFoundation's, and on Android it is
+`android.media.MediaPlayer`. A video view draws the picture
 of a player in the frame that the layout gives it, and a bar of controls
 plays, pauses, seeks and mutes the player, as the controls of an HTML media
 element do.
@@ -54,6 +55,57 @@ A player belongs to the main thread. AVFoundation completes a seek on the
 main thread, and the state follows the run loop of the main thread. In an
 app the run loop runs between frames. A program with no app loop runs it
 with `CFRunLoopRunInMode`.
+
+## Android
+
+`platform/android.sx` implements `MediaPlayer` with
+`android.media.MediaPlayer`:
+
+```sx
+clip := AndroidMediaPlayer.open(plat, "assets/clip.mp4") ?? return;
+defer clip.close();
+```
+
+`open` takes an `http`, `https` or `file` URL, or an absolute file path. A
+relative path names the asset that the APK holds at that path, as
+`assets.read` reads it: `addAssetDir(src, "assets")` puts the files of `src`
+under `assets/`. The APK stores its media assets with no compression, so the
+player opens them through a file descriptor. `open` gives null for an empty
+source. An app that plays a URL asks for the permission
+`android.permission.INTERNET` through `addAndroidPermission`, and Android
+plays a cleartext `http` URL only where the network security configuration of
+the app lets it.
+
+The player belongs to the render thread, as a web page does. The UI thread
+makes the `MediaPlayer` at its next wake and does each play, pause, seek and
+mute that the render thread asks. The `MediaPlayer` reports to the listener
+that `androidAppAttach` makes, on the UI thread. While the player plays, the
+time runs on from the position that the UI thread read last, and each state
+that the render thread reads asks the UI thread for the position again. A
+play or a seek before the player is ready waits for it.
+
+From API 26, the decoder renders the frames into an `AImageReader` in YUV
+4:2:0, and the render thread changes each new frame into RGBA pixels: BT.709
+for a picture 720 pixels high or more, and BT.601 below that. Once the
+player is ready, a video seeks to its start, which shows its first frame. A
+thread of the player reads the rotation of the video track through a
+`MediaExtractor`, and the frames wait until it knows the rotation. Before API
+26, a player plays the sound of a video, with no picture.
+
+The player plays the containers and codecs that `MediaPlayer` plays on the
+device. These include the MP4 and M4A files (H.264 and AAC) that AVFoundation
+plays, and Ogg.
+
+## Audio output
+
+`std/audio.sx` opens the output that `audio.openOutput` gives with CoreAudio
+on macOS, and with an AAudio stream on Android from API 26. The AAudio stream
+plays float frames at a low latency, and its buffer holds the bursts that
+make up the `bufferFrames` that the app asked for. `bufferFrames` of the
+output is the burst, the frames that a callback usually gets. When Android
+disconnects the stream, as when the user removes headphones, a thread of the
+output opens a stream again on the device that plays now. Before API 26,
+`openOutput` gives `Unsupported`.
 
 ## The views
 

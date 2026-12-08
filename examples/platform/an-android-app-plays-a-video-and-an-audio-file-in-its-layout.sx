@@ -1,0 +1,282 @@
+// Android-only: a fluent app on an AndroidPlatform rendering through GLES3
+// that plays the clips of examples/ui/media through android.media.MediaPlayer
+// and opens an AAudio output. The APK holds the files as assets. The layout
+// places the clip, red, green, blue and then white for half a second each, in
+// a video player of 320 by 180 points, with the controls over the bottom of
+// the picture, the clip whose track turns it a quarter turn clockwise in a
+// video view beside a label, and a note of an Ogg Opus file in an audio player
+// under them. The play buttons play and pause, a tap or a drag on a seek bar
+// moves the position, and the mute buttons mute.
+//
+// Once each player is ready, the app seeks the clip to 1.25 s, where it is
+// blue, and plays the note. It logs what the players report, the colour in
+// the middle of the picture after the seek, the size of the turned picture
+// and the colours of its two halves, and the count of the buffers that the
+// AAudio output asked to fill.
+//
+// Build + run:
+//   sx build --target android \
+//     examples/platform/an-android-app-plays-a-video-and-an-audio-file-in-its-layout.sx \
+//     -o /tmp/libsxmedia.so --apk /tmp/SxMedia.apk --bundle-id co.swipelab.sxmedia
+//   adb install -r /tmp/SxMedia.apk
+//   adb shell am start -n co.swipelab.sxmedia/co.swipelab.sxmedia.SxApp
+//   adb logcat -s sxmedia
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/audio.sx";
+@import "modules/build.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/gles3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+STAGE_DIR :: ".sx-tmp/android-media";
+
+configure :: () {
+    opts := @buildOptions();
+    opts.addAssetDir(STAGE_DIR, "assets");
+    fs.createDirAll(STAGE_DIR) catch { return; };
+    fs.copyFile("examples/ui/media/clip.mp4", ".sx-tmp/android-media/clip.mp4") catch {};
+    fs.copyFile("examples/ui/media/portrait.mp4", ".sx-tmp/android-media/portrait.mp4") catch {};
+    fs.copyFile("examples/ui/media/note.ogg", ".sx-tmp/android-media/note.ogg") catch {};
+}
+@run configure();
+
+DEVICE_FACE :: "/system/fonts/Roboto-Regular.ttf";
+
+DESIGN_WIDTH :: 414.0;
+FONT_SIZE :: 15.0;
+
+gPlat     : *AndroidPlatform    = null;
+gGpu      : *Gles3Gpu           = null;
+gRenderer : *UIRenderer         = null;
+gGlyphs   : *GlyphCache         = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gClip     : *AndroidMediaPlayer = null;
+gPortrait : *AndroidMediaPlayer = null;
+gNote     : *AndroidMediaPlayer = null;
+gOutput   : ?*audio.Output = null;
+gFills    : atomic.Atomic(i64) = .{ value = 0 };
+// How far the checks went: 0 waits for the players, 1 for the seek of the
+// clip, 2 for the turned picture, 3 for the end of the note, and 4 is done.
+gStep     : i64 = 0;
+
+SxApp :: @JniClass("co/swipelab/sxmedia/SxApp", implements = .[SurfaceHolderCallback2], main = true) {
+    onCreate :: (self: *Self, b: *Bundle) {
+        super.onCreate(b);
+        activity := self as *ActivityClass;
+        if gPlat == null {
+            gPlat = mem.make(context.allocator, AndroidPlatform{
+                logicalW = DESIGN_WIDTH,
+                frameHz = sxAndroidRefreshRate(context.jni, activity),
+            });
+        }
+        view := androidAppAttach(gPlat, context.jni, activity, b);
+        view.getHolder().addCallback(self as *SurfaceHolderCallback);
+        activity.setContentView(view);
+    }
+
+    surfaceCreated :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidAttachWindow(gPlat, context.jni, holder);
+        sxAndroidStartRenderThread(gPlat, appMain);
+    }
+
+    surfaceChanged :: (self: *Self, holder: *SurfaceHolder, format: i32, w: i32, h: i32) {
+        sxAndroidSetViewport(gPlat, w, h);
+    }
+
+    surfaceRedrawNeeded :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidRedrawWindow(gPlat);
+    }
+
+    surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidDetachWindow(gPlat, context.jni, holder);
+    }
+
+    onPause :: (self: *Self) {
+        super.onPause();
+        sxAndroidPause(gPlat);
+    }
+
+    onResume :: (self: *Self) {
+        super.onResume();
+        sxAndroidResume(gPlat);
+    }
+
+    onTouchEvent :: (self: *Self, e: *MotionEvent) -> bool {
+        sxAndroidPushMotionEvent(gPlat, e);
+        true
+    }
+}
+
+build :: () -> fluent.View {
+    insets := context.fluentSafeInsets;
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = fluent.palette().background };
+        fluent.place(fluent.vstack(16.0) {
+            fluent.Label{ text = "Clip", fontSize = 28.0 };
+            fluent.place(fluent.videoPlayer(gClip as fluent.MediaPlayer, label = "A clip of four colours"), fluent.Mod{ width = 320.0, height = 180.0 });
+            fluent.hstack(12.0) {
+                fluent.place(fluent.videoView(gPortrait as fluent.MediaPlayer, .fit, label = "A clip that turns"), fluent.Mod{ width = 60.0, height = 80.0 });
+                fluent.Label{ text = "Turned" };
+            };
+            fluent.Label{ text = "Note" };
+            fluent.place(fluent.audioPlayer(gNote as fluent.MediaPlayer), fluent.Mod{ width = 320.0 });
+        }, fluent.Mod{ padding = fluent.EdgeInsets{ top = insets.top + 16.0, left = 16.0, bottom = 16.0, right = 16.0 } });
+    };
+    v
+}
+
+log :: (message: string) {
+    text := format("{}\n\0", message);
+    __android_log_print(4, "sxmedia".ptr, text.ptr);
+    context.allocator.free(text);
+}
+
+// The output plays silence, and counts the buffers it filled.
+fillSilence :: (frames: []f32, channels: i32) {
+    for i in 0..frames.len { frames[i] = 0.0; }
+    gFills.fetchAdd(1, .relaxed);
+}
+
+hundredths :: (s: f64) -> i64 => (s * 100.0 + 0.5) as i64;
+
+// The channels of the pixel of `b` at `x`, `y`.
+pixel :: (b: *fluent.Bitmap, x: i64, y: i64) -> string {
+    at := (y * b.width + x) * 4;
+    format("{} {} {}", b.pixels[at], b.pixels[at + 1], b.pixels[at + 2])
+}
+
+said :: (name: string, p: *AndroidMediaPlayer) {
+    s := (p as fluent.MediaPlayer).mediaState();
+    size := "no picture";
+    if v := s.videoSize { size = format("{} by {}", v.width as i64, v.height as i64); }
+    duration : i64 = -1;
+    if d := s.duration { duration = hundredths(d); }
+    phase := if s.phase == .ready then "ready" else "failed";
+    log(format("{}: {}, {} hundredths of a second, {}", name, phase, duration, size));
+}
+
+// Each step of the checks, which the frames run.
+check :: () {
+    if gStep == 0 {
+        if (gClip as fluent.MediaPlayer).mediaState().phase == .loading { return; }
+        if (gPortrait as fluent.MediaPlayer).mediaState().phase == .loading { return; }
+        if (gNote as fluent.MediaPlayer).mediaState().phase == .loading { return; }
+        said("clip", gClip);
+        said("turned", gPortrait);
+        said("note", gNote);
+        (gClip as fluent.MediaPlayer).seek(1.25);
+        (gNote as fluent.MediaPlayer).play();
+        gStep = 1;
+        return;
+    }
+    if gStep == 1 {
+        s := (gClip as fluent.MediaPlayer).mediaState();
+        if hundredths(s.time) != 125 { return; }
+        b := gClip.frame ?? return;
+        if b.pixels[(b.height / 2 * b.width + b.width / 2) * 4 + 2] < 200 { return; }
+        log(format("the clip at 1.25 s shows {} in the middle", pixel(b, b.width / 2, b.height / 2)));
+        gStep = 2;
+        return;
+    }
+    if gStep == 2 {
+        b := gPortrait.frame ?? return;
+        log(format("the turned picture: {} by {}, {} at the top and {} at the bottom", b.width, b.height, pixel(b, b.width / 2, b.height / 4), pixel(b, b.width / 2, b.height * 3 / 4)));
+        gStep = 3;
+        return;
+    }
+    if gStep == 3 {
+        if !(gNote as fluent.MediaPlayer).mediaState().ended { return; }
+        log("the note played to its end");
+        if out := gOutput {
+            log(format("the output: {} Hz, {} channels, {} filled buffers", out.rate, out.channels, if gFills.load(.relaxed) > 0 then "some" else "no"));
+            out.close();
+            gOutput = null;
+        }
+        gStep = 4;
+    }
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    events := gPlat.pollEvents();
+    i : i64 = 0;
+    while i < events.len {
+        match events.ptr[i] {
+            case .input: |ie| { gRoot.queue.push(ie); }
+            case .appearance: |appearance| { gRoot.appearance = appearance; }
+            else: {}
+        }
+        i += 1;
+    }
+
+    backdrop := fluent.Theme{}.of(gRoot.appearance).background;
+    bg : ClearColor = .{ r = backdrop.rf(), g = backdrop.gf(), b = backdrop.bf(), a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame();
+    }
+    check();
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId());
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+}
+
+// The render thread's entry, once EGL is current.
+appMain :: () {
+    plat := gPlat;
+    if !plat.init("Sx Media", 0, 0) { return; }
+
+    viewport := plat.viewport();
+    gGpu = mem.make(context.allocator, Gles3Gpu{});
+    if !gGpu.init(null, viewport.pixelW, viewport.pixelH) { return; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu as GPU;
+    gRenderer.init();
+    gRenderer.dpiScale = viewport.dpiScale;
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu as GPU;
+    gGlyphs.init();
+    if !gGlyphs.addFace(DEVICE_FACE, "Roboto") { return; }
+    gGlyphs.setDpiScale(viewport.dpiScale);
+    fluent.setGlobalFont(gGlyphs);
+
+    gClip = AndroidMediaPlayer.open(plat, "assets/clip.mp4") ?? return;
+    gPortrait = AndroidMediaPlayer.open(plat, "assets/portrait.mp4") ?? return;
+    gNote = AndroidMediaPlayer.open(plat, "assets/note.ogg") ?? return;
+    gOutput = audio.openOutput(48000, 2, mem.closure(|frames: []f32, channels: i32| { fillSilence(frames, channels); })) catch |e| {
+        log(format("no output: {}", e));
+        null
+    };
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    plat.runFrameLoop(frame);
+    if out := gOutput { out.close(); }
+    gClip.close();
+    gPortrait.close();
+    gNote.close();
+    plat.shutdown();
+}
+
+main :: () -> i32 { 0 }
