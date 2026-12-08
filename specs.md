@@ -2623,6 +2623,10 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
   to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
   `@JniClass` takes only the instance methods of its ancestors.
+- The Java class of a `@JniClass` that the program defines gives each method with a body
+  `@Override`. A method with `@JniMethod(annotation = "pkg.Name")` after its
+  return type carries `@pkg.Name` in its place and is a method of its own:
+  `postMessage :: (self: *Self, m: *JString) @JniMethod(annotation = "android.webkit.JavascriptInterface") { … }`.
 
 ### Alignment and Sections
 

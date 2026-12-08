@@ -1532,6 +1532,7 @@ fn printRuntimeClass(rc: *const ast.RuntimeClassDecl, writer: Writer) anyerror!v
             }
             if (m.selector_override) |sel| try writer.print(" {s}(selector = \"{s}\")", .{ contracts.objc_method_head, sel });
             if (m.jni_descriptor_override) |desc| try writer.print(" {s}(descriptor = \"{s}\")", .{ contracts.jni_method_head, desc });
+            if (m.jni_annotation) |ann| try writer.print(" {s}(annotation = \"{s}\")", .{ contracts.jni_method_head, ann });
             if (m.body) |body| {
                 try writer.writeByte(' ');
                 try emitBare(body, writer);

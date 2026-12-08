@@ -12,7 +12,9 @@
 //   - for each body-less `new` member, emits a constructor that passes its
 //     arguments to `super`;
 //   - for each method with a body, emits an `@Override` Java method
-//     that calls a private native delegate `sx_<method>`;
+//     that calls a private native delegate `sx_<method>`; a method with
+//     `@JniMethod(annotation = "pkg.Name")` carries `@pkg.Name` in place of
+//     `@Override` and declares a method of its own;
 //   - emits the matching `private native ... sx_<method>(...)` decls.
 //
 // The downstream pipeline feeds this through `javac` + `d8`, bundles the
@@ -267,7 +269,13 @@ fn emitOverride(
     // dispatch. This keeps the emitter free of "is this an interface method
     // or a supertype override?" guesswork and matches the sx principle of
     // user-space code expressing the dispatch.
-    try buf.appendSlice(allocator, "    @Override\n    public ");
+    if (md.jni_annotation) |annotation| {
+        try buf.appendSlice(allocator, "    @");
+        try buf.appendSlice(allocator, annotation);
+        try buf.appendSlice(allocator, "\n    public ");
+    } else {
+        try buf.appendSlice(allocator, "    @Override\n    public ");
+    }
     try emitJavaReturnType(allocator, buf, md.return_type, opts);
     try buf.append(allocator, ' ');
     try buf.appendSlice(allocator, md.name);

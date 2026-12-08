@@ -223,6 +223,41 @@ test "primitive params" {
     try std.testing.expect(std.mem.indexOf(u8, out, "private native void sx_onWindowFocusChanged(boolean hasFocus);") != null);
 }
 
+test "a method with an annotation carries it in place of @Override" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const string_ty = try makePointer(aa, try makeTypeExpr(aa, "JString"));
+    const body = try makeBodyMarker(aa);
+
+    var registry = std.StringHashMap([]const u8).init(a);
+    defer registry.deinit();
+    try registry.put("JString", "java/lang/String");
+
+    const member: ast.RuntimeClassMember = .{ .method = .{
+        .name = "postMessage",
+        .params = &.{ self_ty, string_ty },
+        .param_names = &.{ "self", "message" },
+        .return_type = null,
+        .jni_annotation = "android.webkit.JavascriptInterface",
+        .body = body,
+    } };
+    const fcd: ast.RuntimeClassDecl = .{
+        .name = "Bridge",
+        .runtime_path = "co/sample/Bridge",
+        .runtime = .jni_class,
+        .members = &.{member},
+    };
+    const out = try emit.emitJavaSource(a, &fcd, .{ .classes = &registry });
+    defer a.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "    @android.webkit.JavascriptInterface\n    public void postMessage(java.lang.String message) {\n        sx_postMessage(message);\n    }\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@Override") == null);
+}
+
 test "declaration-only methods are skipped" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
