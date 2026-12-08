@@ -97,21 +97,27 @@ keeps HTTP/1.1 connections to 8080 for each worker. The proxy gets the CPUs
 
 ### production-stack
 
-`compose.production-stack.yml` has four services:
+`compose.production-stack.yml` has four services on `SERVER_CPUS` (0-7),
+the CPU budget of the profile:
 
 | Service | CPUs | What it runs |
 |---|---|---|
-| `edge` | 0-4 | the server with `--edge http://127.0.0.1:8080 --auth http://127.0.0.1:9090`: HTTP/2 over TLS on 8443, `/static` from `/data/static`, `/public/*` to the server, and `/api/*` through `authsvc` |
-| `authsvc` | 5-6 | the JWT verifier of HttpArena (`frameworks/_shared/authsvc`), as it is, on 9090 |
-| `server` | 7 | the server with `--backend 8080` and `REDIS_URL=redis://127.0.0.1:6379` |
-| `cache` | 16-20 | `redis:7-alpine` with the seed entrypoint of HttpArena, on 6379 |
+| `edge` | 0-5 | the server with `--edge http://127.0.0.1:8080 --auth http://127.0.0.1:9090`: HTTP/2 over TLS on 8443, `/static` from `/data/static`, `/public/*` to the server, and `/api/*` through `authsvc` |
+| `authsvc` | 6 | the JWT verifier of HttpArena (`frameworks/_shared/authsvc`), as it is, on 9090 |
+| `server` | 7 | the server with `--backend 8080`, `REDIS_URL=redis://127.0.0.1:6379` and `REDIS_MAX_CONN=6` |
+| `cache` | 7 | `redis:7-alpine` with the seed entrypoint of HttpArena, on 6379 |
 
 `EDGE_CPUSET`, `AUTHSVC_CPUSET`, `SERVER_CPUSET` and `CACHE_CPUSET` change the
-CPUs. The cache gets five E-cores out of the CPUs of the load generator,
-because the seed entrypoint starts Redis with 4 I/O threads: in the cache
-container on zen, `redis-benchmark -c 50` gives about 5,500 GET/s on 2 CPUs,
-58,000 on 4 and 150,000 on 5. The server waits for a healthy `cache`, and the edge for a healthy
-`authsvc`.
+CPUs. Under load the edge takes about 5 of its 6 CPUs, `authsvc` 0.85 CPU,
+the server 0.5 and Redis 0.05. The server waits for a healthy `cache`, and
+the edge for a healthy `authsvc`.
+
+The seed entrypoint starts Redis with 4 I/O threads, which Redis runs while 8
+or more of its clients wait for a reply. In the cache container on 1 or 2
+CPUs of zen, `redis-benchmark` then gets under 3,000 GET/s, and with 7
+clients about 115,000. The server thus keeps 6 connections to Redis
+(`REDIS_MAX_CONN`). With 64, the stack gives about 8,000 requests per
+second, and Redis takes its whole CPU.
 
 For each `/api/*` request the edge sends `GET /_auth` with the
 `Authorization` of the request to `authsvc`, through `Upstream.send` of
