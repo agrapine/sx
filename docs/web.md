@@ -108,6 +108,8 @@ gPlat.placeWebPages(gRoot.snapshot.webList.items);
 `androidAppAttach` gives the platform the client, the visual state callback,
 the bridge and the slot of each WebView, which
 `modules/platform/android_app.sx` declares.
+After Android makes the Activity again, the UI thread moves the WebViews
+into the window of the new Activity at its next wake.
 
 ## The view
 
