@@ -17,6 +17,7 @@ sx-lang.org.
 - `sx/fortunes.sx`: the template of `GET /fortunes`.
 - `sx/compose.gateway.yml` and `sx/compose.gateway-h3.yml`: the stacks of
   `gateway-64` and `gateway-h3`.
+- `sx/compose.production-stack.yml`: the four services of `production-stack`.
 - `toolbox.Dockerfile`: the container that runs the HttpArena scripts.
 - `run-httparena-flow.sh`: the flow script.
 - `report.py`: writes the report from HttpArena's result files.
@@ -94,13 +95,52 @@ and the other routes through a `proxy.Upstream` of `std/http/proxy`, which
 keeps HTTP/1.1 connections to 8080 for each worker. The proxy gets the CPUs
 0 to 3 and the server 4 to 7 (`PROXY_CPUSET`, `SERVER_CPUSET`).
 
+### production-stack
+
+`compose.production-stack.yml` has four services on the CPUs 0 to 7:
+
+| Service | CPUs | What it runs |
+|---|---|---|
+| `edge` | 0-3 | the server with `--edge http://127.0.0.1:8080 --auth http://127.0.0.1:9090`: HTTP/2 over TLS on 8443, `/static` from `/data/static`, `/public/*` to the server, and `/api/*` through `authsvc` |
+| `authsvc` | 4-5 | the JWT verifier of HttpArena (`frameworks/_shared/authsvc`), as it is, on 9090 |
+| `server` | 6-7 | the server with `--backend 8080` and `REDIS_URL=redis://127.0.0.1:6379` |
+| `cache` | 7 | `redis:7-alpine` with the seed entrypoint of HttpArena, on 6379 |
+
+`EDGE_CPUSET`, `AUTHSVC_CPUSET`, `SERVER_CPUSET` and `CACHE_CPUSET` change the
+CPUs. The server waits for a healthy `cache`, and the edge for a healthy
+`authsvc`.
+
+For each `/api/*` request the edge sends `GET /_auth` with the
+`Authorization` of the request to `authsvc`, through `Upstream.send` of
+`std/http/proxy`. Where `authsvc` does not give 200, the edge answers 401
+with `{"error":"unauthorized"}`. Else it forwards the request to the server
+through `Upstream.forwardWith`, with the `X-User-Id` of `authsvc` in place of
+an `X-User-Id` of the client.
+
+The server serves `/public/baseline` and `/public/json/{count}` as
+`/baseline11` and `/json/{count}`. `GET /api/items/{id}` and `GET /api/me`
+(the user of `X-User-Id`) are cache-aside, with the key `item:{id}` or
+`user:{id}`:
+
+1. A `cache.Local` of `std/cache` for the items (1 s) and one for the users
+   (30 s). Each worker has its own map.
+2. The Redis of `REDIS_URL` through `std/redis`, with the same TTL.
+3. PostgreSQL. The JSON of the row goes in Redis and in the `cache.Local`.
+
+The response has `X-Cache: MISS` where its JSON came from PostgreSQL, and
+`X-Cache: HIT` else. `POST /api/items/{id}` updates the name, price and
+quantity of the item in PostgreSQL, removes `item:{id}` from Redis, then
+drops it from the `cache.Local`, and answers 204. The drop moves the epoch of
+the key, which every worker reads, so the entry of each worker becomes a
+miss.
+
 ## Profiles
 
 `sx/meta.json` subscribes to each profile that passes `./scripts/validate.sh sx`:
 `baseline`, `pipelined`, `limited-conn`, `async`, `latency-10k`, `latency-1m`,
 `json-comp`, `json-tls`, `8gbit`, `static-tls`, `baseline-h2`, `static-h2`,
 `baseline-h3`, `static-h3`, `async-db`, `fortunes`, `gateway-64`,
-`gateway-h3`, `baseline-h2c`, `json-h2c`, `unary-grpc`,
+`gateway-h3`, `production-stack`, `baseline-h2c`, `json-h2c`, `unary-grpc`,
 `unary-grpc-tls`, `echo-ws`,
 `echo-ws-pipeline`, `echo-ws-limited`, `connections-1m` and
 `connections-1m-tls`.
@@ -131,7 +171,6 @@ These profiles are not subscribed:
 | Profile | Blocker |
 |---|---|
 | `connections-5m` | Reference-only in HttpArena: it runs only for the entries of its allowlist. |
-| `production-stack` | It needs a Redis client and the four services of its stack (task #4738). |
 
 ## run-httparena-flow.sh
 
@@ -220,7 +259,7 @@ takes the competitor rows from the result files of the last full run in
 The core profiles are `baseline`, `limited-conn`, `json-comp`, `json-tls`,
 `8gbit`, `latency-10k`, `latency-1m`, `baseline-h2`, `static-h2`, `baseline-h2c`,
 `json-h2c`, `baseline-h3`, `static-h3`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`, `echo-ws-pipeline`,
-`echo-ws-limited`, `async-db`, `fortunes`, `gateway-64`, `gateway-h3` and `async`. An entry runs only the profiles that its
+`echo-ws-limited`, `async-db`, `fortunes`, `gateway-64`, `gateway-h3`, `production-stack` and `async`. An entry runs only the profiles that its
 `meta.json` subscribes to.
 
 The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
@@ -261,8 +300,8 @@ Without `sx-commit` the script stops before step 1.
   `validate.sh` publishes no port. The HttpArena scripts run in the toolbox
   (`docker exec`), so their probes reach the server on `localhost`. The
   toolbox reads the cgroup files of the host for the CPU time of each container.
-  The compose files of the gateway stacks say `network_mode: host`, and the
-  script copies them into `frameworks/sx/` with
+  The compose files of the gateway stacks and of the production-stack say
+  `network_mode: host`, and the script copies them into `frameworks/sx/` with
   `network_mode: "container:sx-arena-net"`.
 - `scripts/lib/profiles.sh` gives the database profiles the CPUs 0 to 127.
   The script gives `DB_SERVER_CPUS`, `DB_LOADGEN_CPUS`, `DB_POSTGRES_CPUS`
