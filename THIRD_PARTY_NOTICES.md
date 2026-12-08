@@ -88,9 +88,11 @@ The full license texts are `library/vendors/ngtcp2/LICENSE`,
 font `Roboto-Regular.ttf` (roboto-classic 3.005) of the Android 14 system
 image: its glyphs of "Add a stock é".
 `examples/ui/fonts/roboto-variable-subset-without-hvar.ttf` is the same
-subset with no `HVAR` table, and `examples/ui/fonts/roboto-700-subset.ttf` is
-the static instance of the subset at wght 700. fontTools made the three
-files. Roboto is under the Apache License, Version 2.0:
+subset with no `HVAR` table. `examples/ui/fonts/roboto-700-subset.ttf` is the
+static instance of the subset at wght 700, and
+`examples/ui/fonts/roboto-wght-300-wdth-75-subset.ttf` is the static instance
+of the subset at wght 300 and wdth 75. fontTools made the four files. Roboto
+is under the Apache License, Version 2.0:
 
 <https://github.com/googlefonts/roboto-classic>
 
