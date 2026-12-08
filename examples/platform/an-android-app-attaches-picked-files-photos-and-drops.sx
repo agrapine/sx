@@ -1,0 +1,239 @@
+// Android-only: a note with attachments, in fluent on an AndroidPlatform
+// rendering through GLES3. "Attach files" shows the system file picker for
+// several files of any type, and "Add photos" the photo picker, and what the
+// user picks joins the attachments, each with its MIME type and its size. In
+// split screen or a free-form window, a drag from another app, such as a
+// file from Files, that drops on the attachments joins them too: a file as
+// an attachment, and a text or a link as a line of the note. Each pick and
+// each drop goes to the log.
+//
+// The Activity hands its `onActivityResult` to the platform, which reads
+// each content URI the picker gives and hands the app a copy of the file.
+// The app hands the root each drag and drop that the host reports, and keeps
+// copies of the names it shows: the host's are the event batch's.
+//
+// Build + run:
+//   sx build --target android \
+//     examples/platform/an-android-app-attaches-picked-files-photos-and-drops.sx \
+//     -o /tmp/libsxattach.so --apk /tmp/SxAttach.apk \
+//     --bundle-id co.swipelab.sxattach
+//   adb install -r /tmp/SxAttach.apk
+//   adb shell am start -n co.swipelab.sxattach/co.swipelab.sxattach.SxApp
+//   adb logcat -s sxattach
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/build.sx";
+@import "modules/ui/input.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/gles3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+// The face is the device's, never the repo's.
+DEVICE_FACE :: "/system/fonts/Roboto-Regular.ttf";
+
+DESIGN_WIDTH :: 414.0;
+FONT_SIZE :: 17.0;
+
+// The note's text and its attachments, by name, in memory of the app's own.
+Note :: struct {
+    lines: List(string);
+    attachments: List(string);
+
+    attach :: (self: *Note, f: FileItem) {
+        stat := fs.cwd().statFile(f.path) catch {
+            log(format("{} has no copy at {}", f.name, f.path));
+            return;
+        };
+        line := format("{} ({}, {} bytes)", f.name, f.type, stat.size);
+        log(format("{} at {}", line, f.path));
+        self.attachments.append(line);
+    }
+
+    take :: (self: *Note, d: *fluent.Drop) {
+        gpa := self.lines.allocator;
+        for item in d.items {
+            match item {
+                case .text: |t| { self.lines.append(gpa.clone(t)); }
+                case .url: |u| { self.lines.append(gpa.clone(u)); }
+                case .file: |f| { self.attach(f); }
+            }
+        }
+    }
+}
+
+gPlat     : *AndroidPlatform    = null;
+gGpu      : *Gles3Gpu           = null;
+gRenderer : *UIRenderer         = null;
+gGlyphs   : *GlyphCache         = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gNote     : *Note = null;
+
+// Logs `line`, which it frees, under the tag `sxattach`.
+log :: (line: string) {
+    z := format("{}\0", line);
+    __android_log_print(4, "sxattach".ptr, z.ptr);
+    context.allocator.free(z);
+    context.allocator.free(line);
+}
+
+SxApp :: @JniClass("co/swipelab/sxattach/SxApp", implements = .[SurfaceHolderCallback2], main = true) {
+    onCreate :: (self: *Self, b: *Bundle) {
+        super.onCreate(b);
+        activity := self as *ActivityClass;
+        if gPlat == null {
+            gPlat = mem.make(context.allocator, AndroidPlatform{
+                logicalW = DESIGN_WIDTH,
+                frameHz = sxAndroidRefreshRate(context.jni, activity),
+            });
+        }
+        view := androidAppAttach(gPlat, context.jni, activity, b);
+        view.getHolder().addCallback(self as *SurfaceHolderCallback);
+        activity.setContentView(view);
+    }
+
+    onActivityResult :: (self: *Self, requestCode: i32, resultCode: i32, data: *Intent) {
+        super.onActivityResult(requestCode, resultCode, data);
+        sxAndroidActivityResult(gPlat, context.jni, requestCode, resultCode, data);
+    }
+
+    surfaceCreated :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidAttachWindow(gPlat, context.jni, holder);
+        sxAndroidStartRenderThread(gPlat, appMain);
+    }
+
+    surfaceChanged :: (self: *Self, holder: *SurfaceHolder, format: i32, w: i32, h: i32) {
+        sxAndroidSetViewport(gPlat, w, h);
+    }
+
+    surfaceRedrawNeeded :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidRedrawWindow(gPlat);
+    }
+
+    surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidDetachWindow(gPlat, context.jni, holder);
+    }
+
+    onPause :: (self: *Self) {
+        super.onPause();
+        sxAndroidPause(gPlat);
+    }
+
+    onResume :: (self: *Self) {
+        super.onResume();
+        sxAndroidResume(gPlat);
+    }
+
+    onTouchEvent :: (self: *Self, e: *MotionEvent) -> bool {
+        sxAndroidPushMotionEvent(gPlat, e);
+        true
+    }
+}
+
+button :: (title: string, onTap: Closure()) -> fluent.View {
+    v : fluent.View = fluent.tappable(fluent.place(fluent.Label{ text = title },
+        fluent.Mod{ bg = fluent.palette().surface, corner = 8.0, padding = fluent.EdgeInsets.symmetric(12.0, 8.0) }), onTap);
+    v
+}
+
+build :: () -> fluent.View {
+    insets := context.fluentSafeInsets;
+    attachments := fluent.elementId();
+    shelf := if fluent.isDropTargeted(attachments) then fluent.palette().accent else fluent.palette().surface;
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = fluent.palette().background };
+        fluent.place(fluent.vstack(12.0) {
+            fluent.Label{ text = "Note", fontSize = 28.0 };
+            for line in gNote.lines.items { fluent.Label{ text = line }; }
+            fluent.hstack(12.0) {
+                button("Attach files", mem.closure(|| { gPlat.pickFiles(.["*/*"], true); }));
+                button("Add photos", mem.closure(|| { gPlat.pickPhotos(true); }));
+            };
+            fluent.dropTarget(fluent.place(fluent.vstack(8.0) {
+                if gNote.attachments.len == 0 { fluent.Label{ text = "Drop files here" }; }
+                for name in gNote.attachments.items { fluent.Label{ text = name }; }
+            }, fluent.Mod{ bg = shelf, corner = 8.0, padding = fluent.EdgeInsets.all(12.0) }),
+                mem.closure(|d: *fluent.Drop| { gNote.take(d); }), id = attachments);
+        }, fluent.Mod{ padding = fluent.EdgeInsets{ top = insets.top + 16.0, left = 16.0, bottom = 16.0, right = 16.0 } });
+    };
+    v
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    for e in gPlat.pollEvents() {
+        match e {
+            case .input: |ie| { gRoot.queue.push(ie); }
+            case .appearance: |appearance| { gRoot.appearance = appearance; }
+            case .picked: |files| {
+                log(format("picked {} files", files.len));
+                for f in files { gNote.attach(f); }
+            }
+            case .dropOver: |at| { gRoot.dropOver(at); }
+            case .dropExit: { gRoot.dropExit(); }
+            case .drop: |d| {
+                log(format("a drop of {} items", d.items.len));
+                gRoot.drop(d);
+            }
+            else: {}
+        }
+    }
+
+    backdrop := fluent.Theme{}.of(gRoot.appearance).background;
+    bg : ClearColor = .{ r = backdrop.rf(), g = backdrop.gf(), b = backdrop.bf(), a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    gRoot.reduceMotion = gPlat.reduceMotion();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame();
+    }
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId());
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+}
+
+// The render thread's entry, once EGL is current.
+appMain :: () {
+    plat := gPlat;
+    if !plat.init("Sx Attach", 0, 0) { return; }
+    gNote = mem.make(context.allocator, Note{ lines = .{ allocator = context.allocator }, attachments = .{ allocator = context.allocator } });
+
+    viewport := plat.viewport();
+    gGpu = mem.make(context.allocator, Gles3Gpu{});
+    if !gGpu.init(null, viewport.pixelW, viewport.pixelH) { return; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu as GPU;
+    gRenderer.init();
+    gRenderer.dpiScale = viewport.dpiScale;
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu as GPU;
+    gGlyphs.init();
+    if !gGlyphs.addFace(DEVICE_FACE, "Roboto") { return; }
+    gGlyphs.setDpiScale(viewport.dpiScale);
+    fluent.setGlobalFont(gGlyphs);
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gRoot.clipboard = plat as fluent.Clipboard;
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    plat.runFrameLoop(frame);
+    plat.shutdown();
+}
+
+main :: () -> i32 { 0 }

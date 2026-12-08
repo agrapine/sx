@@ -3,6 +3,7 @@
 @import "modules/std/mem.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/test.sx";
+@import "modules/std/slice.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/fluent.sx";
@@ -2491,5 +2492,525 @@ selectionTest :: scope {
         selectionTest.frame("it lifts");
 
         try g.expect("expected/android_selection.txt");
+    }
+}
+
+// ── 14. The file picker, the photo picker and a drop from another app ─────
+
+pickTest :: scope {
+    // A content URI, with the display name, the MIME type and the bytes its
+    // provider gives, whether the provider opens it, and whether a read of
+    // its stream throws; a clip and its
+    // items; an intent, a drag event, a cursor, a stream, a string, a string
+    // array or a byte array.
+    Fake :: struct {
+        kind: string;
+        text: string = "";
+        name: string = "";
+        type: string = "";
+        bytes: string = "";
+        opens: bool = true;
+        breaks: bool = false;
+        items: []*Fake = .[];
+        clip: ?*Fake = null;
+        uri: ?*Fake = null;
+        action: i32 = 0;
+        x: f32 = 0.0;
+        y: f32 = 0.0;
+        at: i64 = 0;
+    }
+
+    gView := Fake{ kind = "view" };
+    gActivity := Fake{ kind = "activity" };
+    gResolver := Fake{ kind = "resolver" };
+    gCacheDir := Fake{ kind = "cacheDir" };
+    gPermissions := Fake{ kind = "permissions" };
+    gThrown := Fake{ kind = "android.content.ActivityNotFoundException" };
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gVmTable : [8]*void = ---;
+    gVmTablePtr : *void = null;
+    gLogMu : c.MutexBuf = .{};
+    gOut : *test.Golden = null;
+    gAlloc : Allocator = mem.kAllocator;
+    gSdk : i32 = 34;
+    gNoPicker := false;
+    gCachePath := "";
+    gPending : ?*void = null;
+    gGlobalRefs : atomic.Atomic(i64) = .{ value = 0 };
+    gAttached : atomic.Atomic(i64) = .{ value = 0 };
+    gDetached : atomic.Atomic(i64) = .{ value = 0 };
+
+    log :: ($fmt: string, ..$args) {
+        c.pthread_mutex_lock(*gLogMu);
+        defer c.pthread_mutex_unlock(*gLogMu);
+        out := gOut;
+        @insert buildFormat(fmt, "out");
+    }
+
+    keep :: (value: Fake) -> *Fake {
+        c.pthread_mutex_lock(*gLogMu);
+        defer c.pthread_mutex_unlock(*gLogMu);
+        mem.make(gAlloc, value)
+    }
+    fakeOf :: (ref: i64) -> *Fake { @reinterpret(*Fake, ref) }
+    textOf :: (ref: i64) -> string {
+        if ref == 0 { return "null"; }
+        fakeOf(ref).text
+    }
+    str :: (text: string) -> *Fake { keep(Fake{ kind = "string", text = text }) }
+
+    uri :: (text: string, name: string, type: string, bytes: string, opens: bool = true, breaks: bool = false) -> *Fake {
+        keep(Fake{ kind = "uri", text = text, name = name, type = type, bytes = bytes, opens = opens, breaks = breaks })
+    }
+
+    clipOf :: (items: []*Fake) -> *Fake {
+        held := mem.alloc(gAlloc, *Fake, items.len);
+        for item, i in items, 0.. { held[i] = item; }
+        keep(Fake{ kind = "clip", items = held })
+    }
+
+    uriItem :: (u: *Fake) -> *Fake { keep(Fake{ kind = "item", uri = u }) }
+    textItem :: (text: string) -> *Fake { keep(Fake{ kind = "item", text = text }) }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void @abi(.c) { androidStubs.internClass(name) }
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+    fakeGetFieldID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) {
+        androidStubs.internField(name, sig)
+    }
+    fakeGetStaticIntField :: (env: *void, cls: *void, field: *void) -> i32 @abi(.c) { gSdk }
+    fakeNewGlobalRef :: (env: *void, ref: *void) -> *void @abi(.c) {
+        if !androidStubs.isHandle(ref) { gGlobalRefs.fetchAdd(1, .seqCst); }
+        ref
+    }
+    fakeDeleteGlobalRef :: (env: *void, ref: *void) @abi(.c) {
+        if !androidStubs.isHandle(ref) { gGlobalRefs.fetchSub(1, .seqCst); }
+    }
+    fakeDropRef :: (env: *void, ref: *void) @abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 @abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void @abi(.c) { null }
+    fakeExceptionOccurred :: (env: *void) -> ?*void @abi(.c) { gPending }
+    fakeExceptionClear :: (env: *void) @abi(.c) { gPending = null; }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { if gPending != null then 1 else 0 }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        log("  new Intent({})\n", textOf(@vaArg(i64, *ap)));
+        keep(Fake{ kind = "intent" })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "addCategory" or name == "setType" {
+            log("  intent.{}({})\n", name, textOf(@vaArg(i64, *ap)));
+            return obj;
+        }
+        if name == "putExtra" {
+            key := textOf(@vaArg(i64, *ap));
+            sig := androidStubs.handleSig(mid);
+            if sig == "(Ljava/lang/String;Z)Landroid/content/Intent;" {
+                log("  intent.putExtra({}, {})\n", key, @vaArg(i32, *ap) != 0);
+            } else if sig == "(Ljava/lang/String;I)Landroid/content/Intent;" {
+                log("  intent.putExtra({}, {})\n", key, @vaArg(i32, *ap));
+            } else {
+                types := fakeOf(@vaArg(i64, *ap));
+                log("  intent.putExtra({}, [", key);
+                for t, i in types.items, 0.. { log("{}{}", if i > 0 then ", " else "", t.text); }
+                log("])\n");
+            }
+            return obj;
+        }
+        if name == "getContext" { return *gActivity; }
+        if name == "getContentResolver" { return *gResolver; }
+        if name == "getCacheDir" { return *gCacheDir; }
+        if name == "getAbsolutePath" { return str(gCachePath); }
+        if name == "getClipData" { return self.clip; }
+        if name == "getData" { return self.uri; }
+        if name == "getItemAt" { return self.items[@vaArg(i32, *ap)]; }
+        if name == "getUri" { return self.uri; }
+        if name == "getText" {
+            if self.text == "" { return null; }
+            return keep(Fake{ kind = "chars", text = self.text });
+        }
+        if name == "toString" { return str(self.text); }
+        if name == "getScheme" {
+            for b, i in self.text, 0.. { if b == ':' { return str(self.text[0..i]); } }
+            return null;
+        }
+        if name == "getLastPathSegment" {
+            at := self.text.len;
+            while at > 0 and self.text[at - 1] != '/' { at -= 1; }
+            return str(self.text[at..]);
+        }
+        if name == "requestDragAndDropPermissions" {
+            log("  activity.requestDragAndDropPermissions({})\n", fakeOf(@vaArg(i64, *ap)).kind);
+            return *gPermissions;
+        }
+        if name == "query" {
+            u := fakeOf(@vaArg(i64, *ap));
+            columns := fakeOf(@vaArg(i64, *ap));
+            log("  resolver.query({}, [{}])\n", u.text, columns.items[0].text);
+            if u.name == "" { return null; }
+            return keep(Fake{ kind = "cursor", uri = u });
+        }
+        if name == "getString" { return str(self.uri?!.name); }
+        if name == "getType" {
+            u := fakeOf(@vaArg(i64, *ap));
+            if u.type == "" { return null; }
+            return str(u.type);
+        }
+        if name == "openInputStream" {
+            u := fakeOf(@vaArg(i64, *ap));
+            log("  resolver.openInputStream({})\n", u.text);
+            if !u.opens {
+                gPending = str("java.io.FileNotFoundException");
+                return null;
+            }
+            return keep(Fake{ kind = "stream", bytes = u.bytes, breaks = u.breaks });
+        }
+        log("  {}.{}()\n", self.kind, name);
+        obj
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> u8 @abi(.c) {
+        name := androidStubs.handleName(mid);
+        if name == "moveToFirst" { return 1; }
+        0
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "getAction" { return self.action; }
+        if name == "getItemCount" { return self.items.len as i32; }
+        if name == "getColumnIndex" { return 0; }
+        if name == "read" {
+            if self.breaks {
+                log("  the read throws java.io.IOException\n");
+                gPending = str("java.io.IOException");
+                return 0;
+            }
+            buffer := fakeOf(@vaArg(i64, *ap));
+            left := self.bytes.len - self.at;
+            if left == 0 { return -1; }
+            n := if left < buffer.bytes.len then left else buffer.bytes.len;
+            for i in 0..n { buffer.bytes[i] = self.bytes[self.at + i]; }
+            self.at += n;
+            return n as i32;
+        }
+        0
+    }
+
+    fakeCallFloatMethod :: (env: *void, obj: *void, mid: *void, ...) -> f32 @abi(.c) {
+        if androidStubs.handleName(mid) == "getX" { return (obj as *Fake).x; }
+        (obj as *Fake).y
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "startActivityForResult" {
+            intent := fakeOf(@vaArg(i64, *ap));
+            code := @vaArg(i32, *ap);
+            log("  activity.startActivityForResult({}, 0x{})\n", intent.kind, hexOf(code));
+            if gNoPicker {
+                log("  it throws {}\n", gThrown.kind);
+                gPending = *gThrown;
+            }
+            return;
+        }
+        log("  {}.{}()\n", self.kind, name);
+    }
+
+    hexOf :: (v: i32) -> string {
+        out := gAlloc.alloc(u8, 4);
+        for i in 0..4 { out[i] = encoding.hexDigit((v >> ((3 - i) * 4)) & 15); }
+        out
+    }
+
+    fakeCallStaticIntMethod :: (env: *void, cls: *void, mid: *void, ...) -> i32 @abi(.c) {
+        log("  MediaStore.{}()\n", androidStubs.handleName(mid));
+        100
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void @abi(.c) {
+        text := gAlloc.alloc(u8, len);
+        for i in 0..len { text[i] = units[i] as u8; }
+        str(text)
+    }
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 @abi(.c) { (s as *Fake).text.len as i32 }
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) @abi(.c) {
+        text := (s as *Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeNewObjectArray :: (env: *void, len: i32, cls: *void, initial: *void) -> *void @abi(.c) {
+        keep(Fake{ kind = "array", items = mem.alloc(gAlloc, *Fake, len) })
+    }
+    fakeSetObjectArrayElement :: (env: *void, array: *void, index: i32, value: *void) @abi(.c) {
+        (array as *Fake).items[index] = value as *Fake;
+    }
+    fakeNewByteArray :: (env: *void, len: i32) -> *void @abi(.c) {
+        keep(Fake{ kind = "bytes", bytes = gAlloc.alloc(u8, len) })
+    }
+    fakeGetByteArrayRegion :: (env: *void, array: *void, start: i32, len: i32, buf: [*]u8) @abi(.c) {
+        bytes := (array as *Fake).bytes;
+        for i in 0..len { buf[i] = bytes[start + i]; }
+    }
+
+    fakeGetJavaVM :: (env: *void, vm: **void) -> i32 @abi(.c) {
+        vm.* = (*gVmTablePtr) as *void;
+        0
+    }
+    fakeAttachCurrentThread :: (vm: *void, env: **void, args: *void) -> i32 @abi(.c) {
+        log("  the JVM attaches the load's thread\n");
+        gAttached.fetchAdd(1, .seqCst);
+        env.* = (*gTablePtr) as *void;
+        0
+    }
+    fakeDetachCurrentThread :: (vm: *void) -> i32 @abi(.c) {
+        log("  the JVM detaches the load's thread\n");
+        gDetached.fetchAdd(1, .seqCst);
+        0
+    }
+
+    install :: () -> *void {
+        gTable[6] = @reinterpret(*void, fakeFindClass);
+        gTable[15] = @reinterpret(*void, fakeExceptionOccurred);
+        gTable[17] = @reinterpret(*void, fakeExceptionClear);
+        gTable[19] = @reinterpret(*void, fakePushFrame);
+        gTable[20] = @reinterpret(*void, fakePopFrame);
+        gTable[21] = @reinterpret(*void, fakeNewGlobalRef);
+        gTable[22] = @reinterpret(*void, fakeDeleteGlobalRef);
+        gTable[23] = @reinterpret(*void, fakeDropRef);
+        gTable[28] = @reinterpret(*void, fakeNewObject);
+        gTable[33] = @reinterpret(*void, fakeGetMethodID);
+        gTable[34] = @reinterpret(*void, fakeCallObjectMethod);
+        gTable[37] = @reinterpret(*void, fakeCallBooleanMethod);
+        gTable[49] = @reinterpret(*void, fakeCallIntMethod);
+        gTable[55] = @reinterpret(*void, fakeCallFloatMethod);
+        gTable[61] = @reinterpret(*void, fakeCallVoidMethod);
+        gTable[113] = @reinterpret(*void, fakeGetMethodID);
+        gTable[129] = @reinterpret(*void, fakeCallStaticIntMethod);
+        gTable[144] = @reinterpret(*void, fakeGetFieldID);
+        gTable[150] = @reinterpret(*void, fakeGetStaticIntField);
+        gTable[163] = @reinterpret(*void, fakeNewString);
+        gTable[164] = @reinterpret(*void, fakeGetStringLength);
+        gTable[172] = @reinterpret(*void, fakeNewObjectArray);
+        gTable[174] = @reinterpret(*void, fakeSetObjectArrayElement);
+        gTable[176] = @reinterpret(*void, fakeNewByteArray);
+        gTable[200] = @reinterpret(*void, fakeGetByteArrayRegion);
+        gTable[219] = @reinterpret(*void, fakeGetJavaVM);
+        gTable[220] = @reinterpret(*void, fakeGetStringRegion);
+        gTable[228] = @reinterpret(*void, fakeExceptionCheck);
+        gTablePtr = (*gTable[0]) as *void;
+        gVmTable[4] = @reinterpret(*void, fakeAttachCurrentThread);
+        gVmTable[5] = @reinterpret(*void, fakeDetachCurrentThread);
+        gVmTablePtr = (*gVmTable[0]) as *void;
+        (*gTablePtr) as *void
+    }
+
+    // Waits for the thread of the load that `act` starts to end.
+    loaded :: (act: Closure()) {
+        before := gDetached.load(.seqCst);
+        act();
+        for 0..2000 {
+            if gDetached.load(.seqCst) > before { return; }
+            c.usleep(1000);
+        }
+        log("  no load ended\n");
+    }
+
+    describe :: (f: FileItem) {
+        text := fs.readFile(f.path) catch "";
+        under := format("{}/sx-items/", gCachePath);
+        place := if slice.startsWith(f.path, under) and f.path.len == under.len + 33 + f.name.len then "a copy in a directory of its own in the cache" else f.path;
+        log("\n    {} ({}), {} bytes \"{}\", {}", f.name, f.type, text.len, text, place);
+        context.allocator.free(under);
+        if text.len > 0 { context.allocator.free(text); }
+    }
+
+    // The batch the next frame reads.
+    frame :: (plat: *AndroidPlatform) {
+        log("  the frame reads");
+        read := false;
+        for e in plat.pollEvents() {
+            match e {
+                case .picked: |files| {
+                    log(" .picked with {} files", files.len);
+                    for f in files { describe(f); }
+                    read = true;
+                }
+                case .dropOver: |at| {
+                    log(" .dropOver at {},{}", at.x as i64, at.y as i64);
+                    read = true;
+                }
+                case .dropExit: {
+                    log(" .dropExit");
+                    read = true;
+                }
+                case .drop: |d| {
+                    log(" .drop at {},{} with {} items", d.at.x as i64, d.at.y as i64, d.items.len);
+                    for item in d.items {
+                        match item {
+                            case .text: |t| log("\n    text \"{}\"", t);
+                            case .url: |u| log("\n    url {}", u);
+                            case .file: |f| describe(f);
+                        }
+                    }
+                    read = true;
+                }
+                else: {}
+            }
+        }
+        if !read { log(" nothing"); }
+        log("\n");
+    }
+
+    wake :: (plat: *AndroidPlatform) {
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+    }
+
+    result :: (plat: *AndroidPlatform, code: i32, ok: bool, data: ?*Fake) {
+        push .{ jni = (*gTablePtr) as *void } {
+            sxAndroidActivityResult(plat, context.jni, code, if ok then ANDROID_RESULT_OK else 0, (data ?? null) as *void as *Intent);
+        }
+    }
+
+    drag :: (plat: *AndroidPlatform, action: i32, x: f32, y: f32, clip: ?*Fake = null) {
+        event := keep(Fake{ kind = "event", action = action, x = x, y = y, clip = clip });
+        took := false;
+        push .{ jni = (*gTablePtr) as *void } {
+            took = sxAndroidDragEvent(plat, (*gView) as *void as *JView, event as *void as *JDragEvent);
+        }
+        if !took { log("  the view refuses the drag\n"); }
+    }
+}
+
+@test("Android picks files and photos through the system pickers and takes a drop from another app") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+        g := test.Golden.init();
+        defer g.deinit();
+        tmp := try test.tmpDir();
+        defer tmp.deinit();
+        c.pthread_mutex_init(*pickTest.gLogMu, null);
+        pickTest.gOut = *g;
+        pickTest.gAlloc = context.allocator;
+        pickTest.gCachePath = tmp.path;
+        defer { pickTest.gOut = null; }
+        env := pickTest.install();
+
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            plat := AndroidPlatform{};
+            c.pthread_mutex_init(*plat.uiMutex, null);
+            plat.textInput = AndroidTextInput{ env = env, view = *pickTest.gView, inputMethods = env, autofill = null };
+            plat.wakeFd = androidStubs.WAKE_FD;
+            plat.dpiScale = 2.0;
+            at := *plat;
+
+            pickTest.log("the app asks for the file picker for any file, several allowed:\n");
+            plat.pickFiles(.["*/*"], true);
+            pickTest.wake(*plat);
+            pickTest.log("the user picks a.txt and b.png:\n");
+            a := pickTest.uri("content://com.android.providers.downloads.documents/document/31", "a.txt", "text/plain", "notes for the call");
+            b := pickTest.uri("content://com.android.providers.media.documents/document/image%3A12", "b.png", "image/png", "PNG harbour at dawn");
+            picked := pickTest.keep(.{ kind = "result", clip = pickTest.clipOf(.[pickTest.uriItem(a), pickTest.uriItem(b)]) });
+            pickTest.loaded(mem.closure(||_{ at, picked } { pickTest.result(at, ANDROID_PICK_REQUEST, true, picked); }, pickTest.gAlloc));
+            pickTest.frame(*plat);
+            pickTest.frame(*plat);
+
+            pickTest.log("the app asks for one PDF or text file:\n");
+            plat.pickFiles(.["application/pdf", "text/plain"], false);
+            pickTest.wake(*plat);
+            pickTest.log("the user closes the picker:\n");
+            pickTest.result(*plat, ANDROID_PICK_REQUEST, false, null);
+            pickTest.frame(*plat);
+
+            pickTest.log("the app asks for one text file, then for photos before the UI thread wakes, on API 33:\n");
+            pickTest.gSdk = 33;
+            plat.pickFiles(.["text/plain"], false);
+            plat.pickPhotos(true);
+            pickTest.wake(*plat);
+            pickTest.log("the user picks one photo, which the result gives as its data, and which the provider does not name:\n");
+            photo := pickTest.uri("content://media/picker/0/com.android.providers.media.photopicker/media/1000000033", "", "image/jpeg", "JPEG sunset");
+            pickTest.loaded(mem.closure(||_{ at, photo } { pickTest.result(at, ANDROID_PICK_REQUEST, true, pickTest.keep(.{ kind = "result", uri = photo })); }, pickTest.gAlloc));
+            pickTest.frame(*plat);
+
+            pickTest.log("the app asks for photos on API 32:\n");
+            pickTest.gSdk = 32;
+            plat.pickPhotos(true);
+            pickTest.wake(*plat);
+            pickTest.log("the user picks a photo the provider cannot open, and one whose read fails:\n");
+            gone := pickTest.uri("content://com.android.providers.media.documents/document/image%3A13", "gone.jpg", "image/jpeg", "", false);
+            broken := pickTest.uri("content://com.android.providers.media.documents/document/image%3A14", "broken.jpg", "image/jpeg", "JPEG", true, true);
+            failed := pickTest.keep(.{ kind = "result", clip = pickTest.clipOf(.[pickTest.uriItem(gone), pickTest.uriItem(broken)]) });
+            pickTest.loaded(mem.closure(||_{ at, failed } { pickTest.result(at, ANDROID_PICK_REQUEST, true, failed); }, pickTest.gAlloc));
+            pickTest.frame(*plat);
+            pickTest.log("a result of a request the platform did not make:\n");
+            pickTest.result(*plat, 7, true, pickTest.keep(.{ kind = "result", uri = a }));
+            pickTest.frame(*plat);
+
+            pickTest.log("the app asks for one file where no app picks it:\n");
+            pickTest.gNoPicker = true;
+            plat.pickFiles(.["*/*"], false);
+            pickTest.wake(*plat);
+            pickTest.gNoPicker = false;
+            pickTest.frame(*plat);
+
+            pickTest.gSdk = 34;
+            pickTest.log("a drag from another app moves over the view twice in one frame, leaves it, and ends:\n");
+            pickTest.drag(*plat, ANDROID_DRAG_STARTED, 0.0, 0.0);
+            pickTest.drag(*plat, ANDROID_DRAG_LOCATION, 200.0, 400.0);
+            pickTest.drag(*plat, ANDROID_DRAG_LOCATION, 280.0, 520.0);
+            pickTest.frame(*plat);
+            pickTest.drag(*plat, ANDROID_DRAG_EXITED, 0.0, 0.0);
+            pickTest.drag(*plat, ANDROID_DRAG_ENDED, 0.0, 0.0);
+            pickTest.frame(*plat);
+
+            pickTest.log("a drag of c.pdf from Files, a link and a text drops on the view, and ends:\n");
+            pdf := pickTest.uri("content://com.android.externalstorage.documents/document/primary%3ADownload%2Fc.pdf", "c.pdf", "application/pdf", "%PDF quarterly figures");
+            dropped := pickTest.clipOf(.[pickTest.uriItem(pdf), pickTest.uriItem(pickTest.keep(.{ kind = "uri", text = "https://example.com/spec" })), pickTest.textItem("Ship it")]);
+            pickTest.drag(*plat, ANDROID_DRAG_STARTED, 0.0, 0.0);
+            pickTest.drag(*plat, ANDROID_DRAG_LOCATION, 300.0, 500.0);
+            pickTest.loaded(mem.closure(||_{ at, dropped } { pickTest.drag(at, ANDROID_DROP, 300.0, 500.0, dropped); }, pickTest.gAlloc));
+            pickTest.drag(*plat, ANDROID_DRAG_ENDED, 0.0, 0.0);
+            pickTest.frame(*plat);
+            pickTest.frame(*plat);
+
+            pickTest.log("global references the platform holds: {}\n", pickTest.gGlobalRefs.load(.seqCst));
+            copies := format("{}/sx-items", tmp.path);
+            dirs := fs.listDir(copies) catch .[];
+            pickTest.log("directories of copies in the cache: {}\n", dirs.len);
+            for d in dirs { context.allocator.free(d); }
+            context.allocator.free(dirs);
+            context.allocator.free(copies);
+            plat.events.deinit();
+            plat.batch.deinit();
+            plat.handed.deinit();
+            plat.imeQueue.deinit();
+        }
+        pickTest.log("blocks the picks and the drops left allocated: {}\n", tracker.leakCount());
+
+        try g.expect("expected/android_picks_and_drops.txt");
     }
 }
