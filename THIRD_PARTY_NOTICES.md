@@ -91,8 +91,10 @@ image: its glyphs of "Add a stock é".
 subset with no `HVAR` table. `examples/ui/fonts/roboto-700-subset.ttf` is the
 static instance of the subset at wght 700, and
 `examples/ui/fonts/roboto-wght-300-wdth-75-subset.ttf` is the static instance
-of the subset at wght 300 and wdth 75. fontTools made the four files. Roboto
-is under the Apache License, Version 2.0:
+of the subset at wght 300 and wdth 75. fontTools made the four files.
+`examples/ui/fonts/roboto-700-subset-twice.ttc` is a collection of
+`roboto-700-subset.ttf` twice, whose second font shares each table of the
+first. Roboto is under the Apache License, Version 2.0:
 
 <https://github.com/googlefonts/roboto-classic>
 
