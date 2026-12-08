@@ -76,6 +76,11 @@ Bundle :: @JniClass("android/os/Bundle") @extern() {
     // Null where the bundle holds no such entry.
     getString  :: (self: *Self, key: *JString) -> *JString;
     getBundle  :: (self: *Self, key: *JString) -> *Bundle;
+    getStringArrayList :: (self: *Self, key: *JString) -> *JArrayList;
+}
+JArrayList :: @JniClass("java/util/ArrayList") @extern() {
+    size :: (self: *Self) -> i32;
+    get  :: (self: *Self, index: i32) -> *JObject;
 }
 JObject :: @JniClass("java/lang/Object") @extern() {
     getClass :: (self: *Self) -> *JClass;
@@ -444,6 +449,19 @@ JMediaStore :: @JniClass("android/provider/MediaStore") @extern() {
     getPickImagesMaxLimit :: () -> i32;
 }
 
+// The system's speech recognition, which a recognition service of the device
+// gives. Its methods are the main thread's.
+JSpeechRecognizer :: @JniClass("android/speech/SpeechRecognizer") @extern() {
+    isRecognitionAvailable :: (ctx: *JContext) -> bool;
+    createSpeechRecognizer :: (ctx: *JContext) -> *JSpeechRecognizer;
+    setRecognitionListener :: (self: *Self, listener: *JRecognitionListener);
+    startListening :: (self: *Self, intent: *Intent);
+    stopListening  :: (self: *Self);
+    // Cancels what the recognizer does, and no listener hears it after.
+    destroy        :: (self: *Self);
+}
+JRecognitionListener :: @JniClass("android/speech/RecognitionListener") @extern() { }
+
 JMediaPlayer :: @JniClass("android/media/MediaPlayer") @extern() {
     new :: () -> *Self;
     // Throws for a path the player cannot open.
@@ -706,6 +724,23 @@ ANDROID_PERMISSION_GRANTED        :i32: 0;
 ANDROID_NOTIFY_PERMISSION_REQUEST :i32: 0x5359;
 ANDROID_NOTIFY_RECEIVER           :: "co.swipelab.sx.SxNotificationReceiver";
 ANDROID_NOTIFY_SCHEME             :: "sxnotify";
+// Dictation: the permission to record audio, which the user grants from API
+// 23, the request of the platform's ask, and android.speech.RecognizerIntent,
+// SpeechRecognizer.RESULTS_RECOGNITION and the SpeechRecognizer errors that
+// do not fail a dictation.
+ANDROID_RECORD_AUDIO                     :: "android.permission.RECORD_AUDIO";
+ANDROID_RUNTIME_PERMISSIONS_API          :i32: 23;
+ANDROID_RECORD_AUDIO_PERMISSION_REQUEST  :i32: 0x535B;
+ANDROID_ACTION_RECOGNIZE_SPEECH          :: "android.speech.action.RECOGNIZE_SPEECH";
+ANDROID_EXTRA_LANGUAGE_MODEL             :: "android.speech.extra.LANGUAGE_MODEL";
+ANDROID_LANGUAGE_MODEL_FREE_FORM         :: "free_form";
+ANDROID_EXTRA_PARTIAL_RESULTS            :: "android.speech.extra.PARTIAL_RESULTS";
+ANDROID_RESULTS_RECOGNITION              :: "results_recognition";
+ANDROID_SPEECH_ERROR_SPEECH_TIMEOUT      :i32: 6;
+ANDROID_SPEECH_ERROR_NO_MATCH            :i32: 7;
+ANDROID_SPEECH_ERROR_INSUFFICIENT_PERMISSIONS :i32: 9;
+ANDROID_SPEECH_ERROR_LANGUAGE_NOT_SUPPORTED   :i32: 12;
+ANDROID_SPEECH_ERROR_LANGUAGE_UNAVAILABLE     :i32: 13;
 // android.app.PendingIntent and android.app.AlarmManager.
 ANDROID_FLAG_IMMUTABLE      :i32: 0x04000000;
 ANDROID_FLAG_UPDATE_CURRENT :i32: 0x08000000;
@@ -958,6 +993,45 @@ AndroidPicker :: enum {
     photos;
 }
 
+// A dictation the Android host's `dictate` started, the render thread's own.
+AndroidDictation :: struct {
+    // The session it gives text to.
+    session: *TextInputSession;
+    serial: u64;
+    // Whether it marked a run in the session, which its end commits.
+    spoke: bool = false;
+}
+
+// What the render thread asks the UI thread to do for the dictation of the
+// serial: start it, stop its microphone, or cancel its recognizer.
+AndroidDictationAsk :: enum {
+    start: u64;
+    stop: u64;
+    cancel: u64;
+}
+
+// What the UI thread heard for the dictation `serial`.
+AndroidHeard :: struct {
+    serial: u64;
+    what: AndroidHeardWhat;
+}
+
+// A transcription, which is `imeQueue.gpa`'s, or how the dictation ended.
+AndroidHeardWhat :: enum {
+    partial: string;
+    final: string;
+    ended: DictationEnd;
+}
+
+// Where the dictation the UI thread serves stands: it waits for the user's
+// leave to record audio, its recognizer hears the microphone, or its
+// recognizer heard all and works out the final text.
+AndroidSpeechPhase :: enum {
+    asking;
+    hearing;
+    finishing;
+}
+
 // ── AndroidPlatform ─────────────────────────────────────────────────────
 //
 // Every per-instance piece of state — EGL handles, ANativeWindow, render
@@ -1088,6 +1162,12 @@ AndroidPlatform :: struct {
     offerAsked:  bool = false;
     offerMenu:   ?i32 = null;
 
+    // The render thread's own: the dictation that goes, null while none
+    // does, and the count of the dictations, so a report for one that ended
+    // reaches none.
+    dictation:   ?*AndroidDictation = null;
+    dictations:  u64 = 0;
+
     // The system clipboard, which the first `sxAndroidAttachTextInput` takes
     // and which any thread reads and writes.
     clipboard: ?AndroidClipboard = null;
@@ -1155,6 +1235,11 @@ AndroidPlatform :: struct {
     // moves and the drop of a drag. The payloads are `imeQueue.gpa`'s.
     pickWanted:      ?AndroidPick = null;
     handed:          List(PlatformEvent) = .{};
+    // What the render thread asks of the dictations, for the UI thread, in
+    // the order it asked, and what the UI thread heard for them, for the
+    // next batch.
+    dictationAsks:   List(AndroidDictationAsk) = .{};
+    heard:           List(AndroidHeard) = .{};
 
     // Notifications the render thread raised for the UI thread to show or
     // schedule, the ids of ones it is to take away, whether it is to register
@@ -1169,6 +1254,18 @@ AndroidPlatform :: struct {
     // that wait for their answer.
     notifyPermission: NotificationPermission = .unasked;
     notesHeld:        List(Notification) = .{};
+
+    // The UI thread's own: the serial of the dictation it serves, null while
+    // it serves none, where that dictation stands, and a global reference to
+    // its recognizer, null until it hears; whether the ask to record audio
+    // waits for the user's answer; and a global reference to the listener of
+    // the shell that each recognizer reports to, which `androidAppAttach`
+    // sets.
+    speechServed:     ?u64 = null;
+    speechPhase:      AndroidSpeechPhase = .asking;
+    recognizer:       ?*void = null;
+    microphoneAsking: bool = false;
+    speechListener:   ?*void = null;
 
     // What gets the app its push token: `registerForPush` calls it on the UI
     // thread with the Activity, and it answers once, from any thread, through
@@ -1267,6 +1364,56 @@ AndroidPlatform :: struct {
     // `picked`, as `pickFiles` gives files.
     pickPhotos :: (self: *AndroidPlatform, multiple: bool) {
         sxAndroidPostPick(self, .{ picker = .photos, multiple = multiple });
+    }
+
+    // Dictates what the user says into `session`, the session of a text
+    // field or an editor, which stays until the dictation ends. A dictation
+    // that goes ends first, and a run the keyboard marked is committed. From
+    // API 23 the user is asked to let the app record audio where they did
+    // not let it yet, and the app's Activity hands its
+    // `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`. While
+    // the microphone hears, each partial result of the system's speech
+    // recognizer shows as the session's marked run, and the final one is
+    // committed at the caret once the user stops speaking. `dictationEnded`
+    // says how the dictation ended. A dictation before a text input attaches
+    // ends `.unavailable`.
+    dictate :: (self: *AndroidPlatform, session: *TextInputSession) {
+        self.cancelDictation();
+        if session.isComposing() {
+            session.commitMarked();
+            if self.session == session { sxAndroidPostRestart(self); }
+        }
+        self.dictations += 1;
+        d := self.imeQueue.gpa.create(AndroidDictation);
+        d.* = .{ session = session, serial = self.dictations };
+        self.dictation = d;
+        if self.wakeFd == null {
+            sxAndroidEndDictation(self, .unavailable);
+            return;
+        }
+        sxAndroidAskDictation(self, .start(d.serial));
+    }
+
+    // The microphone stops, and the dictation ends once the recognizer gave
+    // the final text of what it heard. A dictation that asks for leave ends
+    // at once.
+    stopDictation :: (self: *AndroidPlatform) {
+        d := self.dictation ?? return;
+        sxAndroidAskDictation(self, .stop(d.serial));
+    }
+
+    // The dictation ends at once, and the text it gave the session stays.
+    cancelDictation :: (self: *AndroidPlatform) {
+        d := self.dictation ?? return;
+        serial := d.serial;
+        sxAndroidEndDictation(self, .done);
+        sxAndroidAskDictation(self, .cancel(serial));
+    }
+
+    // Whether a dictation gives text to `session`.
+    dictates :: (self: *AndroidPlatform, session: *TextInputSession) -> bool {
+        d := self.dictation ?? return false;
+        d.session == session
     }
 }
 
@@ -1398,11 +1545,13 @@ sxAndroidSurfaceWait :: (plat: *AndroidPlatform, deadline: i64) -> bool {
     true
 }
 
-// The Activity paused, and `.background` goes out in the next batch. Call
-// this from your Activity's `onPause`.
+// The Activity paused, and `.background` goes out in the next batch. The
+// microphone of a dictation stops as `stopDictation` stops it. Call this
+// from your Activity's `onPause`.
 sxAndroidPause :: (plat: *AndroidPlatform) {
     if plat.paused { return; }
     plat.paused = true;
+    sxAndroidStopHearing(plat);
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.lifecycle.append(.background);
     c.pthread_mutex_unlock(*plat.uiMutex);
@@ -2110,8 +2259,11 @@ sxAndroidTouchExplorationChanged :: (plat: *AndroidPlatform, on: bool) {
 // and the IME, whose run it was, starts over. With no session published the
 // edits are dropped. An edit that types and a key of the keyboard close the
 // text toolbar; the toolbar's own keys go down and up and leave it open.
+// An edit that types into the session a dictation gives text to ends the
+// dictation first, with the text it gave.
 sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     restart := false;
+    yielded := false;
     c.pthread_mutex_lock(*plat.uiMutex);
     taken := 0;
     keyed := false;
@@ -2122,18 +2274,22 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
                     case .finishComposing: {}
                     else: { plat.menuOpen = null; }
                 }
-                sxAndroidApplyEdit(plat, e);
+                if sxAndroidApplyEdit(plat, e) { yielded = true; }
             }
             case .keyDown: |down| {
                 plat.menuOpen = null;
                 if e := down.edit {
                     if session := plat.session {
+                        if plat.dictates(session) {
+                            sxAndroidYieldDictation(plat);
+                            yielded = true;
+                        }
                         if session.isComposing() {
                             session.commitMarked();
                             restart = true;
                         }
                     }
-                    sxAndroidApplyEdit(plat, e);
+                    _ = sxAndroidApplyEdit(plat, e);
                 }
                 out.append(.input(.keyDown(down.key)));
                 keyed = true;
@@ -2156,18 +2312,37 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     plat.typing.len = rest;
     c.pthread_mutex_unlock(*plat.uiMutex);
     if restart { sxAndroidPostRestart(plat); }
+    if yielded { sxAndroidWakeUi(plat); }
 }
 
 // Render thread, under `uiMutex`: the edit applied to the published session,
-// and its text freed.
-sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) {
-    if session := plat.session { imeApply(session, e); }
+// and its text freed. The run a dictation marked stays its own until the
+// dictation ends, and an edit that types into its session ends it first.
+// True where a dictation ended.
+sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) -> bool {
+    yielded := false;
+    if session := plat.session {
+        dictated := plat.dictates(session);
+        match e {
+            case .finishComposing: {
+                if !dictated { imeApply(session, e); }
+            }
+            else: {
+                if dictated {
+                    sxAndroidYieldDictation(plat);
+                    yielded = true;
+                }
+                imeApply(session, e);
+            }
+        }
+    }
     match e {
         case .commit: |t| { plat.imeQueue.gpa.free(t); }
         case .compose: |t| { plat.imeQueue.gpa.free(t); }
         case .fill: |t| { plat.imeQueue.gpa.free(t); }
         else: {}
     }
+    yielded
 }
 
 sxAndroidTypingEdits :: (t: AndroidTyping) -> bool {
@@ -2396,6 +2571,8 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
     menu := plat.menuWanted;
     pick := plat.pickWanted;
     plat.pickWanted = null;
+    asks := plat.dictationAsks;
+    plat.dictationAsks = .{ allocator = plat.imeQueue.gpa };
     c.pthread_mutex_unlock(*plat.uiMutex);
 
     if t := plat.textInput {
@@ -2429,6 +2606,7 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
                 for note in notes.items { sxAndroidTakeNotification(plat, ctx, note); }
                 if registerPush { sxAndroidRegisterForPush(plat, ctx); }
                 if p := pick { sxAndroidShowPicker(plat, ctx, p); }
+                for ask in asks.items { sxAndroidServeDictation(plat, ctx, ask); }
                 sxAndroidServeTextMenu(plat, view, menu);
                 sxAndroidServeWebPages(plat, view);
                 sxAndroidServeMedia(plat, view);
@@ -2443,6 +2621,7 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
     for id in cancels.items { gpa.free(id); }
     cancels.deinit();
     notes.deinit();
+    asks.deinit();
     1
 }
 
@@ -3243,6 +3422,285 @@ sxAndroidItemType :: (resolver: *ContentResolver, uri: *Uri) -> string {
     jniStringUtf8(env, type)
 }
 
+// ── Dictation ───────────────────────────────────────────────────────────
+//
+// The render thread starts, stops and cancels a dictation, and gives what it
+// heard to the session. The UI thread asks the user to let the app record
+// audio, and runs a SpeechRecognizer, which reports to the shell's listener.
+// Each dictation has a serial of its own, and what the UI thread heard for a
+// dictation that ended reaches none.
+
+// Render thread: `ask` goes to the UI thread, which serves it at its next
+// wake.
+sxAndroidAskDictation :: (plat: *AndroidPlatform, ask: AndroidDictationAsk) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.dictationAsks.append(ask);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidWakeUi(plat);
+}
+
+// Render thread, under `uiMutex`: the dictation ends, and the UI thread
+// cancels its recognizer at its next wake.
+sxAndroidYieldDictation :: (plat: *AndroidPlatform) {
+    serial := plat.dictation?!.serial;
+    sxAndroidEndDictation(plat, .done);
+    plat.dictationAsks.append(.cancel(serial));
+}
+
+// Render thread: the dictation ends `how`. The run it marked is committed,
+// and `dictationEnded` goes out in the batch.
+sxAndroidEndDictation :: (plat: *AndroidPlatform, how: DictationEnd) {
+    d := plat.dictation?!;
+    plat.dictation = null;
+    if d.spoke and d.session.isComposing() { d.session.commitMarked(); }
+    plat.imeQueue.gpa.free(d);
+    plat.events.append(.dictationEnded(how));
+}
+
+// Render thread: each transcription the UI thread heard shows as the marked
+// run of the session of its dictation, and the final one ends the
+// dictation, as a report of how it ended does.
+sxAndroidDrainHeard :: (plat: *AndroidPlatform) {
+    gpa := plat.imeQueue.gpa;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    heard := plat.heard;
+    plat.heard = .{ allocator = gpa };
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    for h in heard.items {
+        live := false;
+        if d := plat.dictation { live = d.serial == h.serial; }
+        match h.what {
+            case .partial: |text| {
+                if live { sxAndroidSpeak(plat, text); }
+                gpa.free(text);
+            }
+            case .final: |text| {
+                if live {
+                    sxAndroidSpeak(plat, text);
+                    sxAndroidEndDictation(plat, .done);
+                }
+                gpa.free(text);
+            }
+            case .ended: |how| {
+                if live {
+                    sxAndroidEndDictation(plat, how);
+                } else {
+                    match how {
+                        case .failed: |reason| { gpa.free(reason); }
+                        else: {}
+                    }
+                }
+            }
+        }
+    }
+    heard.deinit();
+}
+
+// Render thread: `text` shows as the marked run of the dictation's session.
+sxAndroidSpeak :: (plat: *AndroidPlatform, text: string) {
+    d := plat.dictation?!;
+    d.session.markSpoken(text);
+    d.spoke = true;
+}
+
+// UI thread: what the render thread asked for the dictation of the serial,
+// over the Activity `ctx` is.
+sxAndroidServeDictation :: (plat: *AndroidPlatform, ctx: *JContext, ask: AndroidDictationAsk) {
+    match ask {
+        case .start: |serial| {
+            plat.speechServed = serial;
+            if sxAndroidMicrophoneLeave(plat, ctx) { sxAndroidHear(plat, ctx); }
+        }
+        case .stop: |serial| {
+            served := plat.speechServed ?? return;
+            if served != serial { return; }
+            if plat.speechPhase == .asking {
+                sxAndroidSpeechEnded(plat, .done);
+            } else {
+                sxAndroidStopHearing(plat);
+            }
+        }
+        case .cancel: |serial| {
+            served := plat.speechServed ?? return;
+            if served == serial { sxAndroidDropSpeech(plat); }
+        }
+    }
+}
+
+// UI thread: whether the app may record audio. Below API 23 its manifest
+// says, and the recognizer finds out. From API 23 the user is asked, over
+// the Activity `ctx` is, where they did not let the app yet, and the answer
+// reaches `sxAndroidPermissionsAnswered`.
+sxAndroidMicrophoneLeave :: (plat: *AndroidPlatform, ctx: *JContext) -> bool {
+    env := context.jni;
+    if jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT") < ANDROID_RUNTIME_PERMISSIONS_API { return true; }
+    permission := jniString(env, ANDROID_RECORD_AUDIO);
+    granted := ctx.checkSelfPermission(permission as *JString) == ANDROID_PERMISSION_GRANTED;
+    jniDeleteLocalRef(env, permission);
+    if granted { return true; }
+    if !plat.microphoneAsking {
+        permissions := jniStringArray(env, .[ANDROID_RECORD_AUDIO]);
+        (ctx as *void as *ActivityClass).requestPermissions(permissions as *JObject, ANDROID_RECORD_AUDIO_PERMISSION_REQUEST);
+        jniDeleteLocalRef(env, permissions);
+        plat.microphoneAsking = true;
+    }
+    false
+}
+
+// UI thread, with the user's answer to the ask to record audio: the
+// dictation that waits for it hears, or ends `.denied`.
+sxAndroidMicrophoneAnswered :: (plat: *AndroidPlatform, granted: bool) {
+    plat.microphoneAsking = false;
+    if plat.speechServed == null or plat.speechPhase != .asking { return; }
+    if !granted {
+        sxAndroidSpeechEnded(plat, .denied);
+        return;
+    }
+    t := plat.textInput?!;
+    sxAndroidHear(plat, (t.view as *JView).getContext());
+}
+
+// UI thread: a recognizer of the device's recognition service hears the
+// microphone for the dictation it serves, in free form with partial results,
+// and reports to the shell's listener. A device with no recognition service
+// ends the dictation `.unavailable`.
+sxAndroidHear :: (plat: *AndroidPlatform, ctx: *JContext) {
+    env := context.jni;
+    app := ctx.getApplicationContext();
+    available := JSpeechRecognizer.isRecognitionAvailable(app);
+    if jniTakeException(env) != null or !available {
+        sxAndroidSpeechEnded(plat, .unavailable);
+        return;
+    }
+    recognizer := JSpeechRecognizer.createSpeechRecognizer(app);
+    if jniTakeException(env) != null or recognizer == null {
+        sxAndroidSpeechEnded(plat, .unavailable);
+        return;
+    }
+    plat.recognizer = jniNewGlobalRef(env, recognizer);
+    recognizer.setRecognitionListener(plat.speechListener?! as *JRecognitionListener);
+    intent := Intent.new(jniString(env, ANDROID_ACTION_RECOGNIZE_SPEECH) as *JString);
+    intent.putExtra(jniString(env, ANDROID_EXTRA_LANGUAGE_MODEL) as *JString, jniString(env, ANDROID_LANGUAGE_MODEL_FREE_FORM) as *JString);
+    (intent as *void as *IntentFlagExtra).putExtra(jniString(env, ANDROID_EXTRA_PARTIAL_RESULTS) as *JString, true);
+    recognizer.startListening(intent);
+    if jniTakeException(env) != null {
+        sxAndroidSpeechEnded(plat, .failed(plat.imeQueue.gpa.clone("The speech recognizer did not start")));
+        return;
+    }
+    plat.speechPhase = .hearing;
+}
+
+// UI thread: the recognizer of the dictation it serves stops hearing the
+// microphone, and gives the final text of what it heard.
+sxAndroidStopHearing :: (plat: *AndroidPlatform) {
+    if plat.speechPhase != .hearing { return; }
+    r := plat.recognizer?!;
+    (r as *JSpeechRecognizer).stopListening();
+    _ = jniTakeException(context.jni);
+    plat.speechPhase = .finishing;
+}
+
+// UI thread: the dictation it serves ends `how`, which goes to the render
+// thread.
+sxAndroidSpeechEnded :: (plat: *AndroidPlatform, how: DictationEnd) {
+    serial := plat.speechServed?!;
+    sxAndroidDropSpeech(plat);
+    sxAndroidReportHeard(plat, serial, .ended(how));
+}
+
+// UI thread: the dictation it serves goes, with its recognizer, which
+// reports no more.
+sxAndroidDropSpeech :: (plat: *AndroidPlatform) {
+    plat.speechServed = null;
+    plat.speechPhase = .asking;
+    r := plat.recognizer ?? return;
+    plat.recognizer = null;
+    (r as *JSpeechRecognizer).destroy();
+    _ = jniTakeException(context.jni);
+    jniDeleteGlobalRef(context.jni, r);
+}
+
+// From the UI thread: `what` the dictation `serial` heard, for the next
+// batch.
+sxAndroidReportHeard :: (plat: *AndroidPlatform, serial: u64, what: AndroidHeardWhat) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.heard.append(AndroidHeard{ serial = serial, what = what });
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// UI thread, from the shell's listener: the recognizer's `results` for the
+// dictation it serves, its final ones where `final`. A final result with no
+// text ends the dictation with the text that shows.
+sxAndroidSpeechHeard :: (plat: *AndroidPlatform, env: *void, results: *Bundle, final: bool) {
+    serial := plat.speechServed ?? return;
+    push .{ jni = env } {
+        text : ?string = null;
+        push .{ allocator = plat.imeQueue.gpa } { text = sxAndroidBestResult(results); }
+        if final {
+            sxAndroidDropSpeech(plat);
+            if t := text {
+                sxAndroidReportHeard(plat, serial, .final(t));
+            } else {
+                sxAndroidReportHeard(plat, serial, .ended(.done));
+            }
+        } else {
+            if t := text { sxAndroidReportHeard(plat, serial, .partial(t)); }
+        }
+    }
+}
+
+// UI thread, from the shell's listener: the recognizer of the dictation it
+// serves failed with `code`, a SpeechRecognizer error.
+sxAndroidSpeechFailed :: (plat: *AndroidPlatform, env: *void, code: i32) {
+    if plat.speechServed == null { return; }
+    push .{ jni = env } { sxAndroidSpeechEnded(plat, sxAndroidSpeechEnd(plat, code)); }
+}
+
+// The best text of the recognizer's `results`, from `context.allocator`;
+// null where they hold no text, or an empty one.
+sxAndroidBestResult :: (results: *Bundle) -> ?string {
+    env := context.jni;
+    if results == null { return null; }
+    key := jniString(env, ANDROID_RESULTS_RECOGNITION);
+    texts := results.getStringArrayList(key as *JString);
+    jniDeleteLocalRef(env, key);
+    if jniTakeException(env) != null or texts == null { return null; }
+    if texts.size() == 0 { return null; }
+    best := texts.get(0);
+    if jniTakeException(env) != null or best == null { return null; }
+    text := jniStringUtf8(env, best);
+    if text.len == 0 {
+        context.allocator.free(text);
+        return null;
+    }
+    text
+}
+
+// How a dictation whose recognizer failed with `code` ended. No speech, or
+// none the recognizer matched, ends it with the text that shows. The reason
+// of a failure is `imeQueue.gpa`'s.
+sxAndroidSpeechEnd :: (plat: *AndroidPlatform, code: i32) -> DictationEnd {
+    if code == ANDROID_SPEECH_ERROR_SPEECH_TIMEOUT or code == ANDROID_SPEECH_ERROR_NO_MATCH { return .done; }
+    if code == ANDROID_SPEECH_ERROR_INSUFFICIENT_PERMISSIONS { return .denied; }
+    if code == ANDROID_SPEECH_ERROR_LANGUAGE_NOT_SUPPORTED or code == ANDROID_SPEECH_ERROR_LANGUAGE_UNAVAILABLE { return .unavailable; }
+    reason := "";
+    push .{ allocator = plat.imeQueue.gpa } { reason = format("{} (SpeechRecognizer error {})", sxAndroidSpeechFailure(code), code); }
+    .failed(reason)
+}
+
+// What failed, for a SpeechRecognizer error that fails a dictation.
+sxAndroidSpeechFailure :: (code: i32) -> string {
+    if code == 1 { return "The network timed out"; }
+    if code == 2 { return "The network failed"; }
+    if code == 3 { return "The audio failed"; }
+    if code == 4 { return "The recognition server failed"; }
+    if code == 5 { return "The recognizer failed"; }
+    if code == 8 { return "The recognizer is busy"; }
+    if code == 10 { return "The recognizer had too many requests"; }
+    if code == 11 { return "The recognition server disconnected"; }
+    "The speech recognizer failed"
+}
+
 // ── Notifications ───────────────────────────────────────────────────────
 //
 // The UI thread shows a notification through NotificationManager, under the
@@ -3305,17 +3763,22 @@ private sxAndroidNotifyLeave :: (plat: *AndroidPlatform, ctx: *JContext) -> Andr
 }
 
 // UI thread, from the Activity's `onRequestPermissionsResult`: the
-// notifications that waited show if the user let the app notify. A request
-// the platform did not make is not its answer.
+// notifications that waited show if the user let the app notify, and the
+// dictation that waited hears if the user let the app record audio. A
+// request the platform did not make is not its answer.
 sxAndroidPermissionsAnswered :: (plat: *AndroidPlatform, env: *void, requestCode: i32, grantResults: *void) {
-    if requestCode != ANDROID_NOTIFY_PERMISSION_REQUEST { return; }
-    plat.notifyPermission = .asked;
+    if requestCode != ANDROID_NOTIFY_PERMISSION_REQUEST and requestCode != ANDROID_RECORD_AUDIO_PERMISSION_REQUEST { return; }
     granted := false;
     if jniArrayLength(env, grantResults) > 0 {
         results : [1]i32 = .[0];
         jniIntArrayRegion(env, grantResults, results[..]);
         granted = results[0] == ANDROID_PERMISSION_GRANTED;
     }
+    if requestCode == ANDROID_RECORD_AUDIO_PERMISSION_REQUEST {
+        push .{ jni = env } { sxAndroidMicrophoneAnswered(plat, granted); }
+        return;
+    }
+    plat.notifyPermission = .asked;
     push .{ jni = env } {
         if t := plat.textInput {
             ctx := (t.view as *JView).getContext();
@@ -3616,6 +4079,7 @@ impl Platform for AndroidPlatform {
         sxAndroidDrainLinks(self);
         sxAndroidDrainHanded(self);
         sxAndroidDrainPushAnswers(self);
+        sxAndroidDrainHeard(self);
         sxAndroidApplyTyping(self, *self.events);
         composeEventBatch(*self.batch, *self.events, *self.imeQueue)
     }
@@ -3764,14 +4228,15 @@ impl Platform for AndroidPlatform {
     }
 
     // Points the IME's edits at the focused field's session, once a frame.
-    // The outgoing session lets its marked run go, its text toolbar closes,
+    // The outgoing session lets its marked run go, unless a dictation gives
+    // it text, its text toolbar closes,
     // and the IME starts over on the new one. The field autofill serves
     // follows the focus and the field's box, and the text toolbar the caret
     // and the selection.
     focusSession :: (self: *AndroidPlatform, session: ?*TextInputSession) {
         if session != self.session {
             if outgoing := self.session {
-                if outgoing.isComposing() { outgoing.abandon(); }
+                if outgoing.isComposing() and !self.dictates(outgoing) { outgoing.abandon(); }
             }
             self.session = session;
             self.focusSerial += 1;

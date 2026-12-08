@@ -637,14 +637,24 @@ A mouse drags a draggable view once it leaves the slop, before a list or a pan r
 
 On an `AndroidPlatform`, `pickFiles(types, multiple)` shows the system file picker (`ACTION_OPEN_DOCUMENT`) for the MIME types given (`.["*/*"]` for any file), and `pickPhotos(multiple)` the photo picker: the system's from API 33, which needs no leave to read the photos, and below it an app that gets content of an image type. The app's Activity hands `onActivityResult` to `sxAndroidActivityResult`. A thread of the host reads each `content://` URI the picker gives through the `ContentResolver` and copies its bytes into a directory of its own under the app's cache directory, and `picked` brings the copies once all are copied, with the name the provider gives and the MIME type as `type`; a picker the user closed, or one no app shows, picks no file. In split screen and in a free-form window the view takes a drag from another app, such as a file from Files: `dropOver(at)` follows it, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host copied the files, a content URI as a copy of its file, any other URI as `url` and a text as `text`. From API 24 the drop gets the permissions to read the URIs of the other app, which go once the files are copied. The SDL hosts have no pickers and take no drop.
 
-**Dictation** — on a `UIKitPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
+**Dictation** — on a `UIKitPlatform` and an `AndroidPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
 
 ```sx
 button("Dictate", mem.closure(|| { plat.dictate(draft); }));
 button("Stop", mem.closure(|| { plat.stopDictation(); }));
 ```
 
-The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and a move of the app to the background stops the microphone as `stopDictation()` does. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now, or `.failed` with the reason of the system. The session stays until then. The Android and SDL hosts do not dictate.
+The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and a move of the app to the background stops the microphone as `stopDictation()` does. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now, or `.failed` with the reason of the system. The session stays until then.
+
+On an `AndroidPlatform` the dictation goes through `android.speech.SpeechRecognizer`, in free form with partial results, and the recognizer gives its final text once the user stops speaking. From API 23 the first dictation asks the user to let the app record audio, and the app's Activity hands `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`:
+
+```sx
+onRequestPermissionsResult :: (self: *Self, requestCode: i32, permissions: *JObject, grantResults: *JObject) @JniMethod(descriptor = "(I[Ljava/lang/String;[I)V") {
+    sxAndroidPermissionsAnswered(gPlat, context.jni, requestCode, grantResults);
+}
+```
+
+With a reason in `microphoneUsage` the manifest claims `android.permission.RECORD_AUDIO`, and with one in `speechRecognitionUsage` it queries the `android.speech.RecognitionService` intent, without which an app does not see the recognizer from API 30. A device with no recognition service ends the dictation `.unavailable`. A recognizer that heard no speech, or none it matched, ends it `.done`. A pause of the Activity stops the microphone as `stopDictation()` does. The SDL hosts do not dictate.
 
 **Fluent hover** — a build reads `fluent.isHovered(id)` beside `fluent.isPressed(id)`, under the id an element declares its hit region with, and styles the element by the pointer over it:
 
