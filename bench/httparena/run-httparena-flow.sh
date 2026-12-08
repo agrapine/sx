@@ -48,7 +48,7 @@ REPORT_COMPETITORS="${REPORT_COMPETITORS:-$DEFAULT_COMPETITORS}"
 REPORT_COMPETITORS="${REPORT_COMPETITORS//,/ }"
 KEEP_RESULTS="${KEEP_RESULTS:-0}"
 SKIP_SX="${SKIP_SX:-0}"
-CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,baseline-h3,static-h3,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async-db,fortunes,gateway-64,gateway-h3,async"
+CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,baseline-h3,static-h3,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async-db,fortunes,gateway-64,gateway-h3,production-stack,async"
 # The held-connection profiles, last as in HttpArena's PROFILE_ORDER. HELD=1
 # adds them to the core profiles. README.md says what they need of the host.
 HELD_PROFILES="connections-1m-tls,connections-1m"
@@ -319,10 +319,10 @@ build_sx() {
     rm -rf "$fw"
     mkdir -p "$fw"
     cp "$HERE/sx/meta.json" "$HERE/sx/Dockerfile" "$fw/"
-    # The gateway stacks join the network namespace of the toolbox, as every
-    # other container of the run does.
+    # The gateway stacks and the production-stack join the network namespace
+    # of the toolbox, as every other container of the run does.
     local f
-    for f in compose.gateway.yml compose.gateway-h3.yml; do
+    for f in compose.gateway.yml compose.gateway-h3.yml compose.production-stack.yml; do
         sed "s/network_mode: host/network_mode: \"container:$NETNS\"/" "$HERE/sx/$f" > "$fw/$f"
         grep -q "network_mode: \"container:$NETNS\"" "$fw/$f" \
             || { echo "$f did not take the network edit" >&2; exit 1; }

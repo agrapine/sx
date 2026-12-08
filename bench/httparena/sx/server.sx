@@ -18,6 +18,13 @@
 // /json and /async-db over HTTP/1.1 on PORT. `--edge URL` serves HTTP/2 over TLS on TCP
 // 8443 and HTTP/3 on UDP 8443: /static from /data/static, and the other
 // routes through a proxy.Upstream to URL.
+//
+// The production-stack (compose.production-stack.yml) adds `--auth URL` to
+// the edge: each /api/* request goes up only where `GET /_auth` of the
+// authsvc at URL gives 200, with the X-User-Id that it gives. The backend
+// also serves /public/baseline, /public/json/{count}, GET and POST
+// /api/items/{id} and GET /api/me. Their reads are cache-aside: the
+// std/cache of each worker, then the Redis of $REDIS_URL, then PostgreSQL.
 // router.staticDir serves /data/static from memory.
 // /json serializes each response through std/json, and the http.compress
 // middleware of the /json routes of 8080 compresses it. gRPC goes through
@@ -32,6 +39,8 @@
 @import "modules/std/html.sx";
 @import "modules/std/slice.sx";
 @import "modules/std/http/proxy.sx";
+@import "modules/std/redis.sx";
+@import "modules/std/cache.sx";
 page :: @import "fortunes.sx";
 tls :: @import "modules/std/http/tls.sx";
 h3 :: @import "modules/std/http/h3.sx";
@@ -42,7 +51,7 @@ inline if @run proto.refresh("benchmark.proto", "benchmark.pb.sx") {
     @error("benchmark.pb.sx was behind: build again");
 }
 
-USAGE :: "usage: server [--loops n] [--data dir] [--certs dir] [--backend port | --edge url]";
+USAGE :: "usage: server [--loops n] [--data dir] [--certs dir] [--backend port | --edge url [--auth url]]";
 
 // One item of dataset.json.
 DatasetItem :: struct {
@@ -123,6 +132,46 @@ FortunesPage :: struct {
 }
 
 fortunesPage : html.Template = .{};
+
+// production-stack: the Redis of $REDIS_URL, or null where it is not set,
+// and the caches of the items and the users in front of it.
+kv : ?*redis.Pool = null;
+itemsL1 : ?*cache.Local = null;
+usersL1 : ?*cache.Local = null;
+
+ITEM_TTL_MS :: 1000;
+USER_TTL_MS :: 30000;
+
+ITEM_SQL :: "SELECT id, name, category, price, quantity, active, rating_score, rating_count FROM items WHERE id = $1";
+USER_SQL :: "SELECT id, name, email, plan FROM users WHERE id = $1";
+UPDATE_SQL :: "UPDATE items SET name = $1, price = $2, quantity = $3 WHERE id = $4";
+
+ApiItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    rating: Rating;
+}
+
+User :: struct {
+    id: i64;
+    name: string;
+    email: string;
+    plan: string;
+}
+
+ItemUpdate :: struct {
+    name: string;
+    price: i64;
+    quantity: i64;
+}
+
+// The edge of production-stack: the authsvc and the backend.
+authsvc : ?*proxy.Upstream = null;
+backendUp : ?*proxy.Upstream = null;
 
 // The gRPC server of 8080 and 8443. It has no port: it is mounted on their
 // routers, which hand it the calls of BenchmarkService.
@@ -248,6 +297,146 @@ onBinary :: (conn: *websocket.Conn, msg: []u8, ctx: *void) { conn.sendBinary(msg
 
 hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onBinary = onBinary }); }
 
+// The JSON of the item `id` of PostgreSQL, or null where it has none.
+loadItem :: (id: i64) -> ?string {
+    p := db ?? { return null; };
+    rows, e := p.query(ITEM_SQL, .[.integer(id)]);
+    if e { return null; }
+    defer rows.close();
+    if !rows.next() { return null; }
+    item := ApiItem{
+        id = rows.get(i64, 0), name = rows.get(string, 1), category = rows.get(string, 2),
+        price = rows.get(i64, 3), quantity = rows.get(i64, 4), active = rows.get(bool, 5),
+        rating = Rating{ score = rows.get(i64, 6), count = rows.get(i64, 7) },
+    };
+    text := json.stringify(item) catch { return null; };
+    text
+}
+
+// The JSON of the user `id` of PostgreSQL, or null where it has none.
+loadUser :: (id: i64) -> ?string {
+    p := db ?? { return null; };
+    rows, e := p.query(USER_SQL, .[.integer(id)]);
+    if e { return null; }
+    defer rows.close();
+    if !rows.next() { return null; }
+    user := User{ id = rows.get(i64, 0), name = rows.get(string, 1), email = rows.get(string, 2), plan = rows.get(string, 3) };
+    text := json.stringify(user) catch { return null; };
+    text
+}
+
+// Answers the JSON of `id`: from `l1`, else from Redis by `prefix` and
+// `id`, else from `load`, whose text goes in both for `ttlMs`. X-Cache is
+// MISS where the text came from `load`, and HIT else.
+cacheAside :: (rc: *http.RouteCtx, l1: *cache.Local, prefix: string, id: i64, ttlMs: i64, load: $F/(i64) -> ?string) {
+    at := l1.epoch(id);
+    if text := l1.get(id) {
+        answer(rc, text, "HIT");
+        return;
+    }
+    digits : [24]u8 = ---;
+    key := concat(prefix, strconv.formatInt(digits[..], id)?!);
+    if r := kv {
+        v, e := r.get(key);
+        if !e {
+            if text := v {
+                l1.put(id, text, at);
+                answer(rc, text, "HIT");
+                return;
+            }
+        }
+    }
+    text := load(id) ?? {
+        rc.text(404, "");
+        return;
+    };
+    if r := kv { r.set(key, text, ttlMs) catch {}; }
+    l1.put(id, text, at);
+    answer(rc, text, "MISS");
+}
+
+answer :: (rc: *http.RouteCtx, text: string, state: string) {
+    rc.resp.addHeader("x-cache", state);
+    rc.resp.contentType = "application/json";
+    rc.resp.body = text;
+}
+
+hItem :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, rc.param("id") ?? "") catch {
+        rc.text(404, "");
+        return;
+    };
+    cacheAside(rc, itemsL1?!, "item:", id, ITEM_TTL_MS, loadItem);
+}
+
+hMe :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, http.findHeader(rc.req, "x-user-id")) catch {
+        rc.text(401, "");
+        return;
+    };
+    cacheAside(rc, usersL1?!, "user:", id, USER_TTL_MS, loadUser);
+}
+
+// Updates the item in PostgreSQL, then removes it from Redis, then from
+// the caches of the workers: std/cache keeps no text read before the
+// removal.
+hItemUpdate :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, rc.param("id") ?? "") catch {
+        rc.text(404, "");
+        return;
+    };
+    u := json.parse(ItemUpdate, rc.req.body) catch {
+        rc.text(400, "the body is not an item");
+        return;
+    };
+    p := db ?? {
+        rc.text(503, "no database");
+        return;
+    };
+    n, e := p.exec(UPDATE_SQL, .[.text(u.name), .integer(u.price), .integer(u.quantity), .integer(id)]);
+    if e {
+        rc.text(500, "the update failed");
+        return;
+    }
+    if n == 0 {
+        rc.text(404, "");
+        return;
+    }
+    if r := kv {
+        digits : [24]u8 = ---;
+        _ = r.del(concat("item:", strconv.formatInt(digits[..], id)?!)) catch 0;
+    }
+    itemsL1?!.drop(id);
+    rc.resp.status = 204;
+}
+
+// An /api/* request of the edge: it goes up with the X-User-Id of the
+// authsvc where the authsvc gives 200 for its Authorization, and gets 401
+// else.
+hApi :: (rc: *http.RouteCtx) {
+    auth := authsvc?!;
+    line := concat("Authorization: ", http.findHeader(rc.req, "authorization"), "\r\n");
+    r, e := auth.send(.{ path = "/_auth", extraHeaders = line });
+    if e {
+        rc.text(502, "the authsvc failed");
+        return;
+    }
+    if r.status != 200 {
+        rc.resp.status = 401;
+        rc.resp.contentType = "application/json";
+        rc.resp.body = "{\"error\":\"unauthorized\"}";
+        return;
+    }
+    user := concat("X-User-Id: ", r.header("x-user-id"), "\r\n");
+    backendUp?!.forwardWith(rc, user) catch |fe| {
+        if fe == .Timeout {
+            rc.text(504, "the upstream did not answer in time");
+        } else {
+            rc.text(502, "the upstream failed");
+        }
+    };
+}
+
 loadDataset :: (path: string) -> bool {
     src := fs.readFile(path) catch { return false; };
     items = json.parse([]DatasetItem, src) catch { return false; };
@@ -266,12 +455,27 @@ connectDb :: () {
     };
 }
 
+// The Redis of $REDIS_URL, with $REDIS_MAX_CONN connections where it is set,
+// and the caches of the items and the users.
+connectCache :: () {
+    itemsL1 = cache.Local.init(ITEM_TTL_MS);
+    usersL1 = cache.Local.init(USER_TTL_MS);
+    url := process.env("REDIS_URL") ?? { return; };
+    cfg := redis.Config{ url = url };
+    if n := process.env("REDIS_MAX_CONN") { cfg.maxConns = strconv.parseInt(i64, n) catch cfg.maxConns; }
+    kv = redis.Pool.connect(cfg) catch |e| {
+        print("server: REDIS_URL does not parse ({})\n", e);
+        null
+    };
+}
+
 main :: () -> i32 {
     count := 1;
     data := "/data";
     certs := "/certs";
     backend : ?i64 = null;
     edge : ?string = null;
+    auth : ?string = null;
     args := cli.osArgs();
     i := 1;
     while i + 1 < args.len {
@@ -288,12 +492,14 @@ main :: () -> i32 {
             backend = strconv.parseInt(i64, value) catch { print("{}\n", USAGE); return 2; };
         } else if flag == "--edge" {
             edge = value;
+        } else if flag == "--auth" {
+            auth = value;
         } else {
             print("{}\n", USAGE);
             return 2;
         }
     }
-    if i != args.len or count < 1 or (backend != null and edge != null) { print("{}\n", USAGE); return 2; }
+    if i != args.len or count < 1 or (backend != null and edge != null) or (auth != null and edge == null) { print("{}\n", USAGE); return 2; }
 
     if edge == null and !loadDataset(concat(data, "/dataset.json")) {
         print("server: cannot read {}/dataset.json\n", data);
@@ -334,10 +540,16 @@ main :: () -> i32 {
         h2 := http.Router.init(0);
         up : ?*proxy.Upstream = null;
         if port := backend {
+            connectCache();
             plain.get("/baseline11", hBaseline);
             plain.get("/baseline2", hBaseline);
             plain.get("/json/:count", hJson);
             plain.get("/async-db", hAsyncDb);
+            plain.get("/public/baseline", hBaseline);
+            plain.get("/public/json/:count", hJson);
+            plain.get("/api/items/:id", hItem);
+            plain.post("/api/items/:id", hItemUpdate);
+            plain.get("/api/me", hMe);
             cfg := base;
             cfg.port = port;
             cfgs.append(cfg);
@@ -349,12 +561,25 @@ main :: () -> i32 {
                 code = 2;
             } else {
                 up = u;
+                backendUp = u;
                 tlsEdge := tls.Server.fromFiles(cert, key, .{ alpn = .["h2", "http/1.1"] }) catch { print("server: TLS setup failed\n"); return 1; };
                 quic := h3.Acceptor.fromFiles(cert, key) catch { print("server: QUIC setup failed\n"); return 1; };
                 h2.staticDir("/static", staticDir);
                 h2.`any("/baseline2", u.handler());
                 h2.`any("/json/*", u.handler());
                 h2.`any("/async-db", u.handler());
+                h2.`any("/public/*", u.handler());
+                if a := auth {
+                    av, ae := proxy.Upstream.init(.{ upstream = a, maxConnsPerHost = 1024, maxIdlePerHost = 1024 });
+                    if ae {
+                        print("server: the authsvc {} does not parse\n", a);
+                        code = 2;
+                    } else {
+                        authsvc = av;
+                        h2.get("/api/*", hApi);
+                        h2.post("/api/*", hApi);
+                    }
+                }
                 cfg := base;
                 cfg.port = 8443;
                 cfg.reusePort = false;
@@ -434,7 +659,7 @@ main :: () -> i32 {
             if port := backend {
                 print("server: {} workers on {}\n", count, port);
             } else if url := edge {
-                print("server: {} workers on 8443 and UDP 8443, upstream {}\n", count, url);
+                print("server: {} workers on 8443 and UDP 8443, upstream {}, authsvc {}\n", count, url, auth ?? "none");
             } else {
                 print("server: {} workers on each of 8080, 8081, 8082, 8443 and UDP 8443\n", count);
             }
@@ -446,7 +671,11 @@ main :: () -> i32 {
         g.await() catch {};
         for k in 0..started { servers[k].close(); }
         if u := up { u.close(); }
+        if a := authsvc { a.close(); }
         if p := db { p.close(); }
+        if r := kv { r.close(); }
+        if l := itemsL1 { l.close(); }
+        if l := usersL1 { l.close(); }
     }
     ev.deinit();
     rpc.close();

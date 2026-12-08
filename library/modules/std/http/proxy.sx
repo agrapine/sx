@@ -7,6 +7,10 @@
 //     router.get("/json/:count", hJson);      // or in a handler:
 //     hJson :: (rc: *http.RouteCtx) { up.forward(rc) catch {}; }
 //
+//     // A request of the handler's own, such as an auth subrequest:
+//     r := try auth.send(.{ path = "/_auth", extraHeaders = "Authorization: ...\r\n" });
+//     up.forwardWith(rc, "X-User-Id: 42\r\n") catch {};
+//
 // The connections go through `context.io`, as the std/http client's do:
 // under `io.Evented` a wait parks the fiber of the request. The upstream has
 // one shard of idle connections for each worker of the `.pinned` core of
@@ -34,6 +38,7 @@ proxy :: scope {
     @import "modules/std/list.sx";
     @import "modules/std/io.sx";
     @import "modules/std/strconv.sx";
+    @import "modules/std/ascii.sx";
     @import "modules/std/writer.sx";
     @import "modules/std/http.sx";
     @import "modules/std/socket.sx";
@@ -167,15 +172,30 @@ proxy :: scope {
         // Forwards the request of `rc`, and puts the response of the
         // upstream in `rc.resp`. A failure leaves `rc.resp` as it was.
         forward :: (self: *Upstream, rc: *http.RouteCtx) -> !Error {
-            try self.serve(rc.req, rc.resp);
+            try self.serve(rc.req, rc.resp, "");
         }
 
-        serve :: (self: *Upstream, req: *http.Request, resp: *http.Response) -> !Error {
-            creq := http.ClientRequest{
-                method = req.method, path = req.path, host = self.authority,
-                extraHeaders = requestHeaders(req),
+        // `forward` with the header lines `headers` ("Name: value\r\n" each)
+        // in place of the request headers of the same names.
+        forwardWith :: (self: *Upstream, rc: *http.RouteCtx, headers: string) -> !Error {
+            try self.serve(rc.req, rc.resp, headers);
+        }
+
+        serve :: (self: *Upstream, req: *http.Request, resp: *http.Response, headers: string) -> !Error {
+            r := try self.send(http.ClientRequest{
+                method = req.method, path = req.path,
+                extraHeaders = requestHeaders(req, headers),
                 body = if req.body.len > 0 then .bytes(req.body) else .none,
-            };
+            });
+            respond(resp, *r);
+        }
+
+        // Sends `request`, with the Host of the upstream, on a connection of
+        // the shard of the task, and gives the response, of
+        // `context.allocator`.
+        send :: (self: *Upstream, request: http.ClientRequest) -> (http.ClientResponse, !Error) {
+            creq := request;
+            creq.host = self.authority;
             sh := shardOf(self);
             retry := true;
             while true {
@@ -228,7 +248,7 @@ proxy :: scope {
                     if f == .Timeout { raise .Timeout; }
                     raise .Upstream;
                 }
-                keep := respond(resp, *r);
+                keep := reusable(*r);
                 sh.enter();
                 if keep and sh.idle.len < sh.idleMax {
                     sh.idle.append(cn);
@@ -239,14 +259,15 @@ proxy :: scope {
                     http.Client.closeConn(*cn);
                     drop(sh);
                 }
-                return;
+                return r;
             }
+            raise .Upstream;
         }
     }
 
     impl (*http.Request, *http.Response) -> void for Upstream {
         call :: (self: *Upstream, req: *http.Request, resp: *http.Response) {
-            self.serve(req, resp) catch |e| {
+            self.serve(req, resp, "") catch |e| {
                 resp.status = if e == .Timeout then 504 else 502;
                 resp.contentType = "text/plain; charset=utf-8";
                 resp.body = if e == .Timeout then "the upstream did not answer in time" else "the upstream failed";
@@ -292,13 +313,14 @@ proxy :: scope {
             or http.fieldNameIs(name, "content-type")
     }
 
-    // The headers of `req` that go up, as "Name: value\r\n" lines in a
-    // string of `context.allocator`.
-    requestHeaders :: (req: *http.Request) -> string {
+    // The headers of `req` that go up, then the header lines `extra`, as
+    // "Name: value\r\n" lines in a string of `context.allocator`. A header
+    // of `req` that `extra` names does not go up.
+    requestHeaders :: (req: *http.Request, extra: string) -> string {
         b := StringBuilder.init();
         if req.headers.len > 0 {
             for h in req.headers {
-                if h.name.len > 0 and h.name[0] != ':' and !dropUp(h.name) {
+                if h.name.len > 0 and h.name[0] != ':' and !dropUp(h.name) and !names(extra, h.name) {
                     b.write(h.name);
                     b.write(": ");
                     b.write(h.value);
@@ -307,15 +329,27 @@ proxy :: scope {
             }
         } else {
             bp := *b;
-            each(req.headersRaw, |line: string, name: string, value: string|_{ bp } {
-                if !dropUp(name) {
+            each(req.headersRaw, |line: string, name: string, value: string|_{ bp, extra } {
+                if !dropUp(name) and !names(extra, name) {
                     bp.write(line);
                     bp.write("\r\n");
                 }
             });
         }
+        b.write(extra);
         if b.bytes.len == 0 { return ""; }
         b.finish()
+    }
+
+    // The header lines `lines` have a header of the name `name`.
+    private names :: (lines: string, name: string) -> bool {
+        if lines.len == 0 { return false; }
+        found := false;
+        fp := *found;
+        each(lines, |line: string, n: string, value: string|_{ fp, name } {
+            if ascii.equalIgnoreCase(n, name) { fp.* = true; }
+        });
+        found
     }
 
     // Calls `f(line, name, value)` for each "Name: value" line of the raw
@@ -338,28 +372,34 @@ proxy :: scope {
         }
     }
 
-    // Puts the response `r` in `resp`, and gives true where the connection
-    // can take the next request.
-    respond :: (resp: *http.Response, r: *http.ClientResponse) -> bool {
+    // Puts the response `r` in `resp`.
+    respond :: (resp: *http.Response, r: *http.ClientResponse) {
         resp.status = r.status;
         resp.body = r.body;
         resp.contentType = "";
-        keep := true;
-        framed := r.status == 204 or r.status == 304 or (r.status >= 100 and r.status < 200);
         extra := StringBuilder.init();
-        kp := *keep;
-        fp := *framed;
         ep := *extra;
-        each(r.headersRaw, |line: string, name: string, value: string|_{ resp, kp, fp, ep } {
+        each(r.headersRaw, |line: string, name: string, value: string|_{ resp, ep } {
             if http.fieldNameIs(name, "content-type") { resp.contentType = value; }
-            if http.fieldNameIs(name, "content-length") or http.fieldNameIs(name, "transfer-encoding") { fp.* = true; }
-            if http.fieldNameIs(name, "connection") and http.fieldNameIs(value, "close") { kp.* = false; }
             if !dropDown(name) {
                 ep.write(line);
                 ep.write("\r\n");
             }
         });
         if extra.bytes.len > 0 { resp.extraHeaders = extra.finish(); }
+    }
+
+    // The connection of the response `r` can take the next request: the
+    // response has its length, and no Connection: close.
+    private reusable :: (r: *http.ClientResponse) -> bool {
+        keep := true;
+        framed := r.status == 204 or r.status == 304 or (r.status >= 100 and r.status < 200);
+        kp := *keep;
+        fp := *framed;
+        each(r.headersRaw, |line: string, name: string, value: string|_{ kp, fp } {
+            if http.fieldNameIs(name, "content-length") or http.fieldNameIs(name, "transfer-encoding") { fp.* = true; }
+            if http.fieldNameIs(name, "connection") and http.fieldNameIs(value, "close") { kp.* = false; }
+        });
         keep and framed
     }
 }

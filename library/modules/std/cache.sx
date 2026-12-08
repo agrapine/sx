@@ -1,0 +1,181 @@
+// An in-process cache of texts by an integer key, each for a time to live:
+// the first tier of a cache-aside, in front of a shared cache or a database.
+//
+//     items := cache.Local.init(1000);          // a TTL of 1000 ms
+//     at := items.epoch(id);                    // before the read of the source
+//     if text := items.get(id) { ... }          // a hit, copied to context.allocator
+//     text := ... read the source ...
+//     items.put(id, text, at);
+//
+//     ... write the source, and remove the key from a shared cache ...
+//     items.drop(id);                           // a miss on each worker
+//
+// The cache has one map for each worker of the `.pinned` core of the caller
+// of `init` (one where there is none). A task reads and writes the map of
+// its own worker. On a `.pinned` core each map thus has one worker, and
+// takes no lock. Where several threads share a map, a mutex guards it.
+//
+// `drop` reaches the entries of every worker without a lock: it moves the
+// epoch of its key, which the workers share, and an entry that `put` got
+// at an older epoch is a miss. `put` keeps nothing where the epoch moved
+// after `epoch` gave `at`, so a value read from the source before a `drop`
+// is never kept after it. A write to the source thus goes before the
+// removal of the key from a shared cache, and that removal before `drop`.
+//
+// An entry that expired or whose epoch moved is stale. `get` frees a stale
+// entry that it finds. `put` frees each stale entry of the map of its
+// worker where the map holds twice the entries that it held after the last
+// such sweep, so a map holds its live entries, not each key it ever kept.
+cache :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/map.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/time.sx";
+    private evm :: @import "modules/std/evented.sx";
+
+    // The count of the epochs. A key shares its epoch with the keys that
+    // are equal to it modulo EPOCHS.
+    EPOCHS :: 4096;
+
+    // The count of entries of a map at which `put` sweeps it first.
+    private SWEEP_MIN :: 64;
+
+    private Entry :: struct {
+        text: string;
+        // The `time.monoNs` after which the entry is a miss.
+        expires: i64;
+        epoch: u64;
+    }
+
+    private Shard :: struct {
+        locked: bool = true;
+        mu: io.Mutex = .{};
+        entries: HashMap(i64, Entry) = .{};
+        // The count of entries at which `put` sweeps the map.
+        sweepAt: i64 = SWEEP_MIN;
+
+        enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
+
+        leave :: (self: *Shard) { if self.locked { self.mu.unlock(); } }
+    }
+
+    Local :: struct {
+        ttlNs: i64;
+        alloc: Allocator;
+        shards: []Shard = .[];
+        epochs: []u64 = .[];
+
+        // A cache whose entries live `ttlMs`, with the `context.allocator`.
+        init :: (ttlMs: i64) -> *Local {
+            a := context.allocator;
+            n : i64 = 1;
+            locked := true;
+            if core := evm.evented.activeCore() {
+                n = core.workerCount;
+                locked = false;
+            }
+            l := mem.create(a, Local);
+            l.* = Local{ ttlNs = ttlMs * 1000000, alloc = a };
+            l.shards = mem.alloc(a, Shard, n);
+            for i in 0..n {
+                l.shards[i] = Shard{ locked = locked };
+                l.shards[i].entries = HashMap(i64, Entry){ allocator = a };
+            }
+            l.epochs = mem.alloc(a, u64, EPOCHS);
+            for i in 0..EPOCHS { l.epochs[i] = 0; }
+            l
+        }
+
+        // Frees the cache and its texts. No task may use it.
+        close :: (self: *Local) {
+            a := self.alloc;
+            for *sh in self.shards {
+                at := 0;
+                while i := sh.entries.nextUsed(at) {
+                    mem.free(a, sh.entries.values[i].text);
+                    at = i + 1;
+                }
+                sh.entries.deinit();
+            }
+            mem.free(a, self.shards);
+            mem.free(a, self.epochs);
+            mem.free(a, self);
+        }
+
+        // The epoch of `key`, which `put` takes. Read it before the read of
+        // the source.
+        epoch :: (self: *Local, key: i64) -> u64 => @atomicLoad(u64, epochOf(self, key), .acquire);
+
+        // The text of `key`, copied to `context.allocator`, or null where
+        // the worker has none, where it expired, or where a `drop` of the
+        // key came after its `put`.
+        get :: (self: *Local, key: i64) -> ?string {
+            sh := shardOf(self);
+            sh.enter();
+            defer sh.leave();
+            e := sh.entries.getPtr(key) ?? { return null; };
+            if stale(self, key, e, time.monoNs()) {
+                mem.free(self.alloc, e.text);
+                _ = sh.entries.remove(key);
+                return null;
+            }
+            mem.clone(context.allocator, e.text)
+        }
+
+        // Keeps a copy of `text` for `key` on the worker of the task, where
+        // the epoch of `key` is still `at`.
+        put :: (self: *Local, key: i64, text: []u8, at: u64) {
+            if self.epoch(key) != at { return; }
+            sh := shardOf(self);
+            sh.enter();
+            defer sh.leave();
+            if sh.entries.len >= sh.sweepAt { sweep(self, sh); }
+            copy := mem.clone(self.alloc, text);
+            expires := time.monoNs() + self.ttlNs;
+            if e := sh.entries.getPtr(key) {
+                mem.free(self.alloc, e.text);
+                e.* = Entry{ text = copy, expires = expires, epoch = at };
+            } else {
+                sh.entries.put(key, Entry{ text = copy, expires = expires, epoch = at });
+            }
+        }
+
+        // Makes `key` a miss on every worker, up to its next `put`.
+        drop :: (self: *Local, key: i64) {
+            _ = @atomicFetchAdd(u64, epochOf(self, key), 1, .release);
+            sh := shardOf(self);
+            sh.enter();
+            defer sh.leave();
+            if old := sh.entries.fetchRemove(key) { mem.free(self.alloc, old.text); }
+        }
+    }
+
+    private epochOf :: (l: *Local, key: i64) -> *u64 => *l.epochs[key & (EPOCHS - 1)];
+
+    private stale :: (l: *Local, key: i64, e: *Entry, now: i64) -> bool {
+        e.expires <= now or e.epoch != l.epoch(key)
+    }
+
+    private sweep :: (l: *Local, sh: *Shard) {
+        now := time.monoNs();
+        at := 0;
+        while i := sh.entries.nextUsed(at) {
+            key := sh.entries.keys[i];
+            e : *Entry = *sh.entries.values[i];
+            if stale(l, key, e, now) {
+                mem.free(l.alloc, e.text);
+                _ = sh.entries.remove(key);
+            }
+            at = i + 1;
+        }
+        sh.sweepAt = 2 * sh.entries.len;
+        if sh.sweepAt < SWEEP_MIN { sh.sweepAt = SWEEP_MIN; }
+    }
+
+    private shardOf :: (l: *Local) -> *Shard {
+        i : i64 = 0;
+        if w := evm.evented.currentWorkerIndex() { i = w % l.shards.len; }
+        *l.shards[i]
+    }
+}
