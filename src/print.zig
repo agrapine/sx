@@ -983,10 +983,6 @@ fn emitObject(node: *const Node, dot_led: bool, writer: Writer) anyerror!void {
     try emit(node, Level.postfix, writer);
 }
 
-/// Print a statement header's expression (`if`, `while`, `for`, `match`,
-/// `push`): the brace group at the header's own depth opens the body, so an
-/// expression holding a juxtaposition or ending in a block form is
-/// parenthesized whole.
 /// An `if`, `inline` before it where `inline_prefix`. Each `else if` of an
 /// `inline if` is selected at compile time as the head is, and takes no
 /// `inline` of its own.
@@ -1018,6 +1014,10 @@ fn printIf(ie: *const ast.IfExpr, inline_prefix: bool, writer: Writer) anyerror!
     }
 }
 
+/// Print a statement header's expression (`if`, `while`, `for`, `match`,
+/// `push`): the brace group at the header's own depth opens the body, so an
+/// expression holding a juxtaposition or ending in a block form is
+/// parenthesized whole.
 fn printHeader(node: *const Node, min: u8, writer: Writer) anyerror!void {
     if (level(node) < min or level(node) == Level.open or holdsJuxtaposition(node)) {
         try writer.writeByte('(');
