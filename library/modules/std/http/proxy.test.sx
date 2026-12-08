@@ -117,6 +117,76 @@ private fetch :: (method: string, port: i64, path: string, headers: string, body
     }
 }
 
+private verify :: (rc: *http.RouteCtx) {
+    if http.findHeader(rc.req, "authorization") != "Bearer good" {
+        rc.text(401, "");
+        return;
+    }
+    rc.resp.addHeader("x-user-id", "42");
+    rc.text(200, "");
+}
+
+private whoami :: (rc: *http.RouteCtx) { rc.text(200, http.findHeader(rc.req, "x-user-id")); }
+
+// The auth subrequest of an edge: the request goes up with the user that
+// the upstream gave for its Authorization, or gets 401.
+private viaAuth :: (rc: *http.RouteCtx) {
+    u := up ?? { return; };
+    auth := concat("Authorization: ", http.findHeader(rc.req, "authorization"), "\r\n");
+    r, e := u.send(.{ path = "/_auth", extraHeaders = auth });
+    if e or r.status != 200 {
+        rc.text(401, "");
+        return;
+    }
+    u.forwardWith(rc, concat("X-User-Id: ", r.header("x-user-id"), "\r\n")) catch { rc.text(599, "forward failed"); };
+}
+
+@test("send gives the response of a request of the handler, and forwardWith replaces the request headers that it names") {
+    ev : io.Evented = .{ threadLimit = 1 };
+    try ev.setup();
+    defer ev.deinit();
+    push .{ io = *ev } {
+        ur := http.Router.init(0);
+        defer ur.deinit();
+        ur.get("/_auth", verify);
+        ur.get("/api/me", whoami);
+        upstream := try http.Server.init(.{ bindAddr = "127.0.0.1", port = 0 }, *ur);
+        digits := intToString(upstream.cfg.port);
+        target := concat("http://127.0.0.1:", digits);
+        mem.free(context.allocator, digits);
+        u := try proxy.Upstream.init(.{ upstream = target, maxConnsPerHost = 2, maxIdlePerHost = 2 });
+        up = u;
+        pr := http.Router.init(0);
+        defer pr.deinit();
+        pr.get("/api/me", viaAuth);
+        edge := try http.Server.init(.{ bindAddr = "127.0.0.1", port = 0 }, *pr);
+        edgePort := edge.cfg.port;
+        pu := *upstream;
+        pe := *edge;
+        g : io.Group = .{};
+        g.async(||_{ pu } { pu.run(); });
+        g.async(||_{ pe } { pe.run(); });
+        defer {
+            pu.stop();
+            pe.stop();
+            g.await() catch {};
+            pu.close();
+            pe.close();
+            u.close();
+            up = null;
+            mem.free(context.allocator, target);
+        }
+
+        r := try fetch("GET", edgePort, "/api/me", "Authorization: Bearer good\r\nX-User-Id: 1\r\n", "");
+        try test.expectEqual(r.status, 200);
+        try test.expectEqual(r.body, "42");
+        r.deinit();
+        r2 := try fetch("GET", edgePort, "/api/me", "Authorization: Bearer bad\r\nX-User-Id: 1\r\n", "");
+        try test.expectEqual(r2.status, 401);
+        r2.deinit();
+    }
+}
+
 // An upstream of two connections, on a thread. On the first it answers the
 // request with a Content-Length of 100 and 3 bytes of the body, and
 // closes. On the second it answers nothing, and closes when the client
