@@ -1,0 +1,506 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+
+// A fake JNI that answers what the web pages of an AndroidPlatform ask of
+// android.webkit.WebView, of the WebView provider's support library, of the
+// views that hold the web views and of android.graphics.Bitmap. It prints
+// what the UI thread does with each web view. Once a draw of a web view
+// showed its page, the web view draws the page into a bitmap as a fill of
+// the colour of its number, the first page with a white box at its top left,
+// where the page writes its text. Before, the bitmap stays clear.
+webTest :: scope {
+    Fake :: struct {
+        kind: string;
+        text: string = "";
+        number: i64 = 0;
+        width: i32 = 0;
+        height: i32 = 0;
+        x: f64 = 0.0;
+        y: f64 = 0.0;
+        scaleX: f64 = 1.0;
+        scaleY: f64 = 1.0;
+        shown: bool = true;
+        painted: bool = false;
+        held: ?*Fake = null;
+        items: List(*void) = .{};
+        pixels: List(i32) = .{};
+    }
+
+    // ARGB colours of the pages.
+    RED   :u32: 0xFFE03020;
+    GREEN :u32: 0xFF20A040;
+    WHITE :u32: 0xFFFFFFFF;
+
+    gSurface := Fake{ kind = "surface view" };
+    gActivity := Fake{ kind = "activity" };
+    gClient := Fake{ kind = "client" };
+    gDrawn := Fake{ kind = "visual state callback" };
+    gLayer : ?*Fake = null;
+    gViews : List(*Fake) = .{};
+    gPages : [2]*AndroidWebPage = ---;
+    gBridges : List(*Fake) = .{};
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gOut : *test.Golden = null;
+
+    LoadedMethod :: (*void, *void, *void, *void) -> void @abi(.c);
+    MessageMethod :: (*void, *void, *void) -> void @abi(.c);
+    DrawnMethod :: (*void, *void, i64) -> void @abi(.c);
+    gLoaded : *void = null;
+    gMessage : *void = null;
+    gDrawnNative : *void = null;
+
+    env :: () -> *void => (*gTablePtr) as *void;
+    keep :: (value: Fake) -> *Fake { mem.make(context.allocator, value) }
+    str :: (text: string) -> *Fake { keep(Fake{ kind = "string", text = text }) }
+
+    array :: (items: []*void) -> *Fake {
+        a := keep(Fake{ kind = "array" });
+        for item in items { a.items.append(item); }
+        a
+    }
+
+    // The web view that `obj` is, or that the settings, the slot or the
+    // provider `obj` is of.
+    viewOf :: (obj: *Fake) -> *Fake {
+        if obj.kind == "web view" { return obj; }
+        obj.held?!
+    }
+
+    makeBridge :: () -> *void {
+        b := keep(Fake{ kind = "bridge", number = gBridges.len + 1 });
+        gBridges.append(b);
+        b
+    }
+
+    makeSlot :: (ctx: *JContext) -> *void { keep(Fake{ kind = "slot" }) }
+
+    fakeLog :: (prio: i32, tag: *u8, text: *u8) -> i32 @export("__android_log_print") { 0 }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void @abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void @abi(.c) { androidStubs.intern("class", (obj as *Fake).kind) }
+    fakeRef :: (env: *void, ref: *void) -> *void @abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) @abi(.c) { }
+    fakeIsSame :: (env: *void, a: *void, b: *void) -> u8 @abi(.c) { if a == b then 1 else 0 }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 @abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void @abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
+    fakeExceptionClear :: (env: *void) @abi(.c) { }
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeFieldId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internField(name, sig) }
+    // Build.VERSION.SDK_INT.
+    fakeStaticIntField :: (env: *void, cls: *void, field: *void) -> i32 @abi(.c) { 34 }
+    fakeStaticObjectField :: (env: *void, cls: *void, field: *void) -> *void @abi(.c) { keep(Fake{ kind = androidStubs.handleName(field) }) }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void @abi(.c) {
+        text := context.allocator.alloc(u8, len);
+        for i in 0..len { text[i] = units[i] as u8; }
+        str(text)
+    }
+
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 @abi(.c) { (s as *Fake).text.len as i32 }
+
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) @abi(.c) {
+        text := (s as *Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeNewObjectArray :: (env: *void, len: i32, cls: *void, initial: *void) -> *void @abi(.c) {
+        a := keep(Fake{ kind = "array" });
+        for 0..len { a.items.append(initial); }
+        a
+    }
+
+    fakeSetElement :: (env: *void, a: *void, index: i32, value: *void) @abi(.c) { (a as *Fake).items.items[index] = value; }
+    fakeGetElement :: (env: *void, a: *void, index: i32) -> *void @abi(.c) { (a as *Fake).items.items[index] }
+
+    fakeArrayLength :: (env: *void, a: *void) -> i32 @abi(.c) {
+        f := a as *Fake;
+        (if f.kind == "int array" then f.pixels.len else f.items.len) as i32
+    }
+
+    fakeNewIntArray :: (env: *void, len: i32) -> *void @abi(.c) {
+        a := keep(Fake{ kind = "int array" });
+        for 0..len { a.pixels.append(0); }
+        a
+    }
+
+    fakeIntRegion :: (env: *void, a: *void, start: i32, len: i32, out: [*]i32) @abi(.c) {
+        f := a as *Fake;
+        for i in 0..len { out[i] = f.pixels.items[start + i]; }
+    }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(cls);
+        if name == "android/webkit/WebView" {
+            view := keep(Fake{ kind = "web view", number = gViews.len + 1 });
+            gViews.append(view);
+            gOut.print("  web view {} is made\n", view.number);
+            return view;
+        }
+        if name == "android/widget/FrameLayout$LayoutParams" or name == "android/view/ViewGroup$LayoutParams" {
+            w := @vaArg(i32, *ap);
+            h := @vaArg(i32, *ap);
+            return keep(Fake{ kind = "params", width = w, height = h });
+        }
+        if name == "android/widget/FrameLayout" {
+            layer := keep(Fake{ kind = "layer" });
+            gLayer = layer;
+            return layer;
+        }
+        if name == "android/graphics/Canvas" { return keep(Fake{ kind = "canvas", held = @vaArg(*Fake, *ap) }); }
+        keep(Fake{ kind = name })
+    }
+
+    // The methods that a class of the WebView provider declares.
+    declared :: (cls: string) -> *Fake {
+        names : []string = .[];
+        if cls == ANDROID_WEB_GLUE_UTIL { names = .["createWebViewProviderFactory"]; }
+        if cls == ANDROID_WEB_FACTORY_BOUNDARY { names = .["getSupportedFeatures", "createWebView"]; }
+        if cls == ANDROID_WEB_VIEW_BOUNDARY { names = .["addDocumentStartJavaScript"]; }
+        a := keep(Fake{ kind = "array" });
+        for n in names { a.items.append(keep(Fake{ kind = "method", text = n })); }
+        a
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "getContext" { return *gActivity; }
+        if name == "getSettings" { return keep(Fake{ kind = "settings", held = self }); }
+        if name == "loadClass" { return keep(Fake{ kind = "class", text = @vaArg(*Fake, *ap).text }); }
+        if name == "getDeclaredMethods" { return declared(self.text); }
+        if name == "getName" { return str(self.text); }
+        if name == "getParent" { return gLayer; }
+        if name == "invoke" and self.kind == "method" { return keep(Fake{ kind = "factory" }); }
+        if name == "invoke" and self.kind == "factory" {
+            _ = @vaArg(*void, *ap);
+            method := @vaArg(*Fake, *ap);
+            args := @vaArg(*Fake, *ap);
+            if method.text == "getSupportedFeatures" { return array(.[str("WEB_MESSAGE_LISTENER"), str(ANDROID_WEB_DOCUMENT_START)]); }
+            return keep(Fake{ kind = "provider", held = args.items.items[0] as *Fake });
+        }
+        if name == "invoke" and self.kind == "provider" {
+            _ = @vaArg(*void, *ap);
+            _ = @vaArg(*void, *ap);
+            args := @vaArg(*Fake, *ap);
+            script := args.items.items[0] as *Fake;
+            rules := args.items.items[1] as *Fake;
+            gOut.print("  web view {} runs before the scripts of each page of the origins {}: {}\n", viewOf(self).number, (rules.items.items[0] as *Fake).text, script.text);
+            return null;
+        }
+        obj
+    }
+
+    fakeCallStaticObjectMethod :: (env: *void, cls: *void, mid: *void, ...) -> *void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "createBitmap" {
+            w := @vaArg(i32, *ap);
+            h := @vaArg(i32, *ap);
+            b := keep(Fake{ kind = "bitmap", width = w, height = h });
+            for 0..w * h { b.pixels.append(0); }
+            return b;
+        }
+        keep(Fake{ kind = "loader" })
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 @abi(.c) {
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "getWidth" { return self.width; }
+        if name == "getHeight" { return self.height; }
+        0
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> bool @abi(.c) { true }
+
+    // The web view draws its page into the bitmap of `canvas`.
+    draw :: (view: *Fake, canvas: *Fake) {
+        if !view.painted { return; }
+        bitmap := canvas.held?!;
+        for y in 0..bitmap.height {
+            for x in 0..bitmap.width {
+                colour := if view.number == 1 then RED else GREEN;
+                if view.number == 1 and x < bitmap.width / 4 and y < bitmap.height / 4 { colour = WHITE; }
+                bitmap.pixels.items[y * bitmap.width + x] = colour as i32;
+            }
+        }
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "setJavaScriptEnabled" or name == "setAllowFileAccess" or name == "setAllowContentAccess" {
+            gOut.print("  web view {}: {} {}\n", viewOf(self).number, name, @vaArg(i32, *ap) != 0);
+        } else if name == "setWebViewClient" {
+            gOut.print("  web view {} reports to the {}\n", self.number, @vaArg(*Fake, *ap).kind);
+        } else if name == "addJavascriptInterface" {
+            bridge := @vaArg(*Fake, *ap);
+            gOut.print("  web view {} gives its pages bridge {} as {}\n", self.number, bridge.number, @vaArg(*Fake, *ap).text);
+        } else if name == "loadDataWithBaseURL" {
+            _ = @vaArg(*void, *ap);
+            gOut.print("  web view {} loads the HTML {}\n", self.number, @vaArg(*Fake, *ap).text);
+        } else if name == "evaluateJavascript" {
+            gOut.print("  web view {} runs {}\n", self.number, @vaArg(*Fake, *ap).text);
+        } else if name == "postVisualStateCallback" {
+            serial := @vaArg(i64, *ap);
+            gOut.print("  web view {} calls the {} with {} once a draw shows its page\n", self.number, @vaArg(*Fake, *ap).kind, serial);
+        } else if name == "addContentView" {
+            gOut.print("  the {} lays the {} over its content\n", self.kind, @vaArg(*Fake, *ap).kind);
+        } else if name == "addView" {
+            child := @vaArg(*Fake, *ap);
+            params := @vaArg(*Fake, *ap);
+            child.width = params.width;
+            child.height = params.height;
+            if child.kind == "web view" {
+                self.held = child;
+                gOut.print("  web view {} lays out at {} by {} pixels in its slot\n", child.number, params.width, params.height);
+            }
+        } else if name == "setLayoutParams" {
+            params := @vaArg(*Fake, *ap);
+            self.width = params.width;
+            self.height = params.height;
+        } else if name == "setTranslationX" {
+            self.x = @vaArg(f64, *ap);
+        } else if name == "setTranslationY" {
+            self.y = @vaArg(f64, *ap);
+        } else if name == "setScaleX" {
+            self.scaleX = @vaArg(f64, *ap);
+        } else if name == "setScaleY" {
+            self.scaleY = @vaArg(f64, *ap);
+        } else if name == "setVisibility" {
+            shown := @vaArg(i32, *ap) == ANDROID_VIEW_VISIBLE;
+            if self.shown != shown and self.held != null {
+                gOut.print("  the slot of web view {} {}\n", viewOf(self).number, if shown then "shows" else "hides");
+            }
+            self.shown = shown;
+        } else if name == "bringToFront" {
+            view := viewOf(self);
+            gOut.print("  the slot of web view {} clips it to {} by {} at {},{}; the web view lies at {},{} in it, scaled {} by {}\n",
+                view.number, self.width, self.height, self.x as i64, self.y as i64, view.x as i64, view.y as i64, view.scaleX, view.scaleY);
+        } else if name == "draw" {
+            draw(self, @vaArg(*Fake, *ap));
+            gOut.print("  web view {} draws its page into a bitmap\n", self.number);
+        } else if name == "getPixels" {
+            out := @vaArg(*Fake, *ap);
+            for i in 0..self.pixels.len { out.pixels.items[i] = self.pixels.items[i]; }
+        } else if name == "stopLoading" or name == "destroy" {
+            gOut.print("  web view {}: {}\n", self.number, name);
+        } else if name == "removeView" {
+            child := @vaArg(*Fake, *ap);
+            if child.kind == "web view" { gOut.print("  web view {} leaves its slot\n", child.number); }
+            else { gOut.print("  the slot of web view {} leaves the layer\n", viewOf(child).number); }
+        }
+    }
+
+    install :: () -> *void {
+        gTable[6] = @reinterpret(*void, fakeFindClass);
+        gTable[17] = @reinterpret(*void, fakeExceptionClear);
+        gTable[19] = @reinterpret(*void, fakePushFrame);
+        gTable[20] = @reinterpret(*void, fakePopFrame);
+        gTable[21] = @reinterpret(*void, fakeRef);
+        gTable[22] = @reinterpret(*void, fakeDropRef);
+        gTable[23] = @reinterpret(*void, fakeDropRef);
+        gTable[24] = @reinterpret(*void, fakeIsSame);
+        gTable[28] = @reinterpret(*void, fakeNewObject);
+        gTable[31] = @reinterpret(*void, fakeObjectClass);
+        gTable[33] = @reinterpret(*void, fakeMethodId);
+        gTable[34] = @reinterpret(*void, fakeCallObjectMethod);
+        gTable[37] = @reinterpret(*void, fakeCallBooleanMethod);
+        gTable[49] = @reinterpret(*void, fakeCallIntMethod);
+        gTable[61] = @reinterpret(*void, fakeCallVoidMethod);
+        gTable[113] = @reinterpret(*void, fakeMethodId);
+        gTable[114] = @reinterpret(*void, fakeCallStaticObjectMethod);
+        gTable[144] = @reinterpret(*void, fakeFieldId);
+        gTable[145] = @reinterpret(*void, fakeStaticObjectField);
+        gTable[150] = @reinterpret(*void, fakeStaticIntField);
+        gTable[163] = @reinterpret(*void, fakeNewString);
+        gTable[164] = @reinterpret(*void, fakeGetStringLength);
+        gTable[171] = @reinterpret(*void, fakeArrayLength);
+        gTable[172] = @reinterpret(*void, fakeNewObjectArray);
+        gTable[173] = @reinterpret(*void, fakeGetElement);
+        gTable[174] = @reinterpret(*void, fakeSetElement);
+        gTable[179] = @reinterpret(*void, fakeNewIntArray);
+        gTable[203] = @reinterpret(*void, fakeIntRegion);
+        gTable[220] = @reinterpret(*void, fakeGetStringRegion);
+        gTable[228] = @reinterpret(*void, fakeExceptionCheck);
+        gTablePtr = (*gTable[0]) as *void;
+
+        program := c.dlopen(null, c.RTLD_NOW)?!;
+        gLoaded = c.dlsym(program, "Java_co_swipelab_sx_SxWebClient_sx_1onPageFinished")?!;
+        gMessage = c.dlsym(program, "Java_co_swipelab_sx_SxWebBridge_sx_1postMessage")?!;
+        gDrawnNative = c.dlsym(program, "Java_co_swipelab_sx_SxWebDrawn_sx_1onComplete")?!;
+        env()
+    }
+
+    // Two pages side by side, each at half the size of `BOARD`.
+    build :: () -> fluent.View {
+        v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+            fluent.Rect{ fill = BACKDROP };
+            fluent.place(fluent.hstack(10.0) {
+                fluent.place(fluent.webView(gPages[0] as fluent.WebPage, BOARD), fluent.Mod{ width = 50.0, height = 25.0 });
+                fluent.place(fluent.webView(gPages[1] as fluent.WebPage, BOARD), fluent.Mod{ width = 50.0, height = 25.0 });
+            }, fluent.Mod{ padding = fluent.EdgeInsets.all(4.0) });
+        };
+        v
+    }
+
+    // The UI thread at a wake: it runs what the render thread asked.
+    serve :: (plat: *AndroidPlatform, what: string) {
+        gOut.print("{}:\n", what);
+        push .{ jni = env() } { sxAndroidServeWebPages(plat, (*gSurface) as *void as *JView); }
+    }
+
+    // What each page sent since the last call, as the render thread takes it.
+    hear :: (pages: []*AndroidWebPage) {
+        for p, k in pages, 1.. {
+            for m in (p as fluent.WebPage).received() { gOut.print("  page {} sent {}\n", k, m); }
+        }
+    }
+
+    loaded :: (view: *Fake) {
+        gOut.print("web view {} finishes its load\n", view.number);
+        (gLoaded as LoadedMethod)(env(), *gClient, view, str("about:blank"));
+    }
+
+    posts :: (bridge: *Fake, message: string) {
+        gOut.print("the page posts {} through bridge {}\n", message, bridge.number);
+        (gMessage as MessageMethod)(env(), bridge, str(message));
+    }
+}
+
+BOARD :: Size{ width = 100.0, height = 50.0 };
+VIEWPORT :: Size{ width = 132.0, height = 34.0 };
+BACKDROP :: Color{ r = 40, g = 40, b = 40, a = 255 };
+INJECTED :: "window.sak = { post: (m) => sx.postMessage(m) };";
+
+@test("Android web pages load, message, lay out at half scale and compose their snapshots into a GLES3 render") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+        g := test.Golden.init();
+        defer g.deinit();
+        webTest.gOut = *g;
+        webTest.gViews = .{};
+        webTest.gBridges = .{};
+        webTest.gLayer = null;
+        defer {
+            webTest.gOut = null;
+            gAndroidPlat = null;
+        }
+        env := webTest.install();
+
+        plat := AndroidPlatform{ dpiScale = 2.0 };
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.wakeFd = androidStubs.WAKE_FD;
+        plat.webShell = AndroidWebShell{
+            client = *webTest.gClient,
+            drawn = *webTest.gDrawn,
+            makeBridge = webTest.makeBridge,
+            makeSlot = webTest.makeSlot,
+        };
+        gAndroidPlat = *plat;
+
+        pages : [2]*AndroidWebPage = .[AndroidWebPage.open(*plat, BOARD, INJECTED), AndroidWebPage.open(*plat, BOARD, INJECTED)];
+        (pages[0] as fluent.WebPage).loadHtml("<script>sak.post('ready')</script>");
+        (pages[1] as fluent.WebPage).loadHtml("<body style='background:green'></body>");
+        g.print("page 1 is {}, with no web view\n", (pages[0] as fluent.WebPage).webState().phase);
+        webTest.serve(*plat, "the UI thread makes the web views and loads the pages");
+        try test.expect((pages[0] as fluent.WebPage).hostView() == (webTest.gViews.items[0] as *void));
+
+        (pages[0] as fluent.WebPage).post("go");
+        webTest.serve(*plat, "the app posts go to page 1 while it loads");
+        webTest.posts(webTest.gBridges.items[0], "ready");
+        webTest.loaded(webTest.gViews.items[0]);
+        webTest.loaded(webTest.gViews.items[1]);
+        webTest.hear(pages[..]);
+        g.print("page 1 is {}, page 2 is {}\n", (pages[0] as fluent.WebPage).webState().phase, (pages[1] as fluent.WebPage).webState().phase);
+
+        root := fluent.UiRoot.init(VIEWPORT, context.allocator);
+        webTest.gPages = pages;
+        loop := fluent.FrameLoop.init(*root, mem.closure(|| -> fluent.View { webTest.build() }), context.allocator);
+        loop.frame();
+        plat.placeWebPages(root.snapshot.webList.items);
+        webTest.serve(*plat, "a frame places each page at half its size");
+
+        webTest.posts(webTest.gBridges.items[0], "went");
+        webTest.hear(pages[..]);
+        for p in pages { (p as fluent.WebPage).takeSnapshot(); }
+        g.print("the app asks for a snapshot of each page, which is {}\n", if (pages[0] as fluent.WebPage).webState().snapshotting then "not done" else "done");
+        webTest.serve(*plat, "the UI thread waits for a draw of each web view");
+        for p, k in pages, 1.. {
+            g.print("a draw of web view {} shows its page:\n", k);
+            webTest.gViews.items[k - 1].painted = true;
+            (webTest.gDrawnNative as webTest.DrawnMethod)(env, *webTest.gDrawn, p.serial);
+        }
+        for p, k in pages, 1.. {
+            state := (p as fluent.WebPage).webState();
+            b := (p as fluent.WebPage).snapshot()?!;
+            g.print("the snapshot of page {} is {}: {} by {} pixels, {} {} {} at the top left, {} {} {} in the middle\n",
+                k, if state.snapshotting then "not done" else "done", b.width, b.height,
+                b.pixels[0], b.pixels[1], b.pixels[2],
+                b.pixels[(b.height / 2 * b.width + b.width / 2) * 4], b.pixels[(b.height / 2 * b.width + b.width / 2) * 4 + 1], b.pixels[(b.height / 2 * b.width + b.width / 2) * 4 + 2]);
+        }
+
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !host.open(eglPath, VIEWPORT.width as i32, VIEWPORT.height as i32) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        renderer.mtlShader = host.gpu.createShader(UI_VERT_SRC_ES, UI_FRAG_SRC_ES);
+        try test.expect(renderer.mtlShader != 0);
+        font.gpu = host.gpu as GPU;
+        font.init();
+        fluent.composeWebPages(*root.snapshot.scene, root.snapshot.webList.items);
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(VIEWPORT.width, VIEWPORT.height, font.textureId());
+        renderer.process(*root.snapshot.scene);
+        font.uploadAtlasToGpu();
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        try test.expectGoldenPng(px, VIEWPORT.width as i64, VIEWPORT.height as i64, "expected/pixels/android-web-pages-compose-their-snapshots-at-half-scale.png");
+
+        for p in pages { p.close(); }
+        webTest.serve(*plat, "the app closes the pages");
+        try g.expect("expected/android_web_pages.txt");
+    }
+}

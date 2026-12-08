@@ -101,8 +101,9 @@ gLoop.frame();
 gPlat.placeWebPages(gRoot.snapshot.webList.items);
 ```
 
-`androidAppAttach` gives the platform the client, the bridge and the slot of
-each WebView, which `modules/platform/android_app.sx` declares.
+`androidAppAttach` gives the platform the client, the visual state callback,
+the bridge and the slot of each WebView, which
+`modules/platform/android_app.sx` declares.
 
 ## The view
 
@@ -152,15 +153,20 @@ fluent.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
 surface.render(*gRoot.snapshot.scene);
 ```
 
-On Android, `takeSnapshot` draws the WebView at the size of its page into a
-bitmap on the UI thread, and `snapshot()` gives its RGBA pixels on the render
-thread.
+On Android, a WebView draws its page into a bitmap only after a draw on the
+screen showed that page. `takeSnapshot` thus posts a `VisualStateCallback`
+to the WebView. When a draw shows the state the page has at the ask, the UI
+thread draws the WebView at the size of its page into a bitmap.
+`snapshot()` gives the RGBA pixels of the bitmap on the render thread.
 
 `examples/ui/web-pages-load-message-scale-and-snapshot-in-a-fluent-layout.sx`
 runs the pages, the messages, the layout and the golden on macOS.
 `examples/platform/an-android-app-shows-two-web-pages-side-by-side-at-half-scale.sx`
 shows two WebViews at half scale on Android, sends a message each way, and
 composes their snapshots into its render.
+`library/modules/platform/android_web.test.sx` works the pages of an
+`AndroidPlatform` through a fake JNI and composes their snapshots into a
+GLES3 offscreen render, which a pixel golden holds.
 `tests/ios_web_pages.sh` runs
 `examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx` on an iPhone
 simulator.

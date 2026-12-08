@@ -324,7 +324,11 @@ JWebView :: @JniClass("android/webkit/WebView", extends = JViewGroup) @extern() 
     destroy :: (self: *Self);
     // From API 28: the class loader of the WebView provider's classes.
     getWebViewClassLoader :: () -> *ClassLoader;
+    // From API 23. The WebView calls `callback` with `requestId` once a draw
+    // of the WebView shows the state its page has at the call.
+    postVisualStateCallback :: (self: *Self, requestId: i64, callback: *JWebViewVisualStateCallback);
 }
+JWebViewVisualStateCallback :: @JniClass("android/webkit/WebView$VisualStateCallback") @extern() { }
 JWebSettings :: @JniClass("android/webkit/WebSettings") @extern() {
     setJavaScriptEnabled  :: (self: *Self, enabled: bool);
     setAllowFileAccess    :: (self: *Self, allowed: bool);
@@ -1000,13 +1004,14 @@ AndroidPlatform :: struct {
     // push service.
     pushRegistrar: ?Closure(*AndroidPlatform, *JContext) = null;
 
-    // The web pages, under `webMutex`: the pages that are open, and the
+    // The web pages, under `webMutex`: the pages that are open, the
     // regions the render thread placed last, which the UI thread lays out at
-    // its next wake. A zeroed bionic pthread_mutex_t is
-    // PTHREAD_MUTEX_INITIALIZER.
+    // its next wake, and the count of the pages opened. A zeroed bionic
+    // pthread_mutex_t is PTHREAD_MUTEX_INITIALIZER.
     webMutex:  c.MutexBuf = .{};
     webPages:  List(*AndroidWebPage) = .{};
     webPlaces: ?List(AndroidWebPlace) = null;
+    webOpened: i64 = 0;
 
     // The UI thread's own: what the app shell makes for the web views, which
     // `androidAppAttach` sets, and the layer over the surface that holds the
@@ -3146,11 +3151,13 @@ ANDROID_VIEW_INVISIBLE :i32: 4;
 ANDROID_MATCH_PARENT   :i32: -1;
 
 // What the app shell makes for the web views: the WebViewClient that each
-// of them reports to, a global reference; the bridge that a page posts its
-// messages through; and the view that holds a web view and passes on each
-// touch while it is not enabled. Both makers give a local reference.
+// of them reports to and the VisualStateCallback that a snapshot waits for,
+// global references; the bridge that a page posts its messages through; and
+// the view that holds a web view and passes on each touch while it is not
+// enabled. Both makers give a local reference.
 AndroidWebShell :: struct {
     client: *void;
+    drawn: *void;
     makeBridge: () -> *void;
     makeSlot: (ctx: *JContext) -> *void;
 }
@@ -3196,6 +3203,9 @@ AndroidWebPage :: struct {
     size: Size;
     script: ?string = null;
     alloc: Allocator;
+    // The count of the pages the platform opened before this one, which
+    // names the page to the VisualStateCallback of its snapshots.
+    serial: i64 = 0;
 
     // Under `plat.webMutex`: what the render thread asked that the UI thread
     // did not run, oldest first; the phase of the latest load and the count
@@ -3239,6 +3249,8 @@ AndroidWebPage :: struct {
         });
         if s := script { page.script = context.allocator.clone(s); }
         c.pthread_mutex_lock(*plat.webMutex);
+        page.serial = plat.webOpened;
+        plat.webOpened += 1;
         plat.webPages.append(page);
         c.pthread_mutex_unlock(*plat.webMutex);
         sxAndroidWakeUi(plat);
@@ -3589,7 +3601,10 @@ sxAndroidRunAsk :: (page: *AndroidWebPage, a: AndroidWebAsk) {
                 page.outbox.append(message);
             }
         }
-        case .snapshot: { sxAndroidTakeWebShot(page); }
+        case .snapshot: {
+            shell := page.plat.webShell?!;
+            view.postVisualStateCallback(page.serial, shell.drawn as *JWebViewVisualStateCallback);
+        }
         case .close: {}
     }
 }
@@ -3645,8 +3660,23 @@ hex4 :: (v: i64) -> string {
     out
 }
 
+// UI thread: a draw of the WebView of the page `serial` shows the state of
+// its page at an ask for a snapshot, which the WebView then draws. A page
+// that closed takes no snapshot.
+sxAndroidWebDrawn :: (plat: *AndroidPlatform, serial: i64) {
+    c.pthread_mutex_lock(*plat.webMutex);
+    page : ?*AndroidWebPage = null;
+    for p in plat.webPages {
+        if p.serial == serial { page = p; }
+    }
+    c.pthread_mutex_unlock(*plat.webMutex);
+    if p := page { sxAndroidTakeWebShot(p); }
+}
+
 // UI thread: draws the WebView of `page` at its own size into a bitmap, and
-// parks its RGBA rows for the render thread.
+// parks its RGBA rows for the render thread. A WebView draws its page into
+// a bitmap once a draw of the WebView shows it: before, the bitmap stays
+// clear.
 sxAndroidTakeWebShot :: (page: *AndroidWebPage) {
     env := context.jni;
     view := page.view?! as *JView;
