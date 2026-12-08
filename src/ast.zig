@@ -1329,6 +1329,10 @@ pub const RuntimeMethodDecl = struct {
     return_type: ?*Node, // null = void
     is_static: bool = false, // true for `static name :: ...`
     jni_descriptor_override: ?[]const u8 = null, // `@JniMethod("(Sig)Ret")` — JNI runtime only
+    /// `@JniMethod(annotation = "pkg.Name")`: the Java method of a defined
+    /// class carries this annotation in place of `@Override`, and declares a
+    /// method of its own. JNI runtime only.
+    jni_annotation: ?[]const u8 = null,
     selector_override: ?[]const u8 = null, // `@ObjcMethod("explicit:string")` — Obj-C runtime only
     body: ?*Node = null, // sx-side implementation (defined-class only). null = `;`-terminated decl referencing inherited / external method.
 };

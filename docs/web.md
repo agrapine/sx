@@ -1,7 +1,8 @@
 # Web pages
 
 `ui/fluent` shows a web page in a web view that the host gives. On iOS and
-macOS, the web view is WebKit's WKWebView. The layout places each page as it
+macOS, the web view is WebKit's WKWebView. On Android, it is
+`android.webkit.WebView`. The layout places each page as it
 places a view, and one screen can show several pages. A page lays out at a
 size of its own and shows scaled to the frame that the layout gives it, as a
 design canvas scales each board.
@@ -20,7 +21,7 @@ a page through:
 | `takeSnapshot()` | asks for the pixels of the page as the web view shows them |
 | `snapshot()` | the `Bitmap` of the latest snapshot, null until the first is done |
 | `webState()` | the phase, `.blank`, `.loading`, `.ready` or `.failed`, and whether a snapshot is not done |
-| `hostView()` | the host's view that shows the page |
+| `hostView()` | the host's view that shows the page, null until the host made it |
 
 The phase is the phase of the latest load that the app asked for. A load
 that fails, and a page whose process stops, give `.failed`.
@@ -65,6 +66,51 @@ snapshots on the run loop of the main thread. In an app the run loop runs
 between frames. A program with no app loop runs it with
 `CFRunLoopRunInMode`.
 
+## Android
+
+`platform/android.sx` implements `WebPage` with `android.webkit.WebView`:
+
+```sx
+board := AndroidWebPage.open(gPlat, .{ width = 300.0, height = 200.0 }, script);
+(board as fluent.WebPage).loadHtml(html);
+```
+
+The app calls a page on the render thread. The WebView belongs to the UI
+thread: the UI thread makes it, and runs each load, message, snapshot and
+close that the render thread asks for, at its next wake. `hostView()` is
+null until the UI thread made the WebView. `close()` asks the UI thread to
+free the page, and the app does not use the page after.
+
+- The WebView has no file access and no content access. A file URL and a
+  file path fail.
+- A page from an `http` or `https` URL loads only in an app that claims the
+  permission `android.permission.INTERNET` at build time, with
+  `@buildOptions().addAndroidPermission`. In an app with no such claim, the
+  load fails.
+- The WebView provider runs the bridge and then `script` before the scripts
+  of each page, as the document start script of the WebView support library.
+  They run in each frame of the page.
+- The bridge posts through a JavaScript interface, `sxNative`. The app's
+  messages reach the main frame through `evaluateJavascript`.
+- The web views of an app share the cookies and the cache of the app's
+  WebView, and a page has no DOM storage.
+- A page lays out at its size in pixels of the surface: `size` times the
+  scale of the platform.
+
+`AndroidPlatform.placeWebPages(regions)` lays the WebView of each region over
+the surface, after the frame commits:
+
+```sx
+gLoop.frame();
+gPlat.placeWebPages(gRoot.snapshot.webList.items);
+```
+
+`androidAppAttach` gives the platform the client, the visual state callback,
+the bridge and the slot of each WebView, which
+`modules/platform/android_app.sx` declares.
+After Android makes the Activity again, the UI thread moves the WebViews
+into the window of the new Activity at its next wake.
+
 ## The view
 
 `fluent.webView(page, pageSize, interactive)` places `page` in the frame that
@@ -91,7 +137,9 @@ gPlat.placeWebPages(gRoot.snapshot.webList.items);
 ```
 
 `placeWebPages` lays the WKWebView of each region over the Metal layer, in
-the order of the regions. The web view takes the size of its page and scales
+the order of the regions. On Android it lays each WebView, in a slot that
+clips it, over the surface in the same way, and a slot of a region that is
+not `interactive` passes each touch to the views under it. The web view takes the size of its page and scales
 to the frame, in a view that clips it to the clip of the region. A web view
 of no region hides.
 
@@ -111,8 +159,20 @@ fluent.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
 surface.render(*gRoot.snapshot.scene);
 ```
 
+On Android, a WebView draws its page into a bitmap only after a draw on the
+screen showed that page. `takeSnapshot` thus posts a `VisualStateCallback`
+to the WebView. When a draw shows the state the page has at the ask, the UI
+thread draws the WebView at the size of its page into a bitmap.
+`snapshot()` gives the RGBA pixels of the bitmap on the render thread.
+
 `examples/ui/web-pages-load-message-scale-and-snapshot-in-a-fluent-layout.sx`
 runs the pages, the messages, the layout and the golden on macOS.
+`examples/platform/an-android-app-shows-two-web-pages-side-by-side-at-half-scale.sx`
+shows two WebViews at half scale on Android, sends a message each way, and
+composes their snapshots into its render.
+`library/modules/platform/android_web.test.sx` works the pages of an
+`AndroidPlatform` through a fake JNI and composes their snapshots into a
+GLES3 offscreen render, which a pixel golden holds.
 `tests/ios_web_pages.sh` runs
 `examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx` on an iPhone
 simulator.

@@ -2262,22 +2262,29 @@ pub const Parser = struct {
         return sel;
     }
 
-    fn parseJniMethodNote(self: *Parser) ![]const u8 {
+    const JniMethodNote = struct {
+        descriptor: ?[]const u8 = null,
+        annotation: ?[]const u8 = null,
+    };
+
+    fn parseJniMethodNote(self: *Parser) !JniMethodNote {
         self.advance(); // skip @JniMethod
         try self.expect(.l_paren);
-        if (self.tokens.tag(self.tok) != .identifier or !std.mem.eql(u8, self.tokens.slice(self.tok), "descriptor")) {
-            return self.fail("expected 'descriptor =' after '@JniMethod('");
+        const key = if (self.tokens.tag(self.tok) == .identifier) self.tokens.slice(self.tok) else "";
+        const is_descriptor = std.mem.eql(u8, key, "descriptor");
+        if (!is_descriptor and !std.mem.eql(u8, key, "annotation")) {
+            return self.fail("expected 'descriptor =' or 'annotation =' after '@JniMethod('");
         }
         self.advance();
         try self.expect(.equal);
         if (self.tokens.tag(self.tok) != .string_literal) {
-            return self.fail("expected string literal after 'descriptor ='");
+            return self.fail(if (is_descriptor) "expected string literal after 'descriptor ='" else "expected string literal after 'annotation ='");
         }
         const raw = self.tokens.slice(self.tok);
-        const desc = raw[1 .. raw.len - 1];
+        const text = raw[1 .. raw.len - 1];
         self.advance();
         try self.expect(.r_paren);
-        return desc;
+        return if (is_descriptor) .{ .descriptor = text } else .{ .annotation = text };
     }
 
     fn peekTag(self: *Parser, offset: usize) Tag {
@@ -2511,14 +2518,14 @@ pub const Parser = struct {
                 return_type = try self.parseFnReturnType();
             }
 
-            var desc_override: ?[]const u8 = null;
+            var jni_note: JniMethodNote = .{};
             var sel_override: ?[]const u8 = null;
             if (self.tokens.tag(self.tok) == .at_identifier) {
                 const note = self.tokens.slice(self.tok);
                 if (std.mem.eql(u8, note, contracts.objc_method_head)) {
                     sel_override = try self.parseObjcMethodNote();
                 } else if (std.mem.eql(u8, note, contracts.jni_method_head)) {
-                    desc_override = try self.parseJniMethodNote();
+                    jni_note = try self.parseJniMethodNote();
                 }
             }
 
@@ -2553,7 +2560,8 @@ pub const Parser = struct {
                 .param_name_is_raw = try param_name_is_raw.toOwnedSlice(self.allocator),
                 .return_type = return_type,
                 .is_static = is_static,
-                .jni_descriptor_override = desc_override,
+                .jni_descriptor_override = jni_note.descriptor,
+                .jni_annotation = jni_note.annotation,
                 .selector_override = sel_override,
                 .body = body_node,
             } });
