@@ -1,0 +1,682 @@
+// A force simulation in three dimensions, as d3-force-3d runs one: the
+// same initial placement, cooling, velocity decay, forces and random
+// source, so a graph settles the same way on each run.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+// A body of the simulation. A fixed coordinate (`fx`, `fy`, `fz`) holds the
+// node there: each tick sets it and clears the velocity on that axis.
+ForceNode :: struct {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    z: f64 = 0.0;
+    vx: f64 = 0.0;
+    vy: f64 = 0.0;
+    vz: f64 = 0.0;
+    fx: ?f64 = null;
+    fy: ?f64 = null;
+    fz: ?f64 = null;
+    // The node's many-body strength; null takes the force's.
+    charge: ?f64 = null;
+    // The node's radius for the collide force; null takes the force's.
+    radius: ?f64 = null;
+}
+
+// A spring between two nodes. A null distance or strength takes the link
+// force's: its distance, and 1 / the link count of the end with fewer links.
+ForceLink :: struct {
+    source: i64;
+    target: i64;
+    distance: ?f64 = null;
+    strength: ?f64 = null;
+}
+
+LinkForce :: struct {
+    distance: f64 = 30.0;
+    iterations: i64 = 1;
+}
+
+// Charge between each pair of nodes, summed through a Barnes-Hut octree: a
+// cell whose width over its distance is under `theta` acts as one body.
+ManyBodyForce :: struct {
+    strength: f64 = -30.0;
+    theta: f64 = 0.9;
+    distanceMin: f64 = 1.0;
+    distanceMax: f64 = f64.inf;
+}
+
+// Moves every node by one offset each tick so that their mean is at x, y, z.
+CenterForce :: struct {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    z: f64 = 0.0;
+    strength: f64 = 1.0;
+}
+
+// Pulls each node towards `target` on one axis (forceX, forceY, forceZ).
+AxisForce :: struct {
+    target: f64 = 0.0;
+    strength: f64 = 0.1;
+}
+
+// Pulls each node towards the sphere of `radius` around x, y, z.
+RadialForce :: struct {
+    radius: f64;
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    z: f64 = 0.0;
+    strength: f64 = 0.1;
+}
+
+// Pushes apart each two nodes whose spheres overlap.
+CollideForce :: struct {
+    radius: f64 = 1.0;
+    strength: f64 = 1.0;
+    iterations: i64 = 1;
+}
+
+INITIAL_RADIUS :: 10.0;
+// The golden angle, and pi times the irrational 20 / (9 + sqrt(221)).
+INITIAL_ROLL :: 2.399963229728653;
+INITIAL_YAW :: 2.632685497432642;
+
+// A simulation's forces act in this order on each tick: link, charge,
+// collide, radial, x, y, z, center.
+Simulation :: struct {
+    nodes: List(ForceNode) = .{};
+    links: List(ForceLink) = .{};
+    link: ?LinkForce = null;
+    charge: ?ManyBodyForce = null;
+    collide: ?CollideForce = null;
+    radial: ?RadialForce = null;
+    forceX: ?AxisForce = null;
+    forceY: ?AxisForce = null;
+    forceZ: ?AxisForce = null;
+    center: ?CenterForce = null;
+    alpha: f64 = 1.0;
+    alphaMin: f64 = 0.001;
+    // 1 - alphaMin^(1/300): alpha falls under alphaMin after 300 ticks.
+    alphaDecay: f64 = 0.02276277904418933;
+    alphaTarget: f64 = 0.0;
+    // The share of its velocity a node loses each tick.
+    velocityDecay: f64 = 0.4;
+    // The state of the linear congruential random source.
+    seed: u64 = 1;
+    tree: Octree = .{};
+
+    deinit :: (self: *Simulation) {
+        self.nodes.deinit();
+        self.links.deinit();
+        self.tree.cells.deinit();
+    }
+
+    // A node at the next point of the spiral d3-force-3d starts nodes on.
+    addNode :: (self: *Simulation) -> i64 {
+        i := self.nodes.len;
+        fi := i as f64;
+        radius := INITIAL_RADIUS * cubeRoot(0.5 + fi);
+        roll := fi * INITIAL_ROLL;
+        yaw := fi * INITIAL_YAW;
+        sr := sine(roll);
+        self.nodes.append(.{
+            x = radius * sr * cosine(yaw),
+            y = radius * cosine(roll),
+            z = radius * sr * sine(yaw),
+        });
+        i
+    }
+
+    // Holds node `i` at x, y, z, and moves it there now.
+    fix :: (self: *Simulation, i: i64, x: f64, y: f64, z: f64) {
+        n : *ForceNode = *self.nodes.items[i];
+        n.fx = x;
+        n.fy = y;
+        n.fz = z;
+        n.x = x;
+        n.y = y;
+        n.z = z;
+    }
+
+    // Lets node `i` move again.
+    release :: (self: *Simulation, i: i64) {
+        n : *ForceNode = *self.nodes.items[i];
+        n.fx = null;
+        n.fy = null;
+        n.fz = null;
+    }
+
+    addLink :: (self: *Simulation, source: i64, target: i64) -> i64 {
+        self.links.append(.{ source = source, target = target });
+        self.links.len - 1
+    }
+
+    // The next number of the random source, in [0, 1).
+    random :: (self: *Simulation) -> f64 {
+        self.seed = (1664525 * self.seed + 1013904223) % 4294967296;
+        self.seed as f64 / 4294967296.0
+    }
+
+    jiggle :: (self: *Simulation) -> f64 => (self.random() - 0.5) * 0.000001;
+
+    // Whether the simulation is still cooling: alpha is at or over alphaMin.
+    running :: (self: *Simulation) -> bool => self.alpha >= self.alphaMin;
+
+    // Cools alpha, applies each force and moves each node, `count` times.
+    tick :: (self: *Simulation, count: i64 = 1) {
+        for _ in 0..count {
+            self.alpha += (self.alphaTarget - self.alpha) * self.alphaDecay;
+            alpha := self.alpha;
+            if f := self.link { self.applyLinks(f, alpha); }
+            if f := self.charge { self.applyCharge(f, alpha); }
+            if f := self.collide { self.applyCollide(f); }
+            if f := self.radial { self.applyRadial(f, alpha); }
+            if f := self.forceX { for i in 0..self.nodes.len { n : *ForceNode = *self.nodes.items[i]; n.vx += (f.target - n.x) * f.strength * alpha; } }
+            if f := self.forceY { for i in 0..self.nodes.len { n : *ForceNode = *self.nodes.items[i]; n.vy += (f.target - n.y) * f.strength * alpha; } }
+            if f := self.forceZ { for i in 0..self.nodes.len { n : *ForceNode = *self.nodes.items[i]; n.vz += (f.target - n.z) * f.strength * alpha; } }
+            if f := self.center { self.applyCenter(f); }
+            keep := 1.0 - self.velocityDecay;
+            for i in 0..self.nodes.len {
+                n : *ForceNode = *self.nodes.items[i];
+                if v := n.fx { n.x = v; n.vx = 0.0; } else { n.vx *= keep; n.x += n.vx; }
+                if v := n.fy { n.y = v; n.vy = 0.0; } else { n.vy *= keep; n.y += n.vy; }
+                if v := n.fz { n.z = v; n.vz = 0.0; } else { n.vz *= keep; n.z += n.vz; }
+            }
+        }
+    }
+
+    // Ticks until alpha falls under alphaMin, and gives the ticks it took.
+    run :: (self: *Simulation) -> i64 {
+        ticks : i64 = 0;
+        while self.running() {
+            self.tick();
+            ticks += 1;
+        }
+        ticks
+    }
+
+    applyLinks :: (self: *Simulation, f: LinkForce, alpha: f64) {
+        count := mem.allocSlice(i64, self.nodes.len);
+        defer mem.free(context.allocator, count);
+        for l in self.links.items {
+            count[l.source] += 1;
+            count[l.target] += 1;
+        }
+        for _ in 0..f.iterations {
+            for l in self.links.items {
+                s : *ForceNode = *self.nodes.items[l.source];
+                t : *ForceNode = *self.nodes.items[l.target];
+                cs := count[l.source] as f64;
+                ct := count[l.target] as f64;
+                distance := l.distance ?? f.distance;
+                strength := l.strength ?? 1.0 / math.min(cs, ct);
+                bias := cs / (cs + ct);
+                x := t.x + t.vx - s.x - s.vx;
+                if x == 0.0 { x = self.jiggle(); }
+                y := t.y + t.vy - s.y - s.vy;
+                if y == 0.0 { y = self.jiggle(); }
+                z := t.z + t.vz - s.z - s.vz;
+                if z == 0.0 { z = self.jiggle(); }
+                d := math.sqrt(x * x + y * y + z * z);
+                k := (d - distance) / d * alpha * strength;
+                x *= k;
+                y *= k;
+                z *= k;
+                t.vx -= x * bias;
+                t.vy -= y * bias;
+                t.vz -= z * bias;
+                s.vx += x * (1.0 - bias);
+                s.vy += y * (1.0 - bias);
+                s.vz += z * (1.0 - bias);
+            }
+        }
+    }
+
+    applyCharge :: (self: *Simulation, f: ManyBodyForce, alpha: f64) {
+        n := self.nodes.len;
+        px := mem.allocSlice(f64, n);
+        py := mem.allocSlice(f64, n);
+        pz := mem.allocSlice(f64, n);
+        defer { mem.free(context.allocator, px); mem.free(context.allocator, py); mem.free(context.allocator, pz); }
+        for i in 0..n {
+            px[i] = self.nodes.items[i].x;
+            py[i] = self.nodes.items[i].y;
+            pz[i] = self.nodes.items[i].z;
+        }
+        self.tree.build(px, py, pz);
+        root := self.tree.root ?? return;
+        self.accumulate(root, f.strength);
+        for i in 0..n {
+            self.applyBody(root, i, f, alpha, self.tree.x0, self.tree.y0, self.tree.z0, self.tree.x1, self.tree.y1, self.tree.z1);
+        }
+    }
+
+    strengthOf :: (self: *Simulation, i: i64, base: f64) -> f64 => self.nodes.items[i].charge ?? base;
+
+    accumulate :: (self: *Simulation, at: u32, base: f64) {
+        cell := self.tree.cells.items[at];
+        if cell.leaf {
+            strength := 0.0;
+            q : ?u32 = at;
+            while q != null {
+                j := q?!;
+                strength += self.strengthOf(self.tree.cells.items[j].point, base);
+                q = self.tree.cells.items[j].next;
+            }
+            p := self.nodes.items[cell.point];
+            c : *OctCell = *self.tree.cells.items[at];
+            c.x = p.x;
+            c.y = p.y;
+            c.z = p.z;
+            c.value = strength;
+            return;
+        }
+        strength := 0.0;
+        weight := 0.0;
+        x := 0.0;
+        y := 0.0;
+        z := 0.0;
+        for k in 0..8 {
+            if kid := cell.kids[k] {
+                self.accumulate(kid, base);
+                q := self.tree.cells.items[kid];
+                w := math.abs(q.value);
+                if w != 0.0 {
+                    strength += q.value;
+                    weight += w;
+                    x += w * q.x;
+                    y += w * q.y;
+                    z += w * q.z;
+                }
+            }
+        }
+        // d3-force-3d scales a cell's strength by sqrt(4 / its 8 children).
+        strength *= math.sqrt(0.5);
+        c : *OctCell = *self.tree.cells.items[at];
+        if weight != 0.0 {
+            c.x = x / weight;
+            c.y = y / weight;
+            c.z = z / weight;
+        }
+        c.value = strength;
+    }
+
+    applyBody :: (self: *Simulation, at: u32, i: i64, f: ManyBodyForce, alpha: f64, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+        cell := self.tree.cells.items[at];
+        if cell.value == 0.0 { return; }
+        n : *ForceNode = *self.nodes.items[i];
+        x := cell.x - n.x;
+        y := cell.y - n.y;
+        z := cell.z - n.z;
+        w := x1 - x0;
+        l := x * x + y * y + z * z;
+        min2 := f.distanceMin * f.distanceMin;
+        max2 := f.distanceMax * f.distanceMax;
+        if w * w / (f.theta * f.theta) < l {
+            if l < max2 {
+                if x == 0.0 { x = self.jiggle(); l += x * x; }
+                if y == 0.0 { y = self.jiggle(); l += y * y; }
+                if z == 0.0 { z = self.jiggle(); l += z * z; }
+                if l < min2 { l = math.sqrt(min2 * l); }
+                n.vx += x * cell.value * alpha / l;
+                n.vy += y * cell.value * alpha / l;
+                n.vz += z * cell.value * alpha / l;
+            }
+            return;
+        }
+        if !cell.leaf {
+            xm := (x0 + x1) * 0.5;
+            ym := (y0 + y1) * 0.5;
+            zm := (z0 + z1) * 0.5;
+            for k in 0..8 {
+                if kid := cell.kids[k] {
+                    right := (k & 1) != 0;
+                    bottom := (k & 2) != 0;
+                    deep := (k & 4) != 0;
+                    self.applyBody(kid, i, f, alpha,
+                        if right then xm else x0, if bottom then ym else y0, if deep then zm else z0,
+                        if right then x1 else xm, if bottom then y1 else ym, if deep then z1 else zm);
+                }
+            }
+            return;
+        }
+        if l >= max2 { return; }
+        if cell.point != i or cell.next != null {
+            if x == 0.0 { x = self.jiggle(); l += x * x; }
+            if y == 0.0 { y = self.jiggle(); l += y * y; }
+            if z == 0.0 { z = self.jiggle(); l += z * z; }
+            if l < min2 { l = math.sqrt(min2 * l); }
+        }
+        q : ?u32 = at;
+        while q != null {
+            j := q?!;
+            p := self.tree.cells.items[j].point;
+            if p != i {
+                k := self.strengthOf(p, f.strength) * alpha / l;
+                n.vx += x * k;
+                n.vy += y * k;
+                n.vz += z * k;
+            }
+            q = self.tree.cells.items[j].next;
+        }
+    }
+
+    applyCenter :: (self: *Simulation, f: CenterForce) {
+        n := self.nodes.len;
+        if n == 0 { return; }
+        sx := 0.0;
+        sy := 0.0;
+        sz := 0.0;
+        for p in self.nodes.items {
+            sx += p.x;
+            sy += p.y;
+            sz += p.z;
+        }
+        sx = (sx / n as f64 - f.x) * f.strength;
+        sy = (sy / n as f64 - f.y) * f.strength;
+        sz = (sz / n as f64 - f.z) * f.strength;
+        for i in 0..n {
+            p : *ForceNode = *self.nodes.items[i];
+            p.x -= sx;
+            p.y -= sy;
+            p.z -= sz;
+        }
+    }
+
+    applyRadial :: (self: *Simulation, f: RadialForce, alpha: f64) {
+        for i in 0..self.nodes.len {
+            n : *ForceNode = *self.nodes.items[i];
+            dx := n.x - f.x;
+            if dx == 0.0 { dx = 0.000001; }
+            dy := n.y - f.y;
+            if dy == 0.0 { dy = 0.000001; }
+            dz := n.z - f.z;
+            if dz == 0.0 { dz = 0.000001; }
+            r := math.sqrt(dx * dx + dy * dy + dz * dz);
+            k := (f.radius - r) * f.strength * alpha / r;
+            n.vx += dx * k;
+            n.vy += dy * k;
+            n.vz += dz * k;
+        }
+    }
+
+    radiusOf :: (self: *Simulation, i: i64, base: f64) -> f64 => self.nodes.items[i].radius ?? base;
+
+    applyCollide :: (self: *Simulation, f: CollideForce) {
+        n := self.nodes.len;
+        px := mem.allocSlice(f64, n);
+        py := mem.allocSlice(f64, n);
+        pz := mem.allocSlice(f64, n);
+        defer { mem.free(context.allocator, px); mem.free(context.allocator, py); mem.free(context.allocator, pz); }
+        for _ in 0..f.iterations {
+            for i in 0..n {
+                p := self.nodes.items[i];
+                px[i] = p.x + p.vx;
+                py[i] = p.y + p.vy;
+                pz[i] = p.z + p.vz;
+            }
+            self.tree.build(px, py, pz);
+            root := self.tree.root ?? return;
+            self.prepareRadii(root, f.radius);
+            // The tree holds the positions of the pass's start, but node i
+            // reads its own again: the nodes before it in the pass pushed it.
+            for i in 0..n {
+                q := self.nodes.items[i];
+                self.collideWith(root, i, f, q.x + q.vx, q.y + q.vy, q.z + q.vz, self.tree.x0, self.tree.y0, self.tree.z0, self.tree.x1, self.tree.y1, self.tree.z1);
+            }
+        }
+    }
+
+    prepareRadii :: (self: *Simulation, at: u32, base: f64) {
+        cell := self.tree.cells.items[at];
+        if cell.leaf {
+            self.tree.cells.items[at].r = self.radiusOf(cell.point, base);
+            return;
+        }
+        r := 0.0;
+        for k in 0..8 {
+            if kid := cell.kids[k] {
+                self.prepareRadii(kid, base);
+                if self.tree.cells.items[kid].r > r { r = self.tree.cells.items[kid].r; }
+            }
+        }
+        self.tree.cells.items[at].r = r;
+    }
+
+    collideWith :: (self: *Simulation, at: u32, i: i64, f: CollideForce, xi: f64, yi: f64, zi: f64, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+        cell := self.tree.cells.items[at];
+        ri := self.radiusOf(i, f.radius);
+        r := ri + cell.r;
+        if cell.leaf {
+            if cell.point > i {
+                d : *ForceNode = *self.nodes.items[cell.point];
+                n : *ForceNode = *self.nodes.items[i];
+                x := xi - d.x - d.vx;
+                y := yi - d.y - d.vy;
+                z := zi - d.z - d.vz;
+                l := x * x + y * y + z * z;
+                if l < r * r {
+                    if x == 0.0 { x = self.jiggle(); l += x * x; }
+                    if y == 0.0 { y = self.jiggle(); l += y * y; }
+                    if z == 0.0 { z = self.jiggle(); l += z * z; }
+                    l = math.sqrt(l);
+                    l = (r - l) / l * f.strength;
+                    x *= l;
+                    y *= l;
+                    z *= l;
+                    rj2 := cell.r * cell.r;
+                    share := rj2 / (ri * ri + rj2);
+                    n.vx += x * share;
+                    n.vy += y * share;
+                    n.vz += z * share;
+                    d.vx -= x * (1.0 - share);
+                    d.vy -= y * (1.0 - share);
+                    d.vz -= z * (1.0 - share);
+                }
+            }
+            return;
+        }
+        if x0 > xi + r or x1 < xi - r or y0 > yi + r or y1 < yi - r or z0 > zi + r or z1 < zi - r { return; }
+        xm := (x0 + x1) * 0.5;
+        ym := (y0 + y1) * 0.5;
+        zm := (z0 + z1) * 0.5;
+        for k in 0..8 {
+            if kid := cell.kids[k] {
+                right := (k & 1) != 0;
+                bottom := (k & 2) != 0;
+                deep := (k & 4) != 0;
+                self.collideWith(kid, i, f, xi, yi, zi,
+                    if right then xm else x0, if bottom then ym else y0, if deep then zm else z0,
+                    if right then x1 else xm, if bottom then y1 else ym, if deep then z1 else zm);
+            }
+        }
+    }
+}
+
+// A cell of an octree: an inner cell with up to eight children, child
+// `deep << 2 | bottom << 1 | right`, or a leaf holding one point, chained
+// through `next` to the leaves of the other points at the same place.
+OctCell :: struct {
+    leaf: bool = false;
+    kids: [8]?u32 = .[null, null, null, null, null, null, null, null];
+    point: i64 = 0;
+    next: ?u32 = null;
+    value: f64 = 0.0;
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    z: f64 = 0.0;
+    r: f64 = 0.0;
+}
+
+// The octree of d3-octree: a cube from x0, y0, z0 to x1, y1, z1 that starts
+// one unit wide at the floor of the first point and doubles to cover the
+// others.
+Octree :: struct {
+    cells: List(OctCell) = .{};
+    root: ?u32 = null;
+    x0: f64 = 0.0;
+    y0: f64 = 0.0;
+    z0: f64 = 0.0;
+    x1: f64 = 0.0;
+    y1: f64 = 0.0;
+    z1: f64 = 0.0;
+    bounded: bool = false;
+
+    cell :: (self: *Octree, c: OctCell) -> u32 {
+        self.cells.append(c);
+        (self.cells.len - 1) as u32
+    }
+
+    // The tree of the points px[i], py[i], pz[i].
+    build :: (self: *Octree, px: []f64, py: []f64, pz: []f64) {
+        self.cells.clear();
+        self.root = null;
+        self.bounded = false;
+        if px.len == 0 { return; }
+        lx := px[0];
+        ly := py[0];
+        lz := pz[0];
+        hx := lx;
+        hy := ly;
+        hz := lz;
+        for i in 1..px.len {
+            if px[i] < lx { lx = px[i]; }
+            if px[i] > hx { hx = px[i]; }
+            if py[i] < ly { ly = py[i]; }
+            if py[i] > hy { hy = py[i]; }
+            if pz[i] < lz { lz = pz[i]; }
+            if pz[i] > hz { hz = pz[i]; }
+        }
+        self.cover(lx, ly, lz);
+        self.cover(hx, hy, hz);
+        for i in 0..px.len { self.add(px, py, pz, i); }
+    }
+
+    cover :: (self: *Octree, x: f64, y: f64, z: f64) {
+        if !self.bounded {
+            self.x0 = math.floor(x);
+            self.y0 = math.floor(y);
+            self.z0 = math.floor(z);
+            self.x1 = self.x0 + 1.0;
+            self.y1 = self.y0 + 1.0;
+            self.z1 = self.z0 + 1.0;
+            self.bounded = true;
+            return;
+        }
+        t := self.x1 - self.x0;
+        if t == 0.0 { t = 1.0; }
+        node := self.root;
+        inner := false;
+        if r := self.root { inner = !self.cells.items[r].leaf; }
+        while self.x0 > x or x >= self.x1 or self.y0 > y or y >= self.y1 or self.z0 > z or z >= self.z1 {
+            k : i64 = (if z < self.z0 then 4 else 0) | (if y < self.y0 then 2 else 0) | (if x < self.x0 then 1 else 0);
+            if inner {
+                parent : OctCell = .{};
+                parent.kids[k] = node;
+                node = self.cell(parent);
+            }
+            t *= 2.0;
+            if (k & 1) != 0 { self.x0 = self.x1 - t; } else { self.x1 = self.x0 + t; }
+            if (k & 2) != 0 { self.y0 = self.y1 - t; } else { self.y1 = self.y0 + t; }
+            if (k & 4) != 0 { self.z0 = self.z1 - t; } else { self.z1 = self.z0 + t; }
+        }
+        if inner { self.root = node; }
+    }
+
+    add :: (self: *Octree, px: []f64, py: []f64, pz: []f64, d: i64) {
+        x := px[d];
+        y := py[d];
+        z := pz[d];
+        node := self.root ?? {
+            self.root = self.cell(.{ leaf = true, point = d });
+            return;
+        };
+        parent : ?u32 = null;
+        k : i64 = 0;
+        x0 := self.x0;
+        y0 := self.y0;
+        z0 := self.z0;
+        x1 := self.x1;
+        y1 := self.y1;
+        z1 := self.z1;
+        while !self.cells.items[node].leaf {
+            xm := (x0 + x1) * 0.5;
+            ym := (y0 + y1) * 0.5;
+            zm := (z0 + z1) * 0.5;
+            right := x >= xm;
+            bottom := y >= ym;
+            deep := z >= zm;
+            if right { x0 = xm; } else { x1 = xm; }
+            if bottom { y0 = ym; } else { y1 = ym; }
+            if deep { z0 = zm; } else { z1 = zm; }
+            k = (if deep then 4 else 0) | (if bottom then 2 else 0) | (if right then 1 else 0);
+            parent = node;
+            node = self.cells.items[node].kids[k] ?? {
+                leaf := self.cell(.{ leaf = true, point = d });
+                self.cells.items[parent?!].kids[k] = leaf;
+                return;
+            };
+        }
+        old := self.cells.items[node].point;
+        xp := px[old];
+        yp := py[old];
+        zp := pz[old];
+        if x == xp and y == yp and z == zp {
+            leaf := self.cell(.{ leaf = true, point = d, next = node });
+            if p := parent { self.cells.items[p].kids[k] = leaf; } else { self.root = leaf; }
+            return;
+        }
+        j : i64 = 0;
+        while true {
+            inner := self.cell(.{});
+            if p := parent { self.cells.items[p].kids[k] = inner; } else { self.root = inner; }
+            parent = inner;
+            xm := (x0 + x1) * 0.5;
+            ym := (y0 + y1) * 0.5;
+            zm := (z0 + z1) * 0.5;
+            right := x >= xm;
+            bottom := y >= ym;
+            deep := z >= zm;
+            if right { x0 = xm; } else { x1 = xm; }
+            if bottom { y0 = ym; } else { y1 = ym; }
+            if deep { z0 = zm; } else { z1 = zm; }
+            k = (if deep then 4 else 0) | (if bottom then 2 else 0) | (if right then 1 else 0);
+            j = (if zp >= zm then 4 else 0) | (if yp >= ym then 2 else 0) | (if xp >= xm then 1 else 0);
+            if k != j { break; }
+        }
+        p := parent?!;
+        self.cells.items[p].kids[j] = node;
+        self.cells.items[p].kids[k] = self.cell(.{ leaf = true, point = d });
+    }
+}
+
+// The sine and cosine of the start spiral and the cube root of its radius
+// use only exact IEEE operations, so the layout is the same on every libm.
+sine :: (a: f64) -> f64 {
+    tau := 6.283185307179586;
+    t := a - math.floor(a / tau + 0.5) * tau;
+    // t in [-pi, pi]: fold into [-pi/2, pi/2].
+    if t > 1.5707963267948966 { t = 3.141592653589793 - t; }
+    if t < -1.5707963267948966 { t = -3.141592653589793 - t; }
+    t2 := t * t;
+    term := t;
+    sum := t;
+    for k in 1..12 {
+        kk := (2 * k) as f64;
+        term = 0.0 - term * t2 / (kk * (kk + 1.0));
+        sum += term;
+    }
+    sum
+}
+
+cosine :: (a: f64) -> f64 => sine(a + 1.5707963267948966);
+
+cubeRoot :: (v: f64) -> f64 {
+    if v == 0.0 { return 0.0; }
+    r := if v > 1.0 then v / 3.0 + 0.5 else 1.0;
+    for _ in 0..60 {
+        next := r - (r * r * r - v) / (3.0 * r * r);
+        if next == r { break; }
+        r = next;
+    }
+    r
+}
