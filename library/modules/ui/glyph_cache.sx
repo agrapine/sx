@@ -1,5 +1,6 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/math.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
@@ -7,6 +8,7 @@
 @import "vendors/kb_text_shape/kb_text_shape.sx";
 @import "vendors/stb_image/stb_image.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/opentype.sx";
 
 inline if @host.os == .macos or @host.os == .ios {
     @import "modules/ui/coretext.sx";
@@ -154,6 +156,95 @@ KbtsFontInfo2_1 :: struct {
     lineGap: i16;
 }
 
+// stbtt_vertex and stbtt__bitmap of stb_truetype, which stbtt_Rasterize
+// reads.
+private StbttVertex :: struct {
+    x, y, cx, cy, cx1, cy1: i16;
+    type: u8;
+    padding: u8;
+}
+
+private StbttBitmap :: struct {
+    w, h, stride: i32;
+    pixels: *u8;
+}
+
+// The kinds of a vertex, `STBTT_vmove`, `STBTT_vline` and `STBTT_vcurve`.
+private STBTT_MOVE :u8: 1;
+private STBTT_LINE :u8: 2;
+private STBTT_CURVE :u8: 3;
+
+// The flatness stbtt_MakeGlyphBitmap draws a glyph at: how far, in pixels,
+// the lines it draws a curve by stray from the curve.
+private STBTT_FLATNESS :f32: 0.35;
+
+private stbttVertex :: (type: u8, x: i32, y: i32, cx: i32, cy: i32) -> StbttVertex {
+    StbttVertex{ x = x as i16, y = y as i16, cx = cx as i16, cy = cy as i16, cx1 = 0, cy1 = 0, type = type, padding = 0 }
+}
+
+// Appends the vertices stb_truetype draws `outline` by to `into`, as it
+// makes them of a glyph of the file: of each contour, a move to its first
+// point on the curve, or to the point midway between its first two points
+// where both are off it, then a line to each next point on the curve, or a
+// curve where an off-curve point comes before it, with a point on the curve
+// midway between two points off it.
+private outlineVertices :: (outline: *GlyphOutline, into: *List(StbttVertex)) {
+    points := outline.points.items;
+    start : i64 = 0;
+    for end in outline.ends.items {
+        if end - start < 1 {
+            start = end;
+            continue;
+        }
+        first := points[start];
+        startOff := !first.onCurve;
+        sx := first.x;
+        sy := first.y;
+        i := start + 1;
+        if startOff and end - start > 1 {
+            next := points[start + 1];
+            if next.onCurve {
+                sx = next.x;
+                sy = next.y;
+                i += 1;
+            } else {
+                sx = (first.x + next.x) >> 1;
+                sy = (first.y + next.y) >> 1;
+            }
+        }
+        into.append(stbttVertex(STBTT_MOVE, sx, sy, 0, 0));
+        wasOff := false;
+        cx : i32 = 0;
+        cy : i32 = 0;
+        while i < end {
+            p := points[i];
+            if !p.onCurve {
+                if wasOff { into.append(stbttVertex(STBTT_CURVE, (cx + p.x) >> 1, (cy + p.y) >> 1, cx, cy)); }
+                cx = p.x;
+                cy = p.y;
+                wasOff = true;
+            } else {
+                if wasOff {
+                    into.append(stbttVertex(STBTT_CURVE, p.x, p.y, cx, cy));
+                } else {
+                    into.append(stbttVertex(STBTT_LINE, p.x, p.y, 0, 0));
+                }
+                wasOff = false;
+            }
+            i += 1;
+        }
+        if startOff {
+            if wasOff { into.append(stbttVertex(STBTT_CURVE, (cx + first.x) >> 1, (cy + first.y) >> 1, cx, cy)); }
+            into.append(stbttVertex(STBTT_CURVE, sx, sy, first.x, first.y));
+        } else if wasOff {
+            into.append(stbttVertex(STBTT_CURVE, sx, sy, cx, cy));
+        } else {
+            into.append(stbttVertex(STBTT_LINE, sx, sy, 0, 0));
+        }
+        start = end;
+    }
+}
+
 GLYPH_ATLAS_W :i32: 1024;
 GLYPH_ATLAS_H :i32: 1024;
 FONTINFO_SIZE  :i64: 256;
@@ -231,6 +322,9 @@ Face :: struct {
 
     fontInfo: *void = null;   // heap-allocated stbtt_fontinfo (256 bytes)
     fontData: string = "";    // the font file's bytes, which stbtt and the shaper read in place
+    // The instance of a variable font the face draws and sets its glyphs
+    // at; null for a face of the font's default.
+    instance: ?FontInstance = null;
 
     // The CTFontRef CoreText shapes and draws a system face in; null for a
     // face of a font file.
@@ -276,6 +370,13 @@ Face :: struct {
         s := self.scaleForSize(fontSize);
         (self.ascent - self.descent + self.lineGap) * s
     }
+
+    // The advance of `glyph` in this face less its advance in the font's
+    // default, in font units.
+    advanceDelta :: (self: *Face, glyph: u16) -> i32 {
+        instance := self.instance ?? return 0;
+        instance.advanceDelta(glyph)
+    }
 }
 
 // The font file of `face` holds a glyph for the code point `cp`.
@@ -295,36 +396,6 @@ sizeIn :: (face: *Face, primary: *Face, fontSize: f32) -> f32 {
 Rule :: struct {
     position: f32;
     thickness: f32;
-}
-
-private beU16 :: (data: string, at: i64) -> u16 => (data[at] as u16 << 8) | data[at + 1] as u16;
-private beI16 :: (data: string, at: i64) -> i16 => beU16(data, at) as i16;
-private beU32 :: (data: string, at: i64) -> u32 => (beU16(data, at) as u32 << 16) | beU16(data, at + 2) as u32;
-
-// The bytes of the table `tag` of the first font of `data`, a font file or
-// a collection; null where the file holds no such table.
-private fontTable :: (data: string, tag: string) -> ?string {
-    if data.len < 12 { return null; }
-    base : i64 = 0;
-    if data[0..4] == "ttcf" {
-        if data.len < 16 { return null; }
-        base = beU32(data, 12);
-    }
-    if base + 12 > data.len { return null; }
-    count : i64 = beU16(data, base + 4);
-    i : i64 = 0;
-    while i < count {
-        record := base + 12 + i * 16;
-        if record + 16 > data.len { return null; }
-        if data[record..record + 4] == tag {
-            at : i64 = beU32(data, record + 8);
-            len : i64 = beU32(data, record + 12);
-            if at + len > data.len { return null; }
-            return data[at..at + len];
-        }
-        i += 1;
-    }
-    null
 }
 
 // Reads what the face's `post` and OS/2 tables say of its style and its
@@ -562,9 +633,13 @@ GlyphCache :: struct {
     }
 
     // Loads the font file at `path` as the face of `family` at `weight`: an
-    // asset of the bundle, or by an absolute path a file of the device.
-    // False when the file does not load, and the cache holds no face for it.
-    addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR) -> bool {
+    // asset of the bundle, or by an absolute path a file of the device. A
+    // variable font of TrueType outlines draws and sets the face's glyphs at
+    // the instance of `axes`, and the default of an axis `axes` does not
+    // name. Of a font of no axes, or of no `glyf` outlines, the face is the
+    // font's default. False when the file does not load, and the cache holds
+    // no face for it.
+    addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR, axes: []FontAxis = .[]) -> bool {
         loaded : ?string = null;
         push .{ allocator = self.parentAllocator } {
             if path.len > 0 and path[0] == '/' {
@@ -598,7 +673,11 @@ GlyphCache :: struct {
         face.descent = descentI;
         face.lineGap = linegapI;
         face.unitsPerEm = (1.0 / stb_truetype.stbtt_ScaleForMappingEmToPixels(face.fontInfo, 1.0) + 0.5) as u16;
-        readStyleTables(face, fontTable(face.fontData, "post"), fontTable(face.fontData, "OS/2"));
+        start := firstFontStart(fontData);
+        readStyleTables(face, fontTable(fontData, start, "post"), fontTable(fontData, start, "OS/2"));
+        if axes.len > 0 {
+            push .{ allocator = self.parentAllocator } { face.instance = instanceOf(fontData, start, axes); }
+        }
 
         face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
         if face.shapeCtx != null {
@@ -759,6 +838,10 @@ GlyphCache :: struct {
             }
         }
 
+        if instance := face.instance {
+            return self.rasterizeInstance(face, instance, glyphIndex, dequantizeSize(sizeQ), key);
+        }
+
         // Cache miss — rasterize
         actualSize := dequantizeSize(sizeQ);
         scale := face.scaleForSize(actualSize);
@@ -836,6 +919,65 @@ GlyphCache :: struct {
         } else {
             @error("rasterizeSystem: CoreText is on the Apple hosts alone");
         }
+    }
+
+    // A glyph of a face of a variable font: its outline at the face's
+    // instance, drawn by stb_truetype as it draws an outline of the file.
+    rasterizeInstance :: (self: *GlyphCache, face: *Face, instance: FontInstance, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
+        outline := GlyphOutline{};
+        instance.outline(glyphIndex, *outline);
+        scale := face.scaleForSize(fontSize);
+        x0 : i32 = 0;
+        y0 : i32 = 0;
+        x1 : i32 = 0;
+        y1 : i32 = 0;
+        if outline.points.len > 0 {
+            first := outline.points.items[0];
+            xMin := first.x;
+            yMin := first.y;
+            xMax := first.x;
+            yMax := first.y;
+            for p in outline.points.items {
+                xMin = math.min(xMin, p.x);
+                yMin = math.min(yMin, p.y);
+                xMax = math.max(xMax, p.x);
+                yMax = math.max(yMax, p.y);
+            }
+            x0 = math.floor(xMin * scale) as i32;
+            y0 = math.floor(-yMax * scale) as i32;
+            x1 = math.ceil(xMax * scale) as i32;
+            y1 = math.ceil(-yMin * scale) as i32;
+        }
+        w := x1 - x0;
+        h := y1 - y0;
+        if w <= 0 or h <= 0 {
+            outline.deinit();
+            return self.addEntry(GlyphEntry{
+                key = key,
+                glyph = CachedGlyph{
+                    uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
+                    width = 0.0, height = 0.0,
+                    offsetX = x0, offsetY = y0,
+                }
+            });
+        }
+        vertices := List(StbttVertex){};
+        outlineVertices(*outline, *vertices);
+        pack := self.pack(*self.glyphs, w, h);
+        bitmap := StbttBitmap{
+            w = w,
+            h = h,
+            stride = self.glyphs.width,
+            pixels = *self.glyphs.bitmap[pack.y * self.glyphs.width + pack.x],
+        };
+        stb_truetype.stbtt_Rasterize(*bitmap, STBTT_FLATNESS, vertices.items.ptr, vertices.len as i32, scale, scale, 0.0, 0.0, x0, y0, 1, null);
+        vertices.deinit();
+        outline.deinit();
+        self.glyphs.touch(pack.y, h);
+        self.addEntry(GlyphEntry{
+            key = key,
+            glyph = self.placed(*self.glyphs, pack, w, h, x0, y0, false),
+        })
     }
 
     // The cached glyph of the `w` by `h` pixels packed at `at` in `atlas`.
@@ -1028,7 +1170,9 @@ GlyphCache :: struct {
     // `systemFallback`. Each run of one face is shaped at the em of `face`.
     // Pure left-to-right ASCII of a font file that names no feature takes
     // the fast path, stbtt byte by byte, which applies the face's kerning
-    // pairs and none of its other features.
+    // pairs and none of its other features. A glyph of a face of a variable
+    // font advances as the shaper sets it at the font's default, plus the
+    // delta of its advance at the face's instance.
     shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if text.len == 0 { return; }
         if face.system != null {
@@ -1115,7 +1259,7 @@ GlyphCache :: struct {
             advanceI : i32 = 0;
             lsbI : i32 = 0;
             stb_truetype.stbtt_GetGlyphHMetrics(face.fontInfo, glyphIndex, *advanceI, *lsbI);
-            adv : f32 = (advanceI * scale);
+            adv : f32 = (advanceI + face.advanceDelta(glyphIndex)) * scale;
 
             into.append(ShapedGlyph{
                 glyphIndex = glyphIndex,
@@ -1180,7 +1324,7 @@ GlyphCache :: struct {
                     byteOffset = self.cpStarts.items[glyphPtr.userIdOrCodepointIndex],
                     x = glyphPtr.offsetX * scale,
                     y = glyphPtr.offsetY * scale,
-                    advance = glyphPtr.advanceX * scale,
+                    advance = (glyphPtr.advanceX + face.advanceDelta(glyphPtr.id)) * scale,
                 };
                 if rtl {
                     into.insert(first + into.len - runStart, g);
