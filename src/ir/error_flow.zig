@@ -406,7 +406,7 @@ pub const ErrorFlow = struct {
                 self.flowExpr(nc.rhs, ctx, proven);
             },
             .deref_expr => |de| self.flowExpr(de.operand, ctx, proven),
-            .postfix_cast => |pc| self.flowExpr(pc.operand, ctx, proven),
+            .cast_expr => |pc| self.flowExpr(pc.operand, ctx, proven),
             .comptime_expr => |ce| self.flowExpr(ce.expr, ctx, proven),
             .insert_expr => |ie| self.flowExpr(ie.expr, ctx, proven),
             .spread_expr => |se| self.flowExpr(se.operand, ctx, proven),

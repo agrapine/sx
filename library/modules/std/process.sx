@@ -9,9 +9,11 @@ process :: scope {
     @import "modules/std/trace.sx";
     @import "modules/std/io.sx";
     @import "modules/std/fs.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/socket.sx";
     @import "modules/std/process/comptime.sx";
 
-    getenv :: (name: [*:0]u8) -> ?[*:0]u8 extern c.libc;
+    getenv :: (name: [*:0]u8) -> ?[*:0]u8 @extern(c.libc);
 
     ProcessResult :: struct {
         exitCode: i32;
@@ -21,7 +23,7 @@ process :: scope {
     // cmd is interpreted by /bin/sh; callers quote shell metacharacters. The
     // stdout of the shell is owned, from context.allocator.
     run :: (cmd: string) -> (ProcessResult, !ProcErr) {
-        if @isComptime() {
+        if @comptime.active {
             code, out := try processComptimeRun(cmd);
             return ProcessResult{ exitCode = code, stdout = out };
         }
@@ -38,7 +40,7 @@ process :: scope {
             sb.write(buf[0 .. n]);
         }
         out := sb.finish();
-        files : [1]i64 = .[ stdout.(i64) ];
+        files : [1]i64 = .[ stdout as i64 ];
         context.io.fileClose(files[0 .. 1]);
         child.stdout = null;
         if e := failed {
@@ -71,7 +73,7 @@ process :: scope {
     decodeStatus :: (raw: i32) -> i32 {
         code := (raw >> 8) & 0xFF;
         sig := raw & 0x7F;
-        if code == 0 and sig != 0 { return 128.(i32) + sig; }
+        if code == 0 and sig != 0 { return 128 as i32 + sig; }
         code
     }
 
@@ -85,6 +87,19 @@ process :: scope {
         mem.clone(context.allocator, p[0..])
     }
 
+    // The directory for temporary files: `$TMPDIR` without a trailing `/`
+    // where it is set and not empty, else `/tmp`. Owned, from
+    // context.allocator.
+    tempDir :: () -> string {
+        if v := env("TMPDIR") {
+            defer mem.free(context.allocator, v);
+            n := v.len;
+            while n > 1 and v[n - 1] == '/' { n -= 1; }
+            if n > 0 { return mem.clone(context.allocator, v[0..n]); }
+        }
+        mem.clone(context.allocator, "/tmp")
+    }
+
     // The path of the executable `name`: `name` itself where it holds a
     // slash, else the first directory of PATH that holds it. Owned, from
     // context.allocator. FileNotFound where no executable has the name.
@@ -94,7 +109,7 @@ process :: scope {
         i := 0;
         while i < name.len {
             if name[i] == '/' {
-                if @isComptime() {
+                if @comptime.active {
                     if !processComptimeExecutable(name) { raise .FileNotFound; }
                     return mem.clone(context.allocator, name);
                 }
@@ -112,7 +127,7 @@ process :: scope {
             dir := if end > start then path[start .. end] else ".";
             cand := concat(dir, "/", name);
             found := true;
-            if @isComptime() {
+            if @comptime.active {
                 found = processComptimeExecutable(cand);
             } else {
                 context.io.dirAccess(cwd, cand, .{ execute = true }) catch |e| {
@@ -161,7 +176,7 @@ process :: scope {
             @error("std/process.sx: SIGTSTP and SIGCONT are only known for Darwin and Linux/Android/Emscripten — add a case for this target.");
     }
 
-    getpid :: () -> i32 extern c.libc;
+    getpid :: () -> i32 @extern(c.libc);
 
     Stdio :: enum {
         inherit;
@@ -322,7 +337,7 @@ process :: scope {
     }
 
     closeFd :: (fd: i32) {
-        files : [1]i64 = .[ fd.(i64) ];
+        files : [1]i64 = .[ fd as i64 ];
         context.io.fileClose(files[0 .. 1]);
     }
 
@@ -356,6 +371,84 @@ process :: scope {
         }
     }
 
+    SignalErr :: error { Failed; Canceled; }
+
+    // The pipe that the handler of `waitSignal` writes the number of each
+    // signal to. 0: no pipe. 1: a thread makes it. 2: made.
+    private signalPipe : [2]c.Fd = ---;
+    private signalPipeState : atomic.Atomic(u32) = .{ value = 0 };
+
+    private relaySignal :: (sig: i32) @abi(.c) {
+        e := c.errnoLocation().*;
+        b : [1]u8 = .[sig as u8];
+        c.write(signalPipe[1], b[0 ..].ptr, 1);
+        c.errnoLocation().* = e;
+    }
+
+    private openSignalPipe :: () -> bool {
+        if signalPipeState.load(.acquire) == 2 { return true; }
+        if signalPipeState.compareExchange(0, 1, .acquire, .acquire) != null {
+            while signalPipeState.load(.acquire) == 1 {}
+            return signalPipeState.load(.acquire) == 2;
+        }
+        fds : [2]c.Fd = ---;
+        if c.pipe(*fds) != 0 {
+            signalPipeState.store(0, .release);
+            return false;
+        }
+        // The handler never blocks on a full pipe. The read end blocks: a
+        // fiber core polls it before it reads.
+        if !socket.setNonblocking(fds[1] as i32) or !setCloexec(fds[0] as i32) or !setCloexec(fds[1] as i32) {
+            c.close(fds[0]);
+            c.close(fds[1]);
+            signalPipeState.store(0, .release);
+            return false;
+        }
+        signalPipe = fds;
+        signalPipeState.store(2, .release);
+        return true;
+    }
+
+    // Waits through `context.io` until the process receives one of
+    // `signals`, and gives its number. From the first call on, each of
+    // `signals` goes to a handler of std in place of its default action: a
+    // SIGTERM no longer ends the process. A signal that arrives while no
+    // call waits stays for the next call. A signal that is not in `signals`
+    // and that an earlier call took a handler for is dropped. One caller
+    // waits at a time: two calls at the same time share one pipe, and each
+    // signal goes to one of them. Failed: `signals` is empty, holds a
+    // number outside 1 to 255, or the handler or the pipe fails.
+    waitSignal :: (signals: []i32) -> (i32, !SignalErr) {
+        if signals.len == 0 { raise .Failed; }
+        for sig in signals { if sig <= 0 or sig > 255 { raise .Failed; } }
+        if !openSignalPipe() { raise .Failed; }
+        for sig in signals {
+            if c.signal(sig, @reinterpret(usize, relaySignal)) == ~(0 as usize) { raise .Failed; }
+        }
+        got := try readSignal();
+        while !names(signals, got) { got = try readSignal(); }
+        return got;
+    }
+
+    private names :: (signals: []i32, sig: i32) -> bool {
+        for s in signals { if s == sig { return true; } }
+        return false;
+    }
+
+    // The number of the next signal that the pipe of `waitSignal` holds.
+    private readSignal :: () -> (i32, !SignalErr) {
+        b : [1]u8 = ---;
+        parts : [1][]u8 = .[b[0 .. 1]];
+        n := context.io.operate(.fileReadStreaming(.{ handle = signalPipe[0] as i32 as i64, data = parts[0 .. 1] })) catch |e| {
+            match e {
+                case .Canceled: raise .Canceled;
+                else: raise .Failed;
+            }
+        };
+        if n != 1 { raise .Failed; }
+        return b[0] as i32;
+    }
+
     // SIGPIPE disposition is process-wide.
     ignoreSigpipe :: () {
         c.signal(SIGPIPE, SIG_IGN);
@@ -367,7 +460,7 @@ process :: scope {
 
     // _exit skips defer and stdio cleanup; comptime calls terminate the compiler with a diagnostic.
     exit :: (code: u8, site: @SourceSite = @caller) -> noreturn {
-        if @isComptime() {
+        if @comptime.active {
             print("\nprocess.exit({}) called from {} at {}:{}\n", code, site.declaration, site.file, site.line);
             trace.printInterpreterFrames();
         }

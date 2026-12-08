@@ -20,14 +20,19 @@ const LLVMEmitter = emit.LLVMEmitter;
 ///   - System V AMD64 (Linux/macOS x86-64): eightbyte classification into
 ///     integer / SSE scalar, `<2 x float>`, `{ lo, hi }`, `<N x T>`, or
 ///     indirect `byval` / `sret` (>16 B or insufficient parameter registers)
-///   - Win64 and non-HFA AArch64: ≤8 B → `i64`, 9–16 B → `[2 x i64]` (`i128`
-///     on AArch64 when 16-byte aligned), >16 B → indirect pointer
+///   - Microsoft x64 (`@abi(.win64)`, and the C convention of an x86-64
+///     Windows or UEFI target): 1, 2, 4 or 8 B → the integer of that size,
+///     any other size → indirect pointer to a copy / `sret`
+///   - Non-HFA AArch64: ≤8 B → `i64`, 9–16 B → `[2 x i64]` (`i128` when
+///     16-byte aligned), >16 B → indirect pointer
 ///
 /// The default sx ABI applies the same ≤8-byte non-HFA → i64 packing (see
 /// `abiCoerceDefaultParamType`) so `{i8×4}` values like UI `Color` are not
 /// expanded into four `i8` args that mis-spill on AArch64.
 pub const AbiLowering = struct {
     e: *LLVMEmitter,
+    /// The crossing follows the Microsoft x64 convention.
+    win64: bool,
 
     /// How a C-boundary value crosses: as an LLVM type, or as a pointer to a
     /// copy the callee owns, returning through `sret`.
@@ -81,7 +86,7 @@ pub const AbiLowering = struct {
     };
 
     pub fn isSysVX86_64(self: AbiLowering) bool {
-        return self.e.target_config.isX86_64() and !self.e.target_config.isWindows();
+        return self.e.target_config.isX86_64() and !self.win64;
     }
 
     pub fn usesLlvmByvalAttr(self: AbiLowering) bool {
@@ -101,7 +106,7 @@ pub const AbiLowering = struct {
     /// `is_extern_c_api` knob. When true, sx `string` / `[]T` slices
     /// collapse to `ptr` — the libc convention where the user writes
     /// `string` to mean `char *` and the length is dropped. When
-    /// false (sx-internal `abi(.c)` like block trampolines), the
+    /// false (sx-internal `@abi(.c)` like block trampolines), the
     /// full slice shape is preserved and goes through the general
     /// struct-coerce path.
     pub fn abiCoerceParamTypeEx(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool) c.LLVMTypeRef {
@@ -149,6 +154,7 @@ pub const AbiLowering = struct {
             return .{ .direct = llvm_ty };
         }
 
+        if (self.win64) return self.win64Crossing(ir_ty, llvm_ty);
         if (self.isSysVX86_64()) {
             return self.sysvCrossing(ir_ty, llvm_ty, budget);
         }
@@ -171,6 +177,24 @@ pub const AbiLowering = struct {
             return .{ .direct = c.LLVMArrayType2(self.e.cached_i64, 2) };
         }
         return .indirect;
+    }
+
+    /// Microsoft x64: an aggregate of 1, 2, 4 or 8 bytes crosses as the
+    /// integer of its size, in a general register. An aggregate of any other
+    /// size crosses as a pointer to a copy that the caller owns, and returns
+    /// through `sret`.
+    fn win64Crossing(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef) Crossing {
+        const info = self.e.ir_mod.types.get(ir_ty);
+        if (info != .@"union" and c.LLVMGetTypeKind(llvm_ty) != c.LLVMStructTypeKind) return .{ .direct = llvm_ty };
+        const size = c.LLVMABISizeOfType(c.LLVMGetModuleDataLayout(self.e.llvm_module), llvm_ty);
+        return switch (size) {
+            0 => .{ .direct = llvm_ty },
+            1 => .{ .direct = self.e.cached_i8 },
+            2 => .{ .direct = self.e.cached_i16 },
+            4 => .{ .direct = self.e.cached_i32 },
+            8 => .{ .direct = self.e.cached_i64 },
+            else => .indirect,
+        };
     }
 
     fn sysvCrossing(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, budget: ?*RegBudget) Crossing {

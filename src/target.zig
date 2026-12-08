@@ -5,6 +5,69 @@ const c = llvm.c;
 const zig_backend = @import("zig_backend.zig");
 const jit_emutls = @import("jit_emutls.zig");
 
+var default_triple: ?[]const u8 = null;
+var default_triple_ready: std.atomic.Value(bool) = .init(false);
+var default_triple_lock: std.atomic.Mutex = .unlocked;
+
+/// Process-lifetime cache of `LLVMGetDefaultTargetTriple()`.
+pub fn defaultTargetTriple() []const u8 {
+    if (default_triple_ready.load(.acquire)) return default_triple.?;
+    while (!default_triple_lock.tryLock()) {
+        std.Thread.yield() catch {};
+    }
+    defer default_triple_lock.unlock();
+    if (default_triple_ready.load(.monotonic)) return default_triple.?;
+    // Retained for process lifetime; never disposed.
+    const triple: []const u8 = std.mem.span(c.LLVMGetDefaultTargetTriple());
+    default_triple = triple;
+    default_triple_ready.store(true, .release);
+    return triple;
+}
+
+/// `c_files` is the key of the C files that the cached entry depends on
+/// (`c_import.cFilesKey`).
+pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), c_files: u64, target_config: TargetConfig, compiler_hash: u64) u64 {
+    const Wyhash = std.hash.Wyhash;
+    var key = Wyhash.hash(compiler_hash, source);
+
+    var import_hash: u64 = 0;
+    var it = import_sources.iterator();
+    while (it.next()) |entry| {
+        var h = Wyhash.hash(0, entry.key_ptr.*);
+        h = Wyhash.hash(h, entry.value_ptr.*);
+        import_hash ^= h;
+    }
+    key = Wyhash.hash(key, std.mem.asBytes(&import_hash));
+    key = Wyhash.hash(key, "\x01cfiles");
+    key = Wyhash.hash(key, std.mem.asBytes(&c_files));
+
+    key = Wyhash.hash(key, "\x01triple");
+    if (target_config.triple) |t| key = Wyhash.hash(key, std.mem.span(t));
+    key = Wyhash.hash(key, "\x01sox");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.sox));
+    key = Wyhash.hash(key, "\x01cpu");
+    key = Wyhash.hash(key, std.mem.span(target_config.getCpu()));
+    key = Wyhash.hash(key, "\x01features");
+    key = Wyhash.hash(key, std.mem.span(target_config.getFeatures()));
+    key = Wyhash.hash(key, "\x01opt");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.opt_level));
+    key = Wyhash.hash(key, "\x01codemodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.code_model));
+    key = Wyhash.hash(key, "\x01relocmodel");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.reloc_model));
+    key = Wyhash.hash(key, "\x01nobuiltins");
+    key = Wyhash.hash(key, std.mem.asBytes(&target_config.no_builtins));
+    key = Wyhash.hash(key, "\x01llvm");
+    var llvm_major: c_uint = 0;
+    var llvm_minor: c_uint = 0;
+    var llvm_patch: c_uint = 0;
+    c.LLVMGetVersion(&llvm_major, &llvm_minor, &llvm_patch);
+    const llvm_version = [3]c_uint{ llvm_major, llvm_minor, llvm_patch };
+    key = Wyhash.hash(key, std.mem.asBytes(&llvm_version));
+
+    return key;
+}
+
 /// One sx-defined `@JniClass("...")` declaration's Java-source emission.
 /// Populated by lowering and surfaced to the sx Android bundler in
 /// `library/modules/platform/bundle.sx` via `BuildConfig.jniClass*`,
@@ -27,6 +90,9 @@ pub const JniClassEmission = struct {
 pub const TargetConfig = struct {
     /// Target triple (e.g. "aarch64-apple-darwin"). Null = host default.
     triple: ?[*:0]const u8 = null,
+    /// The target is an EL0 program on sox. Its triple is the bare-metal
+    /// `<arch>-unknown-none-elf` of a `.none` target, which LLVM compiles for.
+    sox: bool = false,
     /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = no `--cpu`, which
     /// `getCpu` answers with the default CPU of the target. `--cpu native`
     /// becomes the host's name and features (`resolveCpu`).
@@ -35,6 +101,21 @@ pub const TargetConfig = struct {
     features: ?[*:0]const u8 = null,
     /// Optimization level.
     opt_level: OptLevel = .default,
+    /// The LLVM code model (`--code-model`). `.default` is the choice of the
+    /// target.
+    code_model: CodeModel = .default,
+    /// The relocation model (`--reloc-model`).
+    reloc_model: RelocModel = .pic,
+    /// LLVM takes no call as a call of a C library function that it knows
+    /// (`--no-builtins`): it does not fold, replace or form such calls.
+    no_builtins: bool = false,
+    /// The linker script of a `.none` or `.sox` link (`--linker-script`).
+    linker_script: ?[]const u8 = null,
+    /// The entry symbol of the link (`--entry`).
+    entry: ?[]const u8 = null,
+    /// `sx build` writes the object of the program and does not link
+    /// (`--compile-only`).
+    compile_only: bool = false,
     /// Library search paths (-L flags).
     lib_paths: []const []const u8 = &.{},
     /// Framework search paths (-F flags). Apple-only.
@@ -106,6 +187,79 @@ pub const TargetConfig = struct {
     self_contained: SelfContained = .auto,
 
     pub const SelfContained = enum { auto, on, off };
+
+    pub const CodeModel = enum {
+        default,
+        tiny,
+        small,
+        kernel,
+        large,
+
+        pub fn toLLVM(self: CodeModel) c.LLVMCodeModel {
+            return switch (self) {
+                .default => c.LLVMCodeModelDefault,
+                .tiny => c.LLVMCodeModelTiny,
+                .small => c.LLVMCodeModelSmall,
+                .kernel => c.LLVMCodeModelKernel,
+                .large => c.LLVMCodeModelLarge,
+            };
+        }
+    };
+
+    pub const RelocModel = enum {
+        static,
+        pic,
+
+        pub fn toLLVM(self: RelocModel) c.LLVMRelocMode {
+            return switch (self) {
+                .static => c.LLVMRelocStatic,
+                .pic => c.LLVMRelocPIC,
+            };
+        }
+    };
+
+    /// True when LLVM compiles the target with `code_model`. LLVM stops the
+    /// process on a model that the target does not have: AArch64 has no kernel
+    /// model and has the tiny model on ELF alone, and x86-64 has no tiny model.
+    /// On AArch64 ELF, LLVM gives the code of the small model for the large
+    /// model with PIC.
+    pub fn takesCodeModel(self: TargetConfig) bool {
+        if (self.isAarch64()) {
+            const elf = !self.isMacOS() and !self.isIOS() and !self.isWindows() and !self.isUefi();
+            return switch (self.code_model) {
+                .kernel => false,
+                .tiny => elf,
+                .large => !elf or self.reloc_model == .static,
+                else => true,
+            };
+        }
+        if (self.isX86_64()) return self.code_model != .tiny;
+        return true;
+    }
+
+    /// The flags that give `@import c` sources the codegen of the sx code:
+    /// the relocation model, the code model, `--no-builtins`, no red zone on
+    /// an x86-64 `.none` kernel, and no stack probe on a UEFI target, whose
+    /// image has no `__chkstk` to call.
+    pub fn cCodegenFlags(self: TargetConfig, out: *std.ArrayList([:0]const u8), allocator: std.mem.Allocator) !void {
+        if (self.reloc_model == .static) try out.append(allocator, "-fno-pic");
+        if (self.code_model != .default) try out.append(allocator, switch (self.code_model) {
+            .default => unreachable,
+            .tiny => "-mcmodel=tiny",
+            .small => "-mcmodel=small",
+            .kernel => "-mcmodel=kernel",
+            .large => "-mcmodel=large",
+        });
+        if (self.no_builtins) try out.append(allocator, "-fno-builtin");
+        if (self.hasNoRedZone()) try out.append(allocator, "-mno-red-zone");
+        if (self.isUefi()) try out.append(allocator, "-mno-stack-arg-probe");
+    }
+
+    /// An x86-64 `.none` kernel keeps no data below the stack pointer: an
+    /// interrupt writes its frame there.
+    pub fn hasNoRedZone(self: TargetConfig) bool {
+        return self.isX86_64() and self.isNone();
+    }
 
     pub const OptLevel = enum {
         none,
@@ -215,6 +369,43 @@ pub const TargetConfig = struct {
         return self.tripleContains("emscripten");
     }
 
+    /// True for a bare-metal target that is not sox: a triple that names no
+    /// hosted OS and has a `none` component (`aarch64-unknown-none-elf`,
+    /// `arm-none-eabi`). `aarch64-macos-none` is macOS, and `x86_64-none-uefi`
+    /// is UEFI.
+    pub fn isNone(self: TargetConfig) bool {
+        if (self.sox or self.isUefi()) return false;
+        if (self.isWasm() or self.isWindows() or self.isAndroid() or self.isLinux() or self.isIOS() or self.isMacOS()) return false;
+        var parts = std.mem.splitScalar(u8, self.effectiveTriple(), '-');
+        _ = parts.next();
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "none")) return true;
+        }
+        return false;
+    }
+
+    /// True for an EL0 program on sox.
+    pub fn isSox(self: TargetConfig) bool {
+        return self.sox;
+    }
+
+    /// True for a UEFI application (`x86_64-unknown-uefi`): a PE32+ image
+    /// that the firmware loads, with the Microsoft x64 convention.
+    pub fn isUefi(self: TargetConfig) bool {
+        return self.tripleContains("-uefi");
+    }
+
+    /// True for a target with no C library: `.none`, `.sox` and `.uefi`.
+    pub fn isFreestanding(self: TargetConfig) bool {
+        return self.isNone() or self.isSox() or self.isUefi();
+    }
+
+    /// True when the C convention of the target is the Microsoft x64
+    /// convention: an x86-64 Windows or UEFI target.
+    pub fn isWin64(self: TargetConfig) bool {
+        return self.isX86_64() and (self.isWindows() or self.isUefi());
+    }
+
     /// How many pointer-sized words the target's C `va_list` occupies.
     ///
     /// x86-64 SysV holds a three-word register-save record; AArch64 AAPCS holds
@@ -223,35 +414,30 @@ pub const TargetConfig = struct {
     /// the COMPOSITE shape: the C parameter points at the record. A count of
     /// one is the POINTER-LIKE shape: the C parameter IS the word.
     pub fn vaListWords(self: TargetConfig) u8 {
-        if (self.isWindows()) return 1;
+        if (self.isWindows() or self.isUefi()) return 1;
         if (self.isX86_64()) return 3;
         if (self.isAarch64() and !self.isMacOS() and !self.isIOS()) return 4;
         return 1;
     }
 
+    fn effectiveTriple(self: TargetConfig) []const u8 {
+        if (self.triple) |t| return std.mem.span(t);
+        return defaultTargetTriple();
+    }
+
     fn tripleHasPrefix(self: TargetConfig, prefix1: []const u8, prefix2: []const u8) bool {
-        if (self.triple) |t| {
-            const span = std.mem.span(t);
-            return std.mem.startsWith(u8, span, prefix1) or std.mem.startsWith(u8, span, prefix2);
-        }
-        const dt = c.LLVMGetDefaultTargetTriple();
-        defer c.LLVMDisposeMessage(dt);
-        const span = std.mem.span(dt);
+        const span = self.effectiveTriple();
         return std.mem.startsWith(u8, span, prefix1) or std.mem.startsWith(u8, span, prefix2);
     }
 
     fn tripleContains(self: TargetConfig, needle: []const u8) bool {
-        if (self.triple) |t| {
-            return std.mem.indexOf(u8, std.mem.span(t), needle) != null;
-        }
-        const dt = c.LLVMGetDefaultTargetTriple();
-        defer c.LLVMDisposeMessage(dt);
-        return std.mem.indexOf(u8, std.mem.span(dt), needle) != null;
+        return std.mem.indexOf(u8, self.effectiveTriple(), needle) != null;
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
-    /// CPU. A host that gives no features (Apple Silicon) leaves `features`
-    /// null. `native` with a target of another architecture is
+    /// CPU, followed by the `--features` list, which wins. A host that gives no
+    /// features (Apple Silicon) leaves the `--features` list alone. `native`
+    /// with a target of another architecture is
     /// `error.NativeCpuForeignArch`, an empty name is `error.EmptyCpu`, and a
     /// name that the LLVM target of the triple does not know is
     /// `error.UnknownCpu`.
@@ -270,7 +456,12 @@ pub const TargetConfig = struct {
             defer c.LLVMDisposeMessage(features);
             self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
             const host_features = std.mem.span(features);
-            self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
+            if (host_features.len > 0) {
+                self.features = if (self.features) |given|
+                    (try std.fmt.allocPrintSentinel(allocator, "{s},{s}", .{ host_features, std.mem.span(given) }, 0)).ptr
+                else
+                    (try allocator.dupeZ(u8, host_features)).ptr;
+            }
         }
         if (std.mem.span(self.cpu.?).len == 0) return error.EmptyCpu;
         if (c.sx_llvm_cpu_is_valid(self.triple, self.cpu.?) == 0) return error.UnknownCpu;
@@ -484,6 +675,12 @@ fn emitZigLinkArgv(
 pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBufferRef, priority_dylibs: []const [:0]const u8) !u8 {
     const program = try loadJIT(obj_buf, c_objects, priority_dylibs);
 
+    // Reset host TLS runtime slots before executing JIT code; compilation shares this thread.
+    _ = sx_trace_swap(null);
+    sx_trace_clear();
+    sx_fiber_set_worker(null);
+    sx_jni_env_tl_set(null);
+
     _ = atexit(finalizeJIT);
     unfinalized_jit = .{ .jit = program.jit, .c_lifecycle = program.c_lifecycle };
     const err = c.sx_jit_run_initializers(program.jit, program.c_lifecycle);
@@ -524,6 +721,7 @@ fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBuffer
         return error.CompileError;
     }
     errdefer _ = c.LLVMOrcDisposeLLJIT(jit);
+    c.sx_jit_prepare_compact_unwind_by_address(jit);
 
     const jd = c.LLVMOrcLLJITGetMainJITDylib(jit);
     const prefix = c.LLVMOrcLLJITGetGlobalPrefix(jit);
@@ -614,6 +812,10 @@ fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBuffer
 }
 
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+extern fn sx_trace_swap(ring: ?*anyopaque) ?*anyopaque;
+extern fn sx_trace_clear() void;
+extern fn sx_fiber_set_worker(w: ?*anyopaque) void;
+extern fn sx_jni_env_tl_set(env: ?*anyopaque) void;
 
 /// The JIT whose finalizers are still owed. A program that calls exit()
 /// never returns from main(), so `finalizeJIT` also runs as an atexit handler.
@@ -811,21 +1013,58 @@ pub const LibcHeaders = struct {
     /// The link target these headers belong to; the C compile targets it too.
     triple: []const u8,
     dirs: []const []const u8,
+    /// The libc++ and libc++abi header dirs of the same zig, for a C++ source.
+    cxx_dirs: []const []const u8,
+    /// The libc++ configuration macros (`NAME` or `NAME=VALUE`) of `zig c++`.
+    cxx_defines: []const []const u8,
 };
+
+/// The macros that `zig c++` defines for its libc++ headers: zig ships them no
+/// `__config_site`. The hardening mode is `NONE` because any other mode calls
+/// `std::__libcpp_verbose_abort` of the libc++ runtime, which the link does not
+/// add.
+pub fn libcxxDefines(layout: LibcHeaderLayout) []const []const u8 {
+    const common = [_][]const u8{
+        "_LIBCPP_ABI_VERSION=1",
+        "_LIBCPP_ABI_NAMESPACE=__1",
+        "_LIBCPP_HAS_THREADS=1",
+        "_LIBCPP_HAS_MONOTONIC_CLOCK",
+        "_LIBCPP_HAS_TERMINAL",
+        "_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS",
+        "_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
+        "_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0",
+        "_LIBCPP_HAS_FILESYSTEM=1",
+        "_LIBCPP_HAS_RANDOM_DEVICE",
+        "_LIBCPP_HAS_LOCALIZATION",
+        "_LIBCPP_HAS_UNICODE",
+        "_LIBCPP_HAS_WIDE_CHARACTERS",
+        "_LIBCPP_HAS_NO_STD_MODULES",
+        "_LIBCPP_PSTL_BACKEND_SERIAL",
+        "_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+    };
+    const linux_gnu = common ++ [_][]const u8{ "_LIBCPP_HAS_MUSL_LIBC=0", "_LIBCPP_HAS_TIME_ZONE_DATABASE" };
+    const linux_musl = common ++ [_][]const u8{ "_LIBCPP_HAS_MUSL_LIBC=1", "_LIBCPP_HAS_TIME_ZONE_DATABASE" };
+    const darwin = common ++ [_][]const u8{"_LIBCPP_HAS_MUSL_LIBC=0"};
+    return switch (layout) {
+        .linux => |plan| if (std.mem.eql(u8, plan.abi_suffix, "musl")) &linux_musl else &linux_gnu,
+        .darwin => &darwin,
+    };
+}
 
 /// The libc headers a `@import c` unit compiles against, plus the target they
 /// belong to. sx's embedded clang carries no target libc headers, so a
 /// `@import c` unit (sqlite, mbedTLS, …) needs these to find `string.h` /
 /// `stdio.h` at all; the dirs mirror the set `zig cc` searches (Linux:
 /// arch-abi, generic-libc, arch-any, any-linux-any; darwin: any-darwin-any)
-/// and come from the bundled/discovered zig's `lib/zig/libc/include`.
+/// and come from the bundled/discovered zig's `lib/zig/libc/include`. A C++
+/// source also takes the libc++ headers of that zig, as `zig c++` does.
 ///
 /// Returns null when the link does not go through the zig backend, or when it
 /// does but `libcHeaderTarget` names no zig header set — a system-cc link
 /// keeps the embedded clang's own header search (headers and linker then agree
 /// on the host libc).
 /// Errors loudly when zig or the expected header dirs can't be located.
-/// Caller owns the returned slice and each element.
+/// Caller owns `triple`, `dirs`, `cxx_dirs` and each of their elements.
 pub fn libcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfig) !?LibcHeaders {
     // The bundled-zig headers are correct only when the link goes
     // through the zig backend, so mirror selectZigLinker's decision exactly —
@@ -860,17 +1099,29 @@ pub fn libcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfi
         },
         .darwin => try dirs.append(allocator, try requireDir(allocator, io, lib_dir, "any-darwin-any", zig_path)),
     }
-    return .{ .triple = header_target.triple, .dirs = try dirs.toOwnedSlice(allocator) };
+    const cxx_dirs = try allocator.alloc([]const u8, 2);
+    cxx_dirs[0] = try requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libcxx", "include" }), zig_path);
+    cxx_dirs[1] = try requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libcxxabi", "include" }), zig_path);
+    return .{
+        .triple = header_target.triple,
+        .dirs = try dirs.toOwnedSlice(allocator),
+        .cxx_dirs = cxx_dirs,
+        .cxx_defines = libcxxDefines(header_target.layout),
+    };
 }
 
 /// `<lib_dir>/libc/include/<sub>`, asserting it exists. Caller owns the slice.
 fn requireDir(allocator: std.mem.Allocator, io: std.Io, lib_dir: []const u8, sub: []const u8, zig_path: []const u8) ![]const u8 {
-    const d = try std.fs.path.join(allocator, &.{ lib_dir, "libc", "include", sub });
-    std.Io.Dir.access(.cwd(), io, d, .{}) catch {
-        std.debug.print("error: expected libc headers at '{s}' (from zig at '{s}') but the directory is missing\n", .{ d, zig_path });
+    return requireZigDir(io, try std.fs.path.join(allocator, &.{ lib_dir, "libc", "include", sub }), zig_path);
+}
+
+/// `dir`, a header dir of the zig at `zig_path`, asserting it exists.
+fn requireZigDir(io: std.Io, dir: []const u8, zig_path: []const u8) ![]const u8 {
+    std.Io.Dir.access(.cwd(), io, dir, .{}) catch {
+        std.debug.print("error: expected headers at '{s}' (from zig at '{s}') but the directory is missing\n", .{ dir, zig_path });
         return error.LinkError;
     };
-    return d;
+    return dir;
 }
 
 /// Resolve `<arch>-linux-<suffix>`, preferring the full arch spelling
@@ -888,12 +1139,149 @@ fn resolveArchDir(allocator: std.mem.Allocator, io: std.Io, lib_dir: []const u8,
     return error.LinkError;
 }
 
+/// The linker of a `.none` or `.sox` link: the `--linker` command, else the
+/// `ld.lld` of a discovered `zig`, else `ld.lld` on the PATH.
+fn bareMetalLinker(allocator: std.mem.Allocator, tc: TargetConfig) ![]const []const u8 {
+    if (tc.linker) |cmd| return allocator.dupe([]const u8, &.{cmd});
+    if (zig_backend.discoverZig(allocator)) |found| return allocator.dupe([]const u8, &.{ found.path, "ld.lld" });
+    return &.{"ld.lld"};
+}
+
+/// The `ld.lld` argv of a `.none` or `.sox` link: a static ELF with no C
+/// library, its segments aligned to 4 KiB pages, the `--linker-script` and
+/// the `--entry` symbol when given, then the objects, the libraries and the
+/// `--lflags`.
+pub fn bareMetalLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    linker: []const []const u8,
+    output_obj: []const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    libraries: []const []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.appendSlice(allocator, linker);
+    try argv.appendSlice(allocator, &.{ "-static", "--nostdlib", "-z", "max-page-size=4096" });
+    if (tc.linker_script) |script| try argv.appendSlice(allocator, &.{ "-T", script });
+    if (tc.entry) |symbol| try argv.appendSlice(allocator, &.{ "-e", symbol });
+    try argv.append(allocator, output_obj);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    try argv.appendSlice(allocator, &.{ "-o", output_bin });
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
+    }
+    for (libraries) |lib| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-l{s}", .{lib}));
+    }
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
+/// The linker of a `.uefi` link: the `--linker` command, else the `lld-link`
+/// of a discovered `zig`, else `lld-link` on the PATH.
+fn uefiLinker(allocator: std.mem.Allocator, tc: TargetConfig) ![]const []const u8 {
+    if (tc.linker) |cmd| return allocator.dupe([]const u8, &.{cmd});
+    if (zig_backend.discoverZig(allocator)) |found| return allocator.dupe([]const u8, &.{ found.path, "lld-link" });
+    return &.{"lld-link"};
+}
+
+/// The `lld-link` argv of a `.uefi` link: a PE32+ EFI application with no C
+/// library, the `--entry` symbol when given, then the objects, the libraries
+/// and the `--lflags`.
+pub fn uefiLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    linker: []const []const u8,
+    output_obj: []const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    libraries: []const []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.appendSlice(allocator, linker);
+    try argv.appendSlice(allocator, &.{ "/subsystem:efi_application", "/nodefaultlib" });
+    if (tc.entry) |symbol| try argv.append(allocator, try std.fmt.allocPrint(allocator, "/entry:{s}", .{symbol}));
+    try argv.append(allocator, try std.fmt.allocPrint(allocator, "/out:{s}", .{output_bin}));
+    try argv.append(allocator, output_obj);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "/libpath:{s}", .{lp}));
+    }
+    for (libraries) |lib| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "{s}.lib", .{lib}));
+    }
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
+/// The NDK `clang` argv of an Android link: a shared library whose segments
+/// align to 16 KiB pages, which a 16 KiB-page device (Android 15 on) maps
+/// and a 4 KiB-page one maps too. The NativeActivity glue object, when
+/// given, keeps its `ANativeActivity_onCreate`. Then the objects, the
+/// libraries every Android runtime has, and the `--lflags`.
+pub fn androidLinkArgv(
+    argv: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    clang: []const u8,
+    output_obj: []const u8,
+    glue_obj: ?[]const u8,
+    extra_objects: []const []const u8,
+    output_bin: []const u8,
+    tc: TargetConfig,
+) !void {
+    try argv.append(allocator, clang);
+    if (tc.triple) |t| try argv.appendSlice(allocator, &.{ "-target", std.mem.span(t) });
+    try argv.appendSlice(allocator, &.{ "-shared", "-fPIC", "-Wl,-z,max-page-size=16384" });
+    if (glue_obj != null) try argv.appendSlice(allocator, &.{ "-u", "ANativeActivity_onCreate" });
+    try argv.append(allocator, output_obj);
+    if (glue_obj) |go| try argv.append(allocator, go);
+    for (extra_objects) |eo| try argv.append(allocator, eo);
+    try argv.appendSlice(allocator, &.{ "-o", output_bin });
+    for (tc.lib_paths) |lp| {
+        try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
+    }
+    // `@library` directives mostly name Apple libraries, so an Android link
+    // takes only these, and the libraries `opts.addLinkFlag("-l...")` adds.
+    try argv.appendSlice(allocator, &.{ "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lm", "-ldl" });
+    for (tc.extra_link_flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| try argv.append(allocator, part);
+    }
+}
+
 pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, extra_objects: []const []const u8, output_bin: []const u8, libraries: []const []const u8, frameworks: []const []const u8, target_config: TargetConfig, has_jni_main: bool, tmp_dir: []const u8) !void {
     var argv = std.ArrayList([]const u8).empty;
 
-    if (try selectZigLinker(allocator, target_config)) |zig_path| {
+    const bare_metal = target_config.isNone() or target_config.isSox();
+    const uefi = target_config.isUefi();
+    const zig_linker = if (bare_metal or uefi) null else try selectZigLinker(allocator, target_config);
+    // `link.exe` and `lld-link` take `/entry:`.
+    const msvc_link = uefi or (!bare_metal and zig_linker == null and target_config.isWindows());
+    if (target_config.linker_script != null and !bare_metal) {
+        std.debug.print("error: --linker-script applies to a .none or .sox target alone\n", .{});
+        return error.LinkError;
+    }
+    if (target_config.entry != null and !bare_metal and !msvc_link) {
+        std.debug.print("error: --entry applies to a .none, .sox or .uefi target, and to a Windows link through link.exe or lld-link\n", .{});
+        return error.LinkError;
+    }
+
+    if (bare_metal) {
+        try bareMetalLinkArgv(&argv, allocator, try bareMetalLinker(allocator, target_config), output_obj, extra_objects, output_bin, libraries, target_config);
+    } else if (uefi) {
+        try uefiLinkArgv(&argv, allocator, try uefiLinker(allocator, target_config), output_obj, extra_objects, output_bin, libraries, target_config);
+    } else if (zig_linker) |zig_path| {
         // Bundled-zig backend: macOS/Linux/Windows linked uniformly via
         // `zig cc`, which supplies lld + CRT + libc with no host toolchain.
+        // `zig cc` keeps each input file open until the link ends, so a link
+        // of more objects than the soft open-file limit (256 on macOS by
+        // default) fails unless the child inherits a raised limit.
+        std.process.raiseFileDescriptorLimit();
         try emitZigLinkArgv(&argv, allocator, zig_path, output_obj, extra_objects, output_bin, libraries, frameworks, target_config);
     } else if (target_config.isIOS()) {
         // iOS: clang driver with -isysroot pointing at the iOS SDK.
@@ -989,34 +1377,7 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
             break :blk glue_obj;
         };
 
-        try argv.append(allocator, clang);
-        if (target_config.triple) |t| {
-            try argv.append(allocator, "-target");
-            try argv.append(allocator, std.mem.span(t));
-        }
-        try argv.append(allocator, "-shared");
-        try argv.append(allocator, "-fPIC");
-        if (!has_jni_main) {
-            try argv.appendSlice(allocator, &.{ "-u", "ANativeActivity_onCreate" });
-        }
-        try argv.append(allocator, output_obj);
-        if (glue_obj_opt) |go| try argv.append(allocator, go);
-        for (extra_objects) |eo| try argv.append(allocator, eo);
-        try argv.append(allocator, "-o");
-        try argv.append(allocator, output_bin);
-        for (target_config.lib_paths) |lp| {
-            try argv.append(allocator, try std.fmt.allocPrint(allocator, "-L{s}", .{lp}));
-        }
-        // Default libs available on every Android runtime; linker drops
-        // unreferenced ones automatically. `@library` directives are
-        // intentionally NOT auto-emitted here (most assume Apple targets);
-        // users opt in per-target via `opts.addLinkFlag("-l...")` in
-        // their build.sx.
-        try argv.appendSlice(allocator, &.{ "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lm", "-ldl" });
-        for (target_config.extra_link_flags) |flag| {
-            var it = std.mem.tokenizeScalar(u8, flag, ' ');
-            while (it.next()) |part| try argv.append(allocator, part);
-        }
+        try androidLinkArgv(&argv, allocator, clang, output_obj, glue_obj_opt, extra_objects, output_bin, target_config);
     } else if (target_config.isEmscripten()) {
         // Emscripten: use emcc as the linker/driver
         const linker = target_config.linker orelse "emcc";
@@ -1064,6 +1425,9 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         try argv.appendSlice(allocator, &.{ linker, output_obj });
         for (extra_objects) |eo| try argv.append(allocator, eo);
         try argv.append(allocator, try std.fmt.allocPrint(allocator, "/OUT:{s}", .{output_bin}));
+        if (target_config.entry) |symbol| {
+            try argv.append(allocator, try std.fmt.allocPrint(allocator, "/entry:{s}", .{symbol}));
+        }
 
         for (target_config.lib_paths) |lp| {
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{lp}));
@@ -1216,15 +1580,44 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 /// missing platform load command and clang reads macOS 10.4, which has no
 /// thread-local storage.
 pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]const u8 {
-    const host = c.LLVMGetDefaultTargetTriple();
-    defer c.LLVMDisposeMessage(host);
-    const span = std.mem.span(host);
+    const span = defaultTargetTriple();
     var it = std.mem.splitScalar(u8, span, '-');
     _ = it.next();
     _ = it.next();
     const os_part = it.next() orelse "";
     const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin20.0.0";
     return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
+}
+
+/// Reads the codegen flag at `args[i.*]` into `tc` and moves `i.*` past its
+/// value: `--features <list>`, `--code-model <model>`, `--reloc-model <model>`
+/// or `--no-builtins`. False when `args[i.*]` is none of them.
+pub fn parseCodegenFlag(tc: *TargetConfig, allocator: std.mem.Allocator, args: []const []const u8, i: *usize) !bool {
+    const arg = args[i.*];
+    if (std.mem.eql(u8, arg, "--no-builtins")) {
+        tc.no_builtins = true;
+        return true;
+    }
+    const takes_value = std.mem.eql(u8, arg, "--features") or std.mem.eql(u8, arg, "--code-model") or std.mem.eql(u8, arg, "--reloc-model");
+    if (!takes_value) return false;
+    i.* += 1;
+    if (i.* >= args.len) return error.MissingFlagValue;
+    const value = args[i.*];
+    if (std.mem.eql(u8, arg, "--features")) {
+        tc.features = (try allocator.dupeZ(u8, value)).ptr;
+    } else if (std.mem.eql(u8, arg, "--code-model")) {
+        tc.code_model = std.meta.stringToEnum(TargetConfig.CodeModel, value) orelse return error.UnknownCodeModel;
+    } else {
+        tc.reloc_model = std.meta.stringToEnum(TargetConfig.RelocModel, value) orelse return error.UnknownRelocModel;
+    }
+    return true;
+}
+
+/// Sets the target of `tc` from a `--target` value: a shorthand alias or a
+/// triple.
+pub fn setTarget(tc: *TargetConfig, allocator: std.mem.Allocator, raw: []const u8) !void {
+    tc.triple = (try expandTargetTriple(allocator, raw)).ptr;
+    tc.sox = std.mem.eql(u8, raw, "aarch64-sox") or std.mem.eql(u8, raw, "x86_64-sox");
 }
 
 /// Expand a `--target` shorthand alias into a null-terminated target triple,
@@ -1261,6 +1654,12 @@ pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]co
         "aarch64-linux-android21"
     else if (eql(u8, raw, "android-x86_64"))
         "x86_64-linux-android21"
+    else if (eql(u8, raw, "aarch64-none") or eql(u8, raw, "aarch64-sox"))
+        "aarch64-unknown-none-elf"
+    else if (eql(u8, raw, "x86_64-none") or eql(u8, raw, "x86_64-sox"))
+        "x86_64-unknown-none-elf"
+    else if (eql(u8, raw, "x86_64-uefi"))
+        "x86_64-unknown-uefi"
     else
         raw;
     return allocator.dupeZ(u8, expanded);

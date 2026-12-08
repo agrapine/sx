@@ -67,13 +67,20 @@ test "a `.` between digits lexes as one float literal" {
 }
 
 test "decimal exponents bind their sign and preserve member and range boundaries" {
-    var tl = try lexT("1e10 1.5E-3 1_0.e2 1e+2__0_ 1e2..3 1e2.(f32) 0x1e10");
+    var tl = try lexT("1e10 1.5E-3 1_0.e2 1e+2__0_ 1e2..3 1e2.x 0x1e10");
     defer deinitT(&tl);
     try std.testing.expectEqualSlices(Tag, &.{
         .float_literal, .float_literal, .int_literal, .dot,         .identifier,
         .float_literal, .float_literal, .dot_dot,     .int_literal, .float_literal,
-        .dot,           .l_paren,       .kw_f32,      .r_paren,     .int_literal,
-        .eof,
+        .dot,           .identifier,    .int_literal, .eof,
+    }, tl.tags);
+}
+
+test "as? lexes as the keyword and a question mark" {
+    var tl = try lexT("x as? T s.as??0");
+    defer deinitT(&tl);
+    try std.testing.expectEqualSlices(Tag, &.{
+        .identifier, .kw_as, .question, .identifier, .identifier, .dot, .kw_as, .question_question, .int_literal, .eof,
     }, tl.tags);
 }
 
@@ -95,10 +102,12 @@ test "lex the reserved keyword spellings" {
     }, tl.tags);
 }
 
-test "abi/extern/export lex as keywords" {
-    var tl = try lexT("abi extern export");
+test "@abi, @extern and @export lex as directives; abi, extern and export are identifiers" {
+    var tl = try lexT("@abi @extern @export abi extern export");
     defer deinitT(&tl);
-    try std.testing.expectEqualSlices(Tag, &.{ .kw_abi, .kw_extern, .kw_export, .eof }, tl.tags);
+    try std.testing.expectEqualSlices(Tag, &.{
+        .at_abi, .at_extern, .at_export, .identifier, .identifier, .identifier, .eof,
+    }, tl.tags);
 }
 
 test "i32/u8/bool/string stay identifiers" {
@@ -128,6 +137,13 @@ test "@run lexes as the compile-time prefix; @running is an @-name" {
     var tl2 = try lexT("@running");
     defer deinitT(&tl2);
     try std.testing.expectEqual(Tag.at_identifier, tl2.tags[0]);
+}
+
+test "`@comptime.fs.open` is an @-name and two field reads" {
+    var tl = try lexT("@comptime.fs.open(p)");
+    defer deinitT(&tl);
+    try std.testing.expectEqualSlices(Tag, &.{ .at_identifier, .dot, .identifier, .dot, .identifier, .l_paren, .identifier, .r_paren, .eof }, tl.tags);
+    try std.testing.expectEqual(@as(u32, 9), tl.ends[0]);
 }
 
 test "#run is not a directive" {

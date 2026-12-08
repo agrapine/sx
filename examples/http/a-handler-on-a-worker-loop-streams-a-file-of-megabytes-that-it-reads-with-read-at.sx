@@ -1,0 +1,102 @@
+// A handler on a worker loop streams a file of 3 MiB: it reads each piece
+// with `File.readAt` (a ring read that parks the fiber on io_uring) and sends
+// it with `Response.write`. The client starts to read after 200 ms, so the
+// socket holds the writes back and the handler parks on them. The client gets
+// each byte of the file.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+SIZE :: 3145728;
+path := "";
+
+route :: (req: *http.Request, resp: *http.Response) {
+    f, oe := fs.cwd().openFile(path, .{});
+    if oe {
+        resp.status = 500;
+        return;
+    }
+    defer f.close();
+    resp.setContentType("application/octet-stream");
+    resp.flush() catch { return; };
+    piece := mem.alloc(context.allocator, u8, 65536);
+    off : i64 = 0;
+    while true {
+        n := f.readAt(piece, off) catch { return; };
+        if n == 0 { break; }
+        resp.write(piece[0 .. n]) catch { return; };
+        off += n;
+    }
+}
+
+send :: (fd: i64, text: string) -> ! {
+    _ = try context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] }));
+}
+
+// Decodes the body of the chunked response in `s` into `out`, and gives its
+// length. Null where the framing is bad or the last chunk is missing.
+dechunk :: (s: string, out: []u8) -> ?i64 {
+    at : i64 = 0;
+    while at + 3 < s.len and s[at .. at + 4] != "\r\n\r\n" { at += 1; }
+    at += 4;
+    got : i64 = 0;
+    while at < s.len {
+        size : i64 = 0;
+        while at < s.len and s[at] != '\r' {
+            d := s[at];
+            v : i64 = if d >= 'a' then (d - 'a' + 10) as i64 else (d - '0') as i64;
+            size = size * 16 + v;
+            at += 1;
+        }
+        at += 2;
+        if size == 0 { return got; }
+        if got + size > out.len or at + size + 2 > s.len { return null; }
+        @memcpy(*out[got], *s.ptr[at], size);
+        got += size;
+        at += size + 2;
+    }
+    null
+}
+
+main :: () -> i64 {
+    data := mem.alloc(context.allocator, u8, SIZE);
+    for i in 0..SIZE { data[i] = ((i * 7) % 251) as u8; }
+    path = concat("/tmp/sx-stream-file-", concat(intToString(c.getpid() as i64), ".bin"));
+    fs.writeFile(path, data) catch { print("no file\n"); return 1; };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        conn := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        send(conn.handle, "GET /file HTTP/1.1\r\nHost: t\r\n\r\n") catch { return 1; };
+        io.sleep(io.ms(200)) catch {};
+        cap := SIZE + 65536;
+        buf := mem.alloc(context.allocator, u8, cap);
+        got : i64 = 0;
+        tail := "\r\n0\r\n\r\n";
+        while got < cap {
+            parts : [1][]u8 = .[buf[got .. cap]];
+            n := io.operateTimeout(.netRead(.{ handle = conn.handle, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { break; };
+            if n <= 0 { break; }
+            got += n;
+            if got >= tail.len and buf[got - tail.len .. got] == tail { break; }
+        }
+        out := mem.alloc(context.allocator, u8, SIZE);
+        body := dechunk(buf[0 .. got], out);
+        same := false;
+        if n := body { same = n == SIZE and out[0 .. SIZE] == data[0 .. SIZE]; }
+        print("the client gets each byte of the file: {}\n", same);
+        socks : [1]i64 = .[conn.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    fs.deleteFile(path) catch {};
+    0
+}

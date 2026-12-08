@@ -93,35 +93,29 @@ pub const BuildConfig = struct {
         };
     }
 
+    /// Set a `string` field, or a `?string` field to a present `value`.
     pub fn setString(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: []const u8) !void {
         const f = (try self.fields(alloc, table)) orelse return;
         const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
         f[i] = .{ .string = try alloc.dupe(u8, value) };
     }
 
-    /// Fill a `string` field the `@run` configuration left unset.
-    pub fn setStringIfUnset(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?[]const u8) !void {
-        const v = value orelse return;
-        if (self.getString(table, name).len == 0) try self.setString(alloc, table, name, v);
+    /// A `?string` field; null when unset, null, or the type is unresolved.
+    pub fn getOptionalString(self: *const BuildConfig, table: *const TypeTable, name: []const u8) ?[]const u8 {
+        const f = self.options orelse return null;
+        const i = self.fieldIndex(table, name) orelse return null;
+        return switch (f[i]) {
+            .string => |s| s,
+            else => null,
+        };
     }
 
-    /// Fill a `?string` field the `@run` configuration left null.
-    pub fn setOptionalStringIfNull(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?[]const u8) !void {
-        const v = value orelse return;
+    /// Set a `?bool` field to a present `value`.
+    pub fn setOptionalBool(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: bool) !void {
         const f = (try self.fields(alloc, table)) orelse return;
         const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
-        if (f[i] == .string) return;
-        f[i] = .{ .string = try alloc.dupe(u8, v) };
-    }
-
-    /// Fill a `?bool` field the `@run` configuration left null.
-    pub fn setOptionalBoolIfNull(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?bool) !void {
-        const v = value orelse return;
-        const f = (try self.fields(alloc, table)) orelse return;
-        const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
-        if (f[i] == .aggregate) return;
         const present = try alloc.alloc(Value, 2);
-        present[0] = .{ .boolean = v };
+        present[0] = .{ .boolean = value };
         present[1] = .{ .boolean = true };
         f[i] = .{ .aggregate = present };
     }

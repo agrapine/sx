@@ -336,7 +336,7 @@ fn visit(alloc: std.mem.Allocator, seen: []bool, via: ?[]?FuncId, queue: *std.Ar
 }
 
 /// Whether `cond`, which the `cond_br` that ends `blk` tests, is an
-/// `@isComptime()` that `blk` computes: the condition of `if @isComptime()`.
+/// `@comptime.active` that `blk` computes: the condition of `if @comptime.active`.
 pub fn testsComptime(blk: *const inst.Block, cond: inst.Ref) bool {
     const i = cond.index();
     if (i < blk.first_ref or i >= blk.first_ref + blk.insts.items.len) return false;
@@ -344,7 +344,7 @@ pub fn testsComptime(blk: *const inst.Block, cond: inst.Ref) bool {
 }
 
 /// The blocks of `f` the entry reaches in compiled code, indexed by block. The
-/// `cond_br` of `if @isComptime()` takes only its else edge there, so that arm
+/// `cond_br` of `if @comptime.active` takes only its else edge there, so that arm
 /// is not in the binary, and nothing it calls is reached through it. Caller
 /// owns the slice.
 pub fn compiledBlocks(alloc: std.mem.Allocator, f: *const Function) ![]bool {

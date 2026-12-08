@@ -171,10 +171,11 @@ pub const TypeResolver = struct {
                 const cc: types.TypeInfo.CallConv = switch (ft.abi) {
                     .default => .default,
                     .c => .c,
+                    .win64 => .win64,
                     // `.compiler` (compiler-domain fn) and `.naked` (naked asm) are
                     // decl-level ABIs with no function-pointer-type calling
-                    // convention of their own; the IR function-type CC models only
-                    // sx-default vs C. A function-TYPE param marks
+                    // convention of their own; the IR function-type CC models the
+                    // sx convention and the C conventions. A function-TYPE param marks
                     // the bound function compiler-domain (handled at the call/bind
                     // site, not here) — its CC is still sx-default.
                     .naked => .default,

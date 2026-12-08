@@ -3,17 +3,19 @@
 // bench.pb.sx. Unary answers the message it receives. Stream answers each
 // message it receives with that message. It runs one grpc.Server on each of
 // `--loops` threads, each under an `io.Evented` of that thread alone, all on
-// one port with SO_REUSEPORT.
+// one port with SO_REUSEPORT. `--io` names the loop of each thread: io_uring
+// (`uring`), epoll or kqueue. With no `--io`, `io.Evented` picks it.
 @import "modules/std.sx";
 @import "modules/std/grpc.sx";
-tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+tls :: @import "modules/std/http/tls.sx";
+evm :: @import "modules/std/evented.sx";
 bench :: @import "../../codec/sx/bench.pb.sx";
 
 inline if @run proto.refresh("../../proto/bench.proto", "../../codec/sx/bench.pb.sx") {
     @error("bench.pb.sx was behind: build again");
 }
 
-USAGE :: "usage: server-sx [--addr host:port] [--loops n] [--tls-cert pem --tls-key pem]";
+USAGE :: "usage: server-sx [--addr host:port] [--loops n] [--io uring|epoll|kqueue] [--tls-cert pem --tls-key pem]";
 
 Echo :: struct {}
 
@@ -21,7 +23,7 @@ impl bench.Bench for Echo {
     unary :: (self: *Echo, req: bench.Small) -> (bench.Small, !grpc.Error) => req;
 
     stream :: (self: *Echo, requests: grpc.Recv(bench.Small), responses: grpc.Send(bench.Small)) -> !grpc.Error {
-        scratch := mem.LocalArena.init(context.allocator, 4096);
+        scratch := mem.LocalArena.init(4096);
         defer scratch.deinit();
         while true {
             push .{ allocator = scratch } {
@@ -37,19 +39,19 @@ impl bench.Bench for Echo {
 Loop :: struct {
     options: grpc.ServerOptions;
     echo: *Echo;
+    backend: ?evm.evented.Backend;
     thread: thread.Thread = .{};
 }
 
-serveLoop :: (arg: *void) -> *void abi(.c) {
+serveLoop :: (arg: *void) -> *void @abi(.c) {
     l : *Loop = arg;
-    gpa := GPA.init();
-    ev : io.Evented = .{ threadLimit = 0, allocator = gpa };
+    ev : io.Evented = .{ threadLimit = 0, backend = l.backend };
     ev.setup() catch {
         print("server-sx: no io.Evented\n");
         c.exit(1);
         return null;
     };
-    push .{ allocator = gpa, io = *ev } {
+    push .{ io = *ev } {
         server := grpc.Server.init(l.options) catch |e| {
             print("server-sx: {}\n", e);
             c.exit(1);
@@ -66,6 +68,7 @@ serveLoop :: (arg: *void) -> *void abi(.c) {
 main :: () -> i32 {
     options := grpc.ServerOptions{ bindAddr = "127.0.0.1", reusePort = true, maxConnections = 1024 };
     count := 1;
+    backend : ?evm.evented.Backend = null;
     cert : ?string = null;
     key : ?string = null;
     args := cli.osArgs();
@@ -82,6 +85,11 @@ main :: () -> i32 {
             options.port = number(value[at + 1 ..]) ?? { print("{}\n", USAGE); return 2; };
         } else if flag == "--loops" {
             count = number(value) ?? { print("{}\n", USAGE); return 2; };
+        } else if flag == "--io" {
+            if value == "uring" { backend = .uring; }
+            else if value == "epoll" { backend = .epoll; }
+            else if value == "kqueue" { backend = .kqueue; }
+            else { print("{}\n", USAGE); return 2; }
         } else if flag == "--tls-cert" {
             cert = value;
         } else if flag == "--tls-key" {
@@ -93,18 +101,16 @@ main :: () -> i32 {
     }
     if i != args.len or count < 1 { print("{}\n", USAGE); return 2; }
 
-    ts : tlsp.TlsServer = .{};
     if certPath := cert {
         keyPath := key ?? { print("{}\n", USAGE); return 2; };
-        ts.setupFiles(certPath, keyPath, context.allocator) catch { print("server-sx: TLS setup failed\n"); return 1; };
-        ts.setAlpn(.["h2"]);
-        options.tls = *ts;
+        ts := tls.Server.fromFiles(certPath, keyPath, .{ alpn = .["h2"] }) catch { print("server-sx: TLS setup failed\n"); return 1; };
+        options.tls = ts;
     }
 
     echo := Echo{};
     loops := mem.alloc(context.allocator, Loop, count);
     for *l in loops {
-        l.* = Loop{ options = options, echo = *echo };
+        l.* = Loop{ options = options, echo = *echo, backend = backend };
         l.thread = thread.Thread.spawn(serveLoop, l) catch { print("server-sx: cannot start a thread\n"); return 1; };
     }
     for *l in loops { l.thread.join(); }

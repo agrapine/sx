@@ -20,21 +20,24 @@ const Writer = *std.Io.Writer;
 /// How tightly a node holds together against the tokens around it. A child
 /// printed where a tighter binding is required is parenthesized.
 const Level = struct {
-    /// Runs to the right as far as the grammar lets it (`catch`, `return`,
-    /// an inline `if`, a closure, `-> R`) or is a block form.
+    /// Runs to the right as far as the grammar lets it (`return`, an inline
+    /// `if`, a closure, `-> R`, a `catch` or `??` that ends in one of these)
+    /// or is a block form.
     const open: u8 = 0;
-    const null_coalesce: u8 = 1;
-    const logical_or: u8 = 2;
-    const logical_and: u8 = 3;
+    const logical_or: u8 = 1;
+    const logical_and: u8 = 2;
+    const comparison: u8 = 3;
     const bit_or: u8 = 4;
     const bit_xor: u8 = 5;
     const bit_and: u8 = 6;
-    const comparison: u8 = 7;
-    const shift: u8 = 8;
-    const additive: u8 = 9;
-    const multiplicative: u8 = 10;
-    const prefix: u8 = 11;
-    const postfix: u8 = 12;
+    const shift: u8 = 7;
+    const additive: u8 = 8;
+    const multiplicative: u8 = 9;
+    const null_coalesce: u8 = 10;
+    const catch_op: u8 = 11;
+    const cast: u8 = 12;
+    const prefix: u8 = 13;
+    const postfix: u8 = 14;
 };
 
 /// Print a node back to source text, with its `private` marker.
@@ -57,7 +60,9 @@ fn level(node: *const Node) u8 {
     return switch (node.data) {
         .binary_op => |b| binaryLevel(b.op),
         .chained_comparison => Level.comparison,
-        .null_coalesce => Level.null_coalesce,
+        .null_coalesce => |n| if (opensRight(n.rhs)) Level.open else Level.null_coalesce,
+        .catch_expr => |c| if (opensRight(c.body)) Level.open else Level.catch_op,
+        .cast_expr => Level.cast,
         .unary_op => Level.prefix,
         .try_expr,
         .optional_type_expr,
@@ -68,7 +73,6 @@ fn level(node: *const Node) u8 {
         .error_type_expr,
         .spread_expr,
         => Level.prefix,
-        .catch_expr,
         .raise_expr,
         .return_expr,
         .lambda,
@@ -93,6 +97,29 @@ fn level(node: *const Node) u8 {
         => Level.open,
         else => Level.postfix,
     };
+}
+
+/// The spelling ends in an operand that takes every operator after it (a
+/// jump's, an inline `if`'s last branch), in an `if` without `else` that takes
+/// an `else` after it, or in such an operand at the right of a `catch` or `??`.
+fn opensRight(node: *const Node) bool {
+    return switch (node.data) {
+        .return_expr, .raise_expr => true,
+        .if_expr => |ie| ie.is_inline or ie.else_branch == null or opensRight(ie.else_branch.?),
+        .catch_expr => |c| opensRight(c.body),
+        .null_coalesce => |n| opensRight(n.rhs),
+        else => false,
+    };
+}
+
+/// The right operand of a `catch` or `??`. A braced form ends at its `}`, and
+/// an operand that opens right makes the whole node open, so both print bare.
+/// Any other operand binds at `min`.
+fn emitRight(node: *const Node, min: u8, writer: Writer) anyerror!void {
+    switch (node.data) {
+        .block, .match_expr, .if_expr, .return_expr, .raise_expr => try emitBare(node, writer),
+        else => try emit(node, min, writer),
+    }
 }
 
 fn binaryLevel(op: ast.BinaryOp.Op) u8 {
@@ -204,7 +231,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         .null_coalesce => |n| {
             try emit(n.lhs, Level.null_coalesce + 1, writer);
             try writer.writeAll(" ?? ");
-            try emit(n.rhs, Level.null_coalesce, writer);
+            try emitRight(n.rhs, Level.null_coalesce, writer);
         },
         .unary_op => |u| {
             try writer.writeAll(switch (u.op) {
@@ -227,7 +254,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(t.operand, Level.prefix, writer);
         },
         .catch_expr => |c| {
-            try emit(c.operand, Level.prefix, writer);
+            try emit(c.operand, Level.catch_op + 1, writer);
             try writer.writeAll(" catch");
             if (c.binding) |bnd| {
                 try writer.writeAll(" |");
@@ -237,7 +264,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeByte(' ');
             // A `|` after `catch` opens the binding, so a closure fallback is
             // parenthesized.
-            try emit(c.body, if (c.body.data == .lambda) Level.postfix else Level.open, writer);
+            try emitRight(c.body, if (c.body.data == .lambda) Level.postfix else Level.catch_op, writer);
         },
         .raise_expr => |r| {
             try writer.writeAll("raise ");
@@ -323,11 +350,10 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll(if (fa.is_optional) "?." else ".");
             try writeName(fa.field, fa.field_is_raw, writer);
         },
-        .postfix_cast => |pc| {
-            try emitObject(pc.operand, !pc.is_optional_chain, writer);
-            try writer.writeAll(if (pc.is_optional_chain) "?.(" else ".(");
-            try emit(pc.type_expr, Level.open, writer);
-            try writer.writeByte(')');
+        .cast_expr => |c| {
+            try emit(c.operand, Level.cast, writer);
+            try writer.writeAll(if (c.is_checked) " as? " else " as ");
+            try emit(c.type_expr, Level.open, writer);
         },
         .deref_expr => |d| {
             try emitObject(d.operand, true, writer);
@@ -500,7 +526,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             }
             if (ie.is_inline) {
                 try writer.writeAll(" then ");
-                try emit(ie.then_branch, Level.null_coalesce, writer);
+                try emit(ie.then_branch, Level.logical_or, writer);
                 if (ie.else_branch) |eb| {
                     try writer.writeAll(" else ");
                     try emit(eb, Level.open, writer);
@@ -574,7 +600,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             for (f.iterables, 0..) |it, i| {
                 if (i > 0) try writer.writeAll(", ");
                 // An `in` heading the iterable would read as the capture list's.
-                try printHeader(it.expr, Level.shift, writer);
+                try printHeader(it.expr, Level.comparison + 1, writer);
                 if (it.is_range) {
                     try writeRange(it.start_exclusive, it.end_inclusive, writer);
                     if (it.range_end) |e| try printHeader(e, Level.open, writer);
@@ -600,7 +626,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(d.expr, Level.open, writer);
         },
         .assignment => |a| {
-            try emit(a.target, Level.null_coalesce, writer);
+            try emit(a.target, Level.logical_or, writer);
             try writer.writeByte(' ');
             try writer.writeAll(assignOpStr(a.op));
             try writer.writeByte(' ');
@@ -609,7 +635,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         .multi_assign => |m| {
             for (m.targets, 0..) |t, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try emit(t, Level.null_coalesce, writer);
+                try emit(t, Level.logical_or, writer);
             }
             try writer.writeAll(" = ");
             for (m.values, 0..) |v, i| {
@@ -630,6 +656,8 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (c.type_annotation) |ta| {
                 try writer.writeAll(" : ");
                 try emit(ta, Level.open, writer);
+                try printStorage(c.storage, writer);
+                if (c.is_export) try printLinkage("@export", null, c.export_name, writer);
                 try writer.writeAll(" : ");
             } else {
                 try writer.writeAll(" :: ");
@@ -641,12 +669,15 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (v.type_annotation) |ta| {
                 try writer.writeAll(" : ");
                 try emit(ta, Level.open, writer);
+                try printStorage(v.storage, writer);
                 if (v.is_extern) {
-                    try writer.writeAll(" extern");
-                    try printLinkageTail(v.extern_lib, v.extern_name, writer);
-                } else if (v.value) |val| {
-                    try writer.writeAll(" = ");
-                    try emit(val, Level.open, writer);
+                    try printLinkage("@extern", v.extern_lib, v.extern_name, writer);
+                } else {
+                    if (v.is_export) try printLinkage("@export", null, v.export_name, writer);
+                    if (v.value) |val| {
+                        try writer.writeAll(" = ");
+                        try emit(val, Level.open, writer);
+                    }
                 }
             } else {
                 try writer.writeAll(" := ");
@@ -1198,17 +1229,29 @@ fn printSentinel(sentinel: ?i64, writer: Writer) anyerror!void {
 fn printAbi(abi: ast.ABI, writer: Writer) anyerror!void {
     switch (abi) {
         .default => {},
-        .c => try writer.writeAll(" abi(.c)"),
-        .naked => try writer.writeAll(" abi(.naked)"),
+        .c => try writer.writeAll(" @abi(.c)"),
+        .win64 => try writer.writeAll(" @abi(.win64)"),
+        .naked => try writer.writeAll(" @abi(.naked)"),
     }
 }
 
-fn printLinkageTail(lib: ?[]const u8, name: ?[]const u8, writer: Writer) anyerror!void {
-    if (lib) |l| {
-        try writer.writeByte(' ');
-        try writer.writeAll(l);
+fn printStorage(storage: ast.StorageAttrs, writer: Writer) anyerror!void {
+    if (storage.alignment) |n| {
+        try writer.writeAll(" @align(");
+        try emit(n, Level.open, writer);
+        try writer.writeByte(')');
     }
-    if (name) |n| try writer.print(" \"{s}\"", .{n});
+    if (storage.section) |section| try writer.print(" @section(\"{s}\")", .{section});
+}
+
+fn printLinkage(head: []const u8, lib: ?[]const u8, name: ?[]const u8, writer: Writer) anyerror!void {
+    try writer.print(" {s}(", .{head});
+    if (lib) |l| try writer.writeAll(l);
+    if (name) |n| {
+        if (lib != null) try writer.writeAll(", ");
+        try writer.print("\"{s}\"", .{n});
+    }
+    try writer.writeByte(')');
 }
 
 /// `(T, U)` / `(x: T, y: U = d, !E)`: the error channel's name slot holds the
@@ -1300,12 +1343,12 @@ fn printFnDecl(fd: *const ast.FnDecl, writer: Writer) anyerror!void {
         try printCpuFeatureSet("@cpu.enable", set, writer);
     }
     try printAbi(fd.abi, writer);
+    try printStorage(fd.storage, writer);
     switch (fd.extern_export) {
         .none => {},
-        .extern_ => try writer.writeAll(" extern"),
-        .export_ => try writer.writeAll(" export"),
+        .extern_ => try printLinkage("@extern", fd.extern_lib, fd.extern_name, writer),
+        .export_ => try printLinkage("@export", fd.extern_lib, fd.extern_name, writer),
     }
-    if (fd.extern_export != .none) try printLinkageTail(fd.extern_lib, fd.extern_name, writer);
     if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) {
         try writer.writeByte(';');
     } else if (fd.is_arrow) {
@@ -1336,7 +1379,7 @@ fn printStructBody(sd: *const ast.StructDecl, writer: Writer) anyerror!void {
         try writer.writeAll("struct");
     }
     try printAbi(sd.abi, writer);
-    if (sd.extern_lib) |lib| try writer.print(" extern {s}", .{lib});
+    if (sd.extern_lib) |lib| try writer.print(" @extern({s})", .{lib});
     if (sd.type_params.len > 0) {
         try writer.writeByte('(');
         for (sd.type_params, 0..) |tp, i| {
@@ -1447,7 +1490,7 @@ fn printRuntimeClass(rc: *const ast.RuntimeClassDecl, writer: Writer) anyerror!v
     if (implements_open) try writer.writeByte(']');
     if (rc.is_main) try writer.writeAll(", main = true");
     try writer.writeByte(')');
-    if (rc.is_extern) try writer.writeAll(" extern");
+    if (rc.is_extern) try writer.writeAll(" @extern()");
     try writer.writeAll(" {");
     for (rc.members) |member| switch (member) {
         .extends, .implements => {},

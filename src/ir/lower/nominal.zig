@@ -1039,7 +1039,7 @@ pub fn unregisteredGenericStructTemplate(self: *Lowering, name: []const u8) ?Str
 /// fallback in each.
 /// The alias BINDS the instantiation's own TypeId — it does not mint a
 /// second nominal type. `BufF :: Buffer(f32)` and `Buffer(f32)` are the same
-/// interned type, so `@typeEq`, a `case BufF:` arm, `v.(BufF)`, and an
+/// interned type, so `@typeEq`, a `case BufF:` arm, `v as? BufF`, and an
 /// `impl … for BufF` head all agree with the instantiation spelling.
 pub fn registerGenericStructAlias(self: *Lowering, cd: *const ast.ConstDecl, tmpl: *const StructTemplate, args: []const *const Node) void {
     const inst_id = self.instantiateGenericStruct(tmpl, args);
@@ -1092,6 +1092,7 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
                 const eff = self.accessorEffName(method_fd);
                 const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sd.name, eff }) catch continue;
                 self.program_index.registerFunction(qualified, method_fd, self.functionEnvironment(method_fd));
+                self.refuseWin64Function(method_fd);
             }
         }
         return;

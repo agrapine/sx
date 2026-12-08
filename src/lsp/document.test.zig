@@ -690,7 +690,7 @@ test "analyzeDocument: a protocol-typed local owns its method uses" {
     const main_src: [:0]const u8 =
         \\@import "proto_lib.sx";
         \\main :: (b: *Box) {
-        \\    s : Shape = b.(Shape);
+        \\    s : Shape = b as Shape;
         \\    _ = s.area();
         \\}
     ;
@@ -729,7 +729,7 @@ test "analyzeDocument: a re-export alias carries its target type to importers" {
     const main_src: [:0]const u8 =
         \\@import "alias_facade.sx";
         \\main :: (b: *Box) {
-        \\    s : Shape = b.(Shape);
+        \\    s : Shape = b as Shape;
         \\    _ = s.area();
         \\}
     ;
@@ -1783,4 +1783,162 @@ test "scope enumeration resolves spread conflicts privacy cycles and pinned alia
         if (std.mem.eql(u8, member.declaration.info().name, "value"))
             try std.testing.expectEqualStrings("lib.sx", member.declaration.info().source.?);
     }
+}
+
+test "evictExceptPrefix keeps documents inside relative, cwd, and ancestor prefixes and evicts all on null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const abs_inside = try std.fs.path.join(alloc, &.{ cwd, "keep", "b.sx" });
+    const reenter = try std.fmt.allocPrint(alloc, "../{s}/keep/reenter.sx", .{std.fs.path.basename(cwd)});
+    _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate(abs_inside, "b :: 2;", 1);
+    _ = try store.openOrUpdate(reenter, "r :: 1;", 1);
+    _ = try store.openOrUpdate("keep_other/c.sx", "c :: 3;", 1);
+    _ = try store.openOrUpdate("outside.sx", "d :: 4;", 1);
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get(abs_inside) != null);
+    try std.testing.expect(store.get(reenter) != null);
+    try std.testing.expect(store.get("keep_other/c.sx") == null);
+    try std.testing.expect(store.get("outside.sx") == null);
+
+    const abs_outside = try std.fs.path.join(alloc, &.{ parent, "evict-outside", "x.sx" });
+    _ = try store.openOrUpdate("local.sx", "x :: 1;", 1);
+    _ = try store.openOrUpdate("..dots.sx", "y :: 2;", 1);
+    _ = try store.openOrUpdate("../outside.sx", "z :: 3;", 1);
+    _ = try store.openOrUpdate(abs_outside, "w :: 4;", 1);
+    store.evictExceptPrefix(".");
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("..dots.sx") != null);
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get(reenter) != null);
+    try std.testing.expect(store.get("../outside.sx") == null);
+    try std.testing.expect(store.get(abs_outside) == null);
+
+    _ = try store.openOrUpdate("../outside.sx", "z :: 3;", 1);
+    store.evictExceptPrefix(cwd);
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("..dots.sx") != null);
+    try std.testing.expect(store.get("../outside.sx") == null);
+
+    if (std.fs.path.dirname(parent)) |grandparent| {
+        const outside_parent = try std.fs.path.join(alloc, &.{ grandparent, "evict-outside-parent", "x.sx" });
+        const abs_in_parent = try std.fs.path.join(alloc, &.{ parent, "sibling", "in_parent.sx" });
+        _ = try store.openOrUpdate("../sibling/rel.sx", "r :: 1;", 1);
+        _ = try store.openOrUpdate(abs_in_parent, "s :: 2;", 1);
+        _ = try store.openOrUpdate("../../outside.sx", "o :: 3;", 1);
+        _ = try store.openOrUpdate(outside_parent, "p :: 4;", 1);
+        store.evictExceptPrefix(parent);
+        try std.testing.expect(store.get("local.sx") != null);
+        try std.testing.expect(store.get("../sibling/rel.sx") != null);
+        try std.testing.expect(store.get(abs_in_parent) != null);
+        try std.testing.expect(store.get("../../outside.sx") == null);
+        try std.testing.expect(store.get(outside_parent) == null);
+
+        _ = try store.openOrUpdate("../../outside.sx", "o :: 3;", 1);
+        store.evictExceptPrefix("..");
+        try std.testing.expect(store.get("local.sx") != null);
+        try std.testing.expect(store.get("../sibling/rel.sx") != null);
+        try std.testing.expect(store.get("../../outside.sx") == null);
+    }
+
+    store.evictExceptPrefix(null);
+    try std.testing.expectEqual(@as(u32, 0), store.by_path.count());
+}
+
+test "evictExceptPrefix is a no-op on an empty prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const abs_outside = try std.fs.path.join(alloc, &.{ parent, "evict-empty-outside", "x.sx" });
+    _ = try store.openOrUpdate("local.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate("../outside.sx", "b :: 2;", 1);
+    _ = try store.openOrUpdate(abs_outside, "c :: 3;", 1);
+
+    store.evictExceptPrefix("");
+    try std.testing.expect(store.get("local.sx") != null);
+    try std.testing.expect(store.get("../outside.sx") != null);
+    try std.testing.expect(store.get(abs_outside) != null);
+    try std.testing.expectEqual(@as(u32, 3), store.by_path.count());
+}
+
+test "evictExceptPrefix keeps loaded documents when prefix canonicalization fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, failing.allocator());
+    defer store.deinit();
+
+    _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+    _ = try store.openOrUpdate("outside.sx", "b :: 2;", 1);
+
+    failing.fail_index = failing.alloc_index;
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(store.get("keep/a.sx") != null);
+    try std.testing.expect(store.get("outside.sx") != null);
+}
+
+test "evictExceptPrefix keeps a document when its prefix check runs out of memory" {
+    var probe = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const probe_canon = try sx.imports.canonicalizePath(probe.allocator(), "keep");
+    probe.allocator().free(probe_canon);
+    const prefix_allocs = probe.alloc_index;
+
+    var saw_partial_eviction = false;
+    var fail_offset = prefix_allocs;
+    while (true) : (fail_offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, failing.allocator());
+        defer store.deinit();
+
+        _ = try store.openOrUpdate("keep/a.sx", "a :: 1;", 1);
+        _ = try store.openOrUpdate("outside_a.sx", "b :: 2;", 1);
+        _ = try store.openOrUpdate("outside_b.sx", "c :: 3;", 1);
+
+        failing.fail_index = failing.alloc_index + fail_offset;
+        store.evictExceptPrefix("keep");
+        try std.testing.expect(store.get("keep/a.sx") != null);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(@as(u32, 1), store.by_path.count());
+            break;
+        }
+        try std.testing.expect(store.by_path.count() >= 2);
+        if (store.by_path.count() == 2) saw_partial_eviction = true;
+    }
+    try std.testing.expect(saw_partial_eviction);
+}
+
+test "evicting a C-importing module leaves its namespace target path intact for importers" {
+    var store = doc_mod.DocumentStore.init(std.testing.allocator, test_io(), &.{}, std.testing.allocator);
+    defer store.deinit();
+
+    const lib = try store.openOrUpdate("c-evict-lib.sx",
+        \\c :: @import c { @include "examples/modules/2751-modules-cimport-distinct-authors/abs.h"; };
+    , 1);
+    try store.analyzeDocument(lib);
+
+    const main = try store.openOrUpdate("keep/c-evict-main.sx",
+        \\@import "c-evict-lib.sx";
+    , 1);
+    try store.analyzeDocument(main);
+
+    store.evictExceptPrefix("keep");
+    try std.testing.expect(store.get("c-evict-lib.sx") == null);
+
+    const ns = main.sema.?.selection.select("c").?;
+    const target = ns.table.environment(ns.info().environment.?).namespaces.get("c").?;
+    try std.testing.expectEqualStrings("c-evict-lib.sx", target.target_module_path);
+    try std.testing.expectEqualStrings("c-evict-lib.sx", ns.info().node.?.data.namespace_decl.target_module_path);
 }

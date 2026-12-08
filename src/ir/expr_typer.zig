@@ -364,6 +364,11 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
+                                if (self.l.atScopedFunction(sel)) |fd| {
+                                    if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
+                                    const fid = self.l.stubFuncId(fd) orelse return .unresolved;
+                                    return self.l.functionSignatureType(fid) orelse .unresolved;
+                                }
                                 const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);
@@ -625,19 +630,12 @@ pub const ExprTyper = struct {
                 return .unresolved;
             },
             .self_block => |sb| self.inferType(sb.operand),
-            // Postfix cast: the expression's type IS the written target;
-            // the chained form yields `?T` (an optional target flattens).
-            .postfix_cast => |pc| blk: {
-                const t = self.l.resolveTypeArg(pc.type_expr);
-                if (t == .unresolved) break :blk t;
-                var v = t;
-                if (pc.is_optional_chain) {
-                    const t_is_opt = !t.isBuiltin() and self.l.module.types.get(t) == .optional;
-                    v = if (t_is_opt) t else self.l.module.types.optionalOf(t);
-                }
-                if (!pc.consumed) break :blk v;
-                const set = self.l.castErrorSet();
-                break :blk if (set == .unresolved) set else self.l.module.types.internFailable(v, set);
+            // `x as T` is `T`; `x as? T` is `?T` (one optional level, the
+            // target never flattens).
+            .cast_expr => |c| blk: {
+                const t = self.l.resolveTypeArg(c.type_expr);
+                if (t == .unresolved or !c.is_checked) break :blk t;
+                break :blk self.l.module.types.optionalOf(t);
             },
             .chained_comparison => |cc| self.comparisonType(cc.operands),
             .null_coalesce => |nc| blk: {

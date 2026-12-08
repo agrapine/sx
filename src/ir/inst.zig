@@ -90,7 +90,7 @@ pub const Op = union(enum) {
     const_string: StringId,
     const_null,
     const_undef, // `---` undefined initializer
-    /// `@isComptime()` builtin. The SAME lowered IR is run by both
+    /// `@comptime.active`, the getter of the `@comptime` scope. The SAME lowered IR is run by both
     /// the comptime interpreter and the compiled backend, so this can't fold at
     /// lower time: the interp evaluates it to `true`, emit_llvm emits constant
     /// `false`. Lets stdlib (`process.exit`, `@panic`) take a comptime-only
@@ -98,7 +98,7 @@ pub const Op = union(enum) {
     is_comptime,
     /// `trace.printInterpreterFrames()`. At comptime the interp
     /// walks its sx call-frame chain and appends it to the output; in compiled
-    /// code it's a no-op (only ever reached from a dead `@isComptime()` branch,
+    /// code it's a no-op (only ever reached from a dead `@comptime.active` branch,
     /// where there is no interpreter stack to walk).
     interp_print_frames,
     /// a return-trace frame value (`u64`) for the push site.
@@ -679,6 +679,15 @@ pub const BuiltinId = enum(u16) {
     simd_reduce_add,
     simd_reduce_min,
     simd_reduce_max,
+    // `@trap`: a trap instruction. The lowering ends its block with
+    // `unreachable`.
+    trap,
+    // `@memcpy` / `@memmove` / `@memset` / `@memcmp`: `(dst, src, len)`,
+    // `(dst, val, len)` and `(a, b, len)`. `len` keeps its source integer type.
+    mem_copy,
+    mem_move,
+    mem_set,
+    mem_cmp,
     @"@sizeOf",
     @"@alignOf",
     // Comptime-only reflection builtins. `tryLowerReflectionCall`
@@ -867,7 +876,7 @@ pub const Function = struct {
     call_conv: CallingConvention = .default,
     source_file: ?[]const u8 = null,
     /// The C calling convention's `...` tail at the IR signature level: a `...`
-    /// on an effective-C signature, or an `extern` decl's `..name: []T`.
+    /// on an effective-C signature, or an `@extern` decl's `..name: []T`.
     /// An sx-side `..T` param is slice-packed before lowering and reaches IR as
     /// an ordinary parameter, so it never sets this. emit_llvm passes
     /// `is_var_arg=1` to `LLVMFunctionType`; call sites apply the C default
@@ -875,11 +884,18 @@ pub const Function = struct {
     /// narrower than 32 bits → `i32`, `f32` → `f64`, `isize`/`usize` at the
     /// target's address width).
     is_c_variadic: bool = false,
+    /// `@align(N)`: the alignment of the function's code.
+    alignment: ?u32 = null,
+    /// `@section("…")`: the object-file section of the function's code.
+    section: ?StringId = null,
+    /// The `@section` attribute, for the warning when the binary drops the
+    /// function.
+    site: ?DeclSite = null,
     /// True if `params[0]` is the synthetic `__sx_ctx: *Context`
     /// parameter that every default-conv sx function receives. Callers
     /// read this flag to decide whether to prepend their current
     /// `__sx_ctx` value to the args of a call. Extern decls and
-    /// `abi(.c)` functions have it false.
+    /// `@abi(.c)` functions have it false.
     has_implicit_ctx: bool = false,
 
     /// The registry entry of a declaration whose body the compiler provides
@@ -921,7 +937,7 @@ pub const Function = struct {
     /// The image initializes the global with the bytes it builds there.
     builds_in_place: bool = false,
 
-    /// True for an `abi(.naked)` function — no calling-convention
+    /// True for an `@abi(.naked)` function — no calling-convention
     /// prologue/epilogue/frame, no implicit `__sx_ctx`. Its body is a single
     /// inline-asm block that reads args from ABI registers and emits its own
     /// `ret` (the context-switch primitive; design §4.6). emit_llvm lowers this
@@ -1022,6 +1038,23 @@ pub const Global = struct {
     is_thread_local: bool = false,
     /// For comptime globals: the function to interpret to get the init value.
     comptime_func: ?FuncId = null,
+    /// `@align(N)`: the alignment of the storage, at least its type's.
+    alignment: ?u32 = null,
+    /// `@section("…")`: the object-file section of the storage.
+    section: ?StringId = null,
+    /// `@export(…)`: external linkage under exactly `name`, and a root of
+    /// dead-global elimination.
+    is_export: bool = false,
+    /// The declaration, for the warning when dead-global elimination drops a
+    /// `@section` global.
+    site: ?DeclSite = null,
+};
+
+/// A declaration's source position, for a diagnostic the backend reports.
+pub const DeclSite = struct {
+    file: ?[]const u8,
+    start: u32,
+    end: u32,
 };
 
 // ── ConstantValue ───────────────────────────────────────────────────────

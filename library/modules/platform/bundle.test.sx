@@ -1,12 +1,13 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/process.sx";
+@import "modules/std/slice.sx";
 @import "modules/std/test.sx";
 @import "modules/build.sx";
 @import "modules/platform/bundle.sx";
 
 bundleTest :: scope {
-    setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 extern;
+    setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 @extern();
 
     ICONS_DIR :: "library/modules/platform/testdata/icons";
     ASSETS_DIR :: "library/modules/platform/testdata/assets";
@@ -27,6 +28,36 @@ bundleTest :: scope {
         if f := first { return format("{}..{}", f, last); }
         mem.clone(context.allocator, "none")
     }
+
+    activityTag :: (manifest: string) -> ?string {
+        start := slice.indexOfSlice(manifest, "<activity") ?? return null;
+        rest := manifest[start..];
+        end := slice.indexOf(rest, '>' as u8) ?? return null;
+        rest[..end + 1]
+    }
+
+    // Whether the host builds an APK: it has an Android SDK, and a JDK's
+    // keytool and the java apksigner runs on.
+    buildsApks :: () -> bool {
+        if discoverAndroidSdk().len == 0 { return false; }
+        r := process.run("command -v keytool && command -v java") catch { return false; };
+        r.exitCode == 0
+    }
+
+    // The path of `tool` in the build-tools the bundler takes.
+    buildTool :: (tool: string) -> string => pathJoin(findHighestSubdir(pathJoin(discoverAndroidSdk(), "build-tools")), tool);
+
+    // `opts` bundled over a stand-in library into `<dir>/app.apk`, signed by
+    // a debug keystore in `dir` unless `opts` names its own keystore.
+    buildApk :: (opts: *@BuildOptions, dir: string) -> ?string {
+        library := pathJoin(dir, "libsxapk.so");
+        made := process.run(concat("head -c 5000 /dev/zero > \"", library, "\"")) catch { return null; };
+        if made.exitCode != 0 { return null; }
+        if opts.keystorePath.len == 0 { opts.keystorePath = pathJoin(dir, "debug.keystore"); }
+        apk := pathJoin(dir, "app.apk");
+        if !androidBundleMain(opts, library, apk, "co.example.apk") { return null; }
+        apk
+    }
 }
 
 @test("Android launcher icon scales to each mipmap density") {
@@ -35,7 +66,7 @@ bundleTest :: scope {
     } else {
         tmp := try test.tmpDir();
         defer tmp.deinit();
-        arena := mem.Arena.init(context.allocator, 256 * 1024);
+        arena := mem.Arena.init(256 * 1024);
         defer arena.deinit();
         push .{ allocator = arena } {
             try test.expect(androidIconMipmaps(pathJoin(bundleTest.ICONS_DIR, "icon.svg"), tmp.path));
@@ -48,7 +79,7 @@ bundleTest :: scope {
 }
 
 @test("Android manifest includes app versionName and versionCode") {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -59,10 +90,111 @@ bundleTest :: scope {
     }
 }
 
+@test("Android manifest takes the app's label, theme and API levels") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts : @BuildOptions = @default;
+        opts.jniClassRuntimePaths.append("co/example/label/SxApp");
+        opts.jniClassSuperclasses.append("android.app.Activity");
+        opts.jniMainRuntimePaths.append("co/example/label/SxApp");
+        opts.androidLabel = "Label & Co";
+        opts.androidTheme = "@android:style/Theme.DeviceDefault.Light.NoActionBar";
+        opts.androidMinSdk = 26;
+        opts.androidTargetSdk = 35;
+        manifest := buildAndroidManifest(opts, "co.example.label", "sxlabel");
+        try test.expectGolden(manifest, "expected/android_manifest_label_theme_sdk.xml");
+    }
+}
+
+@test("APK stores its native library uncompressed, at a 16 KB page") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        opts : @BuildOptions = @default;
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        methods := try process.run(concat("unzip -v \"", apk, "\" 'lib/*' | awk '/lib\\// { print $2, $8 }'"));
+        try test.expectEqual(methods.stdout, "Stored lib/arm64-v8a/libsxapk.so\n");
+        aligned := try process.run(concat("\"", bundleTest.buildTool("zipalign"), "\" -c -v -P 16 4 \"", apk, "\" | sed -n 's/^ *[0-9]* \\(lib\\/.*\\)$/\\1/p'"));
+        try test.expectEqual(aligned.stdout, "lib/arm64-v8a/libsxapk.so (OK)\n");
+    }
+}
+
+@test("APK signs with the key the app names, its alias and passwords quoted for the shell") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        keystore := pathJoin(tmp.path, "release.jks");
+        storePassword := "it's $tore";
+        keyPassword := "k\"ey pass";
+        aliases : [2]string = .["upload", "other"];
+        for alias in aliases {
+            made := try process.run(concat("keytool -genkeypair -storetype JKS -keystore \"", keystore, "\" -storepass ", shellQuote(storePassword), " -keypass ", shellQuote(keyPassword), " -alias ", alias, " -dname CN=sx", alias, " -keyalg RSA -keysize 2048 -validity 1 2>&1"));
+            try test.expectEqual(made.exitCode, 0);
+        }
+        opts : @BuildOptions = @default;
+        opts.keystorePath = keystore;
+        opts.androidSigningKey = .{ alias = "upload", storePassword = concat("pass:", storePassword), keyPassword = concat("pass:", keyPassword) };
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        signer := try process.run(concat("\"", bundleTest.buildTool("apksigner"), "\" verify --print-certs \"", apk, "\" | grep 'certificate DN'"));
+        try test.expectEqual(signer.stdout, "Signer #1 certificate DN: CN=sxupload\n");
+    }
+}
+
+@test("APK of a supplied manifest takes the app's version and build number") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        manifest := pathJoin(tmp.path, "AndroidManifest.xml");
+        try fs.writeFile(manifest, @string MANIFEST
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="co.example.apk"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <application android:label="Supplied" android:hasCode="false" />
+</manifest>
+MANIFEST);
+        opts : @BuildOptions = @default;
+        opts.manifestPath = manifest;
+        opts.appVersion = "3.2.1";
+        opts.buildNumber = "42";
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        badging := try process.run(concat("\"", bundleTest.buildTool("aapt2"), "\" dump badging \"", apk, "\" | grep -o \"versionCode='[0-9]*' versionName='[^']*'\""));
+        try test.expectEqual(badging.stdout, "versionCode='42' versionName='3.2.1'\n");
+    }
+}
+
+@test("Android manifest keeps the Activity across fold, resize, density, and UI mode changes") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts : @BuildOptions = @default;
+        nativeActivity := try test.expectNonNull(bundleTest.activityTag(buildAndroidManifest(opts, "co.example.fold", "sxfold")));
+        opts.jniClassRuntimePaths.append("co/example/fold/SxApp");
+        opts.jniClassSuperclasses.append("android.app.Activity");
+        opts.jniMainRuntimePaths.append("co/example/fold/SxApp");
+        mainClass := try test.expectNonNull(bundleTest.activityTag(buildAndroidManifest(opts, "co.example.fold", "sxfold")));
+        g := test.Golden.init();
+        defer g.deinit();
+        g.print("NativeActivity:\n{}\n\nmain class:\n{}\n", nativeActivity, mainClass);
+        try g.expect("expected/android_activity_config_changes.txt");
+    }
+}
+
 @test("APK zipAssetDir packages registered asset directories under assets/") {
     tmp := try test.tmpDir();
     defer tmp.deinit();
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         apk := pathJoin(tmp.path, "test.apk");
@@ -73,7 +205,7 @@ bundleTest :: scope {
 }
 
 @test("macOS Info.plist declares ITSAppUsesNonExemptEncryption when set") {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -84,8 +216,8 @@ bundleTest :: scope {
     }
 }
 
-@test("iconIsSquare fails cleanly when sips is absent from PATH", serial = true) {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+@test("iconIsSquare fails cleanly when sips is absent from PATH") {
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         savedPath := mem.cloneZ(context.allocator, process.env("PATH") ?? "");
@@ -100,7 +232,7 @@ bundleTest :: scope {
     inline if @host.os != .macos {
         try test.skip("sips icon checks run on macOS");
     } else {
-        arena := mem.Arena.init(context.allocator, 64 * 1024);
+        arena := mem.Arena.init(64 * 1024);
         defer arena.deinit();
         push .{ allocator = arena } {
             try test.expectEqual(iconIsSquare(pathJoin(bundleTest.ICONS_DIR, "wide.svg")), false);
@@ -111,7 +243,7 @@ bundleTest :: scope {
 }
 
 @test("iOS device bundle Info.plist includes version, device caps, SDK, and 4-digit DTXcode") {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -134,7 +266,7 @@ bundleTest :: scope {
     } else {
         tmp := try test.tmpDir();
         defer tmp.deinit();
-        arena := mem.Arena.init(context.allocator, 64 * 1024);
+        arena := mem.Arena.init(64 * 1024);
         defer arena.deinit();
         push .{ allocator = arena } {
             scaled := pathJoin(tmp.path, "scaled.png");
@@ -147,7 +279,7 @@ bundleTest :: scope {
 }
 
 @test("iPad-only bundle omits iPhone from UIDeviceFamily and orientations") {
-    arena := mem.Arena.init(context.allocator, 32 * 1024);
+    arena := mem.Arena.init(32 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         keys := iosDeviceFamilyKeys(.ipad, .portrait);
@@ -161,7 +293,7 @@ bundleTest :: scope {
     } else {
         tmp := try test.tmpDir();
         defer tmp.deinit();
-        arena := mem.Arena.init(context.allocator, 256 * 1024);
+        arena := mem.Arena.init(256 * 1024);
         defer arena.deinit();
         push .{ allocator = arena } {
             outPath := pathJoin(tmp.path, "use.png");
@@ -190,7 +322,7 @@ bundleTest :: scope {
 @test("two iOS simulator builds in one directory keep separate entitlement files") {
     tmp := try test.tmpDir();
     defer tmp.deinit();
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -206,7 +338,7 @@ bundleTest :: scope {
 }
 
 @test("Android manifest declares mipmap launcher icon when opts.icon is set") {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -217,7 +349,7 @@ bundleTest :: scope {
 }
 
 @test("bundle declares URL schemes, verified link domains, and background fetch across iOS, macOS, and Android") {
-    arena := mem.Arena.init(context.allocator, 128 * 1024);
+    arena := mem.Arena.init(128 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -243,7 +375,7 @@ bundleTest :: scope {
 }
 
 @test("bundle declares Android notification/push receivers and iOS simulator aps-environment entitlement") {
-    arena := mem.Arena.init(context.allocator, 128 * 1024);
+    arena := mem.Arena.init(128 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         opts : @BuildOptions = @default;
@@ -255,6 +387,7 @@ bundleTest :: scope {
         opts.jniClassRuntimePaths.append("co/example/pushes/SxPushReceiver");
         opts.jniClassSuperclasses.append("android.content.BroadcastReceiver");
         opts.jniMainRuntimePaths.append("co/example/pushes/SxApp");
+        opts.addAndroidPermission("android.permission.POST_NOTIFICATIONS");
         opts.addAndroidPermission("android.permission.INTERNET");
         opts.addAndroidReceiver(.{
             path = "co/example/pushes/SxPushReceiver",

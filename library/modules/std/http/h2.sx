@@ -5,9 +5,8 @@
 // from its first byte, by prior knowledge, and its requests have the scheme
 // http.
 //
-//     tls : TlsClientConfig = ---;
-//     try tls.setup(.ca{roots}, alpn = .["h2"]);
-//     conn := try H2Conn.open("api.example.com", 443, .{ tls = (*tls).(TlsDialer) });
+//     dialer := try tls.Client.init(.ca{roots}, .{ alpn = .["h2"] });
+//     conn := try H2Conn.open("api.example.com", 443, .{ tls = dialer });
 //     defer conn.close();
 //     res := try conn.request(.{ method = "POST", authority = "api.example.com", path = "/v1/items", body = text });
 //     defer res.deinit();
@@ -28,7 +27,11 @@
 // A request's header names are lowercase, as HTTP/2 writes them. The
 // connection answers the server's SETTINGS and PINGs, keeps to its flow
 // control and frame size, and turns away pushed streams. A connection is used
-// by one thread at a time.
+// by one thread at a time. On a worker of a `.pinned` core, the reader watches
+// the socket on the loop of that worker from its first wait until `close`.
+// A wait on another worker ends that watch and makes one there. The core
+// must not end during `close`. Off a worker loop, the reader waits on the
+// socket and on the pipe of its waker.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
@@ -41,9 +44,13 @@
 @import "modules/std/socket.sx";
 @import "modules/std/time.sx";
 @import "modules/std/io.sx";
+@import "modules/std/event.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/http/types.sx";
-@import "modules/std/http/tls.sx";
+@import "modules/std/http/tls_conn.sx";
 @import "modules/std/http/client.sx";
+private evm :: @import "modules/std/evented.sx";
+private hw :: @import "modules/std/http/h2_wake.sx";
 
 H2Err :: error {
     // The TCP connection could not be made.
@@ -151,7 +158,7 @@ private HPACK_STATIC_NAME_LENGTHS : [64]u8 : @run hpackStaticNameLengths();
 private hpackStaticNameLengths :: () -> [64]u8 {
     lengths : [64]u8 = ---;
     for i in 0..64 {
-        lengths[i] = if i < HPACK_STATIC.len then HPACK_STATIC[i].name.len.(u8) else 0xff;
+        lengths[i] = if i < HPACK_STATIC.len then HPACK_STATIC[i].name.len as u8 else 0xff;
     }
     lengths
 }
@@ -199,7 +206,7 @@ private huffmanDfaTable :: () -> [257 * 16]u32 {
         child1[i] = .empty;
     }
     for k in 0..7 {
-        child1[k] = .node{(k + 1).(i32)};
+        child1[k] = .node{(k + 1) as i32};
     }
     nextNode : i32 = 8;
     code : i64 = 0;
@@ -233,10 +240,10 @@ private huffmanDfaTable :: () -> [257 * 16]u32 {
                 }
                 b -= 1;
             }
-            if (code & 1) == 0 {
-                child0[node] = .leaf{sym.(i32)};
+            if code & 1 == 0 {
+                child0[node] = .leaf{sym as i32};
             } else {
-                child1[node] = .leaf{sym.(i32)};
+                child1[node] = .leaf{sym as i32};
             }
             code += 1;
         }
@@ -246,7 +253,7 @@ private huffmanDfaTable :: () -> [257 * 16]u32 {
     table : [257 * 16]u32 = ---;
     for s in 0..256 {
         for nib in 0..16 {
-            cur : i32 = s.(i32);
+            cur : i32 = s as i32;
             emit : u32 = 0;
             sym : u32 = 0;
             failed := false;
@@ -261,7 +268,7 @@ private huffmanDfaTable :: () -> [257 * 16]u32 {
                             break;
                         }
                         emit = HUFFMAN_EMIT;
-                        sym = leaf.(u32);
+                        sym = leaf as u32;
                         cur = 0;
                     }
                     case .node: |id| { cur = id; }
@@ -269,7 +276,7 @@ private huffmanDfaTable :: () -> [257 * 16]u32 {
                 }
                 bitIdx -= 1;
             }
-            table[s * 16 + nib] = if failed then HUFFMAN_FAIL_STATE else cur.(u32) | (sym << 9) | emit;
+            table[s * 16 + nib] = if failed then HUFFMAN_FAIL_STATE else cur as u32 | (sym << 9) | emit;
         }
     }
     for nib in 0..16 {
@@ -289,18 +296,18 @@ private huffmanDecode :: (bytes: []u8, out: *List(u8)) -> !H2Err {
     n := out.len;
     state : i64 = 0;
     for byte in bytes {
-        e1 := HUFFMAN_DFA[(state << 4) | (byte >> 4).(i64)];
-        if (e1 & HUFFMAN_EMIT) != 0 {
-            p[n] = ((e1 >> 9) & 0xFF).(u8);
+        e1 := HUFFMAN_DFA[(state << 4) | (byte >> 4) as i64];
+        if e1 & HUFFMAN_EMIT != 0 {
+            p[n] = ((e1 >> 9) & 0xFF) as u8;
             n += 1;
         }
-        state = (e1 & 0x1FF).(i64);
-        e2 := HUFFMAN_DFA[(state << 4) | (byte & 0x0F).(i64)];
-        if (e2 & HUFFMAN_EMIT) != 0 {
-            p[n] = ((e2 >> 9) & 0xFF).(u8);
+        state = (e1 & 0x1FF) as i64;
+        e2 := HUFFMAN_DFA[(state << 4) | (byte & 0x0F) as i64];
+        if e2 & HUFFMAN_EMIT != 0 {
+            p[n] = ((e2 >> 9) & 0xFF) as u8;
             n += 1;
         }
-        state = (e2 & 0x1FF).(i64);
+        state = (e2 & 0x1FF) as i64;
     }
     if state > 7 { raise .Protocol; }
     out.items.len = n;
@@ -314,11 +321,12 @@ private HPACK_ENTRY_OVERHEAD :: 32;
 private HPACK_TABLE_SIZE :: 4096;
 
 // Where a decoded field is in the decoder's text: its name at `at`, and its
-// value right after the name.
+// value right after the name. `slot` is its place in the fields of the block.
 HpackSpan :: struct {
     at: i64;
     nameLen: i64;
     valueLen: i64;
+    slot: i64 = 0;
 }
 
 // The decoding side of one connection: the dynamic table, newest last, and
@@ -329,13 +337,19 @@ HpackDecoder :: struct {
     table: List(H2Header) = .{};
     size: i64 = 0;
     maxSize: i64 = HPACK_TABLE_SIZE;
-    // The names and the values of the last block's fields.
+    // The names and the values of the literal fields of the last block. An
+    // indexed field is a view of its table entry.
     text: List(u8) = .{};
     spans: List(HpackSpan) = .{};
     views: List(H2Header) = .{};
+    // The entries that the last block evicted, which its fields can view.
+    evicted: List(H2Header) = .{};
 
     init :: (a: Allocator = context.allocator) -> HpackDecoder {
-        .{ a = a, table = .{ allocator = a }, text = .{ allocator = a }, spans = .{ allocator = a }, views = .{ allocator = a } }
+        .{
+            a = a, table = .{ allocator = a }, text = .{ allocator = a }, spans = .{ allocator = a },
+            views = .{ allocator = a }, evicted = .{ allocator = a },
+        }
     }
 
     deinit :: (self: *HpackDecoder) {
@@ -344,6 +358,8 @@ HpackDecoder :: struct {
             mem.free(self.a, e.value);
         }
         self.table.deinit();
+        self.bury();
+        self.evicted.deinit();
         self.text.deinit();
         self.spans.deinit();
         self.views.deinit();
@@ -364,23 +380,22 @@ HpackDecoder :: struct {
         self.text.clear();
         self.spans.clear();
         self.views.clear();
+        self.bury();
         at := 0;
         // A size update leads the block or comes nowhere.
         leading := true;
         while at < block.len {
             b := block[at];
-            if (b & 0x80) != 0 {
-                start := self.text.len;
-                field := try self.lookup(try hpackInt(block, *at, 7));
-                h2Put(*self.text, field.name);
-                h2Put(*self.text, field.value);
-                self.spans.append(.{ at = start, nameLen = field.name.len, valueLen = field.value.len });
-            } else if (b & 0xC0) == 0x40 {
+            if b & 0x80 != 0 {
+                self.views.append(try self.lookup(try hpackInt(block, *at, 7)));
+            } else if b & 0xC0 == 0x40 {
                 s := try self.literal(block, *at, 6);
                 value := s.at + s.nameLen;
                 self.insert(self.text.items[s.at .. value], self.text.items[value .. value + s.valueLen]);
+                s.slot = self.views.len;
                 self.spans.append(s);
-            } else if (b & 0xE0) == 0x20 {
+                self.views.append(.{ name = "", value = "" });
+            } else if b & 0xE0 == 0x20 {
                 if !leading { raise .Protocol; }
                 size := try hpackInt(block, *at, 5);
                 if size > HPACK_TABLE_SIZE { raise .Protocol; }
@@ -388,15 +403,27 @@ HpackDecoder :: struct {
                 self.evictFor(0);
                 continue;
             } else {
-                self.spans.append(try self.literal(block, *at, 4));
+                s := try self.literal(block, *at, 4);
+                s.slot = self.views.len;
+                self.spans.append(s);
+                self.views.append(.{ name = "", value = "" });
             }
             leading = false;
         }
         for s in self.spans.items {
             value := s.at + s.nameLen;
-            self.views.append(.{ name = self.text.items[s.at .. value], value = self.text.items[value .. value + s.valueLen] });
+            self.views.items[s.slot] = .{ name = self.text.items[s.at .. value], value = self.text.items[value .. value + s.valueLen] };
         }
         self.views.items
+    }
+
+    // Frees the entries that the block before evicted.
+    bury :: (self: *HpackDecoder) {
+        for e in self.evicted.items {
+            mem.free(self.a, e.name);
+            mem.free(self.a, e.value);
+        }
+        self.evicted.clear();
     }
 
     // Index 1 to 61 is the static table's, 62 on the dynamic table's, newest
@@ -439,13 +466,12 @@ HpackDecoder :: struct {
         while drop < self.table.len and self.size + room > self.maxSize {
             e := self.table.items[drop];
             self.size -= e.name.len + e.value.len + HPACK_ENTRY_OVERHEAD;
-            mem.free(self.a, e.name);
-            mem.free(self.a, e.value);
+            self.evicted.append(e);
             drop += 1;
         }
         if drop > 0 {
             rest := self.table.len - drop;
-            if rest > 0 { c.memmove(self.table.items.ptr, *self.table.items[drop], rest * @sizeOf(H2Header)); }
+            if rest > 0 { @memmove(self.table.items.ptr, *self.table.items[drop], rest * @sizeOf(H2Header)); }
             self.table.len = rest;
         }
     }
@@ -456,17 +482,17 @@ HpackDecoder :: struct {
 private hpackInt :: (block: []u8, at: *i64, prefix: i64) -> (i64, !H2Err) {
     if at.* >= block.len { raise .Protocol; }
     max := (1 << prefix) - 1;
-    v := block[at.*].(i64) & max;
+    v := block[at.*] as i64 & max;
     at.* += 1;
     if v < max { return v; }
     shift := 0;
     while true {
         if at.* >= block.len or shift > 28 { raise .Protocol; }
-        b := block[at.*].(i64);
+        b := block[at.*] as i64;
         at.* += 1;
         v += (b & 0x7F) << shift;
         shift += 7;
-        if (b & 0x80) == 0 { break; }
+        if b & 0x80 == 0 { break; }
     }
     v
 }
@@ -475,7 +501,7 @@ private hpackInt :: (block: []u8, at: *i64, prefix: i64) -> (i64, !H2Err) {
 // `out`.
 private hpackString :: (block: []u8, at: *i64, out: *List(u8)) -> !H2Err {
     if at.* >= block.len { raise .Protocol; }
-    huffman := (block[at.*] & 0x80) != 0;
+    huffman := block[at.*] & 0x80 != 0;
     n := try hpackInt(block, at, 7);
     if n > block.len - at.* { raise .Protocol; }
     raw := block[at.* .. at.* + n];
@@ -507,7 +533,7 @@ private hpackStaticMatch :: (name: string, value: string) -> StaticMatch {
     candidates : u64 = 0;
     if name.len <= HPACK_STATIC_NAME_MAX {
         lengths := simd.load(@Vector(64, u8), *HPACK_STATIC_NAME_LENGTHS[0]);
-        candidates = simd.mask(lengths == name.len.(u8));
+        candidates = simd.mask(lengths == name.len as u8);
     }
     while candidates != 0 {
         i := bits.trailingZeros(candidates) + 1;
@@ -615,7 +641,7 @@ HpackEncoder :: struct {
             }
             m := hpackStaticMatch(name, value);
             if i := m.exact {
-                out.append((0x80 | i).(u8));
+                out.append((0x80 | i) as u8);
                 return;
             }
             nameIdx := if m.nameIdx != null then m.nameIdx else dynNameIdx;
@@ -624,7 +650,7 @@ HpackEncoder :: struct {
         }
         m := hpackStaticMatch(name, value);
         if i := m.exact {
-            out.append((0x80 | i).(u8));
+            out.append((0x80 | i) as u8);
             return;
         }
         k := n - 1;
@@ -679,7 +705,7 @@ HpackEncoder :: struct {
         }
         if drop > 0 {
             rest := self.entries.len - drop;
-            if rest > 0 { c.memmove(self.entries.items.ptr, *self.entries.items[drop], rest * @sizeOf(HpackEncEntry)); }
+            if rest > 0 { @memmove(self.entries.items.ptr, *self.entries.items[drop], rest * @sizeOf(HpackEncEntry)); }
             self.entries.len = rest;
         }
     }
@@ -688,16 +714,16 @@ HpackEncoder :: struct {
 private hpackWriteInt :: (out: *List(u8), v: i64, prefix: i64, flags: u8) {
     max := (1 << prefix) - 1;
     if v < max {
-        out.append(flags | v.(u8));
+        out.append(flags | v as u8);
         return;
     }
-    out.append(flags | max.(u8));
+    out.append(flags | max as u8);
     rest := v - max;
     while rest >= 0x80 {
-        out.append(((rest & 0x7F) | 0x80).(u8));
+        out.append(((rest & 0x7F) | 0x80) as u8);
         rest >>= 7;
     }
-    out.append(rest.(u8));
+    out.append(rest as u8);
 }
 
 private hpackWriteString :: (out: *List(u8), s: string) {
@@ -739,9 +765,10 @@ H2_STREAM_CLOSED      :: 0x5;
 H2_FRAME_SIZE_ERROR   :: 0x6;
 H2_REFUSED_STREAM :: 0x7;
 H2_CANCEL         :: 0x8;
+H2_ENHANCE_YOUR_CALM :: 0xb;
 
-// The frame size and window both sides start from; this side never announces
-// another.
+// The frame size and window both sides start from. The client announces no
+// other.
 H2_DEFAULT_FRAME_SIZE :: 16384;
 H2_DEFAULT_WINDOW :: 65535;
 H2_MAX_WINDOW :: 0x7FFFFFFF;
@@ -765,12 +792,14 @@ H2Window :: struct {
     send: i64 = H2_DEFAULT_WINDOW;
     // Bytes taken in that no WINDOW_UPDATE handed back yet.
     unacked: i64 = 0;
+    // The window that this side gives the peer.
+    limit: i64 = H2_DEFAULT_WINDOW;
 
     // Counts `n` bytes taken in. Gives the increment of the WINDOW_UPDATE
-    // that hands them back once half of the window is used, and null before.
+    // that hands them back once half of `limit` is used, and null before.
     handBack :: (self: *H2Window, n: i64) -> ?i64 {
         self.unacked += n;
-        if self.unacked < H2_DEFAULT_WINDOW / 2 { return null; }
+        if self.unacked < self.limit / 2 { return null; }
         back := self.unacked;
         self.unacked = 0;
         back
@@ -1124,7 +1153,7 @@ H2Stream :: struct {
             self.inboxAt = 0;
         } else if self.inboxAt >= 4096 and self.inboxAt * 2 >= self.inbox.len {
             rest := self.inbox.len - self.inboxAt;
-            c.memmove(self.inbox.items.ptr, *self.inbox.items[self.inboxAt], rest);
+            @memmove(self.inbox.items.ptr, *self.inbox.items[self.inboxAt], rest);
             self.inbox.items.len = rest;
             self.inboxAt = 0;
         }
@@ -1168,6 +1197,146 @@ H2Stream :: struct {
         self.cancel();
         self.conn.release(self);
     }
+}
+
+// The watch of the socket of an `H2Conn` on the loop of a `.pinned` worker:
+// one `watchReady`, and a `watchWriteOnce` where a wait wants to write. Each
+// event bumps `seq` and wakes the word of each fiber that waits on the
+// socket. It lives on the heap, so the `H2Conn` can move. `hold` is its first
+// field: `endHeldWatch` ends it from any thread.
+private H2ClientWatch :: struct {
+    hold: evm.evented.WatchHold = .{};
+    rop: H2WatchOp = .{};
+    wop: H2WatchOp = .{};
+    a: Allocator;
+    core: *evm.evented.Core;
+    fd: i32;
+    // Only the worker of the watch writes it. A reader on another worker
+    // can read it before it moves the watch to its own worker.
+    seq: atomic.Atomic(u32) = .{ value = 0 };
+    // The word of the reader in `readWait`, and of the writer in
+    // `waitSocket`, while they wait.
+    target: ?*u32 = null;
+    wtarget: ?*u32 = null;
+    // An op of the watch whose last event did not come yet.
+    rdLive: bool = false;
+    wrLive: bool = false;
+    ending: bool = false;
+    // The fibers in `await`, and `endWatch` while it waits for the end. The
+    // last of them frees the watch once `retired`.
+    waiters: u8 = 0;
+    retired: bool = false;
+
+    // Waits until an event of the socket comes after `mark`, `word` moves
+    // from `seen`, the clock of `time.monoNs` reaches `deadlineNs`, or a
+    // cancel. Arms the write watch where `write`, and the read watch again
+    // where io_uring ended it. Gives null at once where the loop refuses to
+    // arm a watch that the wait needs, and gives null where the watch ended
+    // during the wait. The writer waits with `writer`.
+    await :: (self: *H2ClientWatch, write: bool, word: *u32, seen: u32, deadlineNs: ?i64, mark: u32, writer: bool) -> (?hw.H2WaitEnd, !IoErr.Canceled) {
+        if !self.rdLive { self.rdLive = evm.evented.watchReady(self.core, self.fd, *self.rop.op); }
+        if write and !self.wrLive {
+            self.wrLive = evm.evented.watchWriteOnce(self.core, self.fd, *self.wop.op);
+        }
+        if !self.rdLive or (write and !self.wrLive) { return null; }
+        if self.seq.load(.relaxed) != mark { return .ready; }
+        if writer { self.wtarget = word; } else { self.target = word; }
+        self.waiters += 1;
+        canceled := false;
+        context.io.futexWait(word, seen, io.untilNs(deadlineNs)) catch { canceled = true; };
+        self.waiters -= 1;
+        if self.retired {
+            if self.waiters == 0 { self.a.deallocBytes(self); }
+            if canceled { raise .Canceled; }
+            return null;
+        }
+        taken := if writer then self.wtarget == null else self.target == null;
+        if writer { self.wtarget = null; } else { self.target = null; }
+        if canceled { raise .Canceled; }
+        if taken { return .ready; }
+        if @atomicLoad(u32, word, .acquire) != seen { return .woken; }
+        if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+        .woken
+    }
+
+    // An event of the socket.
+    arrived :: (self: *H2ClientWatch) {
+        if self.ending {
+            if !self.rdLive and !self.wrLive { evm.evented.heldWatchEnded(*self.hold); }
+            return;
+        }
+        self.seq.store(self.seq.load(.relaxed) + 1, .relaxed);
+        if t := self.target {
+            self.target = null;
+            h2Bump(t);
+        }
+        if t := self.wtarget {
+            self.wtarget = null;
+            h2Bump(t);
+        }
+    }
+}
+
+private H2WatchOp :: struct {
+    op: event.RingOp = .{};
+    w: *H2ClientWatch = null;
+}
+
+private onH2WatchRead :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := (op as *void as *H2WatchOp).w;
+    if flags & event.READY_MORE == 0 { w.rdLive = false; }
+    w.arrived();
+}
+
+private onH2WatchWrite :: (op: *event.RingOp, res: i32, flags: u32) {
+    w := (op as *void as *H2WatchOp).w;
+    w.wrLive = false;
+    w.arrived();
+}
+
+// The thread of the worker of the watch: ends its ops. The last event, or
+// this call where none follows, ends the hold.
+private endH2ClientWatch :: (h: *evm.evented.WatchHold) {
+    w := h as *void as *H2ClientWatch;
+    w.ending = true;
+    if w.rdLive { w.rdLive = evm.evented.unwatchReady(w.core, w.fd, *w.rop.op); }
+    if w.wrLive { w.wrLive = evm.evented.unwatchWriteOnce(w.core, w.fd, *w.wop.op); }
+    if !w.rdLive and !w.wrLive { evm.evented.heldWatchEnded(h); }
+}
+
+private H2WakeWait :: (*H2Conn, bool, bool, *u32, u32, ?i64) -> (hw.H2WaitEnd, !H2Err);
+
+// The waker of the reader of an `H2Conn` off a worker loop.
+private H2ClientWake :: struct {
+    wake: hw.H2Wake = .{};
+    // `rouse` wakes through this pointer, so that the code of `H2Wake.wake`
+    // stays out of `rouse` and `rouse` stays small enough to inline.
+    rouseFn: (*hw.H2Wake) -> void = h2WakeRouse;
+}
+
+private h2WakeRouse :: (w: *hw.H2Wake) { w.wake(); }
+
+// The wait of the reader of `h` off a worker loop, through the waker of `h`.
+// The waker and its pipe open at the first wait. A cancel raises Canceled. A
+// waker that does not open, or a wait that fails, raises Recv.
+private h2WakeWait :: (h: *H2Conn, read: bool, write: bool, word: *u32, seen: u32, deadlineNs: ?i64) -> (hw.H2WaitEnd, !H2Err) {
+    wk := h.waker ?? {
+        n := mem.create(h.a, H2ClientWake);
+        if n == null { raise .Recv; }
+        n.* = .{};
+        if !n.wake.open() {
+            h.a.deallocBytes(n);
+            raise .Recv;
+        }
+        h.waker = n;
+        n
+    };
+    r, e := wk.wake.wait(h.conn.fd, read, write, word, seen, deadlineNs);
+    if e {
+        if e == .Canceled { raise .Canceled; }
+        raise .Recv;
+    }
+    r
 }
 
 // A connection, its HPACK decoder, its streams and its buffers from `a`, the
@@ -1227,6 +1396,18 @@ H2Conn :: struct {
     pingDeadlineNs: ?i64 = null;
     pingSeq: u64 = 0;
     pingPayload: [8]u8 = .[0, 0, 0, 0, 0, 0, 0, 0];
+    // The watch of the socket on the loop of a `.pinned` worker, from the
+    // first wait of a reader there until `close`, or until a wait on
+    // another worker or under another `Io`.
+    watch: ?*H2ClientWatch = null;
+    // The waker of the reader off a worker loop, from its first wait there
+    // until `close`.
+    waker: ?*H2ClientWake = null;
+    // `readerAwait` calls the wait off a worker loop through a volatile load
+    // of this pointer, so that LLVM does not inline that wait into
+    // `readWait`: its frame and its code there slow the wait on a worker
+    // loop.
+    wakeWait: H2WakeWait = h2WakeWait;
 
     // Opens the connection and sends the preface and this side's settings.
     // With `opts.tls`, the dialer must offer "h2" through ALPN, and the
@@ -1276,7 +1457,13 @@ H2Conn :: struct {
 
     // Closes the connection. Its streams must be closed first.
     close :: (self: *H2Conn) {
+        self.endWatch();
         Client.closeConn(*self.conn);
+        if wk := self.waker {
+            wk.wake.close();
+            self.a.deallocBytes(wk);
+            self.waker = null;
+        }
         self.decoder.deinit();
         self.encoder.deinit();
         self.inbuf.deinit();
@@ -1440,6 +1627,68 @@ H2Conn :: struct {
         self.table[i] = s;
     }
 
+    // The watch of the socket where it is on the calling worker under the
+    // `Io` of its core. A watch elsewhere ends first. Null where there is
+    // none.
+    liveWatch :: (self: *H2Conn) -> ?*H2ClientWatch {
+        w := self.watch ?? { return null; };
+        if w.hold.ended.load(.acquire) == 0 and w.core == evm.evented.activeCore() and w.hold.worker == evm.evented.currentWorker() { return w; }
+        self.endWatch();
+        null
+    }
+
+    // The watch of the socket, made at the first wait on a worker of a
+    // `.pinned` core. Null elsewhere, where the memory is short, or where
+    // the loop refuses the socket.
+    watchOn :: (self: *H2Conn) -> ?*H2ClientWatch {
+        if w := self.liveWatch() { return w; }
+        core := evm.evented.activeCore() ?? { return null; };
+        w := mem.create(self.a, H2ClientWatch);
+        if w == null { return null; }
+        w.* = .{ a = self.a, core = core, fd = self.conn.fd };
+        w.rop.w = w;
+        w.rop.op.handler = onH2WatchRead;
+        w.wop.w = w;
+        w.wop.op.handler = onH2WatchWrite;
+        if !evm.evented.watchReady(core, w.fd, *w.rop.op) {
+            self.a.deallocBytes(w);
+            return null;
+        }
+        w.rdLive = true;
+        evm.evented.holdWatch(core, *w.hold, endH2ClientWatch);
+        self.watch = w;
+        w
+    }
+
+    // The count of the events of the watch, which a read or a write takes
+    // before it can give nothing. A watch starts at 0 and reports what the
+    // socket holds when it starts.
+    watchSeq :: (self: *H2Conn) -> u32 {
+        if w := self.watch { return w.seq.load(.relaxed); }
+        0
+    }
+
+    // Ends the watch of the socket, on its worker, and returns once no
+    // event of it follows. A fiber that waits on the watch goes on, and
+    // the last of them frees it.
+    endWatch :: (self: *H2Conn) {
+        w := self.watch ?? { return; };
+        self.watch = null;
+        w.retired = true;
+        if t := w.target {
+            w.target = null;
+            h2Bump(t);
+        }
+        if t := w.wtarget {
+            w.wtarget = null;
+            h2Bump(t);
+        }
+        w.waiters += 1;
+        evm.evented.endHeldWatch(*w.hold);
+        w.waiters -= 1;
+        if w.waiters == 0 { w.a.deallocBytes(w); }
+    }
+
     // Takes `s` out of the open streams. The stream that takes its place in
     // the table moves back toward its own place.
     release :: (self: *H2Conn, s: *H2Stream) {
@@ -1547,13 +1796,26 @@ H2Conn :: struct {
     // A fiber that is woken waits no more: a second rouse before it runs
     // wakes nobody.
     rouse :: (self: *H2Conn, s: *H2Stream) {
+        woke := false;
         if s.recvWaiting {
             s.recvWaiting = false;
             h2Bump(*s.recvWord);
+            woke = true;
         }
         if s.sendWaiting {
             s.sendWaiting = false;
             h2Bump(*s.sendWord);
+            woke = true;
+        }
+        if woke {
+            if wk := self.waker {
+                if r := self.reader {
+                    if r == s {
+                        f := mem.volatileLoad(*wk.rouseFn);
+                        f(*wk.wake);
+                    }
+                }
+            }
         }
     }
 
@@ -1643,7 +1905,7 @@ H2Conn :: struct {
             t.hold(data);
         }
         t.uncounted += data.len;
-        if (frame.flags & H2_FLAG_END_STREAM) != 0 {
+        if frame.flags & H2_FLAG_END_STREAM != 0 {
             t.ended = true;
         } else if frame.payload.len > data.len {
             self.handBackStream(t, frame.payload.len - data.len);
@@ -1657,18 +1919,18 @@ H2Conn :: struct {
             open := self.blockStream ?? { raise .Protocol; };
             if open != frame.stream { raise .Protocol; }
             h2Put(*self.fragments, frame.payload);
-            if (frame.flags & H2_FLAG_END_HEADERS) == 0 { return; }
+            if frame.flags & H2_FLAG_END_HEADERS == 0 { return; }
             self.blockStream = null;
             try self.headerBlock(frame.stream, self.fragments.items, self.blockEnd);
             return;
         }
         fragment := try h2Unpad(frame);
-        if (frame.flags & H2_FLAG_PRIORITY) != 0 {
+        if frame.flags & H2_FLAG_PRIORITY != 0 {
             if fragment.len < 5 { raise .Protocol; }
             fragment = fragment[5..];
         }
-        end := (frame.flags & H2_FLAG_END_STREAM) != 0;
-        if (frame.flags & H2_FLAG_END_HEADERS) != 0 {
+        end := frame.flags & H2_FLAG_END_STREAM != 0;
+        if frame.flags & H2_FLAG_END_HEADERS != 0 {
             try self.headerBlock(frame.stream, fragment, end);
             return;
         }
@@ -1710,11 +1972,11 @@ H2Conn :: struct {
     // a wait.
     connectionFrame :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
         if frame.kind == H2_SETTINGS {
-            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            if frame.flags & H2_FLAG_ACK != 0 { return; }
             if frame.payload.len % 6 != 0 { raise .Protocol; }
             at := 0;
             while at < frame.payload.len {
-                id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
+                id := (frame.payload[at] as i64 << 8) | frame.payload[at + 1] as i64;
                 value := h2U32(frame.payload, at + 2);
                 if id == H2_SETTINGS_HEADER_TABLE_SIZE {
                     self.encoder.setPeerMax(value);
@@ -1736,7 +1998,7 @@ H2Conn :: struct {
         }
         if frame.kind == H2_PING {
             if frame.payload.len != 8 { raise .Protocol; }
-            if (frame.flags & H2_FLAG_ACK) != 0 {
+            if frame.flags & H2_FLAG_ACK != 0 {
                 if self.pingDeadlineNs != null and h2BytesEq(frame.payload, self.pingPayload[..]) {
                     self.pingDeadlineNs = null;
                 }
@@ -1812,7 +2074,7 @@ H2Conn :: struct {
         }
         if self.inAt + n > self.inbuf.cap {
             rest := self.inbuf.len - self.inAt;
-            if rest > 0 and self.inAt > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items[self.inAt], rest); }
+            if rest > 0 and self.inAt > 0 { @memmove(self.inbuf.items.ptr, *self.inbuf.items[self.inAt], rest); }
             self.inbuf.items.len = rest;
             self.inAt = 0;
             self.inbuf.ensureCapacity(n);
@@ -1823,15 +2085,16 @@ H2Conn :: struct {
                 if time.monoNs() >= pd { raise .Recv; }
             }
             room := self.inbuf.cap - self.inbuf.len;
+            mark := self.watchSeq();
             if tls := self.conn.tls {
                 got, step := tls.read(*self.inbuf.items.ptr[self.inbuf.len], room);
                 if step == TlsStep.Done {
                     self.inbuf.items.len += got;
                     if self.keepaliveIntervalMs != null { self.lastRecvNs = time.monoNs(); }
                 } else if step == TlsStep.WantRead {
-                    if !(try self.readWait(s, want, .read)) { return false; }
+                    if !(try self.readWait(s, want, .read, mark)) { return false; }
                 } else if step == TlsStep.WantWrite {
-                    if !(try self.readWait(s, want, .write)) { return false; }
+                    if !(try self.readWait(s, want, .write, mark)) { return false; }
                 } else {
                     raise .Recv;
                 }
@@ -1845,7 +2108,7 @@ H2Conn :: struct {
                 } else {
                     e := socket.errno();
                     if socket.isWouldblock(e) {
-                        if !(try self.readWait(s, want, .read)) { return false; }
+                        if !(try self.readWait(s, want, .read, mark)) { return false; }
                     } else if e != posix.EINTR {
                         raise .Recv;
                     }
@@ -1888,16 +2151,19 @@ H2Conn :: struct {
     // wait: a wake that comes after the loop reported the socket, before the
     // fiber runs, gives no `.woken`. A wait that the deadline of `s` ends
     // raises Deadline, one that the io timeout ends raises Recv, and one that
-    // a cancel of the task ends raises Canceled.
-    readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant) -> (bool, !H2Err) {
+    // a cancel of the task ends raises Canceled. An event of the watch after
+    // `sockMark`, the `watchSeq` before the read that gave nothing, ends the
+    // wait at once.
+    readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant, sockMark: u32) -> (bool, !H2Err) {
         mark := s.arrived;
         kaEnd := try self.keepaliveDeadline();
-        wants := FdWants{ read = socketWant == .read, write = socketWant == .write };
+        wantRead := socketWant == .read;
+        wantWrite := socketWant == .write;
         left := self.writeNow();
         // A write that failed broke the connection: the caller sees it.
         if self.broken != null { return false; }
         if w := left {
-            if w == .read { wants.read = true; } else { wants.write = true; }
+            if w == .read { wantRead = true; } else { wantWrite = true; }
         }
         end := s.deadline;
         if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
@@ -1906,10 +2172,10 @@ H2Conn :: struct {
         seen := @atomicLoad(u32, word, .acquire);
         if want == .recv { s.recvWaiting = true; } else { s.sendWaiting = true; }
         self.readerWrites = left != null;
-        r, e := io.awaitReadyOrWake(self.conn.fd, wants, word, seen, waitEnd);
+        r, e := self.readerAwait(wantRead, wantWrite, word, seen, waitEnd, sockMark);
         self.readerWrites = false;
         if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
-        if e { raise .Canceled; }
+        if e { raise e; }
         if s.arrived != mark { return false; }
         if r == .timedOut {
             if eEnd := end {
@@ -1928,16 +2194,44 @@ H2Conn :: struct {
         true
     }
 
+    // The wait of `readWait`: through the watch on a worker of a `.pinned`
+    // core, else through the waker. A watch that the loop does not arm ends,
+    // and the wait goes on through the waker. A cancel raises Canceled.
+    readerAwait :: (self: *H2Conn, read: bool, write: bool, word: *u32, seen: u32, deadlineNs: ?i64, sockMark: u32) -> (hw.H2WaitEnd, !H2Err) {
+        if w := self.watchOn() {
+            ended := w.await(write, word, seen, deadlineNs, sockMark, false) catch { raise .Canceled; };
+            if r := ended { return r; }
+            // A watch that another fiber ended may have a new one in its
+            // place.
+            if self.watch == w { self.endWatch(); }
+        }
+        wait := mem.volatileLoad(*self.wakeWait);
+        return try wait(self, read, write, word, seen, deadlineNs);
+    }
+
     // Waits until the socket is ready for `want`, until `deadline` or,
     // without one, for at most the io timeout of `open`. A wait that the
     // deadline ends raises Deadline, one that the io timeout ends raises
-    // `fault`, and one that a cancel of the task ends raises Canceled.
-    waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err, deadline: ?i64) -> !H2Err {
+    // `fault`, and one that a cancel of the task ends raises Canceled. An
+    // event of the watch after `mark`, the `watchSeq` before the write that
+    // gave nothing, ends the wait at once.
+    waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err, deadline: ?i64, mark: u32) -> !H2Err {
         kaEnd := self.keepaliveDeadline() catch { raise fault; };
         end := deadline;
         if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
         waitEnd := h2Earliest(end, kaEnd);
-        ready := socket.awaitReady(self.conn.fd, want, waitEnd) catch { raise .Canceled; };
+        ended : ?hw.H2WaitEnd = null;
+        if w := self.liveWatch() {
+            word : u32 = 0;
+            ended = w.await(want == .write, *word, 0, waitEnd, mark, true) catch { raise .Canceled; };
+            if ended == null and self.watch == w { self.endWatch(); }
+        }
+        ready := false;
+        if r := ended {
+            ready = r != .timedOut;
+        } else {
+            ready = socket.awaitReady(self.conn.fd, want, waitEnd) catch { raise .Canceled; };
+        }
         if ready { return; }
         if eEnd := end {
             if time.monoNs() >= eEnd {
@@ -2016,10 +2310,11 @@ H2Conn :: struct {
     drain :: (self: *H2Conn, mark: i64, deadline: ?i64) -> !H2Err {
         try h2Bound(deadline);
         while self.outAt < self.outbuf.len {
+            seq := self.watchSeq();
             want := try self.write();
             if w := want {
                 if self.outStart + self.outAt >= mark { return; }
-                self.waitSocket(w, H2Err.Send, deadline) catch |e| {
+                self.waitSocket(w, H2Err.Send, deadline, seq) catch |e| {
                     if e == .Send { self.fail(.Send); }
                     raise e;
                 };
@@ -2070,7 +2365,7 @@ H2Conn :: struct {
     // takes nothing now. A write that fails breaks the connection.
     write :: (self: *H2Conn) -> (?FdWant, !H2Err) {
         if tls := self.conn.tls {
-            n := self.tlsPending ?? self.outbuf.len - self.outAt;
+            n := self.tlsPending ?? (self.outbuf.len - self.outAt);
             got, step := tls.write(*self.outbuf.items.ptr[self.outAt], n);
             if step == TlsStep.Done {
                 self.tlsPending = null;
@@ -2109,12 +2404,12 @@ private h2WindowUpdate :: (self: *H2Conn, stream: i64, increment: i64) {
 
 h2FrameHead :: (length: i64, kind: i64, flags: i64, stream: i64) -> [9]u8 {
     .[
-        (length >> 16).(u8), (length >> 8).(u8), length.(u8), kind.(u8), flags.(u8),
-        (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        (length >> 16) as u8, (length >> 8) as u8, length as u8, kind as u8, flags as u8,
+        (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
     ]
 }
 
-h2Length :: (head: []u8) -> i64 => (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+h2Length :: (head: []u8) -> i64 => (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
 
 h2Frame :: (head: []u8, length: i64) -> H2Frame {
     H2Frame{ kind = head[3], flags = head[4], stream = h2U32(head, 5) & H2_MAX_WINDOW, payload = head[9 .. 9 + length] }
@@ -2130,7 +2425,7 @@ h2Bump :: (word: *u32) {
 h2Put :: (out: *List(u8), bytes: []u8) {
     if bytes.len == 0 { return; }
     out.ensureCapacity(out.len + bytes.len);
-    c.memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
+    @memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
     out.items.len += bytes.len;
 }
 
@@ -2142,9 +2437,9 @@ private h2Clone :: (out: *List(H2Header), fields: []H2Header) {
 
 h2Min :: (a: i64, b: i64) -> i64 => if a < b then a else b;
 
-h2U32 :: (bytes: []u8, at: i64) -> i64 => endian.read(u32, bytes[at..], .big).(i64);
+h2U32 :: (bytes: []u8, at: i64) -> i64 => endian.read(u32, bytes[at..], .big) as i64;
 
-h2U32Bytes :: (v: i64) -> [4]u8 => endian.bytes(v.(u32), .big);
+h2U32Bytes :: (v: i64) -> [4]u8 => endian.bytes(v as u32, .big);
 
 h2PutU64 :: (dst: []u8, v: u64) => endian.write(dst, v, .big);
 
@@ -2173,9 +2468,9 @@ h2Increment :: (frame: H2Frame) -> (i64, !H2Err) {
 
 // A DATA or HEADERS payload without its padding.
 h2Unpad :: (frame: H2Frame) -> ([]u8, !H2Err) {
-    if (frame.flags & H2_FLAG_PADDED) == 0 { return frame.payload; }
+    if frame.flags & H2_FLAG_PADDED == 0 { return frame.payload; }
     if frame.payload.len < 1 { raise .Protocol; }
-    pad := frame.payload[0].(i64);
+    pad := frame.payload[0] as i64;
     if pad >= frame.payload.len { raise .Protocol; }
     frame.payload[1 .. frame.payload.len - pad]
 }

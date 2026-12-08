@@ -1,17 +1,49 @@
 // The sx entry of HttpArena (bench/httparena/README.md). It serves four
-// listeners, each on `--loops` threads that share the port with SO_REUSEPORT:
-//   8080  HTTP/1.1, WebSocket, and gRPC over h2c prior knowledge
+// ports on one `io.Evented` of `--loops` workers. On 8080 and 8081 each
+// worker has its own listener, which share the port with SO_REUSEPORT. On
+// 8082 and 8443 one listener gives the connections to the workers in turn,
+// so that each worker serves as many of the few long HTTP/2 connections:
+//   8080  HTTP/1.1, WebSocket, gRPC over h2c prior knowledge, and the
+//         PostgreSQL routes /async-db and /fortunes
 //   8081  HTTP/1.1 over TLS (ALPN http/1.1)
 //   8082  HTTP/2 over h2c prior knowledge
-//   8443  HTTP/2 over TLS (ALPN h2), and gRPC
-// It reads /data/dataset.json, /data/static and /certs/server.{crt,key}.
+//   8443  HTTP/2 over TLS (ALPN h2), and gRPC. HTTP/3 over QUIC on UDP 8443,
+//         where each worker has its own socket with SO_REUSEPORT
+// It reads /data/dataset.json, /data/static and /certs/server.{crt,key},
+// and reaches PostgreSQL at $DATABASE_URL with $DATABASE_MAX_CONN
+// connections.
+//
+// The gateway stacks (compose.gateway.yml, compose.gateway-h3.yml) run two
+// processes of this program. `--backend PORT` serves /baseline11, /baseline2,
+// /json and /async-db over HTTP/1.1 on PORT. `--edge URL` serves HTTP/2 over TLS on TCP
+// 8443 and HTTP/3 on UDP 8443: /static from /data/static, and the other
+// routes through a proxy.Upstream to URL.
+//
+// The production-stack (compose.production-stack.yml) adds `--auth URL` to
+// the edge: each /api/* request goes up only where `GET /_auth` of the
+// authsvc at URL gives 200, with the X-User-Id that it gives. The backend
+// also serves /public/baseline, /public/json/{count}, GET and POST
+// /api/items/{id} and GET /api/me. Their reads are cache-aside: the
+// std/cache of each worker, then the Redis of $REDIS_URL, then PostgreSQL.
+// router.staticDir serves /data/static from memory.
+// /json serializes each response through std/json, and the http.compress
+// middleware of the /json routes of 8080 compresses it. gRPC goes through
+// grpc.Server.
 @import "modules/std.sx";
 @import "modules/std/strconv.sx";
 @import "modules/std/ascii.sx";
-@import "modules/std/slice.sx";
 @import "modules/std/http.sx";
 @import "modules/std/http/websocket.sx";
-tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+@import "modules/std/grpc.sx";
+@import "modules/std/pg.sx";
+@import "modules/std/html.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/http/proxy.sx";
+@import "modules/std/redis.sx";
+@import "modules/std/cache.sx";
+page :: @import "fortunes.sx";
+tls :: @import "modules/std/http/tls.sx";
+h3 :: @import "modules/std/http/h3.sx";
 pb :: @import "benchmark.pb.sx";
 ..io;
 
@@ -19,241 +51,431 @@ inline if @run proto.refresh("benchmark.proto", "benchmark.pb.sx") {
     @error("benchmark.pb.sx was behind: build again");
 }
 
-USAGE :: "usage: server [--loops n] [--data dir] [--certs dir]";
+USAGE :: "usage: server [--loops n] [--data dir] [--certs dir] [--backend port | --edge url [--auth url]]";
 
-// One item of the dataset: its JSON text without the closing brace, and
-// price * quantity.
-Item :: struct {
-    head: string;
-    priceQuantity: i64;
+// One item of dataset.json.
+DatasetItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    tags: []string;
+    rating: Rating;
 }
 
-items : List(Item) = .{};
-// The directory that /static/ serves. Each request reads its file again, so
-// a file that changes on disk is served as it is now.
-staticDir : string = "/data/static";
-
-// One listener thread: the configuration of its server and its routes.
-Loop :: struct {
-    cfg: http.Config;
-    router: *http.Router;
-    fibers: bool;
-    thread: thread.Thread = .{};
+Rating :: struct {
+    score: i64;
+    count: i64;
 }
 
-serveLoop :: (arg: *void) -> *void abi(.c) {
-    l : *Loop = arg;
-    gpa := GPA.init();
-    ev : io.Evented = .{ threadLimit = 0 };
-    ev.setup() catch { c.exit(1); };
-    push .{ allocator = gpa, io = *ev } {
-        cfg := l.cfg;
-        cfg.fibers = l.fibers;
-        srv, e := http.Server.init(cfg, http.dispatch, @reinterpret(usize, l.router));
-        if e {
-            print("server: cannot listen on port {}\n", cfg.port);
-            c.exit(1);
-            return null;
-        }
-        srv.run();
-        srv.close();
+// One item of a /json response: the item of the dataset and its total.
+JsonItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    tags: []string;
+    rating: Rating;
+    total: i64;
+}
+
+JsonResponse :: struct {
+    count: i64;
+    items: []JsonItem;
+}
+
+items : []DatasetItem = .[];
+
+// The pool of $DATABASE_URL, or null where it is not set.
+db : ?*pg.Pool = null;
+
+ASYNC_DB_SQL :: "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3";
+
+// JSON text that goes into a response as it is: the jsonb `tags` column.
+RawJson :: struct {
+    text: string;
+}
+
+impl json.ToJson for RawJson {
+    toJson :: (self: *RawJson, w: *json.Writer) -> !json.Error {
+        w.put(self.text);
     }
-    ev.deinit();
-    null
 }
 
-// The sum of each query parameter whose value is an integer.
-querySum :: (path: string) -> i64 {
-    at := 0;
-    while at < path.len and path[at] != '?' { at += 1; }
-    sum := 0;
-    while at < path.len {
-        at += 1;
-        start := at;
-        while at < path.len and path[at] != '&' { at += 1; }
-        pair := path[start .. at];
-        eq := 0;
-        while eq < pair.len and pair[eq] != '=' { eq += 1; }
-        if eq < pair.len {
-            sum += strconv.parseInt(i64, pair[eq + 1 ..]) catch 0;
-        }
-    }
-    sum
+DbItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    tags: RawJson;
+    rating: Rating;
 }
 
+DbResponse :: struct {
+    items: []DbItem;
+    count: i64;
+}
+
+Fortune :: struct {
+    id: i64;
+    message: string;
+}
+
+FortunesPage :: struct {
+    fortunes: []Fortune;
+}
+
+fortunesPage : html.Template = .{};
+
+// production-stack: the Redis of $REDIS_URL, or null where it is not set,
+// and the caches of the items and the users in front of it.
+kv : ?*redis.Pool = null;
+itemsL1 : ?*cache.Local = null;
+usersL1 : ?*cache.Local = null;
+
+ITEM_TTL_MS :: 1000;
+USER_TTL_MS :: 30000;
+
+ITEM_SQL :: "SELECT id, name, category, price, quantity, active, rating_score, rating_count FROM items WHERE id = $1";
+USER_SQL :: "SELECT id, name, email, plan FROM users WHERE id = $1";
+UPDATE_SQL :: "UPDATE items SET name = $1, price = $2, quantity = $3 WHERE id = $4";
+
+ApiItem :: struct {
+    id: i64;
+    name: string;
+    category: string;
+    price: i64;
+    quantity: i64;
+    active: bool;
+    rating: Rating;
+}
+
+User :: struct {
+    id: i64;
+    name: string;
+    email: string;
+    plan: string;
+}
+
+ItemUpdate :: struct {
+    name: string;
+    price: i64;
+    quantity: i64;
+}
+
+// The edge of production-stack: the authsvc and the backend.
+authsvc : ?*proxy.Upstream = null;
+backendUp : ?*proxy.Upstream = null;
+
+// The gRPC server of 8080 and 8443. It has no port: it is mounted on their
+// routers, which hand it the calls of BenchmarkService.
+rpc : grpc.Server = ---;
+
+Sum :: struct {}
+
+impl pb.BenchmarkService for Sum {
+    getSum :: (self: *Sum, req: pb.SumRequest) -> (pb.SumReply, !grpc.Error) => pb.SumReply{ result = req.a + req.b };
+}
 hBaseline :: (rc: *http.RouteCtx) {
-    sum := querySum(rc.req.path);
-    sum += strconv.parseInt(i64, ascii.trimSpace(rc.req.body)) catch 0;
-    rc.resp.contentType = "text/plain";
-    rc.resp.body = intToString(sum);
+    sum := 0;
+    total := *sum;
+    rc.queryEach(|name: string, value: string|_{ total } {
+        total.* += strconv.parseInt(i64, value) catch 0;
+    });
+    if rc.req.body.len > 0 {
+        sum += strconv.parseInt(i64, ascii.trimSpace(rc.req.body)) catch 0;
+    }
+    rc.resp.writeInt(sum) catch {};
 }
 
-hPipeline :: (rc: *http.RouteCtx) {
-    rc.resp.contentType = "text/plain";
-    rc.resp.body = "ok";
-}
+hPipeline :: (rc: *http.RouteCtx) { rc.text(200, "ok"); }
 
 hDelay :: (rc: *http.RouteCtx) {
-    ms := strconv.parseInt(i64, rc.param("ms")) catch {
-        rc.resp.status = 400;
-        rc.resp.body = "the delay is not an integer";
+    ms := strconv.parseInt(i64, rc.param("ms") ?? "") catch {
+        rc.text(400, "the delay is not an integer");
         return;
     };
     if ms > 0 {
         io.sleep(io.ms(ms)) catch { return; };
     }
-    rc.resp.contentType = "text/plain";
-    rc.resp.body = intToString(ms);
+    rc.resp.writeInt(ms) catch {};
 }
 
 hJson :: (rc: *http.RouteCtx) {
-    count := strconv.parseInt(i64, rc.param("count")) catch 0;
+    count := strconv.parseInt(i64, rc.param("count") ?? "") catch 0;
     if count < 0 { count = 0; }
     if count > items.len { count = items.len; }
-    m := strconv.parseInt(i64, rc.queryGet("m")) catch 1;
-    sb := StringBuilder.init();
-    sb.write("{\"count\":");
-    sb.write(intToString(count));
-    sb.write(",\"items\":[");
-    i := 0;
-    while i < count {
-        it := items.items[i];
-        if i > 0 { sb.write(","); }
-        sb.write(it.head);
-        sb.write(",\"total\":");
-        sb.write(intToString(it.priceQuantity * m));
-        sb.write("}");
-        i += 1;
+    m := strconv.parseInt(i64, rc.query("m") ?? "1") catch 1;
+    out := mem.alloc(context.allocator, JsonItem, count);
+    for it, i in items[.. count], 0.. {
+        out[i] = JsonItem{
+            id = it.id, name = it.name, category = it.category, price = it.price,
+            quantity = it.quantity, active = it.active, tags = it.tags, rating = it.rating,
+            total = it.price * it.quantity * m,
+        };
     }
-    sb.write("]}");
-    rc.resp.contentType = "application/json";
-    rc.resp.body = sb.finish();
+    rc.json(200, JsonResponse{ count = count, items = out });
+}
+
+queryInt :: (rc: *http.RouteCtx, name: string, default: i64) -> i64 {
+    v := rc.query(name) ?? { return default; };
+    strconv.parseInt(i64, v) catch default
+}
+
+hAsyncDb :: (rc: *http.RouteCtx) {
+    lo := queryInt(rc, "min", 10);
+    hi := queryInt(rc, "max", 50);
+    limit := queryInt(rc, "limit", 50);
+    if limit < 1 { limit = 1; }
+    if limit > 50 { limit = 50; }
+    out : List(DbItem) = .{};
+    if p := db {
+        rows, e := p.query(ASYNC_DB_SQL, .[.integer(lo), .integer(hi), .integer(limit)]);
+        if !e {
+            a := context.allocator;
+            while rows.next() {
+                out.append(DbItem{
+                    id = rows.get(i64, 0),
+                    name = mem.clone(a, rows.get(string, 1)),
+                    category = mem.clone(a, rows.get(string, 2)),
+                    price = rows.get(i64, 3),
+                    quantity = rows.get(i64, 4),
+                    active = rows.get(bool, 5),
+                    tags = RawJson{ text = mem.clone(a, rows.get(string, 6)) },
+                    rating = Rating{ score = rows.get(i64, 7), count = rows.get(i64, 8) },
+                });
+            }
+            if rows.err != null { out.clear(); }
+        }
+    }
+    rc.json(200, DbResponse{ items = out.items, count = out.len });
+}
+
+byMessage :: (a: Fortune, b: Fortune) -> bool {
+    n := if a.message.len < b.message.len then a.message.len else b.message.len;
+    for i in 0..n {
+        if a.message[i] != b.message[i] { return a.message[i] < b.message[i]; }
+    }
+    a.message.len < b.message.len
+}
+
+hFortunes :: (rc: *http.RouteCtx) {
+    list : List(Fortune) = .{};
+    list.ensureCapacity(256);
+    if p := db {
+        rows, e := p.query("SELECT id, message FROM fortune", .[]);
+        if !e {
+            a := context.allocator;
+            while rows.next() {
+                list.append(Fortune{ id = rows.get(i64, 0), message = mem.clone(a, rows.get(string, 1)) });
+            }
+        }
+    }
+    list.append(Fortune{ id = 0, message = "Additional fortune added at request time." });
+    slice.sortBy(list.items, byMessage);
+    b := StringBuilder.init();
+    b.reserve(32768);
+    fortunesPage.render(*b, FortunesPage{ fortunes = list.items });
+    rc.resp.contentType = "text/html; charset=utf-8";
+    rc.resp.body = b.finish();
 }
 
 hEcho :: (rc: *http.RouteCtx) {
     rc.resp.contentType = "application/octet-stream";
-    rc.resp.allowCompression = false;
     rc.resp.body = rc.req.body;
-}
-
-hStatic :: (rc: *http.RouteCtx) {
-    name := rc.param("name");
-    if name.len > 0 and name[0] != '.' {
-        body, bodyErr := fs.readFile(concat(staticDir, concat("/", name)));
-        if !bodyErr {
-            rc.resp.contentType = contentTypeOf(name);
-            rc.resp.body = body;
-            return;
-        }
-    }
-    rc.resp.status = 404;
-    rc.resp.body = "404 Not Found";
-}
-
-// benchmark.BenchmarkService/GetSum: one length-prefixed SumRequest in, one
-// SumReply out, and grpc-status 0 in the trailers.
-hGetSum :: (rc: *http.RouteCtx) {
-    resp := rc.resp;
-    if resp.stream == null {
-        resp.status = 505;
-        resp.body = "gRPC takes HTTP/2";
-        return;
-    }
-    resp.contentType = "application/grpc";
-    resp.allowCompression = false;
-    body := rc.req.body;
-    if body.len < 5 or body[0] != 0 {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the request is not one uncompressed message");
-        return;
-    }
-    n := (body[1].(i64) << 24) | (body[2].(i64) << 16) | (body[3].(i64) << 8) | body[4].(i64);
-    if 5 + n != body.len {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the length prefix does not match the request");
-        return;
-    }
-    req := proto.decode(pb.SumRequest, body[5 ..]) catch {
-        resp.addTrailer("grpc-status", "13");
-        resp.addTrailer("grpc-message", "the request is not a SumRequest");
-        return;
-    };
-    reply := proto.encode(pb.SumReply{ result = req.a + req.b });
-    out := mem.alloc(context.allocator, u8, 5 + reply.len);
-    out[0] = 0;
-    out[1] = ((reply.len >> 24) & 255).(u8);
-    out[2] = ((reply.len >> 16) & 255).(u8);
-    out[3] = ((reply.len >> 8) & 255).(u8);
-    out[4] = (reply.len & 255).(u8);
-    c.memcpy(*out[5], reply.ptr, reply.len);
-    resp.body = out;
-    resp.addTrailer("grpc-status", "0");
 }
 
 onText :: (conn: *websocket.Conn, msg: string, ctx: *void) { conn.sendText(msg) catch {}; }
 
-hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText }); }
+onBinary :: (conn: *websocket.Conn, msg: []u8, ctx: *void) { conn.sendBinary(msg) catch {}; }
 
-contentTypeOf :: (name: string) -> string {
-    if slice.endsWith(name, ".css") { return "text/css"; }
-    if slice.endsWith(name, ".js") { return "application/javascript"; }
-    if slice.endsWith(name, ".json") { return "application/json"; }
-    if slice.endsWith(name, ".html") { return "text/html"; }
-    if slice.endsWith(name, ".svg") { return "image/svg+xml"; }
-    if slice.endsWith(name, ".png") { return "image/png"; }
-    if slice.endsWith(name, ".jpg") or slice.endsWith(name, ".jpeg") { return "image/jpeg"; }
-    if slice.endsWith(name, ".webp") { return "image/webp"; }
-    if slice.endsWith(name, ".ico") { return "image/x-icon"; }
-    if slice.endsWith(name, ".woff2") { return "font/woff2"; }
-    if slice.endsWith(name, ".woff") { return "font/woff"; }
-    if slice.endsWith(name, ".txt") { return "text/plain"; }
-    if slice.endsWith(name, ".xml") { return "application/xml"; }
-    "application/octet-stream"
+hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onBinary = onBinary }); }
+
+// The JSON of the item `id` of PostgreSQL, or null where it has none.
+loadItem :: (id: i64) -> ?string {
+    p := db ?? { return null; };
+    rows, e := p.query(ITEM_SQL, .[.integer(id)]);
+    if e { return null; }
+    defer rows.close();
+    if !rows.next() { return null; }
+    item := ApiItem{
+        id = rows.get(i64, 0), name = rows.get(string, 1), category = rows.get(string, 2),
+        price = rows.get(i64, 3), quantity = rows.get(i64, 4), active = rows.get(bool, 5),
+        rating = Rating{ score = rows.get(i64, 6), count = rows.get(i64, 7) },
+    };
+    text := json.stringify(item) catch { return null; };
+    text
+}
+
+// The JSON of the user `id` of PostgreSQL, or null where it has none.
+loadUser :: (id: i64) -> ?string {
+    p := db ?? { return null; };
+    rows, e := p.query(USER_SQL, .[.integer(id)]);
+    if e { return null; }
+    defer rows.close();
+    if !rows.next() { return null; }
+    user := User{ id = rows.get(i64, 0), name = rows.get(string, 1), email = rows.get(string, 2), plan = rows.get(string, 3) };
+    text := json.stringify(user) catch { return null; };
+    text
+}
+
+// Answers the JSON of `id`: from `l1`, else from Redis by `prefix` and
+// `id`, else from `load`, whose text goes in both for `ttlMs`. X-Cache is
+// MISS where the text came from `load`, and HIT else.
+cacheAside :: (rc: *http.RouteCtx, l1: *cache.Local, prefix: string, id: i64, ttlMs: i64, load: $F/(i64) -> ?string) {
+    at := l1.epoch(id);
+    if text := l1.get(id) {
+        answer(rc, text, "HIT");
+        return;
+    }
+    digits : [24]u8 = ---;
+    key := concat(prefix, strconv.formatInt(digits[..], id)?!);
+    if r := kv {
+        v, e := r.get(key);
+        if !e {
+            if text := v {
+                l1.put(id, text, at);
+                answer(rc, text, "HIT");
+                return;
+            }
+        }
+    }
+    text := load(id) ?? {
+        rc.text(404, "");
+        return;
+    };
+    if r := kv { r.set(key, text, ttlMs) catch {}; }
+    l1.put(id, text, at);
+    answer(rc, text, "MISS");
+}
+
+answer :: (rc: *http.RouteCtx, text: string, state: string) {
+    rc.resp.addHeader("x-cache", state);
+    rc.resp.contentType = "application/json";
+    rc.resp.body = text;
+}
+
+hItem :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, rc.param("id") ?? "") catch {
+        rc.text(404, "");
+        return;
+    };
+    cacheAside(rc, itemsL1?!, "item:", id, ITEM_TTL_MS, loadItem);
+}
+
+hMe :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, http.findHeader(rc.req, "x-user-id")) catch {
+        rc.text(401, "");
+        return;
+    };
+    cacheAside(rc, usersL1?!, "user:", id, USER_TTL_MS, loadUser);
+}
+
+// Updates the item in PostgreSQL, then removes it from Redis, then from
+// the caches of the workers: std/cache keeps no text read before the
+// removal.
+hItemUpdate :: (rc: *http.RouteCtx) {
+    id := strconv.parseInt(i64, rc.param("id") ?? "") catch {
+        rc.text(404, "");
+        return;
+    };
+    u := json.parse(ItemUpdate, rc.req.body) catch {
+        rc.text(400, "the body is not an item");
+        return;
+    };
+    p := db ?? {
+        rc.text(503, "no database");
+        return;
+    };
+    n, e := p.exec(UPDATE_SQL, .[.text(u.name), .integer(u.price), .integer(u.quantity), .integer(id)]);
+    if e {
+        rc.text(500, "the update failed");
+        return;
+    }
+    if n == 0 {
+        rc.text(404, "");
+        return;
+    }
+    if r := kv {
+        digits : [24]u8 = ---;
+        _ = r.del(concat("item:", strconv.formatInt(digits[..], id)?!)) catch 0;
+    }
+    itemsL1?!.drop(id);
+    rc.resp.status = 204;
+}
+
+// An /api/* request of the edge: it goes up with the X-User-Id of the
+// authsvc where the authsvc gives 200 for its Authorization, and gets 401
+// else.
+hApi :: (rc: *http.RouteCtx) {
+    auth := authsvc?!;
+    line := concat("Authorization: ", http.findHeader(rc.req, "authorization"), "\r\n");
+    r, e := auth.send(.{ path = "/_auth", extraHeaders = line });
+    if e {
+        rc.text(502, "the authsvc failed");
+        return;
+    }
+    if r.status != 200 {
+        rc.resp.status = 401;
+        rc.resp.contentType = "application/json";
+        rc.resp.body = "{\"error\":\"unauthorized\"}";
+        return;
+    }
+    user := concat("X-User-Id: ", r.header("x-user-id"), "\r\n");
+    backendUp?!.forwardWith(rc, user) catch |fe| {
+        if fe == .Timeout {
+            rc.text(504, "the upstream did not answer in time");
+        } else {
+            rc.text(502, "the upstream failed");
+        }
+    };
 }
 
 loadDataset :: (path: string) -> bool {
     src := fs.readFile(path) catch { return false; };
-    doc := json.parse(json.Value, src) catch { return false; };
-    match doc {
-        case .array: |list| {
-            for v in list.items {
-                match v {
-                    case .object: |o| {
-                        price : i64 = 0;
-                        quantity : i64 = 0;
-                        k := 0;
-                        while k < o.len {
-                            member := o.items[k];
-                            match member.val {
-                                case .int: |n| {
-                                    if member.key == "price" { price = n; }
-                                    if member.key == "quantity" { quantity = n; }
-                                }
-                                else: {}
-                            }
-                            k += 1;
-                        }
-                        text := json.stringify(v) catch { return false; };
-                        items.append(Item{ head = text[.. text.len - 1], priceQuantity = price * quantity });
-                    }
-                    else: return false;
-                }
-            }
-        }
-        else: return false;
-    }
+    items = json.parse([]DatasetItem, src) catch { return false; };
     true
 }
 
-// docker stop sends SIGTERM to the server, which is the process 1 of its
-// container: a process 1 without a handler ignores it.
-onTerm :: (sig: i32) abi(.c) { c.exit(0); }
+// The pool of $DATABASE_URL, with $DATABASE_MAX_CONN connections (256 where
+// it is not set). It opens its connections on their first query.
+connectDb :: () {
+    url := process.env("DATABASE_URL") ?? { return; };
+    maxConns : i64 = 256;
+    if n := process.env("DATABASE_MAX_CONN") { maxConns = strconv.parseInt(i64, n) catch 256; }
+    db = pg.Pool.connect(.{ url = url, maxConns = maxConns }) catch |e| {
+        print("server: DATABASE_URL does not parse ({})\n", e);
+        null
+    };
+}
+
+// The Redis of $REDIS_URL, with $REDIS_MAX_CONN connections where it is set,
+// and the caches of the items and the users.
+connectCache :: () {
+    itemsL1 = cache.Local.init(ITEM_TTL_MS);
+    usersL1 = cache.Local.init(USER_TTL_MS);
+    url := process.env("REDIS_URL") ?? { return; };
+    cfg := redis.Config{ url = url };
+    if n := process.env("REDIS_MAX_CONN") { cfg.maxConns = strconv.parseInt(i64, n) catch cfg.maxConns; }
+    kv = redis.Pool.connect(cfg) catch |e| {
+        print("server: REDIS_URL does not parse ({})\n", e);
+        null
+    };
+}
 
 main :: () -> i32 {
-    c.signal(process.SIGTERM, @reinterpret(usize, onTerm));
     count := 1;
     data := "/data";
     certs := "/certs";
+    backend : ?i64 = null;
+    edge : ?string = null;
+    auth : ?string = null;
     args := cli.osArgs();
     i := 1;
     while i + 1 < args.len {
@@ -266,83 +488,196 @@ main :: () -> i32 {
             data = value;
         } else if flag == "--certs" {
             certs = value;
+        } else if flag == "--backend" {
+            backend = strconv.parseInt(i64, value) catch { print("{}\n", USAGE); return 2; };
+        } else if flag == "--edge" {
+            edge = value;
+        } else if flag == "--auth" {
+            auth = value;
         } else {
             print("{}\n", USAGE);
             return 2;
         }
     }
-    if i != args.len or count < 1 { print("{}\n", USAGE); return 2; }
+    if i != args.len or count < 1 or (backend != null and edge != null) or (auth != null and edge == null) { print("{}\n", USAGE); return 2; }
 
-    if !loadDataset(concat(data, "/dataset.json")) {
+    if edge == null and !loadDataset(concat(data, "/dataset.json")) {
         print("server: cannot read {}/dataset.json\n", data);
         return 1;
     }
-    staticDir = concat(data, "/static");
+    parsed, te := html.Template.parse(page.TEMPLATE);
+    if te { print("server: the fortunes template does not parse\n"); return 1; }
+    fortunesPage = parsed;
+    staticDir := concat(data, "/static");
+    rpc = grpc.Server.init(.{ port = null }) catch { print("server: no grpc.Server\n"); return 1; };
+    sum := Sum{};
+    pb.registerBenchmarkService(*rpc, *sum);
 
     cert := concat(certs, "/server.crt");
     key := concat(certs, "/server.key");
-    tls1 : tlsp.TlsServer = .{};
-    tls1.setupFiles(cert, key, context.allocator) catch { print("server: TLS setup failed\n"); return 1; };
-    tls1.setAlpn(.["http/1.1"]);
-    tls2 : tlsp.TlsServer = .{};
-    tls2.setupFiles(cert, key, context.allocator) catch { print("server: TLS setup failed\n"); return 1; };
-    tls2.setAlpn(.["h2"]);
 
-    plain := http.Router.init(0);
-    plain.get("/baseline11", hBaseline);
-    plain.post("/baseline11", hBaseline);
-    plain.get("/pipeline", hPipeline);
-    plain.get("/delay/:ms", hDelay);
-    plain.get("/json/:count", hJson);
-    plain.get("/ws", hWs);
-    plain.post("/benchmark.BenchmarkService/GetSum", hGetSum);
-
-    secure := http.Router.init(0);
-    secure.get("/baseline11", hBaseline);
-    secure.post("/baseline11", hBaseline);
-    secure.get("/json/:count", hJson);
-    secure.post("/echo", hEcho);
-    secure.get("/static/:name", hStatic);
-
-    h2c := http.Router.init(0);
-    h2c.get("/baseline2", hBaseline);
-    h2c.get("/json/:count", hJson);
-
-    h2 := http.Router.init(0);
-    h2.get("/baseline2", hBaseline);
-    h2.get("/static/:name", hStatic);
-    h2.post("/benchmark.BenchmarkService/GetSum", hGetSum);
-
+    // connections-1m and connections-1m-tls hold a million connections, which
+    // send one request each 4 s and take minutes to connect.
     base := http.Config{
-        bindAddr = "0.0.0.0", reusePort = true, backlog = 65535, maxConn = 8192,
-        requestCount = i64.max, handlerTimeoutMs = 0, h2MaxStreams = 256,
+        bindAddr = "0.0.0.0", reusePort = true, backlog = 65535,
+        timeoutRequestMs = 60000, timeoutKeepaliveMs = 120000,
+        handlerTimeoutMs = null, h2MaxStreams = 256,
     };
-    h1cfg := base;
-    h1cfg.port = 8080;
-    h1cfg.compressResponses = true;
-    h1cfg.compressLevel = 1;
-    tlscfg := base;
-    tlscfg.port = 8081;
-    tlscfg.tls = *tls1;
-    h2ccfg := base;
-    h2ccfg.port = 8082;
-    h2cfg := base;
-    h2cfg.port = 8443;
-    h2cfg.tls = *tls2;
 
-    loops := mem.alloc(context.allocator, Loop, 4 * count);
-    k := 0;
-    while k < count {
-        loops[4 * k] = Loop{ cfg = h1cfg, router = *plain, fibers = true };
-        loops[4 * k + 1] = Loop{ cfg = tlscfg, router = *secure, fibers = false };
-        loops[4 * k + 2] = Loop{ cfg = h2ccfg, router = *h2c, fibers = true };
-        loops[4 * k + 3] = Loop{ cfg = h2cfg, router = *h2, fibers = true };
-        k += 1;
+    ev : io.Evented = .{ threadLimit = count - 1 };
+    ev.setup() catch {
+        print("server: no io.Evented\n");
+        return 1;
+    };
+    code : i32 = 0;
+    push .{ io = *ev } {
+        connectDb();
+        cfgs : List(http.Config) = .{};
+        routers : List(*http.Router) = .{};
+        plain := http.Router.init(0);
+        secure := http.Router.init(0);
+        h2c := http.Router.init(0);
+        h2 := http.Router.init(0);
+        up : ?*proxy.Upstream = null;
+        if port := backend {
+            connectCache();
+            plain.get("/baseline11", hBaseline);
+            plain.get("/baseline2", hBaseline);
+            plain.get("/json/:count", hJson);
+            plain.get("/async-db", hAsyncDb);
+            plain.get("/public/baseline", hBaseline);
+            plain.get("/public/json/:count", hJson);
+            plain.get("/api/items/:id", hItem);
+            plain.post("/api/items/:id", hItemUpdate);
+            plain.get("/api/me", hMe);
+            cfg := base;
+            cfg.port = port;
+            cfgs.append(cfg);
+            routers.append(*plain);
+        } else if url := edge {
+            u, ue := proxy.Upstream.init(.{ upstream = url, maxConnsPerHost = 1024, maxIdlePerHost = 1024 });
+            if ue {
+                print("server: the upstream {} does not parse\n", url);
+                code = 2;
+            } else {
+                up = u;
+                backendUp = u;
+                tlsEdge := tls.Server.fromFiles(cert, key, .{ alpn = .["h2", "http/1.1"] }) catch { print("server: TLS setup failed\n"); return 1; };
+                quic := h3.Acceptor.fromFiles(cert, key) catch { print("server: QUIC setup failed\n"); return 1; };
+                h2.staticDir("/static", staticDir);
+                h2.`any("/baseline2", u.handler());
+                h2.`any("/json/*", u.handler());
+                h2.`any("/async-db", u.handler());
+                h2.`any("/public/*", u.handler());
+                if a := auth {
+                    av, ae := proxy.Upstream.init(.{ upstream = a, maxConnsPerHost = 1024, maxIdlePerHost = 1024 });
+                    if ae {
+                        print("server: the authsvc {} does not parse\n", a);
+                        code = 2;
+                    } else {
+                        authsvc = av;
+                        h2.get("/api/*", hApi);
+                        h2.post("/api/*", hApi);
+                    }
+                }
+                cfg := base;
+                cfg.port = 8443;
+                cfg.reusePort = false;
+                cfg.tls = tlsEdge;
+                cfg.h3 = quic;
+                cfgs.append(cfg);
+                routers.append(*h2);
+            }
+        } else {
+            tls1 := tls.Server.fromFiles(cert, key, .{ alpn = .["http/1.1"] }) catch { print("server: TLS setup failed\n"); return 1; };
+            tls2 := tls.Server.fromFiles(cert, key, .{ alpn = .["h2"] }) catch { print("server: TLS setup failed\n"); return 1; };
+            quic := h3.Acceptor.fromFiles(cert, key) catch { print("server: QUIC setup failed\n"); return 1; };
+
+            plain.get("/baseline11", hBaseline);
+            plain.post("/baseline11", hBaseline);
+            plain.get("/pipeline", hPipeline);
+            plain.get("/delay/:ms", hDelay);
+            // json-comp: only the /json routes of 8080 compress their responses.
+            zipped := plain.group("/json", .{ middleware = .[http.compress()] });
+            zipped.get("/:count", hJson);
+            plain.get("/ws", hWs);
+            plain.get("/async-db", hAsyncDb);
+            plain.get("/fortunes", hFortunes);
+            rpc.mount(*plain);
+
+            secure.get("/baseline11", hBaseline);
+            secure.post("/baseline11", hBaseline);
+            secure.get("/json/:count", hJson);
+            secure.post("/echo", hEcho);
+            secure.staticDir("/static", staticDir);
+
+            h2c.get("/baseline2", hBaseline);
+            h2c.get("/json/:count", hJson);
+
+            h2.get("/baseline2", hBaseline);
+            h2.staticDir("/static", staticDir);
+            rpc.mount(*h2);
+
+            h1cfg := base;
+            h1cfg.port = 8080;
+            tlscfg := base;
+            tlscfg.port = 8081;
+            tlscfg.tls = tls1;
+            h2ccfg := base;
+            h2ccfg.port = 8082;
+            h2ccfg.reusePort = false;
+            h2cfg := base;
+            h2cfg.port = 8443;
+            h2cfg.reusePort = false;
+            h2cfg.tls = tls2;
+            h2cfg.h3 = quic;
+            cfgs.append(h1cfg);
+            routers.append(*plain);
+            cfgs.append(tlscfg);
+            routers.append(*secure);
+            cfgs.append(h2ccfg);
+            routers.append(*h2c);
+            cfgs.append(h2cfg);
+            routers.append(*h2);
+        }
+        servers : [4]http.Server = ---;
+        started := 0;
+        g : io.Group = .{};
+        while code == 0 and started < cfgs.len {
+            srv, e := http.Server.init(cfgs.items[started], routers.items[started]);
+            if e {
+                print("server: cannot listen on port {}\n", cfgs.items[started].port);
+                code = 1;
+                break;
+            }
+            servers[started] = srv;
+            ps : *http.Server = *servers[started];
+            g.async(||_{ ps } { ps.run(); });
+            started += 1;
+        }
+        if code == 0 {
+            if port := backend {
+                print("server: {} workers on {}\n", count, port);
+            } else if url := edge {
+                print("server: {} workers on 8443 and UDP 8443, upstream {}, authsvc {}\n", count, url, auth ?? "none");
+            } else {
+                print("server: {} workers on each of 8080, 8081, 8082, 8443 and UDP 8443\n", count);
+            }
+            // docker stop sends SIGTERM to the server, which is the process 1
+            // of its container: a process 1 without a handler ignores it.
+            _ = process.waitSignal(.[process.SIGTERM, process.SIGINT]) catch 0;
+        }
+        for k in 0..started { servers[k].stop(); }
+        g.await() catch {};
+        for k in 0..started { servers[k].close(); }
+        if u := up { u.close(); }
+        if a := authsvc { a.close(); }
+        if p := db { p.close(); }
+        if r := kv { r.close(); }
+        if l := itemsL1 { l.close(); }
+        if l := usersL1 { l.close(); }
     }
-    for *l in loops {
-        l.thread = thread.Thread.spawn(serveLoop, l) catch { print("server: cannot start a thread\n"); return 1; };
-    }
-    print("server: {} loops on each of 8080, 8081, 8082, 8443\n", count);
-    for *l in loops { l.thread.join(); }
-    0
+    ev.deinit();
+    rpc.close();
+    code
 }

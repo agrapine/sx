@@ -3,10 +3,7 @@
 @import "modules/std/encoding.sx";
 @import "modules/std/compress.sx";
 ..@import "modules/std/http/types.sx";
-..@import "modules/std/http/tls.sx";
-@import "modules/std/c.sx";
-@import "modules/std/thread.sx";
-@import "modules/std/event.sx";
+..@import "modules/std/http/tls_conn.sx";
 @import "modules/std/codecs/gzip.sx";
 @import "modules/std/codecs/zlib.sx";
 @import "modules/std/codecs/brotli.sx";
@@ -29,23 +26,21 @@ private ChunkResult :: struct {
     resumeDecoded: i64 = 0;
 }
 
-// The checkpoint advances only at chunk boundaries, bounding rescans on partial reads.
+// The checkpoint advances only at chunk boundaries: `decoded` bytes of whole
+// chunks are at the front, and the framing goes on at `rp`.
 ChunkScan :: struct {
     rp: i64 = 0;
     decoded: i64 = 0;
 }
 
-// Compaction destroys framing, so validation must confirm the entire body first.
+// Decodes the chunked body in `src` in place, in one pass: the data of each
+// whole chunk moves to the front, after the `resume.decoded` bytes of the
+// chunks before it. A NEED_MORE gives the checkpoint that the next call
+// resumes at, after more bytes arrive at the end of `src`. A BAD, OVERFLOW
+// or TOO_BIG leaves `src` in no defined state.
 decodeChunked :: (src: [*]u8, avail: i64, maxBody: i64, resume: ChunkScan) -> ChunkResult {
-    scan := decodeChunkedPass(src, avail, maxBody, false, resume);
-    if scan.status != ChunkStatus.OK { return scan; }
-
-    return decodeChunkedPass(src, avail, maxBody, true, ChunkScan{});
-}
-
-private decodeChunkedPass :: (src: [*]u8, avail: i64, maxBody: i64, commit: bool, resume: ChunkScan) -> ChunkResult {
     rp : i64 = resume.rp;
-    wp : i64 = 0;
+    wp : i64 = resume.decoded;
     decoded : i64 = resume.decoded;
     cpRp : i64 = resume.rp;
     cpDecoded : i64 = resume.decoded;
@@ -95,13 +90,11 @@ private decodeChunkedPass :: (src: [*]u8, avail: i64, maxBody: i64, commit: bool
             return ChunkResult{ status = ChunkStatus.OK, decodedLen = decoded, rawLen = rp };
         }
 
-        if decoded + size > maxBody { return ChunkResult{ status = ChunkStatus.TOO_BIG }; }
+        if size > maxBody - decoded { return ChunkResult{ status = ChunkStatus.TOO_BIG }; }
 
-        if rp + size + 1 >= avail { return ChunkResult{ status = ChunkStatus.NEED_MORE, resumeRp = cpRp, resumeDecoded = cpDecoded }; }
+        if size > avail - rp - 2 { return ChunkResult{ status = ChunkStatus.NEED_MORE, resumeRp = cpRp, resumeDecoded = cpDecoded }; }
 
-        if commit and wp != rp {
-            c.memmove(*src[wp], *src[rp], size);
-        }
+        if wp != rp { @memmove(*src[wp], *src[rp], size); }
         wp += size;
         rp += size;
 
@@ -113,30 +106,32 @@ private decodeChunkedPass :: (src: [*]u8, avail: i64, maxBody: i64, commit: bool
     return ChunkResult{ status = ChunkStatus.BAD };
 }
 
-private decInto :: (n: i64, dst: [*]u8) -> i64 {
-    if n == 0 { dst[0] = '0'; return 1; }
-    tmp : [20]u8 = ---;
-    cnt : i64 = 0;
-    v := n;
-    while v > 0 {
-        tmp[cnt] = ('0' + v % 10).(u8);
-        v = v / 10;
-        cnt += 1;
-    }
-    i : i64 = 0;
-    while i < cnt {
-        dst[i] = tmp[cnt - 1 - i];
-        i += 1;
-    }
-    return cnt;
-}
+// The two digits of each number from 0 to 99, in turn.
+private DIGIT_PAIRS :: "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
-private decLen :: (n: i64) -> i64 {
-    if n == 0 { return 1; }
-    c : i64 = 0;
+// `n` (0 or more) in decimal at `dst`, two digits at a time: the count of
+// bytes.
+private decInto :: (n: i64, dst: [*]u8) -> i64 {
+    tmp : [20]u8 = ---;
+    i := 20;
     v := n;
-    while v > 0 { c += 1; v = v / 10; }
-    return c;
+    while v >= 100 {
+        pair := (v % 100) * 2;
+        v = v / 100;
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[pair];
+        tmp[i + 1] = DIGIT_PAIRS[pair + 1];
+    }
+    if v >= 10 {
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[v * 2];
+        tmp[i + 1] = DIGIT_PAIRS[v * 2 + 1];
+    } else {
+        i -= 1;
+        tmp[i] = (v + '0') as u8;
+    }
+    @memcpy(dst, *tmp[i], 20 - i);
+    20 - i
 }
 
 private statusLineFor :: (status: i64) -> string {
@@ -190,7 +185,7 @@ private AcceptEncoding :: struct {
     deflateQ: i64 = 0;
     brQ: i64 = 0;
     identityQ: i64 = 1000;
-    wildcardQ: i64 = -1;
+    wildcardQ: ?i64 = null;
 }
 
 asciiLower :: (c: u8) -> u8 {
@@ -339,16 +334,73 @@ private itemQuality :: (item: string) -> i64 {
     q
 }
 
-// Duplicate entries take the lowest quality to preserve explicit refusals.
-parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
-    result: AcceptEncoding = .{ headers = headers };
-    gzipQ:  i64 = -1;
-    deflateQ : i64 = -1;
-    brQ : i64 = -1;
-    identityQ: i64 = -1;
-    wildcardQ: i64 = -1;
-    found := false;
+// The q-values of the codings that Accept-Encoding field values name. A
+// coding named twice keeps the lower q-value, which keeps an explicit
+// refusal.
+AcceptNamed :: struct {
+    found: bool = false;
+    gzip: ?i64 = null;
+    deflate: ?i64 = null;
+    br: ?i64 = null;
+    identity: ?i64 = null;
+    wildcard: ?i64 = null;
 
+    // Takes the items of the field value `value`.
+    take :: (self: *AcceptNamed, value: string) {
+        self.found = true;
+        at : i64 = 0;
+        while at <= value.len {
+            end := at;
+            while end < value.len and value[end] != ',' { end += 1; }
+            item := trimOws(value[at..end]);
+            tokenEnd : i64 = 0;
+            while tokenEnd < item.len and item[tokenEnd] != ';' and !isOws(item[tokenEnd]) { tokenEnd += 1; }
+            token := item[..tokenEnd];
+            q := itemQuality(item);
+            if ceAsciiIeq(token, "gzip") {
+                self.gzip = lowerQuality(self.gzip, q);
+            } else if ceAsciiIeq(token, "deflate") {
+                self.deflate = lowerQuality(self.deflate, q);
+            } else if ceAsciiIeq(token, "br") {
+                self.br = lowerQuality(self.br, q);
+            } else if ceAsciiIeq(token, "identity") {
+                self.identity = lowerQuality(self.identity, q);
+            } else if ceAsciiIeq(token, "*") {
+                self.wildcard = lowerQuality(self.wildcard, q);
+            }
+            if end >= value.len { break; }
+            at = end + 1;
+        }
+    }
+
+    // The q-value of a coding that the fields name as `named`, else as `*`.
+    quality :: (self: *AcceptNamed, named: ?i64) -> i64 {
+        if q := named { return q; }
+        if w := self.wildcard { return w; }
+        0
+    }
+}
+
+private lowerQuality :: (seen: ?i64, q: i64) -> i64 {
+    if s := seen { if s < q { return s; } }
+    q
+}
+
+// The Accept-Encoding fields of `req`: its HTTP/2 fields, else the lines of
+// its raw head.
+acceptNamedOf :: (req: *Request) -> AcceptNamed {
+    named : AcceptNamed = .{};
+    if req.headers.len > 0 {
+        for h in req.headers {
+            if ceAsciiIeq(h.name, "accept-encoding") { named.take(h.value); }
+        }
+        return named;
+    }
+    takeAcceptLines(*named, req.headersRaw);
+    named
+}
+
+private takeAcceptLines :: (named: *AcceptNamed, headers: string) {
     lineAt : i64 = 0;
     while lineAt < headers.len {
         lineEnd := lineAt;
@@ -356,50 +408,25 @@ parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
         colon := lineAt;
         while colon < lineEnd and headers[colon] != ':' { colon += 1; }
         if colon < lineEnd and ceAsciiIeq(headers[lineAt..colon], "accept-encoding") {
-            found = true;
-            value := headers[colon + 1..lineEnd];
-            at : i64 = 0;
-            while at <= value.len {
-                end := at;
-                while end < value.len and value[end] != ',' { end += 1; }
-                item := trimOws(value[at..end]);
-                tokenEnd : i64 = 0;
-                while tokenEnd < item.len and item[tokenEnd] != ';' and !isOws(item[tokenEnd]) { tokenEnd += 1; }
-                token := item[..tokenEnd];
-                q := itemQuality(item);
-                if ceAsciiIeq(token, "gzip") {
-                    if gzipQ < 0 or q < gzipQ { gzipQ = q; }
-                } else if ceAsciiIeq(token, "deflate") {
-                    if deflateQ < 0 or q < deflateQ { deflateQ = q; }
-                } else if ceAsciiIeq(token, "br") {
-                    if brQ < 0 or q < brQ { brQ = q; }
-                } else if ceAsciiIeq(token, "identity") {
-                    if identityQ < 0 or q < identityQ { identityQ = q; }
-                } else if ceAsciiIeq(token, "*") {
-                    if wildcardQ < 0 or q < wildcardQ { wildcardQ = q; }
-                }
-                if end >= value.len { break; }
-                at = end + 1;
-            }
+            named.take(headers[colon + 1..lineEnd]);
         }
         while lineEnd < headers.len and (headers[lineEnd] == '\r' or headers[lineEnd] == '\n') { lineEnd += 1; }
         lineAt = lineEnd;
     }
+}
 
-    result.found = found;
-    if !found { return result; }
-    if gzipQ < 0 { gzipQ = wildcardQ; }
-    if deflateQ < 0 { deflateQ = wildcardQ; }
-    if brQ < 0 { brQ = wildcardQ; }
-    if gzipQ < 0 { gzipQ = 0; }
-    if deflateQ < 0 { deflateQ = 0; }
-    if brQ < 0 { brQ = 0; }
-    if identityQ < 0 { identityQ = if wildcardQ == 0 then 0 else 1000; }
-    result.gzipQ = gzipQ;
-    result.deflateQ = deflateQ;
-    result.brQ = brQ;
-    result.identityQ = identityQ;
-    result.wildcardQ = wildcardQ;
+parseAcceptEncoding :: (headers: string) -> AcceptEncoding {
+    named : AcceptNamed = .{};
+    takeAcceptLines(*named, headers);
+    result: AcceptEncoding = .{ headers = headers, found = named.found };
+    if !named.found { return result; }
+    result.gzipQ = named.quality(named.gzip);
+    result.deflateQ = named.quality(named.deflate);
+    result.brQ = named.quality(named.br);
+    refused := false;
+    if w := named.wildcard { refused = w == 0; }
+    result.identityQ = named.identity ?? (if refused then 0 else 1000);
+    result.wildcardQ = named.wildcard;
     result
 }
 
@@ -461,7 +488,7 @@ private codingQuality :: (accept: *AcceptEncoding, coding: string) -> i64 {
     if ceAsciiIeq(coding, "br") { return accept.brQ; }
     q := explicitQuality(accept.headers, coding);
     if q >= 0 { return q; }
-    if accept.wildcardQ >= 0 { return accept.wildcardQ; }
+    if w := accept.wildcardQ { return w; }
     0
 }
 
@@ -543,12 +570,70 @@ encode :: (data: string, encoding: Encoding, level: i64, alloc: Allocator) -> (s
     raise .Unsupported;
 }
 
+// The compressors of one worker of the server, each made at the first
+// response of its coding and kept for the next ones, so that a warm
+// encoding allocates only its output. Each compressor's tables come from
+// `alloc`.
+Coders :: struct {
+    alloc: Allocator;
+    gz: gzip.Compressor = .{ state = null };
+    gzLevel: i64 = 0;
+    zl: zlib.Compressor = .{ state = null };
+    zlLevel: i64 = 0;
+    br: brotli.Compressor = .{ state = null };
+    brLevel: i64 = 0;
+
+    deinit :: (self: *Coders) {
+        push .{ allocator = self.alloc } {
+            self.gz.deinit();
+            self.zl.deinit();
+            self.br.deinit();
+        }
+    }
+
+    // `data` in `encoding` at `level`, owned, from `out`.
+    encode :: (self: *Coders, data: string, encoding: Encoding, level: i64, out: Allocator) -> (string, !compress.Error) {
+        size := 0;
+        if encoding == .gzip { size = try gzip.bound(data.len); }
+        else if encoding == .deflate { size = try zlib.bound(data.len); }
+        else if encoding == .br { size = try brotli.bound(data.len); }
+        else { raise .Unsupported; }
+        raw := out.allocBytes(size, 1);
+        if raw == null { raise .AllocationFailed; }
+        dst : string = .{ ptr = raw as [*]u8, len = size };
+        written := self.into(data, dst, encoding, level) catch |e| {
+            out.deallocBytes(raw);
+            raise e;
+        };
+        written
+    }
+
+    into :: (self: *Coders, data: string, dst: string, encoding: Encoding, level: i64) -> (string, !compress.Error) {
+        push .{ allocator = self.alloc } {
+            if encoding == .gzip {
+                if self.gz.state == null { self.gz = try gzip.Compressor.init(.{ level = level }); }
+                else if self.gzLevel != level { try self.gz.reset(.{ level = level }); }
+                self.gzLevel = level;
+                return try self.gz.compressInto(data, dst);
+            }
+            if encoding == .deflate {
+                if self.zl.state == null { self.zl = try zlib.Compressor.init(.{ level = level }); }
+                else if self.zlLevel != level { try self.zl.reset(.{ level = level }); }
+                self.zlLevel = level;
+                return try self.zl.compressInto(data, dst);
+            }
+            if self.br.state == null { self.br = try brotli.Compressor.init(brotliOptions(level)); }
+            else if self.brLevel != level { try self.br.reset(brotliOptions(level)); }
+            self.brLevel = level;
+            return try self.br.compressInto(data, dst);
+        }
+    }
+}
+
 // The Brotli options of a level of the shared scale (0...10). The default
 // level 6 is quality 4, the fastest quality with lazy matching.
 private brotliOptions :: (level: i64) -> brotli.Options {
-    quality := if level <= 4 then level else if level <= 6 then 4 else level - 2;
-    if quality < 0 { quality = 0; }
-    .{ quality = quality }
+    .{ quality = if level <= 4 then level else if level <= 6 then 4 else level - 2 }
 }
 
 private EncoderStorage :: union {
@@ -682,7 +767,7 @@ EncodedProducer :: struct {
     alloc: Allocator;
 
     init :: (encoding: Encoding, level: i64, source: StreamProducer, sourceCtx: usize, alloc: Allocator) -> (EncodedProducer, !compress.Error) {
-        input := alloc.allocBytes(SOURCE_PIECE);
+        input := alloc.allocBytes(SOURCE_PIECE, 1);
         if input == null { raise .AllocationFailed; }
         encoder := Encoder.init(encoding, level, alloc) catch |e| {
             alloc.deallocBytes(input);
@@ -759,175 +844,55 @@ destroyEncodedProducer :: (state: *EncodedProducer, alloc: Allocator) {
     alloc.deallocBytes(state);
 }
 
-private OUT_CHAN_CAP :: 65536;
-
-private OutChanTake :: enum {
-    data;
-    pending;
-    eof;
-    producerFault;
-}
-
-// A full channel blocks the worker; an empty channel makes the next feed wake
-// the loop. Server.close aborts feeders before joining the pool.
-OutChan :: struct {
-    mu: thread.Mutex = .{};
-    cv: thread.Cond = .{};
-    buf: [*]u8 = null;
-    cap: i64 = 0;
-    len: i64 = 0;
-    eof: bool = false;
-    fault: bool = false;
-    producerFault: bool = false;
-    hungry: bool = false;
-    // The worker owns the initial reference; a queued completion retains one.
-    refs: i64 = 1;
-    alloc: Allocator;
-    lp: event.Loop = .{};
-
-    feedAll :: (self: *OutChan, src: [*]u8, n: i64) -> bool {
-        off : i64 = 0;
-        while off < n {
-            self.mu.lock();
-            while self.cap - self.len == 0 and !self.fault {
-                self.cv.wait(*self.mu);
-            }
-            if self.fault { self.mu.unlock(); return false; }
-            space := self.cap - self.len;
-            rem := n - off;
-            take := if rem < space then rem else space;
-            c.memcpy(*self.buf[self.len], *src[off], take);
-            self.len += take;
-            off += take;
-            w := self.hungry;
-            if w { self.hungry = false; }
-            self.mu.unlock();
-            if w { self.lp.wake(); }
-        }
-        return true;
-    }
-
-    finishEof :: (self: *OutChan) {
-        self.mu.lock();
-        self.eof = true;
-        w := self.hungry;
-        if w { self.hungry = false; }
-        self.mu.unlock();
-        if w { self.lp.wake(); }
-    }
-
-    finishFault :: (self: *OutChan) {
-        self.mu.lock();
-        self.producerFault = true;
-        w := self.hungry;
-        if w { self.hungry = false; }
-        self.mu.unlock();
-        if w { self.lp.wake(); }
-    }
-
-    take :: (self: *OutChan, dst: [*]u8, want: i64) -> (i64, OutChanTake) {
-        self.mu.lock();
-        n := if want < self.len then want else self.len;
-        if n > 0 {
-            c.memcpy(dst, self.buf, n);
-            rest := self.len - n;
-            if rest > 0 { c.memmove(self.buf, *self.buf[n], rest); }
-            self.len = rest;
-            self.cv.signal();
-        }
-        status := OutChanTake.data;
-        if n == 0 {
-            if self.producerFault { status = .producerFault; }
-            else if self.eof { status = .eof; }
-            else { status = .pending; self.hungry = true; }
-        }
-        self.mu.unlock();
-        return n, status;
-    }
-
-    abort :: (self: *OutChan) {
-        self.mu.lock();
-        self.fault = true;
-        self.cv.broadcast();
-        self.mu.unlock();
-    }
-
-    retain :: (self: *OutChan) {
-        self.mu.lock();
-        self.refs += 1;
-        self.mu.unlock();
-    }
-
-    release :: (self: *OutChan) {
-        self.mu.lock();
-        self.refs -= 1;
-        last := self.refs == 0;
-        self.mu.unlock();
-        if last {
-            self.mu.deinit();
-            self.cv.deinit();
-            a := self.alloc;
-            if self.buf != null { a.deallocBytes(self.buf); }
-            a.deallocBytes(self);
-        }
-    }
-}
-
-createOutChan :: (alloc: Allocator, lp: event.Loop) -> *OutChan {
-    result := mem.make(alloc, OutChan{ alloc = alloc, lp = lp });
-    if result == null { return null; }
-    result.mu.setup() catch { alloc.deallocBytes(result); return null; };
-    result.cv.setup() catch {
-        result.mu.deinit();
-        alloc.deallocBytes(result);
-        return null;
-    };
-    bytes := mem.alloc(alloc, u8, OUT_CHAN_CAP);
-    if bytes.ptr == null {
-        result.cv.deinit();
-        result.mu.deinit();
-        alloc.deallocBytes(result);
-        return null;
-    }
-    result.buf = bytes.ptr;
-    result.cap = OUT_CHAN_CAP;
-    result
-}
-
-OutBytes :: struct {
-    buf: [*]u8 = null;
-    len: i64 = 0;
-}
-
 private HDR_CL    : string : "\r\nContent-Length: ";
 private HDR_TE    : string : "\r\nTransfer-Encoding: chunked";
 private HDR_CT    : string : "\r\nContent-Type: ";
 private HDR_DATE  : string : "\r\nDate: ";
 private HDR_SRV   : string : "\r\nServer: ";
+private HDR_ALTSVC : string : "\r\nAlt-Svc: ";
 private HDR_KA    : string : "\r\nConnection: keep-alive\r\n";
 private HDR_CLOSE : string : "\r\nConnection: close\r\n";
 private HTTP_PFX  : string : "HTTP/1.1 ";
+private HDR_VARY  : string : "\r\nVary: Accept-Encoding";
+private HDR_CE    : string : "\r\nContent-Encoding: ";
+
+private contentCodingName :: (c: ContentCoding) -> string {
+    if c == .gzip { return "gzip"; }
+    if c == .deflate { return "deflate"; }
+    "br"
+}
+
+// The coding of the head of a response the server encoded in `encoding`.
+contentCodingOf :: (encoding: Encoding) -> ?ContentCoding {
+    if encoding == .gzip { return .gzip; }
+    if encoding == .deflate { return .deflate; }
+    if encoding == .br { return .br; }
+    null
+}
 
 private putStr :: (dst: [*]u8, off: i64, s: string) -> i64 {
-    c.memcpy(*dst[off], s.ptr, s.len);
+    @memcpy(*dst[off], s.ptr, s.len);
     return off + s.len;
 }
 
-respHeadLen :: (resp: *Response, keep: bool, date: string, serverName: string, noBodyStatus: bool, chunked: bool) -> i64 {
+// The most bytes that `respHeadWrite` writes for `resp`: a bound the
+// caller reserves before the one pass of the write.
+respHeadCap :: (resp: *Response, date: string, serverName: string, altSvc: ?string) -> i64 {
     sl := statusLineFor(resp.status);
-    n : i64 = if sl.len > 0 then sl.len
-              else HTTP_PFX.len + decLen(resp.status) + 1 + reasonFor(resp.status).len;
-    if chunked { n += HDR_TE.len; }
-    else if !noBodyStatus { n += HDR_CL.len + decLen(resp.body.len); }
+    n : i64 = if sl.len > 0 then sl.len else HTTP_PFX.len + 20 + 1 + reasonFor(resp.status).len;
+    n += HDR_CL.len + 20;
     n += HDR_CT.len + resp.contentType.len;
     n += HDR_DATE.len + date.len;
-    if serverName.len > 0 { n += HDR_SRV.len + serverName.len; }
-    n += if keep then HDR_KA.len else HDR_CLOSE.len;
-    n += resp.extraHeaders.len;
-    return n + 2;
+    n += HDR_SRV.len + serverName.len;
+    if v := altSvc { n += HDR_ALTSVC.len + v.len; }
+    n += HDR_VARY.len + HDR_CE.len + 7;
+    n += HDR_CLOSE.len + HDR_KA.len;
+    n + resp.extraHeaders.len + 2
 }
 
-respHeadWrite :: (resp: *Response, keep: bool, date: string, serverName: string, noBodyStatus: bool, chunked: bool, dst: [*]u8) -> i64 {
+// `altSvc` is the value of an Alt-Svc field that the head carries where
+// `extraHeaders` has none.
+respHeadWrite :: (resp: *Response, keep: bool, date: string, serverName: string, altSvc: ?string, noBodyStatus: bool, chunked: bool, dst: [*]u8) -> i64 {
     off : i64 = 0;
     sl := statusLineFor(resp.status);
     if sl.len > 0 { off = putStr(dst, off, sl); }
@@ -941,34 +906,34 @@ respHeadWrite :: (resp: *Response, keep: bool, date: string, serverName: string,
     if chunked { off = putStr(dst, off, HDR_TE); }
     else if !noBodyStatus {
         off = putStr(dst, off, HDR_CL);
-        off += decInto(resp.body.len, *dst[off]);
+        off += decInto(resp.content().len, *dst[off]);
     }
-    off = putStr(dst, off, HDR_CT);
-    off = putStr(dst, off, resp.contentType);
+    if resp.contentType.len > 0 {
+        off = putStr(dst, off, HDR_CT);
+        off = putStr(dst, off, resp.contentType);
+    }
     off = putStr(dst, off, HDR_DATE);
     off = putStr(dst, off, date);
     if serverName.len > 0 {
         off = putStr(dst, off, HDR_SRV);
         off = putStr(dst, off, serverName);
     }
+    if v := altSvc {
+        if !extraHas(resp.extraHeaders, "alt-svc") {
+            off = putStr(dst, off, HDR_ALTSVC);
+            off = putStr(dst, off, v);
+        }
+    }
+    if resp.varyAcceptEncoding { off = putStr(dst, off, HDR_VARY); }
+    if c := resp.coding {
+        off = putStr(dst, off, HDR_CE);
+        off = putStr(dst, off, contentCodingName(c));
+    }
     off = putStr(dst, off, if keep then HDR_KA else HDR_CLOSE);
     if resp.extraHeaders.len > 0 { off = putStr(dst, off, resp.extraHeaders); }
     dst[off] = '\r';
     dst[off + 1] = '\n';
     return off + 2;
-}
-
-// HEAD retains the GET Content-Length but omits the body; 204/304 omit both.
-serializeBytes :: (resp: *Response, keep: bool, alloc: Allocator, headOnly: bool, date: string, serverName: string) -> OutBytes {
-    noBodyStatus := resp.status == 204 or resp.status == 304;
-    hl := respHeadLen(resp, keep, date, serverName, noBodyStatus, false);
-    bodyLen : i64 = if headOnly or noBodyStatus then 0 else resp.body.len;
-    raw := alloc.allocBytes(hl + bodyLen);
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    w := respHeadWrite(resp, keep, date, serverName, noBodyStatus, false, buf);
-    if bodyLen > 0 { c.memcpy(*buf[w], resp.body.ptr, bodyLen); }
-    return OutBytes{ buf = buf, len = w + bodyLen };
 }
 
 private HDR_SWITCH : string : "HTTP/1.1 101 Switching Protocols";
@@ -994,20 +959,4 @@ switchHeadWrite :: (resp: *Response, date: string, serverName: string, dst: [*]u
     dst[off] = '\r';
     dst[off + 1] = '\n';
     return off + 2;
-}
-
-serializeSwitch :: (resp: *Response, alloc: Allocator, date: string, serverName: string) -> OutBytes {
-    raw := alloc.allocBytes(switchHeadLen(resp, date, serverName));
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    return OutBytes{ buf = buf, len = switchHeadWrite(resp, date, serverName, buf) };
-}
-
-serializeChunkedHead :: (resp: *Response, keep: bool, alloc: Allocator, date: string, serverName: string) -> OutBytes {
-    hl := respHeadLen(resp, keep, date, serverName, false, true);
-    raw := alloc.allocBytes(hl);
-    if raw == null { return .{}; }
-    buf : [*]u8 = raw.([*]u8);
-    w := respHeadWrite(resp, keep, date, serverName, false, true, buf);
-    return OutBytes{ buf = buf, len = w };
 }

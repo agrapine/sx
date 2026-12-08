@@ -177,7 +177,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // A monomorph keeps the declaration's C shape: the convention, the `...`
     // tail, and the declaration itself, which `@vaStart` reads its tail
     // requirement from.
-    self.builder.currentFunc().call_conv = if (ast.takesCConvention(fd)) .c else .default;
+    self.builder.currentFunc().call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     self.builder.currentFunc().is_c_variadic = fd.is_c_variadic;
     const saved_fn_decl_mono = self.current_fn_decl;
     defer self.current_fn_decl = saved_fn_decl_mono;
@@ -194,7 +194,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     defer scope.deinit();
     self.scope = &scope;
 
-    // `abi(.naked)` (naked): no frame — params arrive in registers, read by the
+    // `@abi(.naked)` (naked): no frame — params arrive in registers, read by the
     // asm body, never spilled to allocas (the LLVM verifier rejects a naked
     // function that uses its arguments). Mirrors the decl-path guard.
     if (fd.abi != .naked) {
@@ -657,7 +657,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.aliasedFieldAccess(node)) |aliased| return self.resolveTypeArg(aliased);
             // Generic bindings first, mirroring the `.identifier` arm — a
             // `$T` referenced from a type-fn arg inside a parameterized
-            // target (`x.(@pointeeType(T))`) parses as a type_expr, and the
+            // target (`x as @pointeeType(T)`) parses as a type_expr, and the
             // stateless resolver below would fabricate a 0-field stub named
             // "T" instead.
             if (self.type_bindings) |tb| {
@@ -718,7 +718,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
         .optional_type_expr,
         .function_type_expr,
         // A parameterized head (`Box(i64)`, or a Type-returning reflection
-        // builtin the postfix-cast target parses as one — `x.(@pointeeType(T))`)
+        // builtin the cast target parses as one — `x as @pointeeType(T)`)
         // resolves through the gated path, which delegates builtins to
         // `resolveTypeCallWithBindings`.
         .parameterized_type_expr,
@@ -1598,15 +1598,15 @@ pub fn hasComptimeParams(fd: *const ast.FnDecl) bool {
 }
 
 /// A plain free function: no type params (not generic) and an ordinary sx
-/// body (not `extern` / intrinsic / `#compiler`). Only these get
+/// body (not `@extern` / intrinsic / `#compiler`). Only these get
 /// an out-of-line identity-addressable slot — the bare-call disambiguation
 /// and the shadow-author lowering pass leave every other shape
 /// to the existing name-keyed dispatch.
 pub fn isPlainFreeFn(fd: *const ast.FnDecl) bool {
     if (fd.type_params.len > 0) return false;
-    // An `extern` import is an external C symbol with no sx-lowerable body —
-    // name-keyed first-wins dispatch like a `extern` body, never a plain free
-    // fn. `export` DEFINES a real body, so it stays plain-free.
+    // An `@extern` import is an external C symbol with no sx-lowerable body —
+    // name-keyed first-wins dispatch like a `@extern` body, never a plain free
+    // fn. `@export` DEFINES a real body, so it stays plain-free.
     if (fd.extern_export == .extern_) return false;
     return switch (fd.body.data) {
         .intrinsic_expr => false,
@@ -2337,7 +2337,7 @@ pub fn resolveParameterizedWithBindings(self: *Lowering, pt: *const ast.Paramete
     const is_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
 
     // A Type-returning reflection builtin spelled in a TYPE position
-    // (`x.(@pointeeType(T))` — the postfix-cast target parses via
+    // (`x as @pointeeType(T)` — the cast target parses via
     // parseTypeExpr, so the call arrives as a parameterized type). The
     // `.call` resolver owns these folds — delegate with the same arg nodes.
     if (!pt.is_raw and (std.mem.eql(u8, base_name, "@envType") or

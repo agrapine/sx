@@ -2,8 +2,8 @@
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/fmt.sx";    // concat (Response.addHeader)
-@import "modules/std/c.sx";
-@import "modules/std/http/tls.sx";
+@import "modules/std/time.sx";   // monoNs (Request.check)
+@import "modules/std/http/tls_conn.sx";
 
 // A name/value header field, names lowercase on HTTP/2.
 H2Header :: struct {
@@ -70,13 +70,13 @@ Request :: struct {
     headers: []H2Header = .[];
     body: string = "";
     keepAlive: bool = true;
-    // The per-request handler budget in ms (Config.handlerTimeoutMs;
-    // 0 = disabled). In POOL mode this is also enforced from the loop thread
-    // (a hard 504 + close on overrun). In INLINE mode it is ADVISORY ONLY —
-    // the loop can't preempt the handler — so a cooperative handler should
-    // poll its own elapsed time against this budget and return early.
-    deadlineMs: i64 = 0;
-    // streaming body (Config.streamRequestBody, pool mode): non-null
+    // The per-request handler budget in ms (Config.handlerTimeoutMs; null
+    // gives no limit). On a worker loop, a handler that parks past it is
+    // canceled and the client gets 504. A handler that runs without a park
+    // cannot be preempted, so a cooperative handler polls its own elapsed
+    // time against this budget and returns early.
+    deadlineMs: ?@int(63, .signed) = null;
+    // streaming body (Config.streamRequestBody): non-null
     // when the request was dispatched at HEADERS-COMPLETE — `body` is ""
     // then and the body arrives incrementally through readBody(). null =
     // the fully-accumulated model (`body` complete before dispatch).
@@ -87,19 +87,32 @@ Request :: struct {
     bodyOff: i64 = 0;
     // The HTTP/2 stream of the request; null over HTTP/1.
     stream: ?BodyStream = null;
+    // The HTTP/1.1 connection of the request. Null over HTTP/2 and outside
+    // a server.
+    h1: ?*H1Sink = null;
 
-    // Bounds each later `read` of the body and `Response.write` over HTTP/2
-    // by `deadlineNs`, on the clock of `time.monoNs`. A read or a write at
-    // or after it raises Deadline, and so does one that waits until it.
+    // Bounds each later `read` of the body and `Response.write` over HTTP/2,
+    // and each `Response.write` after a `Response.flush` over HTTP/1.1, by
+    // `deadlineNs`, on the clock of `time.monoNs`. A read or a write at or
+    // after it raises Deadline, and so does one that waits until it.
     setDeadline :: (self: *Request, deadlineNs: ?i64) {
         if s := self.stream { s.setDeadline(deadlineNs); }
+        else if k := self.h1 { k.deadlineNs = deadlineNs; }
     }
 
     // Raises Canceled where the peer reset the stream or the server ended
     // the connection, Closed where the connection broke, and Deadline where
-    // the deadline of `setDeadline` passed. Over HTTP/1 it raises none.
+    // the deadline of `setDeadline` passed. Outside a server it raises none.
     check :: (self: *Request) -> !BodyErr {
-        if s := self.stream { try s.check(); }
+        if s := self.stream {
+            try s.check();
+            return;
+        }
+        k := self.h1 ?? { return; };
+        if d := k.deadlineNs {
+            if time.monoNs() >= d { raise .Deadline; }
+        }
+        try k.check(k.ctx);
     }
 
     // Reads the next bytes of the body into `dst`, and gives their count; 0
@@ -132,10 +145,24 @@ Request :: struct {
         left := blen - self.bodyOff;
         if left <= 0 { return 0; }
         n := if cap < left then cap else left;
-        c.memcpy(*dst[0], *self.body.ptr[self.bodyOff], n);
+        @memcpy(*dst[0], *self.body.ptr[self.bodyOff], n);
         self.bodyOff += n;
         return n;
     }
+}
+
+// The HTTP/1.1 connection of a handler, which the server sets in
+// `Response.h1`. `send` sends the head of `resp` with the body that `resp`
+// holds and `bytes` as the first chunk where `resp.headSent` is false, and
+// else `bytes` as the next chunk. It parks the fiber of the handler while
+// the socket does not take the bytes.
+H1Sink :: struct {
+    send: (ctx: *void, resp: *Response, bytes: []u8) -> !BodyErr;
+    // Raises Closed where the connection ended.
+    check: (ctx: *void) -> !BodyErr;
+    ctx: *void;
+    // The bound of `Request.setDeadline`, on the clock of `time.monoNs`.
+    deadlineNs: ?i64 = null;
 }
 
 // The producer is a resumable pull function:
@@ -150,52 +177,74 @@ Request :: struct {
 // (existing addWrite arming) and resumes the producer at the same
 // offset on writability.
 //
-// LIFETIME (per mode):
-//   • POOL MODE: the producer is pumped BY THE WORKER that ran the handler,
-//     inside the job's push scope — the request views (req.*) and the
-//     per-request arena are BOTH still alive for every pull, so `ctx` may
-//     reference them freely (e.g. an arena-allocated state struct seeded
-//     from req.body). The worker is PINNED for the stream's lifetime —
-//     size the pool for the number of concurrent streamed responses.
-//   • INLINE MODE: the producer is pulled on the LOOP thread AFTER the
-//     handler returned and the per-request arena died. `ctx` must point at
-//     CALLER-OWNED memory that outlives the response (a long-lived struct,
-//     an ownAlloc block) — never req.* views, never arena allocations.
-// In both modes the producer must not touch the connection — only fill `dst`.
+// LIFETIME: the server pulls the producer after the handler returns, on
+// the fiber or the task of the handler, while the request views (req.*) and
+// the request arena live: `ctx` may reference them. A producer that parks in
+// `context.io` parks that fiber alone. The producer must not touch the
+// connection — only fill `dst`.
 StreamProducer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64;
 
 // the streaming body-read fn the server wires into a request it
-// dispatched at HEADERS-COMPLETE (Config.streamRequestBody, pool mode).
-// Reads up to `cap` DECODED body bytes into `dst`, BLOCKING the calling
-// worker until at least one byte is buffered, the body ends, or the
+// dispatched at HEADERS-COMPLETE (Config.streamRequestBody).
+// Reads up to `cap` DECODED body bytes into `dst`, parking the calling
+// handler until at least one byte is buffered, the body ends, or the
 // connection faults. Returns the byte count (> 0), 0 = end of body,
 // -1 = connection fault (peer reset / bad framing / slot evicted).
 // Handlers normally call Request.readBody instead of this directly.
 private BodyReadFn :: (ctx: usize, dst: [*]u8, cap: i64) -> i64;
 
+// The compression of a response that `http.compress` enables: a fixed body
+// of at least `minSize` bytes, or a streamed body, with a compressible media
+// type is encoded in the coding that Accept-Encoding prefers (br, gzip or
+// deflate) at `level` of the shared std.compress scale (0...10). The server
+// answers 500 to a response whose `level` is outside 0...10 or whose
+// `minSize` is below 0, whatever the coding.
+Compression :: struct {
+    minSize: i64 = 1024;
+    level: i64 = 6;
+}
+
 Response :: struct {
     status: i64 = 200;
+    // Empty sends no Content-Type field.
     contentType: string = "text/plain; charset=utf-8";
     // Preformatted "Name: value\r\n" lines. Content-Length and
     // Transfer-Encoding are reserved: the server owns framing and turns a
     // handler response containing either field into a 500 before serialization.
     extraHeaders: string = "";
     body: string = "";
-    // Streamed/chunked output. When `streamed` is true the server
-    // ignores `body` and pulls from `producer` (see StreamProducer).
-    streamed: bool = false;
+    // Streamed/chunked output: the server pulls the body from `producer`
+    // where `streamed` is true (see StreamProducer).
     producer: StreamProducer = null;
     producerCtx: usize = 0;
-    // The server may apply negotiated gzip/deflate when its compression
-    // policy is enabled. Disable this for secret-bearing reflected content
-    // (BREACH-style side channels) or data that should remain identity.
+    // The compression the server applies; null sends the body as it is and
+    // ignores Accept-Encoding.
+    compression: ?Compression = null;
+    // The server applies `compression` only where this is true. Disable it
+    // for secret-bearing reflected content (BREACH-style side channels) or
+    // data that should remain identity.
     allowCompression: bool = true;
+    // Set by the server: the head carries `Vary: Accept-Encoding`, and the
+    // `Content-Encoding` of the coding it applied.
+    varyAcceptEncoding: bool = false;
+    coding: ?ContentCoding = null;
+    // The server ignores `body` and pulls the body from `producer`.
+    streamed: bool = false;
+    // The bytes of `small` that hold the body.
+    smallLen: u8 = 0;
+    // Set by the server: the head went out through `h1`, and each later
+    // `write` sends a chunk.
+    headSent: bool = false;
+    // Set by the server over HTTP/1.1: the connection that `flush` sends
+    // the response on. Null outside a server.
+    h1: ?*H1Sink = null;
     // A protocol switch: the response is sent as 101 Switching Protocols
     // carrying only `extraHeaders`, and the connection then leaves the server
     // (see Upgrade).
     upgrade: ?Upgrade = null;
     // Preformatted "Name: value\r\n" lines sent after the body. Over HTTP/1
-    // the server does not send them.
+    // the server sends them after the last chunk of a response that `flush`
+    // streams, and else does not send them.
     trailers: string = "";
     // Structured HTTP/2 response headers and trailers appended by addHeader/addTrailer.
     h2Headers: List(H2Header) = .{};
@@ -205,8 +254,17 @@ Response :: struct {
     // Over HTTP/1, the buffer that `write` joins the parts of the body in;
     // `body` views it after a `write`. A `write` adds to it in place while
     // `body` is its whole content. Else the `write` starts a new buffer from
-    // `body`, under context.allocator.
+    // `content`, under context.allocator.
     joined: List(u8) = .{};
+    // Over HTTP/1, the body that `write` gives while `body` is empty and the
+    // bytes fit in `SMALL_BODY`: `content` reads it. A copy of the Response
+    // copies the bytes.
+    small: [SMALL_BODY]u8 = ---;
+    // Set by a handler whose response views memory that it lends (`body`,
+    // `extraHeaders`): the server calls its `done` once, on any thread, when
+    // it reads the response no more. That is after the last byte of the body
+    // is copied or sent, or when the response or its connection ends first.
+    hold: ?ResponseHold = null;
 
     // ── helpers (add only what's missing) ────────────────────────────
     setStatus :: (self: *Response, status: i64) { self.status = status; }
@@ -248,31 +306,126 @@ Response :: struct {
         line := concat(name, concat(": ", concat(value, "\r\n")));
         self.trailers = concat(self.trailers, line);
     }
+    // The bytes of the body: `body`, or the bytes of `small` where `body`
+    // is empty.
+    content :: (self: *Response) -> string {
+        if self.body.len == 0 and self.smallLen > 0 { return self.small[0 .. self.smallLen]; }
+        self.body
+    }
+
     // Sends `bytes` as the next part of the body. Over HTTP/2 the head goes
     // first, and the fiber parks while the flow-control windows or the
-    // socket hold the bytes back. Over HTTP/1 the bytes join `body`, which
-    // the server sends after the handler ends.
+    // socket hold the bytes back. Over HTTP/1 before a `flush`, the bytes
+    // join the body, which the server sends after the handler ends: in
+    // `small` while they fit, else in `joined`. After a `flush` they go out
+    // as one chunk.
     write :: (self: *Response, bytes: []u8) -> !BodyErr {
         if s := self.stream {
             try s.write(self, bytes);
             return;
         }
+        if self.headSent {
+            if bytes.len == 0 { return; }
+            sink := self.h1?!;
+            try sink.send(sink.ctx, self, bytes);
+            return;
+        }
         if bytes.len == 0 { return; }
-        if self.body.ptr != self.joined.items.ptr or self.body.len != self.joined.len {
+        if self.body.len == 0 {
+            n : i64 = self.smallLen;
+            if n + bytes.len <= SMALL_BODY {
+                @memcpy(*self.small[n], bytes.ptr, bytes.len);
+                self.smallLen = (n + bytes.len) as u8;
+                return;
+            }
+        }
+        if self.body.len == 0 or self.body.ptr != self.joined.items.ptr or self.body.len != self.joined.len {
             fresh : List(u8) = .{};
-            joinTo(*fresh, self.body);
+            joinTo(*fresh, self.content());
+            self.smallLen = 0;
             self.joined.deinit();
             self.joined = fresh;
         }
         joinTo(*self.joined, bytes);
         self.body = self.joined.items;
     }
+
+    // Sends the head, then the body of the response until now (`content`).
+    // Over HTTP/1.1 the response goes with `Transfer-Encoding: chunked`:
+    // that body is its first chunk, each later `write` a chunk, and the
+    // server sends the body set after them and the last chunk when the
+    // handler returns. A HEAD request, a 204 and a 304 get the head alone.
+    // The response is not compressed. After the head, a flush with no body
+    // sends nothing, and raises as `Request.check` does. Outside a server
+    // it does nothing.
+    flush :: (self: *Response) -> !BodyErr {
+        if s := self.stream {
+            lead := self.content();
+            self.body = "";
+            try s.write(self, lead);
+            return;
+        }
+        sink := self.h1 ?? { return; };
+        if !self.headSent {
+            try sink.send(sink.ctx, self, .[]);
+            return;
+        }
+        lead := self.body;
+        if lead.len > 0 {
+            self.body = "";
+            try sink.send(sink.ctx, self, lead);
+            return;
+        }
+        if d := sink.deadlineNs {
+            if time.monoNs() >= d { raise .Deadline; }
+        }
+        try sink.check(sink.ctx);
+    }
+
+    // Sends the decimal of `n` as the next part of the body (see `write`).
+    writeInt :: (self: *Response, n: i64) -> !BodyErr {
+        tmp : [20]u8 = ---;
+        i := 20;
+        v : u64 = if n < 0 then ~(n as u64) + 1 else n as u64;
+        while true {
+            i -= 1;
+            tmp[i] = ((v % 10) as u8) + '0';
+            v = v / 10;
+            if v == 0 { break; }
+        }
+        if n < 0 {
+            i -= 1;
+            tmp[i] = '-';
+        }
+        try self.write(tmp[i ..]);
+    }
+}
+
+// The handler of each request of a server.
+Handler :: Closure(*Request, *Response) -> void;
+
+// The bytes of a body that a Response holds inline (`Response.small`).
+SMALL_BODY :: 64;
+
+// The `Response.hold` of a handler: `done(state)` ends the loan of the
+// memory that the response views.
+ResponseHold :: struct {
+    done: (state: *void) -> void;
+    state: *void;
+}
+
+// Calls the `done` of `hold` where it is set.
+releaseHold :: (hold: ?ResponseHold) {
+    if h := hold {
+        done := h.done;
+        done(h.state);
+    }
 }
 
 private joinTo :: (out: *List(u8), bytes: []u8) {
     if bytes.len == 0 { return; }
     out.ensureCapacity(out.len + bytes.len);
-    c.memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
+    @memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
     out.items.len += bytes.len;
 }
 
@@ -287,8 +440,11 @@ Link :: struct {
 }
 
 // Set by a handler that switches protocols. Once the 101 head is written the
-// server stops serving the connection and calls `take` on its loop thread,
-// with the server's allocator as `context.allocator`; the connection is take's
+// server stops serving the connection and calls `take` on a task of its own
+// (a fiber of the worker loop, or the task of the connection), with the
+// server's allocator as `context.allocator`. A stop of the server cancels
+// that task. A worker that can make no fiber for it gives the switch to
+// `drop` after it closed the connection. The connection is take's
 // from then on. A switch the server gives up before then (the connection
 // ended first, or the request left an unread body) reaches `drop` instead, on
 // the thread that gives it up and under the same allocator: every Upgrade ends
@@ -299,6 +455,161 @@ Upgrade :: struct {
     take: (state: *void, link: Link) -> void;
     drop: (state: *void) -> void;
     state: *void = null;
+    // Set: a worker of a server on a `.pinned` `io.Evented` keeps the
+    // connection on its loop after the 101 and runs these calls instead of
+    // `take`. A worker with no memory for the context of the connection
+    // gives the switch to `drop`. A server with a task for each connection
+    // calls `take`.
+    resident: ?*Resident = null;
+}
+
+// Why a resident connection ended (`Resident.onClose`).
+ResidentClose :: enum {
+    closed;        // the protocol closed it (`closeNow`, or `closeAfter` once its bytes went out)
+    eof;           // the peer ended the stream, or a read failed
+    writeFault;    // a write failed
+    writeTimeout;  // a write made no progress for the time of `setWriteMs`
+    stop;          // the server stopped
+}
+
+// The calls of a protocol that a worker keeps on its loop (`Resident`).
+// Each call except `kick` comes from a call of the `Resident`, on the
+// worker of the connection. After `onClose` began, no call reaches the
+// connection.
+ResidentHost :: struct {
+    ctx: *void = null;
+    ops: *ResidentHostOps = null;
+
+    // The free outbound room, at least `n` bytes: the next bytes the
+    // connection sends go there, and `commitOut` sends them. Null where
+    // the connection closes or the allocator has no memory.
+    reserveOut :: (self: *ResidentHost, n: i64) -> ?[]u8 {
+        f := self.ops.reserveOut;
+        return f(self.ctx, n);
+    }
+
+    // Sends the first `n` bytes of the room of the last `reserveOut`. The
+    // bytes go out once the current call of the `Resident` returns.
+    commitOut :: (self: *ResidentHost, n: i64) {
+        f := self.ops.commitOut;
+        f(self.ctx, n);
+    }
+
+    // The bytes committed that the socket did not take yet.
+    pendingOut :: (self: *ResidentHost) -> i64 {
+        f := self.ops.pendingOut;
+        return f(self.ctx);
+    }
+
+    // `onTimeout` comes after `ms` with no inbound byte. Each read starts
+    // the interval again. Null: no idle timer.
+    setIdleMs :: (self: *ResidentHost, ms: ?i64) {
+        f := self.ops.setIdleMs;
+        f(self.ctx, ms);
+    }
+
+    // A write that makes no progress for `ms` ends the connection with
+    // `.writeTimeout`. Null: no write timer.
+    setWriteMs :: (self: *ResidentHost, ms: ?i64) {
+        f := self.ops.setWriteMs;
+        f(self.ctx, ms);
+    }
+
+    // The connection closes once its committed bytes went out. It reads
+    // no more bytes.
+    closeAfter :: (self: *ResidentHost) {
+        f := self.ops.closeAfter;
+        f(self.ctx);
+    }
+
+    // The connection closes once the current call returns, with the bytes
+    // that the socket did not take.
+    closeNow :: (self: *ResidentHost) {
+        f := self.ops.closeNow;
+        f(self.ctx);
+    }
+
+    // From any thread: `onKick` runs on the worker of the connection soon.
+    // Each kick before that `onKick` gives one call.
+    kick :: (self: *ResidentHost) {
+        f := self.ops.kick;
+        f(self.ctx);
+    }
+}
+
+// The functions of the server behind each `ResidentHost`, which take its
+// `ctx`.
+ResidentHostOps :: struct {
+    reserveOut: (ctx: *void, n: i64) -> ?[]u8;
+    commitOut: (ctx: *void, n: i64) -> void;
+    pendingOut: (ctx: *void) -> i64;
+    setIdleMs: (ctx: *void, ms: ?i64) -> void;
+    setWriteMs: (ctx: *void, ms: ?i64) -> void;
+    closeAfter: (ctx: *void) -> void;
+    closeNow: (ctx: *void) -> void;
+    kick: (ctx: *void) -> void;
+}
+
+// A protocol that the worker of a server keeps on its loop after a 101
+// (`Upgrade.resident`), with no task for the connection. Each call runs on
+// the worker of the connection, under the server's allocator. Only onKick
+// runs while another call of the connection waits: the other calls run
+// one at a time. A call that waits holds the reads of the connection until
+// it returns, and a stop of the server cancels that wait.
+Resident :: struct {
+    // The bytes of the context of a connection. The worker gives onOpen a
+    // block of this size, aligned to 16 bytes, and takes it back after
+    // onClose returns.
+    ctxSize: i64;
+    // The connection switched: `state` is the state of the Upgrade, valid
+    // until onOpen returns. `ctx` is the block of the context, which each
+    // call of the connection gets: onOpen writes it before it can wait. A
+    // connection that onOpen refuses closes through `closeNow`. Each onOpen
+    // ends in one onClose.
+    onOpen: (state: *void, host: *ResidentHost, ctx: *void) -> void;
+    // `data`: the bytes read and not consumed yet. Returns how many of the
+    // first bytes it consumed: the rest comes again, with the next bytes
+    // after it. The call can change `data`, which is valid until it returns.
+    onBytes: (ctx: *void, data: []u8) -> i64;
+    // A `ResidentHost.kick` came. It can run while another call of the
+    // connection waits.
+    onKick: (ctx: *void) -> void;
+    // The interval of `setIdleMs` passed with no inbound byte.
+    onTimeout: (ctx: *void) -> void;
+    // The server stops: the connection has the time of
+    // `Config.shutdownTimeoutMs` to end.
+    onStop: (ctx: *void) -> void;
+    // The connection ended, and the server holds nothing of it.
+    onClose: (ctx: *void, why: ResidentClose) -> void;
+}
+
+// Whether the "Name: value\r\n" lines of `extra` have a field named
+// `lowerName`, in any case.
+extraHas :: (extra: string, lowerName: string) -> bool {
+    at : i64 = 0;
+    while at + lowerName.len < extra.len {
+        j : i64 = 0;
+        while j < lowerName.len {
+            ch := extra[at + j];
+            if ch >= 'A' and ch <= 'Z' { ch = ch + ' '; }
+            if ch != lowerName[j] { break; }
+            j += 1;
+        }
+        if j == lowerName.len and extra[at + j] == ':' { return true; }
+        while at < extra.len and extra[at] != '\n' { at += 1; }
+        at += 1;
+    }
+    return false;
+}
+
+// Whether the field name `name` is `lowerName`, in any case.
+fieldNameIs :: (name: string, lowerName: string) -> bool {
+    if name.len != lowerName.len { return false; }
+    for ch, k in name, 0.. {
+        lo := if ch >= 'A' and ch <= 'Z' then ch + ' ' else ch;
+        if lo != lowerName[k] { return false; }
+    }
+    return true;
 }
 
 // Case-insensitive header lookup in `headers` or `headersRaw`: the value,

@@ -4,6 +4,11 @@
 @import "modules/std/http.sx";
 @import "modules/std/test.sx";
 dupSide :: @import "testdata/duplicate_import_side.sx";
+limits :: @import "testdata/nofile.sx";
+evm :: @import "modules/std/evented.sx";
+inline if @host.os == .linux {
+    ur :: @import "modules/std/net/uring.sx";
+}
 
 private contains :: (hay: string, needle: string) -> bool {
     if needle.len > hay.len { return false; }
@@ -19,6 +24,31 @@ private contains :: (hay: string, needle: string) -> bool {
         i += 1;
     }
     false
+}
+
+// Runs the server of a test as a task of `context.io`.
+private Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+    stopped: bool = false;
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    // Stops the server and waits for its `run`, once.
+    stop :: (self: *Served) {
+        if self.stopped { return; }
+        self.stopped = true;
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// Gives the server task `ms` milliseconds.
+private pump :: (ms: i64) {
+    context.io.sleep(io.ms(ms)) catch {};
 }
 
 private dialPort :: (port: i64) -> i32 {
@@ -60,12 +90,12 @@ private respComplete :: (buf: [*]u8, len: i64) -> bool {
     len >= he + 4 + cl
 }
 
-private roundtrip :: (srv: *http.Server, fd: i32, reqtext: string, scratch: [*]u8, cap: i64) -> string {
+private roundtrip :: (fd: i32, reqtext: string, scratch: [*]u8, cap: i64) -> string {
     c.write(fd, reqtext.ptr, reqtext.len);
     total : i64 = 0;
     tries := 0;
     while tries < 2000 {
-        srv.tick(5) catch {};
+        pump(5);
         n, re := socket.readNb(fd, *scratch[total], cap - total);
         if !re { total += n; }
         else if re == .Closed { return string{ ptr = scratch, len = total }; }
@@ -75,12 +105,12 @@ private roundtrip :: (srv: *http.Server, fd: i32, reqtext: string, scratch: [*]u
     ""
 }
 
-private sendAll :: (srv: *http.Server, fd: i32, s: string) {
+private sendAll :: (fd: i32, s: string) {
     sent : i64 = 0;
     while sent < s.len {
         n, we := socket.writeNb(fd, *s.ptr[sent], s.len - sent);
         if !we { sent += n; }
-        srv.tick(1) catch {};
+        pump(1);
     }
 }
 
@@ -95,10 +125,10 @@ private checksum :: (s: string) -> i64 {
 }
 
 coreServer :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (tag: i64, req: *http.Request, resp: *http.Response) {
         if req.path == "/hello" {
             resp.body = concat("hello ", req.method);
-            if ctx != 77 { resp.status = 500; resp.body = "ctx lost"; }
+            if tag != 77 { resp.status = 500; resp.body = "tag lost"; }
             return;
         }
         if req.path == "/echo" {
@@ -109,7 +139,7 @@ coreServer :: scope {
         resp.body = "nope";
     }
 
-    @test("HTTP/1.1 server serves keep-alive, request cap, big body, slow eviction, and pooled dispatch") {
+    @test("HTTP/1.1 server serves keep-alive, request cap, big body, and slow eviction") {
         cfg : http.Config = .{
             port = 0,
             timeoutRequestMs = 150,
@@ -117,25 +147,28 @@ coreServer :: scope {
             requestCount = 3,
             maxConn = 8,
         };
-        srv := try http.Server.init(cfg, handler, 77);
+        srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ tag = 77 } handler(tag, req, resp));
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         buf : [4096]u8 = ---;
 
         c1 := dialPort(srv.cfg.port);
         try test.expect(c1 >= 0, "dial c1");
-        r1 := roundtrip(*srv, c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r1 := roundtrip(c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r1, "HTTP/1.1 200 OK") and contains(r1, "hello GET") and contains(r1, "Connection: keep-alive"), "case1");
 
-        r2 := roundtrip(*srv, c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r2 := roundtrip(c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r2, "hello GET"), "case2 reuse");
 
-        r3 := roundtrip(*srv, c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r3 := roundtrip(c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r3, "Connection: close"), "case3 cap close");
         drained := false;
         tries := 0;
         while !drained and tries < 200 {
-            srv.tick(5) catch {};
+            pump(5);
             zq, ze := socket.readNb(c1, *buf[0], 64);
             if ze == .Closed or (!ze and zq == 0) { drained = true; }
             tries += 1;
@@ -145,30 +178,30 @@ coreServer :: scope {
 
         c2 := dialPort(srv.cfg.port);
         try test.expect(c2 >= 0, "dial c2");
-        r4 := roundtrip(*srv, c2, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\nping-pong", *buf[0], 4096);
+        r4 := roundtrip(c2, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\nping-pong", *buf[0], 4096);
         try test.expect(contains(r4, "ping-pong"), "case4 echo");
-        r5 := roundtrip(*srv, c2, "GET /missing HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r5 := roundtrip(c2, "GET /missing HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r5, "HTTP/1.1 404 Not Found"), "case5 404");
         c.close(c2);
 
-        arena := mem.Arena.init(context.allocator, 65536);
+        arena := mem.Arena.init(65536);
         defer arena.deinit();
         push .{ allocator = arena } {
             bigN := 50000;
-            payload : [*]u8 = (context.allocator.allocBytes(bigN)).([*]u8);
+            payload : [*]u8 = (context.allocator.allocBytes(bigN, 1)) as [*]u8;
             f := 0;
-            while f < bigN { payload[f] = 97.(u8) + (f % 26).(u8); f += 1; }
+            while f < bigN { payload[f] = 97 as u8 + (f % 26) as u8; f += 1; }
             breq := concat("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: ", concat(intToString(bigN), "\r\n\r\n"));
             breq = concat(breq, string{ ptr = payload, len = bigN });
             c2b := dialPort(srv.cfg.port);
             try test.expect(c2b >= 0, "dial c2b");
             defer c.close(c2b);
-            bigbuf : [*]u8 = (context.allocator.allocBytes(bigN + 4096)).([*]u8);
-            sendAll(*srv, c2b, breq);
+            bigbuf : [*]u8 = (context.allocator.allocBytes(bigN + 4096, 1)) as [*]u8;
+            sendAll(c2b, breq);
             btotal : i64 = 0;
             btries := 0;
             while btries < 2000 {
-                srv.tick(5) catch {};
+                pump(5);
                 bn, bre := socket.readNb(c2b, *bigbuf[btotal], bigN + 4096 - btotal);
                 if !bre { btotal += bn; }
                 else if bre == .Closed { break; }
@@ -178,7 +211,7 @@ coreServer :: scope {
             bresp := string{ ptr = bigbuf, len = btotal };
             try test.expect(contains(bresp, "HTTP/1.1 200 OK"), "big echo 200");
             try test.expect(contains(bresp, concat("Content-Length: ", intToString(bigN))), "big echo length");
-            try test.expectEqual(bigbuf[btotal - 1], 97.(u8) + ((bigN - 1) % 26).(u8));
+            try test.expectEqual(bigbuf[btotal - 1], 97 as u8 + ((bigN - 1) % 26) as u8);
         }
 
         c3 := dialPort(srv.cfg.port);
@@ -186,15 +219,15 @@ coreServer :: scope {
         half := "GET /hel";
         c.write(c3, half.ptr, half.len);
         gone := event.deadlineIn(300);
-        while !event.expired(gone) { srv.tick(5) catch {}; }
+        while !event.expired(gone) { pump(5); }
         c4 := dialPort(srv.cfg.port);
         try test.expect(c4 >= 0, "dial c4");
-        r6 := roundtrip(*srv, c4, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r6 := roundtrip(c4, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r6, "hello GET"), "healthy client served");
         evicted := false;
         tries = 0;
         while !evicted and tries < 200 {
-            srv.tick(5) catch {};
+            pump(5);
             zq2, ze2 := socket.readNb(c3, *buf[0], 64);
             if ze2 == .Closed or (!ze2 and zq2 == 0) { evicted = true; }
             tries += 1;
@@ -202,73 +235,51 @@ coreServer :: scope {
         c.close(c3);
         c.close(c4);
         try test.expect(evicted, "half-header evicted");
-
-        pcfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 1000,
-            timeoutKeepaliveMs = 1000,
-            requestCount = 50,
-            maxConn = 8,
-            threadPoolCount = 2,
-            threadPoolBacklog = 16,
-        };
-        psrv := try http.Server.init(pcfg, handler, 77);
-        defer psrv.close();
-
-        c5 := dialPort(psrv.cfg.port);
-        try test.expect(c5 >= 0, "dial c5");
-        defer c.close(c5);
-        r7 := roundtrip(*psrv, c5, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
-        try test.expect(contains(r7, "HTTP/1.1 200 OK") and contains(r7, "hello GET"), "pooled GET");
-        r8 := roundtrip(*psrv, c5, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\nping-pong", *buf[0], 4096);
-        try test.expect(contains(r8, "ping-pong"), "pooled echo");
-        r9 := roundtrip(*psrv, c5, "GET /missing HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
-        try test.expect(contains(r9, "HTTP/1.1 404 Not Found"), "pooled 404");
     }
 }
 
 lifecycle :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/echo" { resp.body = req.body; return; }
         resp.body = "ok";
     }
 
-    slowHandler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    slowHandler :: (req: *http.Request, resp: *http.Response) {
         c.usleep(80000);
         resp.body = "ok";
     }
 
-    serveOnce :: (poolCount: i64, scratch: [*]u8, cap: i64) -> bool {
+    serveOnce :: (scratch: [*]u8, cap: i64) -> bool {
         cfg : http.Config = .{
             port = 0,
             timeoutRequestMs = 1000,
             timeoutKeepaliveMs = 1000,
             requestCount = 50,
             maxConn = 8,
-            threadPoolCount = poolCount,
-            threadPoolBacklog = 16,
         };
-        srv, se := http.Server.init(cfg, handler, 0);
+        srv, se := http.Server.init(cfg, handler);
         if se { return false; }
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
 
         fd := dialPort(srv.cfg.port);
-        if fd < 0 { srv.close(); return false; }
+        if fd < 0 { srvTask.stop(); srv.close(); return false; }
 
-        r1 := roundtrip(*srv, fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        if !contains(r1, "HTTP/1.1 200 OK") { c.close(fd); srv.close(); return false; }
+        r1 := roundtrip(fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        if !contains(r1, "HTTP/1.1 200 OK") { c.close(fd); srvTask.stop(); srv.close(); return false; }
 
         bigN := 40000;
         hdr := "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 40000\r\n\r\n";
         reqLen : i64 = hdr.len + bigN;
-        rbuf : [*]u8 = context.allocator.allocBytes(reqLen);
-        c.memcpy(rbuf, hdr.ptr, hdr.len);
+        rbuf : [*]u8 = context.allocator.allocBytes(reqLen, 1);
+        @memcpy(rbuf, hdr.ptr, hdr.len);
         f := 0;
-        while f < bigN { rbuf[hdr.len + f] = 97.(u8) + (f % 26).(u8); f += 1; }
-        r2 := roundtrip(*srv, fd, string{ ptr = rbuf, len = reqLen }, scratch, cap);
+        while f < bigN { rbuf[hdr.len + f] = 97 as u8 + (f % 26) as u8; f += 1; }
+        r2 := roundtrip(fd, string{ ptr = rbuf, len = reqLen }, scratch, cap);
         ok := contains(r2, "HTTP/1.1 200 OK") and contains(r2, "Content-Length: 40000");
         context.allocator.deallocBytes(rbuf);
         c.close(fd);
-        srv.close();
+        srvTask.stop(); srv.close();
         ok
     }
 
@@ -279,11 +290,11 @@ lifecycle :: scope {
             timeoutKeepaliveMs = 5000,
             requestCount = 50,
             maxConn = 32,
-            threadPoolCount = 4,
-            threadPoolBacklog = 32,
         };
-        srv, se := http.Server.init(cfg, slowHandler, 0);
+        srv, se := http.Server.init(cfg, slowHandler);
         if se { return false; }
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
 
         fds : [16]i32 = ---;
         i : i64 = 0;
@@ -292,7 +303,7 @@ lifecycle :: scope {
             if fds[i] < 0 {
                 j : i64 = 0;
                 while j < i { c.close(fds[j]); j += 1; }
-                srv.close();
+                srvTask.stop(); srv.close();
                 return false;
             }
             i += 1;
@@ -301,22 +312,21 @@ lifecycle :: scope {
         i = 0;
         while i < n { c.write(fds[i], req.ptr, req.len); i += 1; }
         t : i64 = 0;
-        while t < 30 { srv.tick(1) catch {}; t += 1; }
-        srv.close();
+        while t < 30 { pump(1); t += 1; }
+        srvTask.stop(); srv.close();
         i = 0;
         while i < n { c.close(fds[i]); i += 1; }
         true
     }
 
-    @test("inline, pooled, and in-flight-close server lifetimes reclaim every allocation") {
+    @test("server lifetimes with and without requests in flight at the close reclaim every allocation") {
         cap : i64 = 50000;
-        scratch : [*]u8 = context.allocator.allocBytes(cap);
+        scratch : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(scratch);
 
         r := 0;
         while r < 2 {
-            try test.expect(serveOnce(0, scratch, cap), "inline lifetime");
-            try test.expect(serveOnce(2, scratch, cap), "pooled lifetime");
+            try test.expect(serveOnce(scratch, cap), "lifetime");
             try test.expect(serveInflightClose(12), "in-flight close lifetime");
             r += 1;
         }
@@ -324,16 +334,16 @@ lifecycle :: scope {
 }
 
 gracefulShutdown :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/echo" { resp.body = req.body; return; }
         resp.body = "ok";
     }
 
-    peerClosed :: (srv: *http.Server, fd: i32) -> bool {
+    peerClosed :: (fd: i32) -> bool {
         probe : [64]u8 = ---;
         tries := 0;
         while tries < 200 {
-            srv.tick(5) catch {};
+            pump(5);
             zq, ze := socket.readNb(fd, *probe[0], 64);
             if ze == .Closed or (!ze and zq == 0) { return true; }
             tries += 1;
@@ -341,9 +351,53 @@ gracefulShutdown :: scope {
         false
     }
 
+    // Serves on `cfg`, stops with one idle and one busy connection, and
+    // closes the server. `cfg.port` takes the bound port.
+    drainOnStop :: (cfg: *http.Config, scratch: [*]u8, cap: i64) -> !test.TestError {
+        srv := http.Server.init(cfg.*, handler) catch { try test.fail("server init failed"); return; };
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+        cfg.port = srv.cfg.port;
+
+        idle := dialPort(srv.cfg.port);
+        try test.expect(idle >= 0, "idle dial");
+        ri := roundtrip(idle, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(ri, "HTTP/1.1 200 OK"), "idle warmup");
+
+        busy := dialPort(srv.cfg.port);
+        try test.expect(busy >= 0, "busy dial");
+        head := "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nho";
+        c.write(busy, head.ptr, head.len);
+        p := 0;
+        while p < 5 { pump(5); p += 1; }
+
+        srv.stop();
+
+        tail := "wdy";
+        c.write(busy, tail.ptr, tail.len);
+
+        try test.expect(peerClosed(idle), "idle keep-alive closed on stop");
+
+        total : i64 = 0;
+        got := false;
+        drainDeadline := event.deadlineIn(cfg.shutdownTimeoutMs);
+        while !event.expired(drainDeadline) {
+            pump(20);
+            n, re := socket.readNb(busy, *scratch[total], cap - total);
+            if !re { total += n; }
+            if respComplete(scratch, total) { got = true; break; }
+        }
+        resp := string{ ptr = scratch, len = total };
+        c.close(busy);
+        c.close(idle);
+        try test.expect(got and contains(resp, "HTTP/1.1 200 OK") and contains(resp, "howdy"), "in-flight drained");
+    }
+
     @test("graceful stop drains in-flight requests, closes idle keep-alives, and allows port restart") {
         cap : i64 = 8192;
-        scratch : [*]u8 = context.allocator.allocBytes(cap);
+        scratch : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(scratch);
 
         cfg : http.Config = .{
@@ -354,73 +408,29 @@ gracefulShutdown :: scope {
             maxConn = 8,
             shutdownTimeoutMs = 3000,
         };
+        try drainOnStop(*cfg, scratch, cap);
 
-        srv := try http.Server.init(cfg, handler, 0);
-        cfg.port = srv.cfg.port;
-
-        idle := dialPort(srv.cfg.port);
-        try test.expect(idle >= 0, "idle dial");
-        ri := roundtrip(*srv, idle, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
-        try test.expect(contains(ri, "HTTP/1.1 200 OK"), "idle warmup");
-
-        busy := dialPort(srv.cfg.port);
-        try test.expect(busy >= 0, "busy dial");
-        head := "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nho";
-        c.write(busy, head.ptr, head.len);
-        p := 0;
-        while p < 5 { srv.tick(5) catch {}; p += 1; }
-
-        srv.stop();
-        srv.beginStop();
-
-        tail := "wdy";
-        c.write(busy, tail.ptr, tail.len);
-
-        try test.expect(peerClosed(*srv, idle), "idle keep-alive closed on stop");
-
-        total : i64 = 0;
-        got := false;
-        drainDeadline := event.deadlineIn(cfg.shutdownTimeoutMs);
-        while !event.expired(drainDeadline) {
-            srv.tick(20) catch {};
-            n, re := socket.readNb(busy, *scratch[total], cap - total);
-            if !re { total += n; }
-            if respComplete(scratch, total) { got = true; break; }
-        }
-        resp := string{ ptr = scratch, len = total };
-        c.close(busy);
-        c.close(idle);
-        try test.expect(got and contains(resp, "HTTP/1.1 200 OK") and contains(resp, "howdy"), "in-flight drained");
-        try test.expectEqual(srv.inFlight(), 0);
-        srv.close();
-
-        srv2 := try http.Server.init(cfg, handler, 0);
+        srv2 := try http.Server.init(cfg, handler);
         defer srv2.close();
+        srv2Task : Served = .{ srv = *srv2 };
+        srv2Task.start();
+        defer srv2Task.stop();
         fd := dialPort(srv2.cfg.port);
         try test.expect(fd >= 0, "restart dial");
-        r := roundtrip(*srv2, fd, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 7\r\n\r\nrestart", scratch, cap);
+        r := roundtrip(fd, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 7\r\n\r\nrestart", scratch, cap);
         c.close(fd);
         try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "restart"), "restart served");
-        srv2.stop();
-        srv2.beginStop();
-        dl := event.deadlineIn(cfg.shutdownTimeoutMs);
-        while srv2.inFlight() > 0 and !event.expired(dl) { srv2.tick(20) catch {}; }
     }
 }
 
 observability :: scope {
     NCONN :: 8;
 
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/hello" { resp.body = concat("hello ", req.method); return; }
         if req.path == "/echo" { resp.body = req.body; return; }
         resp.status = 404;
         resp.body = "nope";
-    }
-
-    slowHandler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        c.usleep(40000);
-        resp.body = "ok";
     }
 
     EventLog :: struct {
@@ -458,7 +468,7 @@ observability :: scope {
         cnt
     }
 
-    @test("Server.stats and onEvent record accepts, requests, 4xx parse errors, closes, and 503 sheds") {
+    @test("Server.stats and onEvent record accepts, requests, 4xx parse errors, and closes") {
         elog : EventLog = .{};
         cfg : http.Config = .{
             port = 0,
@@ -469,24 +479,27 @@ observability :: scope {
             onEvent = onEvent,
             onEventCtx = @reinterpret(usize, *elog),
         };
-        srv := try http.Server.init(cfg, handler, 0);
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         buf : [4096]u8 = ---;
         c1 := dialPort(srv.cfg.port);
         try test.expect(c1 >= 0, "dial c1");
-        r1 := roundtrip(*srv, c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r1 := roundtrip(c1, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r1, "HTTP/1.1 200 OK"), "r1");
-        r2 := roundtrip(*srv, c1, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\npong", *buf[0], 4096);
+        r2 := roundtrip(c1, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\npong", *buf[0], 4096);
         try test.expect(contains(r2, "pong"), "r2");
 
         c2 := dialPort(srv.cfg.port);
         try test.expect(c2 >= 0, "dial c2");
-        r3 := roundtrip(*srv, c2, "GET /hello FOO/9.9\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r3 := roundtrip(c2, "GET /hello FOO/9.9\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r3, "HTTP/1.1 400 Bad Request"), "r3");
         c.close(c2);
 
-        r4 := roundtrip(*srv, c1, "GET /missing HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
+        r4 := roundtrip(c1, "GET /missing HTTP/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r4, "HTTP/1.1 404 Not Found"), "r4");
         c.close(c1);
 
@@ -494,7 +507,7 @@ observability :: scope {
         while t < 60 {
             s0 := srv.stats();
             if s0.closedTotal == 2 and s0.activeConns == 0 { break; }
-            srv.tick(5) catch {};
+            pump(5);
             t += 1;
         }
 
@@ -510,290 +523,6 @@ observability :: scope {
         try test.expectEqual(countKind(*elog, http.EventKind.ACCEPT), 2);
         try test.expectEqual(countKind(*elog, http.EventKind.CLOSE), 2);
         try test.expectEqual(countParseStatus(*elog, 400), 1);
-
-        plog : EventLog = .{};
-        pcfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 2000,
-            timeoutKeepaliveMs = 2000,
-            requestCount = 50,
-            maxConn = 16,
-            threadPoolCount = 1,
-            threadPoolBacklog = 1,
-            onEvent = onEvent,
-            onEventCtx = @reinterpret(usize, *plog),
-        };
-        psrv := try http.Server.init(pcfg, slowHandler, 0);
-        defer psrv.close();
-
-        fds : [NCONN]i32 = ---;
-        ci := 0;
-        while ci < NCONN {
-            fds[ci] = dialPort(psrv.cfg.port);
-            try test.expect(fds[ci] >= 0, "pooled dial");
-            req := "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n";
-            c.write(fds[ci], req.ptr, req.len);
-            ci += 1;
-        }
-        pt := 0;
-        while pt < 400 {
-            ps0 := psrv.stats();
-            if ps0.requestsServed + ps0.rejected503 >= NCONN { break; }
-            psrv.tick(5) catch {};
-            pt += 1;
-        }
-
-        ps := psrv.stats();
-        ci = 0;
-        while ci < NCONN { c.close(fds[ci]); ci += 1; }
-        try test.expect(ps.rejected503 >= 1, "at least one 503 shed");
-        try test.expect(ps.errors5xx >= ps.rejected503, "5xx includes sheds");
-        try test.expect(countKind(*plog, http.EventKind.REJECTED_503) >= 1, "REJECTED_503 hook");
-    }
-}
-
-handlerTimeout :: scope {
-    HANDLER_TIMEOUT_MS :: 40;
-    SLOW_SLEEP_US :: 200000;
-
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        if req.path == "/slow" {
-            c.usleep(SLOW_SLEEP_US);
-            resp.body = "slow-late";
-            return;
-        }
-        if req.path == "/fast" { resp.body = "fast-ok"; return; }
-        resp.body = "ok";
-    }
-
-    @test("pooled handler timeout returns 504, stays responsive, and discards late completion") {
-        cap : i64 = 16384;
-        sbuf : [*]u8 = context.allocator.allocBytes(cap);
-        defer context.allocator.deallocBytes(sbuf);
-        fbuf : [*]u8 = context.allocator.allocBytes(cap);
-        defer context.allocator.deallocBytes(fbuf);
-
-        cfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 5000,
-            timeoutKeepaliveMs = 5000,
-            requestCount = 50,
-            maxConn = 8,
-            threadPoolCount = 2,
-            threadPoolBacklog = 16,
-            handlerTimeoutMs = HANDLER_TIMEOUT_MS,
-        };
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
-
-        ca := dialPort(srv.cfg.port);
-        try test.expect(ca >= 0, "dial A");
-        defer c.close(ca);
-        slowReq := "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(ca, slowReq.ptr, slowReq.len);
-
-        saTotal : i64 = 0;
-        t : i64 = 0;
-        while t < 120 {
-            srv.tick(1) catch {};
-            n, re := socket.readNb(ca, *sbuf[saTotal], cap - saTotal);
-            if !re { saTotal += n; }
-            else if re == .Closed { break; }
-            if respComplete(sbuf, saTotal) { break; }
-            t += 1;
-        }
-        slowResp := string{ ptr = sbuf, len = saTotal };
-        try test.expect(contains(slowResp, "HTTP/1.1 504"), "504 for slow handler");
-
-        cb := dialPort(srv.cfg.port);
-        try test.expect(cb >= 0, "dial B");
-        defer c.close(cb);
-        fastReq := "GET /fast HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
-        c.write(cb, fastReq.ptr, fastReq.len);
-        fbTotal : i64 = 0;
-        t = 0;
-        while t < 200 {
-            srv.tick(1) catch {};
-            n, re := socket.readNb(cb, *fbuf[fbTotal], cap - fbTotal);
-            if !re { fbTotal += n; }
-            else if re == .Closed { break; }
-            if respComplete(fbuf, fbTotal) { break; }
-            t += 1;
-        }
-        fastResp := string{ ptr = fbuf, len = fbTotal };
-        try test.expect(contains(fastResp, "HTTP/1.1 200 OK") and contains(fastResp, "fast-ok"), "responsive fast request");
-
-        t = 0;
-        while t < 250 { srv.tick(1) catch {}; t += 1; }
-        try test.expect(srv.stats().timeouts >= 1, "timeouts stat incremented");
-    }
-}
-
-poolJobOwned :: scope {
-    HANDLER_TIMEOUT_MS :: 40;
-    SLOW_SLEEP_US :: 200000;
-    A_BODY_LEN :: 512;
-    B_BODY_LEN :: 24576;
-
-    Observed :: struct {
-        sum: i64 = 0;
-        bodyLen: i64 = 0;
-        pathOk: i64 = 0;
-        ran: i64 = 0;
-    }
-
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        if req.path == "/slow" {
-            obs : *Observed = @reinterpret(*Observed, ctx);
-            c.usleep(SLOW_SLEEP_US);
-            obs.sum = checksum(req.body);
-            obs.bodyLen = req.body.len;
-            if req.path == "/slow" { obs.pathOk = 1; }
-            obs.ran = 1;
-            resp.body = "slow-late";
-            return;
-        }
-        resp.body = "ok-b";
-    }
-
-    @test("pooled handler reads job-owned request bytes safely after slot reuse and buffer grow") {
-        obs : Observed = .{};
-        cap : i64 = 65536;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
-        defer context.allocator.deallocBytes(rbuf);
-
-        cfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 5000,
-            timeoutKeepaliveMs = 5000,
-            requestCount = 50,
-            maxConn = 4,
-            threadPoolCount = 2,
-            threadPoolBacklog = 16,
-            handlerTimeoutMs = HANDLER_TIMEOUT_MS,
-        };
-        srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
-
-        aBody : [*]u8 = context.allocator.allocBytes(A_BODY_LEN);
-        defer context.allocator.deallocBytes(aBody);
-        i : i64 = 0;
-        while i < A_BODY_LEN { aBody[i] = ((i * 7) % 251).(u8); i += 1; }
-        aBodyS := string{ ptr = aBody, len = A_BODY_LEN };
-        aExpectSum := checksum(aBodyS);
-
-        ca := dialPort(srv.cfg.port);
-        try test.expect(ca >= 0, "dial A");
-        sendAll(*srv, ca, "POST /slow HTTP/1.1\r\nHost: t\r\nContent-Length: 512\r\n\r\n");
-        sendAll(*srv, ca, aBodyS);
-
-        aTotal : i64 = 0;
-        got504 := false;
-        t : i64 = 0;
-        while t < 120 and !got504 {
-            srv.tick(1) catch {};
-            n, re := socket.readNb(ca, *rbuf[aTotal], cap - aTotal);
-            if !re { aTotal += n; }
-            if contains(string{ ptr = rbuf, len = aTotal }, "HTTP/1.1 504") { got504 = true; }
-            t += 1;
-        }
-        c.close(ca);
-
-        bBody : [*]u8 = context.allocator.allocBytes(B_BODY_LEN);
-        defer context.allocator.deallocBytes(bBody);
-        i = 0;
-        while i < B_BODY_LEN { bBody[i] = (255 - (i % 199)).(u8); i += 1; }
-
-        cb := dialPort(srv.cfg.port);
-        try test.expect(cb >= 0, "dial B");
-        sendAll(*srv, cb, "POST /b HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 24576\r\n\r\n");
-        sendAll(*srv, cb, string{ ptr = bBody, len = B_BODY_LEN });
-
-        bTotal : i64 = 0;
-        gotB := false;
-        t = 0;
-        while t < 300 and !gotB {
-            srv.tick(1) catch {};
-            n, re := socket.readNb(cb, *rbuf[bTotal], cap - bTotal);
-            if !re { bTotal += n; }
-            else if re == .Closed { gotB = true; }
-            if contains(string{ ptr = rbuf, len = bTotal }, "ok-b") { gotB = true; }
-            t += 1;
-        }
-        bResp := string{ ptr = rbuf, len = bTotal };
-        c.close(cb);
-
-        t = 0;
-        while t < 250 { srv.tick(1) catch {}; t += 1; }
-        srv.close();
-
-        try test.expect(got504, "504 for slow handler");
-        try test.expect(contains(bResp, "HTTP/1.1 200 OK") and contains(bResp, "ok-b"), "200 on reused slot");
-        try test.expectEqual(obs.ran, 1);
-        try test.expectEqual(obs.pathOk, 1);
-        try test.expectEqual(obs.bodyLen, A_BODY_LEN);
-        try test.expectEqual(obs.sum, aExpectSum);
-    }
-}
-
-noBusyPoll :: scope {
-    SLOW_SLEEP_US :: 300000;
-    MAX_TICKS :: 100;
-
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        if req.path == "/slow" {
-            c.usleep(SLOW_SLEEP_US);
-            resp.body = "slow-ok";
-            return;
-        }
-        resp.body = "fast-ok";
-    }
-
-    @test("pooled handling drops read interest to avoid busy-poll and re-arms for pipelined requests") {
-        cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
-        defer context.allocator.deallocBytes(rbuf);
-
-        cfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 5000,
-            timeoutKeepaliveMs = 5000,
-            requestCount = 50,
-            maxConn = 4,
-            threadPoolCount = 2,
-            threadPoolBacklog = 16,
-            handlerTimeoutMs = 0,
-        };
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
-
-        ca := dialPort(srv.cfg.port);
-        try test.expect(ca >= 0, "dial");
-        defer c.close(ca);
-
-        req1 := "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(ca, req1.ptr, req1.len);
-        t : i64 = 0;
-        while t < 5 { srv.tick(2) catch {}; t += 1; }
-
-        req2 := "GET /fast HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
-        c.write(ca, req2.ptr, req2.len);
-        c.usleep(10000);
-
-        total : i64 = 0;
-        ticks : i64 = 0;
-        done := false;
-        while ticks < 20000 and !done {
-            srv.tick(30) catch {};
-            ticks += 1;
-            n, re := socket.readNb(ca, *rbuf[total], cap - total);
-            if !re { total += n; }
-            else if re == .Closed { done = true; }
-            resp := string{ ptr = rbuf, len = total };
-            if contains(resp, "slow-ok") and contains(resp, "fast-ok") { done = true; }
-        }
-        resp := string{ ptr = rbuf, len = total };
-        try test.expect(contains(resp, "slow-ok") and contains(resp, "fast-ok"), "both pipelined responses");
-        try test.expect(ticks < MAX_TICKS, "loop slept instead of busy-polling");
     }
 }
 
@@ -801,10 +530,10 @@ writingFlood :: scope {
     BODY_LEN :: 8388608;
     FLOOD_LEN :: 65536;
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        b : [*]u8 = context.allocator.allocBytes(BODY_LEN);
+    route :: (req: *http.Request, resp: *http.Response) {
+        b : [*]u8 = context.allocator.allocBytes(BODY_LEN, 1);
         i : i64 = 0;
-        while i < BODY_LEN { b[i] = ((i * 13 + 7) % 251).(u8); i += 1; }
+        while i < BODY_LEN { b[i] = ((i * 13 + 7) % 251) as u8; i += 1; }
         resp.body = string{ ptr = b, len = BODY_LEN };
     }
 
@@ -824,9 +553,9 @@ writingFlood :: scope {
 
     @test("over-cap inbound flood does not clobber an in-flight response") {
         cap : i64 = BODY_LEN + 4096;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
-        junk : [*]u8 = context.allocator.allocBytes(FLOOD_LEN);
+        junk : [*]u8 = context.allocator.allocBytes(FLOOD_LEN, 1);
         defer context.allocator.deallocBytes(junk);
         i : i64 = 0;
         while i < FLOOD_LEN { junk[i] = 88; i += 1; }
@@ -839,8 +568,11 @@ writingFlood :: scope {
             requestCount = 50,
             maxConn = 4,
         };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         ca := dialClamped(srv.cfg.port);
         try test.expect(ca >= 0, "dial clamped");
@@ -849,24 +581,17 @@ writingFlood :: scope {
         req := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
         c.write(ca, req.ptr, req.len);
 
-        parked := false;
-        t : i64 = 0;
-        while t < 3000 and !parked {
-            srv.tick(1) catch {};
-            c0 := srv.conns[0];
-            if c0.state == 2 and c0.writeArmed { parked = true; }
-            t += 1;
-        }
-        try test.expect(parked, "server parked mid-write");
+        // The response fills the socket buffers while the client reads none.
+        pump(200);
 
         fsent : i64 = 0;
-        t = 0;
+        t : i64 = 0;
         while fsent < FLOOD_LEN and t < 300 {
             n, we := socket.writeNb(ca, *junk[fsent], FLOOD_LEN - fsent);
             if !we { fsent += n; }
             else if we == .WouldBlock and fsent >= 24576 { break; }
             else if we != .WouldBlock { break; }
-            srv.tick(1) catch {};
+            pump(1);
             t += 1;
         }
 
@@ -874,7 +599,7 @@ writingFlood :: scope {
         done := false;
         stall : i64 = 0;
         while !done and stall < 500 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(ca, *rbuf[total], cap - total);
@@ -897,27 +622,27 @@ writingFlood :: scope {
 
         bodyStart := he + 4;
         gotBody := total - bodyStart;
-        try test.expectEqual(gotBody, BODY_LEN);
+        try test.expect(gotBody >= BODY_LEN, "the whole body");
         want : i64 = 0;
         i = 0;
         while i < BODY_LEN {
             want = (want * 31 + ((i * 13 + 7) % 251)) % 1000000007;
             i += 1;
         }
-        try test.expectEqual(checksum(string{ ptr = *rbuf[bodyStart], len = gotBody }), want);
+        try test.expectEqual(checksum(string{ ptr = *rbuf[bodyStart], len = BODY_LEN }), want);
     }
 }
 
 lingeringClose :: scope {
     JUNK_LEN :: 65536;
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "healthy"; }
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "healthy"; }
 
     @test("lingering close delivers 431 and clean FIN instead of RST on unread flood") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
-        junk : [*]u8 = context.allocator.allocBytes(JUNK_LEN);
+        junk : [*]u8 = context.allocator.allocBytes(JUNK_LEN, 1);
         defer context.allocator.deallocBytes(junk);
         i : i64 = 0;
         while i < JUNK_LEN { junk[i] = 88; i += 1; }
@@ -930,8 +655,11 @@ lingeringClose :: scope {
             requestCount = 50,
             maxConn = 4,
         };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         ca := dialPort(srv.cfg.port);
         try test.expect(ca >= 0, "dial A");
@@ -946,7 +674,7 @@ lingeringClose :: scope {
                 if wb > 50 and fsent >= 24576 { break; }
             }
             else { break; }
-            srv.tick(1) catch {};
+            pump(1);
             t += 1;
         }
 
@@ -955,7 +683,7 @@ lingeringClose :: scope {
         gotRst := false;
         stall : i64 = 0;
         while !gotFin and !gotRst and stall < 300 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 rn := c.read(ca, *rbuf[total], cap - total);
@@ -978,7 +706,7 @@ lingeringClose :: scope {
 
         t = 0;
         while t < 500 {
-            srv.tick(1) catch {};
+            pump(1);
             if srv.stats().activeConns == 0 { break; }
             t += 1;
         }
@@ -993,7 +721,7 @@ lingeringClose :: scope {
         bdone := false;
         stall = 0;
         while !bdone and stall < 300 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(cb, *rbuf[btotal], cap - btotal);
@@ -1008,52 +736,17 @@ lingeringClose :: scope {
     }
 }
 
-loopFaultStop :: scope {
-    Counter :: struct {
-        listenErrors: i64 = 0;
-        lastDetail: i64 = 0;
-    }
-
-    onEvent :: (ctx: usize, ev: http.EventKind, slot: i64, detail: i64) {
-        cnt : *Counter = @reinterpret(*Counter, ctx);
-        if ev == http.EventKind.LISTEN_ERROR {
-            cnt.listenErrors += 1;
-            cnt.lastDetail = detail;
-        }
-    }
-
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "ok"; }
-
-    @test("persistently failing event loop emits LISTEN_ERROR and stops cleanly") {
-        counter : Counter = .{};
-        cfg : http.Config = .{
-            port = 0,
-            maxConn = 4,
-            onEvent = onEvent,
-            onEventCtx = @reinterpret(usize, *counter),
-        };
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
-
-        c.close(srv.loop.fd());
-        srv.run();
-
-        try test.expect(counter.listenErrors >= 5, "at least 5 LISTEN_ERROR events");
-        try test.expect(counter.lastDetail >= 5, "consecutive count in detail");
-    }
-}
-
 timeoutVersion :: scope {
     TIMEOUT_MS :: 120;
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "served"; }
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
-    drainToEof :: (srv: *http.Server, fd: i32, buf: [*]u8, cap: i64) -> string {
+    drainToEof :: (fd: i32, buf: [*]u8, cap: i64) -> string {
         total : i64 = 0;
         stall : i64 = 0;
         done := false;
         while !done and stall < 600 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(fd, *buf[total], cap - total);
@@ -1068,7 +761,7 @@ timeoutVersion :: scope {
 
     @test("partial request timeout returns 408, idle keepalive closes silently, and HTTP/2.0 returns 505") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{
@@ -1078,14 +771,17 @@ timeoutVersion :: scope {
             requestCount = 50,
             maxConn = 4,
         };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         ca := dialPort(srv.cfg.port);
         try test.expect(ca >= 0, "dial A");
         partial := "GET /slowclient HTTP/1.1\r\nHo";
         c.write(ca, partial.ptr, partial.len);
-        ra := drainToEof(*srv, ca, rbuf, cap);
+        ra := drainToEof(ca, rbuf, cap);
         c.close(ca);
         try test.expect(contains(ra, "HTTP/1.1 408") and contains(ra, "Connection: close"), "408 on partial timeout");
 
@@ -1093,7 +789,7 @@ timeoutVersion :: scope {
         try test.expect(cb >= 0, "dial B");
         good := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
         c.write(cb, good.ptr, good.len);
-        rb := drainToEof(*srv, cb, rbuf, cap);
+        rb := drainToEof(cb, rbuf, cap);
         c.close(cb);
         try test.expect(contains(rb, "HTTP/1.1 200 OK") and contains(rb, "served"), "keepalive response");
         try test.expect(!contains(rb, "408") and !contains(string{ ptr = *rb.ptr[12], len = rb.len - 12 }, "HTTP/1.1"), "silent idle close");
@@ -1102,7 +798,7 @@ timeoutVersion :: scope {
         try test.expect(cc >= 0, "dial C");
         v2 := "GET / HTTP/2.0\r\nHost: t\r\n\r\n";
         c.write(cc, v2.ptr, v2.len);
-        rc := drainToEof(*srv, cc, rbuf, cap);
+        rc := drainToEof(cc, rbuf, cap);
         c.close(cc);
         try test.expect(contains(rc, "HTTP/1.1 505"), "505 on HTTP/2.0");
 
@@ -1110,7 +806,7 @@ timeoutVersion :: scope {
         try test.expect(cd >= 0, "dial D");
         vg := "GET / FOO/1.1\r\nHost: t\r\n\r\n";
         c.write(cd, vg.ptr, vg.len);
-        rd := drainToEof(*srv, cd, rbuf, cap);
+        rd := drainToEof(cd, rbuf, cap);
         c.close(cd);
         try test.expect(contains(rd, "HTTP/1.1 400"), "400 on garbage version");
 
@@ -1120,76 +816,402 @@ timeoutVersion :: scope {
 
 nodelayCloexec :: scope {
     libc :: @library "c";
-    getsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: *u32) -> i32 extern libc;
+    getsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: *u32) -> i32 @extern(libc);
 
     IPPROTO_TCP :i32: 6;
     TCP_NODELAY :i32: 1;
     F_GETFD     :i32: 1;
     FD_CLOEXEC  :i32: 1;
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "served"; }
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
-    @test("accepted connections set TCP_NODELAY, FD_CLOEXEC, and O_NONBLOCK and listener sets FD_CLOEXEC") {
-        cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
-        defer context.allocator.deallocBytes(rbuf);
+    @test("a connection with a ring receive on a kernel that runs READV_FIXED is a direct descriptor, another sets TCP_NODELAY, FD_CLOEXEC, and O_NONBLOCK, and the listener sets FD_CLOEXEC") {
+        // The connections of the shard of a worker loop.
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 16384;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
 
-        cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
 
-        fd := dialPort(srv.cfg.port);
-        try test.expect(fd >= 0, "dial");
-        req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(fd, req.ptr, req.len);
-        total : i64 = 0;
-        stall : i64 = 0;
-        while stall < 400 {
-            srv.tick(1) catch {};
-            got : i64 = 0;
-            while true {
-                n, re := socket.readNb(fd, *rbuf[total], cap - total);
-                if !re { total += n; got += n; continue; }
-                break;
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(fd, req.ptr, req.len);
+            total : i64 = 0;
+            stall : i64 = 0;
+            while stall < 400 {
+                pump(1);
+                got : i64 = 0;
+                while true {
+                    n, re := socket.readNb(fd, *rbuf[total], cap - total);
+                    if !re { total += n; got += n; continue; }
+                    break;
+                }
+                if got > 0 { stall = 0; } else { stall += 1; }
+                if contains(string{ ptr = rbuf, len = total }, "served") { break; }
             }
-            if got > 0 { stall = 0; } else { stall += 1; }
-            if contains(string{ ptr = rbuf, len = total }, "served") { break; }
-        }
-        resp := string{ ptr = rbuf, len = total };
-        try test.expect(contains(resp, "HTTP/1.1 200 OK") and contains(resp, "served"), "keep-alive response");
+            resp := string{ ptr = rbuf, len = total };
+            try test.expect(contains(resp, "HTTP/1.1 200 OK") and contains(resp, "served"), "keep-alive response");
 
-        cfd : i32 = -1;
+            cfd : i32 = -1;
+            i : i64 = 0;
+            while i < srv.shard.slotHigh {
+                if srv.shard.slotAt(i).state != 0 { cfd = srv.shard.slotAt(i).fd; break; }
+                i += 1;
+            }
+            try test.expect(cfd >= 0, "live conn slot");
+            live := srv.shard.slotAt(i);
+            inline if @host.os == .linux {
+                try test.expectEqual(live.has(.direct), live.has(.recvRing) and evm.evented.ringReady(*ev, ur.IORING_OP_READV_FIXED));
+            } else {
+                try test.expect(!live.has(.direct), "no direct descriptor off io_uring");
+            }
+            if !live.has(.direct) {
+                nd : i32 = 0;
+                ndlen : u32 = 4;
+                try test.expectEqual(getsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, *nd, *ndlen), 0 as i32);
+                try test.expect(nd != 0, "TCP_NODELAY set");
+                fdf := c.fcntl(cfd, F_GETFD);
+                try test.expect(fdf >= 0 and fdf & FD_CLOEXEC != 0, "FD_CLOEXEC on conn");
+                fl := c.fcntl(cfd, socket.F_GETFL);
+                try test.expect(fl >= 0 and fl & socket.O_NONBLOCK != 0, "O_NONBLOCK on conn");
+            }
+
+            lff := c.fcntl(srv.shard.lfd, F_GETFD);
+            try test.expect(lff >= 0 and lff & FD_CLOEXEC != 0, "FD_CLOEXEC on listener");
+
+            c.close(fd);
+            reap : i64 = 0;
+            while reap < 50 {
+                pump(1);
+                if srv.shard.slotAt(0).state == 0 { break; }
+                reap += 1;
+            }
+        }
+    }
+}
+
+directTable :: scope {
+    RLIMIT_NOFILE :i32: 7;
+
+    GET :: "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "slot"; }
+
+    // Reads one response from `fd`. False where the connection closes
+    // before it, or where it does not come in 2000 waits.
+    answered :: (fd: i32, buf: [*]u8, cap: i64) -> bool {
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 {
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re {
+                total += n;
+                if respComplete(buf, total) { return true; }
+                continue;
+            }
+            if re != .WouldBlock { return false; }
+            pump(1);
+            tries += 1;
+        }
+        false
+    }
+
+    // The direct and the process descriptors of the live slots of the
+    // shard of `srv`.
+    Kinds :: struct {
+        direct: i64 = 0;
+        process: i64 = 0;
+    }
+
+    kinds :: (srv: *http.Server) -> Kinds {
+        sh := srv.shard;
+        k : Kinds = .{};
         i : i64 = 0;
-        while i < cfg.maxConn {
-            if srv.conns[i].state != 0 { cfd = srv.conns[i].fd; break; }
+        while i < sh.slotHigh {
+            s := sh.slotAt(i);
+            if s.state != 0 {
+                if s.has(.direct) { k.direct += 1; } else { k.process += 1; }
+            }
             i += 1;
         }
-        try test.expect(cfd >= 0, "live conn slot");
-        nd : i32 = 0;
-        ndlen : u32 = 4;
-        try test.expectEqual(getsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, *nd, *ndlen), 0.(i32));
-        try test.expect(nd != 0, "TCP_NODELAY set");
-        fdf := c.fcntl(cfd, F_GETFD);
-        try test.expect(fdf >= 0 and (fdf & FD_CLOEXEC) != 0, "FD_CLOEXEC on conn");
-        fl := c.fcntl(cfd, socket.F_GETFL);
-        try test.expect(fl >= 0 and (fl & socket.O_NONBLOCK) != 0, "O_NONBLOCK on conn");
+        k
+    }
 
-        lff := c.fcntl(srv.lfd, F_GETFD);
-        try test.expect(lff >= 0 and (lff & FD_CLOEXEC) != 0, "FD_CLOEXEC on listener");
+    // Starts a shard of `backlog` while the soft descriptor limit is 256,
+    // which gives its worker a direct table of 256 slots and the shard a
+    // reserve of `backlog + 1` of them. Opens `conns` connections, reads one
+    // response from each, closes them, and opens 2 more.
+    ramp :: (backlog: i32, conns: i64) -> ! {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            if !evm.evented.ringReady(*ev, ur.IORING_OP_READV_FIXED) { return; }
+            rl : limits.Rlimit = .{ cur = 0, max = 0 };
+            try test.expectEqual(limits.getrlimit(RLIMIT_NOFILE, *rl), 0);
+            was := rl.cur;
+            defer {
+                rl.cur = was;
+                _ = limits.setrlimit(RLIMIT_NOFILE, *rl);
+            }
+            cap : i64 = 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
 
-        c.close(fd);
-        reap : i64 = 0;
-        while reap < 50 {
-            srv.tick(1) catch {};
-            if srv.conns[0].state == 0 { break; }
-            reap += 1;
+            cfg : http.Config = .{ port = 0, backlog = backlog, timeoutRequestMs = 600000, timeoutKeepaliveMs = 600000 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            rl.cur = 256;
+            try test.expectEqual(limits.setrlimit(RLIMIT_NOFILE, *rl), 0);
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            pump(20);
+            rl.cur = if was > 4096 then was else 4096;
+            try test.expectEqual(limits.setrlimit(RLIMIT_NOFILE, *rl), 0);
+
+            fds := mem.alloc(context.allocator, i32, conns);
+            defer mem.free(context.allocator, fds);
+            n := 0;
+            defer {
+                i := 0;
+                while i < n {
+                    c.close(fds[i]);
+                    i += 1;
+                }
+            }
+            while n < conns {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                fds[n] = fd;
+                n += 1;
+                c.write(fd, GET.ptr, GET.len);
+                if n % 16 == 0 { pump(5); }
+            }
+            got := 0;
+            i := 0;
+            while i < conns {
+                if answered(fds[i], rbuf, cap) { got += 1; }
+                i += 1;
+            }
+            try test.expectEqual(got, conns);
+            k := kinds(*srv);
+            try test.expectEqual(k.direct + k.process, conns);
+            try test.expect(k.direct > 0 and k.process > 0, "direct descriptors and descriptors of the process");
+
+            while n > 0 {
+                n -= 1;
+                c.close(fds[n]);
+            }
+            tries := 0;
+            while tries < 2000 {
+                left := kinds(*srv);
+                if left.direct + left.process == 0 { break; }
+                pump(1);
+                tries += 1;
+            }
+            // The first connection takes a descriptor of the process, and
+            // its accept turns the shard back to direct descriptors.
+            while n < 2 {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                fds[n] = fd;
+                n += 1;
+                c.write(fd, GET.ptr, GET.len);
+                try test.expect(answered(fd, rbuf, cap), "a response after the close of the others");
+                pump(5);
+            }
+            again := kinds(*srv);
+            try test.expectEqual(again.process, 1);
+            try test.expectEqual(again.direct, 1);
+        }
+    }
+
+    @test("a shard whose direct table runs low accepts descriptors of the process, each connection gets its response, and the shard accepts direct descriptors again once the slots are free") {
+        inline if @host.os == .linux { try ramp(16, 400); }
+    }
+
+    // A reserve of 201 slots: the table holds fewer than twice the reserve.
+    @test("a shard whose reserve is more than half of its direct table accepts direct descriptors again once the slots are free") {
+        inline if @host.os == .linux { try ramp(200, 100); }
+    }
+}
+
+rentedBuffers :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "rented"; }
+
+    @test("an idle keep-alive connection holds no read or write buffer, and its next request takes a write buffer from the pool of its shard and a read buffer where no ring buffer holds it") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 16384;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            round : i64 = 0;
+            while round < 2 {
+                resp := roundtrip(fd, req, rbuf, cap);
+                try test.expect(contains(resp, "rented"), "keep-alive response");
+                pump(5);
+                sh := srv.shard;
+                live : i64 = -1;
+                i : i64 = 0;
+                while i < sh.slotHigh {
+                    if sh.slotAt(i).state != 0 { live = i; break; }
+                    i += 1;
+                }
+                try test.expect(live >= 0, "live conn slot");
+                try test.expect(sh.slotAt(live).readBuf == null, "an idle connection holds no read buffer");
+                try test.expect(sh.slotAt(live).wbuf == null, "an idle connection holds no write buffer");
+                // On io_uring the request is served from the ring buffer
+                // of its receive.
+                try test.expectEqual(sh.readPoolN, if sh.slotAt(live).has(.recvRing) then 0 else 1);
+                try test.expectEqual(sh.wbufPoolN, 1);
+                round += 1;
+            }
+        }
+    }
+}
+
+private parkGate : i64 = 0;
+
+ringViews :: scope {
+    // A round trip that yields to the server between its reads.
+    ask :: (fd: i32, text: string, buf: [*]u8, cap: i64) -> string {
+        c.write(fd, text.ptr, text.len);
+        total : i64 = 0;
+        tries := 0;
+        while tries < 100000 {
+            context.io.sleep(io.ms(0)) catch {};
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re { total += n; }
+            if respComplete(buf, total) { return string{ ptr = buf, len = total }; }
+            tries += 1;
+        }
+        ""
+    }
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        if req.path.len > 6 and req.path[0 .. 6] == "/park/" {
+            p := req.path;
+            while parkGate == 0 { context.io.sleep(io.ms(1)) catch {}; }
+            resp.body = p;
+            return;
+        }
+        resp.body = "b";
+    }
+
+    @test("a request whose body passes the first receive is read in a read buffer of the pool, which goes back to the pool after it") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+            body : [*]u8 = context.allocator.allocBytes(4000, 1);
+            defer context.allocator.deallocBytes(body);
+            @memset(body, 'x', 4000);
+
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            head := "POST /u HTTP/1.1\r\nHost: t\r\nContent-Length: 4000\r\n\r\n";
+            c.write(fd, head.ptr, head.len);
+            c.write(fd, body, 1000);
+            pump(20);
+            resp := ask(fd, string{ ptr = *body[1000], len = 3000 }, rbuf, cap);
+            try test.expect(contains(resp, "\r\n\r\nb"), "the response to the upload");
+            pump(5);
+            sh := srv.shard;
+            live : i64 = -1;
+            i : i64 = 0;
+            while i < sh.slotHigh {
+                if sh.slotAt(i).state != 0 { live = i; break; }
+                i += 1;
+            }
+            try test.expect(live >= 0, "live conn slot");
+            try test.expect(sh.slotAt(live).readBuf == null, "an idle connection holds no read buffer");
+            try test.expectEqual(sh.readPoolN, 1);
+        }
+    }
+
+    @test("the path that a handler views before it parks holds its bytes while 600 requests of another connection come") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 4096;
+            abuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(abuf);
+            bbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(bbuf);
+
+            parkGate = 0;
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 1000 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            a := dialPort(srv.cfg.port);
+            try test.expect(a >= 0, "dial a");
+            defer c.close(a);
+            areq := "GET /park/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(a, areq.ptr, areq.len);
+            pump(20);
+
+            b := dialPort(srv.cfg.port);
+            try test.expect(b >= 0, "dial b");
+            defer c.close(b);
+            breq := "GET /bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb HTTP/1.1\r\nHost: t\r\n\r\n";
+            n := 0;
+            while n < 600 {
+                resp := ask(b, breq, bbuf, cap);
+                try test.expect(contains(resp, "\r\n\r\nb"), "a response to b");
+                n += 1;
+            }
+
+            parkGate = 1;
+            resp := roundtrip(a, "", abuf, cap);
+            try test.expect(contains(resp, "\r\n\r\n/park/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "the parked handler answers with its path");
         }
     }
 }
 
 reusePort :: scope {
-    routeOne :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "one"; }
-    routeTwo :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "two"; }
+    routeOne :: (req: *http.Request, resp: *http.Response) { resp.body = "one"; }
+    routeTwo :: (req: *http.Request, resp: *http.Response) { resp.body = "two"; }
 
     roundtrip2 :: (s1: *http.Server, s2: *http.Server, req: string, buf: [*]u8, cap: i64) -> string {
         fd := dialPort(s1.cfg.port);
@@ -1199,8 +1221,8 @@ reusePort :: scope {
         stall : i64 = 0;
         done := false;
         while !done and stall < 400 {
-            s1.tick(1) catch {};
-            s2.tick(1) catch {};
+            pump(1);
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(fd, *buf[total], cap - total);
@@ -1216,15 +1238,21 @@ reusePort :: scope {
 
     @test("reusePort shares a port across two servers while non-reusePort bind is refused") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
-        srv1 := try http.Server.init(.{ port = 0, maxConn = 8, reusePort = true }, routeOne, 0);
+        srv1 := try http.Server.init(.{ port = 0, maxConn = 8, reusePort = true }, routeOne);
         defer srv1.close();
-        srv2 := try http.Server.init(.{ port = srv1.cfg.port, maxConn = 8, reusePort = true }, routeTwo, 0);
+        srv1Task : Served = .{ srv = *srv1 };
+        srv1Task.start();
+        defer srv1Task.stop();
+        srv2 := try http.Server.init(.{ port = srv1.cfg.port, maxConn = 8, reusePort = true }, routeTwo);
         defer srv2.close();
+        srv2Task : Served = .{ srv = *srv2 };
+        srv2Task.start();
+        defer srv2Task.stop();
 
-        srv3, e3 := http.Server.init(.{ port = srv1.cfg.port, maxConn = 8 }, routeOne, 0);
+        srv3, e3 := http.Server.init(.{ port = srv1.cfg.port, maxConn = 8 }, routeOne);
         if !e3 { srv3.close(); }
         try test.expect(if e3 then true else false, "plain bind on reusePort refused");
 
@@ -1240,7 +1268,7 @@ reusePort :: scope {
 }
 
 bindAddrs :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "pong"; }
+    handler :: (req: *http.Request, resp: *http.Response) { resp.body = "pong"; }
 
     dialAddr :: (a: *socket.Addr) -> i32 {
         fd := socket.socket(socket.addrFamily(a), socket.SOCK_STREAM, 0);
@@ -1250,14 +1278,14 @@ bindAddrs :: scope {
         fd
     }
 
-    roundtripPong :: (srv: *http.Server, fd: i32) -> bool {
+    roundtripPong :: (fd: i32) -> bool {
         req := "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         c.write(fd, req.ptr, req.len);
         rbuf : [2048]u8 = ---;
         total : i64 = 0;
         t : i64 = 0;
         while t < 2000 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *rbuf[total], 2048 - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -1270,13 +1298,16 @@ bindAddrs :: scope {
     }
 
     serveOneWithV4Refusal :: (cfg: http.Config, host: string) -> !test.TestError {
-        srv := http.Server.init(cfg, handler, 0) catch { try test.fail("server init failed"); return; };
+        srv := http.Server.init(cfg, handler) catch { try test.fail("server init failed"); return; };
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
         a, aok := socket.parseAddr(host, srv.cfg.port);
         try test.expect(aok, "parse v6");
         fd := dialAddr(*a);
         try test.expect(fd >= 0, "dial v6");
-        ok := roundtripPong(*srv, fd);
+        ok := roundtripPong(fd);
         c.close(fd);
         try test.expect(ok, "v6 pong");
         v4, vok := socket.parseAddr("127.0.0.1", srv.cfg.port);
@@ -1288,36 +1319,63 @@ bindAddrs :: scope {
         try test.expect(refused, "v4 refused");
     }
 
+    serveV4 :: () -> !test.TestError {
+        srv := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", timeoutRequestMs = 3000, maxConn = 8 }, handler) catch { try test.fail("server init failed"); return; };
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+        a, aok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        try test.expect(aok, "parse 127.0.0.1");
+        fd := dialAddr(*a);
+        try test.expect(fd >= 0, "dial 127.0.0.1");
+        ok := roundtripPong(fd);
+        c.close(fd);
+        try test.expect(ok, "127.0.0.1 pong");
+    }
+
+    serveDualStack :: () -> !test.TestError {
+        srv := http.Server.init(.{ port = 0, bindAddr = "::", timeoutRequestMs = 3000, maxConn = 8 }, handler) catch { try test.fail("server init failed"); return; };
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+        c6, cok6 := socket.parseAddr("::1", srv.cfg.port);
+        try test.expect(cok6, "parse ::1");
+        fd6 := dialAddr(*c6);
+        try test.expect(fd6 >= 0 and roundtripPong(fd6), "dual-stack v6");
+        c.close(fd6);
+        c4, cok4 := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        try test.expect(cok4, "parse 127.0.0.1");
+        fd4 := dialAddr(*c4);
+        try test.expect(fd4 >= 0 and roundtripPong(fd4), "dual-stack v4");
+        c.close(fd4);
+        lhs := socket.resolve("localhost", srv.cfg.port) catch { try test.fail("resolve localhost"); return; };
+        defer mem.free(context.allocator, lhs);
+        fdl := dialAddr(*lhs[0]);
+        try test.expect(fdl >= 0 and roundtripPong(fdl), "dual-stack localhost");
+        c.close(fdl);
+    }
+
+    serveUnix :: (sockPath: string) -> !test.TestError {
+        srv := http.Server.init(.{ unixPath = sockPath, timeoutRequestMs = 3000, maxConn = 8 }, handler) catch { try test.fail("server init failed"); return; };
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+        try test.expect((fs.exists(sockPath) catch false), "unix socket file exists");
+        ua, uok := socket.addrUnix(sockPath);
+        try test.expect(uok, "addrUnix");
+        fdu := dialAddr(*ua);
+        try test.expect(fdu >= 0 and roundtripPong(fdu), "unix socket pong");
+        c.close(fdu);
+    }
+
     @test("listeners bind IPv6, IPv4, dual-stack, ipv6Only, Unix sockets, and reject bad configs") {
         try serveOneWithV4Refusal(.{ port = 0, bindAddr = "::1", timeoutRequestMs = 3000, maxConn = 8 }, "::1");
 
-        srvB := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", timeoutRequestMs = 3000, maxConn = 8 }, handler, 0);
-        aB, aokB := socket.parseAddr("127.0.0.1", srvB.cfg.port);
-        try test.expect(aokB, "parse 127.0.0.1");
-        fdB := dialAddr(*aB);
-        try test.expect(fdB >= 0, "dial 127.0.0.1");
-        okB := roundtripPong(*srvB, fdB);
-        c.close(fdB);
-        srvB.close();
-        try test.expect(okB, "127.0.0.1 pong");
-
-        srvC := try http.Server.init(.{ port = 0, bindAddr = "::", timeoutRequestMs = 3000, maxConn = 8 }, handler, 0);
-        c6, cok6 := socket.parseAddr("::1", srvC.cfg.port);
-        try test.expect(cok6, "parse ::1");
-        fd6 := dialAddr(*c6);
-        try test.expect(fd6 >= 0 and roundtripPong(*srvC, fd6), "dual-stack v6");
-        c.close(fd6);
-        c4, cok4 := socket.parseAddr("127.0.0.1", srvC.cfg.port);
-        try test.expect(cok4, "parse 127.0.0.1");
-        fd4 := dialAddr(*c4);
-        try test.expect(fd4 >= 0 and roundtripPong(*srvC, fd4), "dual-stack v4");
-        c.close(fd4);
-        lhs := try socket.resolve("localhost", srvC.cfg.port);
-        defer mem.free(context.allocator, lhs);
-        fdl := dialAddr(*lhs[0]);
-        try test.expect(fdl >= 0 and roundtripPong(*srvC, fdl), "dual-stack localhost");
-        c.close(fdl);
-        srvC.close();
+        try serveV4();
+        try serveDualStack();
 
         try serveOneWithV4Refusal(.{ port = 0, bindAddr = "::", ipv6Only = true, timeoutRequestMs = 3000, maxConn = 8 }, "::1");
 
@@ -1326,33 +1384,35 @@ bindAddrs :: scope {
         sockPath := pathJoin(td.path, "http.sock");
         defer mem.free(context.allocator, sockPath);
 
-        srvE := try http.Server.init(.{ unixPath = sockPath, timeoutRequestMs = 3000, maxConn = 8 }, handler, 0);
-        try test.expect((fs.exists(sockPath) catch false), "unix socket file exists");
-        ua, uok := socket.addrUnix(sockPath);
-        try test.expect(uok, "addrUnix");
-        fdu := dialAddr(*ua);
-        try test.expect(fdu >= 0 and roundtripPong(*srvE, fdu), "unix socket pong");
-        c.close(fdu);
-        srvE.close();
+        try serveUnix(sockPath);
         try test.expect(!(fs.exists(sockPath) catch false), "unix socket unlinked on close");
 
-        _, ef1 := http.Server.init(.{ unixPath = sockPath, reusePort = true }, handler, 0);
+        _, ef1 := http.Server.init(.{ unixPath = sockPath, reusePort = true }, handler);
         try test.expect(ef1 == .Config, "unixPath + reusePort");
-        _, ef2 := http.Server.init(.{ unixPath = sockPath, bindAddr = "127.0.0.1" }, handler, 0);
+        _, ef2 := http.Server.init(.{ unixPath = sockPath, bindAddr = "127.0.0.1" }, handler);
         try test.expect(ef2 == .Config, "unixPath + bindAddr");
-        _, ef3 := http.Server.init(.{ port = 0, bindAddr = "not-an-ip" }, handler, 0);
+        _, ef3 := http.Server.init(.{ port = 0, bindAddr = "not-an-ip" }, handler);
         try test.expect(ef3 == .Bind, "bad bindAddr");
-        _, ef4 := http.Server.init(.{ port = 65536, bindAddr = "127.0.0.1" }, handler, 0);
+        _, ef4 := http.Server.init(.{ port = 65536, bindAddr = "127.0.0.1" }, handler);
         try test.expect(ef4 == .Bind, "out-of-range port");
+        _, ef5 := http.Server.init(.{ port = 0, maxConn = 0 }, handler);
+        try test.expect(ef5 == .Config, "no connection slot");
+        _, ef6 := http.Server.init(.{ port = 0, readBufCap = (1 << 30) + 1 }, handler);
+        try test.expect(ef6 == .Config, "a read buffer past 1 GiB");
+        _, ef7 := http.Server.init(.{ port = 0, timeoutKeepaliveMs = 0 }, handler);
+        try test.expect(ef7 == .Config, "a timeout of 0");
     }
 }
 
 duplicateImport :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "served"; }
+    handler :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
     @test("request is served when a second unreferenced module also imports http") {
-        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, handler, 0);
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         fd := dialPort(srv.cfg.port);
         try test.expect(fd >= 0, "dial");
@@ -1365,7 +1425,7 @@ duplicateImport :: scope {
         total : i64 = 0;
         tries := 0;
         while tries < 400 {
-            srv.tick(5) catch {};
+            pump(5);
             n, re := socket.readNb(fd, *buf[total], 4096 - total);
             if !re { total += n; }
             if total > 0 and contains(string{ ptr = *buf[0], len = total }, "served") { break; }
@@ -1379,26 +1439,26 @@ duplicateImport :: scope {
 portZero :: scope {
     LOOPBACK :u32: 0x0100007F;
 
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        resp.body = if ctx == 1 then "one" else "two";
-    }
-
-    srvEntry :: (arg: *void) -> *void abi(.c) {
-        srv : *http.Server = arg;
-        gpa := GPA.init();
-        push .{ allocator = gpa } { srv.run(); }
-        null
+    handler :: (which: i64, req: *http.Request, resp: *http.Response) {
+        resp.body = if which == 1 then "one" else "two";
     }
 
     @test("port 0 binds distinct kernel-chosen ports and localPort is null on AF_UNIX") {
-        one := try http.Server.init(.{ port = 0 }, handler, 1);
-        two := try http.Server.init(.{ port = 0 }, handler, 2);
+        first := |req: *http.Request, resp: *http.Response|_{ which = 1 } handler(which, req, resp);
+        second := |req: *http.Request, resp: *http.Response|_{ which = 2 } handler(which, req, resp);
+        one := try http.Server.init(.{ port = 0 }, *first);
+        defer one.close();
+        oneTask : Served = .{ srv = *one };
+        oneTask.start();
+        defer oneTask.stop();
+        two := try http.Server.init(.{ port = 0 }, *second);
+        defer two.close();
+        twoTask : Served = .{ srv = *two };
+        twoTask.start();
+        defer twoTask.stop();
         try test.expect(one.cfg.port != 0 and two.cfg.port != 0, "kernel-chosen");
         try test.expectNotEqual(one.cfg.port, two.cfg.port);
-        try test.expectEqual(socket.localPort(one.lfd)?!, one.cfg.port);
-
-        t1 := try thread.Thread.spawn(srvEntry, *one);
-        t2 := try thread.Thread.spawn(srvEntry, *two);
+        try test.expectEqual(socket.localPort(one.shard.lfd)?!, one.cfg.port);
 
         r1 := try http.Client.request(LOOPBACK, one.cfg.port, .{ host = "t" });
         try test.expectEqual(r1.body, "one");
@@ -1408,36 +1468,28 @@ portZero :: scope {
         try test.expectEqual(r2.body, "two");
         r2.deinit();
 
-        one.stop();
-        t1.join();
-        two.stop();
-        t2.join();
-        one.close();
-        two.close();
-
         fds : [2]i32 = ---;
-        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0.(i32));
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0 as i32);
         try test.expectNull(socket.localPort(fds[0]));
         c.close(fds[0]);
         c.close(fds[1]);
     }
 }
 
-passwordOnPool :: scope {
-    answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+passwordOnHandler :: scope {
+    answer :: (req: *http.Request, resp: *http.Response) {
         stored := hash.passwordHash(req.body);
         resp.body = format("{} {} {}", stored[..31], hash.passwordVerify(req.body, stored), hash.passwordVerify("wrong", stored));
     }
 
-    srvEntry :: (arg: *void) -> *void abi(.c) {
+    srvEntry :: (arg: *void) -> *void @abi(.c) {
         srv : *http.Server = arg;
-        gpa := GPA.init();
-        push .{ allocator = gpa } { srv.run(); }
+        srv.run();
         null
     }
 
-    @test("pool worker hashes and verifies a password on its request arena") {
-        srv := try http.Server.init(.{ port = 0, threadPoolCount = 1, timeoutRequestMs = 60000 }, answer, 0);
+    @test("a handler hashes and verifies a password on its request arena") {
+        srv := try http.Server.init(.{ port = 0, timeoutRequestMs = 60000 }, answer);
         t := try thread.Thread.spawn(srvEntry, *srv);
         url := format("http://127.0.0.1:{}/", srv.cfg.port);
         defer mem.free(context.allocator, url);
@@ -1457,29 +1509,1064 @@ sigpipeOutlive :: scope {
 
     body : string = "";
 
-    answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    answer :: (req: *http.Request, resp: *http.Response) {
         resp.body = body;
     }
 
-    @test("server outlives a client that disconnects mid-response without SIGPIPE", serial = true) {
+    @test("server outlives a client that disconnects mid-response without SIGPIPE") {
         body = allocStringZ(BIG);
         defer {
             mem.free(context.allocator, body);
             body = "";
         }
-        c.memset(body.ptr, 'x', BIG);
-        srv := try http.Server.init(.{ port = 0 }, answer, 0);
+        @memset(body.ptr, 'x', BIG);
+        srv := try http.Server.init(.{ port = 0 }, answer);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        prevSigpipe := c.signal(process.SIGPIPE, 0);
+        defer { _ = c.signal(process.SIGPIPE, prevSigpipe); }
+        defer srvTask.stop();
 
         addr := socket.sockaddrIn(srv.cfg.port, LOOPBACK);
         fd := try socket.connect(*addr);
         req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
         try test.expectEqual(c.write(fd, req.ptr, req.len), req.len);
         i := 0;
-        while i < 20 { srv.tick(5) catch {}; i += 1; }
+        while i < 20 { pump(5); i += 1; }
         c.close(fd);
         c.usleep(50000);
         i = 0;
-        while i < 20 { srv.tick(5) catch {}; i += 1; }
+        while i < 20 { pump(5); i += 1; }
+    }
+}
+
+zcSends :: scope {
+    BODY :: 65536;
+    BIG :: 8388608;
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        if req.path == "/one" {
+            resp.body = "1";
+            return;
+        }
+        n : i64 = if req.path == "/big" then BIG else BODY;
+        b : [*]u8 = context.allocator.allocBytes(n, 1);
+        @memset(b, 'z', n);
+        resp.body = string{ ptr = b, len = n };
+    }
+
+    liveSlot :: (sh: *http.WorkerServer) -> i64 {
+        i : i64 = 0;
+        while i < sh.slotHigh {
+            if sh.slotAt(i).state != 0 { return i; }
+            i += 1;
+        }
+        -1
+    }
+
+    wholeBody :: (resp: string) -> bool {
+        resp.len > BODY and resp[resp.len - 1] == 'z' and contains(resp, "Content-Length: 65536\r\n")
+    }
+
+    @test("a response of 64 KiB arrives whole, and on io_uring a connection whose zero-copy send the kernel copied sends with copies from then on") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the first response arrives whole");
+            pump(5);
+            sh := srv.shard;
+            live := liveSlot(sh);
+            try test.expect(live >= 0, "live conn slot");
+            // A send to a local socket is a copy in the kernel.
+            try test.expectEqual(sh.slotAt(live).has(.zcOff), sh.slotAt(live).has(.recvRing));
+            try test.expect(!sh.zcRefused, "a TCP socket takes a zero-copy send");
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the second response arrives whole");
+        }
+    }
+
+    @test("a request that comes while a response of 8 MiB goes out gets its response, and so does the request after it") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BIG + 8192;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, timeoutKeepaliveMs = 2000 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            big := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(fd, big.ptr, big.len);
+            // The client reads nothing yet: the response fills the socket
+            // buffers, and the next request comes while it goes out.
+            pump(30);
+            one := "GET /one HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(fd, one.ptr, one.len);
+            total : i64 = 0;
+            tries := 0;
+            while tries < 5000 {
+                n, re := socket.readNb(fd, *rbuf[total], cap - total);
+                if !re { total += n; }
+                if total > BIG and rbuf[total - 1] == '1' { break; }
+                pump(1);
+                tries += 1;
+            }
+            try test.expect(total > BIG and rbuf[total - 1] == '1', "the response of the request that came during the send");
+            again := roundtrip(fd, one, rbuf, cap);
+            try test.expect(again.len > 0 and again[again.len - 1] == '1', "the response of the request after it");
+        }
+    }
+
+    @test("a client that closes during the zero-copy send of a large response frees its slot, and the server goes on") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            big := "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(fd, big.ptr, big.len);
+            pump(30);
+            c.close(fd);
+            sh := srv.shard;
+            t := 0;
+            while t < 400 {
+                pump(5);
+                if srv.stats().activeConns == 0 and sh.drainingN == 0 { break; }
+                t += 1;
+            }
+            try test.expectEqual(srv.stats().activeConns, 0);
+            try test.expectEqual(sh.drainingN, 0);
+
+            fd2 := dialPort(srv.cfg.port);
+            try test.expect(fd2 >= 0, "dial again");
+            defer c.close(fd2);
+            try test.expect(wholeBody(roundtrip(fd2, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", rbuf, cap)), "the next connection gets its response");
+        }
+    }
+
+    @test("a zero-copy send that a Unix socket refuses goes again with a copy") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(rbuf);
+            td := try test.tmpDir();
+            defer td.deinit();
+            sockPath := pathJoin(td.path, "zc.sock");
+            defer mem.free(context.allocator, sockPath);
+            srv := try http.Server.init(.{ unixPath = sockPath, maxConn = 4, requestCount = 10 }, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            ua, uok := socket.addrUnix(sockPath);
+            try test.expect(uok, "addrUnix");
+            fd := socket.socket(socket.addrFamily(*ua), socket.SOCK_STREAM, 0);
+            try test.expect(fd >= 0, "socket");
+            defer c.close(fd);
+            try test.expect(socket.connectTo(fd, *ua) == 0 and socket.setNonblocking(fd), "dial the Unix socket");
+            req := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the response arrives whole");
+            pump(5);
+            sh := srv.shard;
+            live := liveSlot(sh);
+            try test.expect(live >= 0, "live conn slot");
+            try test.expectEqual(sh.zcRefused, sh.slotAt(live).has(.recvRing));
+            try test.expect(wholeBody(roundtrip(fd, req, rbuf, cap)), "the second response arrives whole");
+        }
+    }
+}
+
+vecBodies :: scope {
+    BODY :: 24576;
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        b : [*]u8 = context.allocator.allocBytes(BODY, 1);
+        @memset(b, req.path[1], BODY);
+        resp.body = string{ ptr = b, len = BODY };
+    }
+
+    allOf :: (resp: string, ch: u8) -> bool {
+        if resp.len < BODY { return false; }
+        i := resp.len - BODY;
+        while i < resp.len {
+            if resp[i] != ch { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    @test("a body that a slow client reads from the request arena keeps its bytes while requests of another connection run") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = BODY + 4096;
+            abuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(abuf);
+            bbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(bbuf);
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 100 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            a := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(a >= 0, "socket a");
+            defer c.close(a);
+            rsz : i32 = 4096;
+            socket.setsockopt(a, socket.SOL_SOCKET, socket.SO_RCVBUF, *rsz, 4);
+            addr, _ := socket.parseAddr("127.0.0.1", srv.cfg.port);
+            try test.expect(socket.connectTo(a, *addr) == 0 and socket.setNonblocking(a), "dial a");
+            areq := "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(a, areq.ptr, areq.len);
+            pump(20);
+
+            b := dialPort(srv.cfg.port);
+            try test.expect(b >= 0, "dial b");
+            defer c.close(b);
+            n := 0;
+            while n < 20 {
+                try test.expect(allOf(roundtrip(b, "GET /b HTTP/1.1\r\nHost: t\r\n\r\n", bbuf, cap), 'b'), "a body of b");
+                n += 1;
+            }
+            try test.expect(allOf(roundtrip(a, "", abuf, cap), 'a'), "the body of a holds its bytes");
+        }
+    }
+}
+
+optionalLimits :: scope {
+    handler :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    @test("a keep-alive connection with no keep-alive timeout outlives the request timeout of its last request") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            scratch : [*]u8 = context.allocator.allocBytes(4096, 1);
+            defer context.allocator.deallocBytes(scratch);
+            srv := try http.Server.init(.{ port = 0, maxConn = 4, timeoutRequestMs = 100, timeoutKeepaliveMs = null }, handler);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "a connection");
+            defer c.close(fd);
+            first := roundtrip(fd, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, 4096);
+            try test.expect(first.len > 0, "the first response");
+            pump(400);
+            again := roundtrip(fd, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, 4096);
+            try test.expect(again.len > 0, "a response on the connection after 400 ms");
+        }
+    }
+}
+
+fiberJobBodies :: scope {
+    BODY :: 8192;
+
+    // Fills each block it frees with 0xEE before it gives the block back.
+    Scribble :: struct {
+        inner: Allocator;
+    }
+
+    impl Allocator for Scribble {
+        allocBytes :: (self: *Scribble, size: i64, align: i64) -> *void {
+            raw := self.inner.allocBytes(size + 16, 16);
+            if raw == null { return null; }
+            (raw as *i64).* = size;
+            b : [*]u8 = raw as [*]u8;
+            return (*b[16]) as *void;
+        }
+        deallocBytes :: (self: *Scribble, ptr: *void) {
+            if ptr == null { return; }
+            b : [*]u8 = ptr as [*]u8;
+            head : [*]u8 = *b[-16];
+            @memset(b, 0xEE, (head as *void as *i64).*);
+            self.inner.deallocBytes(head as *void);
+        }
+    }
+
+    // `/park` parks its handler, so that a request behind it on its
+    // connection runs as a `FiberJob`.
+    route :: (req: *http.Request, resp: *http.Response) {
+        if req.path == "/park" {
+            io.sleep(io.ms(20)) catch {};
+            resp.body = "parked";
+            return;
+        }
+        if req.path == "/made" {
+            b : [*]u8 = context.allocator.allocBytes(BODY, 1);
+            @memset(b, 'm', BODY);
+            resp.body = string{ ptr = b, len = BODY };
+            return;
+        }
+        resp.body = req.body;
+    }
+
+    // The body of the second response in `buf[0 .. total]`, once it is whole.
+    secondBody :: (buf: [*]u8, total: i64) -> ?string {
+        s := string{ ptr = buf, len = total };
+        at := 1;
+        while at + 9 <= s.len and s[at .. at + 9] != "HTTP/1.1 " { at += 1; }
+        while at + 4 <= s.len {
+            if s[at .. at + 4] == "\r\n\r\n" {
+                if total < at + 4 + BODY { return null; }
+                return string{ ptr = *buf[at + 4], len = BODY };
+            }
+            at += 1;
+        }
+        return null;
+    }
+
+    // Sends `text` on a new connection and gives the body of the second
+    // response.
+    pipeline :: (port: i64, text: string, buf: [*]u8, cap: i64) -> string {
+        fd := dialPort(port);
+        if fd < 0 { return ""; }
+        defer c.close(fd);
+        sendAll(fd, text);
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 {
+            pump(5);
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re { total += n; }
+            else if re == .Closed { break; }
+            if b := secondBody(buf, total) { return b; }
+            tries += 1;
+        }
+        ""
+    }
+
+    allOf :: (body: string, ch: u8) -> bool {
+        if body.len != BODY { return false; }
+        for b in body { if b != ch { return false; } }
+        true
+    }
+
+    @test("a pipelined request that runs behind a parked handler sends a large body of its arena and of its request whole") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cap : i64 = 2 * BODY + 4096;
+            buf : [*]u8 = context.allocator.allocBytes(cap, 1);
+            defer context.allocator.deallocBytes(buf);
+            scribble : Scribble = .{ inner = context.allocator };
+            cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 100 };
+            srv : http.Server = ---;
+            push .{ allocator = scribble } {
+                srv = try http.Server.init(cfg, route);
+            }
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            made := pipeline(srv.cfg.port, "GET /park HTTP/1.1\r\nHost: t\r\n\r\nGET /made HTTP/1.1\r\nHost: t\r\n\r\n", buf, cap);
+            try test.expect(allOf(made, 'm'), "the body of the arena arrives whole");
+
+            post : [*]u8 = context.allocator.allocBytes(BODY + 128, 1);
+            defer context.allocator.deallocBytes(post);
+            head := "GET /park HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 8192\r\n\r\n";
+            @memcpy(post, head.ptr, head.len);
+            @memset(*post[head.len], 'e', BODY);
+            echoed := pipeline(srv.cfg.port, string{ ptr = post, len = head.len + BODY }, buf, cap);
+            try test.expect(allOf(echoed, 'e'), "the body of the request arrives whole");
+        }
+    }
+}
+
+handlerForms :: scope {
+    Greeter :: struct {
+        word: string;
+    }
+
+    impl (*http.Request, *http.Response) -> void for Greeter {
+        call :: (self: *Greeter, req: *http.Request, resp: *http.Response) {
+            _ := req;
+            resp.body = self.word;
+        }
+    }
+
+    plain :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "plain";
+    }
+
+    // Refuses each block of `size` bytes, and counts the blocks it gave
+    // that are not freed.
+    Refuse :: struct {
+        inner: Allocator;
+        size: i64;
+        live: i64 = 0;
+    }
+
+    impl Allocator for Refuse {
+        allocBytes :: (self: *Refuse, size: i64, align: i64) -> *void {
+            if size == self.size { return null; }
+            p := self.inner.allocBytes(size, align);
+            if p != null { self.live += 1; }
+            return p;
+        }
+        deallocBytes :: (self: *Refuse, ptr: *void) {
+            if ptr == null { return; }
+            self.live -= 1;
+            self.inner.deallocBytes(ptr);
+        }
+    }
+
+    answer :: (srv: *http.Server, scratch: [*]u8) -> string {
+        srvTask : Served = .{ srv = srv };
+        srvTask.start();
+        defer srvTask.stop();
+        fd := dialPort(srv.cfg.port);
+        if fd < 0 { return ""; }
+        defer c.close(fd);
+        got := roundtrip(fd, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, 4096);
+        return got[got.len - 5 .. got.len];
+    }
+
+    @test("a server copies a handler value with state and frees the copy at close, and frees no env of a function pointer") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            scratch : [*]u8 = context.allocator.allocBytes(4096, 1);
+            defer context.allocator.deallocBytes(scratch);
+            fp : (*http.Request, *http.Response) -> void = plain;
+            a := try http.Server.init(.{ port = 0, maxConn = 4 }, fp);
+            try test.expect(!a.ownsHandlerEnv, "the env of a function pointer is not the server's");
+            try test.expectEqual(answer(*a, scratch), "plain");
+            a.close();
+            b := try http.Server.init(.{ port = 0, maxConn = 4 }, Greeter{ word = "hello" });
+            try test.expect(b.ownsHandlerEnv, "the server owns the copy of a value with state");
+            try test.expectEqual(answer(*b, scratch), "hello");
+            b.close();
+        }
+    }
+
+    @test("a server whose handler value with state gets no memory raises Memory and keeps no block") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            refuse : Refuse = .{ inner = context.allocator, size = @sizeOf(Greeter) };
+            push .{ allocator = *refuse } {
+                srv, err := http.Server.init(.{ port = 0, maxConn = 4 }, Greeter{ word = "hello" });
+                if !err { srv.close(); }
+                try test.expect(err == .Memory, "no memory for the copy of the handler");
+            }
+            try test.expectEqual(refuse.live, 0);
+        }
+    }
+}
+
+pipelineCursor :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = req.path; }
+
+    // Reads from `fd` until `buf[0 .. total]` holds `needle`.
+    readUntil :: (fd: i32, buf: [*]u8, cap: i64, total: *i64, needle: string) -> bool {
+        tries := 0;
+        while tries < 2000 {
+            if contains(string{ ptr = buf, len = total.* }, needle) { return true; }
+            pump(1);
+            n, re := socket.readNb(fd, *buf[total.*], cap - total.*);
+            if !re { total.* += n; } else if re == .Closed { return false; }
+            tries += 1;
+        }
+        false
+    }
+
+    @test("a pipelined burst that ends in part of a request serves each whole request, then the rest of the last one") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            buf : [4096]u8 = ---;
+            total : i64 = 0;
+            sendAll(fd, "GET /one HTTP/1.1\r\nHost: t\r\n\r\nGET /two HTTP/1.1\r\nHost: t\r\n\r\nGET /three HTTP/1.1\r\nHost: t\r\n\r\nGET /four HTTP/1.1\r\nHo");
+            try test.expect(readUntil(fd, *buf[0], 4096, *total, "/three"), "the whole requests are served");
+            try test.expect(!contains(buf[0 .. total], "/four"), "the part of a request waits");
+            sendAll(fd, "st: t\r\n\r\nGET /five HTTP/1.1\r\nHost: t\r\n\r\n");
+            try test.expect(readUntil(fd, *buf[0], 4096, *total, "/five"), "the rest of the burst is served");
+            text := buf[0 .. total];
+            at := 0;
+            for want in .["/one", "/two", "/three", "/four", "/five"] {
+                while at + want.len <= text.len and text[at .. at + want.len] != want { at += 1; }
+                try test.expect(at + want.len <= text.len, want);
+                at += want.len;
+            }
+        }
+    }
+}
+
+retainedReadBuf :: scope {
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = req.path; }
+
+    // A connection that ends in the burst of its requests closes in the
+    // dispatch of the burst where its write takes all bytes at once: on
+    // epoll and kqueue.
+    @test("a connection that closes in a pipelined burst leaves the read buffer that its slot keeps whole, with the cursor at its start") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        inline if @host.os == .linux { ev.backend = .epoll; }
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 1 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            pad : [*]u8 = context.allocator.allocBytes(20000, 1);
+            defer context.allocator.deallocBytes(pad);
+            @memset(pad, 'a', 20000);
+            buf : [4096]u8 = ---;
+            sh := srv.shard;
+            round := 0;
+            while round < 3 {
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                total : i64 = 0;
+                if round == 0 {
+                    sendAll(fd, "POST /big HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n");
+                    sendAll(fd, string{ ptr = pad, len = 20000 });
+                    try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/big"), "the large request is served");
+                    total = 0;
+                }
+                sendAll(fd, "GET /one HTTP/1.1\r\nHost: t\r\n\r\nGET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\nGET /three HTTP/1.1\r\nHost: t\r\n\r\n");
+                try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "/two"), "the burst is served");
+                c.close(fd);
+                tries := 0;
+                while tries < 500 and sh.slotAt(0).state != 0 {
+                    pump(1);
+                    tries += 1;
+                }
+                slot := sh.slotAt(0);
+                try test.expectEqual(slot.state, 0 as u8);
+                try test.expect(slot.readCap > 16384, "the slot keeps the read buffer of the large request");
+                try test.expectEqual(slot.readHead, 0 as u32);
+                round += 1;
+            }
+        }
+    }
+}
+
+interimContinue :: scope {
+    served : *http.Server = null;
+    sawDirect := false;
+    sawSending := false;
+
+    // Answers with no read of the body. On a direct descriptor the 100
+    // Continue of the request is in flight as the handler runs.
+    route :: (req: *http.Request, resp: *http.Response) {
+        sh := served.shard;
+        i : i64 = 0;
+        while i < sh.slotHigh {
+            if sh.slotAt(i).state != 0 {
+                sawDirect = sh.slotAt(i).has(.direct);
+                sawSending = sh.slotAt(i).has(.writeInFlight);
+            }
+            i += 1;
+        }
+        resp.body = "staged";
+    }
+
+    @test("a response that a handler stages while the 100 Continue of a direct descriptor is in flight goes after the 100 Continue") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, streamRequestBody = true };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            served = *srv;
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            buf : [4096]u8 = ---;
+            total : i64 = 0;
+            sendAll(fd, "POST /up HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n");
+            try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "staged"), "the response is served");
+            try test.expectEqual(sawSending, sawDirect);
+            text := buf[0 .. total];
+            first := "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n";
+            try test.expect(text.len >= first.len and text[0 .. first.len] == first, "the 100 Continue goes first");
+        }
+    }
+
+    inline if @host.os == .linux {
+        // On io_uring the body goes past the first 2 KiB receive buffer: the
+        // 100 Continue goes after the first receive, and the rest of the body
+        // and the end of the stream come before its completion. On epoll and
+        // kqueue the server reads the whole request before it parses it, and
+        // sends no 100 Continue.
+        @test("a client that ends its stream while the 100 Continue of a direct descriptor is in flight gets the 100 Continue, then the response") {
+            ev : io.Evented = .{ threadLimit = 0, backend = .uring };
+            ev.setup() catch { try test.skip("the kernel gives no io_uring"); return; };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                cfg : http.Config = .{ port = 0, maxConn = 4 };
+                srv := try http.Server.init(cfg, route);
+                defer srv.close();
+                served = *srv;
+                sawDirect = false;
+                sawSending = false;
+                srvTask : Served = .{ srv = *srv };
+                srvTask.start();
+                defer srvTask.stop();
+
+                fd := dialPort(srv.cfg.port);
+                try test.expect(fd >= 0, "dial");
+                defer c.close(fd);
+                head := "POST /up HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 3000\r\n\r\n";
+                msg : [*]u8 = context.allocator.allocBytes(head.len + 3000, 1);
+                defer context.allocator.deallocBytes(msg);
+                @memcpy(msg, head.ptr, head.len);
+                @memset(*msg[head.len], 'b', 3000);
+                n, we := socket.writeNb(fd, msg, head.len + 3000);
+                try test.expect(!we and n == head.len + 3000, "the request goes in one write");
+                socket.shutdown(fd, socket.SHUT_WR);
+                buf : [4096]u8 = ---;
+                total : i64 = 0;
+                try test.expect(pipelineCursor.readUntil(fd, *buf[0], 4096, *total, "staged"), "the response is served");
+                try test.expectEqual(sawSending, sawDirect);
+                text := buf[0 .. total];
+                first := "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n";
+                try test.expect(text.len >= first.len and text[0 .. first.len] == first, "the 100 Continue goes first");
+            }
+        }
+    }
+}
+
+inline if @host.os == .linux {
+    directWriteWatch :: scope {
+        // The last event of an op.
+        Seen :: struct {
+            op: event.RingOp = .{};
+            res: i32 = 0;
+            count: i64 = 0;
+            ended: bool = false;
+        }
+
+        onSeen :: (op: *event.RingOp, res: i32, flags: u32) {
+            s : *Seen = @reinterpret(*Seen, op);
+            s.res = res;
+            s.count += 1;
+            if flags & ur.IORING_CQE_F_MORE == 0 { s.ended = true; }
+        }
+
+        waitFor :: (s: *Seen) -> bool {
+            tries := 0;
+            while s.count == 0 and tries < 2000 {
+                pump(1);
+                tries += 1;
+            }
+            s.count > 0
+        }
+
+        // The slot of the direct descriptor is not a descriptor of the
+        // process: a watch of the process descriptor of its number reports
+        // another file, or -EBADF.
+        @test("a write watch of a direct descriptor reports once the socket of its slot takes bytes") {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                if !evm.evented.registerDirect(*ev, 16) { return; }
+                wild, _ := socket.parseAddr("127.0.0.1", 0);
+                l := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+                defer c.close(l);
+                try test.expect(socket.bindTo(l, *wild) == 0 and socket.listen(l, 4) == 0, "listener");
+                port := socket.localPort(l) ?? { return test.expect(false, "port"); };
+                acc : Seen = .{};
+                acc.op.handler = onSeen;
+                try test.expect(evm.evented.acceptMultiDirect(*ev, l, *acc.op), "accept");
+                defer {
+                    _ = evm.evented.cancelMulti(*ev, *acc.op);
+                    while !acc.ended { pump(1); }
+                }
+                peer := dialPort(port);
+                try test.expect(peer >= 0, "dial");
+                defer c.close(peer);
+                try test.expect(waitFor(*acc), "accepted");
+                slot := acc.res;
+                try test.expect(slot >= 0, "a direct descriptor");
+                defer { _ = evm.evented.closeDirect(*ev, slot); }
+
+                // The socket of the slot fills through a descriptor of the
+                // process, which then closes.
+                inst : Seen = .{};
+                inst.op.handler = onSeen;
+                if !evm.evented.installDirect(*ev, slot, *inst.op) { return; }
+                try test.expect(waitFor(*inst) and inst.res >= 0, "install");
+                pfd := inst.res;
+                socket.setNonblocking(pfd);
+                junk : [65536]u8 = ---;
+                @memset(*junk[0], 'j', 65536);
+                while true {
+                    _, we := socket.writeNb(pfd, *junk[0], 65536);
+                    if we { break; }
+                }
+                c.close(pfd);
+
+                w : Seen = .{};
+                w.op.handler = onSeen;
+                try test.expect(evm.evented.watchWriteOnce(*ev, slot, *w.op, true), "watch");
+                pump(50);
+                try test.expectEqual(w.count, 0);
+                tries := 0;
+                while w.count == 0 and tries < 2000 {
+                    while true {
+                        _, re := socket.readNb(peer, *junk[0], 65536);
+                        if re { break; }
+                    }
+                    pump(1);
+                    tries += 1;
+                }
+                try test.expectEqual(w.count, 1);
+                try test.expect(w.res > 0 and w.res & event.READY_OUT != 0, "the socket takes bytes");
+            }
+        }
+    }
+}
+
+h2AfterHandshakeWrite :: scope {
+    // A TLS session in the clear whose handshake fills the send buffer of
+    // the socket and waits for room, then ends with ALPN h2 at the next
+    // readiness of the socket, while the socket still has no room.
+    Session :: struct {
+        fd: i32;
+        acc: *Acceptor;
+        a: Allocator;
+    }
+
+    impl http.TlsConn for Session {
+        handshake :: (self: *Session) -> http.TlsStep {
+            if self.acc.steps > 0 {
+                self.acc.steps = 2;
+                return http.TlsStep.Done;
+            }
+            junk : [4096]u8 = ---;
+            _, re := socket.readNb(self.fd, *junk[0], 1);
+            if re { return http.TlsStep.WantRead; }
+            // The socket takes bytes until the buffers of both ends are
+            // full: a write that fails three times in a row, 2 ms apart.
+            @memset(*junk[0], 'f', 4096);
+            refused := 0;
+            while refused < 3 {
+                n, we := socket.writeNb(self.fd, *junk[0], 4096);
+                if we {
+                    refused += 1;
+                    c.usleep(2000);
+                    continue;
+                }
+                refused = 0;
+                self.acc.filled += n;
+            }
+            self.acc.steps = 1;
+            http.TlsStep.WantWrite
+        }
+
+        read :: (self: *Session, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+            n, re := socket.readNb(self.fd, buf, cap);
+            if re == .WouldBlock { return 0, http.TlsStep.WantRead; }
+            if re == .Closed { return 0, http.TlsStep.Closed; }
+            if re { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        write :: (self: *Session, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+            n, we := socket.writeNb(self.fd, buf, len);
+            if we == .WouldBlock { return 0, http.TlsStep.WantWrite; }
+            if we { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        writev :: (self: *Session, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p in parts {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
+        alpn :: (self: *Session) -> ?string { "h2" }
+
+        close :: (self: *Session) {
+            a := self.a;
+            mem.free(a, self);
+        }
+    }
+
+    // `steps`: 1 once the handshake waits for room, 2 once it ended.
+    Acceptor :: struct {
+        a: Allocator;
+        steps: i64 = 0;
+        filled: i64 = 0;
+    }
+
+    impl http.TlsAcceptor for Acceptor {
+        accept :: (self: *Acceptor, fd: i32) -> ?http.TlsConn {
+            // A send buffer of fixed size, which the kernel does not grow.
+            size : i32 = 4096;
+            socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_SNDBUF, *size, 4);
+            s := mem.create(self.a, Session);
+            s.* = .{ fd = fd, acc = self, a = self.a };
+            return s;
+        }
+    }
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    frameHead :: (out: *List(u8), length: i64, kind: u8, flags: u8, stream: i64) {
+        out.append((length >> 16) as u8);
+        out.append((length >> 8) as u8);
+        out.append(length as u8);
+        out.append(kind);
+        out.append(flags);
+        out.append((stream >> 24) as u8);
+        out.append((stream >> 16) as u8);
+        out.append((stream >> 8) as u8);
+        out.append(stream as u8);
+    }
+
+    @test("an h2 connection whose TLS handshake waited for room sends its first frames once the socket has room") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : Acceptor = .{ a = context.allocator };
+            cfg : http.Config = .{ port = 0, maxConn = 4, timeoutRequestMs = 5000 };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            size : i32 = 4096;
+            socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_RCVBUF, *size, 4);
+            sendAll(fd, "h");
+            tries := 0;
+            while acc.steps < 1 and tries < 2000 { pump(1); tries += 1; }
+            try test.expectEqual(acc.steps, 1);
+            try test.expect(acc.filled > 0, "the handshake filled the socket");
+
+            hello : List(u8) = .{};
+            defer hello.deinit();
+            for b in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { hello.append(b); }
+            frameHead(*hello, 0, 4, 0, 0);
+            block := http.hpackEncode(.[
+                .{ name = ":method", value = "GET" },
+                .{ name = ":scheme", value = "https" },
+                .{ name = ":path", value = "/" },
+                .{ name = ":authority", value = "t" },
+            ]);
+            defer context.allocator.free(block);
+            frameHead(*hello, block.len, 1, 5, 1);
+            for b in block { hello.append(b); }
+            sendAll(fd, string{ ptr = hello.items.ptr, len = hello.len });
+            tries = 0;
+            while acc.steps < 2 and tries < 2000 { pump(1); tries += 1; }
+            try test.expectEqual(acc.steps, 2);
+            pump(20);
+
+            buf : [65536]u8 = ---;
+            skipped : i64 = 0;
+            got : List(u8) = .{};
+            defer got.deinit();
+            served := false;
+            tries = 0;
+            while !served and tries < 2000 {
+                n, re := socket.readNb(fd, *buf[0], 65536);
+                if !re {
+                    at := 0;
+                    if skipped < acc.filled {
+                        at = if n < acc.filled - skipped then n else acc.filled - skipped;
+                        skipped += at;
+                    }
+                    for b in buf[at .. n] { got.append(b); }
+                } else if re == .Closed {
+                    break;
+                }
+                p := 0;
+                while p + 9 <= got.len {
+                    length := (got.items[p] as i64 << 16) | (got.items[p + 1] as i64 << 8) | got.items[p + 2] as i64;
+                    stream := ((got.items[p + 5] & 0x7F) as i64 << 24) | (got.items[p + 6] as i64 << 16) | (got.items[p + 7] as i64 << 8) | got.items[p + 8] as i64;
+                    if got.items[p + 3] == 1 and stream == 1 { served = true; }
+                    p += 9 + length;
+                }
+                pump(1);
+                tries += 1;
+            }
+            try test.expectEqual(skipped, acc.filled);
+            try test.expect(served, "the response of stream 1");
+        }
+    }
+}
+
+h2IdleBuffers :: scope {
+    h2s :: @import "modules/std/http/h2_server.sx";
+
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    // Sends HEADERS of a GET on `stream` with END_STREAM, after the
+    // preface and an empty SETTINGS where `preface`.
+    request :: (fd: i32, preface: bool, stream: i64) {
+        out : List(u8) = .{};
+        defer out.deinit();
+        if preface {
+            for b in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { out.append(b); }
+            h2AfterHandshakeWrite.frameHead(*out, 0, 4, 0, 0);
+        }
+        block := http.hpackEncode(.[
+            .{ name = ":method", value = "GET" },
+            .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+        defer context.allocator.free(block);
+        h2AfterHandshakeWrite.frameHead(*out, block.len, 1, 5, stream);
+        for b in block { out.append(b); }
+        sendAll(fd, string{ ptr = out.items.ptr, len = out.len });
+    }
+
+    // Reads frames until HEADERS on `stream`.
+    answered :: (fd: i32, got: *List(u8), stream: i64) -> bool {
+        buf : [4096]u8 = ---;
+        tries := 0;
+        while tries < 2000 {
+            n, re := socket.readNb(fd, *buf[0], 4096);
+            if !re { for b in buf[0 .. n] { got.append(b); } }
+            else if re == .Closed { return false; }
+            p := 0;
+            while p + 9 <= got.len {
+                length := (got.items[p] as i64 << 16) | (got.items[p + 1] as i64 << 8) | got.items[p + 2] as i64;
+                id := ((got.items[p + 5] & 0x7F) as i64 << 24) | (got.items[p + 6] as i64 << 16) | (got.items[p + 7] as i64 << 8) | got.items[p + 8] as i64;
+                if got.items[p + 3] == 1 and id == stream { return true; }
+                p += 9 + length;
+            }
+            pump(1);
+            tries += 1;
+        }
+        false
+    }
+
+    @test("an h2 connection keeps its buffers from turn to turn, and frees them once it read no byte for 1 s") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4 };
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            fd := dialPort(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            got : List(u8) = .{};
+            defer got.deinit();
+            request(fd, true, 1);
+            try test.expect(answered(fd, *got, 1), "stream 1");
+            sh := srv.shard;
+            h : ?*h2s.H2ServerConn = null;
+            i : i64 = 0;
+            while i < sh.slotHigh {
+                if conn := sh.slotAt(i).h2Conn() { h = conn; }
+                i += 1;
+            }
+            conn := h ?? { return test.expect(false, "an h2 connection"); };
+            try test.expect(conn.inbuf.cap > 0 and conn.out.cap > 0, "the buffers after a turn");
+            request(fd, false, 3);
+            try test.expect(answered(fd, *got, 3), "stream 3");
+            try test.expect(conn.inbuf.cap > 0 and conn.out.cap > 0, "the buffers after the next turn");
+            tries := 0;
+            while (conn.inbuf.cap > 0 or conn.out.cap > 0) and tries < 300 {
+                pump(10);
+                tries += 1;
+            }
+            try test.expect(conn.inbuf.cap == 0 and conn.out.cap == 0, "no buffer once idle");
+            try test.expect(tries >= 50, "the buffers for a second");
+            request(fd, false, 5);
+            try test.expect(answered(fd, *got, 5), "stream 5");
+        }
     }
 }

@@ -9,6 +9,7 @@ const inst_mod = @import("../inst.zig");
 const mod_mod = @import("../module.zig");
 const imports = @import("../../imports.zig");
 const cpu_features = @import("../../cpu_features.zig");
+const lower_decl = @import("decl.zig");
 const llvm = @import("../../llvm_api.zig");
 const lower = @import("../lower.zig");
 
@@ -47,9 +48,11 @@ fn featureList(set: []const u16, alloc: std.mem.Allocator) []const u8 {
     return out.items;
 }
 
-/// Copies the CPU attributes of `fd` to its IR function: the `@cpu.require`
-/// of an `@intrinsic`, or the `@cpu.enable` of a body.
+/// Copies the attributes of `fd` to its IR function: its `@align` and
+/// `@section`, and the `@cpu.require` of an `@intrinsic` or the `@cpu.enable`
+/// of a body.
 pub fn applyFnDeclAttrs(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    lower_decl.placeFunction(self, fd, fid);
     const set = fd.cpu_enable orelse fd.cpu_require orelse return;
     const func = self.module.getFunctionMut(fid);
     func.cpu_features = set.features;
@@ -63,7 +66,7 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
     const why: ?[]const u8 = if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "JNI_OnLoad") or std.mem.startsWith(u8, name, "Java_"))
         "an entry point that the OS calls"
     else if (fd.extern_export != .none)
-        "an 'extern' or 'export' function"
+        "an '@extern' or '@export' function"
     else if (fd.is_get or fd.is_set)
         "a '@get' or '@set' accessor"
     else if (lower.Lowering.hasComptimeParams(fd))
@@ -75,14 +78,14 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
         return;
     }
     const tc = self.target_config orelse return;
-    if (fd.abi == .c) if (tc.baselineVectorBytes()) |limit| {
+    if (fd.abi == .c or fd.abi == .win64) if (tc.baselineVectorBytes()) |limit| {
         const ret_wide = holdsVectorWiderThan(self, self.resolveReturnType(fd), limit);
         var param_wide = false;
         for (fd.params) |*p| {
             if (holdsVectorWiderThan(self, self.resolveParamType(p), limit)) param_wide = true;
         }
         if (ret_wide or param_wide)
-            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an 'abi(.c)' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{limit});
+            d.addFmt(.err, set.span, "'@cpu.enable' is not allowed on an '@abi(.{s})' function that takes or returns a vector wider than {d} bytes: the C convention places it by the CPU features of each side", .{ @tagName(fd.abi), limit });
     };
     if (tc.isWasm()) for (set.features) |index| {
         const f = cpu_features.features[index];
@@ -95,16 +98,39 @@ pub fn validateCpuEnable(self: *Lowering, fd: *const ast.FnDecl, name: []const u
 /// `@OpenVariant`: a call through a protocol value or an open set dispatches
 /// through a table, where no caller proves the features.
 pub fn refuseCpuEnableMethods(self: *Lowering, decls: []const *const Node) void {
+    if (self.diagnostics == null) return;
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    var seen = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer seen.deinit();
+    refuseCpuEnableMethodsIn(self, decls, &namespaces, &seen);
+}
+
+fn refuseCpuEnableMethodsIn(
+    self: *Lowering,
+    decls: []const *const Node,
+    namespaces: *ast.DeclLists,
+    seen: *std.AutoHashMap(*const Node, void),
+) void {
     for (decls) |decl| {
         switch (decl.data) {
-            .impl_block => |ib| refuseCpuEnableIn(self, decl, ib.methods, "an 'impl' method"),
-            .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+            .impl_block => |ib| {
+                const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                if (!gop.found_existing) refuseCpuEnableIn(self, decl, ib.methods, "an 'impl' method");
+            },
+            .struct_decl => |sd| if (sd.open_variant_of != null) {
+                const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                if (!gop.found_existing) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'");
+            },
             .const_decl => |cd| switch (cd.value.data) {
-                .struct_decl => |sd| if (sd.open_variant_of != null) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'"),
+                .struct_decl => |sd| if (sd.open_variant_of != null) {
+                    const gop = seen.getOrPut(decl) catch @panic("out of memory");
+                    if (!gop.found_existing) refuseCpuEnableIn(self, decl, sd.methods, "a method of an '@OpenVariant'");
+                },
                 else => {},
             },
-            .namespace_decl => |ns| refuseCpuEnableMethods(self, ns.decls),
-            .scope_decl => |scope| refuseCpuEnableMethods(self, scope.decls),
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) refuseCpuEnableMethodsIn(self, ns.decls, namespaces, seen),
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) refuseCpuEnableMethodsIn(self, scope.decls, namespaces, seen),
             else => {},
         }
     }

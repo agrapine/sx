@@ -63,3 +63,21 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## ngtcp2 1.26.0, nghttp3 1.19.0 and sfparse
+
+The QUIC and HTTP/3 engine of `library/modules/std/http/h3.sx` is the
+vendored ngtcp2 1.26.0 (`library/vendors/ngtcp2`) and nghttp3 1.19.0
+(`library/vendors/nghttp3`), with the sfparse of the nghttp3 tree. All three
+are under the MIT License:
+
+<https://github.com/ngtcp2/ngtcp2>  
+<https://github.com/ngtcp2/nghttp3>
+
+Copyright (c) 2016 ngtcp2 contributors  
+Copyright (c) 2019 nghttp3 contributors  
+Copyright (c) 2023 sfparse contributors
+
+The full license texts are `library/vendors/ngtcp2/LICENSE`,
+`library/vendors/nghttp3/LICENSE` and
+`library/vendors/nghttp3/c/lib/sfparse/COPYING`.

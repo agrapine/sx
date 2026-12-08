@@ -1,0 +1,95 @@
+// An `http.Server` on the loop of an `io.Evented` worker gives `Upgrade.take`
+// each byte that its client sent after the upgrade request: the bytes of the
+// write of the request, and the bytes that came while the 101 head drained.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+Flags :: struct {
+    got: [16]u8 = ---;
+    gotN: i64 = 0;
+    takeDone: bool = false;
+    pad: string = "";
+}
+
+WANT :: 10;
+
+take :: (state: *void, link: http.Link) {
+    f : *Flags = state;
+    i : i64 = 0;
+    while i < link.pending.len and f.gotN < WANT {
+        f.got[f.gotN] = link.pending[i];
+        f.gotN += 1;
+        i += 1;
+    }
+    while f.gotN < WANT {
+        parts : [1][]u8 = .[f.got[f.gotN .. WANT]];
+        n := io.operateTimeout(.netRead(.{ handle = link.fd as i64, data = parts[0 .. 1] }), .duration(.{ ns = 2000000000 })) catch { break; };
+        if n <= 0 { break; }
+        f.gotN += n;
+    }
+    socks : [1]i64 = .[link.fd as i64];
+    context.io.netClose(socks[0 .. 1]);
+    f.takeDone = true;
+}
+
+drop :: (state: *void) {}
+
+route :: (f: *Flags, req: *http.Request, resp: *http.Response) {
+    resp.status = 101;
+    resp.addHeader("Upgrade", "probe");
+    resp.addHeader("Connection", "Upgrade");
+    resp.extraHeaders = concat(resp.extraHeaders, f.pad);
+    resp.upgrade = .{ take = take, drop = drop, state = f };
+}
+
+main :: () -> i64 {
+    // A head larger than a socket buffer drains over many sends.
+    PAD :: 4 * 1024 * 1024;
+    raw := context.allocator.allocBytes(PAD + 9, 1);
+    pad := string{ ptr = raw as [*]u8, len = PAD + 9 };
+    head := "X-Pad: ";
+    i : i64 = 0;
+    while i < head.len { pad.ptr[i] = head[i]; i += 1; }
+    while i < PAD + 7 { pad.ptr[i] = 'a'; i += 1; }
+    pad.ptr[PAD + 7] = '\r';
+    pad.ptr[PAD + 8] = '\n';
+    flags : Flags = .{ pad = pad };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, |req: *http.Request, resp: *http.Response|_{ f = *flags } route(f, req, resp));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        client := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        text := "GET /up HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\n\r\nEARLY";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = text[0 .. text.len] })) catch { return 1; };
+        io.sleep(io.ms(50)) catch {};
+        late := "LATE!";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = late[0 .. late.len] })) catch { return 1; };
+        buf : [65536]u8 = ---;
+        got : i64 = 0;
+        while got <= PAD {
+            parts : [1][]u8 = .[buf[0 .. 65536]];
+            n := io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), .duration(.{ ns = 2000000000 })) catch { break; };
+            if n <= 0 { break; }
+            got += n;
+        }
+        waits : i64 = 0;
+        while !flags.takeDone and waits < 3000 {
+            io.sleep(io.ms(1)) catch {};
+            waits += 1;
+        }
+        print("the take got: {}\n", string{ ptr = *flags.got[0], len = flags.gotN });
+        srv.stop();
+        g.await() catch {};
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.close();
+    }
+    ev.deinit();
+    context.allocator.deallocBytes(raw);
+    0
+}

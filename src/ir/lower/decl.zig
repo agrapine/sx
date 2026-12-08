@@ -302,10 +302,10 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // emitted.
     _ = self.typeWaitingFields();
     // Pass 1b: emit the process-wide default Context global, statically
-    // initialised to a CAllocator-backed Allocator value. Used by FFI
+    // initialised to a SystemAllocator-backed Allocator value. Used by FFI
     // wrappers and by the interp's `callWithDefaultContext` entry.
     // Only fires when the program imports `std.sx` (so Context +
-    // Allocator + CAllocator are all registered).
+    // Allocator + SystemAllocator are all registered).
     self.emitDefaultContextGlobal();
     initializeContextReaders(self);
     self.refuseUnexplainedFields();
@@ -337,6 +337,10 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     if (self.diagnostics) |diags| {
         var binding_namespaces = ast.DeclLists.init(self.alloc);
         defer binding_namespaces.deinit();
+        var checked_binding_decls = std.AutoHashMap(*const Node, void).init(self.alloc);
+        defer checked_binding_decls.deinit();
+        var local_values = std.ArrayList([]const u8).empty;
+        defer local_values.deinit(self.alloc);
         const checker = semantic_diagnostics.UnknownTypeChecker{
             .alloc = self.alloc,
             .diagnostics = diags,
@@ -344,25 +348,21 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
             .index = &self.program_index,
             .main_file = self.main_file,
             .binding_namespaces = &binding_namespaces,
+            .checked_binding_decls = &checked_binding_decls,
+            .local_values = &local_values,
             .lowering = self,
         };
         checker.run(expanded);
         if (active_test_decls.len > 0) checker.run(active_test_decls);
     }
-    // Pass 1f': index every source site, so `@caller` can read a call's
-    // (file, declaration, ordinal, id) without consulting lowering state — the
-    // index is a function of the parsed declarations alone, which is what makes
-    // a site stable across instantiation order and optimization level.
-    if (source_site.build(self.alloc, expanded, .{
-        .stdlib_roots = self.stdlib_paths,
-        .main_dir = self.mainDir(),
-        .main_file = self.main_file,
-    })) |built| {
-        const owned = self.alloc.create(source_site.SiteIndex) catch null;
-        if (owned) |p| {
-            p.* = built;
-            self.site_index = p;
-        }
+    // Pass 1f': defer source-site indexing until a site consumer queries it.
+    if (self.alloc.create(source_site.SiteIndex)) |p| {
+        p.* = source_site.initDeferred(self.alloc, expanded, .{
+            .stdlib_roots = self.stdlib_paths,
+            .main_dir = self.mainDir(),
+            .main_file = self.main_file,
+        });
+        self.site_index = p;
     } else |_| {}
     // Pass 1g: reject infinitely-sized types — a nominal aggregate that contains
     // ITSELF (or a mutual peer) BY VALUE has no finite layout and would otherwise
@@ -381,6 +381,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Pass 2b: lower a build's root (`isBuildRoot`). It sits in the
     // flat-imported `modules/build.sx`, so NOT in the main `decls` above.
     if (self.drives_build) self.lazyLowerFunction(default_build_pipeline);
+    // Pass 2c: lower each function a static initializer names.
+    lowerStaticFnRefs(self);
     // Pass 3: lower deferred functions (anyToString etc.) now that all types are registered
     self.lowerDeferredTypeFns();
     // Pass 4: target-specific entry-point sanity checks
@@ -451,11 +453,12 @@ pub fn validateMainSignature(self: *Lowering) void {
     if (rt == .void or self.isIntEx(rt)) return;
     if (self.errorChannelOf(rt)) |chan| {
         if (rt == chan) {
-            // pure `-> !` / `-> !Named`. The emitted entry-point wrapper
-            // (emit_llvm `emitFailableMainRet`) calls `sx_trace_report_unhandled`
-            // on an escaping error, so the AOT path must auto-link the trace
-            // runtime even when the body emits no other push/clear.
-            self.needs_trace_runtime = true;
+            // pure `-> !` / `-> !Named`. On a hosted target the emitted
+            // entry-point wrapper (emit_llvm `emitFailableMainRet`) calls
+            // `sx_trace_report_unhandled` on an escaping error, so the AOT path
+            // must auto-link the trace runtime even when the body emits no
+            // other push/clear.
+            if (reportsUnhandledError(self)) self.needs_trace_runtime = true;
             return;
         }
         // `-> (T, !)` — value-carrying failable. Accepted only for a single
@@ -468,7 +471,7 @@ pub fn validateMainSignature(self: *Lowering) void {
         if (ti == .failable and self.module.types.failableValueSlotCount(ti.failable) == 1 and
             self.isIntEx(self.module.types.failableValueSlotType(ti.failable, 0)))
         {
-            self.needs_trace_runtime = true;
+            if (reportsUnhandledError(self)) self.needs_trace_runtime = true;
             return;
         }
         if (self.diagnostics) |diags| {
@@ -480,6 +483,14 @@ pub fn validateMainSignature(self: *Lowering) void {
     if (self.diagnostics) |diags| {
         diags.addFmt(.err, if (fd.return_type) |rtn| rtn.span else null, "main: return type must be void, an integer, or `!`; got '{s}'", .{self.formatTypeName(rt)});
     }
+}
+
+/// A failable `main` reports an escaping error through the trace runtime,
+/// except on a freestanding target (`.none`, `.sox`, `.uefi`), which has no
+/// such runtime.
+fn reportsUnhandledError(self: *Lowering) bool {
+    const tc = self.target_config orelse return true;
+    return !tc.isFreestanding();
 }
 
 /// The JVM calls `JNI_OnLoad(JavaVM*, void*) -> jint`, and the class binding
@@ -520,7 +531,7 @@ pub fn checkRequiredEntryPoints(self: *Lowering) void {
         diags.addFmt(.err, null, "target is Android but no `main = true` Activity declared. " ++
             "The OS launches a Java-side Activity that delegates lifecycle " ++
             "callbacks into sx — declare one like:\n\n" ++
-            "    Bundle :: @JniClass(\"android/os/Bundle\") extern {{ }}\n\n" ++
+            "    Bundle :: @JniClass(\"android/os/Bundle\") @extern() {{ }}\n\n" ++
             "    MyApp :: main = true @JniClass(\"co/example/MyApp\") {{\n" ++
             "        onCreate :: (self: *Self, b: *Bundle) {{ /* ... */ }}\n" ++
             "    }}", .{});
@@ -551,6 +562,12 @@ pub fn injectComptimeConstants(self: *Lowering) void {
         "ios"
     else if (tc.isMacOS())
         "macos"
+    else if (tc.isSox())
+        "sox"
+    else if (tc.isNone())
+        "none"
+    else if (tc.isUefi())
+        "uefi"
     else
         "unknown";
 
@@ -664,7 +681,14 @@ pub fn lowerDeferredTypeFns(self: *Lowering) void {
 
 /// Lower a list of top-level declarations (used by irComptimeEval — non-lazy path).
 pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    lowerDeclsIn(self, authored, &namespaces);
+}
+
+fn lowerDeclsIn(self: *Lowering, authored: []const *const Node, namespaces: *ast.DeclLists) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     for (decls) |decl| {
         self.setDeclarationContext(decl);
         const is_imported = if (self.main_file) |mf|
@@ -673,8 +697,9 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
             false;
         switch (decl.data) {
             .fn_decl => |fd| {
-                self.program_index.registerFunction(fd.name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
-                self.lowerFunction(&fd, fd.name, is_imported);
+                const name = self.atScopedName(&decl.data.fn_decl) orelse fd.name;
+                self.program_index.registerFunction(name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
+                self.lowerFunction(&fd, name, is_imported);
             },
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
@@ -687,7 +712,7 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
                 } else if (cd.value.data == .union_decl) {
                     self.registerUnionDecl(&cd.value.data.union_decl);
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 }
             },
             .comptime_expr => |ct| {
@@ -720,8 +745,8 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
             },
             .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null) {
-                    self.lowerDecls(ns.decls);
+                if (self.main_file != null and namespaces.enter(ns.decls)) {
+                    lowerDeclsIn(self, ns.decls, namespaces);
                 }
             },
             else => {},
@@ -733,6 +758,23 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
 /// declaration in this list is registered: a member may be written before the set
 /// it joins, and its own layout has to exist before it can be measured.
 fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
+    // Every declaration is registered, so a generic member's head that still
+    // reaches no set never will.
+    self.reportUnreachedGenericHeads();
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    var seen = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer seen.deinit();
+    admitOpenVariantsIn(self, decls, &namespaces, &seen);
+    self.open_set_decls_admitted = true;
+}
+
+fn admitOpenVariantsIn(
+    self: *Lowering,
+    decls: []const *const Node,
+    namespaces: *ast.DeclLists,
+    seen: *std.AutoHashMap(*const Node, void),
+) void {
     for (decls) |decl| {
         switch (decl.data) {
             .struct_decl => |sd| {
@@ -740,6 +782,7 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
                 // A generic member is measured per instantiation, at the
                 // instantiation site — the template itself has no layout.
                 if (sd.type_params.len > 0) continue;
+                if ((seen.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
                 self.setDeclarationContext(decl);
                 const ty = self.resolveName(sd.name);
                 if (ty == .unresolved) continue;
@@ -749,6 +792,7 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
                 if (cd.value.data != .struct_decl) continue;
                 const sd = cd.value.data.struct_decl;
                 if (sd.open_variant_of == null or sd.type_params.len > 0) continue;
+                if ((seen.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
                 self.setDeclarationContext(decl);
                 const ty = self.resolveName(sd.name);
                 if (ty == .unresolved) continue;
@@ -758,15 +802,11 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
             // (`scanDecls`), so its members join their sets here too: what a set
             // has as members is what the program declares, not how a consumer
             // spelled the import that reached it.
-            .namespace_decl => |ns| admitOpenVariants(self, ns.decls),
-            .scope_decl => |scope| admitOpenVariants(self, scope.decls),
+            .namespace_decl => |ns| if (namespaces.enter(ns.decls)) admitOpenVariantsIn(self, ns.decls, namespaces, seen),
+            .scope_decl => |scope| if (namespaces.enter(scope.decls)) admitOpenVariantsIn(self, scope.decls, namespaces, seen),
             else => {},
         }
     }
-    // Every declaration is registered, so a generic member's head that still
-    // reaches no set never will.
-    self.reportUnreachedGenericHeads();
-    self.open_set_decls_admitted = true;
 }
 
 /// Detect whether `Context :: struct {...}` is declared anywhere in the
@@ -774,11 +814,17 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
 /// `std.sx` is in the dep graph, `Context` is declared and every sx
 /// function gets the implicit param. Otherwise the program runs with a
 /// bare C ABI (no global Context, no implicit param, no FFI wrappers).
-pub fn detectContextDecl(decls: []const *const Node) bool {
+pub fn detectContextDecl(alloc: std.mem.Allocator, decls: []const *const Node) bool {
+    var namespaces = ast.DeclLists.init(alloc);
+    defer namespaces.deinit();
+    return detectContextDeclIn(decls, &namespaces);
+}
+
+fn detectContextDeclIn(decls: []const *const Node, namespaces: *ast.DeclLists) bool {
     for (decls) |decl| {
         const found = switch (decl.data) {
-            .namespace_decl => |ns| detectContextDecl(ns.decls),
-            .scope_decl => |scope| detectContextDecl(scope.decls),
+            .namespace_decl => |ns| namespaces.enter(ns.decls) and detectContextDeclIn(ns.decls, namespaces),
+            .scope_decl => |scope| namespaces.enter(scope.decls) and detectContextDeclIn(scope.decls, namespaces),
             else => isContextDecl(decl),
         };
         if (found) return true;
@@ -796,7 +842,7 @@ pub fn isContextDecl(decl: *const Node) bool {
 
 /// Implicit-context mode is on exactly when `decls` declare `Context`.
 pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
-    self.implicit_ctx_enabled = detectContextDecl(decls);
+    self.implicit_ctx_enabled = detectContextDecl(self.alloc, decls);
     self.module.has_implicit_ctx = self.implicit_ctx_enabled;
 }
 
@@ -811,8 +857,8 @@ pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
 /// own `current_ctx_ref`.
 pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     if (!self.implicit_ctx_enabled) return false;
-    if (fd.abi == .c) return false;
-    // An `abi(.naked)` function has no frame and no synthetic params — its body
+    if (fd.abi == .c or fd.abi == .win64) return false;
+    // An `@abi(.naked)` function has no frame and no synthetic params — its body
     // is a single asm block reading args from ABI registers. No implicit
     // `__sx_ctx` (it would occupy a register slot the asm doesn't expect).
     // See Function.is_naked.
@@ -822,7 +868,7 @@ pub fn funcWantsImplicitCtx(self: *const Lowering, fd: *const ast.FnDecl) bool {
     // and break the handler's arity check. No sx context, like an extern import.
     // (A build callback is an ordinary sx function the VM runs — it gets the
     // normal implicit-ctx treatment.)
-    // `extern` imports and `export` defines are external C symbols —
+    // `@extern` imports and `@export` defines are external C symbols —
     // C ABI, no sx context.
     if (fd.extern_export != .none) return false;
     return switch (fd.body.data) {
@@ -839,7 +885,7 @@ pub fn fnPtrTypeWantsCtx(self: *const Lowering, ty: TypeId) bool {
     if (ty.isBuiltin()) return false;
     const ti = self.module.types.get(ty);
     if (ti != .function) return false;
-    return ti.function.call_conv != .c;
+    return !ti.function.call_conv.isC();
 }
 
 pub fn putTypeAlias(self: *Lowering, id: imports.DeclId, name: []const u8, tid: TypeId) void {
@@ -871,6 +917,17 @@ pub fn declIdOf(self: *Lowering, ref: imports.RawDeclRef) ?imports.DeclId {
 /// The IR function `fd` owns, or null before it is declared.
 pub fn declFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
     return self.fn_decl_fids.get(self.declIdOf(.{ .fn_decl = fd }) orelse return null);
+}
+
+/// The IR function of `fd`, an `@extern` or intrinsic declaration, declared in
+/// its own context on first use.
+pub fn stubFuncId(self: *Lowering, fd: *const ast.FnDecl) ?FuncId {
+    if (self.declFuncId(fd)) |fid| return fid;
+    const saved_source = self.lexicalContext();
+    self.setFunctionContext(fd);
+    self.declareFunction(fd, fd.name);
+    self.restoreLexicalContext(saved_source);
+    return self.declFuncId(fd);
 }
 
 /// Give `fd` its IR function.
@@ -954,28 +1011,29 @@ fn comptimeScalarType(self: *Lowering, node: *const Node) ?TypeId {
     };
 }
 
-/// Registration is INCREMENTAL once a driver's comptime evaluation has already
-/// registered part of the declaration space: a declaration is scanned exactly
-/// once, whichever pass reached it first, so the whole-program pass adds only
-/// what the decided space did not already carry. Off entirely until an
-/// expansion-time scan arms it — a program without a driver evaluation
-/// registers through the untouched pass.
+/// Return declarations not yet claimed by any scan; namespace nodes stay in
+/// the list so recursive scans still enter their target declarations.
 fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
-    if (!self.incremental_scan) return decls;
     var out = std.ArrayList(*const Node).empty;
+    // A declaration can be listed more than once. The scan claims it at its
+    // first entry and skips the others, and its namespace steps walk every
+    // entry after each namespace: only the first entry is kept.
+    var listed = std.AutoHashMap(*const Node, void).init(self.alloc);
+    defer listed.deinit();
     for (decls) |decl| {
-        // A namespaced module's list is not fixed while expansion runs — a
-        // driver written there still lands its group in it — so the node itself
-        // never counts as scanned; the recursion dedups on what it holds NOW.
         if (decl.data == .namespace_decl) {
-            out.append(self.alloc, decl) catch {};
+            out.append(self.alloc, decl) catch @panic("out of memory");
             continue;
         }
         if (self.scanned_decls.contains(decl)) continue;
-        out.append(self.alloc, decl) catch {};
+        if ((listed.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
+        out.append(self.alloc, decl) catch @panic("out of memory");
     }
-    const fresh = out.toOwnedSlice(self.alloc) catch decls;
-    return if (self.expansion.scheduled()) withoutPendingReads(self, fresh) else fresh;
+    const fresh = out.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    if (fresh.len == 0 or !self.expansion.scheduled()) return fresh;
+    const filtered = withoutPendingReads(self, fresh);
+    if (filtered.ptr != fresh.ptr) self.alloc.free(fresh);
+    return filtered;
 }
 
 /// While a driver decides, a declaration that reads a name an undecided group
@@ -1156,14 +1214,21 @@ const ReadCollector = struct {
 /// not reached yet and the recursion registers a struct ahead of the generic
 /// template its field head names.
 fn claimDecl(self: *Lowering, decl: *const Node) bool {
-    if (!self.incremental_scan or decl.data == .namespace_decl) return true;
+    if (decl.data == .namespace_decl) return true;
     const gop = self.scanned_decls.getOrPut(decl) catch return true;
     return !gop.found_existing;
 }
 
 /// Pass 1: Scan declarations — register ASTs and extern stubs, but don't lower bodies.
 pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
-    const decls = freshDecls(self, ast.scopeDeclarations(self.alloc, all_decls) catch @panic("out of memory"));
+    scanDeclsIn(self, all_decls, &.{});
+}
+
+fn scanDeclsIn(self: *Lowering, all_decls: []const *const Node, outer_unclaimed: []const *const Node) void {
+    const scoped = ast.scopeDeclarations(self.alloc, all_decls) catch @panic("out of memory");
+    defer self.alloc.free(scoped);
+    const decls = freshDecls(self, scoped);
+    defer self.alloc.free(decls);
     if (decls.len == 0) return;
     registerLiteralModuleConsts(self, decls);
     for (decls) |decl| {
@@ -1212,26 +1277,36 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     // reserve, in declaration order: the FIRST at id 0, the rest at fresh
     // nonzero ids, matching the per-decl registration order so the
     // first-author-keeps-0 assignment holds.
-    var shadow_first = std.AutoHashMap(types.StringId, *const anyopaque).init(self.alloc);
-    defer shadow_first.deinit();
-    var genuine_shadows = std.AutoHashMap(types.StringId, void).init(self.alloc);
+    var fresh_type_names = std.StringHashMap(*const anyopaque).init(self.alloc);
+    defer fresh_type_names.deinit();
+    var genuine_shadows = std.StringHashMap(void).init(self.alloc);
     defer genuine_shadows.deinit();
     for (decls) |decl| {
         const td = topLevelTypeDecl(decl) orelse continue;
         if (td.isGeneric()) continue;
-        const sk = self.module.types.internString(td.name());
-        const gop = shadow_first.getOrPut(sk) catch continue;
+        const gop = fresh_type_names.getOrPut(td.name()) catch continue;
         if (gop.found_existing) {
-            if (gop.value_ptr.* != td.key()) genuine_shadows.put(sk, {}) catch {};
+            if (gop.value_ptr.* != td.key()) genuine_shadows.put(td.name(), {}) catch {};
         } else gop.value_ptr.* = td.key();
     }
-    for (decls) |decl| {
-        const td = topLevelTypeDecl(decl) orelse continue;
-        if (td.isGeneric()) continue;
-        const sk = self.module.types.internString(td.name());
-        if (!genuine_shadows.contains(sk)) continue;
-        self.setDeclarationContext(decl);
-        self.reserveShadowSlot(td);
+    if (fresh_type_names.count() > 0 and decls.len < scoped.len) {
+        for (scoped) |decl| {
+            const td = topLevelTypeDecl(decl) orelse continue;
+            if (td.isGeneric()) continue;
+            if (fresh_type_names.get(td.name())) |first_key| {
+                if (first_key != td.key() and self.scanned_decls.contains(decl))
+                    genuine_shadows.put(td.name(), {}) catch {};
+            }
+        }
+    }
+    if (genuine_shadows.count() > 0) {
+        for (decls) |decl| {
+            const td = topLevelTypeDecl(decl) orelse continue;
+            if (td.isGeneric()) continue;
+            if (!genuine_shadows.contains(td.name())) continue;
+            self.setDeclarationContext(decl);
+            self.reserveShadowSlot(td);
+        }
     }
     reserveStructLayouts(self, decls);
     // The signatures below resolve their `!` channels against these bindings; a
@@ -1239,8 +1314,78 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
     reserveErrorSetSlots(self, decls);
     self.resolveForwardIdentifierAliases(decls);
     resolveErrorCompositionAliases(self, decls);
-    for (decls) |decl| {
+    const main_src = if (self.namespace_scan_depth == 0) canonicalScanSource(self, self.main_file) else null;
+    if (main_src) |src| enterActiveScanSource(self, src);
+    defer if (main_src) |src| leaveActiveScanSource(self, src);
+    const deferred_base = self.deferred_namespace_decls.items.len;
+    var local_decls: std.ArrayListUnmanaged(*const Node) = .empty;
+    defer local_decls.deinit(self.alloc);
+    var local_vars: std.ArrayListUnmanaged(*const Node) = .empty;
+    defer local_vars.deinit(self.alloc);
+    for (decls, 0..) |decl, idx| {
         if (!claimDecl(self, decl)) continue;
+        if (decl.data == .namespace_decl) {
+            self.setDeclarationContext(decl);
+            const ns = &decl.data.namespace_decl;
+            self.registerNamespacedRuntimeClasses(ns);
+            if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) {
+                const owner_src = canonicalScanSource(self, decl.source_file);
+                if (owner_src) |src| enterActiveScanSource(self, src);
+                defer if (owner_src) |src| leaveActiveScanSource(self, src);
+
+                var reachable = std.StringHashMap(void).init(self.alloc);
+                defer reachable.deinit();
+                const is_cyclic = inspectNamespaceReachability(self, ns.target_module_path, owner_src, &reachable);
+                const remaining = decls[idx + 1 ..];
+                const waits_on_remaining = namespaceWaitsOnRemaining(
+                    self,
+                    ns.decls,
+                    local_decls.items,
+                    remaining,
+                    outer_unclaimed,
+                    &reachable,
+                );
+                if (!waits_on_remaining) {
+                    flushReadyDependencies(self, &local_decls, remaining, outer_unclaimed, &reachable);
+                }
+
+                // Sources with unfinished declarations in this frame stay active
+                // across the recursive scan so nested namespaces cannot finish first.
+                var held_sources: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer {
+                    for (held_sources.items) |src| leaveActiveScanSource(self, src);
+                    held_sources.deinit(self.alloc);
+                }
+                if (local_decls.items.len > 0) {
+                    var seen_held = std.StringHashMap(void).init(self.alloc);
+                    defer seen_held.deinit();
+                    for (local_decls.items) |local_decl| {
+                        const src = canonicalScanSource(self, local_decl.source_file) orelse continue;
+                        if (self.active_scan_sources.contains(src)) continue;
+                        const gop = seen_held.getOrPut(src) catch @panic("out of memory");
+                        if (!gop.found_existing) {
+                            enterActiveScanSource(self, src);
+                            held_sources.append(self.alloc, src) catch @panic("out of memory");
+                        }
+                    }
+                }
+
+                var next_unclaimed: std.ArrayListUnmanaged(*const Node) = .empty;
+                defer next_unclaimed.deinit(self.alloc);
+                appendUnclaimedNodes(self, &next_unclaimed, outer_unclaimed);
+                appendUnclaimedNodes(self, &next_unclaimed, remaining);
+
+                const prev_cyclic = self.in_cyclic_namespace;
+                self.in_cyclic_namespace = is_cyclic or waits_on_remaining;
+                defer self.in_cyclic_namespace = prev_cyclic;
+                self.namespace_scan_depth += 1;
+                defer self.namespace_scan_depth -= 1;
+                scanDeclsIn(self, ns.decls, next_unclaimed.items);
+            }
+            continue;
+        }
+        local_decls.append(self.alloc, decl) catch @panic("out of memory");
+        if (decl.data == .var_decl) local_vars.append(self.alloc, decl) catch @panic("out of memory");
         self.setDeclarationContext(decl);
         switch (decl.data) {
             .fn_decl => |fd| {
@@ -1250,9 +1395,10 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                 // not take the name from the author already behind it. The
                 // shadowed author stays reachable through its qualified name
                 // and through its own identity.
-                if (!self.program_index.contains(.function, fd.name))
-                    self.program_index.registerFunction(fd.name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
-                self.declareFunction(&decl.data.fn_decl, fd.name);
+                const name = self.atScopedName(&decl.data.fn_decl) orelse fd.name;
+                if (!self.program_index.contains(.function, name))
+                    self.program_index.registerFunction(name, &decl.data.fn_decl, self.functionEnvironment(&decl.data.fn_decl));
+                self.declareFunction(&decl.data.fn_decl, name);
             },
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
@@ -1360,110 +1506,10 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         }
                     }
                 }
-                // Handle generic struct instantiation: Vec3 :: Vec(3, f32)
-                // Parser produces a .call node for these (not parameterized_type_expr)
-                if (cd.value.data == .call) {
-                    const call_data = &cd.value.data.call;
-                    const head_qualified = call_data.callee.data == .field_access;
-                    const callee_name = switch (call_data.callee.data) {
-                        .identifier => |id| id.name,
-                        .field_access => |fa| fa.field,
-                        else => "",
-                    };
-                    const qualified_path: ?[]const u8 = if (head_qualified)
-                        self.qualifiedTypeName(call_data.callee)
-                    else
-                        null;
-                    defer if (qualified_path) |path| self.alloc.free(path);
-                    const selected_fd: ?*const ast.FnDecl = if (qualified_path) |path|
-                        self.qualifiedFnMember(path)
-                    else
-                        self.program_index.lookup(.function, callee_name);
-                    // `E :: f(...)` where `f` is a NON-generic fn returning
-                    // `Type` (a comptime type constructor): comptime-evaluate the
-                    // call — `declare`/`define` reached inside it mint the type —
-                    // and bind `E` as an alias to the result. No hardcoded
-                    // constructor names: any Type-returning value-fn flows here.
-                    // Generic type-fns (`$T`) are minted by
-                    // `instantiateTypeFunction` below. Poison on failure so
-                    // `E.x` gets a clean follow-on, never a silent default.
-                    if (selected_fd) |fd| {
-                        if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
-                            // The minted type's NAME comes from its `TypeInfo`
-                            // (via `define`), not the binding LHS — no rename.
-                            // A declaration reached again through another import
-                            // edge keeps the type it already minted: evaluating
-                            // it twice would define that type a second time.
-                            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
-                            if (self.program_index.forRef(.type_alias, ref)) |minted| {
-                                if (minted != .unresolved) continue;
-                            }
-                            const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
-                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
-                            continue;
-                        }
-                    }
-                    // A namespaced callee is an explicit qualified reach,
-                    // exempt from the bare-head visibility gate. The
-                    // complete path is retained by selectGenericStructCallee,
-                    // including nested namespace aliases.
-                    if (callee_name.len > 0) {
-                        // Generic-struct alias head (`ABox :: Box(i64)` /
-                        // `a.Box(i64)`): route layout selection through the single
-                        // choke-point (CP-1); the type-constructor / type-fn
-                        // branches stay as the non-generic fall-through.
-                        switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
-                            .template => |t| self.registerGenericStructAlias(&decl.data.const_decl, &t, call_data.args),
-                            .poisoned => self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved),
-                            .not_generic => {
-                                if (contracts.isTypeConstructor(callee_name)) {
-                                    // The builtin constructor has no declaration
-                                    // for `instantiateTypeFunction` to read, so
-                                    // the layout comes from
-                                    // `resolveTypeCallWithBindings`.
-                                    const result_ty = self.resolveTypeCallWithBindings(call_data);
-                                    if (result_ty != .void) {
-                                        self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
-                                    }
-                                } else if (selected_fd) |fd| {
-                                    // Type-returning function: Foo :: Complex(u32)
-                                    if (fd.type_params.len > 0 and fnReturnsTypeValue(fd)) {
-                                        if (!head_qualified and self.headFnLeak(callee_name, call_data.callee.span)) {
-                                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved);
-                                        } else if (self.instantiateTypeFunction(cd.name, callee_name, fd, call_data.args)) |result_ty| {
-                                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    }
-                } else if (cd.value.data == .parameterized_type_expr) {
-                    // Type alias for generic struct (from type_bridge path)
-                    const pt = &cd.value.data.parameterized_type_expr;
-                    const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
-                    const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
-                    // A qualified base `ABox :: a.Box(i64)` selects a's OWN
-                    // template via the namespace edge (mirrors the annotation
-                    // head site `resolveParameterizedWithBindings`), not the
-                    // bare last-wins `struct_template_map`.
-                    // Generic-struct alias base: route layout selection through the
-                    // single choke-point (CP-1); the builtin parameterised-type
-                    // path (`@Vector` etc.) stays as the non-generic fall-through.
-                    switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
-                        .template => |t| self.registerGenericStructAlias(&decl.data.const_decl, &t, pt.args),
-                        .poisoned => self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .unresolved),
-                        .not_generic => {
-                            // Builtin parameterised type (`@Vector(N, T)` etc) —
-                            // resolve via type_bridge and register the result
-                            // under the alias name so `Vec4` in expression
-                            // position can `const_type(<vector tid>)`.
-                            const result_ty = self.resolveParameterizedWithBindings(pt, cd.value.span);
-                            if (result_ty != .void and result_ty != .unresolved) {
-                                self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, result_ty);
-                            }
-                        },
-                    }
+                if (self.program_index.forRef(.type_alias, .{ .const_decl = &decl.data.const_decl }) == null and
+                    (!self.in_cyclic_namespace or callOrParamTypeAliasReady(self, decl)))
+                {
+                    registerCallOrParamTypeAlias(self, decl);
                 }
                 // comptime_expr handled in Pass 2
 
@@ -1522,14 +1568,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |*ns| {
-                self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) {
-                    self.namespace_scan_depth += 1;
-                    defer self.namespace_scan_depth -= 1;
-                    self.scanDecls(ns.decls);
-                }
-            },
+            .namespace_decl => unreachable,
             .ufcs_alias => |ua| {
                 if (decl.visibility == .private) {
                     // A private alias dispatches only in its declaring file
@@ -1552,6 +1591,932 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             else => {},
         }
     }
+    if (self.namespace_scan_depth > 0 and self.in_cyclic_namespace) {
+        self.deferred_namespace_decls.appendSlice(self.alloc, local_decls.items) catch @panic("out of memory");
+        self.namespace_globals.appendSlice(self.alloc, local_vars.items) catch @panic("out of memory");
+        return;
+    }
+    if (self.deferred_namespace_decls.items.len > deferred_base) {
+        const deferred = self.alloc.dupe(*const Node, self.deferred_namespace_decls.items[deferred_base..]) catch @panic("out of memory");
+        defer self.alloc.free(deferred);
+        self.deferred_namespace_decls.items.len = deferred_base;
+        for (deferred) |decl| {
+            if (decl.data == .const_decl and
+                self.program_index.forRef(.type_alias, .{ .const_decl = &decl.data.const_decl }) != null)
+                continue;
+            self.setDeclarationContext(decl);
+            registerCallOrParamTypeAlias(self, decl);
+        }
+        const combined = self.alloc.alloc(*const Node, local_decls.items.len + deferred.len) catch @panic("out of memory");
+        defer self.alloc.free(combined);
+        @memcpy(combined[0..local_decls.items.len], local_decls.items);
+        @memcpy(combined[local_decls.items.len..], deferred);
+        finishScannedDecls(self, combined);
+    } else {
+        finishScannedDecls(self, local_decls.items);
+    }
+    if (self.namespace_scan_depth > 0) {
+        self.namespace_globals.appendSlice(self.alloc, local_vars.items) catch @panic("out of memory");
+        return;
+    }
+    // Every mutable-global symbol exists, so relocatable initializers can
+    // refer forward as well as backward (`p : *T = @later`).
+    if (self.namespace_globals.items.len > 0) {
+        const globals = self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory");
+        defer self.alloc.free(globals);
+        initializeTopLevelGlobals(self, globals);
+    }
+    initializeTopLevelGlobals(self, local_vars.items);
+}
+
+fn canonicalScanSource(self: *Lowering, path: ?[]const u8) ?[]const u8 {
+    const raw = path orelse return null;
+    const table = self.program_index.declarations();
+    const env = table.fileEnvironment(raw) orelse
+        (table.internEnvironment(raw, &.{}) catch @panic("out of memory"));
+    return table.environment(env).source;
+}
+
+fn enterActiveScanSource(self: *Lowering, src: []const u8) void {
+    const gop = self.active_scan_sources.getOrPut(src) catch @panic("out of memory");
+    if (gop.found_existing) {
+        gop.value_ptr.* += 1;
+    } else {
+        gop.value_ptr.* = 1;
+    }
+}
+
+fn leaveActiveScanSource(self: *Lowering, src: []const u8) void {
+    if (self.active_scan_sources.getPtr(src)) |count| {
+        if (count.* <= 1) {
+            _ = self.active_scan_sources.remove(src);
+        } else {
+            count.* -= 1;
+        }
+    }
+}
+
+/// Populate `reachable` with canonical module paths reachable from `start`
+/// through `import_graph` and `flat_import_graph` without expanding past
+/// active scan sources. True when an edge reaches an active source.
+fn collectReachableModules(
+    self: *Lowering,
+    start: []const u8,
+    owner_src: ?[]const u8,
+    reachable: *std.StringHashMap(void),
+) bool {
+    const import_graph = self.program_index.import_graph;
+    const flat_graph = self.program_index.flat_import_graph;
+    if (owner_src == null or !std.mem.eql(u8, start, owner_src.?)) {
+        if (self.active_scan_sources.contains(start)) return true;
+    }
+    reachable.put(start, {}) catch @panic("out of memory");
+    if (import_graph == null and flat_graph == null) return false;
+    var is_cyclic = false;
+    var queue: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer queue.deinit(self.alloc);
+    queue.append(self.alloc, start) catch @panic("out of memory");
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const cur = queue.items[head];
+        const graphs = [_]?*std.StringHashMap(std.StringHashMap(void)){ import_graph, flat_graph };
+        for (graphs) |maybe_graph| {
+            const graph = maybe_graph orelse continue;
+            const edges = graph.getPtr(cur) orelse continue;
+            var it = edges.keyIterator();
+            while (it.next()) |edge_ptr| {
+                const next = canonicalScanSource(self, edge_ptr.*) orelse continue;
+                if (self.active_scan_sources.contains(next)) {
+                    is_cyclic = true;
+                    continue;
+                }
+                const gop = reachable.getOrPut(next) catch @panic("out of memory");
+                if (!gop.found_existing) queue.append(self.alloc, next) catch @panic("out of memory");
+            }
+        }
+    }
+    return is_cyclic;
+}
+
+/// True when `target_module_path` reaches an active enclosing scan source
+/// through `import_graph` or `flat_import_graph`. Populates `reachable` with
+/// every non-active canonical module path reachable from `target_module_path`.
+fn inspectNamespaceReachability(
+    self: *Lowering,
+    target_module_path: []const u8,
+    owner_src: ?[]const u8,
+    reachable: *std.StringHashMap(void),
+) bool {
+    const start = canonicalScanSource(self, target_module_path) orelse return false;
+    return collectReachableModules(self, start, owner_src, reachable);
+}
+
+fn appendUnclaimedNodes(
+    self: *Lowering,
+    out: *std.ArrayListUnmanaged(*const Node),
+    nodes: []const *const Node,
+) void {
+    for (nodes) |decl| {
+        if (decl.data != .namespace_decl and self.scanned_decls.contains(decl)) continue;
+        out.append(self.alloc, decl) catch @panic("out of memory");
+    }
+}
+
+fn collectUnclaimedSources(
+    self: *Lowering,
+    remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
+) std.StringHashMap(void) {
+    var sources = std.StringHashMap(void).init(self.alloc);
+    for ([_][]const *const Node{ outer_unclaimed, remaining }) |list| {
+        for (list) |decl| {
+            if (decl.data != .namespace_decl and self.scanned_decls.contains(decl)) continue;
+            const src = canonicalScanSource(self, decl.source_file orelse self.main_file) orelse continue;
+            sources.put(src, {}) catch @panic("out of memory");
+        }
+    }
+    return sources;
+}
+
+fn collectDeferredSources(self: *Lowering) std.StringHashMap(void) {
+    var sources = std.StringHashMap(void).init(self.alloc);
+    for (self.deferred_namespace_decls.items) |decl| {
+        const src = canonicalScanSource(self, decl.source_file orelse self.main_file) orelse continue;
+        sources.put(src, {}) catch @panic("out of memory");
+    }
+    return sources;
+}
+
+fn collectNamespaceDeclNodes(
+    alloc: Allocator,
+    decls: []const *Node,
+    nodes: *std.AutoHashMap(*const Node, void),
+    visited: *ast.DeclLists,
+) void {
+    if (!visited.enter(decls)) return;
+    const scoped = ast.scopeDeclarations(alloc, decls) catch @panic("out of memory");
+    defer alloc.free(scoped);
+    for (scoped) |decl| {
+        nodes.put(decl, {}) catch @panic("out of memory");
+        if (decl.data == .namespace_decl) {
+            collectNamespaceDeclNodes(alloc, decl.data.namespace_decl.decls, nodes, visited);
+        }
+    }
+}
+
+fn sourceReadyToFlush(
+    self: *Lowering,
+    src: []const u8,
+    unclaimed_sources: *const std.StringHashMap(void),
+    deferred_sources: *const std.StringHashMap(void),
+) bool {
+    if (self.active_scan_sources.contains(src)) return false;
+    var deps = std.StringHashMap(void).init(self.alloc);
+    defer deps.deinit();
+    if (collectReachableModules(self, src, null, &deps)) return false;
+    var it = deps.keyIterator();
+    while (it.next()) |dep_ptr| {
+        const dep = dep_ptr.*;
+        if (unclaimed_sources.contains(dep) or deferred_sources.contains(dep)) return false;
+    }
+    return true;
+}
+
+/// True when `ns_decls` cannot finish ahead of `remaining` or `outer_unclaimed`
+/// because a reachable dependency still has unclaimed declarations outside
+/// `ns_decls`, already-deferred declarations, or unfinished declarations in
+/// `local_decls` that cannot flush yet.
+fn namespaceWaitsOnRemaining(
+    self: *Lowering,
+    ns_decls: []const *Node,
+    local_decls: []const *const Node,
+    remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
+    reachable: *const std.StringHashMap(void),
+) bool {
+    if (reachable.count() == 0) return false;
+    var deferred_sources = collectDeferredSources(self);
+    defer deferred_sources.deinit();
+    if (deferred_sources.count() > 0) {
+        var it = reachable.keyIterator();
+        while (it.next()) |mod_ptr| {
+            if (deferred_sources.contains(mod_ptr.*)) return true;
+        }
+    }
+
+    var ns_nodes: ?std.AutoHashMap(*const Node, void) = null;
+    defer if (ns_nodes) |*map| map.deinit();
+    for ([_][]const *const Node{ outer_unclaimed, remaining }) |list| {
+        for (list) |rem_decl| {
+            if (rem_decl.data != .namespace_decl and self.scanned_decls.contains(rem_decl)) continue;
+            const src = canonicalScanSource(self, rem_decl.source_file orelse self.main_file) orelse continue;
+            if (!reachable.contains(src)) continue;
+            if (ns_nodes == null) {
+                var map = std.AutoHashMap(*const Node, void).init(self.alloc);
+                var visited = ast.DeclLists.init(self.alloc);
+                defer visited.deinit();
+                collectNamespaceDeclNodes(self.alloc, ns_decls, &map, &visited);
+                ns_nodes = map;
+            }
+            if (!ns_nodes.?.contains(rem_decl)) return true;
+        }
+    }
+
+    if (local_decls.len == 0) return false;
+    var unclaimed_sources = collectUnclaimedSources(self, remaining, outer_unclaimed);
+    defer unclaimed_sources.deinit();
+    if (unclaimed_sources.count() == 0) return false;
+
+    var checked = std.StringHashMap(void).init(self.alloc);
+    defer checked.deinit();
+    for (local_decls) |decl| {
+        const src = canonicalScanSource(self, decl.source_file) orelse continue;
+        if (!reachable.contains(src) or self.active_scan_sources.contains(src)) continue;
+        const gop = checked.getOrPut(src) catch @panic("out of memory");
+        if (gop.found_existing) continue;
+        if (!sourceReadyToFlush(self, src, &unclaimed_sources, &deferred_sources)) return true;
+    }
+    return false;
+}
+
+/// Finish already-claimed declarations from acyclic dependencies reachable by
+/// the upcoming namespace once neither they nor any transitive dependency still
+/// has unclaimed or deferred declarations.
+fn flushReadyDependencies(
+    self: *Lowering,
+    local_decls: *std.ArrayListUnmanaged(*const Node),
+    remaining: []const *const Node,
+    outer_unclaimed: []const *const Node,
+    reachable: *const std.StringHashMap(void),
+) void {
+    if (local_decls.items.len == 0 or reachable.count() == 0) return;
+    var unclaimed_sources = collectUnclaimedSources(self, remaining, outer_unclaimed);
+    defer unclaimed_sources.deinit();
+    var deferred_sources = collectDeferredSources(self);
+    defer deferred_sources.deinit();
+    var flushable = std.StringHashMap(bool).init(self.alloc);
+    defer flushable.deinit();
+    var ready: std.ArrayListUnmanaged(*const Node) = .empty;
+    defer ready.deinit(self.alloc);
+    var keep: usize = 0;
+    for (local_decls.items) |decl| {
+        const can_flush = blk: {
+            const src = canonicalScanSource(self, decl.source_file) orelse break :blk false;
+            if (!reachable.contains(src) or self.active_scan_sources.contains(src)) break :blk false;
+            const gop = flushable.getOrPut(src) catch @panic("out of memory");
+            if (!gop.found_existing) {
+                gop.value_ptr.* = sourceReadyToFlush(self, src, &unclaimed_sources, &deferred_sources);
+            }
+            break :blk gop.value_ptr.*;
+        };
+        if (can_flush) {
+            ready.append(self.alloc, decl) catch @panic("out of memory");
+        } else {
+            local_decls.items[keep] = decl;
+            keep += 1;
+        }
+    }
+    local_decls.items.len = keep;
+    if (ready.items.len > 0) finishScannedDecls(self, ready.items);
+}
+
+fn isTemplateParamName(type_params: []const program_index_mod.TemplateParam, name: []const u8) bool {
+    for (type_params) |tp| {
+        if (std.mem.eql(u8, tp.name, name)) return true;
+    }
+    return false;
+}
+
+fn isFnParamName(fd: *const ast.FnDecl, name: []const u8) bool {
+    for (fd.type_params) |tp| {
+        if (std.mem.eql(u8, tp.name, name)) return true;
+    }
+    for (fd.params) |p| {
+        if (std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
+}
+
+fn exprUsesTemplateParam(node: *const Node, type_params: []const program_index_mod.TemplateParam) bool {
+    if (type_params.len == 0) return false;
+    return switch (node.data) {
+        .identifier => |id| isTemplateParamName(type_params, id.name),
+        .type_expr => |te| isTemplateParamName(type_params, te.name),
+        .binary_op => |b| exprUsesTemplateParam(b.lhs, type_params) or exprUsesTemplateParam(b.rhs, type_params),
+        .unary_op => |u| exprUsesTemplateParam(u.operand, type_params),
+        .field_access => |fa| exprUsesTemplateParam(fa.object, type_params),
+        .index_expr => |ie| exprUsesTemplateParam(ie.object, type_params) or exprUsesTemplateParam(ie.index, type_params),
+        .call => |cl| blk: {
+            if (exprUsesTemplateParam(cl.callee, type_params)) break :blk true;
+            for (cl.args) |arg| if (exprUsesTemplateParam(arg, type_params)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn qualifiedTypeLeafReady(self: *Lowering, path: []const u8, src: []const u8, raw: bool) bool {
+    return switch (self.qualifiedMemberVerdictFrom(path, src)) {
+        .selected => |sel| blk: {
+            const env = self.program_index.declaration(sel.author.id).environment orelse break :blk false;
+            break :blk switch (self.selectNominalLeaf(sel.member, env, raw)) {
+                .resolved => true,
+                .pending, .forward, .undeclared, .not_visible, .private_elsewhere, .not_a_type, .ambiguous => false,
+            };
+        },
+        .missing, .ambiguous, .not_qualified => false,
+    };
+}
+
+fn qualifiedOrBareTypeLeafReady(self: *Lowering, name: []const u8, src: []const u8, raw: bool) bool {
+    if (std.mem.indexOfScalar(u8, name, '.') != null) {
+        return qualifiedTypeLeafReady(self, name, src, raw);
+    }
+    return bareTypeLeafReady(self, name, src, raw);
+}
+
+fn followAliasedStructDeclPure(
+    self: *Lowering,
+    author: resolver_mod.RawAuthor,
+    depth: u8,
+) ?*const ast.StructDecl {
+    if (depth > 32) return null;
+    if (structDeclOfRaw(author.raw)) |sd| return sd;
+    if (author.raw != .const_decl) return null;
+    const cd = author.raw.const_decl;
+    const next: resolver_mod.RawAuthor = switch (cd.value.data) {
+        .identifier => |id| blk: {
+            const env = self.program_index.declaration(author.id).environment orelse return null;
+            var res = self.resolver();
+            const set = res.collectVisibleAuthors(id.name, env, .user_bare_flat);
+            defer if (set.flat.len > 0) self.alloc.free(set.flat);
+            break :blk set.own orelse (if (set.flat.len == 1) set.flat[0] else return null);
+        },
+        .field_access => blk: {
+            const path = self.qualifiedTypeName(cd.value) orelse return null;
+            defer self.alloc.free(path);
+            break :blk switch (self.qualifiedMemberVerdictFrom(path, author.source)) {
+                .selected => |sel| sel.author,
+                .missing, .ambiguous, .not_qualified => return null,
+            };
+        },
+        else => return null,
+    };
+    return followAliasedStructDeclPure(self, next, depth + 1);
+}
+
+fn registeredStructTemplateForHead(
+    self: *Lowering,
+    name: []const u8,
+    qualified_path: ?[]const u8,
+    is_qualified: bool,
+) ?program_index_mod.StructTemplate {
+    if (is_qualified) {
+        const path = qualified_path orelse return null;
+        const sel = switch (self.qualifiedMemberVerdict(path)) {
+            .selected => |s| s,
+            .missing, .ambiguous, .not_qualified => return null,
+        };
+        const sd = structDeclOfRaw(sel.author.raw) orelse return null;
+        if (!std.mem.eql(u8, sd.name, name) or sd.type_params.len == 0) return null;
+        return self.program_index.forRef(.struct_template, .{ .struct_decl = sd });
+    }
+    if (self.current_source_file) |from| {
+        if (self.program_index.decl_table != null and self.program_index.flat_import_graph != null) {
+            if (self.environmentForSource(from)) |env| {
+                var res_walk = self.resolver();
+                const set = res_walk.collectVisibleAuthors(name, env, .user_bare_flat);
+                defer if (set.flat.len > 0) self.alloc.free(set.flat);
+                const author = set.own orelse (if (set.flat.len == 1) set.flat[0] else null);
+                if (author) |a| {
+                    if (a.raw == .const_decl and
+                        (a.raw.const_decl.value.data == .identifier or a.raw.const_decl.value.data == .field_access))
+                    {
+                        const sd = followAliasedStructDeclPure(self, a, 0) orelse return null;
+                        if (sd.type_params.len == 0) return null;
+                        return self.program_index.forRef(.struct_template, .{ .struct_decl = sd });
+                    }
+                }
+            }
+        }
+    }
+    const tmpl = self.program_index.lookup(.struct_template, name) orelse return null;
+    switch (self.selectHeadType(name, false)) {
+        .proceed, .resolved => {},
+        .ambiguous, .not_visible, .not_a_type => return null,
+    }
+    if (self.bareVisibleStructDecl(name)) |v| {
+        return self.program_index.forRef(.struct_template, .{ .struct_decl = v.sd });
+    }
+    return tmpl;
+}
+
+fn valueParamArgReady(self: *Lowering, arg_node: *const Node, type_name: ?[]const u8) bool {
+    const tn_canon: ?[]const u8 = if (type_name) |tn| self.canonicalIntConstraintName(tn) else null;
+    if (tn_canon) |tn| {
+        if (std.mem.eql(u8, tn, "u32")) {
+            return program_index_mod.foldDimU32(arg_node, self, 0) == .ok;
+        }
+    }
+    const v = switch (program_index_mod.foldCount(arg_node, self)) {
+        .int => |iv| iv,
+        .non_integral, .not_const => return false,
+    };
+    if (tn_canon) |tn| {
+        if (program_index_mod.intTypeRange(tn)) |r| {
+            if (v < r.min or v > r.max) return false;
+        }
+    }
+    return std.math.cast(i64, v) != null;
+}
+
+fn typeConstructorArgsReady(
+    self: *Lowering,
+    head: []const u8,
+    args: []const *const Node,
+    source: ?[]const u8,
+    type_params: []const program_index_mod.TemplateParam,
+) bool {
+    if (args.len != contracts.constructor_arity) return false;
+    if (std.mem.eql(u8, head, contracts.vector_head)) {
+        const lane_ready = exprUsesTemplateParam(args[0], type_params) or
+            program_index_mod.foldDimU32(args[0], self, 1) == .ok;
+        return lane_ready and callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.array_head)) {
+        const len_ready = exprUsesTemplateParam(args[0], type_params) or
+            program_index_mod.foldDimU32(args[0], self, 0) == .ok;
+        return len_ready and callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.slice_head)) {
+        return callAliasTypeArgReady(self, args[0], source, type_params) and
+            callAliasTypeArgReady(self, args[1], source, type_params);
+    }
+    if (std.mem.eql(u8, head, contracts.int_head)) {
+        const width_ready = exprUsesTemplateParam(args[0], type_params) or
+            switch (program_index_mod.foldDimU32(args[0], self, 1)) {
+                .ok => |n| n <= types.max_int_width,
+                else => false,
+            };
+        const sign_ready = args[1].data == .enum_literal and
+            (std.mem.eql(u8, args[1].data.enum_literal.name, "signed") or
+                std.mem.eql(u8, args[1].data.enum_literal.name, "unsigned"));
+        return width_ready and sign_ready;
+    }
+    return false;
+}
+
+fn genericStructArgListReady(
+    self: *Lowering,
+    tmpl: *const program_index_mod.StructTemplate,
+    args: []const *const Node,
+    source: ?[]const u8,
+    outer_type_params: []const program_index_mod.TemplateParam,
+) bool {
+    for (tmpl.type_params, 0..) |tp, i| {
+        if (i >= args.len) break;
+        if (tp.is_variadic) {
+            for (args[i..]) |a| {
+                if (!callAliasTypeArgReady(self, a, source, outer_type_params)) return false;
+            }
+            break;
+        }
+        if (tp.is_type_param) {
+            if (!callAliasTypeArgReady(self, args[i], source, outer_type_params)) return false;
+        } else if (!exprUsesTemplateParam(args[i], outer_type_params) and
+            !valueParamArgReady(self, args[i], tp.value_type))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn genericStructReady(
+    self: *Lowering,
+    tmpl: *const program_index_mod.StructTemplate,
+    args: []const *const Node,
+    source: ?[]const u8,
+) bool {
+    if (!genericStructArgListReady(self, tmpl, args, source, &.{})) return false;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    self.setCurrentSourceFile(tmpl.source_file);
+    for (tmpl.field_type_nodes) |maybe_ft| {
+        const ft = maybe_ft orelse continue;
+        if (!callAliasTypeArgReady(self, ft, tmpl.source_file, tmpl.type_params)) return false;
+    }
+    return true;
+}
+
+fn callAliasTypeArgReady(
+    self: *Lowering,
+    node: *const Node,
+    source: ?[]const u8,
+    type_params: []const program_index_mod.TemplateParam,
+) bool {
+    const src = source orelse self.main_file orelse return true;
+    switch (node.data) {
+        .spread_expr => return false,
+        .unary_op => |uop| {
+            if (uop.op != .address_of) return true;
+            return callAliasTypeArgReady(self, uop.operand, source, type_params);
+        },
+        .type_expr => |te| {
+            if (te.is_generic or te.is_this or isTemplateParamName(type_params, te.name)) return true;
+            return qualifiedOrBareTypeLeafReady(self, te.name, src, te.is_raw);
+        },
+        .identifier => |id| {
+            if (isTemplateParamName(type_params, id.name)) return true;
+            return qualifiedOrBareTypeLeafReady(self, id.name, src, id.is_raw);
+        },
+        .field_access => |fa| {
+            const path = self.qualifiedTypeName(node) orelse return false;
+            defer self.alloc.free(path);
+            return qualifiedTypeLeafReady(self, path, src, fa.field_is_raw);
+        },
+        .pointer_type_expr => |p| return callAliasTypeArgReady(self, p.pointee_type, source, type_params),
+        .many_pointer_type_expr => |m| return callAliasTypeArgReady(self, m.element_type, source, type_params),
+        .slice_type_expr => |s| return callAliasTypeArgReady(self, s.element_type, source, type_params),
+        .optional_type_expr => |o| return callAliasTypeArgReady(self, o.inner_type, source, type_params),
+        .array_type_expr => |a| {
+            const len_ready = exprUsesTemplateParam(a.length, type_params) or
+                program_index_mod.foldDimU32(a.length, self, 0) == .ok;
+            return len_ready and callAliasTypeArgReady(self, a.element_type, source, type_params);
+        },
+        .tuple_type_expr => |tt| {
+            for (tt.field_types) |ft| if (!callAliasTypeArgReady(self, ft, source, type_params)) return false;
+            return true;
+        },
+        .return_type_expr => |rt| {
+            for (rt.field_types) |ft| if (!callAliasTypeArgReady(self, ft, source, type_params)) return false;
+            return true;
+        },
+        .closure_type_expr => |ct| {
+            if (ct.pack_name != null) return false;
+            for (ct.param_types) |pt| if (!callAliasTypeArgReady(self, pt, source, type_params)) return false;
+            if (ct.return_type) |r| return callAliasTypeArgReady(self, r, source, type_params);
+            return true;
+        },
+        .function_type_expr => |ft| {
+            for (ft.param_types) |pt| if (!callAliasTypeArgReady(self, pt, source, type_params)) return false;
+            if (ft.return_type) |r| return callAliasTypeArgReady(self, r, source, type_params);
+            return true;
+        },
+        .parameterized_type_expr => |*pt| {
+            const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+            const base = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+            if (!pt_qualified and !pt.is_raw and contracts.isTypeConstructor(base)) {
+                return typeConstructorArgsReady(self, base, pt.args, source, type_params);
+            }
+            const tmpl = registeredStructTemplateForHead(self, base, if (pt_qualified) pt.name else null, pt_qualified) orelse return false;
+            return genericStructArgListReady(self, &tmpl, pt.args, source, type_params);
+        },
+        .call => |*cl| {
+            const head_qualified = cl.callee.data == .field_access;
+            const name: []const u8 = switch (cl.callee.data) {
+                .identifier => |id| id.name,
+                .field_access => |fa| fa.field,
+                else => return false,
+            };
+            if (!head_qualified and contracts.isTypeConstructor(name)) {
+                return typeConstructorArgsReady(self, name, cl.args, source, type_params);
+            }
+            const qpath: ?[]const u8 = if (head_qualified) self.qualifiedTypeName(cl.callee) else null;
+            defer if (qpath) |p| self.alloc.free(p);
+            const tmpl = registeredStructTemplateForHead(self, name, qpath, head_qualified) orelse return false;
+            return genericStructArgListReady(self, &tmpl, cl.args, source, type_params);
+        },
+        else => return typeNodeLeavesReady(self, node, source),
+    }
+}
+
+fn registeredFunctionDecl(self: *Lowering, fd: *const ast.FnDecl) bool {
+    if (self.declFuncId(fd) != null) return true;
+    if (self.program_index.forRef(.function, .{ .fn_decl = fd }) != null) return true;
+    if (self.declIdOf(.{ .fn_decl = fd })) |id| {
+        if (self.program_index.declaration(id).node) |node| {
+            if (self.scanned_decls.contains(node)) return true;
+        }
+    }
+    return false;
+}
+
+fn headFnVisiblePure(self: *Lowering, name: []const u8) bool {
+    const from = self.current_source_file orelse return true;
+    if (self.scope) |s| if (s.lookupFn(name) != null) return true;
+    if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return true;
+    if (self.flatFnAuthorAmbiguous(name, from)) return false;
+    return self.flatFnAuthorVisible(name, from);
+}
+
+fn comptimeValueArgReady(self: *Lowering, arg: *const Node) bool {
+    return switch (arg.data) {
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .enum_literal, .null_literal => true,
+        else => program_index_mod.foldCount(arg, self) == .int,
+    };
+}
+
+fn qualifiedTypeLeafPending(self: *Lowering, path: []const u8, src: []const u8, raw: bool) bool {
+    const sel = switch (self.qualifiedMemberVerdictFrom(path, src)) {
+        .selected => |s| s,
+        .missing, .ambiguous, .not_qualified => return false,
+    };
+    if (structDeclOfRaw(sel.author.raw)) |sd| {
+        if (sd.type_params.len > 0) {
+            return self.program_index.forRef(.struct_template, .{ .struct_decl = sd }) == null;
+        }
+    }
+    const env = self.program_index.declaration(sel.author.id).environment orelse return false;
+    return switch (self.selectNominalLeaf(sel.member, env, raw)) {
+        .forward, .pending => true,
+        else => false,
+    };
+}
+
+fn bodyHasUnregisteredTypeLeaf(self: *Lowering, node: *const Node, env: imports.EnvironmentId, fd: *const ast.FnDecl) bool {
+    const src = self.program_index.declarations().environment(env).source;
+    switch (node.data) {
+        .type_expr => |te| {
+            if (!te.is_generic and !te.is_this and !isFnParamName(fd, te.name)) {
+                if (std.mem.indexOfScalar(u8, te.name, '.') != null) {
+                    if (qualifiedTypeLeafPending(self, te.name, src, te.is_raw)) return true;
+                } else if (registeredStructTemplateForHead(self, te.name, null, false) == null) {
+                    switch (self.selectNominalLeaf(te.name, env, te.is_raw)) {
+                        .forward, .pending => return true,
+                        else => {},
+                    }
+                }
+            }
+            for (te.protocol_constraints) |c| if (bodyHasUnregisteredTypeLeaf(self, c, env, fd)) return true;
+            return false;
+        },
+        .identifier => |id| {
+            if (isFnParamName(fd, id.name) or registeredStructTemplateForHead(self, id.name, null, false) != null) return false;
+            return switch (self.selectNominalLeaf(id.name, env, id.is_raw)) {
+                .forward, .pending => true,
+                else => false,
+            };
+        },
+        .field_access => |fa| {
+            if (self.qualifiedTypeName(node)) |path| {
+                defer self.alloc.free(path);
+                if (qualifiedTypeLeafPending(self, path, src, fa.field_is_raw)) return true;
+            }
+            return bodyHasUnregisteredTypeLeaf(self, fa.object, env, fd);
+        },
+        .namespace_decl => return false,
+        inline else => |payload| return bodyValueHasUnregisteredTypeLeaf(self, @TypeOf(payload), payload, env, fd),
+    }
+}
+
+fn bodyValueHasUnregisteredTypeLeaf(self: *Lowering, comptime T: type, v: T, env: imports.EnvironmentId, fd: *const ast.FnDecl) bool {
+    if (comptime !ast.holdsNode(T)) return false;
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => bodyHasUnregisteredTypeLeaf(self, v, env, fd),
+            .slice => blk: {
+                for (v) |elem| if (bodyValueHasUnregisteredTypeLeaf(self, p.child, elem, env, fd)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        },
+        .optional => |o| if (v) |inner| bodyValueHasUnregisteredTypeLeaf(self, o.child, inner, env, fd) else false,
+        .@"struct" => |s| blk: {
+            inline for (s.fields) |f| {
+                if (comptime ast.holdsNode(f.type)) {
+                    if (bodyValueHasUnregisteredTypeLeaf(self, f.type, @field(v, f.name), env, fd)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .@"union" => switch (v) {
+            inline else => |payload| bodyValueHasUnregisteredTypeLeaf(self, @TypeOf(payload), payload, env, fd),
+        },
+        else => false,
+    };
+}
+
+fn typeFnReady(
+    self: *Lowering,
+    fd: *const ast.FnDecl,
+    args: []const *const Node,
+    source: ?[]const u8,
+) bool {
+    if (fd.type_params.len > 0) {
+        for (fd.type_params, 0..) |tp, i| {
+            if (i >= args.len) break;
+            const is_type_param = if (tp.constraint.data == .type_expr)
+                tp.constraint.data.type_expr.namesKind()
+            else
+                true;
+            if (is_type_param) {
+                if (!callAliasTypeArgReady(self, args[i], source, &.{})) return false;
+            } else {
+                const vp_type: ?[]const u8 = if (tp.constraint.data == .type_expr) tp.constraint.data.type_expr.name else null;
+                if (!valueParamArgReady(self, args[i], vp_type)) return false;
+            }
+        }
+    } else {
+        for (args, 0..) |arg, i| {
+            if (i < fd.params.len and
+                fd.params[i].type_expr.data == .type_expr and
+                fd.params[i].type_expr.data.type_expr.namesKind())
+            {
+                if (!callAliasTypeArgReady(self, arg, source, &.{})) return false;
+            } else if (!comptimeValueArgReady(self, arg)) {
+                return false;
+            }
+        }
+    }
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    self.setFunctionContext(fd);
+    const fn_env = self.current_environment orelse return true;
+    return !bodyHasUnregisteredTypeLeaf(self, fd.body, fn_env, fd);
+}
+
+/// True when a call- or parameterized-type const alias can bind during a
+/// cyclic namespace's primary loop without hitting unregistered outer types
+/// or diagnosing deferred declarations.
+fn callOrParamTypeAliasReady(self: *Lowering, decl: *const Node) bool {
+    if (decl.data != .const_decl) return false;
+    const cd = decl.data.const_decl;
+    const source = decl.source_file orelse self.current_source_file orelse self.main_file;
+    switch (cd.value.data) {
+        .call => |*call_data| {
+            const head_qualified = call_data.callee.data == .field_access;
+            const name: []const u8 = switch (call_data.callee.data) {
+                .identifier => |id| id.name,
+                .field_access => |fa| fa.field,
+                else => return false,
+            };
+            if (!head_qualified and contracts.isTypeConstructor(name)) {
+                return typeConstructorArgsReady(self, name, call_data.args, source, &.{});
+            }
+            const qualified_path: ?[]const u8 = if (head_qualified)
+                self.qualifiedTypeName(call_data.callee)
+            else
+                null;
+            defer if (qualified_path) |path| self.alloc.free(path);
+            if (registeredStructTemplateForHead(self, name, qualified_path, head_qualified)) |tmpl| {
+                return genericStructReady(self, &tmpl, call_data.args, source);
+            }
+            if (qualified_path) |path| {
+                const sel = switch (self.qualifiedMemberVerdict(path)) {
+                    .selected => |s| s,
+                    .missing, .ambiguous, .not_qualified => return false,
+                };
+                const fd = self.selectedFunction(sel) orelse return false;
+                if (!fnReturnsTypeValue(fd)) return false;
+                const scanned = registeredFunctionDecl(self, fd) or
+                    (if (self.program_index.declaration(sel.author.id).node) |n| self.scanned_decls.contains(n) else false);
+                if (!scanned) return false;
+                return typeFnReady(self, fd, call_data.args, source);
+            }
+            const fd = self.program_index.lookup(.function, name) orelse return false;
+            if (!fnReturnsTypeValue(fd)) return false;
+            if (fd.type_params.len > 0 and !headFnVisiblePure(self, name)) return false;
+            return typeFnReady(self, fd, call_data.args, source);
+        },
+        .parameterized_type_expr => |*pt| {
+            const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+            const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+            if (!pt_qualified and !pt.is_raw and contracts.isTypeConstructor(base_name)) {
+                return typeConstructorArgsReady(self, base_name, pt.args, source, &.{});
+            }
+            if (registeredStructTemplateForHead(self, base_name, if (pt_qualified) pt.name else null, pt_qualified)) |tmpl| {
+                return genericStructReady(self, &tmpl, pt.args, source);
+            }
+            if (!pt_qualified and !pt.is_raw and (std.mem.eql(u8, base_name, "@pointeeType") or std.mem.eql(u8, base_name, "@envType"))) {
+                return pt.args.len == 1 and callAliasTypeArgReady(self, pt.args[0], source, &.{});
+            }
+            if (pt_qualified) {
+                const sel = switch (self.qualifiedMemberVerdict(pt.name)) {
+                    .selected => |s| s,
+                    .missing, .ambiguous, .not_qualified => return false,
+                };
+                const fd = self.selectedFunction(sel) orelse return false;
+                if (fd.type_params.len == 0 or !fnReturnsTypeValue(fd)) return false;
+                const scanned = registeredFunctionDecl(self, fd) or
+                    (if (self.program_index.declaration(sel.author.id).node) |n| self.scanned_decls.contains(n) else false);
+                if (!scanned) return false;
+                return typeFnReady(self, fd, pt.args, source);
+            }
+            const fd = self.visibleTypeFnHead(base_name) orelse return false;
+            if (fd.type_params.len == 0 or !fnReturnsTypeValue(fd)) return false;
+            if (!registeredFunctionDecl(self, fd) or !headFnVisiblePure(self, base_name)) return false;
+            return typeFnReady(self, fd, pt.args, source);
+        },
+        else => return false,
+    }
+}
+
+fn registerCallOrParamTypeAlias(self: *Lowering, decl: *const Node) void {
+    if (decl.data != .const_decl) return;
+    const cd = decl.data.const_decl;
+    // Generic struct instantiation (`Vec3 :: Vec(3, f32)`) parses as `.call`.
+    if (cd.value.data == .call) {
+        const call_data = &cd.value.data.call;
+        const head_qualified = call_data.callee.data == .field_access;
+        const callee_name: ?[]const u8 = switch (call_data.callee.data) {
+            .identifier => |id| id.name,
+            .field_access => |fa| fa.field,
+            else => null,
+        };
+        const qualified_path: ?[]const u8 = if (head_qualified)
+            self.qualifiedTypeName(call_data.callee)
+        else
+            null;
+        defer if (qualified_path) |path| self.alloc.free(path);
+        const selected_fd: ?*const ast.FnDecl = if (qualified_path) |path|
+            self.qualifiedFnMember(path)
+        else if (callee_name) |name|
+            self.program_index.lookup(.function, name)
+        else
+            null;
+        // `E :: f(...)` where `f` is a non-generic fn returning `Type`
+        // (a comptime type constructor): comptime-evaluate the call and bind
+        // `E` as an alias to the result. Poison on failure so `E.x` gets a
+        // follow-on instead of a silent default.
+        if (selected_fd) |fd| {
+            if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
+                // Keep the already-minted type when reached again through
+                // another import edge; evaluating twice defines it twice.
+                const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+                if (self.program_index.forRef(.type_alias, ref)) |minted| {
+                    if (minted != .unresolved) return;
+                }
+                const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
+                self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
+                return;
+            }
+        }
+        // A namespaced callee is an explicit qualified reach, exempt from the
+        // bare-head visibility gate.
+        if (callee_name) |name| {
+            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+            switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
+                .template => |t| {
+                    const errors_before = errorCount(self);
+                    self.registerGenericStructAlias(&decl.data.const_decl, &t, call_data.args);
+                    if (self.program_index.forRef(.type_alias, ref) == null and
+                        !self.expansion.awaiting() and errorCount(self) > errors_before)
+                    {
+                        self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                    }
+                },
+                .poisoned => self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved),
+                .not_generic => {
+                    if (contracts.isTypeConstructor(name)) {
+                        const result_ty = self.resolveTypeCallWithBindings(call_data);
+                        if (result_ty != .void) {
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
+                        }
+                    } else if (selected_fd) |fd| {
+                        if (fd.type_params.len > 0 and fnReturnsTypeValue(fd)) {
+                            if (!head_qualified and self.headFnLeak(name, call_data.callee.span)) {
+                                self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                            } else if (self.instantiateTypeFunction(cd.name, name, fd, call_data.args)) |result_ty| {
+                                self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    } else if (cd.value.data == .parameterized_type_expr) {
+        const pt = &cd.value.data.parameterized_type_expr;
+        const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+        const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+        const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+        switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
+            .template => |t| {
+                const errors_before = errorCount(self);
+                self.registerGenericStructAlias(&decl.data.const_decl, &t, pt.args);
+                if (self.program_index.forRef(.type_alias, ref) == null and
+                    !self.expansion.awaiting() and errorCount(self) > errors_before)
+                {
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                }
+            },
+            .poisoned => self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved),
+            .not_generic => {
+                // Builtin parameterized type (`@Vector(N, T)` etc.) resolves
+                // via type_bridge so expression position can `const_type`.
+                const errors_before = errorCount(self);
+                const result_ty = self.resolveParameterizedWithBindings(pt, cd.value.span);
+                if (result_ty != .void and result_ty != .unresolved) {
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, result_ty);
+                } else if (result_ty == .unresolved and !self.expansion.awaiting() and errorCount(self) > errors_before) {
+                    self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, .unresolved);
+                }
+            },
+        }
+    }
+}
+
+fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     self.resolveForwardIdentifierAliases(decls);
     resolveCompositeAliases(self, decls);
     // Retry only impls that could not be registered in declaration order
@@ -1574,7 +2539,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         if (cd.type_annotation != null) continue;
         self.setDeclarationContext(decl);
         switch (cd.value.data) {
-            .struct_literal, .postfix_cast => {},
+            .struct_literal, .cast_expr => {},
             // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
             .field_access => |fa| {
                 if (self.inferExprType(fa.object) != .type_value) continue;
@@ -1606,9 +2571,13 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             // in the loop would address the same identity.
             .const_decl => |cd| if (cd.value.data == .array_literal) {
                 if (!self.registerComptimeTypeList(&decl.data.const_decl)) self.registerConstArrayGlobal(&decl.data.const_decl);
-            } else {
+            } else if (cd.value.data == .struct_literal) {
                 self.registerComptimeTypeListAlias(&decl.data.const_decl);
                 self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+            } else if (constHasStorage(&decl.data.const_decl)) {
+                registerConstScalarGlobal(self, &decl.data.const_decl);
+            } else {
+                self.registerComptimeTypeListAlias(&decl.data.const_decl);
             },
             else => {},
         }
@@ -1630,17 +2599,6 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, .{ .value = cd.value, .ty = field.ty });
             fields_registered = true;
         }
-    }
-    // Every mutable-global symbol now exists, so relocatable initializers can
-    // refer forward as well as backward (`p : *T = @later`). Fill payloads in
-    // a separate pass without changing declaration/global ordering. A
-    // namespace's globals wait for the outermost scan's pass, which comes after
-    // every list it entered registered its globals.
-    if (self.namespace_scan_depth > 0) {
-        for (decls) |decl| if (decl.data == .var_decl) self.namespace_globals.append(self.alloc, decl) catch @panic("out of memory");
-    } else {
-        initializeTopLevelGlobals(self, self.namespace_globals.toOwnedSlice(self.alloc) catch @panic("out of memory"));
-        initializeTopLevelGlobals(self, decls);
     }
     // Pass 2b: untyped consts whose RHS is a CONST-AGGREGATE leaf
     // (`L :: K.len`, `E :: K[1]`, `R :: LIT.r`) register with the count
@@ -1738,7 +2696,24 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
 }
 
 fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
-    if (!self.context_settled) self.refreshed_constants.append(self.alloc, decls) catch @panic("out of memory");
+    if (!self.context_settled) {
+        var needs_refresh = false;
+        for (decls) |decl| {
+            if (decl.data == .const_decl and decl.data.const_decl.type_annotation == null) {
+                switch (decl.data.const_decl.value.data) {
+                    .binary_op, .unary_op, .identifier, .field_access => {
+                        needs_refresh = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (needs_refresh) {
+            const copy = self.alloc.dupe(*const Node, decls) catch @panic("out of memory");
+            self.refreshed_constants.append(self.alloc, copy) catch @panic("out of memory");
+        }
+    }
     var changed = true;
     while (changed) {
         changed = false;
@@ -1878,7 +2853,7 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
 pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void {
     const ta = cd.type_annotation orelse return;
     switch (cd.value.data) {
-        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .postfix_cast, .identifier, .field_access, .index_expr => {},
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => {},
         .call => if (Lowering.layoutQuery(cd.value) == null) return,
         else => return,
     }
@@ -1981,6 +2956,205 @@ pub fn constExprInitFits(self: *Lowering, init_ty: TypeId, dst_ty: TypeId) bool 
     return self.module.types.sameType(init_ty, dst_ty);
 }
 
+/// What a `@section` holds. One section holds one kind: the linker gives a
+/// section one set of flags.
+pub const SectionKind = enum {
+    code,
+    constant,
+    variable,
+
+    fn noun(kind: SectionKind) []const u8 {
+        return switch (kind) {
+            .code => "code",
+            .constant => "constant data",
+            .variable => "mutable data",
+        };
+    }
+};
+
+pub const SectionClaim = struct {
+    kind: SectionKind,
+    owner: []const u8,
+};
+
+/// What a symbol names: a function's code or a global's data.
+pub const SymbolKind = enum {
+    code,
+    data,
+
+    fn noun(kind: SymbolKind) []const u8 {
+        return switch (kind) {
+            .code => "function",
+            .data => "global",
+        };
+    }
+};
+
+/// The declaration that exports a symbol.
+pub const ExportClaim = struct {
+    decl: *const anyopaque,
+    owner: []const u8,
+    kind: SymbolKind,
+};
+
+/// The first `@extern` that imports a symbol.
+pub const ImportClaim = struct {
+    owner: []const u8,
+    kind: SymbolKind,
+};
+
+/// Whether an import of `imported` can name the symbol that an export of
+/// `exported` defines: only a function and an `@extern` function, which
+/// `dedupeExternSymbol` binds to it or refuses for its signature.
+fn importNamesExport(imported: SymbolKind, exported: SymbolKind) bool {
+    return imported == .code and exported == .code;
+}
+
+/// Claim the exported `symbol` for `decl`: a diagnostic at `span` when
+/// another declaration exports it, when LLVM reserves it, or when an
+/// `@extern` imports it.
+fn claimExport(self: *Lowering, symbol: []const u8, decl: *const anyopaque, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
+    const entry = self.export_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (entry.found_existing) {
+        if (entry.value_ptr.decl != decl) {
+            if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', which '{s}' exports", .{ owner, symbol, entry.value_ptr.owner });
+        }
+        return;
+    }
+    entry.value_ptr.* = .{ .decl = decl, .owner = owner, .kind = kind };
+    if (std.mem.startsWith(u8, symbol, "llvm.")) {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' exports the symbol '{s}', and LLVM reserves the symbols that start with 'llvm.'", .{ owner, symbol });
+        return;
+    }
+    const imported = self.import_claims.get(symbol) orelse return;
+    if (importNamesExport(imported.kind, kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the {s} '{s}' exports the symbol '{s}', which the '@extern' {s} '{s}' imports", .{
+        kind.noun(), owner, symbol, imported.kind.noun(), imported.owner,
+    });
+}
+
+/// Claim the `symbol` that the `@extern` `owner` imports: a diagnostic at
+/// `span` when the program exports it.
+fn claimImport(self: *Lowering, symbol: []const u8, owner: []const u8, kind: SymbolKind, span: ast.Span) void {
+    const entry = self.import_claims.getOrPut(self.alloc, symbol) catch @panic("out of memory");
+    if (!entry.found_existing) entry.value_ptr.* = .{ .owner = owner, .kind = kind };
+    const exported = self.export_claims.get(symbol) orelse return;
+    if (importNamesExport(kind, exported.kind)) return;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "the '@extern' {s} '{s}' imports the symbol '{s}', which the {s} '{s}' exports", .{
+        kind.noun(), owner, symbol, exported.kind.noun(), exported.owner,
+    });
+}
+
+/// The section `storage` names, claimed for `kind`: a diagnostic when an
+/// earlier declaration put another kind into it.
+pub fn claimSection(self: *Lowering, storage: ast.StorageAttrs, kind: SectionKind, owner: []const u8) ?StringId {
+    const section = storage.section orelse return null;
+    const entry = self.section_claims.getOrPut(self.alloc, section) catch @panic("out of memory");
+    if (!entry.found_existing) {
+        entry.value_ptr.* = .{ .kind = kind, .owner = owner };
+    } else if (entry.value_ptr.kind != kind) {
+        if (self.diagnostics) |d| d.addFmt(.err, storage.section_span, "section '{s}' holds the {s} '{s}', so it cannot hold the {s} '{s}'", .{
+            section, entry.value_ptr.kind.noun(), entry.value_ptr.owner, kind.noun(), owner,
+        });
+    }
+    return self.module.types.internString(section);
+}
+
+/// The alignment `@align(N)` gives storage of type `ty`, or a function's code
+/// when `ty` is null: `N` when it is a compile-time power of two of at least
+/// the type's alignment, else a diagnostic and null.
+pub fn storageAlignment(self: *Lowering, storage: ast.StorageAttrs, ty: ?TypeId) ?u32 {
+    const node = storage.alignment orelse return null;
+    const n = self.evalComptimeInt(node) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align' takes a compile-time integer", .{});
+        return null;
+    };
+    if (n <= 0 or !std.math.isPowerOfTwo(n) or n > std.math.maxInt(u32)) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is not a power of two from 1 to 2147483648", .{n});
+        return null;
+    }
+    const storage_ty = ty orelse return @intCast(n);
+    const natural = self.module.types.typeAlignBytes(storage_ty);
+    if (n < natural) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "'@align({d})' is below the alignment {d} of type '{s}'", .{ n, natural, self.formatTypeName(storage_ty) });
+        return null;
+    }
+    return @intCast(n);
+}
+
+/// The `@align`, `@section` and `@export` of the module-scope binding `decl`
+/// onto its global `gid`. An exported global takes its symbol as its name.
+fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, storage: ast.StorageAttrs, kind: SectionKind, name: []const u8, name_span: ast.Span, export_symbol: ?[]const u8) void {
+    const global = &self.module.globals.items[gid.index()];
+    global.alignment = storageAlignment(self, storage, global.ty);
+    global.section = claimSection(self, storage, kind, name);
+    if (export_symbol) |symbol| {
+        claimExport(self, symbol, decl, name, .data, name_span);
+        global.is_export = true;
+        global.name = self.module.types.internString(symbol);
+    }
+    if (storage.section != null) global.site = .{ .file = self.current_source_file, .start = storage.section_span.start, .end = storage.section_span.end };
+}
+
+/// The `@align` and `@section` of function `fd` onto its function `fid`.
+pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, .code, fd.name_span);
+    const alignment = storageAlignment(self, fd.storage, null);
+    const section = claimSection(self, fd.storage, .code, fd.name);
+    const func = self.module.getFunctionMut(fid);
+    func.alignment = alignment;
+    func.section = section;
+    if (fd.storage.section != null) func.site = .{ .file = self.current_source_file, .start = fd.storage.section_span.start, .end = fd.storage.section_span.end };
+}
+
+/// The `@align`, `@section` and `@export` of the module-scope constant `cd`
+/// onto its immutable global `gid`.
+pub fn placeConstGlobal(self: *Lowering, gid: inst_mod.GlobalId, cd: *const ast.ConstDecl) void {
+    placeGlobal(self, gid, cd, cd.storage, .constant, cd.name, cd.name_span, exportSymbol(cd.is_export, cd.export_name, cd.name));
+}
+
+/// The symbol of an `@export` binding: its `@export("sym")` name or its own.
+fn exportSymbol(is_export: bool, export_name: ?[]const u8, name: []const u8) ?[]const u8 {
+    if (!is_export) return null;
+    return export_name orelse name;
+}
+
+/// Whether a constant declares storage: `@export`, `@section` or `@align`.
+pub fn constHasStorage(cd: *const ast.ConstDecl) bool {
+    return cd.is_export or cd.storage.section != null or cd.storage.alignment != null;
+}
+
+fn refuseStorageValue(self: *Lowering, cd: *const ast.ConstDecl) void {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, cd.value.span, "constant '{s}' declares storage, so its value must be a compile-time constant", .{cd.name});
+}
+
+/// Register a typed scalar `::` constant that declares storage
+/// (`MAGIC : u32 @export("magic") : 0x5358;`) as an immutable global. Reads
+/// load it; folds read the module constant.
+fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
+    const src = self.current_source_file orelse self.main_file orelse return;
+    const ci = self.sourceModuleConst(src, cd.name) orelse {
+        // `lowerComptimeGlobal` places a `@run` constant.
+        if (cd.value.data != .comptime_expr) refuseStorageValue(self, cd);
+        return;
+    };
+    if (ci.ty == .unresolved) return;
+    const errors_before = errorCount(self);
+    const init_val = self.constExprValue(cd.value, ci.ty) orelse {
+        if (errorCount(self) == errors_before) refuseStorageValue(self, cd);
+        return;
+    };
+    const gid = self.module.addGlobal(.{
+        .name = self.module.types.internString(cd.name),
+        .ty = ci.ty,
+        .init_val = init_val,
+        .is_const = true,
+    });
+    placeConstGlobal(self, gid, cd);
+    self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
+}
+
 /// Register an array-typed `::` constant (`K : [4]i64 : .[...]`, or the
 /// untyped `A :: .[1, 2, 3]`) as an IMMUTABLE module global: one storage,
 /// reads GEP it, the emitter marks it LLVMSetGlobalConstant, dead-global
@@ -2016,6 +3190,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
+    placeConstGlobal(self, gid, cd);
     if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
@@ -2074,10 +3249,16 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
     if (cd.value.data != .struct_literal) return;
     const src = self.current_source_file orelse self.main_file orelse return;
     const ci = self.sourceModuleConst(src, cd.name) orelse return;
-    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") return;
+    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const errors_before = errorCount(self);
     const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, ci.declared_type != null);
-    if (init_val == null and errorCount(self) == errors_before) return;
+    if (init_val == null and errorCount(self) == errors_before) {
+        if (constHasStorage(cd)) refuseStorageValue(self, cd);
+        return;
+    }
     const name_id = self.module.types.internString(cd.name);
     const gid = self.module.addGlobal(.{
         .name = name_id,
@@ -2085,6 +3266,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         .init_val = init_val,
         .is_const = true,
     });
+    placeConstGlobal(self, gid, cd);
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = ci.ty });
 }
 
@@ -2116,11 +3298,11 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     _ = self.refuseCursorEscape(var_ty, ty_span, "declare a global of type");
     _ = self.refuseCursorSignature(var_ty, ty_span);
     // Extern globals reference a symbol defined in libSystem etc.
-    // (`_NSConcreteStackBlock : *void extern;` or `… : *void extern;`). The C
+    // (`_NSConcreteStackBlock : *void @extern();` or `… : *void @extern();`). The C
     // symbol name is the optional override (`extern_name`) or the sx name itself.
     const sym_name = vd.extern_name orelse vd.name;
     if (vd.is_extern and std.mem.startsWith(u8, sym_name, "llvm.")) {
-        if (self.diagnostics) |d| d.addFmt(.err, vd.name_span, "an 'extern' cannot bind the LLVM symbol '{s}'", .{sym_name});
+        if (self.diagnostics) |d| d.addFmt(.err, vd.name_span, "an '@extern' cannot bind the LLVM symbol '{s}'", .{sym_name});
         return;
     }
     const name_id = self.module.types.internString(sym_name);
@@ -2129,21 +3311,26 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
             self.module.globals.items[registered.id.index()].ty = var_ty;
             break :shared registered.id;
         }
-        if (vd.is_extern) for (self.module.globals.items, 0..) |global, i| {
-            if (!global.is_extern or global.name != name_id) continue;
-            if (!self.module.types.sameType(global.ty, var_ty)) {
-                if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
-                break;
+        if (vd.is_extern) {
+            claimImport(self, sym_name, vd.name, .data, vd.name_span);
+            for (self.module.globals.items, 0..) |global, i| {
+                if (!global.is_extern or global.name != name_id) continue;
+                if (!self.module.types.sameType(global.ty, var_ty)) {
+                    if (self.diagnostics) |d| d.addFmt(.err, ty_span, "extern symbol '{s}' is already bound with a different type", .{sym_name});
+                    break;
+                }
+                break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
             }
-            break :shared @import("../inst.zig").GlobalId.fromIndex(@intCast(i));
-        };
-        break :shared self.module.addGlobal(.{
+        }
+        const fresh = self.module.addGlobal(.{
             .name = name_id,
             .ty = var_ty,
             .init_val = null,
             .is_const = false,
             .is_extern = vd.is_extern,
         });
+        placeGlobal(self, fresh, vd, vd.storage, .variable, vd.name, vd.name_span, exportSymbol(vd.is_export, vd.export_name, vd.name));
+        break :shared fresh;
     };
     const info = program_index_mod.GlobalInfo{ .id = gid, .ty = var_ty };
     self.global_decl_infos.put(vd, info) catch @panic("out of memory while indexing global declaration identity");
@@ -2335,6 +3522,78 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
     return self.globalInitValuePayload(vd, v, var_ty);
 }
 
+/// The address of the function `v` names, as a static constant of function
+/// type `ty`. Null when `v` names no declared, non-generic function or `ty` is
+/// no function type. A function the module of `v` does not see, a signature
+/// other than `ty`, and an extern whose C ABI takes or gives a slice as one
+/// pointer are reported.
+pub fn constFuncRef(self: *Lowering, v: *const Node, ty: TypeId) ?inst_mod.ConstantValue {
+    if (v.data != .identifier or ty.isBuiltin() or self.module.types.get(ty) != .function) return null;
+    const name = v.data.identifier.name;
+    if (self.scope) |scope| if (scope.lookup(name) != null) return null;
+    const env = self.environmentForSource(self.current_source_file) orelse return null;
+    const selected = self.selectCallableAuthor(name, env, .non_generic);
+    const fd: *const ast.FnDecl = switch (selected) {
+        .func => |sf| sf.decl,
+        .none => winner: {
+            const winner = self.program_index.lookup(.function, name) orelse return null;
+            if (!self.isNameVisible(name)) {
+                self.reportHiddenFunction(name, v.span);
+                return null;
+            }
+            break :winner winner;
+        },
+        else => return null,
+    };
+    if (fd.type_params.len > 0 or fd.body.data == .intrinsic_expr or fd.llvm_intrinsic != null) return null;
+    const fid = self.declFuncId(fd) orelse fid: {
+        // An author the scan did not declare, such as one whose name an
+        // earlier import also declares, is declared by the fold that reports:
+        // a muted fold can run before the types of its signature are
+        // registered.
+        if (self.diagnostics == null) return null;
+        const saved = self.lexicalContext();
+        defer self.restoreLexicalContext(saved);
+        self.setFunctionContext(fd);
+        self.declareFunction(fd, fd.name);
+        break :fid self.declFuncId(fd) orelse return null;
+    };
+    if (self.module.getFunction(fid).ret == .unresolved) {
+        // A muted fold runs before the scan registers what an inferred return
+        // reads, and the fold that reports settles it.
+        if (self.diagnostics == null) return null;
+        const saved = self.lexicalContext();
+        defer self.restoreLexicalContext(saved);
+        self.setFunctionContext(fd);
+        self.module.getFunctionMut(fid).ret = self.resolveReturnType(fd);
+    }
+    const sig = self.functionSignatureType(fid) orelse return null;
+    if (!self.module.types.sameType(sig, ty)) {
+        if (self.diagnostics) |d|
+            d.addFmt(.err, v.span, "'{s}' is a '{s}', and this value must be a '{s}'", .{ name, self.formatTypeName(sig), self.formatTypeName(ty) });
+        return null;
+    }
+    if (fd.extern_export == .extern_ and self.refuseSliceCollapsingValue(fid, name, v.span)) return null;
+    self.static_fn_refs.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name, .shadow = selected == .func }) catch @panic("out of memory");
+    return .{ .func_ref = fid };
+}
+
+/// Lower the body of each function a static initializer names. The name-keyed
+/// author lowers through the lazy path, and a shadowed author into its own
+/// function.
+pub fn lowerStaticFnRefs(self: *Lowering) void {
+    var i: usize = 0;
+    while (i < self.static_fn_refs.items.len) : (i += 1) {
+        const ref = self.static_fn_refs.items[i];
+        if (!ref.shadow) {
+            self.lazyLowerFunction(ref.name);
+        } else if (!self.lowered_fids.contains(ref.fid)) {
+            self.lowered_fids.put(ref.fid, {}) catch @panic("out of memory");
+            self.lowerFunctionBodyInto(ref.fd, ref.fid, ref.name);
+        }
+    }
+}
+
 /// Serialize a global initializer expression against `var_ty` into a static
 /// `ConstantValue`, WITHOUT any optional wrapping (see `globalInitValue`,
 /// which handles the optional `{payload, has_value}` layout before calling
@@ -2406,15 +3665,13 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
             // `module_const_map` via `registerTypedModuleConst`, run in the
             // same pass-2 before this). Copy the SOURCE-AWARE author's
             // value (own-wins), folding its RHS in the author's context, and
-            // reject a ≥2-flat ambiguity loudly.
-            if (self.program_index.contains(.module_const, id.name)) {
+            // reject a ≥2-flat ambiguity loudly. An own author that is no
+            // usable const hides every imported const of the name.
+            read: {
+                if (!self.program_index.contains(.module_const, id.name)) break :read;
                 switch (self.selectModuleConst(id.name)) {
                     .resolved, .none => {},
-                    .own_opaque, .not_a_const => {
-                        if (self.diagnostics) |d|
-                            d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
-                        break :blk null;
-                    },
+                    .own_opaque, .not_a_const => break :read,
                     .ambiguous => {
                         if (self.diagnostics) |d|
                             d.addFmt(.err, v.span, "'{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{id.name});
@@ -2423,6 +3680,9 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
                 }
                 if (self.constExprValue(v, var_ty)) |cv| break :blk cv;
             }
+            if (errorCount(self) != errors_before) break :blk null;
+            if (self.constFuncRef(v, var_ty)) |cv| break :blk cv;
+            if (errorCount(self) != errors_before) break :blk null;
             if (self.diagnostics) |d|
                 d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
             break :blk null;
@@ -2435,7 +3695,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
             self.constQualifiedVariant(v, ty, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
         else
             self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .call, .postfix_cast => self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
+        .call, .cast_expr => self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         // Any other initializer shape (an arithmetic expression, …) is not a
         // static constant the compiler can evaluate here. Diagnose loudly rather than emit a null payload that
         // silently zero-initializes the global.
@@ -2483,6 +3743,7 @@ fn errorCount(self: *Lowering) usize {
 
 fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     for (decls) |decl| {
@@ -2492,12 +3753,14 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
             continue;
         }
         if (decl.data == .runtime_class_decl) {
+            if ((self.layout_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
             self.setDeclarationContext(decl);
             _ = self.reserveRuntimeClassType(&decl.data.runtime_class_decl);
             continue;
         }
         const td = topLevelTypeDecl(decl) orelse continue;
         if (td != .@"struct" or td.isGeneric()) continue;
+        if ((self.layout_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
         self.setDeclarationContext(decl);
         _ = self.reserveStructLayout(td.@"struct", decl.source_file);
     }
@@ -2510,11 +3773,13 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
 /// a nearer author's slot.
 fn reserveErrorSetSlots(self: *Lowering, authored: []const *const Node) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+    defer self.alloc.free(decls);
     for (decls) |decl| {
         const esd = switch (topLevelTypeDecl(decl) orelse continue) {
             .@"error" => |e| e,
             else => continue,
         };
+        if ((self.error_set_reserved_decls.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
         self.setDeclarationContext(decl);
         self.reserveShadowErrorSetSlot(esd);
     }
@@ -3092,7 +4357,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
         switch (decl.data) {
             .const_decl => |cd| {
                 if (cd.value.data == .fn_decl) {
-                    // `export` defines are roots: their purpose is external
+                    // `@export` defines are roots: their purpose is external
                     // consumption (often never called from sx), so force-lower
                     // them like OS-called entry points — else lazy lowering
                     // leaves them as bodiless `declare` stubs.
@@ -3108,7 +4373,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                         }
                     }
                 } else if (cd.value.data == .comptime_expr) {
-                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                    self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), &decl.data.const_decl);
                 } else if (cd.value.data == .array_literal) {
                     lowerEvaluatedConstant(self, &decl.data.const_decl);
                 }
@@ -3311,7 +4576,7 @@ fn valueAuthor(self: *Lowering, author: resolver_mod.RawAuthor) bool {
     return switch (terminal.raw) {
         .var_decl => true,
         .const_decl => |cd| switch (cd.value.data) {
-            .int_literal, .float_literal, .string_literal, .bool_literal, .char_literal, .array_literal, .struct_literal, .tuple_literal, .binary_op, .unary_op, .postfix_cast => true,
+            .int_literal, .float_literal, .string_literal, .bool_literal, .char_literal, .array_literal, .struct_literal, .tuple_literal, .binary_op, .unary_op, .cast_expr => true,
             else => false,
         },
         else => false,
@@ -3472,17 +4737,33 @@ fn resolveBuiltinAliasChain(
 }
 
 fn resolvePendingGenericAlias(self: *Lowering, cd: *const ast.ConstDecl, source: []const u8) ?TypeId {
+    const id = self.declId(.{ .const_decl = cd }, source);
+    const errors_before = errorCount(self);
     const tmpl, const args = switch (cd.value.data) {
         .call => |*call_data| switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
             .template => |t| .{ t, call_data.args },
-            .poisoned, .not_generic => return null,
+            .poisoned => {
+                if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+                    self.putTypeAlias(id, cd.name, .unresolved);
+                    return .unresolved;
+                }
+                return null;
+            },
+            .not_generic => return null,
         },
         .parameterized_type_expr => |*pt| blk: {
             const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
             const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
             break :blk switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
                 .template => |t| .{ t, pt.args },
-                .poisoned, .not_generic => return null,
+                .poisoned => {
+                    if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+                        self.putTypeAlias(id, cd.name, .unresolved);
+                        return .unresolved;
+                    }
+                    return null;
+                },
+                .not_generic => return null,
             };
         },
         else => return null,
@@ -3492,7 +4773,12 @@ fn resolvePendingGenericAlias(self: *Lowering, cd: *const ast.ConstDecl, source:
         if (!typeNodeLeavesReady(self, arg, source)) return null;
     }
     self.registerGenericStructAlias(cd, &tmpl, args);
-    return self.program_index.get(.type_alias, self.declId(.{ .const_decl = cd }, source));
+    if (self.program_index.get(.type_alias, id)) |ty| return ty;
+    if (!self.expansion.awaiting() and errorCount(self) > errors_before) {
+        self.putTypeAlias(id, cd.name, .unresolved);
+        return .unresolved;
+    }
+    return null;
 }
 
 fn resolvePendingAliasType(self: *Lowering, author: resolver_mod.RawAuthor, alias_name: []const u8) ?TypeId {
@@ -3892,6 +5178,15 @@ pub fn localTypeInAnySource(self: *Lowering, name: []const u8) bool {
     return false;
 }
 
+/// Whether the source `from` sees `name` as a value: a module-scope constant
+/// or variable, or a function.
+fn namesValueIn(self: *Lowering, name: []const u8, from: []const u8) bool {
+    const env = self.environmentForSource(from);
+    return self.program_index.lookupInEnvironment(.module_const, env, name) != null or
+        self.program_index.lookupInEnvironment(.global, env, name) != null or
+        self.program_index.lookupInEnvironment(.function, env, name) != null;
+}
+
 /// Resolve the bare TYPE leaf to a `TypeId` for `resolveTypeWithBindings`.
 /// Routes through the source-aware `selectNominalLeaf`. `.pending` (forward
 /// alias) and `.forward` (a real author not interned yet — self / forward /
@@ -3937,8 +5232,12 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
             if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
-            if (self.diagnostics) |d|
-                d.addFmt(.err, span, "unknown type '{s}'", .{name});
+            if (self.diagnostics) |d| {
+                if (namesValueIn(self, name, from))
+                    d.addFmt(.err, span, "'{s}' is not a type", .{name})
+                else
+                    d.addFmt(.err, span, "unknown type '{s}'", .{name});
+            }
             return .unresolved;
         },
         // Registered, but reachable only through a namespaced import: emit the
@@ -4089,10 +5388,10 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
 
 /// The same C SYMBOL declared more than once (two modules binding the same
 /// libc function, or a rename colliding with an existing binding) shares the
-/// first external-linkage registration, an `extern` or an `export`; an sx
+/// first external-linkage registration, an `@extern` or an `@export`; an sx
 /// function of that name is internal and never one. A CONFLICTING signature
 /// is diagnosed, and the later declaration keeps a function of its own
-/// signature: its calls and an `export`'s body lower against the types it
+/// signature: its calls and an `@export`'s body lower against the types it
 /// declares, never against the first registration's. The diagnostic stops
 /// the build, so the two functions of one symbol never reach the backend.
 /// The C-variadic tail is part of that equality: a fixed prototype and a
@@ -4125,7 +5424,8 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, name: []const 
     return false;
 }
 
-pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
+pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []const u8) void {
+    const name = self.atScopedName(fd) orelse written_name;
     // One declaration is one function, so a module reached along two import
     // paths declares its functions once.
     if (self.declFuncId(fd)) |fid| {
@@ -4142,12 +5442,14 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
     if (fd.llvm_intrinsic != null) return lower_cpu.declareLlvmIntrinsic(self, fd, name);
     lower_cpu.validateCpuEnable(self, fd, name);
+    self.refuseWin64Function(fd);
     if (fd.extern_export == .extern_) {
         const symbol = fd.extern_name orelse name;
         if (std.mem.startsWith(u8, symbol, "llvm.")) {
-            if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an 'extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
+            if (self.diagnostics) |d| d.addFmt(.err, if (fd.name_span.end > 0) fd.name_span else fd.body.span, "an '@extern' cannot bind the LLVM intrinsic '{s}': declare it with '@intrinsic' in modules/std/arch", .{symbol});
             return;
         }
+        claimImport(self, symbol, name, .code, if (fd.name_span.end > 0) fd.name_span else fd.body.span);
     }
 
     // Skip generic templates — they're monomorphized on demand, not declared as
@@ -4176,13 +5478,13 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // Extern declarations with a trailing variadic param map to the C
     // calling convention's `...` tail. Drop the variadic param from the
     // IR signature (it has no C-level slot) and set is_c_variadic.
-    // Bare `extern` import: an external C symbol declared via the `extern`
-    // linkage keyword (empty-block placeholder body). C-ABI promotion +
-    // declareExtern routing below; the optional `extern LIB "csym"` lib/rename
-    // axis is extern_lib/extern_name. (`export` defines take the beginFunction
+    // `@extern` import: an external C symbol declared via the `@extern`
+    // linkage attribute (empty-block placeholder body). C-ABI promotion +
+    // declareExtern routing below; the optional `@extern(LIB, "csym")` lib/rename
+    // axis is extern_lib/extern_name. (`@export` defines take the beginFunction
     // path, not here.) The `@import c` auto-synthesis also produces this shape.
     // An `evaluate`-mode intrinsic is declared-not-defined for the same reason an
-    // `extern` import is: the implementation lives outside the sx body — here, in
+    // `@extern` import is: the implementation lives outside the sx body — here, in
     // the VM handler the registry names.
     const is_extern_decl = fd.extern_export == .extern_ or
         isEvaluateIntrinsic(self, fd, name);
@@ -4225,16 +5527,16 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         }) catch unreachable;
     }
 
-    // `extern` declarations are external C symbols by definition — promote
-    // them to abi(.c) when the user didn't write it explicitly. This keeps
+    // `@extern` declarations are external C symbols by definition — promote
+    // them to @abi(.c) when the user didn't write it explicitly. This keeps
     // fn-ptr coercion type-safe: anything typed by name as `(args) -> ret` of an
-    // `extern` decl can be assigned to / passed as a `abi(.c)` fn-pointer
+    // `@extern` decl can be assigned to / passed as a `@abi(.c)` fn-pointer
     // without a call-convention mismatch.
-    const cc: Function.CallingConvention = if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
+    const cc: Function.CallingConvention = if (fd.abi == .win64) .win64 else if (is_extern_decl or ast.takesCConvention(fd)) .c else .default;
 
-    // Symbol-name override: `extern … "csym"` / `export … "csym"` (fd.extern_name).
+    // Symbol-name override: `@extern(… "csym")` / `@export("csym")` (fd.extern_name).
     // Declare under the C name and map the sx name → C name so call sites resolve
-    // to the real symbol. For `export` the stub is later promoted to a real
+    // to the real symbol. For `@export` the stub is later promoted to a real
     // definition (the body lowers into this C-named function via lazyLowerFunction).
     const is_export_decl = fd.extern_export == .export_;
     const rename_c_name: ?[]const u8 = if (is_extern_decl or is_export_decl)
@@ -4256,6 +5558,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         func.is_naked = (fd.abi == .naked);
         func.is_get = fd.is_get;
         func.is_set = fd.is_set;
+        lower_cpu.applyFnDeclAttrs(self, fd, fid);
         self.extern_name_map.put(name, c_name) catch {};
         self.bindDeclFuncId(fd, fid);
         return;
@@ -4269,7 +5572,9 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     if (is_extern_decl and self.dedupeExternSymbol(fd, name, name_id, params.items, ret_ty, is_c_variadic)) return;
     const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
     const func = self.module.getFunctionMut(fid);
-    if (fd.extern_export == .none and !isExportedEntryFunc(self, fd, name)) func.linkage = .internal;
+    if (fd.extern_export == .none) {
+        if (isExportedEntryFunc(self, fd, name)) claimExport(self, name, fd, name, .code, fd.name_span) else func.linkage = .internal;
+    }
     func.call_conv = cc;
     func.source_file = self.current_source_file;
     func.is_c_variadic = is_c_variadic;
@@ -4389,14 +5694,14 @@ fn validateIntrinsicDecl(self: *Lowering, fd: *const ast.FnDecl, name: []const u
 
 /// An `evaluate`-mode intrinsic: a declaration the comptime evaluator services
 /// itself (`Vm.callCompilerFn`) rather than one lowering folds or lowers to ops.
-/// Declared-not-defined, like an `extern` import — the VM handler IS the body.
+/// Declared-not-defined, like an `@extern` import — the VM handler IS the body.
 ///
 /// The registry is the allow-list; `validateIntrinsicDecl` has already diagnosed
 /// an unregistered or misplaced name against its own span, so this only asks
 /// "which kind is it?" and never reports.
 pub fn isEvaluateIntrinsic(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) bool {
     if (fd.body.data != .intrinsic_expr) return false;
-    const e = intrinsics.find(name, self.current_source_file) orelse return false;
+    const e = intrinsics.find(self.atScopedName(fd) orelse name, self.current_source_file) orelse return false;
     return e.mode == .evaluate;
 }
 
@@ -4413,9 +5718,9 @@ pub fn isVisible(self: *Lowering, name: []const u8, vis: resolver_mod.Visibility
         .impl_transitive => @panic("isVisible: transitive visibility is owned by findVisibleImpls"),
         .c_import_bare => {
             // Extern-C gate: only a lib-less C-import fn_decl is policed; a
-            // library-bound `extern LIB` decl (resolves via the named library,
+            // library-bound `@extern(LIB)` decl (resolves via the named library,
             // not a module edge) or a non-extern body is unconditionally
-            // visible. A lib-less `extern` decl routes to `visibleOverEdges` so
+            // visible. A lib-less `@extern` decl routes to `visibleOverEdges` so
             // a transitive reference gets the "C function not visible"
             // diagnostic, not the generic top-level-name wording (example 1228).
             const fd = self.program_index.lookup(.function, name) orelse return true;
@@ -4506,7 +5811,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
     self.lowered_functions.put(name, {}) catch {};
 
     // The body lowers into the function THIS declaration owns. A renamed
-    // `export … "csym"` fn has no such slot under its sx name — it was declared
+    // `@export("csym")` fn has no such slot under its sx name — it was declared
     // under its C symbol — so the module's symbol index answers for it.
     const search_name = self.extern_name_map.get(name) orelse name;
     const func_id = self.declFuncId(fd) orelse
@@ -4563,7 +5868,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
-    // `extern` imports are pure declarations — never promote the stub to a real
+    // `@extern` imports are pure declarations — never promote the stub to a real
     // function or lower the (empty placeholder) body. Mirrors the declare-only
     // handling in lowerFunction / lazyLowerFunction. An `evaluate` intrinsic is
     // declare-only too — the VM handler is the impl.
@@ -4578,9 +5883,9 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const stub = func.*;
     self.module.promoteStub(fid);
     func.ret = ret_ty;
-    // `export` defines force external linkage + C ABI.
+    // `@export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) .external else .internal;
-    if (ast.takesCConvention(fd)) func.call_conv = .c;
+    if (ast.takesCConvention(fd)) func.call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
@@ -4607,7 +5912,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     const user_param_base: u32 = if (wants_ctx) 1 else 0;
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // An `abi(.naked)` (naked) function has no frame: its params arrive in ABI
+    // An `@abi(.naked)` (naked) function has no frame: its params arrive in ABI
     // registers and are read directly by the asm body (e.g. `swapContext`'s
     // `from`/`to`). Spilling them to allocas would (a) need a frame and (b) emit
     // `store i64 %0, …` — "cannot use argument of naked function" (LLVM verifier).
@@ -4649,9 +5954,12 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     }
     if (fd.abi != .naked) self.bindNamedReturnSlots(fd, ret_ty, &scope);
 
-    // Inbound entry points + abi(.c) sx functions: bind current_ctx_ref
-    // to the static default before any user code runs.
-    if (!wants_ctx and self.implicit_ctx_enabled) {
+    // Inbound entry points + @abi(.c) sx functions: bind current_ctx_ref
+    // to the static default before any user code runs. A naked function's
+    // body is its asm alone: it has no context.
+    if (fd.abi == .naked) {
+        self.current_ctx_ref = Ref.none;
+    } else if (!wants_ctx and self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }
@@ -4719,7 +6027,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
 
     // An intrinsic body needs no lowering — the compiler is the implementation.
-    // `extern` imports are declare-only too (empty placeholder body).
+    // `@extern` imports are declare-only too (empty placeholder body).
     if (fd.body.data == .intrinsic_expr or
         fd.extern_export == .extern_ or fd.llvm_intrinsic != null)
     {
@@ -4758,15 +6066,15 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     // matches C `static`). isExportedEntryName lists the names the OS
     // loader calls — `main`, Android NativeActivity hooks — which must
     // stay externally visible.
-    // `export` defines force external linkage alongside
+    // `@export` defines force external linkage alongside
     // the OS-called entry points.
     if (isExportedEntryFunc(self, fd, name) or fd.extern_export == .export_) {
         self.builder.currentFunc().linkage = .external;
     }
 
-    // Set calling convention. `export` defines promote to C ABI (gap ii).
+    // Set calling convention. `@export` defines promote to C ABI (gap ii).
     if (ast.takesCConvention(fd)) {
-        self.builder.currentFunc().call_conv = .c;
+        self.builder.currentFunc().call_conv = types.TypeInfo.CallConv.ofDecl(fd);
     }
 
     // Create entry block
@@ -4795,7 +6103,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     const user_param_base_lf: u32 = if (wants_ctx_lf) 1 else 0;
     if (wants_ctx_lf) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // `abi(.naked)` (naked): params arrive in registers, read directly by the asm
+    // `@abi(.naked)` (naked): params arrive in registers, read directly by the asm
     // body — no frame, no alloca/store (which the LLVM verifier rejects on a
     // naked function). See the sibling guard in the other body-lowering path.
     if (fd.abi != .naked) for (fd.params, 0..) |p, i| {
@@ -4827,10 +6135,12 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
     if (fd.abi != .naked) self.bindNamedReturnSlots(fd, ret_ty, &scope);
 
-    // Inbound entry points + abi(.c) sx functions: bind
+    // Inbound entry points + @abi(.c) sx functions: bind
     // current_ctx_ref to &kDefaultContext. See companion comment
     // in `lowerFunction` for the same case.
-    if (!wants_ctx_lf and self.implicit_ctx_enabled) {
+    if (fd.abi == .naked) {
+        self.current_ctx_ref = Ref.none;
+    } else if (!wants_ctx_lf and self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }
@@ -4879,9 +6189,9 @@ pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeI
 /// float, and the folded integer must fit. Null when the type is not numeric
 /// or the initializer does not fold.
 pub fn numericConstValue(self: *Lowering, ci: ModuleConstInfo, ctx: lower.SourceConstCtx) ?inst_mod.ConstantValue {
-    if (ci.value.data == .postfix_cast) {
+    if (ci.value.data == .cast_expr) {
         if (!self.isIntEx(ci.ty) and !isFloat(ci.ty)) return null;
-        return self.constCastValue(&ci.value.data.postfix_cast, ci.ty, ci.value.span, ctx.frame);
+        return self.constCastValue(&ci.value.data.cast_expr, ci.ty, ci.value.span, ctx.frame);
     }
     if (self.isIntEx(ci.ty)) {
         if (program_index_mod.isFloatValuedExpr(ci.value, ctx)) {

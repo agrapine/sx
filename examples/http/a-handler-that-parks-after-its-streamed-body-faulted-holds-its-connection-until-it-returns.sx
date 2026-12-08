@@ -1,0 +1,98 @@
+// An `http.Server` with `streamRequestBody` under an `io.Evented` runs the
+// handler of a streamed request on the reactor fiber of its worker. Where
+// the client closes in the body, the body read gives -1 and the connection
+// stays the one of the handler: a handler that then parks holds it until
+// it returns, the other connections take other slots, and a stop drains
+// it as a request in flight.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+State :: struct {
+    client: i64 = -1;
+    lastRead: i64 = 0;
+    returned: i64 = 0;
+    canceled: i64 = 0;
+}
+
+route :: (st: *State, req: *http.Request, resp: *http.Response) {
+    if req.path == "/up" {
+        buf : [64]u8 = ---;
+        _ = req.readBody(*buf[0], 64);
+        socket.shutdown(st.client as i32, socket.SHUT_WR);
+        st.lastRead = req.readBody(*buf[0], 64);
+        io.sleep(io.ms(150)) catch { st.canceled += 1; };
+        st.returned += 1;
+    }
+    resp.body = req.path;
+}
+
+send :: (fd: i64, text: string) -> bool {
+    _ = context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] })) catch { return false; };
+    return true;
+}
+
+// Reads one response, or gives 0 at the end of the stream.
+readOne :: (fd: i64) -> i64 {
+    buf : [512]u8 = ---;
+    parts : [1][]u8 = .[buf[0 .. 512]];
+    n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 2000000000 })) catch { return -1; };
+    return n;
+}
+
+// Opens a connection whose upload stops after 10 of 100 body bytes.
+upload :: (st: *State, port: i64) -> i64 {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    conn := context.io.netConnectIp(*to, .{}) catch { return -1; };
+    st.client = conn.handle;
+    if !send(conn.handle, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n0123456789") { return -1; }
+    return conn.handle;
+}
+
+get :: (port: i64, path: string) -> bool {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    conn := context.io.netConnectIp(*to, .{}) catch { return false; };
+    req := fmt.format("GET {} HTTP/1.1\r\nHost: t\r\n\r\n", path);
+    defer mem.free(context.allocator, req);
+    sent := send(conn.handle, req);
+    n := readOne(conn.handle);
+    socks : [1]i64 = .[conn.handle];
+    context.io.netClose(socks[0 .. 1]);
+    return sent and n > 0;
+}
+
+main :: () -> i64 {
+    st : State = .{};
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true }, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        port := srv.cfg.port;
+
+        a := upload(*st, port);
+        io.sleep(io.ms(30)) catch {};
+        print("the body read after the close gives: {}\n", st.lastRead);
+        print("a request while the handler parks is answered: {}\n", get(port, "/b"));
+        print("the faulted upload gets no response: {}\n", readOne(a) == 0);
+        io.sleep(io.ms(200)) catch {};
+        print("the handler returned: {}\n", st.returned == 1);
+        print("a request after the handler returned is answered: {}\n", get(port, "/c"));
+        socks : [1]i64 = .[a];
+        context.io.netClose(socks[0 .. 1]);
+
+        b := upload(*st, port);
+        io.sleep(io.ms(30)) catch {};
+        srv.stop();
+        g.await() catch {};
+        print("run returns after the parked handler: {}\n", st.returned == 2);
+        print("the stop lets the parked handler end its wait: {}\n", st.canceled == 0);
+        socks[0] = b;
+        context.io.netClose(socks[0 .. 1]);
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

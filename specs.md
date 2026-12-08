@@ -102,24 +102,47 @@ the import can stand in for the canonical declaration:
 A contract need not be a type: an `@` name also declares a function, under the
 same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
+Memory), `@trap`, `@memcpy`, `@memmove`, `@memset` and `@memcmp` (§Intrinsics,
 Memory), `@mathSqrt` / `@mathSin` / `@mathCos` / `@mathFloor` / `@mathExp`
-(wrapped by `modules/std/math.sx`), `@isComptime`
-(§Compile-time Evaluation, `@isComptime()`).
-`@panic` is ordinary sx: a body written in the owning module, over the stderr
-writer and `@isComptime`. So is the postfix assertion's spelled form, `@cast`
-(§Postfix Cast), owned by `modules/std/core.sx`.
+(wrapped by `modules/std/math.sx`), `@comptime.malloc` and `@comptime.free`
+(§Compile-time Evaluation, The `@comptime` namespace).
 
-`@panic(msg: string, site: @SourceSite = @caller) -> noreturn` writes
-`file:line: msg` to stderr and stops the program; a site with `line == 0`
-writes bare `msg`. A `@run` panic exits the COMPILER with code 1, a compiled
-panic raises SIGABRT. It renders through an `FdWriter` and allocates nothing,
-so it reaches its message with a broken or exhausted allocator behind it.
+An `@` name also declares a scope: `@comptime :: scope { … }`. In such an
+`@`-rooted scope, and in each scope nested in it, a member is a contract named
+by its path (`@comptime.malloc`, `@comptime.fs.open`), and a member signature
+with no body is a compiler-owned function. A getter with no parameter
+(`active :: () -> bool @get;`) is read without `()`. A module declares a
+block of an `@`-rooted scope only when it owns a member of that scope, and
+each member it declares must be its contract:
+
+```sx
+@comptime :: scope { peek :: () -> i64; }   // ERROR: 'modules/std/core.sx' and 'modules/std/fs/comptime.sx' declare it
+```
+`@panic` is ordinary sx: a body written in the owning module, which calls
+`context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
+(§Casts), owned by `modules/std/core.sx`.
+
+`@panic(msg: string, site: @SourceSite = @caller) -> noreturn` calls
+`context.panic(msg, site)`, a `PanicFn :: (msg: string, site: @SourceSite) ->
+noreturn` that `modules/std/core.sx` adds to the Context
+(`@context.extend panic: PanicFn = defaultPanic;`), and `push .{ panic = f }`
+replaces it. `defaultPanic` writes `file:line: msg` to stderr and raises
+SIGABRT. A site with `line == 0` writes bare `msg`. It renders through an
+`FdWriter` and allocates nothing, so it reaches its message with a broken or
+exhausted allocator behind it. On a target with no OS (`.none`, `.sox`,
+`.uefi`) it calls `@trap()`. The comptime evaluator stops a `@run` panic itself: it writes
+the same text to stderr, and the COMPILER exits with code 1.
 
 A contract name resolves program-wide, and `modules/std/core.sx` is in every
 program, so an `@` name needs no import. The registry admits exactly one
 canonical declaration of it, so there is no second author for the
 import-visibility rule to choose between: `@SourceSite` and `@VaList` are
-spelled bare wherever they are written.
+spelled bare wherever they are written. An `@`-rooted scope resolves
+program-wide too, over the blocks of it that the program loads:
+`@comptime.fs.open(…)` resolves in every file once a module of the program
+loads `modules/std/fs/comptime.sx` (an import of `modules/std/fs.sx` or
+`modules/std.sx` loads it), and the file that calls it needs no import of that
+module.
 
 Separately, a few `@` names are **compiler-formed** — `@run`, `@insert`, `@Init(T)`,
 `@BuildBlock(P)`, `@Vector(N, T)`, `@Array(N, T)`, `@Slice(T, Len)` and
@@ -288,6 +311,7 @@ usage := \\usage: sx <file>
 | `-`      | subtraction / negation |
 | `*`      | multiplication   |
 | `/`      | division         |
+| `%`      | remainder        |
 | `==`     | equality         |
 | `!=`     | inequality       |
 | `<`      | less than        |
@@ -304,6 +328,9 @@ usage := \\usage: sx <file>
 | `or`     | logical OR (short-circuit)  |
 | `??`     | default: optional payload |
 | `?!`     | force-unwrap optional |
+| `as`     | cast to a written type (§Casts) |
+| `as?`    | checked query of an erased value (§Casts) |
+| `catch`  | fallback of a failable (§12 Error Handling) |
 | `!`      | logical NOT (prefix) |
 | `in`     | membership test (tuples)    |
 | `is`     | type classification (§The `is` Operator) |
@@ -311,6 +338,7 @@ usage := \\usage: sx <file>
 | `-=`     | sub-assign       |
 | `*=`     | mul-assign       |
 | `/=`     | div-assign       |
+| `%=`     | remainder-assign |
 | `&=`     | bitwise AND assign |
 | `\|=`    | bitwise OR assign  |
 | `^=`     | bitwise XOR assign |
@@ -393,7 +421,7 @@ Pair;
 **Terminators — one rule, applied wherever a statement or a declaration ENDS.**
 Top-level and local bindings, expression statements (a jump among them),
 assignments, `defer`, `@import` / `@insert` / `@error` and
-the other directive forms, and a function's `extern` / `=> expr`
+the other directive forms, and a function's `@extern(…)` / `=> expr`
 body all take the `;`. A `return` with nothing to return takes it the same way:
 
 ```sx
@@ -508,7 +536,7 @@ c := vstack(1.0) {
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
 - `string` — the text type: `[]u8`, under its name (§Slice Types)
-- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. Unboxing via `xx` is an UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads); the checked forms are the postfix assertions (`av.(T)` / `try av.(T)` / `av.(?T)`). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
+- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. `xx` and `as` do not read an `any`: the query `av as? T` (and `(av as? T)?!`) checks the boxed type, and `@unbox(T, av)` is the UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
 - `Type` — compile-time type value. At runtime, represented as an `i64` type tag (same tag space as `any`).
 
 ### Char Literals
@@ -746,6 +774,26 @@ Vec4 :: struct {
 ```
 Fields are declared as `name1, name2: type` (comma-separated names sharing a type; members are `;`-separated, trailing `;` optional).
 
+#### Layout
+A struct lays out its fields in declaration order, as C does. Each field lies
+at the next offset that is a multiple of its own alignment. The alignment of
+the struct is the largest alignment of its fields, and its size is padded to a
+multiple of that alignment. A struct that C code reads or writes thus needs no
+attribute: declare its fields in the order of the C struct. `@typeInfo(T)`
+gives each field's offset, so a `@run` can pin the layout at compile time:
+```sx
+Header :: struct { tag: u8; length: u32; flags: u16; base: u64; }
+
+pinHeader :: () {
+  offsets :: .[0, 4, 8, 16];
+  inline for field in @typeInfo(Header).struct.fields {
+    if field.offset != offsets[field.index] { @panic("Header is not at its C layout"); }
+  }
+  if @sizeOf(Header) != 24 { @panic("Header is not 24 bytes"); }
+}
+@run pinHeader();
+```
+
 #### Field Defaults
 Fields may have default values. A field without an explicit default takes
 [`@default`](#default) of its type. `---` marks a field as explicitly undefined.
@@ -863,7 +911,7 @@ contributions precede named ones and fill fields from the left in declaration
 order without skipping:
 
 ```sx
-coords := .{3.(i32), 4.(i32)};
+coords := .{3 as i32, 4 as i32};
 c := Sprite{..coords, y = 9};  // x=3, y=9, scale=1
 d := Sprite{3, 4, scale = 2}; // x=3, y=4, scale=2
 ```
@@ -1062,7 +1110,7 @@ Hasher    :: interface {
     sum :: (self: *Self) -> u64;
 }
 Allocator :: interface {
-    allocBytes   :: (self: *Self, size: i64) -> *void;
+    allocBytes   :: (self: *Self, size: i64, align: i64) -> *void;
     deallocBytes :: (self: *Self, ptr: *void);
 }
 View      :: interface {
@@ -1303,15 +1351,14 @@ largest :: (xs: []$T/Ord) -> T { … }          // bound: any T conforming to Or
 Into :: constraint(Target: Type) {
     convert :: (self: *Self, alloc: Allocator) -> Target;
 }
-// Dest-inferred `xx val` at a `T` slot, or `val.(T)`, falls through the
-// built-in conversion ladder to an `impl Into(T) for
-// Source` lookup; the compiler monomorphizes `convert` for the (Source, T)
-// pair and emits a direct call. `.(T)` funds from `context.allocator`;
-// `@convert(T, val, alloc)` names another.
+// `@convert(T, val, alloc = context.allocator)` is the one entry to an
+// `impl Into(T) for Source`: the compiler monomorphizes `convert` for the
+// (Source, T) pair and emits a direct call. `xx` and `as` never reach
+// `Into`.
 ```
 
 **A constraint makes no value.** Every value spelling — a
-constraint-typed position, `xx`, postfix `.(C)` — is a compile error:
+constraint-typed position, `xx`, `as C` — is a compile error:
 
 ```sx
 o : Ord = 5;      // i64 conforms — but Ord has no values to make
@@ -1462,10 +1509,9 @@ error: cannot borrow a temporary into a 'Sizable' handle — bind the
        use the handle over that
 ```
 
-**Explicit coercion.** `x.(I)` states the same coercion, over the same
-arms, at any expression position. There is no allocating form: `.(I,
-alloc)` is not a spelling. The postfix is optional when the destination
-is already I-typed: `measure(w)` and `measure(w.(Sizable))` are the same
+**Explicit coercion.** `x as I` states the same coercion, over the same
+arms, at any expression position. There is no allocating form. The cast
+is optional when the destination is already I-typed: `measure(w)` and `measure(w as Sizable)` are the same
 coercion.
 
 **`.{ }` is a struct literal.** It never forms a handle and is never
@@ -1510,7 +1556,7 @@ program's job.
 ##### 6.1 RTTI: `@typeOf`, downcast, type switch
 
 Every handle answers `@typeOf` with its referent's concrete type id,
-read from slot 1. The downcast `p.(T)` and the type switch on a handle
+read from slot 1. The downcast `(p as? T)?!` and the type switch on a handle
 subject follow the same source: a runtime typeId compare. There is no
 implicit opening of a handle; the type switch is the opening construct.
 
@@ -1520,7 +1566,7 @@ implicit opening of a handle; the type switch is the opening construct.
 @Interface :: struct { ctx: *void; typeId: Type; }
 ```
 
-`p.(@Interface)` (and `xx p` at an `@Interface` target) builds the pair
+`p as @Interface` (and `xx p` at an `@Interface` target) builds the pair
 **field-wise per the operand's layout — never a bit reinterpret**: a
 prefix copy of the handle.
 
@@ -1528,15 +1574,15 @@ prefix copy of the handle.
 
 Boxing a handle into `any` yields a view of the **referent**: `{data =
 ctx, typeId = concrete}` — the handle's byte prefix. The reverse
-direction is refused: a postfix assertion with an *interface* target on
-an `any` receiver is a compile error (an `any`'s tag is always a
-concrete type, so the assertion could only ever fail) — assert the
-concrete type or use a type switch.
+direction is refused: `av as? I` with an *interface* target on an `any`
+receiver is a compile error (an `any`'s tag is always a concrete type, so
+the query could only ever answer null) — ask for the concrete type or use a
+type switch.
 
-##### 6.4 Re-erasure — `p.(Q)` between interfaces
+##### 6.4 Re-erasure — `p as? Q` between interfaces
 
-Re-erasure to a different interface is a direct conversion (a recovery
-target of the postfix engine), never a manual downcast-then-erase — the
+Re-erasure to a different interface is a direct query, never a manual
+downcast-then-erase — the
 concrete type behind `p` is not statically known, so only the compiler
 can perform it.
 
@@ -1548,11 +1594,11 @@ dispatch word). A pair with visibility-disjoint duplicate impls (§3) is
 absent from the table and reads null: the site-local visibility that
 arbitrates an ordinary coercion does not exist at a dynamic conversion.
 The table is built per `Q` when a re-erasure to `Q`, a runtime
-conformance `is` against `Q`, or a `p.(?Q)` probe on an erased
-receiver exists; construction waits on the impl facts of §6.9.
+conformance `is` against `Q` exists; construction waits on the impl facts
+of §6.9.
 
-Both forms read the same null: unconsumed `p.(Q)` panics, `p.(?Q)`
-answers null. `Q == I` is the identity handle copy of §5.2.
+Both forms read the same null: `(p as? Q)?!` panics, `p as? Q` answers
+null. `Q == I` is the identity handle copy of §5.2.
 
 ##### 6.5 Equality
 
@@ -1576,9 +1622,9 @@ statically-constructed value. In each of them the one operand that
 coerces names a **module-scope global**:
 
 ```sx
-cAllocator : CAllocator = .{};
-@context.extend allocator: Allocator = cAllocator;    // bare global
-fallback : Allocator = mem.cAllocator;                // module-qualified
+kAllocator : SystemAllocator = .{};
+@context.extend allocator: Allocator = kAllocator;    // bare global
+fallback : Allocator = mem.kAllocator;                // module-qualified
 ```
 
 The initializer is a bare or module-qualified path whose **root** is a
@@ -1702,7 +1748,7 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   ```sx
   GPA :: struct { … }
   Serialize :: interface { write :: (self: *Self, out: *Buf); }
-  HAS :: @run { g := GPA{… }; g.(?Serialize) != null };
+  HAS :: @run { g := GPA{… }; g is Serialize };
   inline if !HAS { impl Serialize for GPA { … } }
   ```
   ```
@@ -1717,8 +1763,8 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   with the ordinary error at the operation's site. A suspended **soft**
   probe answers null.
 
-**The probe.** A soft interface target on a *concrete* receiver —
-`gpa.(?Serialize)` — answers conformance directly, no value ceremony.
+**The probe.** `gpa is Serialize` on a *concrete* value answers
+conformance directly, no value ceremony.
 What it answers is **site-local impl visibility** — the same static fact
 that decides whether the site could coerce, and a different question
 from the dynamic re-erasure check, which consults program-wide
@@ -1804,7 +1850,7 @@ when a call in the program dispatches that slot of the interface. Every
 other slot is null, and its method is compiled only if code calls it
 directly. The `(typeId, Q) → vtable-or-null`
 re-erasure table of §6.4 emits per target interface when a re-erasure
-to `Q`, a runtime conformance `is` against `Q`, or a `p.(?Q)` probe on
+to `Q`, a runtime conformance `is` against `Q`, or a `p as? Q` probe on
 an erased receiver exists. The result handle reuses `p`'s ctx and
 typeId and takes the table's vtable-or-null (same referent, new
 dispatch word).
@@ -1966,7 +2012,7 @@ lane count, or a generic value-param count. A count is an integer-typed slot
 under the narrowing rule of "Implicit float → integer" (§2 Type Conversions):
 an integral compile-time float folds (`[4.0]i64` ≡ `[4]i64`) and a non-integral
 one is rejected ("array dimension must be an integer, but '4.5' is a
-non-integral float"). A count has no `xx` / `.(T)` escape.
+non-integral float"). A count has no `xx` / `as T` escape.
 The accepted *range* of a count is **context-dependent** — zero is legal for
 some counts and not others:
 
@@ -2226,8 +2272,8 @@ val := mp[2];             // 30
 - An ObjC or JNI class pointer → a pointer to a class, interface, or protocol
   its `extends =` and `implements =` declarations reach
 
-`*T` → `[*]T` requires `.([*]T)`. Recovering a C-convention function
-from `*void` requires `.((Args) -> Result abi(.c))`. Other code-pointer
+`*T` → `[*]T` requires `as [*]T`. Recovering a C-convention function
+from `*void` requires `as (Args) -> Result @abi(.c)` (or `@abi(.win64)`). Other code-pointer
 reads and ObjC downcasts use `@reinterpret`. No conversion adds a
 terminator guarantee.
 
@@ -2381,6 +2427,14 @@ A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`); the
 result is then the payload. The left operand is an optional: a failable takes
 its default with `catch` ([§12 Error Handling](#12-error-handling)).
 
+`??` binds tighter than the arithmetic, bitwise, comparison and logical
+operators, and looser than `as`, `as?`, `catch` and the unary `try`. A
+computed default goes in parentheses:
+```sx
+c := x ?? 1 + 2;       // (x ?? 1) + 2 = 44
+d := y ?? (b + 1);     // a computed default: 100
+```
+
 #### Safe Unwrap (`if val := expr`)
 Binds the payload to a variable if present:
 ```sx
@@ -2501,33 +2555,39 @@ Optionals work in `@run` blocks — `??`, `?!`, `if val :=`, null checks all sup
 
 ### C Interop
 
-C linkage is expressed with the postfix `extern` (import) and `export` (define +
-expose) keywords. `extern` declares a symbol defined elsewhere — a C function or
-data global resolved at link time; `export` is its dual — **define** a symbol in
-sx and expose it under the C ABI so C (or asm, or another language) can call it.
-Both imply `abi(.c)`, carry external linkage, and suppress the implicit sx
-context parameter. They are postfix modifiers, written in the slot after the
-`abi(...)` annotation.
+C linkage is expressed with the attributes `@extern(…)` (import) and
+`@export(…)` (define + expose). `@extern` declares a symbol defined elsewhere — a
+C function or data global resolved at link time; `@export` is its dual —
+**define** a symbol in sx and expose it under the C ABI so C (or asm, or another
+language) can call it. Both imply `@abi(.c)`, carry external linkage, and
+suppress the implicit sx context parameter. A function's attributes follow its
+return type in any order, each at most once: `@abi(…)`, `@align(N)`,
+`@section("…")`, `@extern(…)` or `@export(…)`, `@intrinsic(…)`,
+`@cpu.require(…)` and `@cpu.enable(…)`. An attribute keeps its parentheses
+with no argument (`@extern()`, `@export()`). `abi`, `extern` and `export` are
+ordinary names.
 
 ```sx
 // Declare a named library constant
 libc :: @library "c";
 sdl  :: @library "SDL3";
 
-// Functions — `extern` imports, `export` defines + exposes
-socket    :: (domain: i32, type: i32, protocol: i32) -> i32 extern libc;
-SDL_Init  :: (flags: u32) -> bool extern sdl;
-abs       :: (x: i32) -> i32 extern;            // no LIB: resolves from a framework / auto-linked lib
-writeFd   :: (fd: i32, buf: [*]u8, n: u64) -> i64 extern libc "write";  // [LIB] ["csym"] rename
-sx_square :: (x: i32) -> i32 export { x * x }   // define; C can call `sx_square`
-tripleC   :: (x: i32) -> i32 export "triple_c" { x * 3 }  // export under a C name
+// Functions — `@extern` imports, `@export` defines + exposes
+socket    :: (domain: i32, type: i32, protocol: i32) -> i32 @extern(libc);
+SDL_Init  :: (flags: u32) -> bool @extern(sdl);
+abs       :: (x: i32) -> i32 @extern();          // no LIB: resolves from a framework / auto-linked lib
+writeFd   :: (fd: i32, buf: [*]u8, n: u64) -> i64 @extern(libc, "write");  // (LIB, "csym") rename
+sx_square :: (x: i32) -> i32 @export() { x * x }   // define; C can call `sx_square`
+tripleC   :: (x: i32) -> i32 @export("triple_c") { x * 3 }  // export under a C name
 
-// Data globals — `extern` imports an external global
-__stdinp  : *void extern;
+// Data globals — `@extern` imports an external global, `@export` defines one
+__stdinp  : *void @extern();
+sx_ticks  : u64 @export() = 0;                    // C reads and writes `sx_ticks`
+SX_ABI    : u32 @export("sx_abi_version") : 3;    // immutable storage under `sx_abi_version`
 
-// Aggregates (Obj-C / JNI runtime classes) — postfix after the directive
-NSObject  :: @ObjcClass("NSObject") extern { alloc :: () -> *NSObject; }  // reference
-SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self) { … } }  // define
+// Aggregates (Obj-C / JNI runtime classes) — after the directive
+NSObject  :: @ObjcClass("NSObject") @extern() { alloc :: () -> *NSObject; }  // reference
+SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Self) { … } }  // define
 ```
 
 - `@library "name"` must be assigned to a named constant. The library is passed
@@ -2537,17 +2597,69 @@ SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self)
   before `main` starts, so the Objective-C runtime finds the classes of a
   framework that no C symbol of the program names. A framework that the host
   does not have (UIKit on macOS) is skipped.
-- `extern lib_ref` declares a function (or `<name> : <type> extern;` a data
-  global) as an external C symbol. The library reference is optional: when present
+- `@extern(lib_ref)` declares a function (or `<name> : <type> @extern(lib_ref);`
+  a data global) as an external C symbol. The library reference is optional: when present
   it is passed to the linker (`-lname` on Unix); when omitted, the symbol must
   resolve at link time from a framework or an already-linked / auto-detected
   library. The `@library` declaration + build-flag linking mechanism is a separate
-  axis — `extern` *references* a library, it does not declare one. `lib_ref` is
+  axis — `@extern` *references* a library, it does not declare one. `lib_ref` is
   the constant's name or a dotted path through the scopes that declare it:
-  `extern c.libc` names the `libc` declared in `c :: scope { … }`.
-- `extern lib_ref "c_symbol"` (and `export "c_symbol"`) renames the binding: the
-  sx name differs from the C symbol. This avoids name collisions (e.g. POSIX
+  `@extern(c.libc)` names the `libc` declared in `c :: scope { … }`.
+- `@extern(lib_ref, "c_symbol")`, `@extern("c_symbol")` and `@export("c_symbol")`
+  rename the binding: the sx name differs from the C symbol. An `@export` names
+  no library: it defines its symbol. This avoids name collisions (e.g. POSIX
   `write` vs an sx builtin) and gives an export a stable C-visible name.
+- An `@export` global has external linkage under its exact symbol, and the
+  binary keeps it whether or not sx code reads it. One declaration exports a
+  symbol, and the entry point `main` exports its name: a second global or
+  function that exports it is a compile error. LLVM reserves the symbols that
+  start with `llvm.`, so an export of one is a compile error. A typed constant
+  `NAME : T @export(…) : value;` is immutable storage, and its value is a
+  compile-time constant.
+- An `@extern` imports no symbol that the program exports, except that an
+  `@extern` function with the signature of an `@export` function names that
+  function. Any other such pair is a compile error.
+- An `@ObjcClass` has the class methods and the instance methods that it or
+  an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
+  to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
+  `@JniClass` takes only the instance methods of its ancestors.
+
+### Alignment and Sections
+
+`@align(N)` and `@section("name")` place storage and code. A typed binding
+takes them after its type, in any order with its `@export(…)`, each at most
+once, and then `= value`, `: value` or `;`. An inferred binding
+(`name := value`) takes no attribute. A function takes them among the
+attributes after its return type. An `@extern` binding or function imports
+its symbol from another object, so it takes neither.
+```sx
+page_table : [512]u64 @align(4096) @section(".bss.boot");
+boot_info  : BootInfo @section(".data.boot") @export("boot_info") = @run probe();
+
+vectors :: () @abi(.naked) @align(2048) @section(".text.vectors") { … }   // VBAR_EL1 table
+
+copyBlock :: (src: [*]u8) {
+  buf : [64]u8 @align(16);
+  …
+}
+```
+
+- `N` is a compile-time integer, a power of two, and at least `@alignOf(T)` of
+  the binding's type. Any other `N` is a compile error. The storage, the stack
+  slot or the function's code starts at a multiple of `N`.
+- `@section` puts a module-scope binding or a function into the named section
+  of the object file. An Apple target names a Mach-O section
+  `segment,section` (`"__DATA,__boot"`): one `,` between a segment and a
+  section of 1 to 16 characters each, neither of which starts or ends with a
+  blank. Any other name, a section type after a second `,` included, is a
+  compile error.
+  A local lives on the stack and takes no section, and a local constant
+  `name : T : value` has no storage, so it takes no attribute.
+- One section holds one kind of item: code, constant data or mutable data. A
+  section that two kinds share is a compile error.
+- The binary drops a `@section` item that nothing uses and nothing exports, and
+  the compiler gives a warning for it. An `@export` item in a section is kept
+  through every pass of the compiler: it enters `@llvm.used`.
 
 ### C Interop Type Mapping
 
@@ -2646,12 +2758,30 @@ compute :: (x: i32) -> i32 { x * x; }
 main :: () { }
 ```
 
-The convention is part of the type. An `abi(.c)`, `extern`, `export` or
-`abi(.naked)` function takes its arguments by the C convention with no implicit
-sx context, so its type states `abi(.c)`. An `extern` takes a slice parameter
+The convention is part of the type. An `@abi(.c)`, `@extern` or `@export` or
+`@abi(.naked)` function takes its arguments by the C convention with no implicit
+sx context, so its type states `@abi(.c)`. An `@abi(.win64)` function takes its
+arguments by the Microsoft x64 convention on every x86-64 target, with no
+implicit sx context, so its type states `@abi(.win64)`. This is how a System V
+kernel (`x86_64-none`) calls a UEFI Runtime Service. On a target that is not
+x86-64, `@abi(.win64)` is a compile error, and a C-variadic `...` tail and a
+struct layout refuse it. The body of an `@abi(.c)`, `@abi(.win64)` or `@export`
+function runs under `kDefaultContext`. The body of an `@abi(.naked)` function is
+its assembly alone: it has no frame and no context. An `@extern` takes a slice parameter
 or result as one C pointer, but a call through a function pointer passes the
 whole slice. Such an extern thus has no function-pointer value: call it by its
 name, or from a lambda.
+
+Under the Microsoft x64 convention (`@abi(.win64)`, and the C convention of a
+Windows or UEFI target), an aggregate of 1, 2, 4 or 8 bytes crosses as the
+integer of its size. An aggregate of any other size crosses as a pointer to a
+copy that the caller owns, and a result of such a size returns through a
+pointer that the caller passes.
+
+```sx
+Guid :: struct { data1: u32; data2: u16; data3: u16; data4: [8]u8; }
+Lookup :: (guid: Guid) -> *void @abi(.win64);   // `guid` crosses as a pointer
+```
 
 ### Type Aliases
 A name bound to an existing type.
@@ -2738,7 +2868,7 @@ sum :: (a: $T, b: T) -> T {
   A return takes no address of its value, so `-> *$R` matches only a pointer.
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
   back none, or one the return type cannot match — is refused at the return type, and so
-  is any return binder on an `extern`, which has no body.
+  is any return binder on an `@extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
@@ -2928,20 +3058,20 @@ pathJoin :: (..parts: []string) -> string { ... }
 A parameter list may end in `...`, C's variadic tail:
 
 ```sx
-printf :: (fmt: [*:0]u8, ...) -> i32 extern;
-tally  :: (n: i32, ...) -> i64 abi(.c) { ... }
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+tally  :: (n: i32, ...) -> i64 @abi(.c) { ... }
 ```
 
 The tail binds no name and no type, so it is a property of the signature rather
 than a parameter, and the **fixed count** is the number of entries before it —
 zero when the list is just `(...)`. It is legal on an **effective-C signature**
-only: a definition carrying `abi(.c)` or `export`, an `extern` declaration, or an
-`abi(.c)` function type. Each states the C shape with no implicit sx context, so
+only: a definition carrying `@abi(.c)` or `@export`, an `@extern` declaration, or an
+`@abi(.c)` function type. Each states the C shape with no implicit sx context, so
 the LLVM type is exactly what a C compiler builds for the same prototype.
-`abi(.naked)` and a `Closure` literal carry no such shape and refuse the tail.
+`@abi(.naked)` and a `Closure` literal carry no such shape and refuse the tail.
 
 A C prototype imported by `@import c { @include … }` keeps its tail: a
-declaration ending in `...` synthesizes an `extern` ending in `...`, over the
+declaration ending in `...` synthesizes an `@extern` ending in `...`, over the
 fixed parameters C wrote — none of them where C23 states no named parameter
 before the tail.
 
@@ -2955,7 +3085,7 @@ value carrying the C convention. Anything else — an aggregate, a `string` or
 slice (two words), a width C has no variadic slot for — is refused at the call,
 naming the argument.
 
-An `extern` declaration may instead end in `..name: []T`, the **homogeneous
+An `@extern` declaration may instead end in `..name: []T`, the **homogeneous
 constraint** over the tail: the author asserts every tail argument is a `T`.
 Each argument at or past the fixed count takes the ordinary implicit conversion
 to `T` — the one any typed parameter of `T` performs, so a string literal reaches
@@ -2970,21 +3100,21 @@ and are refused where the second is written.
 
 #### A C-variadic function type
 
-A function TYPE takes the same tail, and `abi(.c)` is the only spelling that
+A function TYPE takes the same tail, and `@abi(.c)` is the only spelling that
 gives it its C signature — a type carries no linkage slot:
 
 ```sx
-Callback :: (fixed: i32, ...) -> i64 abi(.c);
-Zero     :: (...) -> i64 abi(.c);
+Callback :: (fixed: i32, ...) -> i64 @abi(.c);
+Zero     :: (...) -> i64 @abi(.c);
 ```
 
 A signature with a body is a definition and a bodyless one is a function-type
-alias. `abi(...)` states a convention rather than a body, so it appears on
+alias. `@abi(...)` states a convention rather than a body, so it appears on
 both.
 
-The tail joins the type's identity. `(fixed: i32) -> i64 abi(.c)` and
-`(fixed: i32, ...) -> i64 abi(.c)` are different types, and so are
-`() -> i64 abi(.c)` and `(...) -> i64 abi(.c)`; a function binds only to the one
+The tail joins the type's identity. `(fixed: i32) -> i64 @abi(.c)` and
+`(fixed: i32, ...) -> i64 @abi(.c)` are different types, and so are
+`() -> i64 @abi(.c)` and `(...) -> i64 @abi(.c)`; a function binds only to the one
 that states its own tail. A call through such a value states the fixed arguments
 and then as many tail arguments as it likes, each crossing under the promotions
 and the admissibility rule above. Every other function type is exact-arity.
@@ -3005,7 +3135,7 @@ operations that walk it are compiler-maintained contracts declared by
 ```
 
 ```sx
-sum :: (n: i32, ...) -> i64 abi(.c) {
+sum :: (n: i32, ...) -> i64 @abi(.c) {
     ap: @VaList = ---;
     @vaStart(*ap);
     defer @vaEnd(*ap);
@@ -3053,9 +3183,9 @@ only in an effective-C signature. The rule is independent of a `...` tail —
 a signature that takes a list needs none of its own:
 
 ```sx
-vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 extern;
+vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 @extern();
 
-sx_vsum :: (n: i32, ap: @VaList) -> i64 export {
+sx_vsum :: (n: i32, ap: @VaList) -> i64 @export() {
     total: i64 = 0;
     for i in 0..n { total += xx @vaArg(i32, *ap); }
     return total;
@@ -3076,7 +3206,7 @@ from an `ap: @VaList` local or parameter, `f(fmt, ap.*)` from an internal
 value copy:
 
 ```sx
-relay :: (fmt: [*:0]u8, ...) -> i32 abi(.c) {
+relay :: (fmt: [*:0]u8, ...) -> i32 @abi(.c) {
     ap: @VaList = ---;
     @vaStart(*ap);
     defer @vaEnd(*ap);
@@ -3263,9 +3393,9 @@ isReady : ValueListenable(bool) = map(
   `& | ^ ~`, and `<< >>` with an untyped left operand) — fold exactly at
   compile time, in 128-bit arithmetic. Only the folded value takes a type, and
   it must fit it: its destination's type, through `?` as well, or its typed
-  peer's type, and `i64` without either. An explicit cast (`.(T)`, `xx`)
+  peer's type, and `i64` without either. An explicit cast (`as T`, `xx`)
   converts it, truncating; within a larger operand the cast is no destination,
-  so `({ 300 }).(u8)` converts the block's `i64` `300` to `44`.
+  so `({ 300 }) as u8` converts the block's `i64` `300` to `44`.
   `f : u64 = 0xFFFF_FFFF_FFFF_FFFF / 2` is `9223372036854775807`,
   `d : i8 = 100 + 100` is refused because `200` does not fit `i8`, and
   `m : u8 = ~0` is refused because `-1` does not fit `u8`. A value outside 128
@@ -3307,7 +3437,7 @@ pair := 0.0 - 1.0;
 - Pointer conversions follow §Pointer Types.
 
 **Implicit float → integer** — a float flowing into an integer-typed slot
-without `xx` / `.(T)`:
+without `xx` / `as T`:
 
 - An **integral** compile-time float **folds** to its integer, whether written
   as a literal or as a const expression: `y : i64 = 4.0` ≡ `y : i64 = 4`,
@@ -3318,39 +3448,39 @@ without `xx` / `.(T)`:
   (folds), `5.0 / 2.0` is `2.5` (errors) — never integer truncating division.
 - A **non-integral** compile-time float — literal or const expression — is a
   **compile error**: `y : i64 = 1.5` → "cannot implicitly narrow non-integral
-  float '1.5' to 'i64'; use an explicit cast (`.(i64)`)". A count slot has
+  float '1.5' to 'i64'; use an explicit cast (`as i64`)". A count slot has
   no cast escape and phrases its rejection as "array dimension must be an
   integer, but '…' is a non-integral float".
 - A **runtime** float (one with no compile-time value) is unaffected — narrow
-  it explicitly with `xx` / postfix `.(T)`.
+  it explicitly with `xx` / `as T`.
 
-**Explicit (narrowing)** — requires `xx` prefix (or postfix `x.(T)`):
+**Explicit (narrowing)** — requires `xx` prefix (or `x as T`):
 - Integer to narrower integer (`i32` → `u8`)
 - Signed to unsigned (`i32` → `u32`)
 - Float to narrower float (`f64` → `f32`)
 - Float to any integer (`f64` → `u16`) — always **truncates**, integral or not
   (`y : i64 = xx 1.5` → 1); this is the escape hatch from the implicit rule above.
   A NaN, or a value whose truncation is outside the integer type, is a compile
-  error where the conversion is evaluated at compile time (`1e30.(i32)`, or
+  error where the conversion is evaluated at compile time (`1e30 as i32`, or
   inside a `@run`); at run time the language does not define its result
 - Unsigned to signed of same or narrower width (`u8` → `i8`)
 
 `bool` is not numeric: it converts to and from integers and floats only
-explicitly. `b.(T)` is `1` for `true` and `0` for `false`; `n.(bool)` is
-`n != 0`, so `2.(bool)` is `true`.
+explicitly. `b as T` is `1` for `true` and `0` for `false`; `n as bool` is
+`n != 0`, so `2 as bool` is `true`.
 
 Function values carry their parameter types, return type, calling convention and
 C-variadic tail. A matching function slot takes the value unchanged. Raw function
 addresses use `@reinterpret(T, function)` with a pointer-sized destination.
 
-An error value's `.(T)` conversion to an integer reads its `i32` discriminant,
+An error value's `as T` conversion to an integer reads its `i32` discriminant,
 then applies the integer conversion to `T`; a member's payload is not read.
 
 The three explicit integer operations have distinct contracts:
 
 | Operation | Result |
 |---|---|
-| `value.(T)` | Converts silently, truncating excess bits; `300.(u8)` is `44`. |
+| `value as T` | Converts silently, truncating excess bits; `300 as u8` is `44`. |
 | `math.checkedCast(T, value)` | Preserves the mathematical value or raises `math.MathError.OutOfRange`. |
 | `@reinterpret(T, value)` | Reads the same bytes as `T`; source and destination must have equal, non-zero size. |
 
@@ -3358,7 +3488,7 @@ The three explicit integer operations have distinct contracts:
 (`modules/std/math.sx`) takes an integer destination type and an integer
 value, `@int` widths included. Any other type is a compile error. It raises
 `.OutOfRange` when `v` is outside `[T.min, T.max]`, and otherwise returns
-`v.(T)`. It is an ordinary generic function: the result uses ordinary error
+`v as T`. It is an ordinary generic function: the result uses ordinary error
 handling (`try`, `catch`, or destructuring), and an out-of-range constant
 raises `.OutOfRange` when the call runs, at run time or under `@run`. For
 `byte :: (n: i64) -> (u8, !math.MathError) { return try math.checkedCast(u8, n); }`,
@@ -3395,9 +3525,8 @@ An explicit `xx` in a comparison still takes its target from the OTHER operand:
 `t : <type of a> = xx b; a == t`. A comparison yields `bool`; the surrounding
 context is never the target of an operand.
 
-Only a modeled conversion converts, implicitly or through `.(T)`. When the
-explicit built-in ladder has no conversion, it tries the user `Into` / `@convert`
-implementation; if neither applies, the pair is a compile error
+Only a modeled conversion converts, implicitly or through `as T`. A pair the
+built-in ladder does not convert is a compile error
 (`no conversion from 'A' to 'B'`). Equal storage size grants no conversion.
 Dest-inferred `xx` is also an error when the value is already the slot type
 (`already 'i64'`) or an implicit conversion already applies
@@ -3409,113 +3538,80 @@ the layout struct; `@Slice(T, Len)` is the parameterized slice type constructor.
 Address reads use a pointer-sized integer; a different integer width requires
 a separate integer conversion.
 
-### Postfix Cast `expr.(T)`
+### Casts `x as T` and `x as? T`
 
-`expr.(T)` converts `expr` to the written compile-time type `T` — the
-explicit-target form of `xx`, sharing its entire engine: the same coercion
-ladder, one engine rather than a second cast. "Safe" means
-**well-defined**, not value-preserving: `1000.(i8)` truncates by definition.
+`x as T` converts `x` to the written compile-time type `T`. It is the
+explicit-target form of `xx` and uses the same coercion ladder. It is
+static: it never panics, never reads an `any` and never calls `Into`.
+"Safe" means **well-defined**, not value-preserving: `1000 as i8`
+truncates by definition.
 
-An INTERFACE target `expr.(I)` is the explicit view coercion (see
-Constraints and Interfaces §5.2): a conforming lvalue borrows in
-place, a `*Concrete` receiver borrows its pointee, a `*I` receiver
-loads the stored handle, an `I` receiver copies the handle. A
-concrete rvalue is a compile error — the target never invents a temp.
-The postfix is optional when the destination is already I-typed.
-There is no allocating form. A CONSTRAINT target refuses (no runtime
-values). A soft interface target on a concrete receiver is the
-conformance PROBE; an interface-to-interface conversion is RE-ERASURE
-— both defined in Constraints and Interfaces.
+`x as? T` asks an ERASED value at run time — an `any`, an interface value
+or an `@OpenSet` value — whether it holds a `T`. Its type is `?T`: the
+value on a match, `null` otherwise. The target always takes one optional
+level and never flattens, so `av as? ?i64` is `??i64`.
+
+`as` and `as?` bind tighter than every other binary operator, `catch` and
+`??` included, and looser than the unary operators and the postfix
+operators. They chain left to right. A `?` glued to `as` makes the query, and
+a spaced `?` opens an optional target.
 
 ```sx
-b := a.(i8);            // narrow (truncates)
-v := f.(i64);           // float → int
-p := raw.(*Point);      // pointer bitcast; composite targets parse: *T, []u8, ?T
-o := 5.(?i64);          // optional wrap
-s := dog.(Speaker);                    // handle over dog's own storage
-x.(u8).(i64)            // postfix chains left to right
--x.(i8)                 // postfix binds tighter: -(x.(i8))
+b := a as i8;               // narrow (truncates)
+v := f as i64;              // float → int
+p := raw as *Point;         // pointer bitcast
+o := 5 as ?i64;             // optional wrap
+s := dog as Speaker;        // handle over dog's own storage
+x as u8 as i64              // (x as u8) as i64
+-x as i8                    // (-x) as i8
+(p as *i64).*               // a postfix operator needs the parentheses
+n := av as? i64 ?? 0;       // the query, with a default
+w := (av as? Widget)?!;     // the query, or stop the program
 ```
 
-The target is exactly one **compile-time** type (a runtime-`Type` target
-would make the expression untypeable). `56.(i8)` lexes as a cast (never a
-float); `0..(5)` stays a range.
+The target is exactly one **compile-time** type. A cast of a compile-time
+constant is a compile-time constant with the value the run-time cast
+computes, so `G : u8 = K as u8;` initializes a global. `x as T` where `x`
+already is `T` warns in code that is not generic, unless `x` is an untyped
+literal.
 
-A cast of a compile-time constant is a compile-time constant with the value
-the run-time cast computes, so `G : u8 = K.(u8);` initializes a global.
+An INTERFACE target `x as I` is the explicit view coercion (see
+Constraints and Interfaces §5.2): a conforming lvalue borrows in place, a
+`*Concrete` receiver borrows its pointee, a `*I` receiver loads the stored
+handle, an `I` receiver copies the handle. A concrete rvalue is a compile
+error — the target never invents a temp. There is no allocating form. A
+CONSTRAINT target refuses (no runtime values).
 
-**Interface and boxed views.** `p.(@Interface)` retrieves `{ctx, typeId}`
-field-wise from a handle; `av.(@Any)` retrieves `{data, typeId}` from a box.
-These are modeled conversions. An interface handle's other concrete targets
-use the checked downcast (see the assertion temperaments);
-the recovery targets — a pointer type (`p.(*T)`, the typed ctx read; `T`
-must be a CONCRETE type or `void` — a pointer-to-interface target is refused,
-since ctx addresses the referent),
-`@Interface`, `any` (a handle boxes as its referent), and
-another interface (re-erasure) — are conversions and pass through.
+**What `as` takes from an erased value.** From an `any`, `as` gives only
+`any` and the raw view `@Any` (`{data, typeId}`, built field-wise). From an
+interface value, it gives `*void` (the raw ctx), `@Interface`
+(`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
+set value, it gives `any`. Each converts to an optional as it converts to
+the payload: to its own type (`s as ?Speaker`) or to one of these targets
+(`s as ?*void`). An optional receiver converts to an optional (`o as ?B`
+maps the conversion, under these rules, over a present payload) or to
+`any`. Every other target of an erased value is a compile error that names
+the `as?` of the payload (`av as ?i64` names `as? i64`).
 
-`p.(?*T)` is the SOFT ctx recovery — the pointer target under the soft
-temperament. It asks the DOWNCAST's question (is the receiver a `T`?) and
-answers it with a pointer: `*T` addressing the receiver's own ctx on a
-match, `null` otherwise. It BORROWS where `p.(?T)` copies the value out,
-and it CHECKS where `p.(*T)` reinterprets ctx unconditionally. The pointee
-names the type to test, so it must be a concrete one: `?*void` and a
-pointer-to-interface pointee are refused.
+**The queries.** `as?` takes only an erased receiver; a concrete receiver
+is a compile error, also in a generic body (branch with `inline if T is P`
+there), and so is an optional receiver (unwrap it first):
 
-On an **`any` receiver** the assertion has three temperaments:
+1. `av as? T` — an `any`: an exact `TypeId` compare, a copy on a match. An
+   interface or an open set target is refused, since a box always holds a
+   concrete value.
+2. `s as? Dog` — an interface value: a copy of its concrete value.
+3. `s as? *Dog` — an interface value: its ctx as a `*Dog`, a checked borrow.
+   `*void` and a pointer to an interface are refused.
+4. `r as? Seeker` — an interface value: re-erasure, one runtime read of the
+   conformance table of `Seeker`.
+5. `v as? Label` — an open set value: a tag compare, a copy of the member.
 
-- **`.(T)` consumed via the error channel = graceful**: the assertion is
-  failable `(T, !CastError)`; `try av.(i64)` propagates (`CastError.mismatch`
-  merges into an inferred `!` caller and is accepted by any named channel
-  holding it), `av.(i64) catch 0` falls back,
-  `av.(i64) catch |e| { … }` binds the error. Only a DIRECT assertion operand
-  is consumed — an assertion nested in a call argument stays unconsumed.
-- **`.(T)` unconsumed = panic on mismatch**: `v := av.(i64);` yields the
-  value on a tag match and otherwise prints `type assertion failed at
-  file:line: expected T, got U` (runtime type names) and exits 1. This is
-  a carve-out from the unconsumed-failable rule, scoped to assertion
-  forms — the implicit handler is `catch { panic }`, never a silent
-  default.
-- **`.(?T)` = soft**: mismatch is a *value* — `null` — never a failure or
-  panic; the optional IS the check (comma-ok parity). The asserted type is
-  the inner `T`, the result exactly `?T`, composing with the optional
-  toolbox: `av.(?f64) ?? 9.5`, `if v := av.(?i64) { … }`, `== null`.
-
-`@cast(T, av) -> T` spells the unconsumed temperament and reports its own
-call site.
-
-**`av.(@Any)` is the raw-view retrieval, not an assertion** — the one
-target exempt from the three temperaments: it answers the view's own
-`{data, typeId}` pair, built field-wise (name-AND-shape gated, so only
-the std `@Any` shape triggers). The exemption is the bare postfix
-target only: the soft form `.(?@Any)` still asserts the boxed payload,
-and `@unbox(T, av)` is the unchecked read for EVERY target, `@Any`
-included (a generic `(av: any) -> $T { @unbox(T, av) }` depends on it).
-`@rawMakeAny(r.typeId, r.data)` reassembles a working view from the
-pair.
-
-**Optional chaining**: `o?.(T)` maps the cast over an optional receiver —
-chain-null is ALWAYS a value (`null` result, type `?T`), never a failure;
-the regime applies to the payload. A typed `?U` receiver maps the
-conversion (never fails: `ap?.(i64)` is `?i64`); a `?any` receiver maps the
-assertion with the same three temperaments, each judging only a PRESENT
-payload: `try o?.(i64)` is `(?i64, !CastError)` (null → null, match →
-value, present mismatch → raises), unconsumed `o?.(i64)` panics only on a
-present mismatch, and `o?.(?i64)` conflates chain-null and mismatch-null.
-`??` consumes no assertion: `o?.(i64) ?? 0` defaults the null of the
-unconsumed form, and a present mismatch panics.
-An optional TARGET flattens — `ap?.(?i64)` is `?i64`, one null level, never
-`??i64`. An unchained `.(T)` on an optional receiver is a compile error
-pointing at `?.(T)` / unwrap-first, and `x?.(T)` on a non-optional receiver
-is likewise refused. Unchecked unboxing is `@unbox`; `xx av` is refused
-naming the three readings.
-An **interface-handle** receiver's checked downcast (`p.(Square)`) is live:
-a handle carries its referent's `typeId` word and reads as its
-`{ctx, typeId}` prefix view, and the check is a compare against that
-word — a target the receiver's interface has no conformer for simply
-never matches. The same three temperaments apply (`try p.(Square)` /
-unconsumed panic / `p.(?Square)` soft). See the handle-receiver
-paragraph above for the recovery targets that bypass the downcast.
+`(x as? T)?!` gives the value or stops the program through `@panic`
+(SIGABRT): `type assertion failed: expected T, got U`, with the site, the
+written target and the type the value holds, a failed re-erasure included.
+A match is the answer, also when it is a null pointer or an empty slice.
+`@unbox(T, av)` is the unchecked read of a box, and `xx av` is refused.
 
 ---
 
@@ -4051,8 +4147,8 @@ There, the source decides. An open-set value carries its member inline, so a
 target that declares membership in that set is a tag check over storage the value
 already holds: `write` compares the slot tag and copies the payload on a match.
 The target's own shape says what another tag answers — a member panics, an
-optional of a member answers null — the same distinction `v.(Label)` and
-`v.(?Label)` spell explicitly.
+optional of a member answers null — the same distinction `(v as? Label)?!` and
+`v as? Label` spell explicitly.
 
 An **interface** target is one of the modeled conversions: the source coerces to
 a handle per §5.2 and `write` fills the three words.
@@ -4062,7 +4158,7 @@ unmodeled concrete leaf is refused. It is a handle to its referent, not the
 referent's value, so no concrete value is available for the formation write. The
 refusal is located where the expression is written, in both argument and
 dot-receiver spellings. The explicit downcast reads the referent out
-(`h.(Round)`, `h.(?Round)`), and what it yields forms like any other value.
+(`(h as? Round)?!`, `h as? Round`), and what it yields forms like any other value.
 
 A set target answers in the terms it decides by whatever the source is: a type
 that never declared itself into the set is refused as a non-member.
@@ -4282,9 +4378,9 @@ module that imported no such set is told so rather than handed one, and one that
 see two is asked which.
 
 Every position that names a type asks that same question. A module that declares
-a name of its own reaches its own — asking `v.(?Panel)` where this module declares
+a name of its own reaches its own — asking `v as? Panel` where this module declares
 `Panel` is asking about this module's, whatever other modules spell it — and a
-qualified target reaches the module it names (`v.(?compose.Row)`).
+qualified target reaches the module it names (`v as? compose.Row`).
 
 A member is an ordinary standalone type: constructible (`Label{ text = "x" }`),
 with its own `@sizeOf`, its own methods, and no wrapper around it. `Self` inside
@@ -4402,7 +4498,7 @@ v: View = source;   // an independent slot carrying Label
 ```
 
 The same coercion applies wherever a set is the expected type: an assignment, an
-argument, a `return`, a field initializer. `value.(P)` is the **explicit** spelling
+argument, a `return`, a field initializer. `value as P` is the **explicit** spelling
 of that same conversion — never required where the expected type already supplies
 `P`, and accepting exactly what formation accepts.
 
@@ -4478,7 +4574,7 @@ v = Panel{ title = "panel" };
 @typeOf(v);        // Panel
 ```
 
-`v.(any)` is the raw polymorphic view a set has: the member's address **inside the
+`v as any` is the raw polymorphic view a set has: the member's address **inside the
 slot**, and the member's own type. Nothing allocates and no payload is copied — the
 view borrows the slot, so it answers for the member carried there and is valid
 exactly as long as that slot is. Every boxing position agrees with that spelling —
@@ -4486,16 +4582,11 @@ an `any` local, an `any` argument, a formatted value — so a set value is never
 as the set anywhere `any` is. A set value is not an interface handle: it has no
 `@Interface` view, and `any` is the one it has.
 
-Because a box holds the member, **no `any` holds a set value**, and each assertion
-form answers from its own contract. `av.(View)` states that a box holds one, which
-nothing can make true, so it is refused where it is written — through a type
-parameter instantiated at a set, through a `?any` chain, and in the consumed forms
-(`try av.(View)`, `av.(View) catch …`), which are that same assertion with a failure
-channel. `av.(?View)` is a question, not a statement, so it stays total and
-answers `null` for every box, as does the chained `o?.(?View)`: generic code that
-probes keeps working when it is instantiated at a set. An **optional** of a set is
-an ordinary value — a box of `?View` holds what it was given, and `xx` recovers it
-as that.
+Because a box holds the member, **no `any` holds a set value**, so
+`av as? View` could only answer null. It is refused where it is written, also
+through a type parameter instantiated at a set. An **optional** of a set is an
+ordinary value — a box of `?View` holds what it was given, and `av as? ?View`
+recovers it as that.
 
 The numbering is written at the freeze, so a compile-time evaluation that asks
 what a set value is **waits** for it (§6.9) and reads the same answer the running
@@ -4504,22 +4595,22 @@ program reads.
 **Reading a member back out.** A slot carries one member and its tag says which, so
 asking a set value for a member is one compare against that member's tag, and the
 answer is the member's own value — a **copy** read out of the payload, with its own
-fields and its own methods. The two temperaments are the ones every checked
-conversion has: `v.(Label)` **states** that the slot carries a `Label` and panics on
-another member, naming the member actually carried; `v.(?Label)` **asks**, and
+fields and its own methods. The two spellings are the ones every query
+has: `(v as? Label)?!` **states** that the slot carries a `Label` and panics on
+another member, naming the member actually carried; `v as? Label` **asks**, and
 answers `null` on another member.
 
 ```sx
 v: View = Panel{ title = "panel" };
-p := v.(Panel);        // the Panel it carries
-v.(?Label);            // null — it carries a Panel
-v.(Label);             // panics: expected Label, got Panel
+p := (v as? Panel)?!;        // the Panel it carries
+v as? Label;            // null — it carries a Panel
+(v as? Label)?!;             // panics: expected Label, got Panel
 ```
 
 A target that never declared itself into the set is refused: membership is a
 declaration, so no tag ever selects that type and no value of the set is ever one.
-`xx` cannot spell this conversion at all — reading a member out can fail, and `xx`
-states no temperament — so the spellings that do are what the refusal names.
+Neither `xx` nor `as` spells this conversion — reading a member out can fail —
+so the refusal names `as?`.
 
 The downcast is also how a method the set cannot dispatch is reached: a required
 method mentioning `Self` past the receiver has no caller-side type on a set value,
@@ -4551,7 +4642,7 @@ of the slot and is unmoved by that.
 
 **Unwritten slots.** A set-typed location left `---` has an undefined tag until
 formation or an `@Init.write` fills it, and consulting that tag — dispatch,
-`@typeOf`, a type switch, a downcast, `.(any)` — is **undefined behavior**. There is
+`@typeOf`, a type switch, a downcast, `as any` — is **undefined behavior**. There is
 no poison tag, no default-arm trap, and no dispatch-time check; writing before
 publishing is the discipline. The other way to reach a tag that means nothing is a
 wrong `xx` force from an `any` (`xx a : ?View` where the box holds something else),
@@ -4759,7 +4850,7 @@ All bitwise operators work on integer types, and `&`, `|` and `^` also on two
 A shift happens in the LEFT operand's own width — there is no promotion to a
 wider type — so the amount must be less than that width. A constant amount that
 is negative or at least the width is refused where it is written; widen the
-operand first (`x.(u32) << 16`) to shift further.
+operand first (`x as u32 << 16`) to shift further.
 
 ```sx
 x := 0xFF & 0x0F;   // 15  — AND
@@ -4792,24 +4883,36 @@ Everything in `sx` is expression-oriented where possible.
 
 | Prec | Operators | Notes |
 |------|-----------|-------|
-| 10 (highest) | `*`, `/`, `%` | multiplication, division, modulo |
-| 9 | `+`, `-` | addition, subtraction |
-| 8 | `<<`, `>>` | shifts |
-| 7 | `<`, `<=`, `>`, `>=`, `==`, `!=` | comparisons (chainable) |
-| 7 | `is`, `in` | type classification / membership; non-chaining |
+| 12 (highest) | `as`, `as?` | cast and checked query ([§Casts](#casts-x-as-t-and-x-as-t)), left-associative |
+| 11 | `catch` | fallback of a failable (`x catch \|e\| fallback`, §12), right-associative |
+| 10 | `??` | default: optional payload (§2), right-associative |
+| 9 | `*`, `/`, `%` | multiplication, division, remainder |
+| 8 | `+`, `-` | addition, subtraction |
+| 7 | `<<`, `>>` | shifts |
 | 6 | `&` | bitwise AND |
 | 5 | `^` | bitwise XOR |
 | 4 | `\|` | bitwise OR |
-| 3 | `and` | logical AND (short-circuit) |
-| 2 | `or` | logical OR (short-circuit) |
-| 1 (lowest) | `??` | default: optional payload (§2); right-associative |
+| 3 | `<`, `<=`, `>`, `>=`, `==`, `!=` | comparisons (chainable) |
+| 3 | `is`, `in` | type classification / membership, non-chaining |
+| 2 | `and` | logical AND (short-circuit) |
+| 1 (lowest) | `or` | logical OR (short-circuit) |
 
-`try` is a unary prefix in the same tier as `xx` / `*` / `-` / `!` / `~`
-(tighter than every binary operator, including `??`), and so is a jump
-([§Jumps](#jumps)); `?!` is postfix
-force-unwrap and `catch` is a postfix attached to a failable expression. So
-`try find(k) ?? 0` parses as `(try find(k)) ?? 0`. See
-[§12 Error Handling](#12-error-handling).
+Tiers 9 to 4, 2 and 1 are left-associative, and tier 3 chains its
+comparisons ([§Chained Comparisons](#chained-comparisons)). The unary
+prefixes `-`, `--`, `*`, `!`, `~`, `xx` and `try` bind tighter than every
+binary operator. A jump ([§Jumps](#jumps)) stands at unary position on the
+right of a binary operator, and the operand of `return` or `raise` is a whole
+expression. The postfix forms (a call, an index, a `.field`, the force-unwrap
+`?!`) bind tighter than a prefix. So `try find(k) ?? 0` is
+`(try find(k)) ?? 0`, `x & mask == 0` is `(x & mask) == 0`, and `a ?? b + c`
+is `(a ?? b) + c`.
+
+`is` and `in` chain with no operator of their tier: `a is T == b`,
+`a == b is T` and `a in b in c` are parse errors, and parentheses give the
+grouping (`(a is T) == b`). The right of `is` is a type, so an operator of
+tiers 4 to 12 directly after it is a parse error as well: `a is T & b` is
+written `(a is T) & b`. See [§12 Error Handling](#12-error-handling) for
+`catch`.
 
 ### Arithmetic
 Standard infix: `+`, `-`, `*`, `/` with usual precedence (`*`/`/` before `+`/`-`).
@@ -4838,9 +4941,9 @@ implicitly to the lane type, and is refused otherwise: `x` enters `i64` lanes,
 `w` does not enter `i32` lanes. An untyped operand beside a vector takes the
 lane type. A shift keeps its left operand's type. A shift whose left operand is
 untyped is itself untyped: it takes a typed peer's type, an integer
-destination's type or an explicit cast's type (`.(T)`, `xx`), and is `i64`
+destination's type or an explicit cast's type (`as T`, `xx`), and is `i64`
 otherwise. With `n : u8`, `z : u16 = (1 << n) + 1` shifts in `u16`, and
-`((1 << n) >> 2).(u8)` in `u8`.
+`((1 << n) >> 2) as u8` in `u8`.
 
 **Opposite signedness.** A comparison of integers of opposite signedness with
 no common type is exact: a negative signed operand is less than every unsigned
@@ -4860,7 +4963,7 @@ Mixed operators are allowed: `a < b <= c > d` means `a < b and b <= c and c > d`
 
 `is` asks whether the left operand's type satisfies the static description on
 the right. It is a reserved infix keyword at comparison precedence, and it does
-**not** chain: `a is int is bool` is a parse error.
+**not** chain: `a is int is bool` and `a is int == true` are parse errors.
 
 ```sx
 n : i64 = 5;
@@ -4902,7 +5005,7 @@ evaluated, so its side effects happen.
 **An `any`** reads its runtime TAG: tag identity, category, per-pair
 conformance, and membership all answer from the tag. An `any` holding a `Type`
 answers `at is type` — the tag is `Type`, and `is` does not peel it. Classifying
-the held type unboxes first: `at.(?Type)` is the total form, and `av.(Type)`
+the held type unboxes first: `at as? Type` is the total form, and `(av as? Type)?!`
 panics on a value-holding `any`. (`@typeName` peels a `Type`-holding `any`; `is`
 reads the tag.)
 
@@ -5072,7 +5175,7 @@ Available categories: `int`, `signed`, `unsigned`, `float`, `bool`, `string`, `v
 > silently dead arm. Unknown names and value patterns are pointed
 > compile errors.
 
-Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm; `@as(i64, val)` / `@as(f64, val)` in the `int`/`float` arms width-dispatch over the arm's tag set. An EXACT-tag walk asserts with `val.(T)`.
+Inside a category arm the subject stays an `any` and the matched `type` a runtime `Type` — arms handle the value through the runtime reflection surface (the table-backed builtins, `any` views like `@field` / `@anyElement`, `@rawMakeAny`) with ONE compiled body per arm. An EXACT-tag walk asserts with `(val as? T)?!`.
 
 #### Type Switch (`any` subjects)
 
@@ -5095,7 +5198,7 @@ match av {
 - **Concrete arms** name one type — named, builtin, or a composite type
   expression — resolved by the same resolver every type position uses
   (aliases are transparent). An optional `|v|` capture binds exactly what
-  `v := av.(T)` produces, with the tag pre-proven by the switch: no panic
+  `v := (av as? T)?!` produces, with the tag pre-proven by the switch: no panic
   path. Works in value position.
 - **Category arms** (`int`, `signed`, `unsigned`, `float`, `struct`, `enum`,
   `union`, `slice`, `array`, `pointer`, `vector`, `optional`, `error`,
@@ -5133,7 +5236,7 @@ match av {
 type param** selects its arm at lower time — the siblings are dropped
 whole, exactly like `inline if` branch elimination. Each kind arm may
 therefore use kind-specific operations that would not type-check for other
-kinds (`x.len` in a slice arm, `x.(@Interface)` in an interface arm):
+kinds (`x.len` in a slice arm, `x as @Interface` in an interface arm):
 
 ```sx
 free :: ufcs (a: Allocator, x: $T) {
@@ -5603,12 +5706,12 @@ if handler := btn.onClick {
 A `|…|` literal allocates nothing: its env is the value, living wherever the
 binding, parameter, or temporary lives. Heap enters at `mem.closure(f, alloc)` and
 only there, defaulting to `context.allocator` — the compiler initializes
-`context` with the default `mem.CAllocator` (malloc/free wrapper) at the start of `main()`, and
+`context` with the default `mem.SystemAllocator` (malloc/free wrapper) at the start of `main()`, and
 `push Context` overrides it. An auto-promoted function or empty lambda funds
 nothing.
 ```sx
 base  := 10;
-arena := mem.Arena.init(context.allocator, 4096);
+arena := mem.Arena.init(4096);
 f  := |x: i64|_{ base } -> i64 x + base;   // env in f's storage
 cb := mem.closure(f, arena);                   // env copied into the arena
 ```
@@ -5754,7 +5857,7 @@ scaffold() { chatList(); };                    // defaults skipped, block binds 
 - **`return` is local**: a `return` inside the block returns from the
   closure, never from the enclosing function (no non-local return).
 - **Chain continuation**: after the block's closing `}`, **dot-led** postfix
-  continues the chain — member access, UFCS call, and `.(T)` cast all apply to
+  continues the chain — member access, UFCS call, and `as T` cast all apply to
   the call's result: `f(x) { … }.modifier()`, `emit.column(4) { … }.emit();`.
   The `.` may sit on the next line. Only `.` continues the postfix chain; infix
   reads on past the `}` like after any other value (`f() { … } + x` is an add).
@@ -5873,15 +5976,19 @@ A `push .{ ... }` literal is spread+patch: fields the literal does NOT name are 
 ```sx
 // std/mem.sx
 mem :: scope {
-    cAllocator : CAllocator = .{};
-    @context.extend allocator: Allocator = cAllocator;
+    kAllocator : SystemAllocator = .{};
+    @context.extend allocator: Allocator = kAllocator;
 }
 
-// std/io.sx
+// std/io.sx: a hosted target. A target with no OS (`.none`, `.sox`, `.uefi`)
+// has `kIo : SystemIo`, whose slots panic.
 io :: scope {
     threaded : Threaded = .{};
     @context.extend io: Io = threaded;
 }
+
+// std/core.sx
+@context.extend panic: PanicFn = defaultPanic;
 ```
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
 
@@ -5922,7 +6029,7 @@ sentinel, per the pointer contract.
 - **Assembly**: the compiler assembles the program's `Context` from every declaration in the compilation — there is no builtin prefix — in a deterministic order (sorted by declaring module path, then field name). Field offsets are program-specific — never rely on them across programs.
 - **Access is global and unconditional**: after assembly, `context.field` works in ANY module of the program with no import requirement. Imports gate existence only (an uncompiled module contributes nothing); there is no per-source scoping of context fields.
 - **One flat namespace, loud collisions**: two declarations with the same field name (or colliding with a builtin field) are a hard compile error naming both declaration sites.
-- **Defaults are mandatory and comptime-evaluable**: a declaration without a default — or with one that doesn't fold to a compile-time constant — is a compile error; the default context must be constructible before `main` runs. Defaults fold into `kDefaultContext`. An interface-typed field's default folds to the handle over a named module-scope global; any other initializer is refused there (see Constraints and Interfaces §6.6). `*T = null` is the idiom for pointer fields (`?*T = null` where checked absence is wanted); the root `push` in `main` is the idiom for wiring real values.
+- **Defaults are mandatory and comptime-evaluable**: a declaration without a default — or with one that doesn't fold to a compile-time constant — is a compile error; the default context must be constructible before `main` runs. Defaults fold into `kDefaultContext`. An interface-typed field's default folds to the handle over a named module-scope global; any other initializer is refused there (see Constraints and Interfaces §6.6). A function-typed field's default can name a function of that signature, and folds to its address. `*T = null` is the idiom for pointer fields (`?*T = null` where checked absence is wanted); the root `push` in `main` is the idiom for wiring real values.
 - **`push` semantics**: added fields patch exactly like builtin ones.
 - **Comptime**: `@run` bodies execute under a VM-LOCAL copy of the assembled default context (see Constraints and Interfaces, compile-time execution): an added field's default is readable at comptime; interface-typed fields reference VM-owned instances whose mutations are execution-local and discarded — comptime code cannot mutate globals (the VM reads globals into VM-local copies and never writes back).
 - **Cost guideline** (not enforced): reads are a constant-offset load and calls share the pusher's slot — the only growth cost is the spread-copy at `push` (and the per-fiber snapshot). Prefer one POINTER per concern (`*Ui`, `*Logger`) over fat inline values; a 2 KB inline field makes every push a 2 KB memcpy. Small inline value fields are fine.
@@ -6093,12 +6200,15 @@ error: 'intern' runs only at compile time — it cannot be called from the
   - Linear algebra: `math.Vec2`, `math.Vec3`, `math.Vec4`, `math.Quat`, `math.Mat4` (with `at`/`set`/`row`/`col`/`fromRows`/`fromCols`/`transpose`/`toRowMajor`/`fromRowMajor`, SIMD `mul`, `lookAt`), and `math.ClipSpace` (`OPENGL`, `ZERO_TO_ONE`, `REVERSE_Z`, `VULKAN`) passed to `Mat4.ortho` and `Mat4.perspective`.
 
 ### Memory
-- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`.
-- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
+- `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`, and `c.posix_memalign` (`c._aligned_malloc` and `c._aligned_free` on Windows). Sx code copies, fills and compares bytes with `@memcpy`, `@memmove`, `@memset` and `@memcmp`.
+- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`SystemAllocator` and its global `kAllocator`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
+- `Allocator.allocBytes(size, align)` gives `size` bytes at a multiple of `align`. The caller gives a positive power of two as `align` (`@alignOf(T)` for storage of `T`), and an allocator's fast path does not check it. Null answers a negative size or out of memory. `deallocBytes(ptr)` takes the pointer alone. `create`, `make`, `alloc`, `allocSlice`, `clone`, `cloneZ` and `resize` give `@alignOf(T)`, and `realloc` gives its `align`.
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
 
+- `@trap() -> noreturn` — stops the program with the target's trap instruction (`llvm.trap`). A `@run` that reaches it is a compile-time error.
+- `@memcpy(dst: *void, src: *void, len: $T)` / `@memmove(dst: *void, src: *void, len: $T)` / `@memset(dst: *void, val: u8, len: $T)` / `@memcmp(a: *void, b: *void, len: $T) -> i32` — copy, fill and compare `len` bytes, declared by `modules/std/core.sx`. `len` is an integer of any type, and a call makes no monomorph. The compiler widens `len` to the target's `size_t`: a signed one sign-extends, an unsigned one zero-extends. `@memcpy` needs two ranges that do not overlap. `@memmove` permits overlap. `@memcmp` compares unsigned bytes: its result is less than 0, 0, or more than 0. The copy and fill forms are `llvm.memcpy`, `llvm.memmove` and `llvm.memset` with no test of `len`, so a constant length folds to plain loads and stores. `@memcmp` is a libc `memcmp` call: a constant `len` of 0 is the result 0 with no call, and any other `len` that is not a positive constant gets a `len == 0` test first. A `len` of 0 reads and writes no byte, so its pointers can be null. All five run under `@run`, where a negative `len`, or bytes that run past the end of the address space, is a compile-time error.
 - `@vaStart(list: *@VaList)` / `@vaArg($T: Type, list: *@VaList) -> T` / `@vaCopy(dst: *@VaList, src: *@VaList)` / `@vaEnd(list: *@VaList)` — the C-variadic cursor: `@vaStart` opens one over the tail arguments of the definition being lowered, `@vaArg` reads the next and advances, `@vaCopy` forks a second cursor at the first's position, and `@vaEnd` closes one. `@VaList` is opaque, owned by the function that declares it, and cannot escape the frame whose tail it reads; `T` is the type the C default argument promotions leave in the slot. A C `va_list` parameter is written by value as `ap: @VaList` in an effective-C signature and passed as the place it names; sx-internal forwarding is `ap: *@VaList`. Full rules under §Variadic Functions, The C-Variadic Tail. All five carry the `@` sigil: they are compiler-maintained contracts (§Lexical Structure, The `@` namespace) declared by `modules/std/core.sx`.
 
 ### Type Introspection
@@ -6110,15 +6220,15 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `@typeInfo(T).slice.sentinel` / `.array.sentinel` / `.manyPointer.sentinel` — the terminator `X` of `[:X]T`, `[N:X]T` and `[*:X]T` as a `?i64`, null for an unterminated shape; a single pointer's `.pointer.sentinel` is null.
 - `@typeInfo(tp)` accepts a **runtime `Type` value**: it loads the type's constant record from `__sx_type_infos` (one record per type, bytes matching the `TypeInfo` layout), so kind-first dispatch (`match @typeInfo(tp) { case .struct: |si| { … } }`) and every member read answer identically on compile-time and runtime `Type`s.
 - `@anyElement(elem: Type, av: any, idx: i64) -> any` — element view into an array/vector held by `av`: pure stride math, `{elem, @rawAnyData(av) + idx * @sizeOf(elem)}`. `elem` may be a compile-time type (the size folds to a constant) or a runtime `Type` (the size reads the runtime table). Bounds are the caller's responsibility (same OOB rule as the member views); vector lanes are packed, so the same stride walks both arrays and vectors.
-- `@rawAnyData(av: any) -> *void` / `@rawMakeAny(tp: Type, data: *void) -> any` — the raw layer over the `any` view's two words. The `{tag, data}` layout itself stays private; these are the stable contract, and `av.(@Any)` retrieves both words as one `{data, typeId}` pair (see Raw-view retrieval, §Postfix Cast). `@rawMakeAny` is UNCHECKED at runtime — the caller asserts `data` points at a live, aligned value of `tp` covering `@sizeOf(tp)` bytes — but a non-pointer `data` argument is a compile error. Three sharp edges: **tags are per-build values** (a serializer writes type names and re-resolves on load — never raw tags); **byte copies through the data pointer are shallow** (interior pointers — string/slice data, nested views — are not followed; a deep copy walks `@typeInfo`); **a view carries no lifetime** (assembling or copying a view never transfers or extends ownership of the referent).
+- `@rawAnyData(av: any) -> *void` / `@rawMakeAny(tp: Type, data: *void) -> any` — the raw layer over the `any` view's two words. The `{tag, data}` layout itself stays private; these are the stable contract, and `av as @Any` retrieves both words as one `{data, typeId}` pair (§Casts). `@rawMakeAny` is UNCHECKED at runtime — the caller asserts `data` points at a live, aligned value of `tp` covering `@sizeOf(tp)` bytes — but a non-pointer `data` argument is a compile error. Three sharp edges: **tags are per-build values** (a serializer writes type names and re-resolves on load — never raw tags); **byte copies through the data pointer are shallow** (interior pointers — string/slice data, nested views — are not followed; a deep copy walks `@typeInfo`); **a view carries no lifetime** (assembling or copying a view never transfers or extends ownership of the referent).
 - `@errorName(e: $T) -> string` — `Owner.Member` for the member an error value carries (`"FooError.D"`) — the composition `e.set.name`, `"."`, and `e.name` spell out. Reads the always-linked qualified-name table at the value's member id.
 - `@errorPayload(e: $T) -> any` — the live member's payload as an `any` VIEW of the channel's payload area (same borrow rules as the boxed-view family). A payload-free member views as `void`.
 - `@isFlags($T: Type) -> bool` — returns `true` if `T` is a flags enum (declared with `@flags`)
 - `@typeEq($A: Type, $B: Type) -> bool` — type equality (`@typeEq(i64, i64)` is `true`, distinct shapes are `false`); folds at compile time, so `inline if @typeEq(...)` is comptime-decidable
-- `@unbox($T: Type, v: any) -> T` — the boxed storage read AS `T`: an unchecked typed load through the view, with no tag check, so `T` must be the boxed type and a wider one overreads. The checked forms are the postfix assertions (`v.(T)` / `try v.(T)` / `v.(?T)`).
+- `@unbox($T: Type, v: any) -> T` — the boxed storage read AS `T`: an unchecked typed load through the view, with no tag check, so `T` must be the boxed type and a wider one overreads. The checked form is the query `v as? T` (and `(v as? T)?!`).
 - A boxed part view is an `any` value holding `{the part's type, a pointer to it inside the receiver}`. An addressable receiver is borrowed (mutations of it stay visible through a live view) and an rvalue receiver spills to a frame temp first, so a view is valid only while the storage it names lives. A wrong-kind tag or an index past the count is **undefined behavior** (in-bounds GEP — the caller gates on `@len`).
 - `@len(v: any) -> i64` — the receiver's part count: struct and union fields, enum variants, array elements, vector lanes, and the count a slice's or string's header carries. A `Type` receiver — spelled, or a runtime `Type` value — answers that type's part count (`@len(@Vector(3, f32))` is `3`, the one vector length the size tables cannot answer, since a vector's ABI size is pow2-rounded); a spelled type with no parts is a compile error, a runtime tag of such a kind answers 0.
-- `@field(v, idx)` selects a field by its index in the whole struct. For a statically typed struct and a compile-time integer index, the result has the field's own type and denotes its storage when the receiver is addressable; ordinary mutability checks apply. Out-of-range constant indices diagnose. Otherwise it returns an `any` view of the `idx`-th part `@len` counts: a member at its layout offset — a payload enum's members share the PAYLOAD offset (the header size, the same for every variant), a union's arms all sit at 0 — or an array, vector, slice, or string element, striding by the element size from the in-place storage or from the buffer a fat pointer names. Nested access chains by repeated calls with no copies. An arbitrary-width int member views under its TRUE (non-builtin) tag — dispatch consumers (`x.(f.type)`) monomorphize exactly; the `{}` formatter's builtin-width int arm does not match such a tag and prints `<?>`.
+- `@field(v, idx)` selects a field by its index in the whole struct. For a statically typed struct and a compile-time integer index, the result has the field's own type and denotes its storage when the receiver is addressable; ordinary mutability checks apply. Out-of-range constant indices diagnose. Otherwise it returns an `any` view of the `idx`-th part `@len` counts: a member at its layout offset — a payload enum's members share the PAYLOAD offset (the header size, the same for every variant), a union's arms all sit at 0 — or an array, vector, slice, or string element, striding by the element size from the in-place storage or from the buffer a fat pointer names. Nested access chains by repeated calls with no copies. An arbitrary-width int member views under its TRUE (non-builtin) tag — dispatch consumers (`x as f.type`) monomorphize exactly; the `{}` formatter's builtin-width int arm does not match such a tag and prints `<?>`.
 - `@inner(v: any) -> ?any` — an optional's payload, `null` when it is absent.
 
 Signedness is asked with `type is unsigned` (§The `is` Operator), which the `{}`
@@ -6128,18 +6238,17 @@ one.
 
 The type-only builtins — `@sizeOf`, `@alignOf`, `@typeName`, `@typeEq`, `@isFlags` — strictly require a **type** argument. A spelled type (`i64`, `*u8`, `Point`) or a generic type parameter (`T`) is accepted by all of them. A runtime `Type` value (`@typeOf(x)`, a `[]Type` element, a `Type`-typed local) is supported by the whole scalar family: `@typeName`, plus `@sizeOf`, `@alignOf`, and `@isFlags` — each reads a lazily-emitted, tag-indexed table (`__sx_type_sizes` / `_aligns` / `_flag_bits`; built only when a dynamic call site exists, so programs without runtime reflection carry no tables) — and `@typeEq`, which compares the canonical types read from the lazily-emitted, tag-indexed `__sx_canonical_types` table. Passing a non-Type VALUE (`@sizeOf(6)`, `@isFlags(true)`) is a compile-time error — `<builtin> expects a type, got '<type>'` — never a silent reinterpretation of the value's bits as a type.
 
-An `any` is accepted because it can hold either a value or a `Type`. `@typeName` consults the `any`'s runtime type-tag, not its payload: an `any` holding a *value* reports the type **of that value** (`av : any = 6` → `@typeName(av)` is `"i64"`), while an `any` holding a *`Type` value* (e.g. `@typeOf(x)` stored in an `any`) names the **held type**. This is the same tag the `{}` formatter reads, so `print(av)` and `@typeName(av)` agree on what `av` is. `is` reads that tag rather than peeling it: `at is type` is true for a `Type`-holding `any`, and classifying the held type unboxes first (`at.(?Type)`).
+An `any` is accepted because it can hold either a value or a `Type`. `@typeName` consults the `any`'s runtime type-tag, not its payload: an `any` holding a *value* reports the type **of that value** (`av : any = 6` → `@typeName(av)` is `"i64"`), while an `any` holding a *`Type` value* (e.g. `@typeOf(x)` stored in an `any`) names the **held type**. This is the same tag the `{}` formatter reads, so `print(av)` and `@typeName(av)` agree on what `av` is. `is` reads that tag rather than peeling it: `at is type` is true for a `Type`-holding `any`, and classifying the held type unboxes first (`at as? Type`).
 
 ### Type Conversion
-- Conversions are implicit, or they name the type with `expr.(T)`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion lowers to `@coerce`. Runtime-typed data travels as `any` and comes back through the assertion forms.
-- `@as($T: Type, v: $S) -> T` — the compiler's conversions of `v` to `T`: every arm of the coercion ladder except `Into` and the unchecked unbox. A boxed `v` converts by its runtime type; a pairing with no conversion stops the program naming both types.
+- Conversions are implicit, or they name the type with `expr as T`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion is the compiler's conversion ladder. Runtime-typed data travels as `any` and comes back through the assertion forms.
 - `@tag(v: $T)` — an enum value's tag: a typed enum's tag in its tag type; a boxed one as an `any` view typed by its tag type.
 - `@variant($E: Type, index: i64, payload: $P) -> E` — the `E` holding the variant `@typeInfo(E).enum.fields[index]` names, built as its construction `.name{payload}` builds it: the tag is the variant's value and `payload` converts to the variant's payload type. `index` is a compile-time integer, and a payload-free variant takes `{}` — so a variant chosen by reflection is built without spelling its name.
 - `variantIndex(av: any) -> ?i64` — the sequential ordinal of a boxed enum value's variant, null when its tag names none.
-- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`.
-- `@coerce($T: Type, v: $S) -> T` — the ladder `xx` and `.(T)` enter: `@as`, then `@convert` from the context allocator when the compiler's conversions make no progress.
+- `enumTagBits(av: any) -> i64` — the tag of a boxed enum value as an `i64`: a signed tag widens, an unsigned one converts.
+- `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`: `convert` runs with `context.allocator` bound to `alloc`. A context with no `allocator` field is not changed.
 - `@reinterpret($T: Type, v: $S) -> T` — `v`'s bytes read as a `T`. No conversion runs on either side: the value's storage is the result, byte for byte. `T` is a type known at compile time, and the pairing is admitted when `@sizeOf(T)` equals `@sizeOf(S)` and that size is not zero — any other pair is a compile-time error naming both sizes. The evaluator reads the same bytes, so a `@run` call folds to the same value compiled code computes.
-- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`. `p.(Q)` between interfaces is the handle build plus `@assert(<row present>, "re-erasure to 'Q' failed")` at the site.
+- `@assert(ok: bool, msg: ?string = null, site: @SourceSite = @caller)` — stops the program at `site` through `@panic` unless `ok`.
 
 ### Vectors
 - `@Vector($N: int, $T: Type) -> Type` — returns an LLVM vector type of `N` elements of type `T`
@@ -6168,7 +6277,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 ### Integers
 - `@int($N: int, .signed | .unsigned) -> Type` — returns the integer type of width `N` (1 to 64); `@int(8, .signed)` is `i8`
 - `u7`, `u15`, `u31`, `u63` — narrow unsigned aliases in `modules/std/core.sx` (re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`, `@int(31, .unsigned)`, and `@int(63, .unsigned)`.
-- `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10.(u8))` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
+- `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10 as u8)` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
 - `modules/std/endian.sx` (`endian :: scope`, explicit import) provides byte-order conversion (`endian.Order` `.little`/`.big`, `endian.native`, `endian.toOrder`/`fromOrder`, `endian.toLittle`/`fromLittle`, `endian.toBig`/`fromBig`), unaligned slice reads/writes (`endian.read($T, src, $order)`, `endian.write(dst, value, $order)`), fixed-size byte encoding (`endian.bytes(value, $order)`), and `Writer` streaming (`endian.writeEndian` / UFCS `w.writeEndian(value, $order)`) for 8/16/32/64-bit integers and IEEE-754 floats (`f32`, `f64`).
 
 ---
@@ -6216,8 +6325,8 @@ level where code goes dead:
 
 ```sx
 inline match @host.os {
-    case .macos: errnoLocation :: () -> *i32 extern libc "__error";
-    case .linux: errnoLocation :: () -> *i32 extern libc "__errno_location";
+    case .macos: errnoLocation :: () -> *i32 @extern(libc, "__error");
+    case .linux: errnoLocation :: () -> *i32 @extern(libc, "__errno_location");
     else:        @error("errnoLocation: unsupported target — add its libc symbol.");
 }
 ```
@@ -6277,17 +6386,44 @@ response :: @run format(...);  // compile time
 response := format(...);       // mutable, runtime
 ```
 
-### `@isComptime()`
+### The `@comptime` namespace
 
-`@isComptime() -> bool` answers which machine is running the code: `true` under
-the comptime evaluator, `false` in compiled code. One lowered body serves both
-stages, so the answer is the backend's rather than a fold — in the binary the
-call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
-into the binary, and a function that only such an arm calls is not in the
-runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
-the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
-namespace) declared by `modules/std/core.sx`, which uses it in `@panic` to exit
-the compiler where a compiled panic aborts.
+`@comptime` is the `@`-rooted scope of the compiler's services to code that
+runs at compile time (§Lexical Structure, The `@` namespace).
+`modules/std/core.sx` declares its block, and `modules/std/fs/comptime.sx`
+declares the nested `fs` scope in a block of its own:
+
+```sx
+@comptime :: scope {
+    active :: () -> bool @get;
+    malloc :: (size: i64, align: i64) -> *void;
+    free :: (ptr: *void);
+}
+```
+
+- `@comptime.active` is a `bool` that answers which machine runs the code:
+  `true` under the comptime evaluator, `false` in compiled code. It needs no
+  import. One lowered body serves both stages, so the answer is the backend's
+  rather than a fold: in the binary it folds to `false`. The arm of
+  `if @comptime.active { … }` is not compiled into the binary, and a function
+  that only such an arm calls is not in the runtime call graph, so the arm can
+  call a compile-time-only intrinsic.
+- `@comptime.malloc(size: i64, align: i64) -> *void` and
+  `@comptime.free(ptr: *void)` give and take back memory of the evaluator,
+  declared by `modules/std/core.sx`. A block lives until the evaluation ends.
+  `malloc` gives a block at a multiple of `align`, and null for a negative
+  size or an `align` that is not a positive power of two.
+  `mem.SystemAllocator` calls them in its `if @comptime.active` arm, so a
+  `@run` allocates on every target, `.none`, `.sox` and `.uefi` included.
+- `@comptime.fs.open`, `close`, `read`, `write`, `seek`, `setLength`,
+  `modifiedSeconds`, `access`, `createDir`, `deleteFile`, `deleteDir`,
+  `rename`, `setMode`, `setModifiedSeconds`, `realPath`, `symLink`, `readLink`,
+  `openDir`, `readDir` and `closeDir` reach the file system of the machine that
+  runs the compiler, declared by `modules/std/fs/comptime.sx`
+  (§`fs.sx` and `process.sx` stdlib modules).
+
+Every member other than `active` is compile-time-only: a call that compiled
+code can reach is an error.
 
 ### Build Configuration
 
@@ -6333,11 +6469,11 @@ is an ordinary type reference to that declaration.
 
 | Field | Type | Value |
 |-------|------|-------|
-| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.unknown` |
+| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.uefi`, `.unknown` |
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
-| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
+| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 | `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
@@ -6412,25 +6548,25 @@ feature that LLVM enables with `f` and that the OS can probe. `@cpu.has` is
 use the features: the function is compiled for the target CPU plus them. A
 `@cpu.enable` function of another architecture than the target's compiles to
 a stub. `@cpu.enable` is not allowed where no SX caller proves the features:
-on `main`, on an OS entry point, on an `extern` or `export` function, on a
+on `main`, on an OS entry point, on an `@extern` or `@export` function, on a
 `@get` or `@set` accessor, on a function with a compile-time value
 parameter, on an `impl` method, on a method of an `@OpenVariant`, on an
 inherent method that an `impl` adopts, on a method of an `@ObjcClass` or a
-`@JniClass`, and on an `abi(.c)` function that takes or returns a vector
+`@JniClass`, and on an `@abi(.c)` function that takes or returns a vector
 wider than the target CPU's vector registers.
 
 On x86-64, the default SX convention passes a value that holds a vector wider
 than the vector registers of the target CPU (16 bytes, 32 with AVX, 64 with
 AVX-512F) by address, and returns it through a hidden pointer. A
 `@cpu.enable` function and its caller then agree on where the value is. The C
-convention (`abi(.c)`, `extern`) is the platform's.
+convention (`@abi(.c)`, `@extern`) is the platform's.
 
 `@intrinsic("llvm.…")` declares, in `modules/std/arch`, a bodyless function
 that is the LLVM intrinsic of that exact name. Its parameters and result are
 integers, floats, pointers, or `@Vector`s of integers or floats, and its
 signature is the intrinsic's. A parameter that LLVM takes as an immediate is a
 compile-time `$` parameter, and only such a parameter is. `@cpu.require(…)`
-names the features that a call needs. An `extern` that names an `llvm.*`
+names the features that a call needs. An `@extern` that names an `llvm.*`
 symbol is an error. An `@intrinsic` does not run at compile time: a `@run`
 that reaches one is an error at the call.
 
@@ -6499,8 +6635,8 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
 Scope qualification does not enter link or runtime symbol names. A function has
-its bare name, or the name it gives, as its symbol when it is `extern` or
-`export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
+its bare name, or the name it gives, as its symbol when it is `@extern` or
+`@export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
 `Java_…` JNI method, and the implementation of an Objective-C method. The
 symbol of any other function is `sx.` followed by its name. No C symbol has
 that name, so no C function and no runtime call that LLVM emits by name
@@ -6750,7 +6886,7 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       time / posix / thread / socket / event / compress /
                       deflate / zlib / gzip / png / zip scopes and names the
                       remaining module imports
-modules/std/          mem.sx (CAllocator, GPA, Arena, LocalArena, TrackingAllocator),
+modules/std/          mem.sx (SystemAllocator, Arena, LocalArena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx,
@@ -6772,9 +6908,9 @@ vendors/              vendored C libraries; the bindings sqlite, mbedtls,
 `@import "modules/std.sx"` gives every prelude name bare, plus `json.parse`,
 `fs.exists`, `hash.sha256Hex`, `log.warn`, ... through the carried namespace
 tail. std.sx spreads the `mem` scope (`..mem;`), so its surface carries `mem`
-and each of its members bare (`GPA`, `Arena`, `create`, `free`, ...). A
+and each of its members bare (`Arena`, `create`, `free`, ...). A
 self-scoped file supplies its scope on direct import:
-`@import "modules/std/mem.sx";` exposes `mem.GPA`. Unscoped files provide bare
+`@import "modules/std/mem.sx";` exposes `mem.Arena`. Unscoped files provide bare
 access, such as `List` from `modules/std/list.sx`.
 
 A `ufcs` function of `mem` that allocates or frees takes the allocator as its
@@ -6894,7 +7030,17 @@ sx run <file.sx>             Compile and run
 sx build <file.sx>           Compile to binary
 sx test [options] [paths...] Discover and run `@test` blocks
 sx lsp                       Start language server (LSP)
+sx --batch                   Run sx commands that stdin gives, one after the other
 ```
+
+`sx --batch` reads jobs on stdin. A job is the argument count, then each
+argument after `sx`, each ended by a NUL byte. The answer to a job on stdout
+is the line `exit <code> <stdout length> <stderr length>` (or `signal
+<number> ...` when the job ended on a signal), then the job's stdout and its
+stderr. The worker parses the files that `modules/std.sx` reaches once, and
+runs each job in a forked process: a job sees no state of an earlier job. A
+job that runs longer than 180 seconds ends on SIGALRM. Windows has no fork,
+so `sx --batch` exits 1 there.
 
 ### Testing (`@test` and `sx test`)
 
@@ -6932,14 +7078,37 @@ error. Named options (all optional, at most once each):
 dependencies do not contribute tests). Composable flags:
 
 - `path.sx::pattern` — target a file and add a filter pattern
-- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
-- `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
+- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`, `--allow-empty`
+- `--jobs <N>` (default: the CPU count, at most 16), `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`, `--slowest [N]` (default 10)
 - `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+
+A `--filter` that matches no test exits 1 with an error that names the
+filters. `--allow-empty` makes such a run exit 0. A failed test names the
+command that runs it alone: `sx test '<file>::<name>' --exact`. `--direct`
+names each test before it runs it, so a crash shows which test it is in.
+`--slowest [N]` lists the N runtime tests of the longest run after the
+summary. `--time` also names the decision about the cached test binary: a
+hit, a miss, or why the cache is off or does not store the binary. A test
+binary that ends on a signal gives the name of the signal.
+
+The test files of one directory are a package. When the targeted files are
+in more than one directory, `sx test` compiles each package into a test
+binary of its own, under its own cache key. It does not do this with `-o`,
+`--emit-obj` or `--no-run`. The compiles run in `sx test` processes, up to
+the CPU count at one time. As the compile of a package ends, `sx test`
+prints its output and runs its binary. The binaries run one after the
+other. At the end, `sx test` prints the sum of the packages: `✓  <N>
+packages: <passed> passed · <failed> failed · <skipped> skipped`, and `<K>
+not compiled` for each package whose compile failed. The mark is `✗` when a
+package failed, also when its binary ended on a signal. A filter that
+matches no test in any package exits 1, also with `--list`.
 
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
 `--progress-interval` seconds (default 30) until the compile completes. A
-compile that ends within the interval writes no such line.
+compile that ends within the interval writes no such line. The run of the
+tests then writes a `⋯ Testing <done>/<total> done (<N>s)` line each
+interval in the same way.
 
 Assertion, allocation-stats, temporary-directory, golden-file, and formatting
 helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
@@ -6947,7 +7116,8 @@ helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
 `test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
 `test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`,
 `test.printTo`). `test.printTo(out, fmt, ..args)` formats like `print` into the
-`StringBuilder` at `out`.
+`StringBuilder` at `out`. `test.tmpDir()` makes its directory in
+`process.tempDir()`: `$TMPDIR`, else `/tmp`.
 Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
 compiled test table to `modules/test_runner.sx`.
 
@@ -6960,8 +7130,31 @@ a warnings-only build still exits 0.
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
 | `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: `apple-m1` on macOS `aarch64`, `generic` on other targets). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture. A name that the LLVM target does not know is an error |
+| `--features <list>` | LLVM target features of the sx code and the `@import c` sources (`+lse,-neon`). With `--cpu native` the list follows the host features and wins |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
+| `--code-model <model>` | `default`, `tiny`, `small`, `kernel` or `large` (default: `default`, the choice of the target). A model that LLVM does not compile the target with is an error: AArch64 has no `kernel` model and has `tiny` on ELF alone, and x86-64 has no `tiny` model. `large` on AArch64 ELF takes `--reloc-model static` |
+| `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
+| `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
 | `-o <path>` | Output path (overrides `outputPath`) |
+| `--compile-only` | `sx build` writes the object of the program (`<name>.o`, or `-o`) at the `--opt` level and links nothing. The build driver does not run. A program that compiles C sources is an error. `sx run` compiles the program and does not run it: with `--cache` it stores the object in the cache, so a later `sx run --cache` of the same program skips the compile |
+| `--linker-script <path>` | The linker script of a `.none` or `.sox` link (`linkerScript`). On another target it is an error at the link |
+| `--entry <symbol>` | The entry symbol of the link (`entry`): `-e <symbol>` to `ld.lld` on a `.none` or `.sox` target, `/entry:<symbol>` to `lld-link` on a `.uefi` target and to `link.exe` or `lld-link` on Windows. On another link it is an error |
+| `--linker <cmd>` | The linker command (default: `cc`; `link.exe` on Windows; the `ld.lld` of a found `zig`, else `ld.lld`, on a `.none` or `.sox` target; the `lld-link` of a found `zig`, else `lld-link`, on a `.uefi` target) |
+
+### Cache
+
+`sx` keeps compiled artifacts in `.sx-cache` in the working directory:
+
+- `c/<hh>/<key>.o`: the object of each `@import c` source. It does not depend on the `sx` compiler. A linked build gives the linker each such object at this path. The key of an object includes the content of the source, of the headers of its unit, and of each file that the source reaches.
+- `sx-<compiler>/<hh>/<key>.run` and `<key>.test`: the `sx run --cache` objects and the `sx test` binaries of one compiler. The key of a `.test` binary includes the content of the headers and the sources of each `@import c` unit, and of each file that they reach. The key of a `.run` object includes the content of the headers and of the files that they reach: `sx run` compiles the sources through `c/` on each run.
+- `sx-<compiler>/<hh>/<key>.test-comptime`: the counts of the compile-time tests of a run whose compile-time tests all passed. Its key is the key of the test binary and the `--filter`, `--exclude` and `--exact` of the run. A later run with the same key takes the counts and does not lower the program to run these tests again. A run that also selects runtime tests takes the counts only when its test binary is in the cache. A `--verbose` or `--nocapture` run does not use the record.
+- `sx-<compiler>/used`: its modification time is the last use of the generation of that compiler.
+
+A C file reaches the files of its `#include` directives and the files that those files reach. A quoted `#include "x"` resolves in the directory of the file that holds it, then in the directories of the `@include` headers of the unit. An angle `#include <x>` resolves in the directories of the `@include` headers only. An `#include` that resolves in none of these directories, such as `<stdio.h>`, reaches no file.
+
+`<hh>` is the first two hex digits of the key. When more than one `@import c` source misses the cache, at most 16 `sx` worker processes (and at most the CPU count minus 2) compile them.
+
+At most once a minute, `sx run`, `sx build` or `sx test` removes from `.sx-cache` the generations of other compilers, the files at its top, stale lock and staging files, and the least recently used entries while the cache is larger than `SX_CACHE_MAX_MB` MiB (default 2048, also when the variable is empty). It keeps each file and generation used in the last 10 minutes, and each lock file that a build holds.
 
 ### Target Shorthands
 
@@ -6975,8 +7168,40 @@ The `--target` flag accepts shorthand aliases for common targets:
 | `linux`, `linux-x86` | `x86_64-unknown-linux-gnu` |
 | `linux-arm` | `aarch64-unknown-linux-gnu` |
 | `windows` | `x86_64-windows-msvc` |
+| `aarch64-none`, `aarch64-sox` | `aarch64-unknown-none-elf` |
+| `x86_64-none`, `x86_64-sox` | `x86_64-unknown-none-elf` |
+| `x86_64-uefi` | `x86_64-unknown-uefi` |
 
 Full triples are also accepted and passed through as-is.
+
+A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
+target is an EL0 program on sox (`@host.os == .sox`). The two have the same
+LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
+`@cpu.has` of a feature that the baseline CPU does not have is `false`. Each
+function of an x86-64 `.none` kernel has `noredzone`, and its `@import c`
+sources compile with `-mno-red-zone`.
+
+The link of a `.none` or `.sox` target is
+`ld.lld -static --nostdlib -z max-page-size=4096`, then `-T <linkerScript>` and
+`-e <entry>` when they are set, the objects, the `-L` paths, the libraries and
+the `--lflags`. The output is a static ELF executable with no C library.
+
+An `x86_64-uefi` target is a UEFI application (`@host.os == .uefi`): a PE32+
+image that the firmware loads. Its C convention is Microsoft x64, and it has
+no C library, no error-trace runtime and no CPU probe. No function calls
+`__chkstk`: each sx function has `"no-stack-arg-probe"`, and its `@import c`
+sources compile with `-mno-stack-arg-probe`. The link is
+`lld-link /subsystem:efi_application /nodefaultlib`, then `/entry:<entry>` when
+it is set, `/out:<output>`, the objects, the `/libpath:` paths, the libraries
+and the `--lflags`. `sx build` names the output `<name>.efi` when no `-o` is
+given.
+
+```sx
+efi_main :: (image: *void, system: *SystemTable) -> u64 @export("efi_main") { … }
+```
+```
+sx build boot.sx --target x86_64-uefi --entry efi_main -o EFI/BOOT/BOOTX64.EFI
+```
 
 ---
 
@@ -7014,8 +7239,8 @@ last registration wins, and a `false` return fails the build. The CLI bundle
 flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--app-version`,
 `--build-number`, `--uses-non-exempt-encryption <true|false>`,
 `--codesign-identity`, `--provisioning-profile`, `--manifest`, `--keystore`)
-fill the matching field when the `@run` configuration left it `""` or null, so
-the bundler reads one state whichever way it was set.
+set the matching `@BuildOptions` field, so the bundler reads one state whichever
+way it was set.
 
 ### @BuildOptions surface
 
@@ -7026,8 +7251,11 @@ the evaluation that asks, the build callback receives it as its argument, and
 what an evaluation wrote is what the next one reads. The compiler reads and
 writes fields by name (the linker takes `linkFlags`; the compiler fills
 `mainDir` before the first `@buildOptions()`, and the driver fills
-`binaryPath`, `targetTriple`, the target lists and the CLI fallbacks before the
-callback runs); the field order is the `@BuildOptions` contract.
+`binaryPath`, `targetTriple` and the target lists before the callback runs);
+the field order is the `@BuildOptions` contract. Before the callback runs, a
+build flag (`-o`, `--bundle`, `--keystore`, `--linker-script`, …) sets its field
+over the value that `@run` wrote; a field whose flag is not given keeps the
+`@run` value.
 
 The callback itself is an ordinary sx function — default ABI, implicit Context —
 registered with `@onBuild`. Nothing marks it compile-time: it stays out of the
@@ -7040,16 +7268,20 @@ binary because no runtime root reaches it.
 | `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
+| `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox`, `.uefi` or Windows link; `null` leaves them to the linker |
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
-| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` in a synthesized manifest (`1.0` and `1`), where the build number is an integer |
+| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` (`1.0` and `1` in a synthesized manifest), which a supplied manifest's own give way to, where the build number is an integer |
 | `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
+| `androidSigningKey: ?AndroidSigningKey` | `@run` | Android: the key in the keystore that signs the APK, `.{ alias, storePassword, keyPassword }`. Each password is a source apksigner reads, `pass:<password>`, `env:<variable>` or `file:<path>`; a null `alias` takes the keystore's one key, and a null `keyPassword` the keystore's password. Null signs with the debug key |
+| `androidLabel: ?string`, `androidTheme: ?string` | `@run` | Android: the app's name, `android:label` in a synthesized manifest (the library's name when null), and the style resource of its main class's Activity (`@android:style/Theme.DeviceDefault.NoActionBar` when null) |
+| `androidMinSdk: ?i64`, `androidTargetSdk: ?i64` | `@run` | Android: the API levels of a synthesized manifest's `<uses-sdk>` (`21` and `34` when null) |
 | `urlSchemes`, `linkDomains: List(string)` | `addUrlScheme(scheme)`, `addLinkDomain(domain)` | the URL schemes the app opens, and the domains whose https links it opens |
 | `backgroundFetch: bool` | `@run` | iOS: the app runs a background fetch, whose task identifier is the bundle identifier with `BACKGROUND_FETCH_TASK_SUFFIX` (`.backgroundFetch`) |
 | `pushNotifications: bool` | `@run` | iOS: the app registers for pushes, so it claims the `aps-environment` entitlement |
@@ -7068,8 +7300,8 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
 on the machine that runs the compiler. At compile time each `fs` function and
-`fs.File` method takes its `if @isComptime()` arm, which calls the
-`@comptimeFs*` intrinsics of
+`fs.File` method takes its `if @comptime.active` arm, which calls the
+`@comptime.fs` intrinsics of
 [library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
 comptime evaluator services them on the libc of that machine, with its flags,
 layouts and errno, whatever the target of the build: a `@run` of an Android or
@@ -7101,12 +7333,12 @@ arity-switched cdecl trampoline).
 | `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
 | `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
-`fs.File` is a small value-typed handle wrapping a POSIX fd, with
-methods `isValid / close / read / write / seek`. Higher-level helpers
-(`fs.readFile`, `fs.writeFile`, `fs.copyFile`) bypass `*fs.File` methods and
-call libc directly so they remain callable from the post-link IR
-interpreter (which doesn't yet handle `*Self` method dispatch on
-locally-unwrapped optionals).
+`fs.File` is a small value-typed handle: `handle: ?i64`, null when the file
+is closed, with methods `isOpen / open / close / read / write / seekTo`. `open`
+gives the handle of an open file and raises `InvalidArgument` for a closed one.
+`fs.Dir` holds `handle: ?i64`, where null is the current working directory:
+`fs.cwd()` is `Dir{}`, and its `close` closes nothing. The directory slots of
+`Io` take the `?i64` of a `Dir`, and the POSIX code gives AT_FDCWD for null.
 
 [library/modules/std/process.sx](library/modules/std/process.sx) (POSIX backend):
 
@@ -7177,14 +7409,14 @@ The Android branch:
 3. **Stage `<apk>.stage/lib/arm64-v8a/<libfoo.so>`** — `fs.copyFile` from the linked output.
 4. **Manifest** — user-supplied via `opts.manifestPath`, or synthesized:
    - `NativeActivity` shape when no `main = true` is declared.
-   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes the `POST_NOTIFICATIONS` permission and each one `androidPermissions` claims (`addAndroidPermission`).
-   - Either shape names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`.
+   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes each permission `androidPermissions` claims (`addAndroidPermission`): an app that notifies claims `POST_NOTIFICATIONS`, which `vendors/fcm` claims. The `<application>` opts in to `enableOnBackInvokedCallback`, and the Activity takes `androidTheme`.
+   - Either shape takes `androidLabel`, `androidMinSdk` and `androidTargetSdk`, names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`, and sets `android:extractNativeLibs="false"`, so from API 23 the library maps from the APK.
 5. **Compile the sx-defined classes' Java sources** — each loads the app's library in its static initializer, since the system can start a service in a process no Activity ran in. Write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
-6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`.
-7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at `assets/<dest>`.
-8. **`zipalign -f 4 <unaligned> <aligned>`**.
-9. **Debug keystore** — `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
-10. **`apksigner sign --ks <ks> --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out <apk> <aligned>`**.
+6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`. With a supplied manifest, the link takes `--version-name <appVersion> --version-code <buildNumber> --replace-version` for those that are set.
+7. **Append archives** — `zip -q -r -0 <unaligned> lib/`, which stores the library uncompressed, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at `assets/<dest>`.
+8. **`zipalign -P 16 -f 4 <unaligned> <aligned>`**, which puts the stored library at a 16 KB page (build-tools 35 on). The NDK link gives the library's segments 16 KB alignment (`-Wl,-z,max-page-size=16384`), so a device with 16 KB pages (Android 15 on) loads it.
+9. **Debug keystore** — without `androidSigningKey`, `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
+10. **`apksigner sign --ks <ks> --ks-pass <storePassword> [--key-pass <keyPassword>] [--ks-key-alias <alias>] --out <apk> <aligned>`**, with `androidSigningKey`, else with the debug key (`pass:android` for both passwords, alias `androiddebugkey`). Each value is single-quoted for `/bin/sh`.
 11. Clean intermediates (keep `<apk>.stage/` for inspection if it lasts the build).
 
 ---
@@ -7205,6 +7437,7 @@ main :: () {
 The exit code is `0` for void / `-> !` success, the integer return
 truncated to `u8` otherwise. An error that escapes a failable `main`
 prints the unhandled-error header + return trace to stderr and exits `1`.
+On a `.none`, `.sox` or `.uefi` target, `main` returns `1` and prints nothing.
 See [§12 Error Handling](#12-error-handling).
 
 ---
@@ -7441,7 +7674,7 @@ v := try {
 
 Expression form — the fallback of a failable. It handles the
 error inline. `catch` is followed by an optional binding in **pipes**
-(`catch |e|`) — like a match-arm payload capture — and then one expression: a
+(`catch |e|`) — like a match-arm payload capture — and then the fallback: a
 value, a jump, a `match` or a block.
 
 ```sx
@@ -7458,10 +7691,12 @@ conn := dial(addr) catch |e| {
 };
 ```
 
-The body is a whole expression, as the right side of `??` is, so nothing to the
-right of a `catch` is outside it: `open(4) catch 1 + 2` is
-`open(4) catch (1 + 2)`. A `catch` that is an operand is parenthesized:
-`(open(4) catch 1) + 2`.
+`catch` is a binary operator at tier 11
+([§Operator Precedence](#operator-precedence)), and it is right-associative. It
+binds tighter than `??` and the arithmetic, bitwise, comparison and logical
+operators, and looser than `as`, `as?` and the unary `try`. So
+`open(4) catch 1 + 2` is `(open(4) catch 1) + 2`, and a computed fallback goes
+in parentheses or a block: `open(4) catch (1 + 2)`.
 
 After `catch`, a leading `|` opens the binding: `f() catch |x| x` binds the
 error to `x`. A closure literal used as the fallback is parenthesized —
@@ -7500,8 +7735,9 @@ x := mustInit() catch |e| { 0 };              // ERROR: nothing to bind
 Give the callee a value channel (`-> (T, !E)`) where the handled expression
 must produce a result.
 
-**Chains.** As the body is a whole expression, a `catch` in it takes the next
-attempt: `a() catch b() catch 0` is `a() catch (b() catch 0)`. Attempts run
+**Chains.** `catch` is right-associative, so a `catch` after a fallback takes
+that fallback as its attempt: `a() catch b() catch 0` is
+`a() catch (b() catch 0)`. Attempts run
 left to right and stop at the first success. A bare attempt in a body
 hands its failure to the `catch` after it, and the chain ends in a value, a
 jump, or a `try`, which propagates the last failure. A binding takes the error
@@ -7521,7 +7757,7 @@ chain that propagates keeps the frame of each failed attempt
 **Failable optionals.** `??` defaults an optional only (§2 Optional Types). A
 failable whose value is an optional takes each default with its own operator:
 `try find(k) ?? continue` propagates the error and defaults `null`, and
-`(find(k) catch null) ?? continue` turns the error into `null` first.
+`find(k) catch null ?? continue` turns the error into `null` first.
 
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).
@@ -7753,8 +7989,8 @@ trace** — the chain of `raise` / `try` sites the error passed through.
   identical across OS/target, works under the JIT and a signed iOS `.app`). A
   comptime frame is `(func_id, ir_offset)` resolved via the interpreter's
   in-memory IR/source tables.
-- **Mode.** On by default in debug; release no-ops the push points.
-  **Comptime (`@run`) is always traced.**
+- **Mode.** Recorded where `@host.errorTraces` is true; elsewhere the push
+  points are no-ops. **Comptime (`@run`) is always traced.**
 - **Formatting** lives in `library/modules/std/trace.sx` (`trace.printCurrent()`),
   rendering `func at file:line:col` per frame plus the source line and a `^`
   caret. DWARF line-info is emitted (debug, strippable) so `lldb` / `gdb`
@@ -7813,11 +8049,19 @@ at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
 var_decl        = IDENT ':=' expr end
                 | IDENT ':' type ('=' expr)? end
                   // no `= expr` is `= @default`
-                | IDENT ':' type 'extern' linkage_tail end
-linkage_tail    = IDENT? STRING?    // `[LIB] ["csym"]`; the declaration's
-                  // `end` closes the tail
-fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? block
+                | IDENT ':' type extern_attr end
+fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? fn_attr* block
+                | IDENT '::' '(' params? ')' ('->' ret_type)? fn_attr* end
+                  // the bodyless form carries `@extern(…)` or `@intrinsic(…)`
                 | IDENT '::' block
+fn_attr         = abi_attr | extern_attr | export_attr
+                  // in any order with `@intrinsic(…)`, `@cpu.require(…)` and
+                  // `@cpu.enable(…)`, each at most once; never both
+                  // `@extern` and `@export`
+abi_attr        = '@abi' '(' '.' ('c' | 'win64' | 'naked') ')'
+extern_attr     = '@extern' '(' (lib_ref (',' STRING)? | STRING)? ')'
+export_attr     = '@export' '(' STRING? ')'
+lib_ref         = IDENT ('.' IDENT)*
 ret_type        = type      // the multi-return signature `(A, B)` is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
@@ -7841,8 +8085,8 @@ params          = param (',' param)* (',' c_tail)? ','?
                 | c_tail ','?
 c_tail          = '...'             // the C-variadic tail; binds no name and no
                                     // type, is the last entry, and needs an
-                                    // effective-C signature (`abi(.c)`,
-                                    // `export`, or `extern`)
+                                    // effective-C signature (`@abi(.c)`,
+                                    // `@export`, or `@extern`)
 param           = IDENT ':' type ('=' expr)?
 block           = '{' stmt* '}'     // the LAST expr may drop `end`; written or
                   // not, that expr is the block's value — `;` only separates
@@ -7864,10 +8108,21 @@ for_expr        = 'for' [for_capture (',' for_capture)* 'in'] for_iter (',' for_
 for_iter        = expr [range_op [expr]]
 range_op        = '..' | '..=' | '..<' | '<..' | '<..=' | '<..<' | '=..' | '=..=' | '=..<'
 for_capture     = ['*'] IDENT [':' type]   // the type is the ELEMENT type
-binary          = binop_expr ('??' binary)?         // `??` is right-associative
-binop_expr      = catch_expr (binop catch_expr)*
-catch_expr      = unary ('catch' ('|' IDENT '|')? expr)?
+binary          = and_expr ('or' and_expr)*        // the tiers of §Operator Precedence
+and_expr        = cmp_expr ('and' cmp_expr)*
+cmp_expr        = bor_expr (cmp_op bor_expr (cmp_op bor_expr)* | 'is' type | 'in' bor_expr)?
+                  // a comparison chain is one expression. `is` and `in` chain with nothing
+cmp_op          = '==' | '!=' | '<' | '<=' | '>' | '>='
+bor_expr        = bxor_expr ('|' bxor_expr)*
+bxor_expr       = band_expr ('^' band_expr)*
+band_expr       = shift_expr ('&' shift_expr)*
+shift_expr      = add_expr (('<<' | '>>') add_expr)*
+add_expr        = mul_expr (('+' | '-') mul_expr)*
+mul_expr        = coalesce (('*' | '/' | '%') coalesce)*
+coalesce        = catch_expr ('??' coalesce)?      // right-associative
+catch_expr      = cast_expr ('catch' ('|' IDENT '|')? catch_expr)?   // right-associative
                   // after `catch` a `|` opens the binding, never a closure
+cast_expr       = unary ('as' '?'? type)*          // a `?` glued to `as` makes the query
 unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | jump | postfix
                   // right-recursive, so prefixes stack (`xx try f()`, `!!ok`)
 jump            = 'return' expr? | 'raise' expr | 'break' | 'continue'
@@ -7914,11 +8169,11 @@ type            = '$' IDENT | 'i32' | 'f32' | 'f64' | 'bool' | 'string'
                 | 'any' | 'Type' | '..' type | '[' expr ']' type | IDENT
                 | '(' ')'                                    // the void type
                 | '(' type ')'                               // grouping (bare parens never form a product)
-                | '(' fn_type_list? ')' '->' ret_type        // function type (params optional)
+                | '(' fn_type_list? ')' '->' ret_type abi_attr?  // function type (params optional)
                 | result_list
                 | '!' chan?                                  // pure failable (`!` / `!Chan`)
 fn_type_list    = type (',' type)* (',' c_tail)? ','?
-                | c_tail ','?       // a C-variadic function type needs `abi(.c)`
+                | c_tail ','?       // a C-variadic function type needs `@abi(.c)`
 result_list     = '(' tuple_type_elem ',' '!' chan? ','? ')'                            // one value + channel
                 | '(' tuple_type_elem (',' tuple_type_elem)+ (',' '!' chan?)? ','? ')'  // multi-return signature
                   // `!` is the last slot, never an interior one

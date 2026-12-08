@@ -48,7 +48,7 @@ u63 :: @int(63, .unsigned);
 // answers on shape, and either side may be a runtime `Type`. `@unbox` reads an
 // `any`'s storage AS `T` — an unchecked typed load through the view, with no
 // tag check, so `T` must be the boxed type and a wider one overreads. The
-// checked forms are the postfix assertions (`v.(T)` / `try v.(T)` / `v.(?T)`).
+// checked form is the query `v as? T`.
 @typeEq :: ($A: Type, $B: Type) -> bool;
 @unbox :: ($T: Type, v: any) -> T;
 // An enum value's tag: a typed enum's tag in its tag type; a boxed one as a
@@ -57,15 +57,9 @@ u63 :: @int(63, .unsigned);
 // The `E` holding variant `@typeInfo(E).enum.fields[index]` with `payload`;
 // `index` is a compile-time integer and a payload-free variant takes `{}`.
 @variant :: ($E: Type, index: i64, payload: $P) -> E;
-// The compiler's conversions of `v` to `T` — every arm of the coercion
-// ladder except `Into` and the unchecked unbox. A boxed `v` converts by its
-// runtime type; a pairing with no conversion stops the program.
-@as :: ($T: Type, v: $S) -> T;
-// The `impl Into(T) for S` conversion of `v`, funded from `alloc`.
+// The `impl Into(T) for S` conversion of `v`, funded from `alloc`: `convert`
+// runs with `context.allocator` bound to `alloc`.
 @convert :: ($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T;
-// The ladder the cast sugars enter: `@as`, then `@convert` from the context
-// allocator when the compiler's conversions make no progress.
-@coerce :: ($T: Type, v: $S) -> T;
 // `v`'s bytes, read as a `T`: no conversion runs, the storage is the result.
 // `T` and `S` must be the same size; any other pair is a compile-time error.
 @reinterpret :: ($T: Type, v: $S) -> T;
@@ -100,41 +94,73 @@ u63 :: @int(63, .unsigned);
 @envOf :: (f: $F) -> F;
 @callPtr :: ($F: Type) -> *void;
 
-// Where the code is running: `true` under the comptime evaluator, `false` in
-// compiled code. The same lowered body serves both stages, so the answer is the
-// backend's rather than a fold.
-@isComptime :: () -> bool;
+@comptime :: scope {
+    // True under the comptime evaluator, false in compiled code.
+    active :: () -> bool @get;
+    // Memory of the comptime evaluator. A block lives until the evaluation
+    // ends, and `free` releases nothing. `malloc` gives null for a negative
+    // size or an `align` that is not a positive power of two. Compiled code
+    // holds no call of either: a call sits in the arm of `if @comptime.active`.
+    malloc :: (size: i64, align: i64) -> *void;
+    free :: (ptr: *void);
+}
 
-// Write `msg` to stderr and stop the program. `site` defaults to the call site,
-// so the message carries `file:line:` unless the caller passes a site with no
-// line. It renders through an `FdWriter` and allocates nothing, so a panic
-// reaches its message with a broken or exhausted allocator behind it.
-//
-// A `@run` panic exits the COMPILER with code 1; a compiled panic raises
-// SIGABRT.
+// Stop the program with a trap instruction.
+@trap :: () -> noreturn;
+
+// Copy `len` bytes from `src` to `dst`. The two ranges must not overlap.
+// `len` is an integer of any type. A `len` of 0 reads and writes no byte.
+@memcpy :: (dst: *void, src: *void, len: $T) -> void;
+// Copy `len` bytes from `src` to `dst`. The two ranges can overlap.
+@memmove :: (dst: *void, src: *void, len: $T) -> void;
+// Write `val` to each of the `len` bytes at `dst`.
+@memset :: (dst: *void, val: u8, len: $T) -> void;
+// Compare `len` bytes of `a` and `b` as unsigned bytes. The result is less
+// than 0, 0, or more than 0 when `a` is less than, equal to, or more than `b`.
+// A `len` of 0 gives 0.
+@memcmp :: (a: *void, b: *void, len: $T) -> i32;
+
 // Compile-time refusal. Reached in live code (after `inline if` /
 // `inline match` prune, including per monomorph), it is a compile
 // diagnostic at `site`, never a runtime abort.
 @error :: (msg: string, site: @SourceSite = @caller) -> noreturn;
 
+// The function that stops the program for `@panic`. `context.panic` holds it,
+// and `push .{ panic = f }` replaces it.
+PanicFn :: (msg: string, site: @SourceSite) -> noreturn;
+
+@context.extend panic: PanicFn = defaultPanic;
+
+// Stop the program with `msg`. `site` defaults to the call site. A compiled
+// panic calls `context.panic`. A `@run` panic writes `file:line: msg` to
+// stderr and stops the COMPILER with exit code 1.
 @panic :: (msg: string, site: @SourceSite = @caller) -> noreturn {
-    // The try of `tryLockStderr`: a panic takes the stderr lock where no task
-    // holds it, and writes where one does. The process ends here, so the lock
-    // stays taken.
-    _ = @atomicCmpxchg(u32, *stderrLock, 0, 1, .acquire, .relaxed);
-    w := FdWriter.init(.stderr);
-    if site.line != 0 {
-        w.write(site.file);
-        w.write(":");
-        writeInt(w, site.line);
-        w.write(": ");
+    context.panic(msg, site)
+}
+
+// Write `msg` to stderr and abort. The message carries `file:line:` unless
+// `site` has no line. It renders through an `FdWriter` and allocates nothing,
+// so it reaches its message with a broken or exhausted allocator behind it.
+// A target with no OS (`.none`, `.sox`, `.uefi`) traps.
+defaultPanic :: (msg: string, site: @SourceSite) -> noreturn {
+    inline if @host.os == .none or @host.os == .sox or @host.os == .uefi {
+        @trap();
+    } else {
+        // The try of `tryLockStderr`: a panic takes the stderr lock where no
+        // task holds it, and writes where one does. The process ends here, so
+        // the lock stays taken.
+        _ = @atomicCmpxchg(u32, *stderrLock, 0, 1, .acquire, .relaxed);
+        w := FdWriter.init(.stderr);
+        if site.line != 0 {
+            w.write(site.file);
+            w.write(":");
+            writeInt(w, site.line);
+            w.write(": ");
+        }
+        w.write(msg);
+        w.write("\n");
+        c.abort()
     }
-    w.write(msg);
-    w.write("\n");
-    if @isComptime() {
-        c.exit(1);
-    }
-    c.abort()
 }
 
 // Stop the program at `site` unless `ok`.
@@ -142,36 +168,38 @@ u63 :: @int(63, .unsigned);
     if !ok { @panic(msg ?? "assertion failed", site); }
 }
 
-// ── The checked read of boxed storage ──────────────────────────────────────
-// The graceful assertion (`try av.(T)`) raises `mismatch`; `@cast` is the
-// unconsumed one, and a mismatch stops the program naming the call site.
-CastError :: error { mismatch }
-
 // The empty set: the channel of a callable that cannot fail.
 Infallible :: error {}
 
-@cast :: ($T: Type, av: any, site: @SourceSite = @caller) -> T {
-    if !@typeEq(@typeOf(av), T) {
-        w := FdWriter.init(.stderr);
-        w.write("type assertion failed at ");
-        w.write(site.file);
-        w.write(":");
-        writeInt(w, site.line);
-        w.write(": expected ");
-        w.write(@typeName(T));
-        w.write(", got ");
-        w.write(@typeName(av));
-        w.write("\n");
-        c.exit(1);
+// ── The failed checked cast ────────────────────────────────────────────────
+// `(x as? T)?!` stops here when `x` holds a value of another type. The message
+// is built in a stack buffer, so this allocates nothing.
+castPanic :: (expected: Type, actual: Type, site: @SourceSite) -> noreturn {
+    buf: [256]u8 = ---;
+    n := castPanicText(*buf, 0, "type assertion failed: expected ");
+    n = castPanicText(*buf, n, @typeName(expected));
+    n = castPanicText(*buf, n, ", got ");
+    n = castPanicText(*buf, n, @typeName(actual));
+    @panic(string{ ptr = *buf[0], len = n }, site);
+}
+
+// Copy `s` into `buf` at `at`, as far as `buf` holds it; the new length.
+private castPanicText :: (buf: *[256]u8, at: i64, s: string) -> i64 {
+    n := at;
+    i := 0;
+    while i < s.len and n < 256 {
+        buf[n] = s[i];
+        n += 1;
+        i += 1;
     }
-    return @unbox(T, av);
+    n
 }
 
 // The sequential ordinal of a boxed enum value's variant: the tag when it is
 // its own ordinal, else the variant whose value the tag carries, null when the
 // tag names none (an out-of-set value is legal).
 variantIndex :: (av: any) -> ?i64 {
-    v := @as(i64, @tag(av));
+    v := enumTagBits(av);
     t := @typeOf(av);
     fields := @typeInfo(t).enum.fields;
     if v >= 0 and v < fields.len and fields[v].value == v { return v; }
@@ -183,15 +211,14 @@ variantIndex :: (av: any) -> ?i64 {
     null
 }
 
-// A boxed `@as` whose pairing has no conversion.
-asRefused :: (target: Type, av: any) -> noreturn {
-    w := FdWriter.init(.stderr);
-    w.write("@as: no conversion from '");
-    w.write(@typeName(av));
-    w.write("' to '");
-    w.write(@typeName(target));
-    w.write("'\n");
-    c.abort()
+// The tag of a boxed enum value as an `i64`: a signed tag widens, an unsigned
+// one converts.
+enumTagBits :: (av: any) -> i64 {
+    match @tag(av) {
+        case signed: |n| n;
+        case unsigned: |n| n as i64;
+        else: @panic("not an enum tag");
+    }
 }
 
 // ── The byte sink ──────────────────────────────────────────────────────────
@@ -207,20 +234,22 @@ Writer :: interface {
 // waiters. The stderr slots of each `Io` take it.
 stderrLock : u32 = 0;
 
-FdWriter :: struct {
-    fd: c.Fd;
+inline if @host.os != .none and @host.os != .sox and @host.os != .uefi {
+    FdWriter :: struct {
+        fd: c.Fd;
 
-    init :: (fd: c.Fd) -> FdWriter => .{ fd = fd };
-}
+        init :: (fd: c.Fd) -> FdWriter => .{ fd = fd };
+    }
 
-impl Writer for FdWriter {
-    // A refused write — a pipe whose reader is gone — drops the rest of `s`.
-    write :: (self: *FdWriter, s: string) -> void {
-        off := 0;
-        while off < s.len {
-            n := c.write(self.fd, *s[off], s.len - off);
-            if n <= 0 { return; }
-            off += n;
+    impl Writer for FdWriter {
+        // A refused write — a pipe whose reader is gone — drops the rest of `s`.
+        write :: (self: *FdWriter, s: string) -> void {
+            off := 0;
+            while off < s.len {
+                n := c.write(self.fd, *s[off], s.len - off);
+                if n <= 0 { return; }
+                off += n;
+            }
         }
     }
 }
@@ -248,7 +277,7 @@ writeInt :: ufcs (w: Writer, n: i64) {
         v := if n < 0 then 0 - n else n;
         while v != 0 {
             i -= 1;
-            buf[i] = ((v % 10) + '0').(u8);
+            buf[i] = ((v % 10) + '0') as u8;
             v = v / 10;
         }
         if n < 0 {
@@ -269,7 +298,7 @@ writeUint :: ufcs (w: Writer, n: u64) {
         v := n;
         while v != 0 {
             i -= 1;
-            buf[i] = ((v % 10) + '0').(u8);
+            buf[i] = ((v % 10) + '0') as u8;
             v = v / 10;
         }
     }
@@ -309,7 +338,7 @@ writeHex :: ufcs (w: Writer, n: u64) {
 // value form — a local declaration gives it storage, and the four operations
 // below are the only things that read or move it.
 //
-//     tally :: (n: i32, ...) -> i64 abi(.c) {
+//     tally :: (n: i32, ...) -> i64 @abi(.c) {
 //         ap: @VaList = ---;
 //         @vaStart(*ap);
 //         total: i64 = 0;
@@ -328,11 +357,11 @@ writeHex :: ufcs (w: Writer, n: u64) {
 // `f32`.
 //
 // C's own tail readers take the list as a parameter. That parameter is written
-// by value as `ap: @VaList`, and only in an effective-C signature — an `abi(.c)`
-// or `export` definition, an `extern` declaration, or an `abi(.c)` function
+// by value as `ap: @VaList`, and only in an effective-C signature — an `@abi(.c)`
+// or `@export` definition, an `@extern` declaration, or an `@abi(.c)` function
 // type:
 //
-//     vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 extern;
+//     vmprintf :: (fmt: [*:0]u8, ap: @VaList) -> ?[*:0]u8 @extern();
 //
 // It is place-only: a call names a live list, `f(fmt, ap)` from a `@VaList`
 // local or parameter and `f(fmt, ap.*)` from a `*@VaList` borrow. An incoming
@@ -493,16 +522,18 @@ TypeInfo :: enum {
 // --- Allocator protocol (impls live in std/mem.sx) ---
 
 // An allocator IS its state object, so a handle only ever borrows a named
-// allocator (`gpa`, `gpa.(Allocator)`); `free` of a handle refuses at compile
+// allocator (`gpa`, `gpa as Allocator`); `free` of a handle refuses at compile
 // time, and a handle over a temporary cannot be returned.
 //
-// `allocBytes` answers every size, zero included, with a pointer that
-// `deallocBytes` takes back, so an empty slice it funds is present in an
-// optional; null answers out of memory. `deallocBytes(null)` does nothing.
-// `make` and `create` of a zero-sized type — the environment of a
-// capture-free lambda — return null and fund no storage.
+// `allocBytes` answers every size, zero included, with a pointer that is a
+// multiple of `align` and that `deallocBytes` takes back, so an empty slice
+// it funds is present in an optional. Null answers a negative size or out of
+// memory. The caller gives a positive power of two as `align` (`@alignOf(T)`
+// is one): an allocator's fast path does not check it. `deallocBytes(null)`
+// does nothing. `make` and `create` of a zero-sized type — the environment of
+// a capture-free lambda — return null and fund no storage.
 Allocator :: interface {
-    allocBytes :: (self: *Self, size: i64) -> *void;
+    allocBytes :: (self: *Self, size: i64, align: i64) -> *void;
     deallocBytes :: (self: *Self, ptr: *void);
 }
 
@@ -555,8 +586,8 @@ TaskGroup :: struct {
 // --- Types of the operation, directory and file slots of `Io` ---
 //
 // A directory or a file is the handle of the OS in an `i64`: a POSIX
-// descriptor, or the bits of a Win32 HANDLE. `CWD` is the directory handle of
-// the current working directory.
+// descriptor, or the bits of a Win32 HANDLE. A directory slot takes a `?i64`:
+// null is the current working directory.
 
 // The errors of the operation, directory, file and net slots. `Unexpected`
 // carries the errno, or on Windows the GetLastError code.
@@ -693,10 +724,10 @@ CreateFileAtomicOptions :: struct {
 }
 
 // A temporary file in `dir` that becomes the file `dest` of `dir` once
-// complete.
+// complete. A null `dir` is the current working directory.
 AtomicFile :: struct {
     file: i64;
-    dir: i64;
+    dir: ?i64;
     // The last component of the path. Owned, from the allocator of the caller
     // of `dirCreateFileAtomic`.
     dest: string;
@@ -718,9 +749,10 @@ DirEntry :: struct {
 DirReaderState :: enum { reset; reading; finished; }
 
 // Lists the entries of the directory `dir` through `dirRead`. The buffer holds
-// the raw entries of the OS between two reads.
+// the raw entries of the OS between two reads. A null `dir` is the current
+// working directory.
 DirReader :: struct {
-    dir: i64;
+    dir: ?i64;
     buffer: []u8;
     index: i64 = 0;
     end: i64 = 0;
@@ -853,7 +885,7 @@ Batch :: struct {
         for i in 0..self.entries.len {
             if self.entries[i].state == .completed {
                 self.entries[i].state = .taken;
-                return i.(@int(63, .signed));
+                return i as @int(63, .signed);
             }
         }
         return null;
@@ -918,6 +950,8 @@ ProcErr :: error {
     // A wait of a child that was reaped.
     NoChild;
     Signal: i32;
+    // The target has no processes.
+    Unsupported;
     Unexpected: i32;
 }
 
@@ -1108,40 +1142,40 @@ Io :: interface {
     // Drops the submitted entries of `b` that did not complete.
     batchCancel :: (self: *Self, b: *Batch);
     // --- Directories. `path` is relative to `dir`, unless it is absolute. ---
-    dirCreateDir :: (self: *Self, dir: i64, path: string, permissions: u32) -> !OpErr;
+    dirCreateDir :: (self: *Self, dir: ?i64, path: string, permissions: u32) -> !OpErr;
     // Creates each missing directory of `path`.
-    dirCreateDirPath :: (self: *Self, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr);
-    dirCreateDirPathOpen :: (self: *Self, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr);
-    dirOpenDir :: (self: *Self, dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr);
-    dirStat :: (self: *Self, dir: i64) -> (FileStat, !OpErr);
-    dirStatFile :: (self: *Self, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr);
-    dirAccess :: (self: *Self, dir: i64, path: string, options: AccessOptions) -> !OpErr;
-    dirCreateFile :: (self: *Self, dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr);
+    dirCreateDirPath :: (self: *Self, dir: ?i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr);
+    dirCreateDirPathOpen :: (self: *Self, dir: ?i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr);
+    dirOpenDir :: (self: *Self, dir: ?i64, path: string, options: OpenDirOptions) -> (i64, !OpErr);
+    dirStat :: (self: *Self, dir: ?i64) -> (FileStat, !OpErr);
+    dirStatFile :: (self: *Self, dir: ?i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr);
+    dirAccess :: (self: *Self, dir: ?i64, path: string, options: AccessOptions) -> !OpErr;
+    dirCreateFile :: (self: *Self, dir: ?i64, path: string, options: CreateFileOptions) -> (i64, !OpErr);
     // Creates a temporary file next to `path`. The bytes of `path` are copied.
-    dirCreateFileAtomic :: (self: *Self, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr);
-    dirOpenFile :: (self: *Self, dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr);
+    dirCreateFileAtomic :: (self: *Self, dir: ?i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr);
+    dirOpenFile :: (self: *Self, dir: ?i64, path: string, options: OpenFileOptions) -> (i64, !OpErr);
     dirClose :: (self: *Self, dirs: []i64);
     // Fills `entries` with the next entries of the directory of `reader`, and
     // gives their count, 0 at the end.
     dirRead :: (self: *Self, reader: *DirReader, entries: []DirEntry) -> (i64, !OpErr);
     // Writes the absolute path of `dir` to `out`, and gives its length.
-    dirRealPath :: (self: *Self, dir: i64, out: []u8) -> (i64, !OpErr);
-    dirRealPathFile :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !OpErr);
-    dirDeleteFile :: (self: *Self, dir: i64, path: string) -> !OpErr;
-    dirDeleteDir :: (self: *Self, dir: i64, path: string) -> !OpErr;
-    dirRename :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr;
+    dirRealPath :: (self: *Self, dir: ?i64, out: []u8) -> (i64, !OpErr);
+    dirRealPathFile :: (self: *Self, dir: ?i64, path: string, out: []u8) -> (i64, !OpErr);
+    dirDeleteFile :: (self: *Self, dir: ?i64, path: string) -> !OpErr;
+    dirDeleteDir :: (self: *Self, dir: ?i64, path: string) -> !OpErr;
+    dirRename :: (self: *Self, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string) -> !OpErr;
     // Renames like `dirRename`, and fails with `PathAlreadyExists` where
     // `newPath` exists.
-    dirRenamePreserve :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr;
-    dirSymLink :: (self: *Self, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr;
+    dirRenamePreserve :: (self: *Self, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string) -> !OpErr;
+    dirSymLink :: (self: *Self, dir: ?i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr;
     // Writes the target of the link at `path` to `out`, and gives its length.
-    dirReadLink :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !OpErr);
-    dirSetOwner :: (self: *Self, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr;
-    dirSetFileOwner :: (self: *Self, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr;
-    dirSetPermissions :: (self: *Self, dir: i64, permissions: u32) -> !OpErr;
-    dirSetFilePermissions :: (self: *Self, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr;
-    dirSetTimestamps :: (self: *Self, dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr;
-    dirHardLink :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr;
+    dirReadLink :: (self: *Self, dir: ?i64, path: string, out: []u8) -> (i64, !OpErr);
+    dirSetOwner :: (self: *Self, dir: ?i64, uid: ?u32, gid: ?u32) -> !OpErr;
+    dirSetFileOwner :: (self: *Self, dir: ?i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr;
+    dirSetPermissions :: (self: *Self, dir: ?i64, permissions: u32) -> !OpErr;
+    dirSetFilePermissions :: (self: *Self, dir: ?i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr;
+    dirSetTimestamps :: (self: *Self, dir: ?i64, path: string, options: SetTimestampsOptions) -> !OpErr;
+    dirHardLink :: (self: *Self, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string, options: HardLinkOptions) -> !OpErr;
     // --- Files ---
     fileStat :: (self: *Self, file: i64) -> (FileStat, !OpErr);
     fileLength :: (self: *Self, file: i64) -> (i64, !OpErr);
@@ -1176,7 +1210,7 @@ Io :: interface {
     fileDowngradeLock :: (self: *Self, file: i64) -> !OpErr;
     fileRealPath :: (self: *Self, file: i64, out: []u8) -> (i64, !OpErr);
     // Links the open `file` at `path` of `dir`.
-    fileHardLink :: (self: *Self, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr;
+    fileHardLink :: (self: *Self, file: i64, dir: ?i64, path: string, options: HardLinkOptions) -> !OpErr;
     // --- Memory maps ---
     fileMemoryMapCreate :: (self: *Self, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr);
     fileMemoryMapDestroy :: (self: *Self, map: *MemoryMap);
@@ -1237,16 +1271,6 @@ FdWant :: enum { read; write; }
 // What ended the wait of an implementation for a descriptor.
 FdWait :: enum { ready; timedOut; }
 
-// The readiness that `io.awaitReadyOrWake` waits for: to read, to write, or
-// either.
-FdWants :: struct {
-    read: bool = false;
-    write: bool = false;
-}
-
-// What ended an `io.awaitReadyOrWake`.
-FdWake :: enum { ready; timedOut; woken; }
-
 // --- Context ---
 //
 // The dynamically-scoped capability bag. The struct is declared EMPTY: the
@@ -1270,12 +1294,9 @@ FdWake :: enum { ready; timedOut; woken; }
 
 Context :: struct {}
 
-// User-space conversion. Dest-inferred opt-in at a `T` slot, or `val.(T)`,
-// falls through the built-in conversion ladder to an `impl Into(T) for
-// Source` lookup; the compiler monomorphises `convert` for the (Source, T)
-// pair and emits a direct call. Compile-time only — no vtable, no runtime
-// dispatch. `.(T)` funds from `context.allocator`; `@convert(T, val, alloc)`
-// names another. The stdlib writes `.(T)` and never dest-inferred opt-in.
+// User-space conversion, called only by `@convert(T, val, alloc)`: the
+// compiler monomorphises `convert` for the (Source, T) pair and emits a direct
+// call. Compile-time only — no vtable, no runtime dispatch.
 Into :: constraint(Target: Type) {
     convert :: (self: *Self, alloc: Allocator) -> Target;
 }
@@ -1308,7 +1329,7 @@ Default :: constraint {
     len: i64;
 }
 
-@Protocol :: struct {
+@Interface :: struct {
     ctx: *void;
     typeId: Type;
 }
@@ -1319,7 +1340,9 @@ Default :: constraint {
 }
 
 // Raw libc lives in its dependency-free leaf module; core owns no externs.
-@import "modules/std/c.sx";
+inline if @host.os != .none and @host.os != .sox and @host.os != .uefi {
+    @import "modules/std/c.sx";
+}
 
 @import "modules/std/encoding.sx";
 private decimal :: @import "modules/std/internal/decimal.sx";

@@ -56,7 +56,7 @@ fn callNode(alloc: std.mem.Allocator, callee: *Node, args: []const *Node) *Node 
     return mk(alloc, .{ .call = .{ .callee = callee, .args = args } });
 }
 fn postfixCast(alloc: std.mem.Allocator, operand: *Node, target: []const u8) *Node {
-    return mk(alloc, .{ .postfix_cast = .{ .operand = operand, .type_expr = typeExpr(alloc, target) } });
+    return mk(alloc, .{ .cast_expr = .{ .operand = operand, .type_expr = typeExpr(alloc, target), .is_checked = false } });
 }
 
 // ── Layer 1: result-type delegation (no scope / registration needed) ────────
@@ -82,7 +82,6 @@ test "calls: builtin and reflection result types, unknown fallthrough" {
         .{ .name = "@typeEq", .want = .bool },
         .{ .name = "@len", .want = .i64 },
         .{ .name = "@errorName", .want = .string },
-        .{ .name = "@isComptime", .want = .bool },
         .{ .name = "@isFlags", .want = .bool },
         .{ .name = "@typeOf", .want = .type_value },
         .{ .name = "@field", .want = .any },
@@ -107,11 +106,11 @@ test "calls: postfix cast result type is its resolved target" {
     defer module.deinit();
     var l = Lowering.init(&module);
 
-    // `x.(i64)` types as the resolved target type — resolved via
+    // `x as i64` types as the resolved target type — resolved via
     // `resolveTypeArg` (a primitive needs no scope / registration).
     var value = node(.{ .int_literal = .{ .value = 1 } });
     var target = node(.{ .type_expr = .{ .name = "i64" } });
-    var pc = node(.{ .postfix_cast = .{ .operand = &value, .type_expr = &target } });
+    var pc = node(.{ .cast_expr = .{ .operand = &value, .type_expr = &target, .is_checked = false } });
     try std.testing.expectEqual(TypeId.i64, l.inferExprType(&pc));
 }
 

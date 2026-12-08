@@ -10,7 +10,7 @@ interfaces, and an LLVM backend — compiled to native code.
 
 Point :: struct {
     x, y: i32;
-    magnitude :: (self: *@This()) -> f32 { @sqrt(self.x * self.x + self.y * self.y).(f32); }
+    magnitude :: (self: *@This()) -> f32 { @sqrt(self.x * self.x + self.y * self.y) as f32; }
 }
 
 main :: () {
@@ -22,7 +22,7 @@ main :: () {
 - `name :: value` constants, `name := value` variables
 - LLVM native code; `@run` / `@insert` / `@error` at compile time
 - Monomorphized generics, first-class closures, interface polymorphism
-- Pattern matching, C interop (`extern` / `export` / `@import c`), inline `asm`
+- Pattern matching, C interop (`@extern` / `@export` / `@import c`), inline `asm`
 - Colorblind async (cooperative fibers, no function coloring)
 - Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly
 
@@ -75,7 +75,7 @@ sx lsp                   # start language server
 
 `[N]T` coerces to `[]T`. A `[*]T` has no length — slice it with `ptr[0..len]`; `p[0..]` of a `[*:0]u8` scans to the terminator. A string literal takes the shape its destination names. No conversion adds a terminator: `a.cloneZ(s)` makes an owned `[:0]u8` copy of a `string` through `a`.
 
-A typed store needs a modeled conversion; equal storage size grants none. Byte views use `@reinterpret(T, value)`. `x.(T)` is the explicit ladder: `1000.(i8)` truncates; `dog.(Speaker)` builds an interface handle over `dog`. On `any`: `try av.(i64)` / `av.(i64)` / `av.(?i64)`. `o?.(T)` maps over an optional.
+A typed store needs a modeled conversion; equal storage size grants none. Byte views use `@reinterpret(T, value)`. `x as T` is the explicit ladder: `1000 as i8` truncates; `dog as Speaker` builds an interface handle over `dog`. `as` never panics. On an `any`, an interface value or an open set value, `av as? i64` asks at run time and gives `?i64`; `(av as? i64)?!` stops the program on a miss. `o as ?T` converts an optional.
 
 Limits fold: `i64.max`, `u8.min`, `f64.inf`. See specs → Numeric Limits.
 
@@ -96,7 +96,7 @@ K : [4]i64 : .[11, 22, 33, 44];
 N :: K[0] + K[3];        // folds
 ```
 
-`::` is the only const spelling — writes through the name are errors. A float into an integer slot must be integral at comptime (`4.0` → `4`; `1.5` errors) unless `xx` / `.(i64)`. Bare builtin type names are reserved; `` `i32 `` escapes one.
+`::` is the only const spelling — writes through the name are errors. A float into an integer slot must be integral at comptime (`4.0` → `4`; `1.5` errors) unless `xx` / `as i64`. Bare builtin type names are reserved; `` `i32 `` escapes one.
 
 ### Multiple return values
 
@@ -143,7 +143,7 @@ v2 := Vec3{ 1, 2, 3 };
 Shape :: enum { circle: f32; rect: struct { w, h: f32; }; none; }
 area :: (s: Shape) -> f32 {
     match s {
-        case .circle: |r| (3.14159 * r * r).(f32);
+        case .circle: |r| (3.14159 * r * r) as f32;
         case .rect: |r| r.w * r.h;
         case .none: 0;
     }
@@ -254,10 +254,10 @@ FIBONACCI_10 :: @run fib(10);
 @insert @run generateLookupTable();
 
 libc :: @library "c";
-printf :: (fmt: [*:0]u8, args: ..any) -> i32 extern libc;
-abs       :: (x: i32) -> i32 extern;
-sx_square :: (x: i32) -> i32 export { x * x }
-__stdinp  : *void extern;
+printf :: (fmt: [*:0]u8, args: ..any) -> i32 @extern(libc);
+abs       :: (x: i32) -> i32 @extern();
+sx_square :: (x: i32) -> i32 @export() { x * x }
+__stdinp  : *void @extern();
 
 @import c {
     @include "vendors/mylib/api.h";
@@ -265,7 +265,7 @@ __stdinp  : *void extern;
 };
 ```
 
-An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler.
+An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler. Where a build takes its libc headers from the bundled zig (a build that links through zig, such as `--self-contained`), a C++ source also takes the libc++ headers of that zig. sx adds no C++ runtime library to the link, so a C++ source uses no exceptions, no RTTI and no symbol of that library.
 
 ### Inline assembly
 
@@ -304,9 +304,10 @@ push .{ allocator = myArena } { doWork(); }
 
 @context.extend logger: ?*Logger = null;
 push .{ logger = *myLogger } { serve(); }
+push .{ panic = logAndExit } { run(); }   // logAndExit :: (msg: string, site: @SourceSite) -> noreturn
 ```
 
-`Context` is assembled from every `@context.extend`. Defaults are required and comptime.
+`Context` is assembled from every `@context.extend`. Defaults are required and comptime. A runtime `@panic(msg)` calls `context.panic`, a `PanicFn` whose default writes `file:line: msg` to stderr and aborts.
 
 ## Quick Sort Example
 
@@ -366,7 +367,7 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 ## Standard Library
 
-`modules/std.sx`: `print`, `List($T)`, string helpers, the `Allocator` interface, and the spread `mem` scope: `GPA`, `Arena`, and `a.create(T)` / `a.free(x)` on any `Allocator`.
+`modules/std.sx`: `print`, `List($T)`, string helpers, the `Allocator` interface, and the spread `mem` scope: `Arena`, `TrackingAllocator`, and `a.create(T)` / `a.free(x)` on any `Allocator`.
 
 **Containers** — `List`, `HashMap` and `IndexMap` keep their allocator: the one current where the container is made, or the one its literal names (`xs : List(i64) = .{ allocator = arena };`). Their methods take none.
 
@@ -382,15 +383,17 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. Linux and Windows show none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS, with `@BuildOptions.pushNotifications`, whose `aps-environment` entitlement a device build's profile must grant; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL's hosts have no push service. The UIKit host sends `PlatformEvent.notificationTapped` when the user taps a notification, also when the tap starts the app. Its data is each key of the push's payload beside `aps` that holds a string, in the order of the keys.
 
-**Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `TlsClientConfig.setup(trust, alpn = .["h2"])` offers.
+**Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `tls.Client.init(trust, .{ alpn = .["h2"] })` offers.
 
-**Size and rotation** — `beginFrame()` on a `Platform` hands the frame's viewport, in points, and its pixel size. An app lays the frame out at the viewport and gives a changed pixel size to its GPU's `resize`. The UIKit host takes the view's bounds at each layout of the view. While UIKit rotates or resizes the window, each frame gets the size and the safe insets that the view has at the frame's target timestamp, on the clock, the duration and the curve of UIKit's animation, so the content turns and resizes with the window. The host draws into a layer of its own over the view. The layer takes each frame's pixel size in the transaction that presents the frame, shows the last frame at its own size when a frame presents nothing, and Core Animation moves its center with the view's: no composite shows a frame stretched or off the window's center. With GLES the host sizes the renderbuffer itself. `tests/ios_rotation.sh` turns an app on an iOS simulator with Metal and with GLES, checks the size of each frame of the turn, and records the screen to check each composite.
+**Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
+
+**Size and rotation** — `beginFrame()` on a `Platform` hands the frame's viewport, in points, and its pixel size. An app lays the frame out at the viewport and gives a changed pixel size to its GPU's `resize`. The UIKit host takes the view's bounds at each layout of the view. While UIKit rotates or resizes the window, each frame gets the size and the safe insets that the view has at the frame's target timestamp, on the clock, the duration and the curve of UIKit's animation, so the content turns and resizes with the window. The host draws into a layer of its own over the view. The layer takes each frame's pixel size in the transaction that presents the frame, shows the last frame at its own size when a frame presents nothing, and Core Animation moves its center with the view's: no composite shows a frame stretched or off the window's center. With GLES the host sizes the renderbuffer itself. `tests/ios_rotation.sh` turns an app on an iOS simulator with Metal and with GLES, checks the size of each frame of the turn, and records the screen to check each composite. The Android host draws to the screen's edges, under the system bars and, from API 28, under the display cutout, and its safe insets clear both. `tests/android_cutout.sh` checks a screenshot of an app on an emulator that shows a cutout.
 
 **Reduced motion** — `reduceMotion()` on a `Platform` answers whether the user asked for less motion: Reduce Motion on iOS and macOS, Remove animations on Android (read when the view attaches and each time its window gains focus), `prefers-reduced-motion` in a browser. An app hands it to `fluent.UiRoot.reduceMotion` each frame, as it does the viewport.
 
 **Appearance** — `PlatformEvent.appearance` carries the appearance that the system shows, `.light` or `.dark`. The UIKit host reads the style of its view's traits as the scene connects and each time UIKit says that the traits changed. The first reading and each other style arrive in the next batch, and an unspecified style is light, as UIKit draws it. The Android and SDL hosts report none. An app hands the appearance to `fluent.UiRoot.appearance`, and until it does, views draw dark.
 
-**Background and foreground** — `PlatformEvent.background` says that the app moved to the background, where the system can suspend it at any time, and `PlatformEvent.foreground` that it returned from there. From `.background` to `.foreground`, a frame draws nothing, because no app in the background can use the GPU. The UIKit host sends `.background` as the scene enters the background, in a frame that it runs at once, because the system can suspend the app as soon as the move returns. It sends `.foreground` in the next batch when the scene enters the foreground again. The scene also enters the foreground at launch, which sends nothing. `UIKitPlatform.inBackground` is true from `.background` to `.foreground`. The Android and SDL hosts send neither event.
+**Background and foreground** — `PlatformEvent.background` says that the app moved to the background, where the system shows none of it, and `PlatformEvent.foreground` that it returned from there. On iOS and Android the system can suspend an app in the background at any time, and from `.background` to `.foreground` a frame draws nothing, because no app in the background there can use the GPU. The UIKit host sends `.background` as the scene enters the background, in a frame that it runs at once, because the system can suspend the app as soon as the move returns. It sends `.foreground` in the next batch when the scene enters the foreground again. The scene also enters the foreground at launch, which sends nothing. `UIKitPlatform.inBackground` is true from `.background` to `.foreground`. The UIKit host draws only while the scene is active, from `sceneDidBecomeActive:` to `sceneWillResignActive:`, which UIKit sends as the screen locks, as the app switcher or a system alert comes over the app, and before the background. While the scene is not active, the display link is paused, and the only frame that runs is the one that reads `.background`. That frame can use no GPU: the host's Metal layer gives no drawable while the scene is not active, so `MetalGPU.beginFrame` answers false, and no GLES context is current. `UIKitPlatform.active` is true while the scene is active. An app with its own scene delegate forwards `sceneDidBecomeActive:`, `sceneWillResignActive:` and `sceneDidDisconnect:` to `becomeActive`, `resignActive` and `disconnectScene`, as `modules/platform/uikit_app.sx` does. An Android Activity calls `sxAndroidPause` from its `onPause`, which sends `.background` in the next batch, and `sxAndroidResume` from its `onResume`, which sends `.foreground` in the next batch after a pause. The SDL host's app is in the background while SDL reports the app in the background, as on iOS and Android, or the window minimized or hidden. The poll that takes the first of these reports sends `.background`, and the poll that takes the end of the last one sends `.foreground`. Thus one move that SDL reports for the app and for its window sends one event, and the window that shows at launch sends none.
 
 **VoiceOver** — `speaking()` on a `UIKitPlatform` answers whether VoiceOver runs, read as the scene connects and each time UIKit says that VoiceOver started or stopped. An app that speaks imports `modules/platform/uikit_voiceover.sx`, hands `speaking()` to `fluent.UiRoot.speaking` each frame, and after the frame hands `root.snapshot.spokenScreen()` to the `publish` of its `VoiceOverElements`. That makes what the views said into the view's accessibility elements, in their order, each over its frame: a text, a heading, a button, an image, a switch with its state, a choice with whether it is chosen, and a field that reads the text of its session, a secure field none of it. An element VoiceOver activates runs its hit region's handler in the next frame, so a field takes the focus. A page VoiceOver turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so VoiceOver's cursor stays on it. VoiceOver hears when an element comes, goes or moves in the list, when the element under its cursor changes what it says, and what a page it turned shows first. An app that does not import the module carries none of it. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off.
 
@@ -411,7 +414,7 @@ An app pushes its theme and font around the frame. It hands its `fluent.UiRoot` 
 **Typed text on SDL** — `SdlPlatform.showKeyboard(traits)` turns SDL's text input on for the window and `hideKeyboard` turns it off, which an app calls as `root.focus.keyboard()` changes; it pushes each `.input` event of a batch to its root's queue. While text input is on, typing arrives as `.text` and the run an IME is composing as `.composition`, and a key that edits brings its edit after it: Backspace a `.deleteBackward`, Delete a `.deleteForward`, Return a `.text` line break. The chords that select all, copy, cut, paste and undo, held under ⌘ on macOS and Ctrl elsewhere, are the logical keys `.selectAll`, `.copy`, `.cut`, `.paste` and `.undo`, and the undo chord under shift is `.redo`, as Ctrl+Y is off Apple's hosts. A `fluent.textField` takes them and the arrows: it tints its selection, a copy or a cut puts the selection on `fluentClipboard`, a paste types what that holds, and undo and redo walk the session's history. The clipboard is a `Clipboard`, which `SdlPlatform` is, and the app hands it to its `fluent.UiRoot` once:
 
 ```sx
-root.clipboard = (*plat).(fluent.Clipboard);
+root.clipboard = (*plat) as fluent.Clipboard;
 ```
 
 **Cut, copy and paste on UIKit** — `UIKitPlatform` is a `Clipboard` too: it reads and writes the string of the general pasteboard, and an app hands it to its `fluent.UiRoot` as an SDL app does. The view of `modules/platform/uikit_app.sx` takes the standard edit actions Cut, Copy, Paste and Select All, and Undo and Redo, on the session of the focused field. The system edit menu sends the first four, and ⌘X, ⌘C, ⌘V, ⌘A, ⌘Z and ⇧⌘Z on a hardware keyboard send each of them. The view takes cut and copy while the field has a selection and is not secure, paste while the pasteboard holds a string, select all while the field has text that is not all selected, and undo and redo while the session's history has a step to take back or to make again. It takes none while a mark is live. A tap that begins and ends on the focused field shows the edit menu at the caret, and Select All shows it again. A paste reads the pasteboard inside its action, so iOS asks the user no leave to paste.
@@ -457,6 +460,14 @@ Text names the OpenType features it is shaped with the same way, as a component'
 fluent.Label{ text = "184.25", features = .tnum };
 fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
+
+**Fluent scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A `fluent.Mod` with `scalingText = true` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+
+```sx
+fluent.place(popup, fluent.Mod{ scalingText = grow.isAnimating() });
+```
+
+Code that draws on a render context sets `rc.scalingText` while it adds such text.
 
 **Fluent rich text** — a `fluent.RichText` builds a paragraph a run at a time, each run in its own `fluent.TextStyle`: a `size`, a `fluent.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `fluent.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
 
@@ -652,7 +663,9 @@ While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduce
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
-**C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
+**Bytes** — `@memcpy(dst, src, len)`, `@memmove(dst, src, len)`, `@memset(dst, val, len)` and `@memcmp(a, b, len)` from `core.sx`, with a `len` of any integer type. `@trap()` stops the program with a trap instruction.
+
+**C-variadic** — a trailing `..` on an `@abi(.c)` / `@extern` / `@export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
 
 **Async** — `io.async` / `io.await` / `io.sleep`, dot-callable after `..io;`. Default `Io` is blocking. A `Scheduler` as `context.io` is fibers (aarch64 and x86-64, M:1):
 

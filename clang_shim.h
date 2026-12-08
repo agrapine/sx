@@ -64,14 +64,20 @@ LLVMMemoryBufferRef sx_clang_compile_to_object(
     const char *cpu, const char *features,
     char **out_error);
 
-/* --- Exported (defined, global) symbols of an object buffer --- */
+/* --- Strong definitions of an object buffer --- */
 
+/* `global_prefix` is what the object format puts before a C name: "_" on
+   Mach-O, "" elsewhere. */
 typedef struct {
     const char **names;
     int num_names;
+    const char *global_prefix;
 } SxCSymbolList;
 
-SxCSymbolList *sx_clang_object_exported_symbols(
+/* The global symbols that `obj` defines, less those whose copies in several
+   objects the linker merges into one: weak symbols, and the symbols of a COFF
+   COMDAT section of any selection but IMAGE_COMDAT_SELECT_NODUPLICATES. */
+SxCSymbolList *sx_clang_object_strong_definitions(
     LLVMMemoryBufferRef obj,
     char **out_error);
 
@@ -110,6 +116,22 @@ int sx_llvm_subtarget_has_features(const char *triple, const char *cpu,
 char *sx_llvm_check_intrinsic(const char *name, const char *ret,
                               const char *const *params, int count,
                               unsigned long long *imm_mask);
+
+/* --- Unwind records of the JIT --- */
+
+/* Makes the JITLink linker of `jit` map each Mach-O compact unwind record to
+   the function at its pc-begin address and to the FDE that starts there.
+   Call it right after the JIT is created, before other plugins are added. */
+void sx_jit_prepare_compact_unwind_by_address(LLVMOrcLLJITRef jit);
+
+/* Links the objects for `triple` with JITLink into host memory
+   that is never made executable, through the compact unwind plugin of
+   `sx_jit_prepare_compact_unwind_by_address`. With `register_eh_frames`, the
+   eh-frame registration plugin goes in front of it, as in the JIT of sx.
+   Looks up each symbol that an object defines. Returns null when every
+   object links, else a message that the caller frees with `free`. */
+char *sx_jitlink_dry_run(const char *triple, const LLVMMemoryBufferRef *objects, size_t count,
+                         int register_eh_frames);
 
 /* --- Lifecycle of JIT-linked C objects --- */
 

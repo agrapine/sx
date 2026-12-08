@@ -235,9 +235,9 @@ fn absoluteFrom(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8)
     return lexicalNormalize(allocator, joined);
 }
 
-/// `relativePath` over the segments alone: null when `dir` keeps a `..`
-/// segment past the prefix the two share, which only the names of the
-/// directories above could climb back.
+/// `relativePath` over the segments alone: null when `dir` or `path` keeps a
+/// `..` segment past the prefix the two share, which only the working
+/// directory can resolve.
 fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
     var dir_it = std.mem.tokenizeScalar(u8, dir, '/');
     var path_it = std.mem.tokenizeScalar(u8, path, '/');
@@ -256,6 +256,7 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
         hops += 1;
     }
     const tail = std.mem.trimStart(u8, rest orelse path[path_it.index..], "/");
+    if (std.mem.eql(u8, tail, "..") or std.mem.startsWith(u8, tail, "../")) return null;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (0..hops) |_| try out.appendSlice(allocator, "../");
@@ -268,9 +269,46 @@ fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const 
 /// A file's `(device, inode)` pair in the integer types its platform reports,
 /// compared field-wise. Zig defines `std.c.Stat` and `std.posix.Stat` as
 /// `void` on linux, so linux carries statx's split major/minor device id.
-const FileIdentity = switch (builtin.os.tag) {
+/// The C runtime of windows reports no inode, so windows carries the volume
+/// serial number and the file index of the open file.
+pub const FileIdentity = switch (builtin.os.tag) {
     .linux => struct { dev_major: u32, dev_minor: u32, ino: u64 },
+    .windows => struct { volume: u32, index: u64 },
     else => struct { dev: std.c.dev_t, ino: std.c.ino_t },
+};
+
+const win32 = struct {
+    const windows = std.os.windows;
+    const share_all: windows.DWORD = 0x1 | 0x2 | 0x4;
+    const open_existing: windows.DWORD = 3;
+    /// Lets `CreateFileW` open a directory.
+    const backup_semantics: windows.DWORD = 0x02000000;
+    const attribute_directory: windows.DWORD = 0x10;
+
+    const FileInformation = extern struct {
+        attributes: windows.DWORD,
+        creation_time: windows.FILETIME,
+        last_access_time: windows.FILETIME,
+        last_write_time: windows.FILETIME,
+        volume_serial_number: windows.DWORD,
+        size_high: windows.DWORD,
+        size_low: windows.DWORD,
+        number_of_links: windows.DWORD,
+        index_high: windows.DWORD,
+        index_low: windows.DWORD,
+    };
+
+    extern "kernel32" fn CreateFileW(
+        name: windows.LPCWSTR,
+        access: windows.DWORD,
+        share: windows.DWORD,
+        security: ?*windows.SECURITY_ATTRIBUTES,
+        disposition: windows.DWORD,
+        flags: windows.DWORD,
+        template: ?windows.HANDLE,
+    ) callconv(.winapi) windows.HANDLE;
+    extern "kernel32" fn GetFileInformationByHandle(file: windows.HANDLE, info: *FileInformation) callconv(.winapi) c_int;
+    extern "kernel32" fn CloseHandle(object: windows.HANDLE) callconv(.winapi) c_int;
 };
 
 const PathStat = struct { identity: FileIdentity, is_directory: bool };
@@ -286,6 +324,25 @@ fn statPath(path: [:0]const u8) ?PathStat {
             return .{
                 .identity = .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino },
                 .is_directory = linux.S.ISDIR(st.mode),
+            };
+        },
+        .windows => {
+            var wide: [std.os.windows.PATH_MAX_WIDE:0]u16 = undefined;
+            // A WTF-8 path of n bytes is at most n WTF-16 code units.
+            if (path.len > wide.len) return null;
+            const len = std.unicode.wtf8ToWtf16Le(&wide, path) catch return null;
+            wide[len] = 0;
+            const file = win32.CreateFileW(&wide, 0, win32.share_all, null, win32.open_existing, win32.backup_semantics, null);
+            if (file == std.os.windows.INVALID_HANDLE_VALUE) return null;
+            defer _ = win32.CloseHandle(file);
+            var info: win32.FileInformation = undefined;
+            if (win32.GetFileInformationByHandle(file, &info) == 0) return null;
+            return .{
+                .identity = .{
+                    .volume = info.volume_serial_number,
+                    .index = @as(u64, info.index_high) << 32 | info.index_low,
+                },
+                .is_directory = info.attributes & win32.attribute_directory != 0,
             };
         },
         else => {
@@ -306,13 +363,18 @@ pub fn isFile(path: [:0]const u8) bool {
 /// identity (st_dev + st_ino). Any stat failure → false — the caller keeps
 /// the spelling that was actually probed.
 pub fn sameFileIdentity(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
-    const az = allocator.dupeZ(u8, a) catch return false;
-    defer allocator.free(az);
-    const bz = allocator.dupeZ(u8, b) catch return false;
-    defer allocator.free(bz);
-    const sa = statPath(az) orelse return false;
-    const sb = statPath(bz) orelse return false;
-    return std.meta.eql(sa.identity, sb.identity);
+    const ia = fileIdentity(allocator, a) orelse return false;
+    const ib = fileIdentity(allocator, b) orelse return false;
+    return std.meta.eql(ia, ib);
+}
+
+/// What `path` names on disk, symlinks followed, or null when it cannot be
+/// stat'd.
+pub fn fileIdentity(allocator: std.mem.Allocator, path: []const u8) ?FileIdentity {
+    const z = allocator.dupeZ(u8, path) catch return null;
+    defer allocator.free(z);
+    const found = statPath(z) orelse return null;
+    return found.identity;
 }
 
 /// What an import spelling names on disk.
@@ -671,6 +733,11 @@ pub const ModuleCache = struct {
     modules: std.StringHashMap(ResolvedModule),
     declarations: DeclTable,
     paths: ImportPaths,
+    /// Each `@import c` unit that resolution processed, with resolved paths.
+    /// Resolution reaches the modules that each module-scope `inline if` /
+    /// `match` / `for` group imports, selected or not: a cache key reads this
+    /// list before lowering selects a group.
+    c_imports: std.ArrayList(c_import.CImportInfo) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, stdlib_paths: []const []const u8) ModuleCache {
         return .{
@@ -806,6 +873,8 @@ pub const Environment = struct {
     /// The published spreads of the environment's blocks, ordered by block,
     /// then by publication.
     spreads: std.ArrayList(*const Node) = .empty,
+    /// True on a file's root environment once any spread (published or deferred) is recorded in that file.
+    file_has_spreads: bool = false,
 };
 
 /// One environment's declaration of a name.
@@ -1207,8 +1276,11 @@ pub const DeclTable = struct {
             else => .{ .path = spread.source },
         };
         try self.spread_sources.put(node, source);
+        const env_id = self.block(owner).environment;
+        const env = self.environment(env_id);
+        self.environment(env.file).file_has_spreads = true;
         if (publication == .published) {
-            const published = &self.environment(self.block(owner).environment).spreads;
+            const published = &env.spreads;
             var at = published.items.len;
             while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
             try published.insert(self.alloc, at, node);
@@ -1562,9 +1634,11 @@ fn resolveBlockImports(
     var decl_list = std.ArrayList(*Node).empty;
     var own_decl_list = std.ArrayList(*Node).empty;
     var seen_in_list = std.StringHashMap(void).init(allocator);
+    defer seen_in_list.deinit();
     // Node-identity set for the same purpose, covering anonymous decls
     // (impl blocks) that carry no name to dedupe on.
     var seen_nodes = std.AutoHashMap(*Node, void).init(allocator);
+    defer seen_nodes.deinit();
 
     for (nodes.*) |decl| {
         try ast.stampLexicalBlock(decl, block_id, &cache.declarations.signature_writers);
@@ -1605,7 +1679,7 @@ fn resolveBlockImports(
             continue;
         }
         if (decl.data == .c_import_decl) {
-            const result = try processCImport(allocator, decl, base_dir, &cache.paths, diagnostics);
+            const result = try resolveCImport(allocator, decl, base_dir, cache, diagnostics);
             const ci = decl.data.c_import_decl;
 
             if (ci.name) |ns_name| {
@@ -1718,6 +1792,25 @@ pub fn processCImport(
     };
 }
 
+/// `processCImport`, recording the unit in `cache.c_imports`.
+fn resolveCImport(
+    allocator: std.mem.Allocator,
+    node: *Node,
+    base_dir: []const u8,
+    cache: *ModuleCache,
+    diagnostics: ?*errors.DiagnosticList,
+) !c_import.CImportResult {
+    const result = try processCImport(allocator, node, base_dir, &cache.paths, diagnostics);
+    const ci = (if (node.data == .spread_decl) node.data.spread_decl.source else node).data.c_import_decl;
+    try cache.c_imports.append(allocator, .{
+        .sources = ci.sources,
+        .includes = ci.includes,
+        .defines = ci.defines,
+        .flags = ci.flags,
+    });
+    return result;
+}
+
 fn resolveSpreadSource(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1736,7 +1829,7 @@ fn resolveSpreadSource(
             _ = try loadImport(allocator, io, imp.path, node, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
         },
         .c_import_decl => {
-            const result = try processCImport(allocator, node, base_dir, &cache.paths, diagnostics);
+            const result = try resolveCImport(allocator, node, base_dir, cache, diagnostics);
             node.data.spread_decl.c_decls = result.fn_decls;
         },
         else => {},
@@ -1777,18 +1870,22 @@ fn loadFileModule(
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!?ResolvedModule {
     const imp_bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024)) catch return null;
-    const imp_source = try allocator.dupeZ(u8, imp_bytes);
+    const cached = takeParsed(resolved_path, imp_bytes);
+    const imp_source = if (cached) |parsed| parsed.source else try allocator.dupeZ(u8, imp_bytes);
+    allocator.free(imp_bytes);
 
     if (source_map) |sm| {
         sm.put(resolved_path, imp_source) catch {};
     }
 
-    var p = try parser.Parser.init(allocator, imp_source);
-    const imp_root = p.parse() catch {
-        if (diagnostics) |diags| {
-            diags.addFmtInFile(.err, resolved_path, importErrSpan(&p), "parse error in '{s}': {s}", .{ resolved_path, p.err_msg orelse "unknown" });
-        }
-        return error.ImportError;
+    const imp_root = if (cached) |parsed| parsed.root else blk: {
+        var p = try parser.Parser.init(allocator, imp_source);
+        break :blk p.parse() catch {
+            if (diagnostics) |diags| {
+                diags.addFmtInFile(.err, resolved_path, importErrSpan(&p), "parse error in '{s}': {s}", .{ resolved_path, p.err_msg orelse "unknown" });
+            }
+            return error.ImportError;
+        };
     };
 
     const imp_dir = dirName(resolved_path);
@@ -1796,6 +1893,38 @@ fn loadFileModule(
 
     try cache.modules.put(resolved_path, result);
     return result;
+}
+
+/// A file parsed ahead of a compilation, by its resolved path.
+const ParsedFile = struct {
+    source: [:0]const u8,
+    root: *Node,
+    /// Import resolution writes into the tree it is handed, so a tree serves
+    /// one load.
+    taken: bool = false,
+};
+
+/// The files `sx --batch` parses before it forks the process of each job.
+var parse_cache: std.StringHashMapUnmanaged(ParsedFile) = .empty;
+
+/// Parses the file at `resolved_path` into the parse cache. A file that does
+/// not parse stays out of it.
+pub fn cacheParse(allocator: std.mem.Allocator, io: std.Io, resolved_path: []const u8) !void {
+    const bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, resolved_path, allocator, .limited(10 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const source = try allocator.dupeZ(u8, bytes);
+    var p = try parser.Parser.init(allocator, source);
+    const root = try p.parse();
+    try parse_cache.put(allocator, try allocator.dupe(u8, resolved_path), .{ .source = source, .root = root });
+}
+
+/// The cached tree of `resolved_path` when the file still holds `bytes` and
+/// no load took the tree yet.
+fn takeParsed(resolved_path: []const u8, bytes: []const u8) ?ParsedFile {
+    const entry = parse_cache.getPtr(resolved_path) orelse return null;
+    if (entry.taken or !std.mem.eql(u8, entry.source, bytes)) return null;
+    entry.taken = true;
+    return entry.*;
 }
 
 /// The module the `@` contracts and the runtime bindings are declared in.
@@ -1823,7 +1952,9 @@ pub fn loadCoreModule(
 
     var list = std.ArrayList(*Node).empty;
     var seen_in_list = std.StringHashMap(void).init(allocator);
+    defer seen_in_list.deinit();
     var seen_nodes = std.AutoHashMap(*Node, void).init(allocator);
+    defer seen_nodes.deinit();
     try mod.mergeFlat(allocator, &list, &seen_in_list, &seen_nodes, core);
     for (mod.decls) |decl| {
         if (seen_nodes.contains(decl)) continue;

@@ -53,6 +53,19 @@ does.
 ```sx
 [a] "r"     = a      // any general register
 "{rdi}"     = fd     // pinned to a specific register (x86_64 rdi)
+[k] "i"     = 40     // an immediate: the instruction holds the value
+```
+
+### Immediate inputs — `"i"` and `"n"`
+
+An `"i"` or `"n"` input puts its value into the instruction itself, so the
+value is a compile-time integer: a literal or a constant that folds. A runtime
+value is a compile error at the operand. The template prints the immediate in
+the target's syntax (`$40` in x86-64 AT&T, `#40` on aarch64).
+
+```sx
+SHIFT :: 3;
+asm volatile { "shlq %[n], %[v]", [v] "+r" -> *y, [n] "i" = SHIFT };
 ```
 
 ### Symbol inputs — `"s" = fn`
@@ -62,7 +75,7 @@ In the template, `%[name]` expands to the symbol's **platform-mangled
 name**, so you can branch or call straight to it:
 
 ```sx
-cb :: (n: i64) -> i64 export "cb" { return n + 1; }
+cb :: (n: i64) -> i64 @export("cb") { return n + 1; }
 
 trampoline :: (n: i64) -> i64 {
     return asm volatile {
@@ -110,7 +123,7 @@ idiom on x86 (both emit the same `R_X86_64_PLT32` relocation) and a no-op
 on aarch64. You can still override it with an explicit `%[fn:X]` if you
 ever need a different rendering, but for a call/branch you never should.
 
-The callee needs a stable, externally-linked symbol — i.e. `export`
+The callee needs a stable, externally-linked symbol — i.e. `@export`
 (which also gives it the C ABI). A plain or `callconv(.c)`-only function
 is `internal` and gets dead-code-eliminated, so the symbol won't link.
 (A global-scope `asm { … }` routine has no operand list, so it can't use
@@ -308,7 +321,7 @@ ASM,
 A top-level `asm { … }` block is **global assembly** — template only
 (no operands, no `volatile`), emitted as module-level assembly. It is
 the place to define a whole routine in assembly. Symbols it defines are
-reached from sx with a **lib-less `extern`** declaration:
+reached from sx with a **lib-less `@extern()`** declaration:
 
 ```sx
 asm {
@@ -320,7 +333,7 @@ _my_add:
 ASM,
 };
 
-my_add :: (a: i64, b: i64) -> i64 extern;
+my_add :: (a: i64, b: i64) -> i64 @extern();
 
 main :: () -> i64 {
     return my_add(40, 2);   // 42 — computed by the global-asm routine
@@ -354,7 +367,7 @@ COMPUTED :: @run my_add(40, 2);   // error: the symbol isn't linked yet at compt
 comptime extern call: symbol not found via dlsym
 ```
 
-The comptime interpreter resolves `extern` calls against the host
+The comptime interpreter resolves `@extern` calls against the host
 process; a module-asm symbol only exists once the program is
 assembled and linked, so call it at runtime, not in a `@run`.
 
@@ -419,7 +432,7 @@ q, r := divmod(17, 5);              // (3, 2)
   store), `+` (read-modify-write), `=*m` (write through the address).
   The place must be mutable — not a scalar `::` constant.
 - **Global `asm { … }`** defines symbols; import them with a lib-less
-  `extern`. They run under JIT and AOT, but **not** in a `@run`.
+  `@extern()`. They run under JIT and AOT, but **not** in a `@run`.
 - **It's target-specific.** Gate or pick instructions per architecture;
   there is no portable instruction set.
 

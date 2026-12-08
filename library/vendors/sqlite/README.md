@@ -33,7 +33,7 @@ lifecycle + openV2 flags, errors (extended codes included), statements
 with the complete bind/column families, parameter and column
 introspection (built with `SQLITE_ENABLE_COLUMN_METADATA`), incremental
 blob I/O, the online backup API, serialize/deserialize, the progress
-handler (an `abi(.c)` function), the connection status counters
+handler (an `@abi(.c)` function), the connection status counters
 (`sqlite3_db_status64`), and the library utilities. Not bound: the other
 callback-taking APIs (hooks, UDFs, collations, authorizers), the
 `sqlite3_value_*` family (UDF-coupled), varargs configuration, UTF-16

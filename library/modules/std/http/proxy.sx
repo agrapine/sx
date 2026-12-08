@@ -1,0 +1,405 @@
+// A reverse proxy: an `Upstream` forwards the requests of an http.Server,
+// over HTTP/1.1, HTTP/2 or HTTP/3, to one HTTP/1.1 server, over keep-alive
+// connections that it keeps.
+//
+//     up := try proxy.Upstream.init(.{ upstream = "http://127.0.0.1:8080" });
+//     router.any("/api/*", up.handler());     // every method under /api
+//     router.get("/json/:count", hJson);      // or in a handler:
+//     hJson :: (rc: *http.RouteCtx) { up.forward(rc) catch {}; }
+//
+//     // A request of the handler's own, such as an auth subrequest:
+//     r := try auth.send(.{ path = "/_auth", extraHeaders = "Authorization: ...\r\n" });
+//     up.forwardWith(rc, "X-User-Id: 42\r\n") catch {};
+//
+// The connections go through `context.io`, as the std/http client's do:
+// under `io.Evented` a wait parks the fiber of the request. The upstream has
+// one shard of idle connections for each worker of the `.pinned` core of
+// the caller of `init` (one where there is none), and a request takes and
+// gives back the connections of the shard of its own worker. On a `.pinned`
+// core the upstream is thus used only from its workers, and each shard by
+// one worker, with no lock. A shard opens
+// at most its part of `maxConnsPerHost` connections, and keeps at most its
+// part of `maxIdlePerHost` of them idle. A request with no idle connection
+// opens one, or waits for one where its shard has all it may open. A
+// request that fails on a reused connection before any byte of the
+// response goes again on a new one.
+//
+// The request goes up with its method, path, query and body, and with its
+// headers but the hop-by-hop ones (Connection, Keep-Alive, TE,
+// Transfer-Encoding, Upgrade, Proxy-Connection), Host and Content-Length.
+// The response comes back with its status, body and headers but the
+// hop-by-hop ones, Content-Length, Date and Server. A wait for the
+// upstream, to write the request or to read the response, that passes
+// `responseTimeoutMs` answers 504. Every other failure of the upstream
+// answers 502.
+proxy :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/strconv.sx";
+    @import "modules/std/ascii.sx";
+    @import "modules/std/writer.sx";
+    @import "modules/std/http.sx";
+    @import "modules/std/socket.sx";
+    private evm :: @import "modules/std/evented.sx";
+
+    Error :: error {
+        // The upstream URL does not parse, or its host has no address.
+        Url;
+        // The upstream refused the connection, closed it, or sent no
+        // well-formed response.
+        Upstream;
+        // A wait for the upstream, to write the request or to read the
+        // response, passed `responseTimeoutMs`.
+        Timeout;
+    }
+
+    Options :: struct {
+        // http://host:port
+        upstream: string;
+        maxConnsPerHost: i64 = 512;
+        maxIdlePerHost: i64 = 512;
+        // The bound of each wait for the upstream, after the connect.
+        responseTimeoutMs: i64 = 30000;
+        connectTimeoutMs: i64 = 5000;
+    }
+
+    // The connections of one worker. Where one worker has the shard, it
+    // takes no lock: its fibers switch only where one parks, and a waiter
+    // parks on `word`. Where several threads share it, `mu` guards it.
+    Shard :: struct {
+        locked: bool = true;
+        mu: io.Mutex = .{};
+        word: u32 = 0;
+        waiters: i64 = 0;
+        idle: List(http.ClientConn) = .{};
+        open: i64 = 0;
+        max: i64 = 1;
+        idleMax: i64 = 1;
+
+        enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
+
+        leave :: (self: *Shard) { if self.locked { self.mu.unlock(); } }
+
+        // Waits in the shard for a `wake`. False where the task was canceled.
+        wait :: (self: *Shard) -> bool {
+            w := @atomicLoad(u32, *self.word, .acquire);
+            self.waiters += 1;
+            self.leave();
+            r := context.io.futexWait(*self.word, w, .none);
+            self.enter();
+            self.waiters -= 1;
+            r catch {
+                self.wake();
+                return false;
+            };
+            true
+        }
+
+        // Wakes a waiter: a connection came back or closed.
+        wake :: (self: *Shard) {
+            if self.waiters == 0 { return; }
+            _ = @atomicFetchAdd(u32, *self.word, 1, .release);
+            context.io.futexWake(*self.word, 1);
+        }
+    }
+
+    Upstream :: struct {
+        host: string = "";
+        port: i64 = 80;
+        // host:port, the Host of the requests that go up.
+        authority: string = "";
+        // The address of the host, which `init` resolves.
+        addr: socket.Addr = .{};
+        opts: Options;
+        alloc: Allocator;
+        shards: []Shard = .[];
+
+        init :: (o: Options) -> (*Upstream, !Error) {
+            a := context.allocator;
+            rest := o.upstream;
+            if rest.len < 7 or rest[0 .. 7] != "http://" { raise .Url; }
+            rest = rest[7 ..];
+            e := 0;
+            while e < rest.len and rest[e] != '/' { e += 1; }
+            authority := rest[0 .. e];
+            colon := authority.len;
+            for i in 0..authority.len { if authority[i] == ':' { colon = i; } }
+            port : i64 = 80;
+            if colon < authority.len {
+                port = strconv.parseInt(i64, authority[colon + 1 ..]) catch { raise .Url; };
+            }
+            if colon == 0 { raise .Url; }
+            addrs := socket.resolve(authority[0 .. colon], port) catch { raise .Url; };
+            up := mem.create(a, Upstream);
+            up.* = Upstream{ opts = o, alloc = a, port = port, addr = addrs[0] };
+            mem.free(context.allocator, addrs);
+            up.host = mem.clone(a, authority[0 .. colon]);
+            up.authority = mem.clone(a, authority);
+            n : i64 = 1;
+            locked := true;
+            if core := evm.evented.activeCore() {
+                n = core.workerCount;
+                locked = false;
+            }
+            up.shards = mem.alloc(a, Shard, n);
+            for i in 0..n {
+                up.shards[i] = Shard{ locked = locked, max = partOf(o.maxConnsPerHost, n, i), idleMax = partOf(o.maxIdlePerHost, n, i) };
+                up.shards[i].idle = List(http.ClientConn){ allocator = a };
+            }
+            up
+        }
+
+        // Closes the idle connections and frees the upstream. No request
+        // may be in flight.
+        close :: (self: *Upstream) {
+            for *sh in self.shards {
+                for *cn in sh.idle.items { http.Client.closeConn(cn); }
+                sh.idle.deinit();
+            }
+            a := self.alloc;
+            mem.free(a, self.shards);
+            mem.free(a, self.host);
+            mem.free(a, self.authority);
+            mem.free(a, self);
+        }
+
+        // The upstream as a handler of `Router.any` or `Router.handle`. A
+        // failure answers 502, or 504 for a timeout.
+        handler :: (self: *Upstream) -> http.Handler => .{ fnPtr = @callPtr(Upstream), env = self };
+
+        // Forwards the request of `rc`, and puts the response of the
+        // upstream in `rc.resp`. A failure leaves `rc.resp` as it was.
+        forward :: (self: *Upstream, rc: *http.RouteCtx) -> !Error {
+            try self.serve(rc.req, rc.resp, "");
+        }
+
+        // `forward` with the header lines `headers` ("Name: value\r\n" each)
+        // in place of the request headers of the same names.
+        forwardWith :: (self: *Upstream, rc: *http.RouteCtx, headers: string) -> !Error {
+            try self.serve(rc.req, rc.resp, headers);
+        }
+
+        serve :: (self: *Upstream, req: *http.Request, resp: *http.Response, headers: string) -> !Error {
+            r := try self.send(http.ClientRequest{
+                method = req.method, path = req.path,
+                extraHeaders = requestHeaders(req, headers),
+                body = if req.body.len > 0 then .bytes(req.body) else .none,
+            });
+            respond(resp, *r);
+        }
+
+        // Sends `request`, with the Host of the upstream, on a connection of
+        // the shard of the task, and gives the response, of
+        // `context.allocator`.
+        send :: (self: *Upstream, request: http.ClientRequest) -> (http.ClientResponse, !Error) {
+            creq := request;
+            creq.host = self.authority;
+            sh := shardOf(self);
+            retry := true;
+            while true {
+                cn : http.ClientConn = .{};
+                reused := false;
+                sh.enter();
+                while true {
+                    if idle := sh.idle.pop() {
+                        cn = idle;
+                        reused = true;
+                        break;
+                    }
+                    if sh.open < sh.max {
+                        sh.open += 1;
+                        break;
+                    }
+                    if !sh.wait() {
+                        sh.leave();
+                        raise .Upstream;
+                    }
+                }
+                sh.leave();
+                if !reused {
+                    opts := http.ClientOpts{
+                        connectTimeoutMs = self.opts.connectTimeoutMs,
+                        ioTimeoutMs = self.opts.responseTimeoutMs,
+                        acceptCompression = false, maxRedirects = 0,
+                    };
+                    opened, oe := http.Client.openAddr(*self.addr, opts);
+                    if oe {
+                        drop(sh);
+                        raise .Upstream;
+                    }
+                    cn = opened;
+                }
+                failed : ?http.ClientErr = null;
+                http.Client.sendOn(*cn, creq) catch |e| { failed = e; };
+                r : http.ClientResponse = ---;
+                if failed == null {
+                    got, e := http.Client.recvOn(*cn);
+                    if e { failed = e; } else { r = got; }
+                }
+                if f := failed {
+                    http.Client.closeConn(*cn);
+                    drop(sh);
+                    if reused and retry and (f == .Send or f == .Closed) {
+                        retry = false;
+                        continue;
+                    }
+                    if f == .Timeout { raise .Timeout; }
+                    raise .Upstream;
+                }
+                keep := reusable(*r);
+                sh.enter();
+                if keep and sh.idle.len < sh.idleMax {
+                    sh.idle.append(cn);
+                    sh.wake();
+                    sh.leave();
+                } else {
+                    sh.leave();
+                    http.Client.closeConn(*cn);
+                    drop(sh);
+                }
+                return r;
+            }
+            raise .Upstream;
+        }
+    }
+
+    impl (*http.Request, *http.Response) -> void for Upstream {
+        call :: (self: *Upstream, req: *http.Request, resp: *http.Response) {
+            self.serve(req, resp, "") catch |e| {
+                resp.status = if e == .Timeout then 504 else 502;
+                resp.contentType = "text/plain; charset=utf-8";
+                resp.body = if e == .Timeout then "the upstream did not answer in time" else "the upstream failed";
+            };
+        }
+    }
+
+    // Part `i` of `total` over `n` shards, at least 1.
+    private partOf :: (total: i64, n: i64, i: i64) -> i64 {
+        part := total / n;
+        if i < total % n { part += 1; }
+        if part < 1 then 1 else part
+    }
+
+    // A connection of `sh` closed: a waiter may open one.
+    private drop :: (sh: *Shard) {
+        sh.enter();
+        sh.open -= 1;
+        sh.wake();
+        sh.leave();
+    }
+
+    private shardOf :: (up: *Upstream) -> *Shard {
+        i : i64 = 0;
+        if w := evm.evented.currentWorkerIndex() { i = w % up.shards.len; }
+        *up.shards[i]
+    }
+
+    // A request header that does not go up.
+    private dropUp :: (name: string) -> bool {
+        http.fieldNameIs(name, "connection") or http.fieldNameIs(name, "keep-alive")
+            or http.fieldNameIs(name, "te") or http.fieldNameIs(name, "transfer-encoding")
+            or http.fieldNameIs(name, "upgrade") or http.fieldNameIs(name, "proxy-connection")
+            or http.fieldNameIs(name, "host") or http.fieldNameIs(name, "content-length")
+    }
+
+    // A response header that does not come back.
+    private dropDown :: (name: string) -> bool {
+        http.fieldNameIs(name, "connection") or http.fieldNameIs(name, "keep-alive")
+            or http.fieldNameIs(name, "transfer-encoding") or http.fieldNameIs(name, "upgrade")
+            or http.fieldNameIs(name, "proxy-connection") or http.fieldNameIs(name, "content-length")
+            or http.fieldNameIs(name, "date") or http.fieldNameIs(name, "server")
+            or http.fieldNameIs(name, "content-type")
+    }
+
+    // The headers of `req` that go up, then the header lines `extra`, as
+    // "Name: value\r\n" lines in a string of `context.allocator`. A header
+    // of `req` that `extra` names does not go up.
+    requestHeaders :: (req: *http.Request, extra: string) -> string {
+        b := StringBuilder.init();
+        if req.headers.len > 0 {
+            for h in req.headers {
+                if h.name.len > 0 and h.name[0] != ':' and !dropUp(h.name) and !names(extra, h.name) {
+                    b.write(h.name);
+                    b.write(": ");
+                    b.write(h.value);
+                    b.write("\r\n");
+                }
+            }
+        } else {
+            bp := *b;
+            each(req.headersRaw, |line: string, name: string, value: string|_{ bp, extra } {
+                if !dropUp(name) and !names(extra, name) {
+                    bp.write(line);
+                    bp.write("\r\n");
+                }
+            });
+        }
+        b.write(extra);
+        if b.bytes.len == 0 { return ""; }
+        b.finish()
+    }
+
+    // The header lines `lines` have a header of the name `name`.
+    private names :: (lines: string, name: string) -> bool {
+        if lines.len == 0 { return false; }
+        found := false;
+        fp := *found;
+        each(lines, |line: string, n: string, value: string|_{ fp, name } {
+            if ascii.equalIgnoreCase(n, name) { fp.* = true; }
+        });
+        found
+    }
+
+    // Calls `f(line, name, value)` for each "Name: value" line of the raw
+    // header block `h`.
+    private each :: (h: string, f: $F/(string, string, string) -> void) {
+        i := 0;
+        while i < h.len {
+            s := i;
+            while i < h.len and h[i] != '\n' { i += 1; }
+            e := i;
+            if e > s and h[e - 1] == '\r' { e -= 1; }
+            i += 1;
+            line := h[s .. e];
+            colon := 0;
+            while colon < line.len and line[colon] != ':' { colon += 1; }
+            if colon == 0 or colon == line.len { continue; }
+            v := colon + 1;
+            while v < line.len and (line[v] == ' ' or line[v] == '\t') { v += 1; }
+            f(line, line[0 .. colon], line[v ..]);
+        }
+    }
+
+    // Puts the response `r` in `resp`.
+    respond :: (resp: *http.Response, r: *http.ClientResponse) {
+        resp.status = r.status;
+        resp.body = r.body;
+        resp.contentType = "";
+        extra := StringBuilder.init();
+        ep := *extra;
+        each(r.headersRaw, |line: string, name: string, value: string|_{ resp, ep } {
+            if http.fieldNameIs(name, "content-type") { resp.contentType = value; }
+            if !dropDown(name) {
+                ep.write(line);
+                ep.write("\r\n");
+            }
+        });
+        if extra.bytes.len > 0 { resp.extraHeaders = extra.finish(); }
+    }
+
+    // The connection of the response `r` can take the next request: the
+    // response has its length, and no Connection: close.
+    private reusable :: (r: *http.ClientResponse) -> bool {
+        keep := true;
+        framed := r.status == 204 or r.status == 304 or (r.status >= 100 and r.status < 200);
+        kp := *keep;
+        fp := *framed;
+        each(r.headersRaw, |line: string, name: string, value: string|_{ kp, fp } {
+            if http.fieldNameIs(name, "content-length") or http.fieldNameIs(name, "transfer-encoding") { fp.* = true; }
+            if http.fieldNameIs(name, "connection") and http.fieldNameIs(value, "close") { kp.* = false; }
+        });
+        keep and framed
+    }
+}

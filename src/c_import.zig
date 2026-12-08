@@ -5,6 +5,8 @@ const Node = ast.Node;
 const c = llvm.c;
 const builtin = @import("builtin");
 const cvariadic_cursor = @import("ir/types.zig").cvariadic_cursor;
+const cache_dir = @import("cache_dir.zig");
+const scratch_dir = @import("scratch_dir.zig");
 
 pub const CSourceLocation = struct {
     file: []const u8,
@@ -67,13 +69,13 @@ pub fn selectCCompile(
 /// Cache key for one compiled `@source` member. Everything that can
 /// change the produced object participates: the source bytes, the
 /// unit's declared `@include` headers BY CONTENT, the source's
-/// TRANSITIVE quoted includes BY CONTENT (`dep_bytes` — editing any
+/// TRANSITIVE includes BY CONTENT (`dep_bytes` — editing any
 /// header the compile actually reads invalidates), defines / flags /
-/// include dirs in declaration order, the libc header dirs the unit
-/// compiles against, the toolchain version, the Clang target, the
-/// sysroot, and the `--cpu` CPU and features. Section tags keep equal
-/// strings in different roles distinct (a define never aliases a flag,
-/// an absent triple never aliases an empty one).
+/// include dirs in declaration order, the arguments that point the unit
+/// at the zig libc and libc++ headers, the toolchain version, the Clang
+/// target, the sysroot, and the `--cpu` CPU and features. Section tags
+/// keep equal strings in different roles distinct (a define never aliases
+/// a flag, an absent triple never aliases an empty one).
 pub fn cSourceCacheKey(
     source_bytes: []const u8,
     header_bytes: []const []const u8,
@@ -81,7 +83,7 @@ pub fn cSourceCacheKey(
     defines: []const []const u8,
     flags: []const []const u8,
     include_dirs: []const []const u8,
-    libc_dirs: []const []const u8,
+    libc_args: []const []const u8,
     llvm_version: []const u8,
     triple: ?[]const u8,
     sysroot: ?[]const u8,
@@ -101,8 +103,8 @@ pub fn cSourceCacheKey(
     for (flags) |f| key = Wyhash.hash(key, f);
     key = Wyhash.hash(key, "\x01incdirs");
     for (include_dirs) |inc| key = Wyhash.hash(key, inc);
-    key = Wyhash.hash(key, "\x01libcdirs");
-    for (libc_dirs) |dir| key = Wyhash.hash(key, dir);
+    key = Wyhash.hash(key, "\x01libcargs");
+    for (libc_args) |arg| key = Wyhash.hash(key, arg);
     key = Wyhash.hash(key, "\x01llvm");
     key = Wyhash.hash(key, llvm_version);
     if (triple) |t| {
@@ -124,74 +126,314 @@ pub fn cSourceCacheKey(
     return key;
 }
 
-/// Quoted `#include "x"` targets in `source`, appended to `out` in
-/// order of appearance. Angle includes (<...>) are system headers and
-/// never participate in invalidation. Over-collection (an include
-/// inside an inactive `#if` branch) is harmless: an extra existing
-/// file gets hashed, a missing one is skipped at resolution.
-pub fn scanQuotedIncludes(allocator: std.mem.Allocator, source: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var it = std.mem.splitScalar(u8, source, '\n');
-    while (it.next()) |line| {
-        var s = std.mem.trimStart(u8, line, " \t");
-        if (s.len == 0 or s[0] != '#') continue;
-        s = std.mem.trimStart(u8, s[1..], " \t");
+/// The name of an `#include` and its delimiters.
+pub const Include = struct {
+    name: []const u8,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// `#include "name"`
+        quoted,
+        /// `#include <name>`
+        angle,
+    };
+};
+
+/// The `#include "x"` and `#include <x>` targets in `source`, appended to
+/// `out` in order of appearance. Over-collection (an include inside an
+/// inactive `#if` branch) is harmless: an extra existing file gets hashed, a
+/// missing one is skipped at resolution.
+pub fn scanIncludes(allocator: std.mem.Allocator, source: []const u8, out: *std.ArrayList(Include)) !void {
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, source, pos, '#')) |hash| {
+        pos = hash + 1;
+        if (!onlyBlanksBefore(source, hash)) continue;
+        const line_end = std.mem.indexOfScalarPos(u8, source, hash, '\n') orelse source.len;
+        var s = std.mem.trimStart(u8, source[hash + 1 .. line_end], " \t");
         if (!std.mem.startsWith(u8, s, "include")) continue;
         s = std.mem.trimStart(u8, s["include".len..], " \t");
-        if (s.len < 2 or s[0] != '"') continue;
+        if (s.len < 2) continue;
+        const kind: Include.Kind, const close: u8 = switch (s[0]) {
+            '"' => .{ .quoted, '"' },
+            '<' => .{ .angle, '>' },
+            else => continue,
+        };
         const rest = s[1..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+        const end = std.mem.indexOfScalar(u8, rest, close) orelse continue;
         if (end == 0) continue;
-        try out.append(allocator, rest[0..end]);
+        try out.append(allocator, .{ .name = rest[0..end], .kind = kind });
     }
 }
 
-/// The transitive closure of quoted includes reachable from
-/// `root_path`/`root_bytes`, each include resolved against its
-/// includer's directory first and the unit's include dirs second;
-/// unresolvable names (system or conditionally-absent includes) are
-/// skipped. Returns the file CONTENTS of every dependency for
-/// cache-key participation — editing any header the compile actually
-/// reads must change the key.
-fn collectIncludeDepBytes(
+/// Whether only spaces and tabs stand between the start of its line and
+/// `source[idx]`.
+fn onlyBlanksBefore(source: []const u8, idx: usize) bool {
+    var i = idx;
+    while (i > 0) : (i -= 1) switch (source[i - 1]) {
+        '\n' => return true,
+        ' ', '\t' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub const CachedHeader = struct {
+    bytes: []const u8,
+    includes: []const Include,
+    canonical_path: []const u8,
+    canonical_owned: ?[:0]u8 = null,
+};
+
+pub const IncludeDepCache = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    files: std.StringHashMap(?CachedHeader),
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) IncludeDepCache {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .files = std.StringHashMap(?CachedHeader).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *IncludeDepCache) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |hdr| {
+                self.allocator.free(hdr.bytes);
+                self.allocator.free(hdr.includes);
+                if (hdr.canonical_owned) |p| self.allocator.free(p);
+            }
+        }
+        self.files.deinit();
+    }
+
+    /// Reads `raw_path` without lexical normalization so symlinked parent
+    /// directories followed by `..` resolve identically to Clang.
+    pub fn load(self: *IncludeDepCache, raw_path: []const u8) !?CachedHeader {
+        if (self.files.get(raw_path)) |cached| return cached;
+        const key = try self.allocator.dupe(u8, raw_path);
+        errdefer self.allocator.free(key);
+
+        const bytes = std.Io.Dir.readFileAlloc(.cwd(), self.io, raw_path, self.allocator, .limited(64 * 1024 * 1024)) catch {
+            try self.files.put(key, null);
+            return null;
+        };
+        errdefer self.allocator.free(bytes);
+
+        const includes = blk: {
+            var incs = std.ArrayList(Include).empty;
+            errdefer incs.deinit(self.allocator);
+            try scanIncludes(self.allocator, bytes, &incs);
+            break :blk try incs.toOwnedSlice(self.allocator);
+        };
+        errdefer self.allocator.free(includes);
+
+        const canonical_owned: ?[:0]u8 = std.Io.Dir.realPathFileAlloc(.cwd(), self.io, raw_path, self.allocator) catch null;
+        errdefer if (canonical_owned) |p| self.allocator.free(p);
+
+        const entry: CachedHeader = .{
+            .bytes = bytes,
+            .includes = includes,
+            .canonical_path = if (canonical_owned) |p| p else key,
+            .canonical_owned = canonical_owned,
+        };
+        try self.files.put(key, entry);
+        return entry;
+    }
+};
+
+/// A walk of the includes that its roots reach. A quoted include resolves
+/// against the directory of its includer, then against the include dirs. An
+/// angle include resolves against the include dirs only. The walk skips an
+/// include that resolves to no file, such as a system header or a
+/// conditionally-absent include. The walk reaches each file once, a root
+/// included.
+const IncludeWalk = struct {
+    allocator: std.mem.Allocator,
+    cache: *IncludeDepCache,
+    include_dirs: []const []const u8,
+    /// Borrows the paths that `addRoot` gets, the canonical paths of `cache`
+    /// and `owned_paths`.
+    visited: std.StringHashMap(void),
+    owned_paths: std.ArrayList([]u8) = .empty,
+    queue: std.ArrayList(Pending) = .empty,
+    item_idx: usize = 0,
+    include_idx: usize = 0,
+
+    const Pending = struct {
+        path: []const u8,
+        includes: []const Include,
+    };
+
+    fn init(allocator: std.mem.Allocator, cache: *IncludeDepCache, include_dirs: []const []const u8) IncludeWalk {
+        return .{
+            .allocator = allocator,
+            .cache = cache,
+            .include_dirs = include_dirs,
+            .visited = std.StringHashMap(void).init(allocator),
+        };
+    }
+
+    fn deinit(walk: *IncludeWalk) void {
+        walk.visited.deinit();
+        walk.queue.deinit(walk.allocator);
+        for (walk.owned_paths.items) |p| walk.allocator.free(p);
+        walk.owned_paths.deinit(walk.allocator);
+    }
+
+    /// Adds the file at `path`, whose canonical path is `canonical_path`
+    /// when it resolves, and walks its `includes`.
+    fn addRoot(walk: *IncludeWalk, path: []const u8, canonical_path: ?[]const u8, includes: []const Include) !void {
+        if (walk.visited.contains(path)) return;
+        if (canonical_path) |canonical| {
+            if (walk.visited.contains(canonical)) return;
+            try walk.visited.put(canonical, {});
+        }
+        try walk.visited.put(path, {});
+        try walk.queue.append(walk.allocator, .{ .path = path, .includes = includes });
+    }
+
+    /// The next file that an include reaches, or null at the end of the walk.
+    fn next(walk: *IncludeWalk) !?CachedHeader {
+        while (walk.item_idx < walk.queue.items.len) {
+            const item = walk.queue.items[walk.item_idx];
+            if (walk.include_idx == item.includes.len) {
+                walk.item_idx += 1;
+                walk.include_idx = 0;
+                continue;
+            }
+            const inc = item.includes[walk.include_idx];
+            walk.include_idx += 1;
+            if (try walk.resolve(item.path, inc)) |hdr| return hdr;
+        }
+        return null;
+    }
+
+    fn resolve(walk: *IncludeWalk, includer: []const u8, inc: Include) !?CachedHeader {
+        if (std.fs.path.isAbsolute(inc.name)) {
+            if (walk.visited.contains(inc.name)) return null;
+            const hdr = (try walk.cache.load(inc.name)) orelse return null;
+            if (walk.visited.contains(hdr.canonical_path)) return null;
+            try walk.reach(inc.name, hdr);
+            return hdr;
+        }
+        var dir_idx: usize = switch (inc.kind) {
+            .quoted => 0,
+            .angle => 1,
+        };
+        while (dir_idx <= walk.include_dirs.len) : (dir_idx += 1) {
+            const dir = if (dir_idx == 0) dirName(includer) else walk.include_dirs[dir_idx - 1];
+            const cand = try std.fs.path.join(walk.allocator, &.{ dir, inc.name });
+            var kept = false;
+            defer if (!kept) walk.allocator.free(cand);
+            if (walk.visited.contains(cand)) return null;
+            const hdr = (try walk.cache.load(cand)) orelse continue;
+            if (walk.visited.contains(hdr.canonical_path)) return null;
+            try walk.owned_paths.append(walk.allocator, cand);
+            kept = true;
+            try walk.reach(cand, hdr);
+            return hdr;
+        }
+        return null;
+    }
+
+    fn reach(walk: *IncludeWalk, path: []const u8, hdr: CachedHeader) !void {
+        try walk.visited.put(path, {});
+        try walk.visited.put(hdr.canonical_path, {});
+        try walk.queue.append(walk.allocator, .{ .path = path, .includes = hdr.includes });
+    }
+};
+
+/// The CONTENTS of every file in the transitive closure of includes
+/// reachable from `root_path`/`root_bytes` (see `IncludeWalk`), for
+/// cache-key participation — editing any header the compile actually reads
+/// must change the key.
+pub fn collectIncludeDepBytes(
+    allocator: std.mem.Allocator,
+    cache: *IncludeDepCache,
     root_path: []const u8,
     root_bytes: []const u8,
     include_dirs: []const []const u8,
 ) ![]const []const u8 {
-    const Pending = struct { path: []const u8, bytes: []const u8 };
+    var root_incs = std.ArrayList(Include).empty;
+    defer root_incs.deinit(allocator);
+    try scanIncludes(allocator, root_bytes, &root_incs);
+
+    const real_root_owned: ?[:0]u8 = std.Io.Dir.realPathFileAlloc(.cwd(), cache.io, root_path, allocator) catch null;
+    defer if (real_root_owned) |p| allocator.free(p);
+
+    // The walk borrows `real_root_owned` and `root_incs`, so it deinits first.
+    var walk = IncludeWalk.init(allocator, cache, include_dirs);
+    defer walk.deinit();
+    try walk.addRoot(root_path, real_root_owned, root_incs.items);
 
     var dep_bytes = std.ArrayList([]const u8).empty;
-    var visited = std.StringHashMap(void).init(allocator);
-    defer visited.deinit();
-    var queue = std.ArrayList(Pending).empty;
-    try queue.append(allocator, .{ .path = root_path, .bytes = root_bytes });
-
-    var idx: usize = 0;
-    while (idx < queue.items.len) : (idx += 1) {
-        const item = queue.items[idx];
-        var incs = std.ArrayList([]const u8).empty;
-        try scanQuotedIncludes(allocator, item.bytes, &incs);
-        const base = dirName(item.path);
-        for (incs.items) |inc| {
-            var candidates = std.ArrayList([]const u8).empty;
-            try candidates.append(allocator, try std.fs.path.join(allocator, &.{ base, inc }));
-            for (include_dirs) |dir| {
-                try candidates.append(allocator, try std.fs.path.join(allocator, &.{ dir, inc }));
-            }
-            for (candidates.items) |cand| {
-                const norm = std.fs.path.resolve(allocator, &.{cand}) catch cand;
-                if (visited.contains(norm)) break;
-                const bytes = std.Io.Dir.readFileAlloc(.cwd(), io, cand, allocator, .limited(64 * 1024 * 1024)) catch continue;
-                try visited.put(norm, {});
-                try dep_bytes.append(allocator, bytes);
-                try queue.append(allocator, .{ .path = cand, .bytes = bytes });
-                break;
-            }
-        }
-    }
+    errdefer dep_bytes.deinit(allocator);
+    while (try walk.next()) |hdr| try dep_bytes.append(allocator, hdr.bytes);
     return try dep_bytes.toOwnedSlice(allocator);
 }
+
+pub const KeyedCFiles = enum {
+    /// The declared headers: they give the declarations that the sx compile reads.
+    headers,
+    /// The declared headers and the `@source` files: a linked binary holds the
+    /// objects of the sources.
+    headers_and_sources,
+};
+
+/// A key of the C files of `infos`, for the cache key of a compile that reads
+/// them. Each unit's defines and flags participate in order. Each keyed file
+/// participates by path and content, and each file that the unit's keyed files
+/// reach through includes by content (`IncludeWalk`, with the include
+/// dirs that the compile gives). A file that cannot be read participates as
+/// absent.
+pub fn cFilesKey(allocator: std.mem.Allocator, io: std.Io, infos: []const CImportInfo, files: KeyedCFiles) !u64 {
+    const Wyhash = std.hash.Wyhash;
+    var dep_cache = IncludeDepCache.init(allocator, io);
+    defer dep_cache.deinit();
+    var key = Wyhash.hash(0, "sx-c-files-v1");
+    for (infos) |info| {
+        key = Wyhash.hash(key, "\x01unit");
+        for (info.defines) |d| {
+            key = Wyhash.hash(key, "\x01define");
+            key = Wyhash.hash(key, d);
+        }
+        for (info.flags) |f| {
+            key = Wyhash.hash(key, "\x01flag");
+            key = Wyhash.hash(key, f);
+        }
+        const inc_dirs = try allocator.alloc([]const u8, info.includes.len);
+        defer allocator.free(inc_dirs);
+        for (info.includes, inc_dirs) |inc, *dir| dir.* = dirName(inc);
+        var walk = IncludeWalk.init(allocator, &dep_cache, inc_dirs);
+        defer walk.deinit();
+        const keyed: []const []const []const u8 = switch (files) {
+            .headers => &.{info.includes},
+            .headers_and_sources => &.{ info.includes, info.sources },
+        };
+        for (keyed) |paths| for (paths) |path| {
+            key = Wyhash.hash(key, "\x01file");
+            key = Wyhash.hash(key, path);
+            const file = (try dep_cache.load(path)) orelse {
+                key = Wyhash.hash(key, "\x01absent");
+                continue;
+            };
+            key = Wyhash.hash(key, "\x01bytes");
+            key = Wyhash.hash(key, file.bytes);
+            try walk.addRoot(path, file.canonical_path, file.includes);
+        };
+        while (try walk.next()) |dep| {
+            key = Wyhash.hash(key, "\x01dep");
+            key = Wyhash.hash(key, dep.bytes);
+        }
+    }
+    return key;
+}
+
+var clang_parse_lock: std.atomic.Mutex = .unlocked;
 
 /// Parse C headers to extract function declarations as synthetic AST nodes.
 /// Called during import resolution (no LLVM context needed).
@@ -229,6 +471,11 @@ pub fn processCImport(
             @ptrCast(args_list.items.ptr)
         else
             null;
+
+        while (!clang_parse_lock.tryLock()) {
+            std.Thread.yield() catch {};
+        }
+        defer clang_parse_lock.unlock();
 
         const info = c.sx_clang_parse_header(
             header_z.ptr,
@@ -287,8 +534,8 @@ pub fn processCImport(
                 try mapCTypeToSxNode(allocator, ret_str);
 
             // Extern-import body: an empty block + `extern_export = .extern_` (no
-            // LIB / csym — symbols resolve at runtime). Same shape the postfix
-            // `extern` keyword produces; lowering reads `extern_export`.
+            // LIB / csym — symbols resolve at runtime). Same shape the
+            // `@extern` attribute produces; lowering reads `extern_export`.
             const extern_body = try allocator.create(Node);
             extern_body.* = .{
                 .span = .{ .start = 0, .end = 0 },
@@ -412,7 +659,7 @@ const ExternRefCheck = struct {
         for (decls) |d| {
             switch (d.data) {
                 .fn_decl => |fd| {
-                    // A library reference rides on the `extern LIB` keyword
+                    // A library reference rides on the `@extern(LIB)` attribute
                     // (extern_lib); it must name a declared @library / @import c unit.
                     if (fd.extern_export != .extern_) continue;
                     const ref = fd.extern_lib orelse continue;
@@ -431,7 +678,7 @@ const ExternRefCheck = struct {
     }
 };
 
-/// Validate every `extern <ref>` in the merged program: the ref must
+/// Validate every `@extern(<ref>)` in the merged program: the ref must
 /// name a `@library` constant or a NAMED `@import c` unit. Refs are
 /// author-side module-local names, but modules merge flat or
 /// namespaced into one tree, so existence is checked program-wide.
@@ -466,7 +713,9 @@ pub fn objectMagicOk(data: []const u8) bool {
     return false;
 }
 
-fn loadCachedObject(path: [:0]const u8) ?c.LLVMMemoryBufferRef {
+/// The object of the cache entry at `path`, which a hit marks used. Null
+/// when the entry is missing, unreadable or no object.
+fn loadCachedObject(io: std.Io, path: [:0]const u8) ?c.LLVMMemoryBufferRef {
     var buf: c.LLVMMemoryBufferRef = null;
     var err_msg: [*c]u8 = null;
     if (c.LLVMCreateMemoryBufferWithContentsOfFile(path.ptr, &buf, &err_msg) != 0) {
@@ -484,39 +733,361 @@ fn loadCachedObject(path: [:0]const u8) ?c.LLVMMemoryBufferRef {
         c.LLVMDisposeMemoryBuffer(buf);
         return null;
     }
+    cache_dir.markUsed(io, path);
     return buf;
 }
 
-// Best-effort, never fails the build: write to a per-pid temp at the
-// repo root, then copy into place (copyFile's make_path creates
-// .sx-cache/ if needed) — same pattern as main.zig's object cache.
-fn saveCachedObject(allocator: std.mem.Allocator, obj_buf: c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) void {
-    const start = c.LLVMGetBufferStart(obj_buf);
-    const size = c.LLVMGetBufferSize(obj_buf);
-    if (start == null or size == 0) return;
-    const data = @as([*]const u8, @ptrCast(start))[0..size];
-    const tmp = std.fmt.allocPrint(allocator, ".sx-c-cache-tmp-{d}", .{std.c.getpid()}) catch return;
-    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch return;
-    std.Io.Dir.copyFile(.cwd(), tmp, .cwd(), cache_path, io, .{ .make_path = true }) catch {};
-    std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+var g_cache_tmp_seq: std.atomic.Value(u64) = .init(0);
+var g_worker_exe: ?[]const u8 = null;
+
+/// Registers the `sx` executable that runs the `__compile-c-objects` workers.
+/// With none registered (such as in unit test binaries), the build process
+/// compiles every C unit.
+pub fn setWorkerExe(path: ?[]const u8) void {
+    g_worker_exe = path;
 }
 
-/// Compile C sources to native object files (in memory), through a
-/// persistent content-addressed cache (`.sx-cache/c-<key>.o`, default
-/// on). A `@source` unit recompiles only when its cache key changes —
-/// see `cSourceCacheKey` for what participates. Any cache-machinery
-/// failure (unreadable input for hashing, corrupt entry) falls back to
-/// a fresh compile; the cache can never fail a build.
-/// Returns list of LLVMMemoryBufferRef (each containing a .o file).
+// Best-effort, never fails the build: stage inside the cache directory and
+// rename atomically into place so concurrent readers never observe partial writes.
+fn saveCachedObject(allocator: std.mem.Allocator, obj_buf: c.LLVMMemoryBufferRef, io: std.Io, cache_path: [:0]const u8) bool {
+    const start = c.LLVMGetBufferStart(obj_buf);
+    const size = c.LLVMGetBufferSize(obj_buf);
+    if (start == null or size == 0) return false;
+    const data = @as([*]const u8, @ptrCast(start))[0..size];
+    const dir = std.fs.path.dirname(cache_path) orelse ".";
+    const seq = g_cache_tmp_seq.fetchAdd(1, .monotonic);
+    const tmp = std.fmt.allocPrint(allocator, "{s}/.tmp-c-{d}-{d}", .{ dir, std.c.getpid(), seq }) catch return false;
+    defer allocator.free(tmp);
+    if (!std.mem.eql(u8, dir, ".")) {
+        std.Io.Dir.createDirPath(.cwd(), io, dir) catch return false;
+    }
+    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = tmp, .data = data }) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+        return false;
+    };
+    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+        return false;
+    };
+    return true;
+}
+
+/// Exclusive per-key advisory lock on `<cache_path>.lock` so concurrent `sx`
+/// processes compiling the same cold C unit compile it once and reuse the
+/// cached object. Best-effort: after an OS error it holds no lock.
+pub const CacheLock = struct {
+    file: ?std.Io.File = null,
+
+    /// Waits for the lock, then sets the last use of the lock file to now.
+    pub fn acquire(allocator: std.mem.Allocator, io: std.Io, cache_path: []const u8) CacheLock {
+        if (comptime builtin.os.tag == .windows) return .{};
+        const lock_path = std.fmt.allocPrint(allocator, "{s}.lock", .{cache_path}) catch return .{};
+        defer allocator.free(lock_path);
+        while (true) {
+            const file = std.Io.Dir.createFile(.cwd(), io, lock_path, .{ .truncate = false }) catch return .{};
+            const named = lockNamed(io, file, lock_path) catch {
+                file.close(io);
+                return .{};
+            };
+            if (named) {
+                file.setTimestampsNow(io) catch {};
+                return .{ .file = file };
+            }
+            file.close(io);
+        }
+    }
+
+    /// Locks `file`, then tells whether `path` still names it. The collector
+    /// removes a lock file only while it holds the lock (`cache_dir`): a lock
+    /// that waited on the removed file locks a file that no build opens again.
+    fn lockNamed(io: std.Io, file: std.Io.File, path: []const u8) !bool {
+        try file.lock(io, .exclusive);
+        const held = try file.stat(io);
+        const named = std.Io.Dir.statFile(.cwd(), io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => |e| return e,
+        };
+        return held.inode == named.inode;
+    }
+
+    pub fn release(self: *CacheLock, io: std.Io) void {
+        if (self.file) |file| {
+            file.unlock(io);
+            file.close(io);
+            self.file = null;
+        }
+    }
+};
+
+/// One job of a `sx __compile-c-objects` worker, from the fields
+/// `<cache_path> <src> [--cpu <cpu>] [--features <features>] [-- <clang_args...>]`.
+const WorkerJob = struct {
+    cache_path: []const u8,
+    src: []const u8,
+    cpu: ?[]const u8 = null,
+    features: ?[]const u8 = null,
+    clang_args: []const []const u8 = &.{},
+
+    fn parse(fields: []const []const u8) !WorkerJob {
+        if (fields.len < 2) return error.InvalidArguments;
+        var job: WorkerJob = .{ .cache_path = fields[0], .src = fields[1] };
+        var i: usize = 2;
+        while (i < fields.len) : (i += 1) {
+            if (std.mem.eql(u8, fields[i], "--")) {
+                job.clang_args = fields[i + 1 ..];
+                break;
+            } else if (std.mem.eql(u8, fields[i], "--cpu")) {
+                i += 1;
+                if (i >= fields.len) return error.InvalidArguments;
+                job.cpu = fields[i];
+            } else if (std.mem.eql(u8, fields[i], "--features")) {
+                i += 1;
+                if (i >= fields.len) return error.InvalidArguments;
+                job.features = fields[i];
+            } else {
+                return error.InvalidArguments;
+            }
+        }
+        return job;
+    }
+};
+
+/// Appends the record of one worker job to `out`: the field count, then each
+/// field, each ended by a NUL byte.
+pub fn appendWorkerJob(allocator: std.mem.Allocator, out: *std.ArrayList(u8), fields: []const []const u8) !void {
+    try out.print(allocator, "{d}\x00", .{fields.len});
+    for (fields) |field| {
+        try out.appendSlice(allocator, field);
+        try out.append(allocator, 0);
+    }
+}
+
+/// The `sx __compile-c-objects` worker. For each job record of `jobs` (see
+/// `appendWorkerJob`), it compiles the source into the cache unless the cache
+/// holds it, then writes `1` to `acks`, or `0` when the compile failed. It
+/// returns at the end of `jobs`.
+pub fn runCompileWorker(allocator: std.mem.Allocator, io: std.Io, jobs: *std.Io.Reader, acks: *std.Io.Writer) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    while (true) {
+        const count_field = jobs.takeSentinel(0) catch |err| switch (err) {
+            error.EndOfStream => if (jobs.bufferedLen() == 0) return else return error.InvalidArguments,
+            else => |e| return e,
+        };
+        const count = std.fmt.parseInt(usize, count_field, 10) catch return error.InvalidArguments;
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const fields = try arena.alloc([]const u8, count);
+        for (fields) |*field| field.* = try arena.dupe(u8, try jobs.takeSentinel(0));
+        const job = try WorkerJob.parse(fields);
+        const compiled = if (compileWorkerJob(arena, io, job)) |_| true else |_| false;
+        try acks.writeByte(if (compiled) '1' else '0');
+        try acks.flush();
+    }
+}
+
+fn compileWorkerJob(allocator: std.mem.Allocator, io: std.Io, job: WorkerJob) !void {
+    if (std.fs.path.dirname(job.cache_path)) |dir| {
+        std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
+    }
+    const cache_path = try allocator.dupeZ(u8, job.cache_path);
+    var lock = CacheLock.acquire(allocator, io, cache_path);
+    defer lock.release(io);
+    if (loadCachedObject(io, cache_path)) |existing| {
+        c.LLVMDisposeMemoryBuffer(existing);
+        return;
+    }
+
+    const src_z = try allocator.dupeZ(u8, job.src);
+    const cpu_z: ?[:0]u8 = if (job.cpu) |cpu| try allocator.dupeZ(u8, cpu) else null;
+    const features_z: ?[:0]u8 = if (job.features) |feat| try allocator.dupeZ(u8, feat) else null;
+    const c_args = try allocator.alloc([*c]const u8, job.clang_args.len);
+    for (job.clang_args, c_args) |arg, *c_arg| c_arg.* = (try allocator.dupeZ(u8, arg)).ptr;
+
+    var err_msg: [*c]u8 = null;
+    const obj_buf = c.sx_clang_compile_to_object(
+        src_z.ptr,
+        if (c_args.len > 0) @ptrCast(c_args.ptr) else null,
+        @intCast(c_args.len),
+        if (cpu_z) |p| p.ptr else null,
+        if (features_z) |p| p.ptr else null,
+        &err_msg,
+    );
+    if (obj_buf == null) {
+        if (err_msg) |e| {
+            defer std.c.free(err_msg);
+            std.debug.print("clang compile error for '{s}': {s}\n", .{ job.src, std.mem.span(e) });
+        }
+        return error.CompileError;
+    }
+    defer c.LLVMDisposeMemoryBuffer(obj_buf);
+
+    if (!saveCachedObject(allocator, obj_buf, io, cache_path)) return error.CacheWriteFailed;
+}
+
+/// The most processes that compile `jobs` jobs at one time: at most 16, and
+/// at most the CPU count minus 2.
+fn workerLimit(jobs: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @min(jobs, 16, @max(1, cpus -| 2));
+}
+
+/// Runs `Pool.run(pool)` on `count` threads and waits for them. `Pool.run`
+/// must not allocate: `sx.heap.allocator` serves one thread.
+fn runOnThreads(allocator: std.mem.Allocator, comptime Pool: type, pool: *Pool, count: usize) !void {
+    const threads = try allocator.alloc(std.Thread, count);
+    defer allocator.free(threads);
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, Pool.run, .{pool}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) Pool.run(pool);
+    for (threads[0..spawned]) |t| t.join();
+}
+
+/// `sx __compile-c-objects` workers: each thread starts one worker and gives
+/// it the next job record each time the worker acknowledges one.
+const CompileWorkers = struct {
+    io: std.Io,
+    argv: []const []const u8,
+    records: []const []const u8,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *CompileWorkers) void {
+        var child = std.process.spawn(self.io, .{
+            .argv = self.argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch return;
+        self.feed(child.stdin.?, child.stdout.?);
+        child.stdin.?.close(self.io);
+        child.stdin = null;
+        _ = child.wait(self.io) catch {};
+    }
+
+    /// Returns when no job is left or the worker stops answering. The build
+    /// process compiles each job that no worker put in the cache.
+    fn feed(self: *CompileWorkers, jobs: std.Io.File, acks: std.Io.File) void {
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.records.len) return;
+            jobs.writeStreamingAll(self.io, self.records[idx]) catch return;
+            var ack: [1]u8 = undefined;
+            while ((acks.readStreaming(self.io, &.{&ack}) catch return) == 0) {}
+        }
+    }
+};
+
+/// Runs each argv as one process, at most `workerLimit` at one time.
+const ProcessPool = struct {
+    io: std.Io,
+    argvs: []const []const []const u8,
+    results: []Result,
+    next: std.atomic.Value(usize) = .init(0),
+
+    const Result = enum { not_started, failed, succeeded };
+
+    fn run(self: *ProcessPool) void {
+        while (true) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= self.argvs.len) return;
+            var child = std.process.spawn(self.io, .{ .argv = self.argvs[idx] }) catch continue;
+            const term = child.wait(self.io) catch {
+                self.results[idx] = .failed;
+                continue;
+            };
+            self.results[idx] = if (term == .exited and term.exited == 0) .succeeded else .failed;
+        }
+    }
+};
+
+/// An object of an `@import c` source for a linker.
+pub const CObject = union(enum) {
+    /// An object in the cache, which the linker reads at this path.
+    cached: [:0]const u8,
+    /// An object in memory only.
+    memory: c.LLVMMemoryBufferRef,
+};
+
+const CompiledObject = struct {
+    src: []const u8,
+    buf: c.LLVMMemoryBufferRef,
+    /// The cache entry that holds the bytes of `buf`.
+    cached: ?[:0]const u8,
+};
+
+/// Compiles the C sources of `infos` for the JIT, each to an object in memory.
 pub fn compileCToObjects(
     allocator: std.mem.Allocator,
     io: std.Io,
     infos: []const CImportInfo,
     target_config: @import("target.zig").TargetConfig,
-    purpose: CCompilePurpose,
 ) ![]c.LLVMMemoryBufferRef {
-    var obj_bufs = std.ArrayList(c.LLVMMemoryBufferRef).empty;
-    var labels = std.ArrayList([]const u8).empty; // source path per buffer, for diagnostics
+    const compiled = try compileCObjects(allocator, io, infos, target_config, .host_jit);
+    defer allocator.free(compiled);
+    errdefer for (compiled) |obj| c.LLVMDisposeMemoryBuffer(obj.buf);
+    const bufs = try allocator.alloc(c.LLVMMemoryBufferRef, compiled.len);
+    for (compiled, bufs) |obj, *buf| buf.* = obj.buf;
+    return bufs;
+}
+
+/// Compiles the C sources of `infos` for a linker. A linker reads each cached
+/// object at its cache path, with no copy.
+pub fn compileCForLink(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    infos: []const CImportInfo,
+    target_config: @import("target.zig").TargetConfig,
+) ![]CObject {
+    const compiled = try compileCObjects(allocator, io, infos, target_config, .linked_build);
+    defer allocator.free(compiled);
+    errdefer for (compiled) |obj| c.LLVMDisposeMemoryBuffer(obj.buf);
+    const objects = try allocator.alloc(CObject, compiled.len);
+    for (compiled, objects) |obj, *object| {
+        if (obj.cached) |path| {
+            c.LLVMDisposeMemoryBuffer(obj.buf);
+            object.* = .{ .cached = path };
+        } else {
+            object.* = .{ .memory = obj.buf };
+        }
+    }
+    return objects;
+}
+
+/// Compiles C sources to native objects through the persistent
+/// content-addressed cache (`.sx-cache/c/<hh>/<key>.o`, see `cache_dir`).
+/// A `@source` unit recompiles only when its cache key changes. See
+/// `cSourceCacheKey` for what participates. When two or more units miss,
+/// at most `workerLimit` `sx __compile-c-objects` workers compile them, each
+/// many units. Any cache-machinery failure (unreadable input for hashing,
+/// corrupt entry, a worker that stops) falls back to a compile in this
+/// process. The cache can never fail a build.
+fn compileCObjects(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    infos: []const CImportInfo,
+    target_config: @import("target.zig").TargetConfig,
+    purpose: CCompilePurpose,
+) ![]CompiledObject {
+    const CompileJob = struct {
+        src: []const u8,
+        /// Null for a unit that the cache holds.
+        src_z: ?[:0]const u8,
+        args_ptr: [*c][*c]const u8,
+        args_len: c_int,
+        cache_path: ?[:0]const u8,
+        obj_buf: ?c.LLVMMemoryBufferRef = null,
+    };
+
+    var jobs = std.ArrayList(CompileJob).empty;
+    defer jobs.deinit(allocator);
+    errdefer for (jobs.items) |job| if (job.obj_buf) |buf| c.LLVMDisposeMemoryBuffer(buf);
+    var cacheable_misses = std.ArrayList(usize).empty;
+    defer cacheable_misses.deinit(allocator);
+    var dep_cache = IncludeDepCache.init(allocator, io);
+    defer dep_cache.deinit();
 
     var ver_maj: c_uint = 0;
     var ver_min: c_uint = 0;
@@ -540,10 +1111,39 @@ pub fn compileCToObjects(
         configured_triple,
         if (libc) |lh| lh.triple else null,
     );
+    // Target linked by the zig backend: the embedded clang has no libc
+    // headers for it. Point it at the bundled-zig libc include set
+    // (musl/glibc/darwin, mirroring `zig cc`) so `<string.h>`/`<stdio.h>`
+    // resolve, and a C++ source at the libc++ headers and macros of that zig,
+    // as `zig c++` does (a C source reads none of the macros). `-nostdlibinc`
+    // drops the standard system dirs (keeping clang's own builtin headers)
+    // so a host's `/usr/include` cannot supply a second libc behind these —
+    // the link resolves exactly one. See target.libcIncludeDirs.
+    // libc++'s C headers (`<stdlib.h>`, …) `#include_next` the libc ones, so
+    // the libc dirs come after the `-stdlib++-isystem` dirs, which the driver
+    // puts after every `-isystem` dir: they go in as `-idirafter`. The order
+    // is zig's: libc++, clang's builtin headers, libc, all after a user `-I`.
     // The libc the unit compiles against is not implied by the other key
     // material: the same source, flags and (absent) `--target` compile against
     // the host libc or against zig's musl depending on how the link resolves.
-    const libc_dirs: []const []const u8 = if (selection.use_link_libc) libc.?.dirs else &.{};
+    var libc_args = std.ArrayList([:0]const u8).empty;
+    if (selection.use_link_libc) {
+        const lh = libc.?;
+        try libc_args.append(allocator, "-nostdlibinc");
+        for (lh.cxx_dirs) |dir| {
+            try libc_args.append(allocator, "-stdlib++-isystem");
+            try libc_args.append(allocator, try allocator.dupeZ(u8, dir));
+        }
+        for (lh.dirs) |dir| {
+            try libc_args.append(allocator, "-idirafter");
+            try libc_args.append(allocator, try allocator.dupeZ(u8, dir));
+        }
+        for (lh.cxx_defines) |def| {
+            try libc_args.append(allocator, try allocPrintZ(allocator, "-D{s}", .{def}));
+        }
+    }
+    var codegen_flags = std.ArrayList([:0]const u8).empty;
+    try target_config.cCodegenFlags(&codegen_flags, allocator);
 
     for (infos) |info| {
         if (info.sources.len == 0) continue;
@@ -573,25 +1173,10 @@ pub fn compileCToObjects(
                 try args_list.append(allocator, sysroot.ptr);
             }
         }
-        // Target linked by the zig backend: the embedded clang has no libc
-        // headers for it. Point it at the bundled-zig libc include set
-        // (musl/glibc/darwin, mirroring `zig cc`) so `<string.h>`/`<stdio.h>`
-        // resolve.
-        // `-isystem` (not `-I`) so user `-I` anchors still win and these are
-        // searched as system headers (warnings suppressed). `-nostdlibinc`
-        // drops the standard system dirs (keeping clang's own builtin headers)
-        // so a host's `/usr/include` cannot supply a second libc behind
-        // these — the link resolves exactly one. See target.libcIncludeDirs.
-        if (selection.use_link_libc) {
-            const lh = libc.?;
-            try args_list.append(allocator, "-nostdlibinc");
-            for (lh.dirs) |dir| {
-                try args_list.append(allocator, "-isystem");
-                try args_list.append(allocator, (try allocator.dupeZ(u8, dir)).ptr);
-            }
-        }
+        for (libc_args.items) |arg| try args_list.append(allocator, arg.ptr);
         try args_list.append(allocator, opt_flag.ptr);
         try args_list.append(allocator, tls_flag.ptr);
+        for (codegen_flags.items) |flag| try args_list.append(allocator, flag.ptr);
         var inc_dirs = std.ArrayList([]const u8).empty;
         for (info.includes) |inc| {
             const dir = dirName(inc);
@@ -610,6 +1195,7 @@ pub fn compileCToObjects(
         var cache_flags = std.ArrayList([]const u8).empty;
         try cache_flags.append(allocator, opt_flag);
         try cache_flags.append(allocator, tls_flag);
+        for (codegen_flags.items) |flag| try cache_flags.append(allocator, flag);
         try cache_flags.appendSlice(allocator, info.flags);
 
         const args_ptr: [*c][*c]const u8 = if (args_list.items.len > 0)
@@ -623,18 +1209,21 @@ pub fn compileCToObjects(
         var header_bytes = std.ArrayList([]const u8).empty;
         var cache_ok = true;
         for (info.includes) |inc| {
-            const hb = std.Io.Dir.readFileAlloc(.cwd(), io, inc, allocator, .limited(64 * 1024 * 1024)) catch {
+            const hdr = (try dep_cache.load(inc)) orelse {
                 cache_ok = false;
                 break;
             };
-            try header_bytes.append(allocator, hb);
+            try header_bytes.append(allocator, hdr.bytes);
         }
 
         for (info.sources) |src| {
             var cache_path: ?[:0]const u8 = null;
+            var cached_obj: ?c.LLVMMemoryBufferRef = null;
             if (cache_ok) {
                 if (std.Io.Dir.readFileAlloc(.cwd(), io, src, allocator, .limited(64 * 1024 * 1024))) |src_bytes| {
-                    const dep_bytes = collectIncludeDepBytes(allocator, io, src, src_bytes, inc_dirs.items) catch &.{};
+                    defer allocator.free(src_bytes);
+                    const dep_bytes = collectIncludeDepBytes(allocator, &dep_cache, src, src_bytes, inc_dirs.items) catch &.{};
+                    defer if (dep_bytes.len > 0) allocator.free(dep_bytes);
                     const key = cSourceCacheKey(
                         src_bytes,
                         header_bytes.items,
@@ -642,70 +1231,145 @@ pub fn compileCToObjects(
                         info.defines,
                         cache_flags.items,
                         inc_dirs.items,
-                        libc_dirs,
+                        libc_args.items,
                         llvm_version,
                         selection.clang_triple,
                         target_config.sysroot,
                         std.mem.span(target_config.getCpu()),
                         std.mem.span(target_config.getFeatures()),
                     );
-                    cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
-                    if (loadCachedObject(cache_path.?)) |cached| {
-                        try obj_bufs.append(allocator, cached);
-                        try labels.append(allocator, src);
-                        continue;
-                    }
+                    cache_path = try cache_dir.cEntryPath(allocator, key, "o");
+                    cached_obj = loadCachedObject(io, cache_path.?);
                 } else |_| {}
             }
 
-            const src_z = try allocator.dupeZ(u8, src);
-            var err_msg: [*c]u8 = null;
-
-            const obj_buf = c.sx_clang_compile_to_object(
-                src_z.ptr,
-                args_ptr,
-                args_len,
-                target_config.getCpu(),
-                target_config.features,
-                &err_msg,
-            );
-
-            if (obj_buf == null) {
-                if (err_msg) |e| {
-                    std.debug.print("clang compile error for '{s}': {s}\n", .{ src, std.mem.span(e) });
-                }
-                return error.CompileError;
+            const job_idx = jobs.items.len;
+            try jobs.append(allocator, .{
+                .src = src,
+                .src_z = if (cached_obj == null) try allocator.dupeZ(u8, src) else null,
+                .args_ptr = args_ptr,
+                .args_len = args_len,
+                .cache_path = cache_path,
+                .obj_buf = cached_obj,
+            });
+            if (cached_obj == null and cache_path != null) {
+                try cacheable_misses.append(allocator, job_idx);
             }
-
-            if (cache_path) |cp| saveCachedObject(allocator, obj_buf, io, cp);
-            try obj_bufs.append(allocator, obj_buf);
-            try labels.append(allocator, src);
         }
     }
 
-    // Cross-object duplicate exports are diagnosed HERE, before they
-    // surface as an opaque dylib/binary link failure: every `@import c`
+    if (g_worker_exe) |worker_exe| {
+        const worker_count = workerLimit(cacheable_misses.items.len);
+        if (cacheable_misses.items.len >= 2 and worker_count >= 2) {
+            const cpu_str = std.mem.span(target_config.getCpu());
+            // Built on this thread: the worker threads do not allocate.
+            const records = try allocator.alloc([]const u8, cacheable_misses.items.len);
+            var built: usize = 0;
+            defer {
+                for (records[0..built]) |record| allocator.free(record);
+                allocator.free(records);
+            }
+            var fields = std.ArrayList([]const u8).empty;
+            defer fields.deinit(allocator);
+            for (cacheable_misses.items, records) |job_idx, *record| {
+                const job = jobs.items[job_idx];
+                fields.clearRetainingCapacity();
+                try fields.appendSlice(allocator, &.{ job.cache_path.?, job.src, "--cpu", cpu_str });
+                if (target_config.features) |f| try fields.appendSlice(allocator, &.{ "--features", std.mem.span(f) });
+                const c_argc: usize = @intCast(job.args_len);
+                if (c_argc > 0) {
+                    try fields.append(allocator, "--");
+                    for (job.args_ptr[0..c_argc]) |arg| try fields.append(allocator, std.mem.span(arg));
+                }
+                var bytes = std.ArrayList(u8).empty;
+                defer bytes.deinit(allocator);
+                try appendWorkerJob(allocator, &bytes, fields.items);
+                record.* = try bytes.toOwnedSlice(allocator);
+                built += 1;
+            }
+            var workers: CompileWorkers = .{
+                .io = io,
+                .argv = &.{ worker_exe, "__compile-c-objects" },
+                .records = records,
+            };
+            try runOnThreads(allocator, CompileWorkers, &workers, worker_count);
+        }
+    }
+
+    var compiled = std.ArrayList(CompiledObject).empty;
+    errdefer compiled.deinit(allocator);
+    for (jobs.items) |*job| {
+        var in_cache = job.obj_buf != null;
+        if (job.obj_buf == null) {
+            if (job.cache_path) |cp| {
+                job.obj_buf = loadCachedObject(io, cp);
+                in_cache = job.obj_buf != null;
+            }
+        }
+        if (job.obj_buf == null) {
+            if (job.cache_path) |cp| {
+                if (std.fs.path.dirname(cp)) |dir| std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
+            }
+            var lock: CacheLock = if (job.cache_path) |cp| CacheLock.acquire(allocator, io, cp) else .{};
+            defer lock.release(io);
+            if (job.cache_path) |cp| {
+                job.obj_buf = loadCachedObject(io, cp);
+                in_cache = job.obj_buf != null;
+            }
+            if (job.obj_buf == null) {
+                var err_msg: [*c]u8 = null;
+                const obj_buf = c.sx_clang_compile_to_object(
+                    job.src_z.?.ptr,
+                    job.args_ptr,
+                    job.args_len,
+                    target_config.getCpu(),
+                    target_config.features,
+                    &err_msg,
+                );
+
+                if (obj_buf == null) {
+                    if (err_msg) |e| {
+                        defer std.c.free(err_msg);
+                        std.debug.print("clang compile error for '{s}': {s}\n", .{ job.src, std.mem.span(e) });
+                    }
+                    return error.CompileError;
+                }
+
+                if (job.cache_path) |cp| in_cache = saveCachedObject(allocator, obj_buf, io, cp);
+                job.obj_buf = obj_buf;
+            }
+        }
+        try compiled.append(allocator, .{
+            .src = job.src,
+            .buf = job.obj_buf.?,
+            .cached = if (in_cache) job.cache_path.? else null,
+        });
+    }
+
+    // Cross-object duplicate strong definitions are diagnosed here, before
+    // they surface as an opaque dylib/binary link failure: every `@import c`
     // unit shares one link namespace — there is no per-unit symbol
     // isolation. Scan failures are non-fatal — the linker
     // remains the backstop.
     var sym_owner = std.StringHashMap(usize).init(allocator);
     defer sym_owner.deinit();
-    for (obj_bufs.items, 0..) |buf, i| {
+    for (compiled.items, 0..) |obj, i| {
         var err_msg: [*c]u8 = null;
-        const list = c.sx_clang_object_exported_symbols(buf, &err_msg);
+        const list = c.sx_clang_object_strong_definitions(obj.buf, &err_msg);
         if (list == null) {
             if (err_msg != null) c.LLVMDisposeMessage(err_msg);
             continue;
         }
         defer c.sx_clang_free_symbol_list(list);
+        const prefix = std.mem.span(list.*.global_prefix);
         const n: usize = @intCast(list.*.num_names);
         for (0..n) |j| {
             const nm = std.mem.span(list.*.names[j]);
             const gop = try sym_owner.getOrPut(try allocator.dupe(u8, nm));
             if (gop.found_existing) {
                 if (gop.value_ptr.* != i) {
-                    const disp = if (nm.len > 1 and nm[0] == '_') nm[1..] else nm;
-                    std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, labels.items[gop.value_ptr.*], labels.items[i] });
+                    const disp = if (std.mem.startsWith(u8, nm, prefix)) nm[prefix.len..] else nm;
+                    std.debug.print("error: C symbol '{s}' is defined by multiple '@import c' sources: '{s}' and '{s}' — all units share one link namespace\n", .{ disp, compiled.items[gop.value_ptr.*].src, obj.src });
                     return error.CompileError;
                 }
             } else {
@@ -714,17 +1378,15 @@ pub fn compileCToObjects(
         }
     }
 
-    return try obj_bufs.toOwnedSlice(allocator);
+    return try compiled.toOwnedSlice(allocator);
 }
 
-/// Compile C sources using emcc for Emscripten/WASM targets.
-/// Shells out to `emcc -c` for each source file, returns temp object file paths.
 // First line of `emcc --version` (the toolchain component of emcc
 // cache keys); "" when it cannot be determined — keys then share one
 // unversioned bucket, which only risks staleness across emsdk
 // upgrades, never wrong content for a fixed toolchain.
 fn emccVersionLine(allocator: std.mem.Allocator, io: std.Io) []const u8 {
-    const tmp = std.fmt.allocPrint(allocator, "/tmp/sx_emcc_ver_{d}", .{std.c.getpid()}) catch return "";
+    const tmp = std.fmt.allocPrint(allocator, "{s}/sx-emcc-ver-{d}", .{ scratch_dir.path(), std.c.getpid() }) catch return "";
     const cmd = std.fmt.allocPrint(allocator, "emcc --version 2>/dev/null | head -1 > {s}", .{tmp}) catch return "";
     var child = std.process.spawn(io, .{ .argv = &.{ "sh", "-c", cmd } }) catch return "";
     const result = child.wait(io) catch return "";
@@ -734,6 +1396,9 @@ fn emccVersionLine(allocator: std.mem.Allocator, io: std.Io) []const u8 {
     return std.mem.trim(u8, line, " \t\r\n");
 }
 
+/// Compiles C sources with `emcc -c` for Emscripten/WASM targets, at most
+/// `workerLimit` at one time, and returns the object paths for the linker: a
+/// cached object at its cache path, a new object in `tmp_dir`.
 pub fn compileCWithEmcc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -741,13 +1406,29 @@ pub fn compileCWithEmcc(
     target_config: @import("target.zig").TargetConfig,
     tmp_dir: []const u8,
 ) ![]const []const u8 {
+    const EmccJob = struct {
+        src: []const u8,
+        out_path: []const u8,
+        cache_path: ?[:0]const u8,
+    };
     var paths = std.ArrayList([]const u8).empty;
-    var obj_idx: usize = 0;
+    errdefer paths.deinit(allocator);
+    var jobs = std.ArrayList(EmccJob).empty;
+    defer jobs.deinit(allocator);
+    var argvs = std.ArrayList([]const []const u8).empty;
+    defer {
+        for (argvs.items) |argv| allocator.free(argv);
+        argvs.deinit(allocator);
+    }
+    var dep_cache = IncludeDepCache.init(allocator, io);
+    defer dep_cache.deinit();
 
     const emcc = target_config.linker orelse "emcc";
     const triple: []const u8 = if (target_config.isWasm64()) "wasm64-emscripten" else "wasm32-emscripten";
     const opt_flag = target_config.opt_level.toClangFlag();
     var emcc_version: ?[]const u8 = null; // resolved lazily, once, only if a unit exists
+    var codegen_flags = std.ArrayList([:0]const u8).empty;
+    try target_config.cCodegenFlags(&codegen_flags, allocator);
 
     for (infos) |info| {
         if (info.sources.len == 0) continue;
@@ -762,23 +1443,28 @@ pub fn compileCWithEmcc(
         // Skip caching when `--linker` overrides emcc (e.g. a test stub).
         var header_bytes = std.ArrayList([]const u8).empty;
         var cache_ok = target_config.linker == null;
-        for (info.includes) |inc| {
-            const hb = std.Io.Dir.readFileAlloc(.cwd(), io, inc, allocator, .limited(64 * 1024 * 1024)) catch {
-                cache_ok = false;
-                break;
-            };
-            try header_bytes.append(allocator, hb);
+        if (cache_ok) {
+            for (info.includes) |inc| {
+                const hdr = (try dep_cache.load(inc)) orelse {
+                    cache_ok = false;
+                    break;
+                };
+                try header_bytes.append(allocator, hdr.bytes);
+            }
         }
 
         for (info.sources) |src| {
             var cache_flags = std.ArrayList([]const u8).empty;
             try cache_flags.append(allocator, opt_flag);
+            for (codegen_flags.items) |flag| try cache_flags.append(allocator, flag);
             try cache_flags.appendSlice(allocator, info.flags);
             var cache_path: ?[:0]const u8 = null;
             if (cache_ok) {
                 if (std.Io.Dir.readFileAlloc(.cwd(), io, src, allocator, .limited(64 * 1024 * 1024))) |src_bytes| {
+                    defer allocator.free(src_bytes);
                     if (emcc_version == null) emcc_version = emccVersionLine(allocator, io);
-                    const dep_bytes = collectIncludeDepBytes(allocator, io, src, src_bytes, inc_dirs.items) catch &.{};
+                    const dep_bytes = collectIncludeDepBytes(allocator, &dep_cache, src, src_bytes, inc_dirs.items) catch &.{};
+                    defer if (dep_bytes.len > 0) allocator.free(dep_bytes);
                     const key = cSourceCacheKey(
                         src_bytes,
                         header_bytes.items,
@@ -793,10 +1479,8 @@ pub fn compileCWithEmcc(
                         std.mem.span(target_config.getCpu()),
                         std.mem.span(target_config.getFeatures()),
                     );
-                    cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
-                    if (loadCachedObject(cache_path.?)) |cached| {
-                        // The linker only reads it — hand the cache path over
-                        // directly, no copy into tmp_dir.
+                    cache_path = try cache_dir.cEntryPath(allocator, key, "o");
+                    if (loadCachedObject(io, cache_path.?)) |cached| {
                         c.LLVMDisposeMemoryBuffer(cached);
                         try paths.append(allocator, cache_path.?);
                         continue;
@@ -804,13 +1488,13 @@ pub fn compileCWithEmcc(
                 } else |_| {}
             }
 
-            const out_path = try std.fmt.allocPrint(allocator, "{s}/sx_emcc_{d}.o", .{ tmp_dir, obj_idx });
-            obj_idx += 1;
+            const out_path = try std.fmt.allocPrint(allocator, "{s}/sx_emcc_{d}.o", .{ tmp_dir, jobs.items.len });
 
             var argv = std.ArrayList([]const u8).empty;
             try argv.appendSlice(allocator, &.{ emcc, "-c", opt_flag, src, "-o", out_path });
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "-mcpu={s}", .{target_config.getCpu()}));
             if (target_config.baselineHasFeature("simd128") orelse false) try argv.append(allocator, "-msimd128");
+            for (codegen_flags.items) |flag| try argv.append(allocator, flag);
             // wasm64: compile C sources with memory64 support
             if (target_config.isWasm64()) {
                 try argv.append(allocator, "-sMEMORY64");
@@ -825,50 +1509,78 @@ pub fn compileCWithEmcc(
                 try argv.append(allocator, flag);
             }
 
-            const argv_slice = try argv.toOwnedSlice(allocator);
-            var child = std.process.spawn(io, .{ .argv = argv_slice }) catch {
-                std.debug.print("error: failed to spawn emcc for '{s}'\n", .{src});
-                return error.CompileError;
-            };
-            const result = child.wait(io) catch return error.CompileError;
-            if (result != .exited or result.exited != 0) {
-                std.debug.print("error: emcc failed for '{s}'\n", .{src});
-                return error.CompileError;
-            }
-
-            if (cache_path) |cp| {
-                std.Io.Dir.copyFile(.cwd(), out_path, .cwd(), cp, io, .{ .make_path = true }) catch {};
-            }
+            try argvs.append(allocator, try argv.toOwnedSlice(allocator));
+            try jobs.append(allocator, .{ .src = src, .out_path = out_path, .cache_path = cache_path });
             try paths.append(allocator, out_path);
         }
     }
 
+    if (jobs.items.len == 0) return try paths.toOwnedSlice(allocator);
+
+    const results = try allocator.alloc(ProcessPool.Result, jobs.items.len);
+    defer allocator.free(results);
+    @memset(results, .not_started);
+    var pool: ProcessPool = .{ .io = io, .argvs = argvs.items, .results = results };
+    try runOnThreads(allocator, ProcessPool, &pool, workerLimit(jobs.items.len));
+
+    var failed = false;
+    for (jobs.items, results) |job, result| switch (result) {
+        .not_started => {
+            std.debug.print("error: failed to spawn emcc for '{s}'\n", .{job.src});
+            failed = true;
+        },
+        .failed => {
+            std.debug.print("error: emcc failed for '{s}'\n", .{job.src});
+            failed = true;
+        },
+        .succeeded => if (job.cache_path) |cp| copyIntoCache(allocator, io, job.out_path, cp),
+    };
+    if (failed) return error.CompileError;
+
     return try paths.toOwnedSlice(allocator);
 }
 
-/// For build mode: write .o buffers to temp files, return paths for the linker.
+/// Copies the object at `path` to the cache entry `cache_path`. A failure
+/// leaves the cache without the entry.
+fn copyIntoCache(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cache_path: [:0]const u8) void {
+    const dir = std.fs.path.dirname(cache_path) orelse ".";
+    const seq = g_cache_tmp_seq.fetchAdd(1, .monotonic);
+    const tmp = std.fmt.allocPrint(allocator, "{s}/.tmp-c-{d}-{d}", .{ dir, std.c.getpid(), seq }) catch return;
+    defer allocator.free(tmp);
+    std.Io.Dir.createDirPath(.cwd(), io, dir) catch return;
+    std.Io.Dir.copyFile(.cwd(), path, .cwd(), tmp, io, .{}) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+        return;
+    };
+    std.Io.Dir.rename(.cwd(), tmp, .cwd(), cache_path, io) catch {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp) catch {};
+    };
+}
+
+/// The paths a linker reads `objects` from: a cached object at its cache
+/// path, an object in memory written to `tmp_dir`.
 pub fn writeCObjectFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
-    obj_bufs: []c.LLVMMemoryBufferRef,
+    objects: []const CObject,
     tmp_dir: []const u8,
 ) ![]const []const u8 {
-    var paths = std.ArrayList([]const u8).empty;
-
-    for (obj_bufs, 0..) |buf, i| {
-        const path = try std.fmt.allocPrint(allocator, "{s}/sx_c_{d}.o", .{ tmp_dir, i });
-        const start = c.LLVMGetBufferStart(buf);
-        const size = c.LLVMGetBufferSize(buf);
-        const data = @as([*]const u8, @ptrCast(start))[0..size];
-        std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = data }) catch {
-            std.debug.print("failed to write temp object: {s}\n", .{path});
-            return error.CompileError;
-        };
-        try paths.append(allocator, path);
-        c.LLVMDisposeMemoryBuffer(buf);
-    }
-
-    return try paths.toOwnedSlice(allocator);
+    const paths = try allocator.alloc([]const u8, objects.len);
+    for (objects, paths, 0..) |object, *path, i| switch (object) {
+        .cached => |cache_path| path.* = cache_path,
+        .memory => |buf| {
+            path.* = try std.fmt.allocPrint(allocator, "{s}/sx_c_{d}.o", .{ tmp_dir, i });
+            const start = c.LLVMGetBufferStart(buf);
+            const size = c.LLVMGetBufferSize(buf);
+            const data = @as([*]const u8, @ptrCast(start))[0..size];
+            std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path.*, .data = data }) catch {
+                std.debug.print("failed to write temp object: {s}\n", .{path.*});
+                return error.CompileError;
+            };
+            c.LLVMDisposeMemoryBuffer(buf);
+        },
+    };
+    return paths;
 }
 
 /// Walk the resolved AST and collect CImportInfo from all c_import_decl nodes.
@@ -879,6 +1591,8 @@ pub fn collectCImportSources(allocator: std.mem.Allocator, root: *const Node) ![
     var infos = std.ArrayList(CImportInfo).empty;
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
+    var visited = ast.DeclLists.init(allocator);
+    defer visited.deinit();
 
     // Aliased imports lower to namespace_decl nodes and NEST when a
     // namespaced module declares its own named unit — recurse, or a
@@ -923,37 +1637,49 @@ pub fn collectCImportSources(allocator: std.mem.Allocator, root: *const Node) ![
             return try key.toOwnedSlice(alloc);
         }
 
-        fn walk(
+        fn walkList(
             infos_: *std.ArrayList(CImportInfo),
             seen_: *std.StringHashMap(void),
+            visited_: *ast.DeclLists,
             alloc: std.mem.Allocator,
             decls: []const *Node,
-        ) !void {
+        ) std.mem.Allocator.Error!void {
+            if (!visited_.enter(decls)) return;
             for (decls) |d| {
-                switch (d.data) {
-                    .c_import_decl => |ci| {
-                        if (ci.sources.len > 0) {
-                            const key = try contentKey(alloc, ci);
-                            if (!seen_.contains(key)) {
-                                try seen_.put(key, {});
-                                try infos_.append(alloc, .{
-                                    .sources = ci.sources,
-                                    .includes = ci.includes,
-                                    .defines = ci.defines,
-                                    .flags = ci.flags,
-                                });
-                            }
+                try walkNode(infos_, seen_, visited_, alloc, d);
+            }
+        }
+
+        fn walkNode(
+            infos_: *std.ArrayList(CImportInfo),
+            seen_: *std.StringHashMap(void),
+            visited_: *ast.DeclLists,
+            alloc: std.mem.Allocator,
+            d: *const Node,
+        ) std.mem.Allocator.Error!void {
+            switch (d.data) {
+                .c_import_decl => |ci| {
+                    if (ci.sources.len > 0) {
+                        const key = try contentKey(alloc, ci);
+                        if (!seen_.contains(key)) {
+                            try seen_.put(key, {});
+                            try infos_.append(alloc, .{
+                                .sources = ci.sources,
+                                .includes = ci.includes,
+                                .defines = ci.defines,
+                                .flags = ci.flags,
+                            });
                         }
-                    },
-                    .namespace_decl => |ns| try walk(infos_, seen_, alloc, ns.decls),
-                    .scope_decl => |scope| try walk(infos_, seen_, alloc, scope.decls),
-                    .spread_decl => |spread| try walk(infos_, seen_, alloc, &.{spread.source}),
-                    else => {},
-                }
+                    }
+                },
+                .namespace_decl => |ns| try walkList(infos_, seen_, visited_, alloc, ns.decls),
+                .scope_decl => |scope| try walkList(infos_, seen_, visited_, alloc, scope.decls),
+                .spread_decl => |spread| try walkNode(infos_, seen_, visited_, alloc, spread.source),
+                else => {},
             }
         }
     };
-    try walker.walk(&infos, &seen, allocator, root.data.root.decls);
+    try walker.walkList(&infos, &seen, &visited, allocator, root.data.root.decls);
 
     return try infos.toOwnedSlice(allocator);
 }

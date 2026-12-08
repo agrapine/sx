@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_decl = @import("decl.zig");
 const lower_cpu = @import("cpu.zig");
 const static_branch = @import("../static_branch.zig");
 const ast = @import("../../ast.zig");
@@ -324,7 +325,7 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
     // `currentFunc` is the CALLER while an inlined body is being lowered, so a
     // naked caller must not make the inlined callee naked.
     if (self.inline_return_target == null and self.builder.currentFunc().is_naked) {
-        // `abi(.naked)`: the body is a single asm block that emits its own `ret`.
+        // `@abi(.naked)`: the body is a single asm block that emits its own `ret`.
         // There is no sx-level value return — lower the statements and cap the
         // block with `unreachable` (control never falls back into sx). This
         // bypasses the implicit-return machinery, which would otherwise reject
@@ -768,6 +769,9 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             return;
         }
     }
+    if (vd.storage.section != null or vd.is_export or vd.is_extern) {
+        if (self.diagnostics) |d| d.addFmt(.err, if (vd.storage.section != null) vd.storage.section_span else vd.linkage_span, "the local '{s}' lives on the stack: '@section', '@export' and '@extern' place a module-scope binding", .{vd.name});
+    }
     if (vd.type_annotation) |ta| {
         // Explicit type annotation — resolve type first, then lower value
         _ = self.rejectMultiReturnValueType(ta, "variable");
@@ -775,7 +779,10 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         if (vd.value) |val| if (ty == .void and bindVoidAnnotated(self, ta, vd.name, val, .void_local)) return;
         if (rejectVoidAnnotation(self, ta, vd.name, ty, "a variable holds a value")) return;
         _ = self.refuseCursorSignature(ty, ta.span);
-        const slot = self.builder.alloca(ty);
+        const slot = if (lower_decl.storageAlignment(self, vd.storage, ty)) |alignment|
+            self.builder.allocaAligned(ty, alignment)
+        else
+            self.builder.alloca(ty);
         // The annotation already names the valueless type; lowering the
         // initializer would only restate the refusal at the erasure.
         if (self.refuseValuelessProtocol(ty, ta.span, "make a value of")) {
@@ -1405,6 +1412,7 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
 /// lowers in the local types in view at its latest declaration.
 pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
     lower_cpu.validateCpuEnable(self, fd, name);
+    self.refuseWin64Function(fd);
     recordBodyLocalFn(self, fd, self.captureLocalTypes());
     const scope = self.scope orelse {
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
@@ -1427,6 +1435,9 @@ pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDe
 }
 
 pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
+    if (lower_decl.constHasStorage(cd)) {
+        if (self.diagnostics) |d| d.addFmt(.err, cd.name_span, "the local constant '{s}' has no storage: '@align', '@section' and '@export' place a module-scope binding or a local variable", .{cd.name});
+    }
     // Handle local function declarations: fx :: (s: i64) -> i64 { ... }
     if (cd.value.data == .fn_decl) {
         self.lazyLowerFunction(declareBodyLocalFn(self, cd.name, &cd.value.data.fn_decl));

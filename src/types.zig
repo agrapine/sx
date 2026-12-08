@@ -73,7 +73,7 @@ pub const Type = union(enum) {
         param_types: []const Type,
         return_type: *const Type,
         /// The convention exactly as written — `.default` when the annotation
-        /// carries no `abi(...)`. Two signatures that differ only here are
+        /// carries no `@abi(...)`. Two signatures that differ only here are
         /// different types, so hover and completion must keep them apart.
         abi: ast.ABI,
         /// The parameter list ends in a `...` C-variadic tail, whose fixed
@@ -351,8 +351,9 @@ pub const Type = union(enum) {
                 }
                 switch (info.abi) {
                     .default => {},
-                    .c => try buf.appendSlice(allocator, " abi(.c)"),
-                    .naked => try buf.appendSlice(allocator, " abi(.naked)"),
+                    .c => try buf.appendSlice(allocator, " @abi(.c)"),
+                    .win64 => try buf.appendSlice(allocator, " @abi(.win64)"),
+                    .naked => try buf.appendSlice(allocator, " @abi(.naked)"),
                 }
                 return try buf.toOwnedSlice(allocator);
             },

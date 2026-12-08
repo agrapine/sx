@@ -65,9 +65,7 @@ pub const Id = enum(u16) {
     @"@unbox",
     @"@tag",
     @"@variant",
-    @"@as",
     @"@convert",
-    @"@coerce",
     @"@reinterpret",
     @"@anyElement",
     @"@rawAnyData",
@@ -96,26 +94,31 @@ pub const Id = enum(u16) {
     @"@buildOptions",
     @"@onBuild",
     // ── std/fs/comptime.sx — the file system of the build host (evaluate-only)
-    @"@comptimeFsOpen",
-    @"@comptimeFsClose",
-    @"@comptimeFsRead",
-    @"@comptimeFsWrite",
-    @"@comptimeFsSeek",
-    @"@comptimeFsSetLength",
-    @"@comptimeFsModifiedSeconds",
-    @"@comptimeFsAccess",
-    @"@comptimeFsCreateDir",
-    @"@comptimeFsDeleteFile",
-    @"@comptimeFsDeleteDir",
-    @"@comptimeFsRename",
-    @"@comptimeFsSetMode",
-    @"@comptimeFsSetModifiedSeconds",
-    @"@comptimeFsRealPath",
-    @"@comptimeFsSymLink",
-    @"@comptimeFsReadLink",
-    @"@comptimeFsOpenDir",
-    @"@comptimeFsReadDir",
-    @"@comptimeFsCloseDir",
+    @"@comptime.fs.open",
+    @"@comptime.fs.close",
+    @"@comptime.fs.read",
+    @"@comptime.fs.write",
+    @"@comptime.fs.seek",
+    @"@comptime.fs.setLength",
+    @"@comptime.fs.modifiedSeconds",
+    @"@comptime.fs.access",
+    @"@comptime.fs.createDir",
+    @"@comptime.fs.deleteFile",
+    @"@comptime.fs.deleteDir",
+    @"@comptime.fs.rename",
+    @"@comptime.fs.setMode",
+    @"@comptime.fs.setModifiedSeconds",
+    @"@comptime.fs.realPath",
+    @"@comptime.fs.symLink",
+    @"@comptime.fs.readLink",
+    @"@comptime.fs.openDir",
+    @"@comptime.fs.readDir",
+    @"@comptime.fs.closeDir",
+    // ── std/core.sx — the `@comptime` scope: the stage probe, and the memory
+    // of the comptime VM (evaluate-only) ─────────────────────────────────────
+    @"@comptime.active",
+    @"@comptime.malloc",
+    @"@comptime.free",
     // ── std/math/scalar.sx ──────────────────────────────────────────────────
     @"@mathSqrt",
     @"@mathAbs",
@@ -178,8 +181,13 @@ pub const Id = enum(u16) {
     // std/core.sx declares these two; the `@` is part of the name.
     @"@volatileLoad",
     @"@volatileStore",
-    @"@isComptime",
     @"@error",
+    // ── std/core.sx — the trap and the byte-memory operations ──────────────
+    @"@trap",
+    @"@memcpy",
+    @"@memmove",
+    @"@memset",
+    @"@memcmp",
     @"@vaStart",
     @"@vaArg",
     @"@vaCopy",
@@ -247,9 +255,7 @@ pub const entries = [_]Entry{
     .{ .id = .@"@unbox", .module = core, .name = "@unbox", .mode = .lower, .arity = 2 },
     .{ .id = .@"@tag", .module = core, .name = "@tag", .mode = .lower, .arity = 1 },
     .{ .id = .@"@variant", .module = core, .name = "@variant", .mode = .lower, .arity = 3 },
-    .{ .id = .@"@as", .module = core, .name = "@as", .mode = .lower, .arity = 2 },
     .{ .id = .@"@convert", .module = core, .name = "@convert", .mode = .lower, .arity = 3 },
-    .{ .id = .@"@coerce", .module = core, .name = "@coerce", .mode = .lower, .arity = 2 },
     .{ .id = .@"@reinterpret", .module = core, .name = "@reinterpret", .mode = .lower, .arity = 2 },
     .{ .id = .@"@anyElement", .module = core, .name = "@anyElement", .mode = .lower, .arity = 3, .ret = .any },
     .{ .id = .@"@rawAnyData", .module = core, .name = "@rawAnyData", .mode = .lower, .arity = 1 },
@@ -291,26 +297,34 @@ pub const entries = [_]Entry{
     // ── std/fs/comptime.sx: the file system of the machine that runs the
     // compiler. The VM services each on the host's libc, so a `@run` of a
     // cross-target build reads and writes the host's files with the host's ABI.
-    .{ .id = .@"@comptimeFsOpen", .module = comptime_fs, .name = "@comptimeFsOpen", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsClose", .module = comptime_fs, .name = "@comptimeFsClose", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsRead", .module = comptime_fs, .name = "@comptimeFsRead", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsWrite", .module = comptime_fs, .name = "@comptimeFsWrite", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsSeek", .module = comptime_fs, .name = "@comptimeFsSeek", .mode = .evaluate, .arity = 3 },
-    .{ .id = .@"@comptimeFsSetLength", .module = comptime_fs, .name = "@comptimeFsSetLength", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsModifiedSeconds", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsAccess", .module = comptime_fs, .name = "@comptimeFsAccess", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsCreateDir", .module = comptime_fs, .name = "@comptimeFsCreateDir", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsDeleteFile", .module = comptime_fs, .name = "@comptimeFsDeleteFile", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsDeleteDir", .module = comptime_fs, .name = "@comptimeFsDeleteDir", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsRename", .module = comptime_fs, .name = "@comptimeFsRename", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsSetMode", .module = comptime_fs, .name = "@comptimeFsSetMode", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsSetModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsSetModifiedSeconds", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsRealPath", .module = comptime_fs, .name = "@comptimeFsRealPath", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsSymLink", .module = comptime_fs, .name = "@comptimeFsSymLink", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsReadLink", .module = comptime_fs, .name = "@comptimeFsReadLink", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsOpenDir", .module = comptime_fs, .name = "@comptimeFsOpenDir", .mode = .evaluate, .arity = 1 },
-    .{ .id = .@"@comptimeFsReadDir", .module = comptime_fs, .name = "@comptimeFsReadDir", .mode = .evaluate, .arity = 2 },
-    .{ .id = .@"@comptimeFsCloseDir", .module = comptime_fs, .name = "@comptimeFsCloseDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.open", .module = comptime_fs, .name = "@comptime.fs.open", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.close", .module = comptime_fs, .name = "@comptime.fs.close", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.read", .module = comptime_fs, .name = "@comptime.fs.read", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.write", .module = comptime_fs, .name = "@comptime.fs.write", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.seek", .module = comptime_fs, .name = "@comptime.fs.seek", .mode = .evaluate, .arity = 3 },
+    .{ .id = .@"@comptime.fs.setLength", .module = comptime_fs, .name = "@comptime.fs.setLength", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.modifiedSeconds", .module = comptime_fs, .name = "@comptime.fs.modifiedSeconds", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.access", .module = comptime_fs, .name = "@comptime.fs.access", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.createDir", .module = comptime_fs, .name = "@comptime.fs.createDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.deleteFile", .module = comptime_fs, .name = "@comptime.fs.deleteFile", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.deleteDir", .module = comptime_fs, .name = "@comptime.fs.deleteDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.rename", .module = comptime_fs, .name = "@comptime.fs.rename", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.setMode", .module = comptime_fs, .name = "@comptime.fs.setMode", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.setModifiedSeconds", .module = comptime_fs, .name = "@comptime.fs.setModifiedSeconds", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.realPath", .module = comptime_fs, .name = "@comptime.fs.realPath", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.symLink", .module = comptime_fs, .name = "@comptime.fs.symLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.readLink", .module = comptime_fs, .name = "@comptime.fs.readLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.openDir", .module = comptime_fs, .name = "@comptime.fs.openDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptime.fs.readDir", .module = comptime_fs, .name = "@comptime.fs.readDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.fs.closeDir", .module = comptime_fs, .name = "@comptime.fs.closeDir", .mode = .evaluate, .arity = 1 },
+
+    // ── std/core.sx: memory of the comptime VM, for an allocator under `@run`.
+    // The `@comptime` scope: a member is named by its path. `active` lowers to
+    // the `is_comptime` op, which each backend answers for itself.
+    .{ .id = .@"@comptime.active", .module = core, .name = "@comptime.active", .mode = .lower, .arity = 0, .ret = .bool },
+    // A block lives until the evaluation ends: `free` releases nothing.
+    .{ .id = .@"@comptime.malloc", .module = core, .name = "@comptime.malloc", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptime.free", .module = core, .name = "@comptime.free", .mode = .evaluate, .arity = 1, .ret = .void },
 
     // ── math: lowered to `call_builtin` ops the LLVM backend maps to hardware
     // LLVM intrinsics (`llvm.sqrt`, `llvm.fabs`, `llvm.abs`, `llvm.floor`,
@@ -396,11 +410,18 @@ pub const entries = [_]Entry{
     .{ .id = .@"@envOf", .module = core, .name = "@envOf", .mode = .lower, .arity = 1 },
     .{ .id = .@"@callPtr", .module = core, .name = "@callPtr", .mode = .lower, .arity = 1 },
 
-    // Lowered to the `is_comptime` IR op, which the two backends answer
-    // differently: the VM reads `true`, compiled code folds `false`. One lowered
-    // body serves both stages, so the answer cannot be folded here.
-    .{ .id = .@"@isComptime", .module = core, .name = "@isComptime", .mode = .lower, .arity = 0, .ret = .bool },
     .{ .id = .@"@error", .module = core, .name = "@error", .mode = .lower, .arity = 2 },
+
+    // Lowered to `call_builtin` ops: `@trap` to `llvm.trap` and `unreachable`,
+    // the copy and fill forms to `llvm.memcpy` / `llvm.memmove` / `llvm.memset`
+    // at the target size type, `@memcmp` to a libc `memcmp` call. The `len`
+    // operand keeps its own integer type, so a call monomorphizes nothing. The
+    // VM evaluates all five.
+    .{ .id = .@"@trap", .module = core, .name = "@trap", .mode = .lower, .arity = 0, .ret = .noreturn },
+    .{ .id = .@"@memcpy", .module = core, .name = "@memcpy", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memmove", .module = core, .name = "@memmove", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memset", .module = core, .name = "@memset", .mode = .lower, .arity = 3, .ret = .void },
+    .{ .id = .@"@memcmp", .module = core, .name = "@memcmp", .mode = .lower, .arity = 3, .ret = .i32 },
 
     // Lowered to the four cursor IR ops. A cursor walks arguments a real call
     // frame delivered, so there is no VM arm: `@run` over one bails loudly

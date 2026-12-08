@@ -16,6 +16,7 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Intrinsics.h>
@@ -598,19 +599,29 @@ static LLVMMemoryBufferRef compileCToObject(const char *filename,
         return nullptr;
     }
 
-    // The CPU, the features and the optimization level of the invocation, as
-    // Clang's own backend takes them. Creating the target filled `Features`.
+    // The CPU, the features, the optimization level, the relocation model
+    // and the code model of the invocation, as Clang's own backend takes
+    // them. Creating the target filled `Features`.
     const clang::TargetOptions &target_opts = CI->getTargetOpts();
+    const clang::CodeGenOptions &codegen_opts = CI->getCodeGenOpts();
     llvm::CodeGenOptLevel opt_level =
-        llvm::CodeGenOpt::getLevel(CI->getCodeGenOpts().OptimizationLevel)
+        llvm::CodeGenOpt::getLevel(codegen_opts.OptimizationLevel)
             .value_or(llvm::CodeGenOptLevel::Default);
+    std::optional<llvm::CodeModel::Model> code_model =
+        llvm::StringSwitch<std::optional<llvm::CodeModel::Model>>(codegen_opts.CodeModel)
+            .Case("tiny", llvm::CodeModel::Tiny)
+            .Case("small", llvm::CodeModel::Small)
+            .Case("kernel", llvm::CodeModel::Kernel)
+            .Case("medium", llvm::CodeModel::Medium)
+            .Case("large", llvm::CodeModel::Large)
+            .Default(std::nullopt);
     llvm::TargetOptions opts;
-    opts.EmulatedTLS = CI->getCodeGenOpts().EmulatedTLS;
-    opts.UseInitArray = CI->getCodeGenOpts().UseInitArray;
+    opts.EmulatedTLS = codegen_opts.EmulatedTLS;
+    opts.UseInitArray = codegen_opts.UseInitArray;
     auto TM = std::unique_ptr<llvm::TargetMachine>(
         target->createTargetMachine(triple, target_opts.CPU,
                                     llvm::join(target_opts.Features, ","), opts,
-                                    llvm::Reloc::PIC_, std::nullopt, opt_level));
+                                    codegen_opts.RelocationModel, code_model, opt_level));
     if (!TM) {
         if (out_error) *out_error = strdup("failed to create target machine");
         return nullptr;
@@ -834,12 +845,35 @@ extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
 }
 
 /* ------------------------------------------------------------------ */
-/* Exported-symbol scan over a compiled object buffer                  */
+/* Strong-definition scan over a compiled object buffer                */
 /* ------------------------------------------------------------------ */
 
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/Object/COFF.h>
 #include <llvm/Object/ObjectFile.h>
 
-extern "C" SxCSymbolList *sx_clang_object_exported_symbols(
+/* A COFF object marks an inline C++ function or a template instance with
+   COMDAT selection IMAGE_COMDAT_SELECT_ANY, not as a weak symbol. */
+static llvm::DenseSet<int32_t> coffMergedComdatSections(const llvm::object::COFFObjectFile &coff)
+{
+    using namespace llvm;
+    DenseSet<int32_t> merged;
+    for (const object::SymbolRef &sym : coff.symbols()) {
+        object::COFFSymbolRef cs = coff.getCOFFSymbol(sym);
+        if (!cs.isSectionDefinition()) continue;
+        const object::coff_aux_section_definition *def = cs.getSectionDefinition();
+        if (!def) continue;
+        auto secOrErr = coff.getSection(cs.getSectionNumber());
+        if (!secOrErr) { consumeError(secOrErr.takeError()); continue; }
+        const object::coff_section *sec = *secOrErr;
+        if (!sec || !(sec->Characteristics & COFF::IMAGE_SCN_LNK_COMDAT)) continue;
+        if (def->Selection == COFF::IMAGE_COMDAT_SELECT_NODUPLICATES) continue;
+        merged.insert(cs.getSectionNumber());
+    }
+    return merged;
+}
+
+extern "C" SxCSymbolList *sx_clang_object_strong_definitions(
     LLVMMemoryBufferRef obj,
     char **out_error)
 {
@@ -853,15 +887,20 @@ extern "C" SxCSymbolList *sx_clang_object_exported_symbols(
             *out_error = strdup(toString(objOrErr.takeError()).c_str());
         return nullptr;
     }
+    const object::ObjectFile &file = **objOrErr;
+    const auto *coff = dyn_cast<object::COFFObjectFile>(&file);
+    const DenseSet<int32_t> comdats = coff ? coffMergedComdatSections(*coff) : DenseSet<int32_t>();
 
     std::vector<std::string> names;
-    for (const object::SymbolRef &sym : (*objOrErr)->symbols()) {
+    for (const object::SymbolRef &sym : file.symbols()) {
         auto flagsOrErr = sym.getFlags();
         if (!flagsOrErr) { consumeError(flagsOrErr.takeError()); continue; }
         uint32_t flags = *flagsOrErr;
         if (flags & object::SymbolRef::SF_Undefined) continue;
         if (!(flags & object::SymbolRef::SF_Global)) continue;
         if (flags & object::SymbolRef::SF_FormatSpecific) continue;
+        if (flags & object::SymbolRef::SF_Weak) continue;
+        if (coff && comdats.contains(coff->getCOFFSymbol(sym).getSectionNumber())) continue;
         auto nameOrErr = sym.getName();
         if (!nameOrErr) { consumeError(nameOrErr.takeError()); continue; }
         names.push_back(nameOrErr->str());
@@ -872,6 +911,7 @@ extern "C" SxCSymbolList *sx_clang_object_exported_symbols(
     list->names = (const char **)malloc(sizeof(char *) * (names.empty() ? 1 : names.size()));
     for (size_t i = 0; i < names.size(); i++)
         list->names[i] = strdup(names[i].c_str());
+    list->global_prefix = file.isMachO() ? "_" : "";
     return list;
 }
 
@@ -885,7 +925,7 @@ extern "C" void sx_clang_free_symbol_list(SxCSymbolList *list)
 }
 
 /* ------------------------------------------------------------------ */
-/* Lifecycle of JIT-linked C objects                                   */
+/* JIT linking: unwind records, lifecycle of C objects                 */
 /* ------------------------------------------------------------------ */
 
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
@@ -893,6 +933,9 @@ extern "C" void sx_clang_free_symbol_list(SxCSymbolList *list)
 #include <llvm/ExecutionEngine/Orc/ObjectFileInterface.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/ObjectTransformLayer.h>
+#include <llvm/ExecutionEngine/Orc/Shared/MachOObjectFormat.h>
+#include <llvm/Support/Endian.h>
+#include <llvm/Support/FormatVariadic.h>
 
 #include <algorithm>
 
@@ -965,6 +1008,163 @@ public:
     void notifyTransferringResources(JITDylib &, ResourceKey, ResourceKey) override {}
 };
 
+/* LLVM prepares a `__LD,__compact_unwind` record by the block of its function.
+   The record takes the first FDE keep-alive edge of that block. A pc-begin of
+   symbol + addend counts as the symbol. An object without
+   `.subsections_via_symbols` keeps `__text` as one block, where an assembly
+   function at a local label has no symbol. Its record then takes the FDE or
+   the start of another function. This plugin takes the records out of that
+   pass and prepares each record by the address of its function. */
+class CompactUnwindByAddress : public ObjectLinkingLayer::Plugin {
+public:
+    void modifyPassConfig(MaterializationResponsibility &, jitlink::LinkGraph &G,
+                          jitlink::PassConfiguration &config) override {
+        const Triple &triple = G.getTargetTriple();
+        if (!triple.isOSBinFormatMachO() || !G.findSectionByName(MachOCompactUnwindSectionName))
+            return;
+        uint32_t dwarfMode;
+        switch (triple.getArch()) {
+        case Triple::aarch64: dwarfMode = 0x03000000; break;
+        case Triple::x86_64: dwarfMode = 0x04000000; break;
+        default: return;
+        }
+        // The layer appends the pass that makes a weak definition external
+        // when another object defines it first, and then asks the plugins.
+        // The pairing goes after the eh-frame passes and in front of that
+        // pass: an FDE whose pc-begin is that symbol plus an offset has no
+        // start after it.
+        config.PrePrunePasses.insert(std::prev(config.PrePrunePasses.end()),
+                                     [dwarfMode](jitlink::LinkGraph &G) { return pairRecords(G, dwarfMode); });
+        // First of all: the compact unwind pass of LLVM then finds no
+        // records, and the eh-frame passes find a symbol at the start of
+        // each function that has a record.
+        config.PrePrunePasses.insert(config.PrePrunePasses.begin(), takeRecords);
+    }
+
+    Error notifyFailed(MaterializationResponsibility &) override { return Error::success(); }
+    Error notifyRemovingResources(JITDylib &, ResourceKey) override { return Error::success(); }
+    void notifyTransferringResources(JITDylib &, ResourceKey, ResourceKey) override {}
+
+private:
+    static constexpr const char *heldRecords = "sx,__compact_unwind";
+
+    // A record is pc-begin, pc-range, encoding, personality and LSDA.
+    static size_t recordSize(const jitlink::LinkGraph &G) { return 3 * G.getPointerSize() + 2 * 4; }
+
+    static uint32_t recordField(const jitlink::LinkGraph &G, const jitlink::Block &record, size_t offset) {
+        return support::endian::read32(record.getContent().data() + offset, G.getEndianness());
+    }
+
+    static Error recordError(const jitlink::LinkGraph &G, const jitlink::Block &record,
+                             const Twine &what) {
+        return make_error<jitlink::JITLinkError>("In " + G.getName() + ", compact unwind record at " +
+                                                 formatv("{0:x}", record.getAddress()) + " " + what);
+    }
+
+    // Splits the records into a held section and points the pc-begin of each
+    // record at a new symbol at the start of its function.
+    static Error takeRecords(jitlink::LinkGraph &G) {
+        using namespace jitlink;
+        auto &held = G.createSection(heldRecords, MemProt::Read);
+        G.mergeSections(held, *G.findSectionByName(MachOCompactUnwindSectionName),
+                        /*PreserveSrcSection=*/true);
+
+        struct Function {
+            Edge *pcBegin;
+            Block *code;
+            ExecutorAddrDiff start;
+        };
+        std::vector<Function> functions;
+        DenseMap<Block *, ExecutorAddrDiff> lastEnd;
+        const size_t size = recordSize(G);
+        std::vector<Block *> whole(held.blocks().begin(), held.blocks().end());
+        for (Block *block : whole) {
+            if (block->getSize() == 0) continue;
+            if (block->getSize() % size)
+                return recordError(G, *block, "has a size that is not a multiple of " + Twine(size));
+            SmallVector<Edge::OffsetT> splits;
+            for (size_t at = size; at < block->getSize(); at += size) splits.push_back(at);
+            for (Block *record : G.splitBlock(*block, splits)) {
+                auto atStart = record->edges_at(0);
+                if (atStart.begin() == atStart.end()) return recordError(G, *record, "has no pc-begin edge");
+                Edge &pcBegin = *atStart.begin();
+                Symbol &target = pcBegin.getTarget();
+                if (!target.isDefined())
+                    return recordError(G, *record, "points at external symbol " + *target.getName());
+                Block &code = target.getBlock();
+                ExecutorAddr start = target.getAddress() + pcBegin.getAddend();
+                uint32_t range = recordField(G, *record, G.getPointerSize());
+                if (start < code.getAddress() || start + range > code.getRange().End)
+                    return recordError(G, *record, "covers addresses outside the block of its function");
+                ExecutorAddrDiff offset = start - code.getAddress();
+                functions.push_back({&pcBegin, &code, offset});
+                auto &end = lastEnd[&code];
+                end = std::max(end, offset + range);
+            }
+        }
+        // LLVM merges records of equal encoding, and its unwind index ends
+        // where the symbol of the last record that it keeps ends. Thus each
+        // symbol ends where the last record function of its block ends.
+        for (Function &f : functions) {
+            f.pcBegin->setTarget(G.addAnonymousSymbol(*f.code, f.start, lastEnd[f.code] - f.start, false, false));
+            f.pcBegin->setAddend(0);
+        }
+        return Error::success();
+    }
+
+    // The start of the function an FDE covers, from the pc-begin edge the
+    // eh-frame pass made, when this graph defines that function.
+    static std::optional<ExecutorAddr> fdeStart(const jitlink::LinkGraph &G, const jitlink::Block &fde) {
+        uint32_t length = support::endian::read32(fde.getContent().data(), G.getEndianness());
+        jitlink::Edge::OffsetT pcBegin = (length == 0xffffffff ? 12 : 4) + 4;
+        for (const jitlink::Edge &e : fde.edges_at(pcBegin))
+            if (e.getTarget().isDefined()) return e.getTarget().getAddress() + e.getAddend();
+        return std::nullopt;
+    }
+
+    // The function keeps its record alive, and a record whose encoding names
+    // DWARF keeps the FDE that starts at its function alive. Then the records
+    // go back to `__LD,__compact_unwind`.
+    static Error pairRecords(jitlink::LinkGraph &G, uint32_t dwarfMode) {
+        using namespace jitlink;
+        Section &held = *G.findSectionByName(heldRecords);
+        Section *records = G.findSectionByName(MachOCompactUnwindSectionName);
+        // The eh-frame registration plugin of LLVM removes the records, and
+        // the FDEs alone then describe the functions.
+        if (!records) {
+            G.removeSection(held);
+            return Error::success();
+        }
+        Section *ehFrame = G.findSectionByName(MachOEHFrameSectionName);
+        const size_t size = recordSize(G);
+        for (Block *record : held.blocks()) {
+            if (record->getSize() == 0) continue;
+            Symbol &function = record->edges_at(0).begin()->getTarget();
+            Block &code = function.getBlock();
+            Symbol &recordSym = G.addAnonymousSymbol(*record, 0, size, false, false);
+            Symbol *fde = nullptr;
+            if (ehFrame)
+                for (Edge &e : code.edges_at(0))
+                    if (e.getKind() == Edge::KeepAlive && e.getTarget().isDefined() &&
+                        &e.getTarget().getSection() == ehFrame &&
+                        fdeStart(G, e.getTarget().getBlock()) == function.getAddress()) {
+                        fde = &e.getTarget();
+                        e.setTarget(recordSym);
+                        break;
+                    }
+            if (!fde) code.addEdge(Edge::KeepAlive, 0, recordSym, 0);
+            if ((recordField(G, *record, G.getPointerSize() + 4) & 0x0f000000) == dwarfMode) {
+                if (!fde)
+                    return recordError(G, *record,
+                                       formatv("needs DWARF, but no FDE starts at {0:x}", function.getAddress()));
+                record->addEdge(Edge::KeepAlive, 0, *fde, 0);
+            }
+        }
+        G.mergeSections(*records, held);
+        return Error::success();
+    }
+};
+
 // Numbered sections by ascending priority, then the unnumbered ones in object
 // order, as a static link lays them out.
 std::vector<ArrayEntry> linkOrder(const std::vector<std::vector<ArrayEntry>> &perObject) {
@@ -976,6 +1176,13 @@ std::vector<ArrayEntry> linkOrder(const std::vector<std::vector<ArrayEntry>> &pe
 }
 
 } // namespace
+
+extern "C" void sx_jit_prepare_compact_unwind_by_address(LLVMOrcLLJITRef jit)
+{
+    auto &J = *reinterpret_cast<LLJIT *>(jit);
+    if (auto *layer = dyn_cast<ObjectLinkingLayer>(&J.getObjLinkingLayer()))
+        layer->addPlugin(std::make_shared<CompactUnwindByAddress>());
+}
 
 extern "C" LLVMErrorRef sx_jit_add_c_objects(
     LLVMOrcLLJITRef jit, const LLVMMemoryBufferRef *objects, size_t count,
@@ -1037,4 +1244,147 @@ extern "C" LLVMErrorRef sx_jit_run_finalizers(LLVMOrcLLJITRef jit, SxJitCLifecyc
             it->fn.toPtr<void (*)()>()();
     }
     return nullptr;
+}
+
+/* ------------------------------------------------------------------ */
+/* JITLink dry run                                                     */
+/* ------------------------------------------------------------------ */
+
+#include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
+#include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
+#include <llvm/ExecutionEngine/Orc/TaskDispatch.h>
+
+#include <map>
+#include <mutex>
+
+namespace {
+
+using namespace llvm;
+using namespace llvm::orc;
+
+/* Lays each graph out in host memory at its host address. It sets no page
+   protection and runs no finalize action, so the code never executes. */
+class DryRunMemoryManager : public jitlink::JITLinkMemoryManager {
+public:
+    explicit DryRunMemoryManager(unsigned pageSize) : pageSize(pageSize) {}
+
+    void allocate(const jitlink::JITLinkDylib *, jitlink::LinkGraph &G, OnAllocatedFunction onAllocated) override {
+        jitlink::BasicLayout layout(G);
+        auto sizes = layout.getContiguousPageBasedLayoutSizes(pageSize);
+        if (!sizes) return onAllocated(sizes.takeError());
+        auto memory = std::make_unique<std::vector<char>>(sizes->total() + pageSize);
+        char *base = reinterpret_cast<char *>(alignAddr(memory->data(), Align(pageSize)));
+        char *nextStandard = base;
+        char *nextFinalize = base + sizes->StandardSegs;
+        for (auto &kv : layout.segments()) {
+            auto &segment = kv.second;
+            char *&next = kv.first.getMemLifetime() == MemLifetime::Standard ? nextStandard : nextFinalize;
+            segment.WorkingMem = next;
+            segment.Addr = ExecutorAddr::fromPtr(next);
+            next += alignTo(segment.ContentSize + segment.ZeroFillSize, pageSize);
+        }
+        if (auto err = layout.apply()) return onAllocated(std::move(err));
+        onAllocated(std::make_unique<Alloc>(*this, std::move(memory)));
+    }
+
+    void deallocate(std::vector<FinalizedAlloc> allocs, OnDeallocatedFunction onDeallocated) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto &alloc : allocs) live.erase(alloc.release().getValue());
+        }
+        onDeallocated(Error::success());
+    }
+
+private:
+    class Alloc : public InFlightAlloc {
+    public:
+        Alloc(DryRunMemoryManager &owner, std::unique_ptr<std::vector<char>> memory)
+            : owner(owner), memory(std::move(memory)) {}
+
+        void finalize(OnFinalizedFunction onFinalized) override {
+            uint64_t key = ExecutorAddr::fromPtr(memory->data()).getValue();
+            {
+                std::lock_guard<std::mutex> lock(owner.mutex);
+                owner.live[key] = std::move(memory);
+            }
+            onFinalized(FinalizedAlloc(ExecutorAddr(key)));
+        }
+
+        void abandon(OnAbandonedFunction onAbandoned) override { onAbandoned(Error::success()); }
+
+    private:
+        DryRunMemoryManager &owner;
+        std::unique_ptr<std::vector<char>> memory;
+    };
+
+    unsigned pageSize;
+    std::mutex mutex;
+    std::map<uint64_t, std::unique_ptr<std::vector<char>>> live;
+};
+
+/* An executor for `triple` that runs nothing. */
+class DryRunExecutor : public ExecutorProcessControl {
+public:
+    DryRunExecutor(const Triple &triple, unsigned pageSize, jitlink::JITLinkMemoryManager &memMgr)
+        : ExecutorProcessControl(std::make_shared<SymbolStringPool>(), std::make_unique<InPlaceTaskDispatcher>()) {
+        TargetTriple = triple;
+        PageSize = pageSize;
+        MemMgr = &memMgr;
+    }
+
+    Expected<int32_t> runAsMain(ExecutorAddr, ArrayRef<std::string>) override { return refusal(); }
+    Expected<int32_t> runAsVoidFunction(ExecutorAddr) override { return refusal(); }
+    Expected<int32_t> runAsIntFunction(ExecutorAddr, int) override { return refusal(); }
+    void callWrapperAsync(ExecutorAddr, IncomingWFRHandler onComplete, ArrayRef<char>) override {
+        onComplete(shared::WrapperFunctionBuffer::createOutOfBandError("a JITLink dry run executes nothing"));
+    }
+    Error disconnect() override { return Error::success(); }
+
+private:
+    static Error refusal() {
+        return make_error<StringError>("a JITLink dry run executes nothing", inconvertibleErrorCode());
+    }
+};
+
+} // namespace
+
+extern "C" char *sx_jitlink_dry_run(const char *triple, const LLVMMemoryBufferRef *objects, size_t count,
+                                    int register_eh_frames)
+{
+    Triple target(triple);
+    unsigned pageSize = target.isAArch64() ? 16384 : 4096;
+    DryRunMemoryManager memMgr(pageSize);
+    std::string failures;
+    {
+        ExecutionSession ES(std::make_unique<DryRunExecutor>(target, pageSize, memMgr));
+        ES.setErrorReporter([&](Error err) { failures += toString(std::move(err)) + "\n"; });
+        auto &main = ES.createBareJITDylib("main");
+        ObjectLinkingLayer layer(ES, memMgr);
+        // In the JIT of sx, the layer comes with the eh-frame plugin, and the
+        // compact unwind plugin goes after it.
+        if (register_eh_frames)
+            layer.addPlugin(std::make_shared<EHFrameRegistrationPlugin>(ExecutorAddr(1), ExecutorAddr(2)));
+        layer.addPlugin(std::make_shared<CompactUnwindByAddress>());
+
+        SymbolLookupSet names;
+        DenseSet<SymbolStringPtr> seen;
+        for (size_t i = 0; i < count && failures.empty(); i++) {
+            auto buffer = MemoryBuffer::getMemBufferCopy(unwrap(objects[i])->getBuffer(),
+                                                         "dry-run-" + std::to_string(i) + ".o");
+            auto interface = getObjectFileInterface(ES, buffer->getMemBufferRef());
+            if (!interface) {
+                failures += toString(interface.takeError()) + "\n";
+                break;
+            }
+            for (auto &kv : interface->SymbolFlags)
+                if (seen.insert(kv.first).second) names.add(kv.first);
+            if (auto err = layer.add(main, std::move(buffer))) failures += toString(std::move(err)) + "\n";
+        }
+        if (failures.empty()) {
+            auto found = ES.lookup(makeJITDylibSearchOrder(&main), std::move(names));
+            if (!found) failures += toString(found.takeError()) + "\n";
+        }
+        if (auto err = ES.endSession()) failures += toString(std::move(err)) + "\n";
+    }
+    return failures.empty() ? nullptr : strdup(failures.c_str());
 }

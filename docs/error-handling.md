@@ -264,9 +264,12 @@ port := parsePort(s) catch 8080;   // fall back to a value
 conn := dial(addr) catch return;   // or leave
 ```
 
-The body is a whole expression, so `parsePort(s) catch 80 + 1` falls back
-to 81. After `catch` a leading `|` opens the binding; a closure literal
-used as the fallback is parenthesized: `handler() catch (|x| x)`.
+`catch` binds tighter than `??` and the arithmetic, bitwise, comparison and
+logical operators, and looser than `as`: `parsePort(s) catch 80 + 1` is
+`(parsePort(s) catch 80) + 1`, and a computed fallback goes in parentheses,
+`parsePort(s) catch (80 + 1)`. After `catch` a leading `|` opens the
+binding. A closure literal used as the fallback is parenthesized:
+`handler() catch (|x| x)`.
 
 ### Dispatch on the member — `catch |e| match e { }`
 
@@ -295,10 +298,10 @@ v, n := parsePair(s) catch |e| {
 
 ### Chain attempts — first success wins
 
-The body of a `catch` is a whole expression, so a `catch` in it takes the
-next attempt: `a() catch b() catch 0` is `a() catch (b() catch 0)`. A
-bare attempt hands its failure to the next `catch`. End the chain with a
-`try` to propagate the last failure:
+`catch` is right-associative, so a `catch` after a fallback takes that
+fallback as its attempt: `a() catch b() catch 0` is
+`a() catch (b() catch 0)`. A bare attempt hands its failure to the next
+`catch`. End the chain with a `try` to propagate the last failure:
 
 ```sx
 v := fetchLocal(key) catch try fetchRemote(key);
@@ -318,14 +321,14 @@ of the attempts that failed before it.
 ### A failable optional
 
 A failable whose value is an optional has two defaults: `catch` for the
-failure and `??` for `null`. `??` defaults optionals only, and `try`
-binds tighter than `??`:
+failure and `??` for `null`. `??` defaults optionals only, and `try` and
+`catch` bind tighter than `??`:
 
 ```sx
 s := try findSkill(db, name) ?? { continue; };
 // a failure propagates; a missing skill skips to the next iteration
 
-s := (findSkill(db, name) catch null) ?? { continue; };
+s := findSkill(db, name) catch null ?? { continue; };
 // a failure becomes null, so both skip to the next iteration
 ```
 

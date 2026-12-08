@@ -61,15 +61,25 @@ const OpTag = std.meta.Tag(inst_mod.Op);
 const TypeId = types.TypeId;
 const FuncId = inst_mod.FuncId;
 
-// The error return-trace buffer (sx_trace.c, linked into the compiler) — the same
-// one emit_llvm reads after a `@run` to render the comptime escape trace. A
-// comptime failable that raises emits `sx_trace_push(trace_frame())` as it unwinds;
-// the VM services those calls natively so the escape trace populates as it unwinds.
+// Error return-trace runtime (`sx_trace.c`, linked into the compiler). Each
+// `Evaluation` swaps in its own `SxTraceRing` while running and restores the
+// caller's ring on exit.
 extern fn sx_trace_push(frame: u64) void;
 extern fn sx_trace_clear() void;
 extern fn sx_trace_len() u32;
 extern fn sx_trace_truncated() u32;
 extern fn sx_trace_frame_at(i: u32) u64;
+extern fn sx_trace_swap(ring: ?*anyopaque) ?*anyopaque;
+
+pub const sx_trace_cap: u32 = 32;
+
+/// Layout must match `SxTraceRing` in `library/vendors/sx_trace_runtime/sx_trace.c`.
+pub const SxTraceRing = extern struct {
+    frames: [sx_trace_cap]u64 = @splat(0),
+    count: u32 = 0,
+    head: u32 = 0,
+    truncated: u32 = 0,
+};
 const Span = inst_mod.Span;
 
 /// A comptime memory address — a REAL host pointer (`@intFromPtr`), since the
@@ -267,6 +277,10 @@ pub const Evaluation = struct {
     /// evaluation hands the compiler its target ABI back until it resumes.
     target_pointer_size: u8,
     vm: Vm,
+    /// Dedicated return-trace ring active while this evaluation runs.
+    trace_ring: SxTraceRing = .{},
+    /// Active ring saved across park/resume cycles (`&e.trace_ring` initially).
+    active_trace_ring: ?*anyopaque = null,
     /// Storage for the explicit callback argument (the `@BuildOptions` address).
     extra_arg: [1]Reg = .{null_addr},
     future: std.Io.Future(Error!Reg),
@@ -294,12 +308,34 @@ pub const Evaluation = struct {
         return e.vm.reached_recovery;
     }
 
+    fn activeTraceRing(self: *const Evaluation) *const SxTraceRing {
+        if (self.active_trace_ring) |ring| return @ptrCast(@alignCast(ring));
+        return &self.trace_ring;
+    }
+
+    pub fn traceLen(e: *const Evaluation) u32 {
+        return @min(e.activeTraceRing().count, sx_trace_cap);
+    }
+
+    pub fn traceTruncated(e: *const Evaluation) bool {
+        return e.activeTraceRing().truncated != 0;
+    }
+
+    /// Frame `idx` in oldest-to-newest order over surviving frames, or null when out of range.
+    pub fn traceFrameAt(e: *const Evaluation, idx: u32) ?u64 {
+        const ring = e.activeTraceRing();
+        const count = @min(ring.count, sx_trace_cap);
+        if (idx >= count) return null;
+        const base: u32 = if (count == sx_trace_cap) ring.head % sx_trace_cap else 0;
+        return ring.frames[(base + idx) % sx_trace_cap];
+    }
+
     /// Hand the awaited fact's answer to the parked evaluation and run it on.
     /// The resume lands AT the awaiting instruction, with every frame below it
     /// the one that parked — nothing before it runs a second time.
     pub fn resumeWith(e: *Evaluation, resolution: FactResolution) void {
         @constCast(&e.module.types).pointer_size = @sizeOf(usize);
-        e.vm.deliverFact(resolution);
+        e.deliver(resolution);
         e.pump();
     }
 
@@ -312,6 +348,23 @@ pub const Evaluation = struct {
         e.gpa.destroy(e);
     }
 
+    fn launch(e: *Evaluation, extra: []const Reg) void {
+        e.vm.own_trace_ring = &e.trace_ring;
+        e.active_trace_ring = &e.trace_ring;
+        {
+            const prev_trace = sx_trace_swap(e.active_trace_ring);
+            defer e.active_trace_ring = sx_trace_swap(prev_trace);
+            e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, e.func_id, extra });
+        }
+        e.pump();
+    }
+
+    fn deliver(e: *Evaluation, resolution: FactResolution) void {
+        const prev_trace = sx_trace_swap(e.active_trace_ring);
+        defer e.active_trace_ring = sx_trace_swap(prev_trace);
+        e.vm.deliverFact(resolution);
+    }
+
     /// Run until the task finishes or its scheduler leaves a fact unanswered.
     /// Every nested frame lives on the task's stack, so a park suspends the
     /// complete chain and each loop turn resumes the same continuation.
@@ -319,7 +372,7 @@ pub const Evaluation = struct {
         while (e.vm.pending_fact) |request| {
             const scheduler = e.vm.fact_scheduler.?;
             switch (scheduler.resolve(scheduler.ctx, request)) {
-                .now => |resolution| e.vm.deliverFact(resolution),
+                .now => |resolution| e.deliver(resolution),
                 .later => {
                     e.restoreTargetWidth();
                     e.state = .{ .parked = request };
@@ -428,8 +481,7 @@ fn startEvaluation(
         };
         break :blk &e.extra_arg;
     } else &.{};
-    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, extra });
-    e.pump();
+    e.launch(extra);
     return e;
 }
 
@@ -478,8 +530,6 @@ pub fn runTestFunc(
     source_map: ?*const std.StringHashMap([:0]const u8),
     capture_output: *std.ArrayList(u8),
 ) *Evaluation {
-    sx_trace_clear();
-    defer sx_trace_clear();
     last_bail_reason = null;
     last_bail_was_bridge = false;
     const e = gpa.create(Evaluation) catch @panic("comptime VM: out of memory (test evaluation)");
@@ -504,8 +554,7 @@ pub fn runTestFunc(
         return e;
     }
     @constCast(&module.types).pointer_size = @sizeOf(usize);
-    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, &[_]Reg{} });
-    e.pump();
+    e.launch(&.{});
     return e;
 }
 
@@ -603,6 +652,8 @@ pub const Vm = struct {
     /// When set (comptime `@test` runs), intercepts `write(1|2, ...)` into this
     /// buffer and turns `exit`/`abort` into a clean VM failure.
     capture_output: ?*std.ArrayList(u8) = null,
+    /// Owning evaluation's default return-trace ring, restored by `sx_trace_swap(null)`.
+    own_trace_ring: ?*SxTraceRing = null,
     /// Current call-recursion depth, guarded against host stack overflow on deep /
     /// infinite comptime recursion.
     depth: u32 = 0,
@@ -744,8 +795,8 @@ pub const Vm = struct {
     }
 
     /// The opaque implicit context gets its type and initializer from
-    /// `kDefaultContext`. Its allocator slots dispatch through `CAllocator`
-    /// to `c.malloc`, backed by VM memory. The global must be available at
+    /// `kDefaultContext`. Its allocator slots dispatch through `SystemAllocator`
+    /// to `@comptime.malloc`, backed by VM memory. The global must be available at
     /// this point in lowering, including scan-time type-function evaluation.
     fn materializeDefaultContext(self: *Vm, module: *const Module) Error!Addr {
         const table = self.table orelse return self.failMsg("comptime VM: default context needs a type table");
@@ -942,7 +993,8 @@ pub const Vm = struct {
             .boolean => |b| @intFromBool(b),
             .float => |v| @bitCast(v),
             .null_val, .zeroinit, .undef => null_addr,
-            else => self.failMsg("comptime VM: global_get static init kind not yet supported (string/aggregate/vtable/func_ref)"),
+            .func_ref => |fid| funcRefWord(fid),
+            else => self.failMsg("comptime VM: global_get static init kind not yet supported (string/aggregate/vtable)"),
         };
     }
 
@@ -963,14 +1015,18 @@ pub const Vm = struct {
             return gi.base;
         }
         const size = table.typeSizeBytes(g.ty);
-        if (!builds and kindOf(table, g.ty) == .aggregate) {
+        // A cached aggregate lies at its type's alignment, which `@align`
+        // can exceed.
+        if (!builds and kindOf(table, g.ty) == .aggregate and g.alignment == null) {
             if (self.global_cache.get(idx)) |value| {
                 self.recordGlobalInstance(value, size, gid, .settled);
                 self.global_addr_cache.put(idx, value) catch @panic("comptime VM: out of memory (global address cache)");
                 return value;
             }
         }
-        const addr = self.machine.allocBytes(size, table.typeAlignBytes(g.ty));
+        const alignment = g.alignment orelse table.typeAlignBytes(g.ty);
+        if (alignment > max_builtin_alloc) return self.failMsg(align_cap_msg);
+        const addr = self.machine.allocBytes(size, alignment);
         const state: GlobalInstance.State = if (builds) .building else if (g.init_val) |iv| blk: {
             try self.layoutConst(table, iv, g.ty, addr);
             break :blk .settled;
@@ -1176,11 +1232,13 @@ pub const Vm = struct {
                 }
                 return self.failFmt("comptime VM: '{s}' has no member numbered {d}", .{ module.types.typeName(t.set), tag });
             },
-            // A conformance row. The table's rows are written once the impls are
-            // final, and the VM runs before that, so the answer comes from the
-            // recorded rows rather than from the global's storage.
+            // A conformance row. The rows cover the impls of the whole program,
+            // so an evaluation before they are written has no answer: a null
+            // row there would claim that no impl exists.
             .conformance_lookup => |t| {
                 const module = self.module orelse return self.failMsg("comptime VM: a conformance row needs a module");
+                if (!module.conformance_rows_written)
+                    return self.failFmt("comptime VM: the conformance table of '{s}' is not written yet — its rows cover the impls of the whole program, so a run-time 'is' or 'as?' on an interface answers only once every impl is declared", .{module.types.typeName(t.contract)});
                 const tag: i64 = @bitCast(frame.get(t.tag.index()));
                 const g = module.globals.items[t.table.index()];
                 const init_val = g.init_val orelse return .{ .value = 0 };
@@ -1192,6 +1250,7 @@ pub const Vm = struct {
                 return .{ .value = switch (rows[@intCast(tag)]) {
                     .boolean => |b| @intFromBool(b),
                     .null_val => 0,
+                    .global_ref => |vt| try self.evalGlobalAddress(vt),
                     else => 1,
                 } };
             },
@@ -1404,6 +1463,7 @@ pub const Vm = struct {
             // ── Memory + structs (flat layout, target-aware) ────
             .alloca => |allocation| {
                 const table = try self.requireTable();
+                if (allocation.alignment > max_builtin_alloc) return self.failMsg(align_cap_msg);
                 return .{ .value = self.machine.allocBytes(table.typeSizeBytes(allocation.ty), allocation.alignment) };
             },
             .load => |u| {
@@ -1812,7 +1872,7 @@ pub const Vm = struct {
                 return .{ .value = try self.readField(table, base + tag_size, payload_ty) };
             },
 
-            // `@isComptime()` — always true on the comptime VM (folds to false in
+            // `@comptime.active` — always true on the comptime VM (folds to false in
             // compiled code).
             .is_comptime => return .{ .value = @as(Reg, 1) },
 
@@ -2304,6 +2364,7 @@ pub const Vm = struct {
         const module = self.module orelse return self.failMsg("comptime VM: call needs a module (not provided)");
         if (fid.index() >= module.functions.items.len) return self.failMsg("comptime VM: call to an out-of-range function id");
         const callee = module.getFunction(fid);
+        if (std.mem.eql(u8, module.types.getString(callee.name), "@panic")) return self.comptimePanic(callee, args, frame);
         const argbuf = self.gpa.alloc(Reg, args.len) catch @panic("comptime VM: out of memory (call args)");
         defer self.gpa.free(argbuf);
         for (args, 0..) |a, i| argbuf[i] = frame.get(a.index());
@@ -2338,6 +2399,31 @@ pub const Vm = struct {
         const result = try self.runInto(callee, argbuf, try self.retSlot(frame, ref, result_ty));
         if (callee.comptime_role == .run_wrapper) try self.checkRunEscape(module, callee.ret, callee.comptime_display_name orelse callee.name, result);
         return result;
+    }
+
+    /// A `@panic` the VM reaches writes `file:line: msg` to stderr, and the
+    /// compiler exits with code 1. A site with no line writes `msg` alone.
+    /// Under captured output the text is captured, and the evaluation fails.
+    fn comptimePanic(self: *Vm, callee: *const Function, args: []const Ref, frame: *Frame) Error!Reg {
+        const table = try self.requireTable();
+        const base: usize = if (callee.has_implicit_ctx) 1 else 0;
+        if (args.len < base + 2 or callee.params.len < base + 2) return self.failMsg("comptime @panic: missing arguments");
+        const msg = try self.readStringArg(table, frame.get(args[base].index()));
+        const site_ty = callee.params[base + 1].ty;
+        const site = frame.get(args[base + 1].index());
+        const file = try self.readStringArg(table, site + fieldOffset(table, site_ty, 0));
+        const line: i32 = @bitCast(@as(u32, @truncate(try self.machine.readWord(site + fieldOffset(table, site_ty, 2), 4))));
+        const text = if (line != 0)
+            std.fmt.allocPrint(self.gpa, "{s}:{d}: {s}\n", .{ file, line, msg }) catch @panic("comptime VM: out of memory (panic text)")
+        else
+            std.fmt.allocPrint(self.gpa, "{s}\n", .{msg}) catch @panic("comptime VM: out of memory (panic text)");
+        defer self.gpa.free(text);
+        if (self.capture_output) |cap| {
+            cap.appendSlice(self.gpa, text) catch {};
+            return self.failMsg("comptime test panicked");
+        }
+        _ = std.c.write(2, text.ptr, text.len);
+        std.c.exit(1);
     }
 
     /// The slot a call at `ref` receives its `ty` result in when that is an aggregate.
@@ -2528,6 +2614,26 @@ pub const Vm = struct {
     /// pathological comptime `malloc` above this bails rather than OOM-panicking
     /// the compiler via `allocBytes`.
     const max_builtin_alloc: usize = 1 << 28; // 256 MiB
+    const align_cap_msg = "an '@align' above 268435456 exceeds the compile-time evaluator's cap";
+
+    /// The `len` operand of a byte-memory intrinsic, read at its own integer
+    /// type. A negative signed length is a comptime error.
+    fn memBuiltinLength(self: *Vm, len: Ref, frame: *Frame, ref_types: []const TypeId) Error!usize {
+        const table = try self.requireTable();
+        const layout = table.integerLayout(try self.refTy(ref_types, len)) orelse
+            return self.failMsg("comptime byte-memory intrinsic: the length is not an integer");
+        const word = layout.normalize(frame.get(len.index()));
+        if (layout.signed and @as(i64, @bitCast(word)) < 0)
+            return self.failMsg("comptime byte-memory intrinsic: the length is negative");
+        return std.math.cast(usize, word) orelse self.failMsg("comptime byte-memory intrinsic: the length is too large");
+    }
+
+    /// `addr`, when the `len` bytes at it end inside the address space.
+    fn memBuiltinRange(self: *Vm, addr: Addr, len: usize) Error!Addr {
+        _ = std.math.add(Addr, addr, len) catch
+            return self.failMsg("comptime byte-memory intrinsic: the bytes run past the end of the address space");
+        return addr;
+    }
 
     /// Read call arg `i` as a non-negative byte count (libc size/length arg).
     fn argLen(self: *Vm, args: []const Ref, frame: *Frame, i: usize) Error!usize {
@@ -2563,6 +2669,18 @@ pub const Vm = struct {
         if (std.mem.eql(u8, name, "sx_trace_frame_at")) {
             const idx: u32 = if (args.len >= 1) @truncate(frame.get(args[0].index())) else 0;
             return @as(Reg, sx_trace_frame_at(idx));
+        }
+        if (std.mem.eql(u8, name, "sx_trace_swap")) {
+            const addr = if (args.len >= 1) frame.get(args[0].index()) else null_addr;
+            const ring: *SxTraceRing = if (addr == null_addr)
+                self.own_trace_ring orelse return self.failMsg("comptime sx_trace_swap: no active evaluation trace ring")
+            else blk: {
+                if (addr % @alignOf(SxTraceRing) != 0) return self.failMsg("comptime sx_trace_swap: ring pointer is misaligned");
+                try self.touch(addr, @sizeOf(SxTraceRing), .write);
+                break :blk @ptrFromInt(@as(usize, @intCast(addr)));
+            };
+            const prev = sx_trace_swap(ring);
+            return if (prev) |p| @intCast(@intFromPtr(p)) else null_addr;
         }
         if (self.capture_output) |cap| {
             if (std.mem.eql(u8, name, "write") and args.len >= 3) {
@@ -2667,7 +2785,7 @@ pub const Vm = struct {
         return @enumFromInt(try self.argHandle(args, frame, i));
     }
 
-    /// Service a `@comptimeFs*` intrinsic on the file system of the machine
+    /// Service a `@comptime.fs` intrinsic on the file system of the machine
     /// that runs the compiler (`comptime_fs`). Null for any other intrinsic.
     fn callComptimeFs(self: *Vm, table: *const types.TypeTable, intr: intrinsics.Id, args: []const Ref, frame: *Frame, result_ty: TypeId) Error!?Reg {
         if (!std.mem.eql(u8, intrinsics.byId(intr).module, intrinsics.comptime_fs)) return null;
@@ -2680,56 +2798,56 @@ pub const Vm = struct {
             }
         };
         switch (intr) {
-            .@"@comptimeFsOpen" => {
+            .@"@comptime.fs.open" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 return try self.fsResult(i64, table, result_ty, fs.open(path, @truncate(w.int(frame, args, 1))));
             },
-            .@"@comptimeFsClose" => return try self.fsResult(void, table, result_ty, fs.close(w.int(frame, args, 0))),
-            .@"@comptimeFsRead" => return try self.fsResult(i64, table, result_ty, fs.read(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .write))),
-            .@"@comptimeFsWrite" => return try self.fsResult(i64, table, result_ty, fs.write(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .read))),
-            .@"@comptimeFsSeek" => return try self.fsResult(i64, table, result_ty, fs.seek(w.int(frame, args, 0), w.int(frame, args, 1), @truncate(w.int(frame, args, 2)))),
-            .@"@comptimeFsSetLength" => return try self.fsResult(void, table, result_ty, fs.setLength(w.int(frame, args, 0), w.int(frame, args, 1))),
-            .@"@comptimeFsModifiedSeconds" => return try self.fsResult(i64, table, result_ty, fs.modifiedSeconds(w.int(frame, args, 0))),
-            .@"@comptimeFsAccess", .@"@comptimeFsDeleteFile", .@"@comptimeFsDeleteDir", .@"@comptimeFsOpenDir" => {
+            .@"@comptime.fs.close" => return try self.fsResult(void, table, result_ty, fs.close(w.int(frame, args, 0))),
+            .@"@comptime.fs.read" => return try self.fsResult(i64, table, result_ty, fs.read(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .write))),
+            .@"@comptime.fs.write" => return try self.fsResult(i64, table, result_ty, fs.write(w.int(frame, args, 0), try self.fsBytes(table, args, frame, 1, .read))),
+            .@"@comptime.fs.seek" => return try self.fsResult(i64, table, result_ty, fs.seek(w.int(frame, args, 0), w.int(frame, args, 1), @truncate(w.int(frame, args, 2)))),
+            .@"@comptime.fs.setLength" => return try self.fsResult(void, table, result_ty, fs.setLength(w.int(frame, args, 0), w.int(frame, args, 1))),
+            .@"@comptime.fs.modifiedSeconds" => return try self.fsResult(i64, table, result_ty, fs.modifiedSeconds(w.int(frame, args, 0))),
+            .@"@comptime.fs.access", .@"@comptime.fs.deleteFile", .@"@comptime.fs.deleteDir", .@"@comptime.fs.openDir" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 return switch (intr) {
-                    .@"@comptimeFsAccess" => try self.fsResult(void, table, result_ty, fs.access(path)),
-                    .@"@comptimeFsDeleteFile" => try self.fsResult(void, table, result_ty, fs.deleteFile(path)),
-                    .@"@comptimeFsDeleteDir" => try self.fsResult(void, table, result_ty, fs.deleteDir(path)),
+                    .@"@comptime.fs.access" => try self.fsResult(void, table, result_ty, fs.access(path)),
+                    .@"@comptime.fs.deleteFile" => try self.fsResult(void, table, result_ty, fs.deleteFile(path)),
+                    .@"@comptime.fs.deleteDir" => try self.fsResult(void, table, result_ty, fs.deleteDir(path)),
                     else => try self.fsResult(i64, table, result_ty, fs.openDir(path)),
                 };
             },
-            .@"@comptimeFsCreateDir", .@"@comptimeFsSetMode", .@"@comptimeFsSetModifiedSeconds" => {
+            .@"@comptime.fs.createDir", .@"@comptime.fs.setMode", .@"@comptime.fs.setModifiedSeconds" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 const v = w.int(frame, args, 1);
                 return switch (intr) {
-                    .@"@comptimeFsCreateDir" => try self.fsResult(void, table, result_ty, fs.createDir(path, @truncate(@as(u64, @bitCast(v))))),
-                    .@"@comptimeFsSetMode" => try self.fsResult(void, table, result_ty, fs.setMode(path, @truncate(@as(u64, @bitCast(v))))),
+                    .@"@comptime.fs.createDir" => try self.fsResult(void, table, result_ty, fs.createDir(path, @truncate(@as(u64, @bitCast(v))))),
+                    .@"@comptime.fs.setMode" => try self.fsResult(void, table, result_ty, fs.setMode(path, @truncate(@as(u64, @bitCast(v))))),
                     else => try self.fsResult(void, table, result_ty, fs.setModifiedSeconds(path, v)),
                 };
             },
-            .@"@comptimeFsRename", .@"@comptimeFsSymLink" => {
+            .@"@comptime.fs.rename", .@"@comptime.fs.symLink" => {
                 const first = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(first);
                 const second = try self.fsPath(table, args, frame, 1);
                 defer self.gpa.free(second);
-                if (intr == .@"@comptimeFsRename") return try self.fsResult(void, table, result_ty, fs.rename(first, second));
+                if (intr == .@"@comptime.fs.rename") return try self.fsResult(void, table, result_ty, fs.rename(first, second));
                 return try self.fsResult(void, table, result_ty, fs.symLink(first, second));
             },
-            .@"@comptimeFsRealPath", .@"@comptimeFsReadLink" => {
+            .@"@comptime.fs.realPath", .@"@comptime.fs.readLink" => {
                 const path = try self.fsPath(table, args, frame, 0);
                 defer self.gpa.free(path);
                 const out = try self.fsBytes(table, args, frame, 1, .write);
-                const r = if (intr == .@"@comptimeFsRealPath") fs.realPath(path, out) else fs.readLink(path, out);
+                const r = if (intr == .@"@comptime.fs.realPath") fs.realPath(path, out) else fs.readLink(path, out);
                 return try self.fsResult(i64, table, result_ty, switch (r) {
                     .ok => |n| .{ .ok = @intCast(n) },
                     .failed => |f| .{ .failed = f },
                 });
             },
-            .@"@comptimeFsReadDir" => {
+            .@"@comptime.fs.readDir" => {
                 const out_reg = frame.get(args[1].index());
                 const out = try self.fsBytes(table, args, frame, 1, .write);
                 return try self.fsResult(?Reg, table, result_ty, switch (fs.readDir(w.int(frame, args, 0), out)) {
@@ -2737,19 +2855,19 @@ pub const Vm = struct {
                     .failed => |f| .{ .failed = f },
                 });
             },
-            .@"@comptimeFsCloseDir" => return try self.fsResult(void, table, result_ty, fs.closeDir(w.int(frame, args, 0))),
+            .@"@comptime.fs.closeDir" => return try self.fsResult(void, table, result_ty, fs.closeDir(w.int(frame, args, 0))),
             else => return null,
         }
     }
 
-    /// String arg `i` of a `@comptimeFs*` call as a NUL-terminated copy, owned
+    /// String arg `i` of a `@comptime.fs` call as a NUL-terminated copy, owned
     /// by `gpa`.
     fn fsPath(self: *Vm, table: *const types.TypeTable, args: []const Ref, frame: *Frame, i: usize) Error![:0]u8 {
         const text = try self.fsBytes(table, args, frame, i, .read);
         return self.gpa.dupeZ(u8, text) catch @panic("comptime VM: out of memory (fs path)");
     }
 
-    /// The bytes string arg `i` of a `@comptimeFs*` call views.
+    /// The bytes string arg `i` of a `@comptime.fs` call views.
     fn fsBytes(self: *Vm, table: *const types.TypeTable, args: []const Ref, frame: *Frame, i: usize, access: Access) Error![]u8 {
         const s = frame.get(args[i].index());
         const n: usize = @intCast(try self.sliceLen(table, .string, s));
@@ -2758,7 +2876,7 @@ pub const Vm = struct {
         return self.machine.bytes(data, n);
     }
 
-    /// The `result_ty` value of a `@comptimeFs*` call: `-> !E` or `-> (T, !E)`.
+    /// The `result_ty` value of a `@comptime.fs` call: `-> !E` or `-> (T, !E)`.
     /// A failure becomes the member of `E` its name names, else
     /// `E.Unexpected` carrying the host errno.
     fn fsResult(self: *Vm, comptime T: type, table: *const types.TypeTable, result_ty: TypeId, r: comptime_fs.Result(T)) Error!Reg {
@@ -2817,6 +2935,16 @@ pub const Vm = struct {
     fn callCompilerFn(self: *Vm, intr: intrinsics.Id, name: []const u8, args: []const Ref, frame: *Frame, ref_types: []const TypeId, result_ty: TypeId) Error!?Reg {
         const table = try self.requireTable();
         if (try self.callComptimeFs(table, intr, args, frame, result_ty)) |r| return r;
+        if (intr == .@"@comptime.malloc") {
+            const size: i64 = @bitCast(frame.get(args[0].index()));
+            const alignment: i64 = @bitCast(frame.get(args[1].index()));
+            if (size < 0 or alignment < 1 or !std.math.isPowerOfTwo(alignment)) return null_addr;
+            if (@as(usize, @intCast(size)) > max_builtin_alloc or @as(usize, @intCast(alignment)) > max_builtin_alloc)
+                return self.failMsg("comptime malloc: size exceeds the VM cap");
+            return self.machine.allocBytes(@intCast(size), @intCast(alignment));
+        }
+        // A block lives until the evaluation ends.
+        if (intr == .@"@comptime.free") return @as(Reg, 0);
         if (intr == .@"@rawIntern") {
             if (args.len != 1) return self.failMsg("comptime intern: expected one string arg");
             const s = frame.get(args[0].index()); // string fat-pointer Addr
@@ -3273,6 +3401,33 @@ pub const Vm = struct {
     /// builtin the VM doesn't model yet (caller bails).
     fn callBuiltinVm(self: *Vm, bi: inst_mod.BuiltinCall, ins_ty: TypeId, frame: *Frame, ref: usize, ref_types: []const TypeId) Error!?Reg {
         switch (bi.builtin) {
+            .trap => return self.failMsg("comptime code reached @trap()"),
+            .mem_copy, .mem_move, .mem_set, .mem_cmp => {
+                const n = try self.memBuiltinLength(bi.args[2], frame, ref_types);
+                if (n == 0) return @as(Reg, 0);
+                const a = try self.memBuiltinRange(frame.get(bi.args[0].index()), n);
+                if (bi.builtin == .mem_set) {
+                    try self.touch(a, n, .write);
+                    @memset(try self.machine.bytes(a, n), @truncate(frame.get(bi.args[1].index())));
+                    return @as(Reg, 0);
+                }
+                const b = try self.memBuiltinRange(frame.get(bi.args[1].index()), n);
+                if (bi.builtin == .mem_cmp) {
+                    try self.touch(a, n, .read);
+                    try self.touch(b, n, .read);
+                    return switch (std.mem.order(u8, try self.machine.bytes(a, n), try self.machine.bytes(b, n))) {
+                        .lt => @as(Reg, @bitCast(@as(i64, -1))),
+                        .eq => @as(Reg, 0),
+                        .gt => @as(Reg, 1),
+                    };
+                }
+                try self.touch(b, n, .read);
+                try self.touch(a, n, .write);
+                const d = try self.machine.bytes(a, n);
+                const src = try self.machine.bytes(b, n);
+                if (a < b) std.mem.copyForwards(u8, d, src) else std.mem.copyBackwards(u8, d, src);
+                return @as(Reg, 0);
+            },
             // `declare(name)` and `define(handle, info)` are plain sx in
             // `modules/std/meta.sx` over the compiler-API primitives
             // `declare_type` / `register_type` (`callCompilerFn`).

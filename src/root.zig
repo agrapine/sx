@@ -31,6 +31,10 @@ pub const core = @import("core.zig");
 pub const core_tests = @import("core.test.zig");
 pub const c_import = @import("c_import.zig");
 pub const c_import_tests = @import("c_import.test.zig");
+pub const run_cache = @import("run_cache.zig");
+pub const cache_dir = @import("cache_dir.zig");
+pub const scratch_dir = @import("scratch_dir.zig");
+pub const cache_dir_tests = @import("cache_dir.test.zig");
 pub const corpus_run_tests = @import("corpus_run.test.zig");
 pub const cli_tests = @import("cli.test.zig");
 pub const bench_report_tests = @import("bench_report.test.zig");
@@ -43,7 +47,6 @@ pub const lsp = struct {
     pub const types = @import("lsp/types.zig");
     pub const document = @import("lsp/document.zig");
     pub const document_tests = @import("lsp/document.test.zig");
-    pub const corpus_sweep_tests = @import("lsp/corpus_sweep.test.zig");
 };
 
 test {
@@ -58,7 +61,6 @@ test {
     _ = lsp.server;
     _ = lsp.document;
     _ = lsp.document_tests;
-    _ = lsp.corpus_sweep_tests;
     _ = lsp.types;
     _ = lsp.transport;
 }

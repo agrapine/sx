@@ -17,15 +17,14 @@ const ParamImplEntry = Lowering.ParamImplEntry;
 
 /// Lower the `xx` operator (type coercion).
 /// Uses self.target_type for context when available. Handles:
-/// - Any → concrete type: compile error naming `@as` / `av.(T)` / `@unbox`
+/// - Any → concrete type: compile error naming `av as? T` / `@unbox`
 /// - int → int: widen/narrow
 /// - int ↔ float: int_to_float/float_to_int
 pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // Use the operand's *actual* lowered Ref type rather than reaching
     // back through inferExprType — the latter doesn't cover every
     // expression shape (notably lambdas), and a wrong src_ty here can
-    // route the cast through coerceToType (e.g. a bogus i64→ptr bitcast)
-    // and silently skip the user-space Into fallback.
+    // route the cast through coerceToType (e.g. a bogus i64→ptr bitcast).
     const src_ty = self.builder.getRefType(operand);
     const target_explicit = self.target_type != null;
     const dst_ty = self.target_type orelse .unresolved;
@@ -57,7 +56,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // Out of a set: the only conversion is to the member the slot carries, and it
-    // can fail. `xx` states no temperament, so it cannot spell that question —
+    // can fail. `xx` cannot fail, so it cannot spell that question —
     // and a type that is not a member is not an answer to it at all.
     if (target_explicit and self.isOpenSet(src_ty) and dst_ty != src_ty and dst_ty != .any and dst_ty != .unresolved) {
         const cs = self.builder.current_span;
@@ -69,17 +68,17 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // PLANNING: the `xx`-head decision (conversions.zig). `.coerce` falls
-    // through to the built-in ladder + the user-`Into` fallback below.
+    // through to the built-in ladder below.
     switch (self.coercionResolver().classifyXX(src_ty, dst_ty)) {
-        // A boxed value has three spelled readings; `xx` is none of them.
+        // A boxed value has two spelled readings; `xx` is neither of them.
         .unbox_any => {
             if (self.diagnostics) |d| {
                 const cs = self.builder.current_span;
-                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: '@as({s}, av)' converts it, 'av.({s})' asserts it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: 'av as? {s}' asks it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
             }
             return self.builder.constUndef(dst_ty);
         },
-        // Same type: postfix `.(T)` is a no-op. Dest-inferred `xx` is an
+        // Same type: `as T` is a no-op. Dest-inferred `xx` is an
         // error when the operand's own type is already dest; a literal
         // that adopted dest is truncation, not this case.
         .no_op => {
@@ -88,7 +87,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
                 if (self.module.types.sameType(natural, src_ty) or natural == .unresolved) {
                     if (self.diagnostics) |d| {
                         const cs = self.builder.current_span;
-                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "already '{s}'", .{self.formatTypeName(src_ty)});
+                        d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already is '{s}'", .{self.formatTypeName(src_ty)});
                     }
                 }
             }
@@ -96,19 +95,9 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         },
         // Concrete → Protocol: build protocol value.
         .erase_protocol => return self.buildProtocolErasure(operand, operand_node, src_ty, dst_ty),
-        // Interface → interface: one row of the target's conformance table
-        // supplies the new dispatch word; ctx and typeId ride across unchanged.
-        // An absent row panics here — the soft form reads it as a value
-        // instead. Re-erasure is the assertion regime, spelled `p.(Q)`.
-        .reerase_protocol => {
-            if (!self.xx_is_postfix) return refuseInferredReerase(self, dst_ty);
-            return reeraseHandle(self, operand, src_ty, dst_ty, .panic);
-        },
-        .reerase_protocol_wrap => {
-            if (!self.xx_is_postfix) return refuseInferredReerase(self, dst_ty);
-            const child = self.module.types.get(dst_ty).optional.child;
-            return self.builder.optionalWrap(reeraseHandle(self, operand, src_ty, child, .absent), dst_ty);
-        },
+        // Interface → interface reads a conformance row at run time, and a
+        // missing row is an answer only `p as? Q` can give.
+        .reerase_protocol, .reerase_protocol_wrap => return refuseReerasure(self, dst_ty),
         // Concrete → ?Protocol: erase to the protocol CHILD first — node-aware,
         // so the operand's shape classifies from the AST exactly like the
         // plain `s : P` position (borrow-class targets borrow lvalues; the
@@ -126,30 +115,21 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
             // type name is not node-inferable) — fall through to the generic
             // ladder below, whose value arm erases via a self-contained copy.
         },
-        // Protocol → pointer: recover the typed ctx pointer (field 0) of the
-        // `{ ctx, typeId, vtable_ptr }` value.
+        // Protocol → `*void`: the raw ctx (field 0) of the
+        // `{ ctx, typeId, vtable_ptr }` value. A typed pointer names the
+        // concrete type the value holds, which only `p as? *T` checks.
         .protocol_to_pointer => {
-            // A pointer-to-PROTOCOL target is a type lie, not a recovery:
-            // ctx addresses the CONCRETE value, so `s.(*Sizable)` would
-            // return concrete bytes typed as a protocol-value pointer —
-            // and `*P` dispatch would load them as {ctx, typeId, vtable}.
-            // Refuse with the two honest spellings.
-            if (!dst_ty.isBuiltin()) {
-                const dinfo = self.module.types.get(dst_ty);
-                if (dinfo == .pointer and self.getProtocolInfo(dinfo.pointer.pointee) != null) {
-                    if (self.diagnostics) |d| {
-                        const cs = self.builder.current_span;
-                        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type (e.g. `p.(*YourConcrete)` or `p.(*void)`); to point at the handle itself, take its address with prefix `*`", .{});
-                    }
-                    return self.poison(dst_ty);
-                }
-            }
             const void_ptr_ty = self.module.types.ptrTo(.void);
-            const ctx_ref = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
-            if (dst_ty == void_ptr_ty) return ctx_ref;
-            return self.builder.emit(.{ .bitcast = .{ .operand = ctx_ref, .from = void_ptr_ty, .to = dst_ty } }, dst_ty);
+            if (dst_ty != void_ptr_ty) {
+                if (self.diagnostics) |d| {
+                    const cs = self.builder.current_span;
+                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' cannot check which concrete type an interface value holds — ask it with 'as? {s}', or take the raw ctx with 'as *void'", .{self.formatTypeName(dst_ty)});
+                }
+                return self.poison(dst_ty);
+            }
+            return self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
         },
-        // Protocol → @Protocol: the modeled raw-view retrieval. Built
+        // Protocol → @Interface: the modeled raw-view retrieval. Built
         // FIELD-WISE — {ctx, typeId} is the prefix of BOTH protocol
         // layouts, so the view can never carry a wrong word and the result
         // is a real value that works in any position (a bit reinterpret
@@ -168,37 +148,31 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     }
 
     // Dest-inferred `xx` is an error when implicit conversion already applies.
-    if (!self.xx_is_postfix and target_explicit and src_ty != dst_ty) {
-        const plan = self.coercionResolver().classify(src_ty, dst_ty);
-        if (isGlyphFreeImplicit(plan) and (implicitIntegerConversion(self, src_ty, dst_ty) orelse true)) {
-            if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
-                d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "already converts to '{s}'", .{self.formatTypeName(dst_ty)});
-            }
-            return self.builder.constUndef(dst_ty);
+    if (!self.xx_is_postfix and target_explicit and src_ty != dst_ty and isImplicitlyConvertible(self, src_ty, dst_ty)) {
+        if (self.diagnostics) |d| {
+            const cs = self.builder.current_span;
+            d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already converts to '{s}'", .{self.formatTypeName(dst_ty)});
         }
     }
 
     if (!target_explicit) return self.coerceExplicit(operand, src_ty, dst_ty);
-    return self.lowerCoerce(operand, operand_node, src_ty, dst_ty);
+    return self.lowerCoerce(operand, src_ty, dst_ty);
 }
 
-fn refuseInferredReerase(self: *Lowering, dst_ty: TypeId) Ref {
+fn refuseReerasure(self: *Lowering, dst_ty: TypeId) Ref {
     if (self.diagnostics) |d| {
         const cs = self.builder.current_span;
         const target = if (!dst_ty.isBuiltin() and self.module.types.get(dst_ty) == .optional) self.module.types.get(dst_ty).optional.child else dst_ty;
-        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface handle re-erases through the assertion 'p.({s})', not 'xx'", .{self.formatTypeName(target)});
+        d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface value re-erases only through the query 'p as? {s}'", .{self.formatTypeName(target)});
     }
-    return self.builder.constUndef(dst_ty);
+    return self.poison(dst_ty);
 }
 
-/// `@coerce(T, v)`, the ladder `xx` and `.(T)` enter: the compiler's
-/// conversions, then `@convert` funded from the context allocator when they
-/// make no progress. A pair neither rung takes is a diagnostic.
-pub fn lowerCoerce(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId) Ref {
+/// The compiler's conversion `xx` and `as T` enter after the classifier's
+/// special arms. A pair with no conversion is a diagnostic.
+pub fn lowerCoerce(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {
     if (self.coercionResolver().classify(src_ty, dst_ty) != .none)
         return self.coerceExplicit(operand, src_ty, dst_ty);
-    if (self.lowerConvert(operand, operand_node, src_ty, dst_ty, null)) |converted| return converted;
     _ = diagnoseUnmodeledCoercion(self, src_ty, dst_ty, .explicit);
     return self.builder.constUndef(dst_ty);
 }
@@ -277,6 +251,12 @@ pub fn castConstant(self: *Lowering, value: inst_mod.ConstantValue, src: TypeId,
             const child = tt.get(dst).optional.child;
             return self.someConstant(child, castConstant(self, value, src, child, span) orelse return null);
         },
+        .optional_to_optional => {
+            const payload = self.constantPayload(value, src) orelse return self.nullConstant(dst);
+            const dst_child = tt.get(dst).optional.child;
+            const converted = castConstant(self, payload, tt.get(src).optional.child, dst_child, span) orelse return null;
+            return self.someConstant(dst_child, converted);
+        },
         else => return null,
     }
 }
@@ -287,6 +267,20 @@ fn scalarZero(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
     if (Lowering.isFloat(ty)) return .{ .float = 0 };
     if (self.module.types.integerLayout(ty) != null) return .{ .int = 0 };
     return null;
+}
+
+/// Whether `src` converts to `dst` with no glyph: the plan is implicit, and so
+/// is every payload or length conversion it carries.
+fn isImplicitlyConvertible(self: *Lowering, src: TypeId, dst: TypeId) bool {
+    const plan = self.coercionResolver().classify(src, dst);
+    if (!isGlyphFreeImplicit(plan)) return false;
+    if (!(implicitIntegerConversion(self, src, dst) orelse true)) return false;
+    const tt = &self.module.types;
+    return switch (plan) {
+        .optional_to_optional => isImplicitlyConvertible(self, tt.get(src).optional.child, tt.get(dst).optional.child),
+        .slice_len_convert => implicitIntegerConversion(self, tt.lenTypeOf(src), tt.lenTypeOf(dst)) orelse true,
+        else => true,
+    };
 }
 
 fn isGlyphFreeImplicit(plan: @import("../conversions.zig").CoercionResolver.CoercionPlan) bool {
@@ -308,13 +302,12 @@ fn isGlyphFreeImplicit(plan: @import("../conversions.zig").CoercionResolver.Coer
 pub fn tryPackImplMatch(
     self: *Lowering,
     operand: Ref,
-    operand_node: *const Node,
     src_ty: TypeId,
     dst_ty: TypeId,
     proto_name: []const u8,
     pack_key: []const u8,
     guard_key: u64,
-    alloc: ?Ref,
+    alloc: Ref,
 ) ?Ref {
     // PLANNING: select the matching pack impl + its `convert` (registry).
     const match = self.protocolResolver().matchPackImpl(src_ty, pack_key) orelse return null;
@@ -351,19 +344,13 @@ pub fn tryPackImplMatch(
     defer _ = self.convert_reentrancy.remove(guard_key);
 
     const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
-    const func = &self.module.functions.items[@intFromEnum(fid)];
-    const ret_ty = func.ret;
-    const params = func.params;
-    const final_args = intoConvertArgs(self, operand, operand_node, func, alloc) orelse return operand;
-    self.coerceCallArgs(final_args, params);
-    return self.builder.call(fid, final_args, ret_ty);
+    return callConvert(self, fid, operand, alloc);
 }
 
 /// `@convert(T, v, alloc)`: the `impl Into(T) for S` call, `convert`
-/// monomorphized for the pair and funded from `alloc` (the context allocator
-/// when null). Null when no impl exists; a visibility or duplicate fault is a
-/// diagnostic.
-pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId, alloc: ?Ref) ?Ref {
+/// monomorphized for the pair and funded from `alloc`. Null when no impl
+/// exists; a visibility or duplicate fault is a diagnostic.
+pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId, alloc: Ref) ?Ref {
     // Reentrancy guard — pack (src, dst) into a u64.
     const guard_key: u64 = (@as(u64, src_ty.index()) << 32) | @as(u64, dst_ty.index());
     if (self.convert_reentrancy.contains(guard_key)) {
@@ -372,7 +359,7 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
                 self.mangleTypeName(src_ty), self.mangleTypeName(dst_ty),
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
 
     // Build lookup key: "Into\x00<dst_mangled>\x00<src_mangled>".
@@ -400,7 +387,7 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
     const has_concrete = entries_opt != null and entries_opt.?.items.len > 0;
     if (!has_concrete) {
         // Concrete miss — try the pack map before emitting a diagnostic.
-        if (self.tryPackImplMatch(operand, operand_node, src_ty, dst_ty, proto_name, pack_key, guard_key, alloc)) |result| {
+        if (self.tryPackImplMatch(operand, src_ty, dst_ty, proto_name, pack_key, guard_key, alloc)) |result| {
             return result;
         }
         return null;
@@ -419,23 +406,23 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
             const saved = diags.current_source_file;
             diags.current_source_file = operand_node.source_file orelse self.current_source_file;
             defer diags.current_source_file = saved;
-            diags.addFmt(.err, operand_node.span, "no visible xx conversion from '{s}' to '{s}' — impl exists in another module but is not imported", .{
-                self.mangleTypeName(src_ty), self.mangleTypeName(dst_ty),
+            diags.addFmt(.err, operand_node.span, "@convert has no visible 'impl Into({s}) for {s}' — impl exists in another module but is not imported", .{
+                self.mangleTypeName(dst_ty), self.mangleTypeName(src_ty),
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
     if (visible_impls.items.len > 1) {
         if (self.diagnostics) |diags| {
             const saved = diags.current_source_file;
             diags.current_source_file = operand_node.source_file orelse self.current_source_file;
             defer diags.current_source_file = saved;
-            diags.addFmt(.err, operand_node.span, "duplicate xx conversion from '{s}' to '{s}': impls in {s} and {s}", .{
-                self.mangleTypeName(src_ty),            self.mangleTypeName(dst_ty),
+            diags.addFmt(.err, operand_node.span, "@convert has duplicate 'impl Into({s}) for {s}': impls in {s} and {s}", .{
+                self.mangleTypeName(dst_ty),            self.mangleTypeName(src_ty),
                 visible_impls.items[0].defining_module, visible_impls.items[1].defining_module,
             });
         }
-        return operand;
+        return self.poison(dst_ty);
     }
     const entry = visible_impls.items[0];
 
@@ -463,34 +450,32 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
     defer _ = self.convert_reentrancy.remove(guard_key);
 
     const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
-    const func = &self.module.functions.items[@intFromEnum(fid)];
-    const ret_ty = func.ret;
-    const params = func.params;
-    const final_args = intoConvertArgs(self, operand, operand_node, func, alloc) orelse return operand;
-    self.coerceCallArgs(final_args, params);
-    return self.builder.call(fid, final_args, ret_ty);
+    return callConvert(self, fid, operand, alloc);
 }
 
-/// `convert(self, alloc)` — `alloc` or `context.allocator`.
-fn intoConvertArgs(self: *Lowering, operand: Ref, operand_node: *const Node, func: *const Function, alloc: ?Ref) ?[]Ref {
-    const alloc_ty = self.module.types.findByName(self.module.types.internString("Allocator"));
-    const alloc_ref = if (alloc) |r| r else self.ambientAllocator() orelse {
-        if (self.diagnostics) |d| {
-            d.addFmt(.err, operand_node.span, "this conversion funds from context.allocator — import std or write '@convert(T, v, <alloc>)'", .{});
-        }
-        return null;
-    };
-    var alloc_val = alloc_ref;
-    if (alloc_ty) |aty| {
-        const got = self.builder.getRefType(alloc_val);
-        if (!self.module.types.sameType(got, aty)) {
-            alloc_val = self.coerceOrErase(alloc_val, got, aty, operand_node);
-        }
-    }
-    const pair = self.alloc.alloc(Ref, 2) catch return null;
-    pair[0] = operand;
-    pair[1] = alloc_val;
-    return self.prependCtxIfNeeded(func, pair);
+/// `convert(v, alloc)`, called under a context whose `allocator` is `alloc`.
+/// A context with no `allocator` field passes on unchanged.
+fn callConvert(self: *Lowering, fid: inst_mod.FuncId, operand: Ref, alloc: Ref) Ref {
+    const saved_ctx_ref = self.current_ctx_ref;
+    defer self.current_ctx_ref = saved_ctx_ref;
+    if (contextWithAllocator(self, alloc)) |slot| self.current_ctx_ref = slot;
+    const func = &self.module.functions.items[@intFromEnum(fid)];
+    const pair = self.alloc.dupe(Ref, &.{ operand, alloc }) catch unreachable;
+    const args = self.prependCtxIfNeeded(func, pair);
+    self.coerceCallArgs(args, func.params);
+    return self.builder.call(fid, args, func.ret);
+}
+
+/// A copy of the current context with `allocator` set to `alloc`, or null
+/// when the context has no `allocator` field.
+fn contextWithAllocator(self: *Lowering, alloc: Ref) ?Ref {
+    if (!self.implicit_ctx_enabled or self.current_ctx_ref == Ref.none) return null;
+    const ctx_ty = self.module.types.findByName(self.module.types.internString("Context")) orelse return null;
+    const field = self.contextFieldByName("allocator") orelse return null;
+    const slot = self.builder.alloca(ctx_ty);
+    self.builder.store(slot, self.builder.load(self.current_ctx_ref, ctx_ty));
+    self.builder.store(self.builder.structGepTyped(slot, field.index, self.module.types.ptrTo(field.ty), ctx_ty), alloc);
+    return slot;
 }
 
 /// True for expression shapes that name an addressable storage location
@@ -791,73 +776,6 @@ pub fn arrayToSliceView(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeI
         .hi = hi,
         .base_ty = self.module.types.manyPtrTo(elem_ty),
     } }, slice_ty);
-}
-
-/// `p.(Q)` between interfaces (§6.4). The conformance check and the result's
-/// dispatch word are one runtime read: the result reuses `p`'s ctx and typeId
-/// and takes the table's vtable-or-null. `on_absent` is what a null row means
-/// here — the unconsumed form panics, the soft form answers the null handle,
-/// whose ctx is the `?Q` absent sentinel.
-fn reeraseHandle(self: *Lowering, operand: Ref, src_ty: TypeId, dst_ty: TypeId, on_absent: enum { panic, absent }) Ref {
-    const void_ptr = self.module.types.ptrTo(.void);
-    const ctx = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr);
-    const tid = self.protocolTypeIdWord(operand);
-    const table = self.conformanceTable(dst_ty) orelse return self.builder.constUndef(dst_ty);
-    const vt = self.builder.emit(.{ .conformance_lookup = .{
-        .contract = dst_ty,
-        .tag = tid,
-        .table = table,
-        .row = .vtable,
-    } }, void_ptr);
-    const present = self.builder.emit(.{ .cmp_ne = .{ .lhs = vt, .rhs = self.builder.constNull(void_ptr) } }, .bool);
-    const eff_ctx = switch (on_absent) {
-        .panic => blk: {
-            refuseAbsentReerasure(self, present, dst_ty);
-            break :blk ctx;
-        },
-        .absent => blk: {
-            const some_bb = self.freshBlock("reerase.some");
-            const none_bb = self.freshBlock("reerase.none");
-            const merge_bb = self.freshBlockWithParams("reerase.merge", &.{void_ptr});
-            self.builder.condBr(present, some_bb, &.{}, none_bb, &.{});
-            self.builder.switchToBlock(some_bb);
-            self.builder.br(merge_bb, &.{ctx});
-            self.builder.switchToBlock(none_bb);
-            self.builder.br(merge_bb, &.{self.builder.constNull(void_ptr)});
-            self.builder.switchToBlock(merge_bb);
-            break :blk self.builder.blockParam(merge_bb, 0, void_ptr);
-        },
-    };
-    _ = src_ty;
-    var fields = [3]Ref{ eff_ctx, tid, vt };
-    return self.builder.structInit(&fields, dst_ty);
-}
-
-/// Stop the program when a re-erasure finds no row: the spelled
-/// `@assert(<row present>, "<literal naming the target>")`, synthesized as an
-/// identifier call so the assertion carries the site.
-fn refuseAbsentReerasure(self: *Lowering, present: Ref, dst_ty: TypeId) void {
-    const cs = self.builder.current_span;
-    const span = ast.Span{ .start = cs.start, .end = cs.end };
-    const src = self.current_source_file;
-    // A declared default lowers with no scope; the bound bool lives on a
-    // child scope installed for the synthesized call.
-    var tmp = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-    defer tmp.deinit();
-    const saved = self.scope;
-    self.scope = &tmp;
-    defer self.scope = saved;
-    var buf: [48]u8 = undefined;
-    const nm = std.fmt.bufPrint(&buf, "$conforms_{d}", .{self.block_counter}) catch "$conforms";
-    self.block_counter += 1;
-    const owned = self.alloc.dupe(u8, nm) catch return;
-    tmp.put(owned, .{ .ref = present, .ty = .bool, .is_alloca = false });
-    const ok = self.synthNode(.{ .identifier = .{ .name = owned } }, span, src);
-    const text = std.fmt.allocPrint(self.alloc, "re-erasure to '{s}' failed", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)}) catch return;
-    const msg = self.synthNode(.{ .string_literal = .{ .raw = text } }, span, src);
-    const callee = self.synthNode(.{ .identifier = .{ .name = "@assert" } }, span, src);
-    const args = self.alloc.dupe(*Node, &.{ ok, msg }) catch return;
-    _ = self.lowerCall(&.{ .callee = callee, .args = args });
 }
 
 pub fn buildProtocolErasure(self: *Lowering, operand: Ref, operand_node: *const Node, src_ty: TypeId, dst_ty: TypeId) Ref {
@@ -1462,7 +1380,7 @@ fn terminatedStruct(self: *Lowering, ty: TypeId, info: types.TypeInfo.StructInfo
 /// global-initializer path.
 pub fn diagNonIntegralNarrow(self: *Lowering, span: ast.Span, value: f64, dst_ty: TypeId) void {
     if (self.diagnostics) |d|
-        d.addFmt(.err, span, "cannot implicitly narrow non-integral float '{d}' to '{s}'; use an explicit cast (`.({s})`)", .{ value, self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+        d.addFmt(.err, span, "cannot implicitly narrow non-integral float '{d}' to '{s}'; use an explicit cast (`as {s}`)", .{ value, self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
 }
 
 /// The integer word an implicit compile-time float `value` folds to at the
@@ -1564,7 +1482,7 @@ pub fn coerceToType(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) R
     return self.coerceMode(val, src_ty, dst_ty, .implicit);
 }
 
-/// EXPLICIT coercion — the `xx` / postfix-`.(T)` escape hatch. A float→int
+/// EXPLICIT coercion — the `xx` / `as T` escape hatch. A float→int
 /// here always truncates, bypassing the integral-fold / non-integral-error rule.
 pub fn coerceExplicit(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {
     return self.coerceMode(val, src_ty, dst_ty, .explicit);
@@ -1701,7 +1619,7 @@ fn recoveringConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) bool {
 /// The SOURCE-LEVEL signature type of the lowered function `fid`: the implicit
 /// `__sx_ctx` parameter dropped and the declared calling convention and C tail
 /// kept, so it interns to the same `TypeId` as the equivalent written annotation
-/// (`(i64) -> i64`, `(i64) -> i64 abi(.c)`, `(i64, ...) -> i64 abi(.c)`). A
+/// (`(i64) -> i64`, `(i64) -> i64 @abi(.c)`, `(i64, ...) -> i64 @abi(.c)`). A
 /// parameter with a default is an ordinary parameter here — a default is a
 /// call-site convenience, not part of the value's signature.
 pub fn functionSignatureType(self: *Lowering, fid: inst_mod.FuncId) ?TypeId {
@@ -1729,7 +1647,7 @@ pub fn declSignatureType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
     var param_ids = std.ArrayList(TypeId).empty;
     defer param_ids.deinit(self.alloc);
     for (effective) |*param| param_ids.append(self.alloc, self.resolveParamType(param)) catch {};
-    const cc: types.TypeInfo.CallConv = if (ast.takesCConvention(fd)) .c else .default;
+    const cc = types.TypeInfo.CallConv.ofDecl(fd);
     return self.module.types.functionTypeVariadic(param_ids.items, self.resolveReturnType(fd), cc, is_c_variadic);
 }
 
@@ -1874,7 +1792,8 @@ pub fn conversionAvailable(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode
     const plan = self.coercionResolver().classify(src_ty, dst_ty);
     if (plan == .none or plan.refuses()) return false;
     return switch (plan) {
-        .error_to_int, .single_to_many, .void_to_c_function, .unbox_any, .bool_to_number, .number_to_bool => mode == .explicit,
+        .error_to_int, .single_to_many, .void_to_c_function, .bool_to_number, .number_to_bool => mode == .explicit,
+        .unbox_any => false,
         .optional_wrap => self.conversionAvailable(src_ty, self.module.types.get(dst_ty).optional.child, mode),
         .optional_to_optional => self.conversionAvailable(self.module.types.get(src_ty).optional.child, self.module.types.get(dst_ty).optional.child, mode),
         else => true,
@@ -1906,7 +1825,7 @@ fn refuseImplicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: Type
 
 fn diagImplicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, span: ast.Span) void {
     const d = self.diagnostics orelse return;
-    d.addFmt(.err, span, "cannot implicitly convert '{s}' to '{s}'; use an explicit cast (`.({s})`)", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+    d.addFmt(.err, span, "cannot implicitly convert '{s}' to '{s}'; use an explicit cast (`as {s}`)", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
     self.assignability_error_count += 1;
 }
 
@@ -2004,28 +1923,22 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             const tag = self.builder.emit(.{ .struct_get = .{ .base = val, .field_index = @intCast(count), .base_type = src_ty } }, src.err);
             return self.buildFailableTuple(dst_ty, values.items, self.coerceMode(tag, src.err, dst.err, mode));
         },
-        // Unbox Any → concrete type. An IMPLICIT unbox (`s : S = some_any`) is
-        // rejected: the unbox blindly reinterprets the boxed payload
-        // word as `dst_ty` with NO runtime tag check, so a wrong target silently
-        // yields garbage (`f64 = any_holding_i64` → 0.0) or — for an aggregate
-        // target — dereferences the payload word as a pointer and segfaults. sx
-        // prevents this class at compile time (like the no-implicit-optional-unwrap
-        // rule) rather than with a runtime trap: dispatch on the value's type
-        // (`match` / `type_name`), or force it with an explicit `xx` if the boxed
-        // type is known. An EXPLICIT `xx` (mode == .explicit, and `lowerXX`'s own
-        // unbox arm) stays the acknowledged escape hatch; compiler-generated
-        // type-dispatch / pack-extraction unboxes emit `.unbox_any` DIRECTLY (not
-        // through this arm), so they are unaffected.
+        // Any → concrete type. The boxed type is not checked here, so a wrong
+        // target would reinterpret the payload (garbage for a scalar, a crash
+        // for an aggregate). Neither an assignment nor `xx` reads an `any`:
+        // `as? T` asks it, `@unbox(T, av)` reads it unchecked. The unboxes the
+        // compiler generates (a type switch, a pack extraction) emit
+        // `.unbox_any` directly.
         .unbox_any => {
-            if (mode == .implicit) {
-                if (self.diagnostics) |d| {
-                    const cs = self.builder.current_span;
-                    d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or assert the boxed type with `.({s})`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
+            if (self.diagnostics) |d| {
+                const cs = self.builder.current_span;
+                const span = ast.Span{ .start = cs.start, .end = cs.end };
+                switch (mode) {
+                    .implicit => d.addFmt(.err, span, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? {s}`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) }),
+                    .explicit => d.addFmt(.err, span, "'xx' does not read a boxed value: 'av as? {s}' asks it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) }),
                 }
-                // Diagnosed — `hasErrors()` aborts the build before run time; the
-                // emitted op is never executed.
             }
-            return self.builder.emit(.{ .unbox_any = .{ .operand = val } }, dst_ty);
+            return self.poison(dst_ty);
         },
         // A member value into its set's slot: the tag the freeze numbers plus a
         // COPY of the member's bytes. An independent slot — the set is an inline
@@ -2380,7 +2293,7 @@ pub fn tailIntegerWidth(self: *Lowering, ty: TypeId) ?u32 {
 /// The type an argument takes under the C default argument promotions, or null
 /// when it crosses unchanged. A `bool` and every integer narrower than 32 bits
 /// widen to `i32` and `f32` widens to `f64`; wider C ABI integers, `f64`, the
-/// pointer family, and `abi(.c)` function values are already tail-width.
+/// pointer family, and `@abi(.c)` function values are already tail-width.
 pub fn promotedTailType(self: *Lowering, ty: TypeId) ?TypeId {
     if (ty == .f32) return .f64;
     if (tailIntegerWidth(self, ty)) |bits| {
@@ -2405,7 +2318,7 @@ pub fn tailAdmissible(self: *Lowering, ty: TypeId) bool {
             .pointer, .many_pointer => true,
             else => false,
         },
-        .function => |f| f.call_conv == .c,
+        .function => |f| f.call_conv.isC(),
         else => false,
     };
 }
@@ -2429,7 +2342,7 @@ pub fn promoteCVariadicArgs(self: *Lowering, args: []Ref, fixed_count: usize) vo
         if (self.refuseCursorEscape(crossed, span, "cross a C-variadic tail as")) continue;
         if (tailAdmissible(self, crossed)) continue;
         if (self.diagnostics) |d| {
-            d.addFmt(.err, span, "argument {d}: '{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an 'abi(.c)' function value", .{ i + 1, self.formatTypeName(src_ty) });
+            d.addFmt(.err, span, "argument {d}: '{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value", .{ i + 1, self.formatTypeName(src_ty) });
         }
     }
 }

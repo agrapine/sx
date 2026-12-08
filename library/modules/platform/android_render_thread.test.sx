@@ -8,20 +8,65 @@
 @import "modules/platform/testdata/android_stubs.sx";
 
 androidRenderThreadTest :: scope {
-    FakeWindow :: struct { name: string; width: i32; height: i32; }
+    FrameSpan :: struct { before: i64; after: i64; }
+    // A window, and the size of the buffers of the EGL surface on it, which
+    // a test turns apart from the window's own size. The window counts the
+    // references `ANativeWindow_fromSurface` gives out and the frames that
+    // swap into it. EGL makes no surface on it `createFails` times, and makes
+    // the first surface on a `gated` window once `gGate` opens. The frame
+    // times are the render thread's own while it draws into the window: the
+    // deltaTime of the first frame, the clock reads around the latest
+    // `beginFrame`, and the first later deltaTime out of its bounds.
+    FakeWindow :: struct {
+        name: string;
+        width: i32;
+        height: i32;
+        bufferW: atomic.Atomic(i32);
+        bufferH: atomic.Atomic(i32);
+        refs: i32 = 0;
+        frames: atomic.Atomic(i64) = .{ value = 0 };
+        createFails: i32 = 0;
+        gated: bool = false;
+        first: ?f32 = null;
+        latest: ?FrameSpan = null;
+        stray: ?f32 = null;
+    }
     FakeSurface :: struct { window: *FakeWindow; }
+    // A config's red, green, blue and alpha sizes.
+    FakeConfig :: struct { name: string; red: i32; green: i32; blue: i32; alpha: i32; }
+    // The sizes of a config EGL is asked for.
+    AskedSizes :: struct { red: ?i32 = null; green: ?i32 = null; blue: ?i32 = null; alpha: ?i32 = null; depth: ?i32 = null; }
 
-    gFirst := FakeWindow{ name = "the first window", width = 1080, height = 2400 };
-    gSecond := FakeWindow{ name = "the second window", width = 2400, height = 1080 };
+    gFirst := FakeWindow{ name = "the first window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gSecond := FakeWindow{ name = "the second window", width = 2400, height = 1080, bufferW = .{ value = 2400 }, bufferH = .{ value = 1080 } };
+    gTurned := FakeWindow{ name = "the turned window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 }, gated = true };
+    gRedrawn := FakeWindow{ name = "the redrawn window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gRetried := FakeWindow{ name = "the retried window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 }, createFails = 1 };
+    gReplaced := FakeWindow{ name = "the replaced window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gReplacing := FakeWindow{ name = "the replacing window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+
+    gRgba1010102 := FakeConfig{ name = "RGBA_1010102", red = 10, green = 10, blue = 10, alpha = 2 };
+    gRgba8888 := FakeConfig{ name = "RGBA_8888", red = 8, green = 8, blue = 8, alpha = 8 };
+    gRgbx8888 := FakeConfig{ name = "RGBX_8888", red = 8, green = 8, blue = 8, alpha = 0 };
+    // The configs EGL offers, in the order it sorts them, and the red,
+    // green, blue, alpha and depth sizes it was last asked for.
+    gConfigs : [3]*FakeConfig = ---;
+    gConfigCount : i32 = 0;
+    gAsked := AskedSizes{};
+
     gDisplay : i64 = 0;
-    gConfig : i64 = 0;
     gContext : i64 = 0;
-    gClass : i64 = 0;
+    gGate : atomic.Atomic(i32) = .{ value = 0 };
+    gAtGate : atomic.Atomic(i32) = .{ value = 0 };
+    // Swaps that fail with EGL_BAD_SURFACE, and the error EGL answers.
+    gSwapFails : atomic.Atomic(i32) = .{ value = 0 };
+    gError : i32 = 0x3000;
 
-    gFirstFrames : atomic.Atomic(i64) = .{ value = 0 };
-    gSecondFrames : atomic.Atomic(i64) = .{ value = 0 };
     gFrameW : atomic.Atomic(i32) = .{ value = 0 };
     gFrameH : atomic.Atomic(i32) = .{ value = 0 };
+    // When the latest frame began, and when the frame of the latest swap did.
+    gBegan : i64 = 0;
+    gSwapBegan : atomic.Atomic(i64) = .{ value = 0 };
 
     gPlat : *AndroidPlatform = null;
     gOut : *test.Golden = null;
@@ -36,76 +81,181 @@ androidRenderThreadTest :: scope {
         @insert buildFormat(fmt, "out");
     }
 
-    fakeGetDisplay :: (id: u64) -> *void export "eglGetDisplay" { (*gDisplay).(*void) }
-    fakeInitialize :: (d: *void, major: *i32, minor: *i32) -> u32 export "eglInitialize" { 1 }
-    fakeChooseConfig :: (d: *void, attrs: *i32, configs: **void, size: i32, count: *i32) -> u32 export "eglChooseConfig" {
-        configs.* = (*gConfig).(*void);
-        count.* = 1;
+    fakeGetDisplay :: (id: u64) -> *void @export("eglGetDisplay") { (*gDisplay) as *void }
+    fakeInitialize :: (d: *void, major: *i32, minor: *i32) -> u32 @export("eglInitialize") { 1 }
+    fakeChooseConfig :: (d: *void, attrs: *i32, configs: **void, size: i32, count: *i32) -> u32 @export("eglChooseConfig") {
+        gAsked = AskedSizes{};
+        a := @reinterpret([*]i32, attrs);
+        i := 0;
+        while a[i] != EGL_NONE {
+            if a[i] == EGL_RED_SIZE { gAsked.red = a[i + 1]; }
+            if a[i] == EGL_GREEN_SIZE { gAsked.green = a[i + 1]; }
+            if a[i] == EGL_BLUE_SIZE { gAsked.blue = a[i + 1]; }
+            if a[i] == EGL_ALPHA_SIZE { gAsked.alpha = a[i + 1]; }
+            if a[i] == EGL_DEPTH_SIZE { gAsked.depth = a[i + 1]; }
+            i += 2;
+        }
+        n := if configs == null or size > gConfigCount then gConfigCount else size;
+        if configs != null {
+            for k in 0..n { @reinterpret([*]*void, configs)[k] = gConfigs[k] as *void; }
+        }
+        count.* = n;
         1
     }
-    fakeConfigAttrib :: (d: *void, cfg: *void, attr: i32, value: *i32) -> u32 export "eglGetConfigAttrib" {
+    fakeConfigAttrib :: (d: *void, cfg: *void, attr: i32, value: *i32) -> u32 @export("eglGetConfigAttrib") {
+        config := cfg as *FakeConfig;
         value.* = 1;
+        if attr == EGL_RED_SIZE { value.* = config.red; }
+        if attr == EGL_GREEN_SIZE { value.* = config.green; }
+        if attr == EGL_BLUE_SIZE { value.* = config.blue; }
+        if attr == EGL_ALPHA_SIZE { value.* = config.alpha; }
         1
     }
-    fakeCreateContext :: (d: *void, cfg: *void, share: *void, attrs: *i32) -> *void export "eglCreateContext" {
+    fakeCreateContext :: (d: *void, cfg: *void, share: *void, attrs: *i32) -> *void @export("eglCreateContext") {
         log("  EGL makes the context\n");
-        (*gContext).(*void)
+        (*gContext) as *void
     }
-    fakeCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> ?*void export "eglCreateWindowSurface" {
-        w := window.(*FakeWindow);
+    fakeCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> ?*void @export("eglCreateWindowSurface") {
+        w := window as *FakeWindow;
+        if w.createFails > 0 {
+            w.createFails -= 1;
+            log("  EGL makes no surface on {}\n", w.name);
+            return null;
+        }
+        if w.gated {
+            gAtGate.store(1, .seqCst);
+            while gGate.load(.seqCst) == 0 { c.usleep(1000); }
+            w.gated = false;
+        }
         log("  EGL makes a surface on {}\n", w.name);
         mem.make(context.allocator, FakeSurface{ window = w })
     }
-    fakeMakeCurrent :: (d: *void, draw: *void, read: *void, ctx: *void) -> u32 export "eglMakeCurrent" {
+    fakeMakeCurrent :: (d: *void, draw: *void, read: *void, ctx: *void) -> u32 @export("eglMakeCurrent") {
         if draw == null {
             log("  the context lets go of its surface\n");
         } else {
-            log("  the context is current on {}'s surface\n", draw.(*FakeSurface).window.name);
+            log("  the context is current on {}'s surface\n", (draw as *FakeSurface).window.name);
         }
         1
     }
-    fakeSwapInterval :: (d: *void, interval: i32) -> u32 export "eglSwapInterval" { 1 }
-    fakeSwapBuffers :: (d: *void, surface: *void) -> u32 export "eglSwapBuffers" {
-        frames := if surface.(*FakeSurface).window == *gFirst then *gFirstFrames else *gSecondFrames;
-        frames.fetchAdd(1, .seqCst);
+    fakeSwapInterval :: (d: *void, interval: i32) -> u32 @export("eglSwapInterval") { 1 }
+    fakeSwapBuffers :: (d: *void, surface: *void) -> u32 @export("eglSwapBuffers") {
+        if gSwapFails.load(.seqCst) > 0 {
+            gSwapFails.fetchAdd(-1, .seqCst);
+            gError = EGL_BAD_SURFACE;
+            return 0;
+        }
+        gSwapBegan.store(gBegan, .seqCst);
+        (surface as *FakeSurface).window.frames.fetchAdd(1, .seqCst);
         1
     }
-    fakeDestroySurface :: (d: *void, surface: *void) -> u32 export "eglDestroySurface" {
-        s := surface.(*FakeSurface);
+    fakeGetError :: () -> i32 @export("eglGetError") {
+        e := gError;
+        gError = 0x3000;
+        e
+    }
+    fakeQuerySurface :: (d: *void, surface: *void, attr: i32, value: *i32) -> u32 @export("eglQuerySurface") {
+        w := (surface as *FakeSurface).window;
+        value.* = if attr == EGL_WIDTH then w.bufferW.load(.seqCst) else w.bufferH.load(.seqCst);
+        1
+    }
+    fakeDestroySurface :: (d: *void, surface: *void) -> u32 @export("eglDestroySurface") {
+        s := surface as *FakeSurface;
         log("  EGL destroys {}'s surface\n", s.window.name);
         mem.free(context.allocator, s);
         1
     }
-    fakeDestroyContext :: (d: *void, ctx: *void) -> u32 export "eglDestroyContext" {
+    fakeDestroyContext :: (d: *void, ctx: *void) -> u32 @export("eglDestroyContext") {
         log("  EGL destroys the context\n");
         1
     }
-    fakeTerminate :: (d: *void) -> u32 export "eglTerminate" {
+    fakeTerminate :: (d: *void) -> u32 @export("eglTerminate") {
         log("  EGL terminates\n");
         1
     }
-    fakeFromSurface :: (env: *void, surface: *void) -> ?*void export "ANativeWindow_fromSurface" { surface }
-    fakeRelease :: (window: *void) -> void export "ANativeWindow_release" {
-        log("  {} is released\n", window.(*FakeWindow).name);
+    fakeFromSurface :: (env: *void, surface: *void) -> ?*void @export("ANativeWindow_fromSurface") {
+        (surface as *FakeWindow).refs += 1;
+        surface
     }
-    fakeGetWidth :: (window: *void) -> i32 export "ANativeWindow_getWidth" { window.(*FakeWindow).width }
-    fakeGetHeight :: (window: *void) -> i32 export "ANativeWindow_getHeight" { window.(*FakeWindow).height }
-    fakeSetGeometry :: (window: *void, w: i32, h: i32, format: i32) -> i32 export "ANativeWindow_setBuffersGeometry" { 0 }
-    fakeLog :: (prio: i32, tag: *u8, text: *u8) -> i32 export "__android_log_print" {
+    // A window is released once each reference to it is given back.
+    fakeRelease :: (window: *void) -> void @export("ANativeWindow_release") {
+        w := window as *FakeWindow;
+        w.refs -= 1;
+        if w.refs == 0 { log("  {} is released\n", w.name); }
+        if w.refs < 0 { log("  {} is released once too often\n", w.name); }
+    }
+    fakeGetWidth :: (window: *void) -> i32 @export("ANativeWindow_getWidth") { (window as *FakeWindow).width }
+    fakeGetHeight :: (window: *void) -> i32 @export("ANativeWindow_getHeight") { (window as *FakeWindow).height }
+    fakeSetGeometry :: (window: *void, w: i32, h: i32, format: i32) -> i32 @export("ANativeWindow_setBuffersGeometry") { 0 }
+    fakeLog :: (prio: i32, tag: *u8, text: *u8) -> i32 @export("__android_log_print") {
         log("  log: {}", @reinterpret([*:0]u8, text)[0..]);
         0
     }
 
-    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
-    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", "object") }
-    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
-    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
-    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internMethod(name, sig) }
-    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void abi(.c) { obj }
-    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void @abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void @abi(.c) { androidStubs.intern("class", "object") }
+    fakeRef :: (env: *void, ref: *void) -> *void @abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) @abi(.c) { }
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void @abi(.c) { obj }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
 
+    // The JNIEnv the fake windows' holders answer through.
+    env :: () -> *void {
+        gTable[6] = @reinterpret(*void, fakeFindClass);
+        gTable[21] = @reinterpret(*void, fakeRef);
+        gTable[22] = @reinterpret(*void, fakeDropRef);
+        gTable[23] = @reinterpret(*void, fakeDropRef);
+        gTable[31] = @reinterpret(*void, fakeObjectClass);
+        gTable[33] = @reinterpret(*void, fakeGetMethodID);
+        gTable[34] = @reinterpret(*void, fakeCallObjectMethod);
+        gTable[228] = @reinterpret(*void, fakeExceptionCheck);
+        gTablePtr = (*gTable[0]) as *void;
+        (*gTablePtr) as *void
+    }
+
+    // A platform for `hz` frames a second, whose render thread logs to `g`.
+    start :: (g: *test.Golden, hz: f32) -> *AndroidPlatform {
+        c.pthread_mutex_init(*gLogMu, null);
+        gOut = g;
+        gConfigs = .{ *gRgba1010102, *gRgba8888, *gRgbx8888 };
+        gConfigCount = 3;
+        plat := mem.make(context.allocator, AndroidPlatform{ frameHz = hz });
+        c.pthread_mutex_init(*plat.surfaceMutex, null);
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        gPlat = plat;
+        plat
+    }
+
+    finish :: (plat: *AndroidPlatform) {
+        log("stop:\n");
+        plat.stop();
+        c.pthread_join(plat.renderThread, null);
+        log("  the render thread ends\n");
+        gPlat = null;
+        gOut = null;
+    }
+
+    // `beginFrame` reads the clock between `before` and `after`. The deltaTime
+    // of a later frame is thus at least the time from the `after` of the
+    // frame before to this `before`, and at most the time from the `before`
+    // of the frame before to this `after`. A microsecond either way holds the
+    // rounding to f32.
     frame :: () {
+        window := gPlat.drawnWindow?! as *FakeWindow;
+        before := time.monoNs();
         fc := gPlat.beginFrame();
+        after := time.monoNs();
+        gBegan = before;
+        if span := window.latest {
+            ns := fc.deltaTime as f64 * 1000000000.0;
+            least := (before - span.after - 1000) as f64;
+            most := (after - span.before + 1000) as f64;
+            if window.stray == null and (ns < least or ns > most) { window.stray = fc.deltaTime; }
+        } else {
+            window.first = fc.deltaTime;
+        }
+        window.latest = .{ before = before, after = after };
         gFrameW.store(fc.pixelW, .seqCst);
         gFrameH.store(fc.pixelH, .seqCst);
         gPlat.endFrame();
@@ -117,71 +267,105 @@ androidRenderThreadTest :: scope {
         gPlat.shutdown();
     }
 
-    surfaceCreated :: (env: *void, window: *FakeWindow) {
+    surfaceCreated :: (window: *FakeWindow) {
         log("surfaceCreated on {}:\n", window.name);
-        push .{ jni = env } {
-            sxAndroidAttachWindow(gPlat, env, window.(*void).(*SurfaceHolder));
+        e := env();
+        push .{ jni = e } {
+            sxAndroidAttachWindow(gPlat, e, window as *void as *SurfaceHolder);
             sxAndroidStartRenderThread(gPlat, appMain);
         }
     }
 
-    surfaceDestroyed :: () {
-        log("surfaceDestroyed:\n");
-        sxAndroidDetachWindow(gPlat);
+    surfaceDestroyed :: (window: *FakeWindow) {
+        log("surfaceDestroyed on {}:\n", window.name);
+        e := env();
+        push .{ jni = e } { sxAndroidDetachWindow(gPlat, e, window as *void as *SurfaceHolder); }
         log("  surfaceDestroyed returns\n");
     }
 
-    awaitFrames :: (frames: *atomic.Atomic(i64), window: *FakeWindow) {
+    // Waits until `window` holds `frames` frames, for at most 10 s.
+    awaitFrames :: (window: *FakeWindow, frames: i64) {
         waited := 0;
-        while frames.load(.seqCst) < 3 and waited < 10000 {
+        while window.frames.load(.seqCst) < frames and waited < 10000 {
             c.usleep(1000);
             waited += 1;
         }
-        if frames.load(.seqCst) < 3 {
+        if window.frames.load(.seqCst) < frames {
             log("  no frame draws into {}\n", window.name);
         } else {
             log("  frames draw into {}, at {} by {} pixels\n", window.name, gFrameW.load(.seqCst), gFrameH.load(.seqCst));
         }
     }
 
-    drawn :: () -> i64 { gFirstFrames.load(.seqCst) + gSecondFrames.load(.seqCst) }
+    // Three more frames into `window`.
+    awaitMoreFrames :: (window: *FakeWindow) {
+        awaitFrames(window, window.frames.load(.seqCst) + 3);
+    }
+
+    // The render thread draws no frame into `window` once
+    // `sxAndroidDetachWindow` takes it back.
+    frameTimes :: (window: *FakeWindow) {
+        refresh : f32 = 1.0 / gPlat.frameHz;
+        if first := window.first {
+            if first == refresh {
+                log("  the first frame into {} reports one refresh, 1/120 s\n", window.name);
+            } else {
+                log("  the first frame into {} reports {} s\n", window.name, first);
+            }
+        }
+        if stray := window.stray {
+            log("  a later frame into {} reports {} s, not the time since the frame before\n", window.name, stray);
+        } else {
+            log("  each later frame into {} reports the time since the frame before\n", window.name);
+        }
+    }
+
+    drawn :: () -> i64 { gFirst.frames.load(.seqCst) + gSecond.frames.load(.seqCst) }
+
+    // Whether the time since `began` is under half a second.
+    halfSecond :: (began: i64) -> string {
+        if time.monoNs() - began < 500000000 then "within half a second" else "after half a second or more"
+    }
 }
 
-@test("Android render thread pauses without a surface and resumes into the next window", serial = true) {
-    arena := mem.Arena.init(context.allocator, 64 * 1024);
+@test("Android EGL takes the RGBX_8888 config that a 10-bit config sorts before, and EGL's first config where none is RGBX_8888") {
+    g := test.Golden.init();
+    defer g.deinit();
+    androidRenderThreadTest.gOut = *g;
+    defer { androidRenderThreadTest.gOut = null; }
+    c.pthread_mutex_init(*androidRenderThreadTest.gLogMu, null);
+
+    androidRenderThreadTest.gConfigs = .{ *androidRenderThreadTest.gRgba1010102, *androidRenderThreadTest.gRgba8888, *androidRenderThreadTest.gRgbx8888 };
+    for offered in .[3, 2] {
+        androidRenderThreadTest.gConfigCount = offered as i32;
+        plat := AndroidPlatform{};
+        g.print("EGL offers");
+        for k in 0..offered { g.print(" {}", androidRenderThreadTest.gConfigs[k].name); }
+        g.print(":\n");
+        if sxAndroidEglInit(*plat) {
+            asked := androidRenderThreadTest.gAsked;
+            g.print("  asked for red {}, green {}, blue {}, alpha {}, depth {}\n", asked.red, asked.green, asked.blue, asked.alpha, asked.depth);
+            g.print("  the context is made on {}\n", (plat.eglConfig as *androidRenderThreadTest.FakeConfig).name);
+        } else {
+            g.print("  EGL is not brought up\n");
+        }
+    }
+    try g.expect("expected/android_egl_config.txt");
+}
+
+@test("Android render thread pauses without a surface and resumes into the next window, whose first frame reports one refresh") {
+    arena := mem.Arena.init(64 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
         g := test.Golden.init();
         defer g.deinit();
-        c.pthread_mutex_init(*androidRenderThreadTest.gLogMu, null);
-        androidRenderThreadTest.gOut = *g;
-        androidRenderThreadTest.gFirstFrames.store(0, .seqCst);
-        androidRenderThreadTest.gSecondFrames.store(0, .seqCst);
-        androidRenderThreadTest.gFrameW.store(0, .seqCst);
-        androidRenderThreadTest.gFrameH.store(0, .seqCst);
-        defer { androidRenderThreadTest.gOut = null; }
+        plat := androidRenderThreadTest.start(*g, 120.0);
 
-        androidRenderThreadTest.gTable[6] = @reinterpret(*void, androidRenderThreadTest.fakeFindClass);
-        androidRenderThreadTest.gTable[21] = @reinterpret(*void, androidRenderThreadTest.fakeRef);
-        androidRenderThreadTest.gTable[22] = @reinterpret(*void, androidRenderThreadTest.fakeDropRef);
-        androidRenderThreadTest.gTable[23] = @reinterpret(*void, androidRenderThreadTest.fakeDropRef);
-        androidRenderThreadTest.gTable[31] = @reinterpret(*void, androidRenderThreadTest.fakeObjectClass);
-        androidRenderThreadTest.gTable[33] = @reinterpret(*void, androidRenderThreadTest.fakeGetMethodID);
-        androidRenderThreadTest.gTable[34] = @reinterpret(*void, androidRenderThreadTest.fakeCallObjectMethod);
-        androidRenderThreadTest.gTable[228] = @reinterpret(*void, androidRenderThreadTest.fakeExceptionCheck);
-        androidRenderThreadTest.gTablePtr = (*androidRenderThreadTest.gTable[0]).(*void);
-        env := (*androidRenderThreadTest.gTablePtr).(*void);
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gFirst);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gFirst, 3);
 
-        plat := mem.make(context.allocator, AndroidPlatform{});
-        c.pthread_mutex_init(*plat.surfaceMutex, null);
-        c.pthread_cond_init(*plat.surfaceCond, null);
-        androidRenderThreadTest.gPlat = plat;
-        defer { androidRenderThreadTest.gPlat = null; }
-
-        androidRenderThreadTest.surfaceCreated(env, *androidRenderThreadTest.gFirst);
-        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gFirstFrames, *androidRenderThreadTest.gFirst);
-
-        androidRenderThreadTest.surfaceDestroyed();
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gFirst);
+        androidRenderThreadTest.frameTimes(*androidRenderThreadTest.gFirst);
         before := androidRenderThreadTest.drawn();
         c.usleep(100000);
         if androidRenderThreadTest.drawn() == before {
@@ -190,15 +374,194 @@ androidRenderThreadTest :: scope {
             androidRenderThreadTest.log("  frames draw while the app has no surface\n");
         }
 
-        androidRenderThreadTest.surfaceCreated(env, *androidRenderThreadTest.gSecond);
-        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gSecondFrames, *androidRenderThreadTest.gSecond);
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gSecond);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gSecond, 3);
 
-        androidRenderThreadTest.surfaceDestroyed();
-        androidRenderThreadTest.log("stop:\n");
-        plat.stop();
-        c.pthread_join(plat.renderThread, null);
-        androidRenderThreadTest.log("  the render thread ends\n");
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gSecond);
+        androidRenderThreadTest.frameTimes(*androidRenderThreadTest.gSecond);
+        androidRenderThreadTest.finish(plat);
 
         try g.expect("expected/android_render_thread.txt");
     }
+}
+
+// The UI thread turns the surface while the render thread makes its EGL
+// surface on the window, whose buffers keep the window's size until the
+// test turns them too.
+@test("Android frames take the size of the EGL surface, and the viewport keeps the size surfaceChanged gave") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gTurned);
+        while androidRenderThreadTest.gAtGate.load(.seqCst) == 0 { c.usleep(1000); }
+        androidRenderThreadTest.log("surfaceChanged to 2400 by 1080 while EGL makes the surface:\n");
+        sxAndroidSetViewport(plat, 2400, 1080);
+        androidRenderThreadTest.gGate.store(1, .seqCst);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gTurned);
+        v := plat.viewport();
+        androidRenderThreadTest.log("  the viewport is {} by {} pixels\n", v.pixelW, v.pixelH);
+
+        androidRenderThreadTest.log("the buffers turn:\n");
+        androidRenderThreadTest.gTurned.bufferW.store(2400, .seqCst);
+        androidRenderThreadTest.gTurned.bufferH.store(1080, .seqCst);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gTurned);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gTurned);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_surface_size.txt");
+    }
+}
+
+// One frame a second: the render thread spends nearly all of it waiting out
+// the frame's budget.
+@test("Android redraw returns once a frame that began after it swapped, and the wait of the frame loop ends as the window goes") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 1.0);
+
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gRedrawn);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gRedrawn, 1);
+        c.usleep(50000);
+
+        androidRenderThreadTest.log("surfaceRedrawNeeded:\n");
+        asked := time.monoNs();
+        sxAndroidRedrawWindow(plat);
+        androidRenderThreadTest.log("  returns {}\n", androidRenderThreadTest.halfSecond(asked));
+        if androidRenderThreadTest.gSwapBegan.load(.seqCst) > asked {
+            androidRenderThreadTest.log("  a frame that began after the ask swapped\n");
+        } else {
+            androidRenderThreadTest.log("  no frame that began after the ask swapped\n");
+        }
+
+        c.usleep(50000);
+        destroyed := time.monoNs();
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gRedrawn);
+        androidRenderThreadTest.log("  the render thread let go of the window {}\n", androidRenderThreadTest.halfSecond(destroyed));
+
+        androidRenderThreadTest.log("surfaceRedrawNeeded without a window:\n");
+        alone := time.monoNs();
+        sxAndroidRedrawWindow(plat);
+        androidRenderThreadTest.log("  returns {}\n", androidRenderThreadTest.halfSecond(alone));
+
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_redraw.txt");
+    }
+}
+
+@test("Android render thread makes a surface again on a window whose surface EGL lost, and tries again a window EGL made no surface on") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gRetried);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gRetried);
+
+        androidRenderThreadTest.log("a swap fails with EGL_BAD_SURFACE:\n");
+        androidRenderThreadTest.gSwapFails.store(1, .seqCst);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gRetried);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gRetried);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_lost_surface.txt");
+    }
+}
+
+// The late surfaceDestroyed takes a reference to the replaced window, which
+// tells it from the attached one, and gives it back.
+@test("Android window attached in place of another lets the other go, and a late surfaceDestroyed of the other leaves the new one") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gReplaced);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gReplaced);
+
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gReplacing);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gReplacing);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gReplaced);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gReplacing);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gReplacing);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_window_replaced.txt");
+    }
+}
+
+viewportTest :: scope {
+    gPlat : *AndroidPlatform = null;
+    gFrame : FrameContext = ---;
+
+    frame :: (arg: *void) -> *void @abi(.c) {
+        gFrame = gPlat.beginFrame();
+        null
+    }
+
+    turnBack :: (arg: *void) -> *void @abi(.c) {
+        sxAndroidSetViewport(gPlat, 1200, 2400);
+        null
+    }
+
+    show :: (g: *test.Golden, what: string, fc: FrameContext) {
+        g.print("{}: {} by {} pixels, a {} by {} viewport at scale {}\n", what, fc.pixelW, fc.pixelH, fc.viewportW, fc.viewportH, fc.dpiScale);
+    }
+}
+
+// The test thread holds `uiMutex` for one side half-way through: the UI
+// thread through a turn of the surface, then the render thread through a
+// read of the viewport.
+@test("Android viewport reaches the render thread whole while the surface turns") {
+    g := test.Golden.init();
+    defer g.deinit();
+    plat := AndroidPlatform{ logicalW = 400.0 };
+    c.pthread_mutex_init(*plat.uiMutex, null);
+    viewportTest.gPlat = *plat;
+    defer { viewportTest.gPlat = null; }
+
+    sxAndroidSetViewport(*plat, 1200, 2400);
+    viewportTest.show(*g, "a frame", plat.beginFrame());
+
+    g.line("the UI thread turns the surface, and a frame begins once the width is set:");
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.pixelW = 2400;
+    render : usize = 0;
+    c.pthread_create(*render, null, viewportTest.frame, null);
+    c.usleep(50000);
+    plat.pixelH = 1200;
+    sxAndroidRecomputeScale(*plat);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    c.pthread_join(render, null);
+    viewportTest.show(*g, "  the frame", viewportTest.gFrame);
+
+    g.line("a frame reads the width, and the UI thread turns the surface back before the frame reads the rest:");
+    c.pthread_mutex_lock(*plat.uiMutex);
+    w := plat.pixelW;
+    ui : usize = 0;
+    c.pthread_create(*ui, null, viewportTest.turnBack, null);
+    c.usleep(50000);
+    h := plat.pixelH;
+    scale := plat.dpiScale;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    c.pthread_join(ui, null);
+    g.print("  the frame reads {} by {} pixels at scale {}\n", w, h, scale);
+    viewportTest.show(*g, "the next frame", plat.beginFrame());
+
+    try g.expect("expected/android_viewport.txt");
 }

@@ -103,21 +103,20 @@ fn collectDecls(
         if (c == '{' or c == '}') try split.append(alloc, ';');
     }
 
-    // The `@` struct whose body is open, if any: its bodyless members are
-    // intrinsic methods registered as `@Struct.member`.
-    var at_struct: ?[]const u8 = null;
-    var depth: usize = 0;
+    // The open brace groups, innermost last. A bodyless member of an `@`
+    // struct is an intrinsic method registered as `@Struct.member`, and one of
+    // an `@`-rooted scope (`@comptime :: scope { fs :: scope { … } }`) is
+    // registered by its dotted path, `@comptime.fs.open`.
+    const Frame = union(enum) { other, at_struct: []const u8, at_scope: []const u8 };
+    var frames: std.ArrayList(Frame) = .empty;
     var stmts = std.mem.splitScalar(u8, split.items, ';');
     while (stmts.next()) |raw| {
         const stmt = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.mem.endsWith(u8, stmt, "}")) {
-            depth -|= 1;
-            if (depth == 0) at_struct = null;
-        }
+        if (std.mem.endsWith(u8, stmt, "}")) _ = frames.pop();
         const opens = std.mem.endsWith(u8, stmt, "{");
-        defer if (opens) {
-            depth += 1;
-        };
+        const enclosing: Frame = if (frames.items.len > 0) frames.items[frames.items.len - 1] else .other;
+        var frame: Frame = .other;
+        defer if (opens) frames.append(alloc, frame) catch @panic("out of memory");
         // The LAST `::`: a chunk may still carry a preceding declaration that
         // ended in neither `;` nor a brace.
         const colons = std.mem.lastIndexOf(u8, stmt, "::") orelse continue;
@@ -130,8 +129,14 @@ fn collectDecls(
         const name = head[start..];
         if (name.len == 0) continue;
         const tail = std.mem.trimStart(u8, stmt[colons + 2 ..], " \t\r\n");
-        if (opens and depth == 0 and name[0] == '@' and std.mem.startsWith(u8, tail, "struct")) {
-            at_struct = name;
+        if (opens and std.mem.startsWith(u8, tail, "scope") and (tail.len == 5 or !isIdentChar(tail[5]))) {
+            if (enclosing == .at_scope) {
+                frame = .{ .at_scope = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ enclosing.at_scope, name }) };
+            } else if (name[0] == '@') frame = .{ .at_scope = name };
+            continue;
+        }
+        if (opens and frames.items.len == 0 and name[0] == '@' and std.mem.startsWith(u8, tail, "struct")) {
+            frame = .{ .at_struct = name };
             continue;
         }
         // A `(` past the `::` is what makes a declaration a FUNCTION, and a `{`
@@ -141,8 +146,10 @@ fn collectDecls(
         if (opens or !std.mem.startsWith(u8, tail, "(")) continue;
         if (name[0] == '@') {
             try out.append(alloc, try alloc.dupe(u8, name));
-        } else if (at_struct) |owner| {
-            if (depth == 1) try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}.{s}", .{ owner, name }));
+        } else switch (enclosing) {
+            .at_struct => |owner| try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}.{s}", .{ owner, name })),
+            .at_scope => |path| try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}.{s}", .{ path, name })),
+            .other => {},
         }
     }
 }
@@ -158,6 +165,39 @@ test "collectDecls keeps the `@` sigil, which is part of the registered name" {
     try std.testing.expectEqual(@as(usize, 2), out.items.len);
     try std.testing.expectEqualStrings("@buildOptions", out.items[0]);
     try std.testing.expectEqualStrings("@volatileLoad", out.items[1]);
+}
+
+test "collectDecls names a member of a nested `@`-rooted scope by its dotted path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = std.ArrayList([]const u8).empty;
+    try collectDecls(arena.allocator(),
+        \\@comptime :: scope {
+        \\    active :: () -> bool @get;
+        \\    malloc :: (size: i64, align: i64) -> *void;
+        \\    fs :: scope {
+        \\        open :: (path: string, mode: i32) -> (i64, !OpErr);
+        \\    }
+        \\    free :: (ptr: *void);
+        \\}
+        \\mem :: scope {
+        \\    alloc :: (size: i64);
+        \\    @volatileLoad :: ($T: Type, address: *T) -> T;
+        \\}
+    , &out);
+    const want = [_][]const u8{ "@comptime.active", "@comptime.malloc", "@comptime.fs.open", "@comptime.free", "@volatileLoad" };
+    try std.testing.expectEqual(want.len, out.items.len);
+    for (want, out.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "collectDecls takes no flat dotted `@comptime` declaration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = std.ArrayList([]const u8).empty;
+    try collectDecls(arena.allocator(),
+        \\@comptime.fs.open :: (path: string, mode: i32) -> (i64, !OpErr);
+    , &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
 test "collectDecls takes an `@` function by its signature and leaves `@` type contracts" {

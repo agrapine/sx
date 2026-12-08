@@ -679,6 +679,7 @@ test "emit: a payload enum's payload area is words of its header's alignment" {
 // which feed callconv(.c) / #extern signatures.
 
 const llvm = @import("../llvm_api.zig");
+const llvm_abi = @import("../backend/llvm/abi.zig");
 const cc = llvm.c;
 
 fn ownedFields(module: *Module, field_tys: []const TypeId) []const types.TypeInfo.StructInfo.Field {
@@ -781,6 +782,41 @@ test "emit: System V AMD64 classifies unions, mixed aggregates, and register exh
     }
     try std.testing.expect(x86.abiLowering().classifyParam(three_f, x86.toLLVMType(three_f), true, &budget) == .indirect);
     try std.testing.expect(x86.abiLowering().classifyParam(union_hu, x86.toLLVMType(union_hu), true, &budget) == .direct);
+}
+
+test "emit: the Microsoft x64 convention passes an aggregate of 1, 2, 4 or 8 bytes as an integer and any other by pointer" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    const one = internStruct(&module, "One", &.{.u8});
+    const two = internStruct(&module, "Two", &.{ .u8, .u8 });
+    const three = internStruct(&module, "Three", &.{ .u8, .u8, .u8 });
+    const four = internStruct(&module, "Four", &.{.f32});
+    const eight = internStruct(&module, "Eight", &.{ .f32, .f32 });
+    const guid = internStruct(&module, "Guid", &.{ .u32, .u16, .u16, module.types.arrayOf(.u8, 8) });
+
+    var windows = LLVMEmitter.init(alloc, &module, "test_win64_windows", .{ .triple = "x86_64-windows-msvc" });
+    defer windows.deinit();
+    var kernel = LLVMEmitter.init(alloc, &module, "test_win64_kernel", .{ .triple = "x86_64-unknown-none-elf" });
+    defer kernel.deinit();
+
+    const win64 = [_]llvm_abi.AbiLowering{ windows.abiLowering(), kernel.abiLoweringFor(.win64) };
+    for (win64) |abi| {
+        const e = abi.e;
+        try std.testing.expect(abi.abiCoerceParamType(one, e.toLLVMType(one)) == e.cached_i8);
+        try std.testing.expect(abi.abiCoerceParamType(two, e.toLLVMType(two)) == e.cached_i16);
+        try std.testing.expect(abi.needsByval(three, e.toLLVMType(three), true));
+        try std.testing.expect(abi.abiCoerceParamType(four, e.toLLVMType(four)) == e.cached_i32);
+        try std.testing.expect(abi.abiCoerceParamType(eight, e.toLLVMType(eight)) == e.cached_i64);
+        try std.testing.expect(abi.needsByval(guid, e.toLLVMType(guid), true));
+        try std.testing.expect(!abi.usesLlvmByvalAttr());
+    }
+
+    // The C convention of the kernel is System V.
+    var sysv_elems = [_]cc.LLVMTypeRef{ kernel.cached_i64, kernel.cached_i64 };
+    const sysv_guid = cc.LLVMStructTypeInContext(kernel.context, &sysv_elems, 2, 0);
+    try std.testing.expect(kernel.abiLoweringFor(.c).abiCoerceParamType(guid, kernel.toLLVMType(guid)) == sysv_guid);
 }
 
 // Default ABI must pack ≤8-byte non-HFA structs (Color-shaped
@@ -1703,14 +1739,14 @@ test "emit: reflectArgRepr surfaces .unresolved for an unresolvable reflection a
     try std.testing.expect(emitter.reflectArgRepr(bogus) != .bare);
 }
 
-test "emit: abi(.naked) function gets the naked attribute (no frame-pointer)" {
+test "emit: @abi(.naked) function gets the naked attribute (no frame-pointer)" {
     const alloc = std.testing.allocator;
     var module = Module.init(alloc);
     defer module.deinit();
 
     var b = Builder.init(&module);
 
-    // func answer() -> i64 abi(.naked) { asm volatile { "ret" }; unreachable }
+    // func answer() -> i64 @abi(.naked) { asm volatile { "ret" }; unreachable }
     // The naked attribute is keyed off Function.is_naked in the declaration pass,
     // independent of the body — a minimal asm + unreachable body suffices.
     _ = b.beginFunction(str(&module, "answer"), &.{}, .i64);
@@ -1963,4 +1999,104 @@ test "an intrinsic wrapper takes and gives a vector wider than the baseline's ve
         if (std.mem.indexOf(u8, text, case.wrapper) == null) std.debug.print("expected '{s}' in:\n{s}\n", .{ case.wrapper, text });
         try std.testing.expect(std.mem.indexOf(u8, text, case.wrapper) != null);
     }
+}
+
+/// `f(dst, src, n: i32, m: u16)` holding each byte-memory builtin and a trap,
+/// as LLVM text for `config`.
+fn byteMemoryIr(alloc: std.mem.Allocator, config: @import("../target.zig").TargetConfig) ![]const u8 {
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const ptr = module.types.ptrTo(.void);
+    var b = Builder.init(&module);
+    _ = b.beginFunction(str(&module, "f"), &.{
+        .{ .name = str(&module, "dst"), .ty = ptr },
+        .{ .name = str(&module, "src"), .ty = ptr },
+        .{ .name = str(&module, "n"), .ty = .i32 },
+        .{ .name = str(&module, "m"), .ty = .u16 },
+    }, .void);
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const dst = Ref.fromIndex(0);
+    const src = Ref.fromIndex(1);
+    const n = Ref.fromIndex(2);
+    const m = Ref.fromIndex(3);
+    _ = b.callBuiltin(.mem_copy, &.{ dst, src, b.constInt(8, .i64) }, .void);
+    _ = b.callBuiltin(.mem_move, &.{ dst, src, n }, .void);
+    _ = b.callBuiltin(.mem_set, &.{ dst, b.constInt(7, .u8), m }, .void);
+    _ = b.callBuiltin(.mem_cmp, &.{ dst, src, b.constInt(4, .i64) }, .i32);
+    _ = b.callBuiltin(.mem_cmp, &.{ dst, src, n }, .i32);
+    _ = b.callBuiltin(.trap, &.{}, .noreturn);
+    b.emitUnreachable();
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_byte_memory", config);
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    return alloc.dupe(u8, emitter.dumpToString());
+}
+
+test "the byte-memory builtins take the length at the target size type, and only a variable memcmp length tests for 0" {
+    const alloc = std.testing.allocator;
+    const text = try byteMemoryIr(alloc, .{});
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memcpy.p0.p0.i64(ptr align 1 %0, ptr align 1 %1, i64 8, i1 false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sext i32 %2 to i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memmove.p0.p0.i64(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zext i16 %3 to i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@llvm.memset.p0.i64(ptr align 1 %0, i8 7,") != null);
+    try std.testing.expectEqual(@as(usize, 2), countOccurrences(text, "call i32 @memcmp("));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(text, "icmp eq"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "call void @llvm.trap()\n  unreachable") != null);
+
+    const wasm = try byteMemoryIr(alloc, .{ .triple = "wasm32-unknown-emscripten" });
+    defer alloc.free(wasm);
+    try std.testing.expect(std.mem.indexOf(u8, wasm, "@llvm.memcpy.p0.p0.i32(ptr align 1 %0, ptr align 1 %1, i32 8, i1 false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wasm, "zext i16 %3 to i32") != null);
+}
+
+test "string equality gives true for two empty strings before it calls memcmp" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "same"), &.{
+        .{ .name = str(&module, "a"), .ty = .string },
+        .{ .name = str(&module, "b"), .ty = .string },
+    }, .bool);
+    module.getFunctionMut(fid).linkage = .external;
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const eq = b.emit(.{ .str_eq = .{ .lhs = Ref.fromIndex(0), .rhs = Ref.fromIndex(1), .elem_size = 1 } }, .bool);
+    b.ret(eq, .bool);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_empty_string_eq", .{});
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const text = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, text, "br i1 %str.len_eq, label %str.nonempty, label %str.merge") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "%str.empty = icmp eq i64 %str.ll, 0\n  br i1 %str.empty, label %str.merge, label %str.memcmp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[ true, %str.nonempty ]") != null);
+}
+
+test "a memcmp of 0 bytes is the constant 0 and declares no memcmp" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const ptr = module.types.ptrTo(.void);
+    var b = Builder.init(&module);
+    const fid = b.beginFunction(str(&module, "f"), &.{
+        .{ .name = str(&module, "a"), .ty = ptr },
+        .{ .name = str(&module, "b"), .ty = ptr },
+    }, .i32);
+    module.getFunctionMut(fid).linkage = .external;
+    b.switchToBlock(b.appendBlock(str(&module, "entry"), &.{}));
+    const order = b.callBuiltin(.mem_cmp, &.{ Ref.fromIndex(0), Ref.fromIndex(1), b.constInt(0, .i64) }, .i32);
+    b.ret(order, .i32);
+    b.finalize();
+    var emitter = LLVMEmitter.init(alloc, &module, "test_zero_length_compare", .{});
+    defer emitter.deinit();
+    emitter.emit();
+    try std.testing.expect(emitter.verify());
+    const text = emitter.dumpToString();
+    try std.testing.expect(std.mem.indexOf(u8, text, "ret i32 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "memcmp") == null);
 }

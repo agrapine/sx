@@ -1,0 +1,1273 @@
+// A PostgreSQL client over the v3 wire protocol, on the sockets of
+// `context.io`. Under `io.Evented` a wait for the server parks the fiber of
+// the caller, and under `io.Threaded` it blocks its thread.
+//
+//     db := try pg.Pool.connect(.{ url = "postgres://bench:bench@localhost/benchmark", maxConns = 64 });
+//     rows := try db.query("SELECT id, name FROM items WHERE price < $1", .[.integer(50)]);
+//     defer rows.close();
+//     while rows.next() {
+//         id := rows.get(i64, 0);
+//         name := rows.get(string, 1);    // a view, valid until the next `next`
+//         note := rows.get(?string, 2);   // null for a NULL
+//     }
+//     if e := rows.err { ... }
+//
+// A query is one write of `Parse` (the first time a connection sees its
+// SQL), `Bind`, `Describe`, `Execute` and `Sync`. Each connection keeps at
+// most `MAX_STMTS` prepared statements, by their SQL text, so a
+// statement's parameter types are those of its first call. A new statement
+// past that bound closes the one that the connection used least recently,
+// in the same write. Parameters go
+// in the binary format, and each result column comes in the binary format:
+// `rows.get` reads the integer, float, bool or text of a column in place in
+// the read buffer of the connection.
+//
+// The pool has one shard for each worker of the `.pinned` core of the
+// caller of `connect` (one where there is none). A shard holds at most its
+// part of `maxConns` connections, and a task takes a connection of the
+// shard of its own worker. On a `.pinned` core the pool is thus used only
+// from its workers, and each shard by one worker, with no lock. A task that
+// finds every connection of its shard in use waits for one. A connection
+// opens on its first use, with the `context.allocator` that was current at
+// `connect`.
+pg :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/map.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/posix.sx";
+    @import "modules/std/socket.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/strconv.sx";
+    @import "modules/std/hash.sx";
+    @import "modules/std/encoding.sx";
+    @import "modules/std/time.sx";
+    private evm :: @import "modules/std/evented.sx";
+
+    Error :: error {
+        // The URL does not parse.
+        Url;
+        // The host has no address, no address of it took the connection, or
+        // the connect timed out.
+        Connect;
+        // The server refused the user or the password, or asked for an
+        // authentication this client does not have.
+        Auth;
+        // The connection closed or failed.
+        Closed;
+        // The server sent a message this client does not expect.
+        Protocol;
+        // The server answered with an ErrorResponse: `Rows.message` holds
+        // its text.
+        Server;
+        Canceled;
+    }
+
+    Param :: enum {
+        none;
+        integer: i64;
+        boolean: bool;
+        real: f64;
+        text: string;
+    }
+
+    Config :: struct {
+        // postgres://user:password@host:port/database
+        url: string;
+        maxConns: i64 = 16;
+        connectTimeoutMs: i64 = 10000;
+    }
+
+    OID_BOOL    :: 16;
+    OID_INT8    :: 20;
+    OID_INT2    :: 21;
+    OID_INT4    :: 23;
+    OID_TEXT    :: 25;
+    OID_OID     :: 26;
+    OID_FLOAT4  :: 700;
+    OID_FLOAT8  :: 701;
+    OID_JSONB   :: 3802;
+
+    MAX_STMTS :: 256;
+
+    // A prepared statement of a connection, named "s" and its `id`.
+    private Stmt :: struct {
+        id: i64;
+        // The `clock` of the connection at the last query of the statement.
+        used: i64;
+    }
+
+    Conn :: struct {
+        fd: i32;
+        shard: *Shard;
+        alloc: Allocator;
+        rbuf: []u8;
+        rpos: i64 = 0;
+        rend: i64 = 0;
+        wbuf: List(u8) = .{};
+        // The prepared statements, by their SQL text, which the map owns.
+        stmts: HashMap(string, Stmt) = .{};
+        // The count of the statements that the connection named.
+        named: i64 = 0;
+        // The count of the queries that the connection put.
+        clock: i64 = 0;
+        // The id of each statement whose Parse the server did not confirm
+        // with a ParseComplete yet, in the order of the Parse messages.
+        parsing: List(i64) = .{};
+        // The id of each statement whose Close the server did not confirm
+        // with a CloseComplete yet, in the order of the Close messages.
+        closing: List(i64) = .{};
+        // The type OID of each column of the current result.
+        types: List(u32) = .{};
+        // The bytes of each column of the current row, in `rbuf`, or null
+        // for a NULL.
+        fields: List(?[]u8) = .{};
+        message: List(u8) = .{};
+
+        // Closes the socket, and frees the buffers and the statements of the
+        // connection.
+        deinit :: (self: *Conn) {
+            c.close(self.fd);
+            a := self.alloc;
+            mem.free(a, self.rbuf);
+            at := 0;
+            while i := self.stmts.nextUsed(at) {
+                mem.free(a, self.stmts.keys[i]);
+                at = i + 1;
+            }
+            self.stmts.deinit();
+            self.parsing.deinit();
+            self.closing.deinit();
+            self.wbuf.deinit();
+            self.types.deinit();
+            self.fields.deinit();
+            self.message.deinit();
+        }
+    }
+
+    // The connections of one worker. Where one worker has the shard, it
+    // takes no lock: its fibers switch only where one parks, and a waiter
+    // parks on `word`. Where several threads share it, `mu` guards it.
+    Shard :: struct {
+        locked: bool = true;
+        mu: io.Mutex = .{};
+        word: u32 = 0;
+        waiters: i64 = 0;
+        idle: List(*Conn) = .{};
+        open: i64 = 0;
+        cap: i64 = 1;
+
+        enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
+
+        leave :: (self: *Shard) { if self.locked { self.mu.unlock(); } }
+
+        // Waits in the shard for a `wake`. False where the task was canceled.
+        wait :: (self: *Shard) -> bool {
+            w := @atomicLoad(u32, *self.word, .acquire);
+            self.waiters += 1;
+            self.leave();
+            r := context.io.futexWait(*self.word, w, .none);
+            self.enter();
+            self.waiters -= 1;
+            r catch {
+                self.wake();
+                return false;
+            };
+            true
+        }
+
+        // Wakes a waiter: a connection came back or closed.
+        wake :: (self: *Shard) {
+            if self.waiters == 0 { return; }
+            _ = @atomicFetchAdd(u32, *self.word, 1, .release);
+            context.io.futexWake(*self.word, 1);
+        }
+    }
+
+    Pool :: struct {
+        host: string = "";
+        port: i64 = 5432;
+        user: string = "";
+        password: string = "";
+        database: string = "";
+        connectTimeoutMs: i64 = 10000;
+        // The addresses of `host`, which `connect` resolves.
+        addrs: []socket.Addr = .[];
+        alloc: Allocator;
+        shards: []Shard = .[];
+
+        // A pool of at most `cfg.maxConns` connections to the server of
+        // `cfg.url`. It resolves the host, and opens no connection.
+        connect :: (cfg: Config) -> (*Pool, !Error) {
+            a := context.allocator;
+            p := mem.create(a, Pool);
+            p.* = Pool{ alloc = a, connectTimeoutMs = cfg.connectTimeoutMs };
+            if !parseUrl(p, cfg.url) {
+                mem.free(a, p);
+                raise .Url;
+            }
+            found, re := socket.resolve(p.host, p.port);
+            if re {
+                for s in .[p.host, p.user, p.password, p.database] { mem.free(a, s); }
+                mem.free(a, p);
+                raise .Connect;
+            }
+            p.addrs = mem.clone(a, found);
+            mem.free(context.allocator, found);
+            n : i64 = 1;
+            locked := true;
+            if core := evm.evented.activeCore() {
+                n = core.workerCount;
+                locked = false;
+            }
+            total := if cfg.maxConns < 1 then 1 else cfg.maxConns;
+            if n > total {
+                n = total;
+                locked = true;
+            }
+            p.shards = mem.alloc(a, Shard, n);
+            for i in 0..n {
+                part := total / n;
+                if i < total % n { part += 1; }
+                p.shards[i] = Shard{ cap = part, locked = locked };
+                p.shards[i].idle = List(*Conn){ allocator = a };
+            }
+            p
+        }
+
+        // Closes the idle connections and frees the pool. No connection
+        // may be in use.
+        close :: (self: *Pool) {
+            for *sh in self.shards {
+                for cn in sh.idle.items { closeConn(cn); }
+                sh.idle.deinit();
+            }
+            a := self.alloc;
+            mem.free(a, self.shards);
+            mem.free(a, self.addrs);
+            for s in .[self.host, self.user, self.password, self.database] { mem.free(a, s); }
+            mem.free(a, self);
+        }
+
+        // Runs `sql` with `params` and gives its rows. `close` of the rows
+        // gives the connection back to the pool.
+        query :: (self: *Pool, sql: string, params: []Param) -> (Rows, !Error) {
+            cn := try acquire(self);
+            rows := Rows{ pool = self, conn = cn, last = true };
+            begin(cn);
+            putQuery(cn, sql, params);
+            putSync(cn);
+            if !writeAll(cn) {
+                release(self, cn, true);
+                raise .Closed;
+            }
+            rows
+        }
+
+        // Runs `sql` with `params`, drops its rows, and gives the count of
+        // rows of its command tag (the rows that an INSERT, UPDATE or DELETE
+        // changed, or that a SELECT gave).
+        exec :: (self: *Pool, sql: string, params: []Param) -> (i64, !Error) {
+            rows := try self.query(sql, params);
+            while rows.next() {}
+            if e := rows.err { raise e; }
+            rows.affected
+        }
+
+        // The rows of `sql` as values of the struct `T`: column `i` goes to
+        // field `i`. Text columns are copied to `context.allocator`, as is
+        // the slice.
+        queryAll :: (self: *Pool, $T: Type, sql: string, params: []Param) -> ([]T, !Error) {
+            rows := try self.query(sql, params);
+            out : List(T) = .{};
+            while rows.next() {
+                v : T = ---;
+                inline for f in @typeInfo(T).struct.fields {
+                    rows.readInto(f.index, *@field(v, f.index));
+                }
+                out.append(v);
+            }
+            if e := rows.err {
+                for i in 0..out.len {
+                    inline for f in @typeInfo(T).struct.fields { freeInto(*@field(out.items[i], f.index)); }
+                }
+                out.deinit();
+                raise e;
+            }
+            out.items
+        }
+
+        // A pipeline on one connection: its queries go out in one write
+        // with one Sync, and their results come back in order.
+        pipeline :: (self: *Pool) -> (Pipeline, !Error) {
+            cn := try acquire(self);
+            begin(cn);
+            Pipeline{ pool = self, rows = Rows{ pool = self, conn = cn } }
+        }
+    }
+
+    // The queries of `Pool.pipeline`. `add` each query, then take the rows
+    // of each with `next`, in the order of the `add` calls, and `close`.
+    Pipeline :: struct {
+        pool: *Pool;
+        rows: Rows;
+        queued: i64 = 0;
+        taken: i64 = 0;
+        sent: bool = false;
+
+        add :: (self: *Pipeline, sql: string, params: []Param) {
+            cn := self.rows.conn ?? { return; };
+            putQuery(cn, sql, params);
+            self.queued += 1;
+        }
+
+        // The rows of the next query, or null after the last one, after an
+        // error, or where the connection failed. It drops the rows of the
+        // query before that the caller did not read.
+        next :: (self: *Pipeline) -> ?*Rows {
+            cn := self.rows.conn ?? { return null; };
+            if !self.sent {
+                self.sent = true;
+                putSync(cn);
+                if !writeAll(cn) {
+                    release(self.pool, cn, true);
+                    self.rows.conn = null;
+                    self.rows.err = .Closed;
+                    return null;
+                }
+            }
+            if self.taken == self.queued { return null; }
+            if self.taken > 0 {
+                while self.rows.next() {}
+                if self.rows.conn == null { return null; }
+            }
+            self.taken += 1;
+            self.rows.done = false;
+            self.rows.last = self.taken == self.queued;
+            *self.rows
+        }
+
+        close :: (self: *Pipeline) {
+            if !self.sent {
+                if cn := self.rows.conn {
+                    release(self.pool, cn, true);
+                    self.rows.conn = null;
+                }
+                return;
+            }
+            self.rows.last = true;
+            self.rows.close();
+        }
+    }
+
+    // The rows of one query. `next` moves to the next row and gives false
+    // after the last one. A failure ends the rows: `err` tells it, and for
+    // `.Server`, `message` holds the text of the server.
+    Rows :: struct {
+        pool: *Pool;
+        conn: ?*Conn = null;
+        err: ?Error = null;
+        // The row count of the command tag of the query.
+        affected: i64 = 0;
+        // The rows end at the ReadyForQuery of the Sync.
+        last: bool = false;
+        done: bool = false;
+        message: string = "";
+
+        next :: (self: *Rows) -> bool {
+            if self.done { return false; }
+            cn := self.conn ?? {
+                self.done = true;
+                return false;
+            };
+            while true {
+                t, body, e := readMsg(cn);
+                if e {
+                    self.fail(.Closed);
+                    return false;
+                }
+                if t == 'D' {
+                    if !takeRow(cn, body) {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                    return true;
+                }
+                if t == '1' {
+                    if cn.parsing.len == 0 {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                    _ = cn.parsing.remove(0);
+                } else if t == '3' {
+                    if cn.closing.len == 0 {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                    _ = cn.closing.remove(0);
+                } else if t == 'T' {
+                    if !takeColumns(cn, body) {
+                        self.fail(.Protocol);
+                        return false;
+                    }
+                } else if t == 'n' {
+                    cn.types.clear();
+                } else if t == 'C' {
+                    self.affected = commandRows(body);
+                    if !self.last {
+                        self.done = true;
+                        return false;
+                    }
+                } else if t == 'E' {
+                    takeError(cn, body);
+                    self.message = cn.message.items;
+                    self.err = .Server;
+                    // The server skips each message up to the Sync, so it
+                    // has no statement whose Parse it did not confirm. The
+                    // next write of the connection closes each statement
+                    // whose Close it skipped.
+                    for id in cn.parsing.items { forget(cn, id); }
+                    cn.parsing.clear();
+                } else if t == 'Z' {
+                    self.done = true;
+                    release(self.pool, cn, false);
+                    self.conn = null;
+                    return false;
+                } else if t != '2' and t != 'I' and t != 'N' and t != 'S' and t != 'A' and t != 's' {
+                    self.fail(.Protocol);
+                    return false;
+                }
+            }
+            false
+        }
+
+        // Reads the rest of the rows, and gives the connection back.
+        close :: (self: *Rows) {
+            self.last = true;
+            self.done = false;
+            while self.next() {}
+        }
+
+        // The count of columns of the current row.
+        columns :: (self: *Rows) -> i64 {
+            cn := self.conn ?? { return 0; };
+            cn.fields.len
+        }
+
+        isNull :: (self: *Rows, col: i64) -> bool => columnOf(self, col) == null;
+
+        // The column `col` of the current row as a `T`: a signed or
+        // unsigned integer, a float, a bool or a string, or an optional of
+        // one, which is null for a NULL. A string is a view of the read
+        // buffer, valid until the next `next`; for a jsonb column it is the
+        // JSON text. A get panics for a NULL where `T` is not optional, for
+        // a column that the row does not have, for an integer, float or bool
+        // `T` where the size of the column is not one of that kind, and for
+        // an integer that `T` does not hold. The integer of an oid, xid, cid
+        // or xid8 column, or of a reg* column, is unsigned, and that of every
+        // other column is signed.
+        get :: (self: *Rows, $T: Type, col: i64) -> T {
+            inline match T {
+                case optional: {
+                    v : T = null;
+                    decodeOptional(self, col, *v);
+                    return v;
+                }
+                else: {
+                    b := columnOf(self, col) ?? { @panic("pg: Rows.get of a NULL column as a type that is not optional"); };
+                    return decode(self, T, col, b);
+                }
+            }
+        }
+
+        // `get` into `out`; a string is copied to `context.allocator`.
+        readInto :: (self: *Rows, col: i64, out: *$U) {
+            inline match U {
+                case string: out.* = mem.clone(context.allocator, self.get(string, col));
+                case ?string: {
+                    out.* = null;
+                    if s := self.get(?string, col) { out.* = mem.clone(context.allocator, s); }
+                }
+                else: out.* = self.get(U, col);
+            }
+        }
+
+        // The type OID of the column `col`, or null where the result has no
+        // such column.
+        typeOf :: (self: *Rows, col: i64) -> ?u32 {
+            cn := self.conn ?? { return null; };
+            if col < 0 or col >= cn.types.len { return null; }
+            cn.types.items[col]
+        }
+
+        fail :: (self: *Rows, e: Error) {
+            self.err = e;
+            self.done = true;
+            if cn := self.conn {
+                release(self.pool, cn, true);
+                self.conn = null;
+            }
+        }
+    }
+
+    // The bytes of the column `col` of the current row of `self`, or null
+    // for a NULL.
+    private columnOf :: (self: *Rows, col: i64) -> ?[]u8 {
+        cn := self.conn ?? { @panic("pg: Rows has no current row"); };
+        if col < 0 or col >= cn.fields.len { @panic("pg: the row has no such column"); }
+        cn.fields.items[col]
+    }
+
+    // The bytes `b` of the column `col` of `self` as a `T`.
+    private decode :: (self: *Rows, $T: Type, col: i64, b: []u8) -> T {
+        inline match T {
+            case bool: {
+                if b.len != 1 { @panic("pg: Rows.get of a column that is not a bool as a bool"); }
+                return b[0] != 0;
+            }
+            case signed: return decodeInt(self, T, col, b);
+            case unsigned: return decodeInt(self, T, col, b);
+            case float: {
+                if b.len == 8 { return @reinterpret(f64, readInt(b) as u64) as T; }
+                if b.len != 4 { @panic("pg: Rows.get of a column that is not a float as a float"); }
+                return @reinterpret(f32, readInt(b) as u32) as T;
+            }
+            case string: {
+                if b.len > 0 and self.typeOf(col) == OID_JSONB { return b[1 ..]; }
+                return b;
+            }
+            else: @error("pg: Rows.get reads integers, floats, bools and strings");
+        }
+    }
+
+    private decodeInt :: (self: *Rows, $T: Type, col: i64, b: []u8) -> T {
+        if !intSized(b) { @panic("pg: Rows.get of a column that is not an integer as an integer"); }
+        if unsignedColumn(self.typeOf(col)) {
+            u := readUint(b);
+            v := u as T;
+            if v < 0 or v as u64 != u { @panic("pg: Rows.get of an integer that the type does not hold"); }
+            return v;
+        }
+        s := readInt(b);
+        v := s as T;
+        if v as i64 != s or (v < 0) != (s < 0) { @panic("pg: Rows.get of an integer that the type does not hold"); }
+        v
+    }
+
+    // The OIDs of oid, of its reg* aliases, and of xid, cid and xid8.
+    private unsignedColumn :: (oid: ?u32) -> bool {
+        t := oid ?? { return false; };
+        t == OID_OID or t == 28 or t == 29 or t == 5069 or t == 24 or (t >= 2202 and t <= 2206) or t == 3734 or t == 3769 or t == 4089 or t == 4096 or t == 4191
+    }
+
+    // The column `col` of `self` into `out`, which a NULL leaves null.
+    private decodeOptional :: (self: *Rows, col: i64, out: *?$U) {
+        if b := columnOf(self, col) { out.* = decode(self, U, col, b); }
+    }
+
+    // The bytes `b` have the size of an integer that `readInt` reads.
+    private intSized :: (b: []u8) -> bool => b.len == 1 or b.len == 2 or b.len == 4 or b.len == 8;
+
+    // Frees what `Rows.readInto` copied to `out`.
+    private freeInto :: (out: *$U) {
+        inline match U {
+            case string: mem.free(context.allocator, out.*);
+            case ?string: { if s := out.* { mem.free(context.allocator, s); } }
+            else: {}
+        }
+    }
+
+    private shardOf :: (p: *Pool) -> *Shard {
+        i : i64 = 0;
+        if w := evm.evented.currentWorkerIndex() { i = w % p.shards.len; }
+        *p.shards[i]
+    }
+
+    private acquire :: (p: *Pool) -> (*Conn, !Error) {
+        sh := shardOf(p);
+        sh.enter();
+        while true {
+            if cn := sh.idle.pop() {
+                sh.leave();
+                return cn;
+            }
+            if sh.open < sh.cap {
+                sh.open += 1;
+                sh.leave();
+                cn, e := openConn(p, sh);
+                if e {
+                    sh.enter();
+                    sh.open -= 1;
+                    sh.wake();
+                    sh.leave();
+                    raise e;
+                }
+                return cn;
+            }
+            if !sh.wait() {
+                sh.leave();
+                raise .Canceled;
+            }
+        }
+        raise .Closed;
+    }
+
+    private release :: (p: *Pool, cn: *Conn, broken: bool) {
+        sh := cn.shard;
+        sh.enter();
+        if broken {
+            sh.open -= 1;
+        } else {
+            sh.idle.append(cn);
+        }
+        sh.wake();
+        sh.leave();
+        if broken { closeConn(cn); }
+    }
+
+    private closeConn :: (cn: *Conn) {
+        cn.deinit();
+        mem.free(cn.alloc, cn);
+    }
+
+    private openConn :: (p: *Pool, sh: *Shard) -> (*Conn, !Error) {
+        a := p.alloc;
+        end : ?i64 = null;
+        if p.connectTimeoutMs > 0 { end = time.monoNs() + p.connectTimeoutMs * 1000000; }
+        connected : ?i32 = null;
+        for *ad in p.addrs {
+            if connected == null {
+                s, e := context.io.netConnectIp(ad, .{ timeout = io.untilNs(end) });
+                if !e { connected = s.handle as i32; }
+            }
+        }
+        fd := connected ?? { raise .Connect; };
+        if !socket.setNoSigpipe(fd) or !socket.setNonblocking(fd) or !socket.setNoDelay(fd) {
+            c.close(fd);
+            raise .Connect;
+        }
+        cn := mem.create(a, Conn);
+        cn.* = Conn{ fd = fd, shard = sh, alloc = a, rbuf = mem.alloc(a, u8, 65536) };
+        cn.wbuf = List(u8){ allocator = a };
+        cn.stmts = HashMap(string, Stmt){ allocator = a };
+        cn.parsing = List(i64){ allocator = a };
+        cn.closing = List(i64){ allocator = a };
+        cn.types = List(u32){ allocator = a };
+        cn.fields = List(?[]u8){ allocator = a };
+        cn.message = List(u8){ allocator = a };
+        startup(p, cn) catch |e| {
+            closeConn(cn);
+            raise e;
+        };
+        cn
+    }
+
+    // The startup message, the authentication, and the messages up to the
+    // first ReadyForQuery.
+    private startup :: (p: *Pool, cn: *Conn) -> !Error {
+        b := *cn.wbuf;
+        b.clear();
+        putI32(b, 0);
+        putI32(b, 196608);
+        putStr(b, "user");
+        putStr(b, p.user);
+        putStr(b, "database");
+        putStr(b, p.database);
+        putStr(b, "client_encoding");
+        putStr(b, "UTF8");
+        b.append(0);
+        setI32(b, 0, b.len);
+        if !writeAll(cn) { raise .Closed; }
+        scram : ?Scram = null;
+        defer { if s := scram { mem.free(context.allocator, s.first); } }
+        while true {
+            t, body := try readMsg(cn);
+            if t == 'R' {
+                if body.len < 4 { raise .Protocol; }
+                code := readInt(body[0 .. 4]);
+                if code == 0 {
+                } else if code == 3 {
+                    b.clear();
+                    at := beginMsg(b, 'p');
+                    putStr(b, p.password);
+                    endMsg(b, at);
+                    if !writeAll(cn) { raise .Closed; }
+                } else if code == 10 {
+                    if scram != null { raise .Protocol; }
+                    if !hasMechanism(body[4 ..], "SCRAM-SHA-256") { raise .Auth; }
+                    s := Scram{};
+                    io.randomSecure(s.raw[..]);
+                    nonce := encoding.encodeBase64(s.raw[..]);
+                    s.first = concat3("n=,r=", nonce, "");
+                    mem.free(context.allocator, nonce);
+                    msg := concat3("n,,", s.first, "");
+                    b.clear();
+                    at := beginMsg(b, 'p');
+                    putStr(b, "SCRAM-SHA-256");
+                    putI32(b, msg.len);
+                    putBytes(b, msg);
+                    endMsg(b, at);
+                    mem.free(context.allocator, msg);
+                    scram = s;
+                    if !writeAll(cn) { raise .Closed; }
+                } else if code == 11 {
+                    s := scram ?? { raise .Protocol; };
+                    final := scramFinal(*s, p.password, body[4 ..]) ?? { raise .Auth; };
+                    scram = s;
+                    b.clear();
+                    at := beginMsg(b, 'p');
+                    putBytes(b, final);
+                    endMsg(b, at);
+                    mem.free(context.allocator, final);
+                    if !writeAll(cn) { raise .Closed; }
+                } else if code == 12 {
+                    s := scram ?? { raise .Protocol; };
+                    if !scramVerify(*s, body[4 ..]) { raise .Auth; }
+                } else {
+                    raise .Auth;
+                }
+            } else if t == 'E' {
+                takeError(cn, body);
+                raise .Auth;
+            } else if t == 'Z' {
+                return;
+            } else if t != 'S' and t != 'K' and t != 'N' {
+                raise .Protocol;
+            }
+        }
+    }
+
+    // The state of a SCRAM-SHA-256 exchange (RFC 5802, RFC 7677).
+    private Scram :: struct {
+        raw: [18]u8 = ---;
+        // client-first-message-bare, of `context.allocator`
+        first: string = "";
+        // The ServerSignature that the server-final-message must give.
+        serverSig: [32]u8 = ---;
+    }
+
+    private hasMechanism :: (list: []u8, name: string) -> bool {
+        i := 0;
+        while i < list.len {
+            j := i;
+            while j < list.len and list[j] != 0 { j += 1; }
+            if j > i and list[i .. j] == name { return true; }
+            i = j + 1;
+        }
+        false
+    }
+
+    private attr :: (msg: []u8, key: u8) -> ?[]u8 {
+        i := 0;
+        while i + 1 < msg.len {
+            j := i;
+            while j < msg.len and msg[j] != ',' { j += 1; }
+            if j - i >= 2 and msg[i] == key and msg[i + 1] == '=' { return msg[i + 2 .. j]; }
+            i = j + 1;
+        }
+        null
+    }
+
+    hmacSha256 :: (key: []u8, msg: []u8) -> [32]u8 {
+        k : [64]u8 = ---;
+        for i in 0..64 { k[i] = 0; }
+        if key.len > 64 {
+            h := hash.init();
+            h.update(key);
+            d := h.finalBytes();
+            for i in 0..32 { k[i] = d[i]; }
+        } else {
+            for i in 0..key.len { k[i] = key[i]; }
+        }
+        pad : [64]u8 = ---;
+        for i in 0..64 { pad[i] = k[i] ^ 0x36; }
+        inner := hash.init();
+        inner.update(pad[..]);
+        inner.update(msg);
+        id := inner.finalBytes();
+        for i in 0..64 { pad[i] = k[i] ^ 0x5c; }
+        outer := hash.init();
+        outer.update(pad[..]);
+        outer.update(id[..]);
+        outer.finalBytes()
+    }
+
+    // PBKDF2-HMAC-SHA-256 of one block: SCRAM's Hi(password, salt, n).
+    pbkdf2Sha256 :: (password: []u8, salt: []u8, n: i64) -> [32]u8 {
+        first := List(u8){};
+        defer first.deinit();
+        putBytes(*first, salt);
+        putI32(*first, 1);
+        u := hmacSha256(password, first.items);
+        out := u;
+        for k in 1..n {
+            u = hmacSha256(password, u[..]);
+            for i in 0..32 { out[i] = out[i] ^ u[i]; }
+        }
+        out
+    }
+
+    private scramFinal :: (s: *Scram, password: string, serverFirst: []u8) -> ?string {
+        nonce := attr(serverFirst, 'r') ?? { return null; };
+        salt64 := attr(serverFirst, 's') ?? { return null; };
+        iters := strconv.parseInt(i64, attr(serverFirst, 'i') ?? "") catch { return null; };
+        clientNonce := s.first[5 ..];
+        if nonce.len < clientNonce.len or nonce[0 .. clientNonce.len] != clientNonce or iters < 1 { return null; }
+        salt := encoding.decodeBase64(salt64) ?? { return null; };
+        defer mem.free(context.allocator, salt);
+        salted := pbkdf2Sha256(password, salt, iters);
+        clientKey := hmacSha256(salted[..], "Client Key");
+        h := hash.init();
+        h.update(clientKey[..]);
+        stored := h.finalBytes();
+        withoutProof := concat3("c=biws,r=", nonce, "");
+        defer mem.free(context.allocator, withoutProof);
+        auth := List(u8){};
+        defer auth.deinit();
+        putBytes(*auth, s.first);
+        auth.append(',');
+        putBytes(*auth, serverFirst);
+        auth.append(',');
+        putBytes(*auth, withoutProof);
+        serverKey := hmacSha256(salted[..], "Server Key");
+        s.serverSig = hmacSha256(serverKey[..], auth.items);
+        sig := hmacSha256(stored[..], auth.items);
+        proof : [32]u8 = ---;
+        for i in 0..32 { proof[i] = clientKey[i] ^ sig[i]; }
+        p64 := encoding.encodeBase64(proof[..]);
+        defer mem.free(context.allocator, p64);
+        concat3(withoutProof, ",p=", p64)
+    }
+
+    private scramVerify :: (s: *Scram, serverFinal: []u8) -> bool {
+        v64 := attr(serverFinal, 'v') ?? { return false; };
+        v := encoding.decodeBase64(v64) ?? { return false; };
+        defer mem.free(context.allocator, v);
+        v.len == 32 and v == s.serverSig[..]
+    }
+
+    private concat3 :: (a: []u8, b: []u8, d: []u8) -> string {
+        out := mem.alloc(context.allocator, u8, a.len + b.len + d.len);
+        if a.len > 0 { @memcpy(*out[0], a.ptr, a.len); }
+        if b.len > 0 { @memcpy(*out[a.len], b.ptr, b.len); }
+        if d.len > 0 { @memcpy(*out[a.len + b.len], d.ptr, d.len); }
+        out
+    }
+
+    // Clears the write buffer of `cn`, and puts in it a Close of each
+    // statement whose Close the server skipped after an error.
+    begin :: (cn: *Conn) {
+        cn.wbuf.clear();
+        for id in cn.closing.items { putClose(*cn.wbuf, id); }
+    }
+
+    // Puts Parse (where the connection has no statement of `sql`), Bind,
+    // Describe and Execute in the write buffer.
+    putQuery :: (cn: *Conn, sql: string, params: []Param) {
+        b := *cn.wbuf;
+        cn.clock += 1;
+        id : i64 = 0;
+        if st := cn.stmts.getPtr(sql) {
+            st.used = cn.clock;
+            id = st.id;
+        } else {
+            if cn.stmts.len >= MAX_STMTS { closeOldest(cn); }
+            id = cn.named;
+            cn.named += 1;
+            cn.stmts.put(mem.clone(cn.alloc, sql), Stmt{ id = id, used = cn.clock });
+            cn.parsing.append(id);
+            at := beginMsg(b, 'P');
+            putName(b, id);
+            putStr(b, sql);
+            putI16(b, params.len);
+            for p in params { putI32(b, oidOf(p)); }
+            endMsg(b, at);
+        }
+        at := beginMsg(b, 'B');
+        b.append(0);
+        putName(b, id);
+        putI16(b, 1);
+        putI16(b, 1);
+        putI16(b, params.len);
+        for p in params { putParam(b, p); }
+        putI16(b, 1);
+        putI16(b, 1);
+        endMsg(b, at);
+        at = beginMsg(b, 'D');
+        b.append('P');
+        b.append(0);
+        endMsg(b, at);
+        at = beginMsg(b, 'E');
+        b.append(0);
+        putI32(b, 0);
+        endMsg(b, at);
+    }
+
+    // Forgets the statement that `cn` used least recently, and puts a Close
+    // of it in the write buffer.
+    private closeOldest :: (cn: *Conn) {
+        oldest : ?i64 = null;
+        at := 0;
+        while i := cn.stmts.nextUsed(at) {
+            if o := oldest {
+                if cn.stmts.values[i].used < cn.stmts.values[o].used { oldest = i; }
+            } else {
+                oldest = i;
+            }
+            at = i + 1;
+        }
+        i := oldest?!;
+        id := cn.stmts.values[i].id;
+        drop(cn, i);
+        cn.closing.append(id);
+        putClose(*cn.wbuf, id);
+    }
+
+    // Forgets the statement `id` of `cn`, where `cn` has it.
+    private forget :: (cn: *Conn, id: i64) {
+        at := 0;
+        while i := cn.stmts.nextUsed(at) {
+            if cn.stmts.values[i].id == id {
+                drop(cn, i);
+                return;
+            }
+            at = i + 1;
+        }
+    }
+
+    // Removes the statement of the bucket `i` of `cn.stmts`.
+    private drop :: (cn: *Conn, i: i64) {
+        sql := cn.stmts.keys[i];
+        _ = cn.stmts.remove(sql);
+        mem.free(cn.alloc, sql);
+    }
+
+    // The name of the statement `id`.
+    private putName :: (b: *List(u8), id: i64) {
+        digits : [24]u8 = ---;
+        b.append('s');
+        putStr(b, strconv.formatInt(digits[..], id)?!);
+    }
+
+    private putClose :: (b: *List(u8), id: i64) {
+        at := beginMsg(b, 'C');
+        b.append('S');
+        putName(b, id);
+        endMsg(b, at);
+    }
+
+    putSync :: (cn: *Conn) {
+        at := beginMsg(*cn.wbuf, 'S');
+        endMsg(*cn.wbuf, at);
+    }
+
+    private oidOf :: (p: Param) -> i64 {
+        match p {
+            case .none: return 0;
+            case .integer: return OID_INT8;
+            case .boolean: return OID_BOOL;
+            case .real: return OID_FLOAT8;
+            case .text: return OID_TEXT;
+        }
+        0
+    }
+
+    private putParam :: (b: *List(u8), p: Param) {
+        match p {
+            case .none: putI32(b, -1);
+            case .integer: |v| {
+                putI32(b, 8);
+                putI64(b, v);
+            }
+            case .boolean: |v| {
+                putI32(b, 1);
+                b.append(if v then 1 else 0);
+            }
+            case .real: |v| {
+                putI32(b, 8);
+                putI64(b, @reinterpret(i64, v));
+            }
+            case .text: |v| {
+                putI32(b, v.len);
+                putBytes(b, v);
+            }
+        }
+    }
+
+    // The type and the body of the next message of the server. The body is
+    // a view of the read buffer, valid until the next call.
+    readMsg :: (cn: *Conn) -> (u8, []u8, !Error) {
+        while true {
+            avail := cn.rend - cn.rpos;
+            need : i64 = 5;
+            if avail >= 5 {
+                n := readInt(cn.rbuf[cn.rpos + 1 .. cn.rpos + 5]);
+                if n < 4 { raise .Protocol; }
+                need = 1 + n;
+                if avail >= need {
+                    t := cn.rbuf[cn.rpos];
+                    body := cn.rbuf[cn.rpos + 5 .. cn.rpos + need];
+                    cn.rpos += need;
+                    return t, body;
+                }
+            }
+            if cn.rpos == cn.rend {
+                cn.rpos = 0;
+                cn.rend = 0;
+            } else if cn.rpos + need > cn.rbuf.len or cn.rbuf.len - cn.rend < 4096 {
+                @memmove(*cn.rbuf[0], *cn.rbuf[cn.rpos], avail);
+                cn.rpos = 0;
+                cn.rend = avail;
+            }
+            if need > cn.rbuf.len {
+                grown := mem.alloc(cn.alloc, u8, need + 65536);
+                @memcpy(*grown[0], *cn.rbuf[0], cn.rend);
+                mem.free(cn.alloc, cn.rbuf);
+                cn.rbuf = grown;
+            }
+            try fill(cn);
+        }
+        raise .Closed;
+    }
+
+    private fill :: (cn: *Conn) -> !Error {
+        while true {
+            n := c.read(cn.fd, *cn.rbuf[cn.rend], cn.rbuf.len - cn.rend);
+            if n > 0 {
+                cn.rend += n;
+                return;
+            }
+            if n == 0 { raise .Closed; }
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                _ = socket.awaitReady(cn.fd, .read, null) catch { raise .Canceled; };
+            } else if e != posix.EINTR {
+                raise .Closed;
+            }
+        }
+    }
+
+    // Writes the write buffer, and gives false where the connection failed.
+    private writeAll :: (cn: *Conn) -> bool {
+        off : i64 = 0;
+        len := cn.wbuf.len;
+        while off < len {
+            n := socket.sendNoSigpipe(cn.fd, *cn.wbuf.items[off], len - off) as i64;
+            if n > 0 {
+                off += n;
+            } else {
+                e := socket.errno();
+                if socket.isWouldblock(e) {
+                    _ = socket.awaitReady(cn.fd, .write, null) catch { return false; };
+                } else if e != posix.EINTR {
+                    return false;
+                }
+            }
+        }
+        cn.wbuf.clear();
+        true
+    }
+
+    // The columns of a DataRow, into `cn.fields`: a view of `body` for each,
+    // or null for a NULL.
+    takeRow :: (cn: *Conn, body: []u8) -> bool {
+        if body.len < 2 { return false; }
+        n := readInt(body[0 .. 2]);
+        cn.fields.clear();
+        at : i64 = 2;
+        for i in 0..n {
+            if at + 4 > body.len { return false; }
+            len := readInt(body[at .. at + 4]);
+            at += 4;
+            if len < 0 {
+                cn.fields.append(null);
+            } else {
+                if at + len > body.len { return false; }
+                cn.fields.append(body[at .. at + len]);
+                at += len;
+            }
+        }
+        true
+    }
+
+    // The type OIDs of a RowDescription, into `cn.types`.
+    private takeColumns :: (cn: *Conn, body: []u8) -> bool {
+        if body.len < 2 { return false; }
+        n := readInt(body[0 .. 2]);
+        cn.types.clear();
+        at : i64 = 2;
+        for i in 0..n {
+            while at < body.len and body[at] != 0 { at += 1; }
+            at += 1;
+            if at + 18 > body.len { return false; }
+            cn.types.append(readInt(body[at + 6 .. at + 10]) as u32);
+            at += 18;
+        }
+        true
+    }
+
+    // The message field 'M' of an ErrorResponse, into `cn.message`.
+    private takeError :: (cn: *Conn, body: []u8) {
+        cn.message.clear();
+        at : i64 = 0;
+        while at < body.len and body[at] != 0 {
+            kind := body[at];
+            at += 1;
+            s := at;
+            while at < body.len and body[at] != 0 { at += 1; }
+            if kind == 'M' { putBytes(*cn.message, body[s .. at]); }
+            at += 1;
+        }
+    }
+
+    // The row count at the end of a command tag: "SELECT 5", "INSERT 0 1".
+    private commandRows :: (body: []u8) -> i64 {
+        e := body.len;
+        if e > 0 and body[e - 1] == 0 { e -= 1; }
+        s := e;
+        while s > 0 and body[s - 1] >= '0' and body[s - 1] <= '9' { s -= 1; }
+        strconv.parseInt(i64, body[s .. e]) catch 0
+    }
+
+    // The signed big-endian integer of 1, 2, 4 or 8 bytes.
+    readInt :: (b: []u8) -> i64 {
+        if b.len == 8 {
+            v : u64 = 0;
+            for i in 0..8 { v = (v << 8) | b[i] as u64; }
+            return v as i64;
+        }
+        if b.len == 4 {
+            v : u32 = 0;
+            for i in 0..4 { v = (v << 8) | b[i] as u32; }
+            return v as i32 as i64;
+        }
+        if b.len == 2 { return ((b[0] as u16 << 8) | b[1] as u16) as i16 as i64; }
+        if b.len == 1 { return b[0] as i8 as i64; }
+        0
+    }
+
+    private readUint :: (b: []u8) -> u64 {
+        v : u64 = 0;
+        for i in 0..b.len { v = (v << 8) | b[i] as u64; }
+        v
+    }
+
+    beginMsg :: (b: *List(u8), t: u8) -> i64 {
+        b.append(t);
+        at := b.len;
+        putI32(b, 0);
+        at
+    }
+
+    endMsg :: (b: *List(u8), at: i64) { setI32(b, at, b.len - at); }
+
+    private setI32 :: (b: *List(u8), at: i64, v: i64) {
+        b.items[at] = ((v >> 24) & 0xFF) as u8;
+        b.items[at + 1] = ((v >> 16) & 0xFF) as u8;
+        b.items[at + 2] = ((v >> 8) & 0xFF) as u8;
+        b.items[at + 3] = (v & 0xFF) as u8;
+    }
+
+    putI16 :: (b: *List(u8), v: i64) {
+        b.append(((v >> 8) & 0xFF) as u8);
+        b.append((v & 0xFF) as u8);
+    }
+
+    putI32 :: (b: *List(u8), v: i64) {
+        at := b.len;
+        b.ensureCapacity(at + 4);
+        b.len = at + 4;
+        setI32(b, at, v);
+    }
+
+    putI64 :: (b: *List(u8), v: i64) {
+        putI32(b, (v >> 32) & 0xFFFFFFFF);
+        putI32(b, v & 0xFFFFFFFF);
+    }
+
+    putBytes :: (b: *List(u8), s: []u8) {
+        if s.len == 0 { return; }
+        at := b.len;
+        b.ensureCapacity(at + s.len);
+        b.len = at + s.len;
+        @memcpy(*b.items[at], s.ptr, s.len);
+    }
+
+    putStr :: (b: *List(u8), s: string) {
+        putBytes(b, s);
+        b.append(0);
+    }
+
+    // postgres://user:password@host:port/database?options, or postgresql://.
+    private parseUrl :: (p: *Pool, url: string) -> bool {
+        rest := url;
+        if rest.len >= 11 and rest[0 .. 11] == "postgres://" {
+            rest = rest[11 ..];
+        } else if rest.len >= 13 and rest[0 .. 13] == "postgresql://" {
+            rest = rest[13 ..];
+        } else {
+            return false;
+        }
+        q := 0;
+        while q < rest.len and rest[q] != '?' { q += 1; }
+        rest = rest[0 .. q];
+        slash := 0;
+        while slash < rest.len and rest[slash] != '/' { slash += 1; }
+        authority := rest[0 .. slash];
+        db := if slash < rest.len then rest[slash + 1 ..] else "";
+        lastAt : ?i64 = null;
+        for i in 0..authority.len { if authority[i] == '@' { lastAt = i; } }
+        user := "";
+        password := "";
+        hostport := authority;
+        if at := lastAt {
+            info := authority[0 .. at];
+            hostport = authority[at + 1 ..];
+            colon := 0;
+            while colon < info.len and info[colon] != ':' { colon += 1; }
+            user = info[0 .. colon];
+            if colon < info.len { password = info[colon + 1 ..]; }
+        }
+        host := hostport;
+        lastColon : ?i64 = null;
+        for i in 0..hostport.len { if hostport[i] == ':' { lastColon = i; } }
+        if colon := lastColon {
+            if hostport[hostport.len - 1] != ']' {
+                host = hostport[0 .. colon];
+                p.port = strconv.parseInt(i64, hostport[colon + 1 ..]) catch { return false; };
+            }
+        }
+        if host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']' { host = host[1 .. host.len - 1]; }
+        if host.len == 0 { host = "localhost"; }
+        if user.len == 0 { return false; }
+        if db.len == 0 { db = user; }
+        p.host = percentDecode(p.alloc, host);
+        p.user = percentDecode(p.alloc, user);
+        p.password = percentDecode(p.alloc, password);
+        p.database = percentDecode(p.alloc, db);
+        true
+    }
+
+    private percentDecode :: (a: Allocator, s: string) -> string {
+        out := List(u8){ allocator = a };
+        i := 0;
+        while i < s.len {
+            if s[i] == '%' and i + 2 < s.len {
+                hi := encoding.hexValue(s[i + 1]);
+                lo := encoding.hexValue(s[i + 2]);
+                if h := hi {
+                    if l := lo {
+                        out.append((h * 16 + l) as u8);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.append(s[i]);
+            i += 1;
+        }
+        out.append(0);
+        out.items[0 .. out.len - 1]
+    }
+}

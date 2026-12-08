@@ -1,0 +1,66 @@
+// A streamed upload pipelined behind a handler that parked on a worker loop
+// runs off the reactor fiber. Where its body stalls past `timeoutRequestMs`
+// while its handler parks, the connection closes and the parked call of the
+// handler gets a cancel.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+canceled := false;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/first" {
+        io.sleep(io.ms(20)) catch {};
+        resp.body = "first";
+        return;
+    }
+    io.sleep(io.ms(2000)) catch { canceled = true; };
+    resp.body = "late";
+}
+
+send :: (fd: i64, text: string) -> ! {
+    _ = try context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] }));
+}
+
+// Reads from `fd` until the end of the stream, for at most 3 seconds.
+readAll :: (fd: i64, buf: []u8) -> i64 {
+    got : i64 = 0;
+    while got < buf.len {
+        parts : [1][]u8 = .[buf[got .. buf.len]];
+        n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { break; };
+        if n <= 0 { break; }
+        got += n;
+    }
+    return got;
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true, timeoutRequestMs = 300, handlerTimeoutMs = 5000 };
+        srv, e := http.Server.init(cfg, route);
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        conn := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        start := time.monoNs();
+        send(conn.handle, "GET /first HTTP/1.1\r\nHost: t\r\n\r\nPOST /slow HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n0123456789") catch { return 1; };
+        buf : [2048]u8 = ---;
+        n := readAll(conn.handle, buf[0 .. 2048]);
+        took := (time.monoNs() - start) / 1000000;
+        text := string{ ptr = *buf[0], len = n };
+        print("the first request gets 200: {}\n", n >= 12 and text[0 .. 12] == "HTTP/1.1 200");
+        print("the connection closes before the handler wakes: {}\n", took < 1500);
+        io.sleep(io.ms(50)) catch {};
+        print("the parked call returns Canceled: {}\n", canceled);
+        socks : [1]i64 = .[conn.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

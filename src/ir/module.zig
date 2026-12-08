@@ -55,7 +55,7 @@ pub const Module = struct {
     /// the class object through this cache once per module.
     objc_class_cache: std.ArrayList(ObjcClassEntry),
     /// sx-defined Obj-C classes — every `Cls :: @ObjcClass("Cls") { ... }`
-    /// declaration WITHOUT `extern`. Insertion-ordered so the
+    /// declaration WITHOUT `@extern`. Insertion-ordered so the
     /// class-registration constructors emit in source order
     /// — parent classes register before children, which matters because
     /// `objc_allocateClassPair(super, ...)` resolves `super` by lookup.
@@ -64,7 +64,7 @@ pub const Module = struct {
     /// `members` for fields / methods / `extends =` / `implements =`.
     objc_defined_class_cache: std.ArrayList(ObjcDefinedClassEntry),
     /// Runtime paths of the Java classes the program defines: every
-    /// `@JniClass("...") { ... }` without `extern`. They live in the app's
+    /// `@JniClass("...") { ... }` without `@extern`. They live in the app's
     /// dex, where only the app's class loader finds them.
     jni_defined_classes: std.StringHashMap(void),
     /// The dense member tags of every declared open set, assigned when the
@@ -75,6 +75,9 @@ pub const Module = struct {
     /// From there the type table holds every set's final layout, so a size is
     /// measured straight off it.
     open_sets_final: bool = false,
+    /// True once every conformance table holds its rows. The rows cover the
+    /// impls of the whole program, so none exists before that.
+    conformance_rows_written: bool = false,
     /// The CPU features that the target enables in every function.
     cpu_baseline: CpuSet = CpuSet.initEmpty(),
     /// Measurements published BEFORE the freeze, for types whose sets nothing can

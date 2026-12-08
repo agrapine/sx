@@ -700,7 +700,7 @@ pub const Server = struct {
             "match",      "case",      "break", "enum",   "struct",
             "true",       "false",     "xx",    "while",  "continue",
             "and",        "or",        "union", "is",     "impl",
-            "constraint", "interface",
+            "constraint", "interface", "as",
         };
 
         const builtins = [_]struct { label: []const u8, detail: []const u8 }{
@@ -720,11 +720,21 @@ pub const Server = struct {
             .{ .label = "@inner", .detail = "(v: any) -> ?any — the optional's payload view" },
             .{ .label = "@unbox", .detail = "($T: Type, v: any) -> T — unchecked typed read" },
             .{ .label = "@tag", .detail = "(v: $T) -> $R — an enum value's tag" },
-            .{ .label = "@as", .detail = "($T: Type, v: $S) -> T — the compiler's conversions" },
+            .{ .label = "@convert", .detail = "($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T — the impl Into(T) for S conversion" },
             .{ .label = "@reinterpret", .detail = "($T: Type, v: $S) -> T — v's bytes read as a T of the same size" },
             .{ .label = "@This", .detail = "() -> Type — the enclosing struct, union, enum or member" },
             .{ .label = "@sizeOf", .detail = "(T | tp: Type) -> i64" },
             .{ .label = "@alignOf", .detail = "(T | tp: Type) -> i64" },
+            .{ .label = "@trap", .detail = "() -> noreturn — stop the program with a trap instruction" },
+            .{ .label = "@memcpy", .detail = "(dst: *void, src: *void, len: $T) -> void — copy len bytes, the ranges do not overlap" },
+            .{ .label = "@memmove", .detail = "(dst: *void, src: *void, len: $T) -> void — copy len bytes, the ranges may overlap" },
+            .{ .label = "@memset", .detail = "(dst: *void, val: u8, len: $T) -> void — write val to len bytes" },
+            .{ .label = "@memcmp", .detail = "(a: *void, b: *void, len: $T) -> i32 — compare len bytes" },
+            .{ .label = "@abi", .detail = "(.c | .win64 | .naked) — the calling convention of a function or a function type" },
+            .{ .label = "@extern", .detail = "(LIB, \"sym\") — import a symbol; each argument is optional" },
+            .{ .label = "@export", .detail = "(\"sym\") — define and expose a symbol; the argument is optional" },
+            .{ .label = "@align", .detail = "(N) — align a typed binding or a function to N bytes, a power of two" },
+            .{ .label = "@section", .detail = "(\".name\") — place a module-scope binding or a function in a section" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
@@ -1271,11 +1281,16 @@ pub const Server = struct {
             .{ .name = "@typeEq", .label = "@typeEq($A: Type, $B: Type) -> bool", .params = &.{ "$A: Type", "$B: Type" } },
             .{ .name = "@unbox", .label = "@unbox($T: Type, v: any) -> T", .params = &.{ "$T: Type", "v: any" } },
             .{ .name = "@tag", .label = "@tag(v: $T) -> $R", .params = &.{"v: $T"} },
-            .{ .name = "@as", .label = "@as($T: Type, v: $S) -> T", .params = &.{ "$T: Type", "v: $S" } },
+            .{ .name = "@convert", .label = "@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T", .params = &.{ "$T: Type", "v: $S/Into(T)", "alloc: Allocator = context.allocator" } },
             .{ .name = "@reinterpret", .label = "@reinterpret($T: Type, v: $S) -> T", .params = &.{ "$T: Type", "v: $S" } },
             .{ .name = "@This", .label = "@This() -> Type", .params = &.{} },
             .{ .name = "@sizeOf", .label = "@sizeOf($T: Type) -> i64", .params = &.{"$T: Type"} },
             .{ .name = "@alignOf", .label = "@alignOf($T: Type) -> i64", .params = &.{"$T: Type"} },
+            .{ .name = "@trap", .label = "@trap() -> noreturn", .params = &.{} },
+            .{ .name = "@memcpy", .label = "@memcpy(dst: *void, src: *void, len: $T) -> void", .params = &.{ "dst: *void", "src: *void", "len: $T" } },
+            .{ .name = "@memmove", .label = "@memmove(dst: *void, src: *void, len: $T) -> void", .params = &.{ "dst: *void", "src: *void", "len: $T" } },
+            .{ .name = "@memset", .label = "@memset(dst: *void, val: u8, len: $T) -> void", .params = &.{ "dst: *void", "val: u8", "len: $T" } },
+            .{ .name = "@memcmp", .label = "@memcmp(a: *void, b: *void, len: $T) -> i32", .params = &.{ "a: *void", "b: *void", "len: $T" } },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {
@@ -1721,6 +1736,9 @@ pub const Server = struct {
             .binary_op => |bop| {
                 self.collectCallHints(doc, bop.lhs, hints);
                 self.collectCallHints(doc, bop.rhs, hints);
+            },
+            .cast_expr => |c| {
+                self.collectCallHints(doc, c.operand, hints);
             },
             .unary_op => |uop| {
                 self.collectCallHints(doc, uop.operand, hints);
@@ -3791,15 +3809,11 @@ test "lsp/workspace: loadWorkspaceFiles analyses .sx files that were never opene
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-ws-test";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-ws-test-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/a.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/b.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/a.sx", .data = "Foo :: struct { x: i64; }" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/b.sx", .data = "Bar :: struct { y: i64; }" });
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/a.sx", .{dir}), .data = "Foo :: struct { x: i64; }" });
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/b.sx", .{dir}), .data = "Bar :: struct { y: i64; }" });
 
     var store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
     store.root_path = dir;
@@ -3807,8 +3821,8 @@ test "lsp/workspace: loadWorkspaceFiles analyses .sx files that were never opene
 
     // Both files are loaded and analysed without any didOpen — this is what
     // makes find-references work when the using files aren't open in the editor.
-    const a = store.get(dir ++ "/a.sx") orelse return error.TestUnexpectedResult;
-    const b = store.get(dir ++ "/b.sx") orelse return error.TestUnexpectedResult;
+    const a = store.get(try std.fmt.allocPrint(alloc, "{s}/a.sx", .{dir})) orelse return error.TestUnexpectedResult;
+    const b = store.get(try std.fmt.allocPrint(alloc, "{s}/b.sx", .{dir})) orelse return error.TestUnexpectedResult;
     try std.testing.expect(a.sema != null);
     try std.testing.expect(b.sema != null);
 }
@@ -3901,20 +3915,16 @@ test "lsp/project: whole-program check attributes a reachable error to its modul
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-proj-test";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-proj-test-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/main.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/mod.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
     // `use` forwards a `*Move` into a by-value parameter — an error the compiler
     // only sees because `main` calls `use` (reachability). Lowering mod.sx alone
     // would miss it; the whole-program check catches it and pins it to mod.sx.
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/mod.sx", .data = "Move :: struct { flag: i64; }\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/mod.sx", .{dir}), .data = "Move :: struct { flag: i64; }\n" ++
         "take :: (m: Move) -> i64 { return m.flag; }\n" ++
         "use :: (p: *Move) -> i64 { return take(p); }\n" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/main.sx", .data = "@import \"mod.sx\";\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}), .data = "@import \"mod.sx\";\n" ++
         "main :: () -> i32 { mv : Move = .{ flag = 1 }; return xx use(*mv); }\n" });
 
     const store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
@@ -3927,7 +3937,7 @@ test "lsp/project: whole-program check attributes a reachable error to its modul
     };
 
     var found = false;
-    for (server.collectProjectDiagnostics(dir ++ "/main.sx")) |d| {
+    for (server.collectProjectDiagnostics(try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}))) |d| {
         if (std.mem.indexOf(u8, d.message, "expected here") != null and std.mem.endsWith(u8, d.file_path, "mod.sx")) {
             found = true;
         }
@@ -4600,14 +4610,10 @@ test "lsp/hover: an imported struct field and enum variant keep their docs" {
     const alloc = arena.allocator();
     const io = test_io();
 
-    const dir = ".sx-tmp/lsp-doc-import";
+    const dir = try std.fmt.allocPrint(alloc, ".sx-tmp/lsp-doc-import-{d}", .{std.c.getpid()});
     std.Io.Dir.createDirPath(.cwd(), io, dir) catch {};
-    defer {
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/main.sx") catch {};
-        std.Io.Dir.deleteFile(.cwd(), io, dir ++ "/mod.sx") catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, dir) catch {};
-    }
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/mod.sx", .data = "Point :: struct {\n" ++
+    defer std.Io.Dir.deleteTree(.cwd(), io, dir) catch {};
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/mod.sx", .{dir}), .data = "Point :: struct {\n" ++
         "    // The abscissa.\n" ++
         "    x: f32;\n" ++
         "}\n" ++
@@ -4615,11 +4621,11 @@ test "lsp/hover: an imported struct field and enum variant keep their docs" {
         "    // The warm one.\n" ++
         "    green;\n" ++
         "}\n" });
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = dir ++ "/main.sx", .data = "@import \"mod.sx\";\n" ++
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}), .data = "@import \"mod.sx\";\n" ++
         "use :: (p: Point) -> f32 { return p.x; }\n" });
 
     var store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
-    const main_doc = try store.getOrLoad(dir ++ "/main.sx");
+    const main_doc = try store.getOrLoad(try std.fmt.allocPrint(alloc, "{s}/main.sx", .{dir}));
     try store.analyzeDocument(main_doc);
 
     var server = Server{ .allocator = alloc, .documents = store, .transport = undefined, .io = io, .project_diag_uris = std.StringHashMap(void).init(alloc) };

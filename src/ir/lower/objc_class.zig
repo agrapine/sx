@@ -68,19 +68,27 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
 }
 
 /// The class method `Alias.method` names: one the runtime class the head
-/// `Alias` resolves to declares without `self: *Self`. A head that binds a
-/// value names no class.
+/// `Alias` resolves to declares without `self: *Self`, or one an `extends =`
+/// ancestor of an Obj-C class declares. `fcd` is the head's class, the class
+/// the call goes to and the one `Self` in the method's signature names. A
+/// Java constructor is not inherited, so a JNI class has only its own class
+/// methods. A head that binds a value names no class.
 pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
     if (self.callResolver().objectIsValue(head)) return null;
     const fcd = switch (self.staticStructHead(head)) {
         .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
         .ambiguous, .not_visible, .none => return null,
     };
-    for (fcd.members) |m| switch (m) {
-        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
-        else => {},
-    };
-    return null;
+    var current = fcd;
+    while (true) {
+        for (current.members) |m| switch (m) {
+            .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
+            else => {},
+        };
+        if (fcd.runtime != .objc_class) return null;
+        const parent = lower_ffi.extendsAlias(current.members) orelse return null;
+        current = self.program_index.lookup(.runtime_class, parent) orelse return null;
+    }
 }
 
 /// Walk the `extends =` chain looking for a `@ObjcProperty` field by
@@ -237,7 +245,7 @@ pub fn lowerObjcPropertySetter(self: *Lowering, obj_expr: *const ast.Node, field
 
 /// Get a FuncId for an external C-ABI function. If a function
 /// with this exported name already exists in the module (e.g.
-/// declared by stdlib `extern` decl), return it; otherwise
+/// declared by stdlib `@extern` decl), return it; otherwise
 /// declare it fresh with the given signature.
 ///
 /// One helper instead of a `get<Name>Fid` per runtime function —
@@ -921,7 +929,8 @@ pub fn emitObjcDefinedAllocAndInit(
     };
     const ctx_val = self.builder.load(ctx_addr, ctx_ty);
     const allocator = self.builder.structGet(ctx_val, af.index, af.ty);
-    const state = dispatchAllocator(self, allocator, af.ty, "allocBytes", &.{self.builder.constInt(@intCast(state_size), .i64)}, ctx_addr) orelse return null;
+    const state_align: i64 = @intCast(self.module.types.typeAlignBytes(state_struct_ty));
+    const state = dispatchAllocator(self, allocator, af.ty, "allocBytes", &.{ self.builder.constInt(@intCast(state_size), .i64), self.builder.constInt(state_align, .i64) }, ctx_addr) orelse return null;
 
     // (3) memset(state, 0, STATE_SIZE) — zero everything including the
     // allocator slot; the next store re-writes the allocator slot.
@@ -1212,7 +1221,7 @@ pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeCl
 
     // Default-context address for the implicit __sx_ctx the dealloc
     // fn-ptr takes as its first arg (the dealloc body might allocate
-    // internally; default GPA is the safe baseline).
+    // internally; the default allocator is thread-safe).
     const default_ctx_gi = self.program_index.lookup(.global, "kDefaultContext") orelse {
         if (self.diagnostics) |d| {
             d.addFmt(.err, ast.Span{ .start = 0, .end = 0 }, "emitObjcDefinedClassDeallocImp: kDefaultContext global missing for class '{s}'", .{fcd.name});

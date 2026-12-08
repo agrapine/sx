@@ -1,0 +1,305 @@
+@import "modules/std.sx";
+@import "modules/std/test.sx";
+@import "modules/std/http.sx";
+
+// A server whose `run` no worker loop runs serves each connection as a task
+// of `context.io`.
+
+private contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i := 0;
+    while i + needle.len <= hay.len {
+        j := 0;
+        ok := true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { return true; }
+        i += 1;
+    }
+    false
+}
+
+produce :: (ctx: usize, offset: i64, dst: [*]u8, cap: i64) -> i64 {
+    if offset >= 15 { return 0; }
+    piece := "chunk";
+    for i in 0..5 { dst[i] = piece[i]; }
+    return 5;
+}
+
+takeLink :: (state: *void, link: http.Link) {
+    note := concat("taken ", link.pending);
+    _ = context.io.operate(.netSend(.{ handle = link.fd as i64, data = note[0 .. note.len] })) catch 0;
+    mem.free(context.allocator, note);
+    fds : [1]i64 = .[ link.fd as i64 ];
+    context.io.netClose(fds[0 .. 1]);
+}
+
+dropLink :: (state: *void) {}
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/echo" {
+        buf : [*]u8 = mem.alloc(context.allocator, u8, 4096).ptr;
+        n : i64 = 0;
+        while n < 4096 {
+            k := req.readBody(*buf[n], 4096 - n);
+            if k <= 0 { break; }
+            n += k;
+        }
+        resp.body = string{ ptr = buf, len = n };
+        return;
+    }
+    if req.path == "/stream" {
+        resp.stream(produce, 0);
+        return;
+    }
+    if req.path == "/switch" {
+        resp.status = 101;
+        resp.addHeader("Upgrade", "probe");
+        resp.upgrade = .{ take = takeLink, drop = dropLink };
+        return;
+    }
+    if req.path == "/slow" { io.sleep(io.ms(300)) catch {}; }
+    resp.body = req.path;
+}
+
+reply : [8192]u8 = ---;
+
+// Sends `payload` on a new connection, and gives each byte the server sends
+// until it closes the connection or sends nothing for 1.5 s. The bytes stay
+// in `reply` until the next exchange.
+exchange :: (port: i64, payload: string) -> string {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    s := context.io.netConnectIp(*to, .{}) catch { return ""; };
+    _ = context.io.operate(.netSend(.{ handle = s.handle, data = payload[0 .. payload.len] })) catch 0;
+    got : [*]u8 = *reply[0];
+    n : i64 = 0;
+    while n < 8192 {
+        parts : [1][]u8 = .[ got[n .. 8192] ];
+        k := io.operateTimeout(.netRead(.{ handle = s.handle, data = parts[0 .. 1] }), io.ms(1500)) catch 0;
+        if k <= 0 { break; }
+        n += k;
+    }
+    hs : [1]i64 = .[ s.handle ];
+    context.io.netClose(hs[0 .. 1]);
+    return string{ ptr = got, len = n };
+}
+
+closeSocket :: (h: i64) {
+    hs : [1]i64 = .[ h ];
+    context.io.netClose(hs[0 .. 1]);
+}
+
+count :: (text: string, part: string) -> i64 {
+    n := 0;
+    i := 0;
+    while i + part.len <= text.len {
+        if text[i .. i + part.len] == part { n += 1; i += part.len; } else { i += 1; }
+    }
+    return n;
+}
+
+Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        ps := self.srv;
+        self.g.async(||_{ ps } { ps.run(); });
+    }
+
+    // Stops the server and waits for its `run`.
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// The CLOSE and UPGRADE events of a server.
+Events :: struct {
+    closes: i64 = 0;
+    upgrades: i64 = 0;
+}
+
+countEvent :: (ctx: usize, ev: http.EventKind, slot: i64, detail: i64) {
+    e : *Events = @reinterpret(*Events, ctx);
+    if ev == .CLOSE { _ = @atomicFetchAdd(i64, *e.closes, 1, .seqCst); }
+    if ev == .UPGRADE { _ = @atomicFetchAdd(i64, *e.upgrades, 1, .seqCst); }
+}
+
+serve :: (base: http.Config) -> !(test.TestError | http.HttpErr) {
+    events : Events = .{};
+    cfg := base;
+    cfg.onEvent = countEvent;
+    cfg.onEventCtx = @reinterpret(usize, *events);
+    srv := try http.Server.init(cfg, route);
+    defer srv.close();
+    sv : Served = .{ srv = *srv };
+    sv.start();
+    defer sv.stop();
+    port := srv.cfg.port;
+    p := exchange(port, "GET /a HTTP/1.1\r\nHost: t\r\n\r\nGET /b HTTP/1.1\r\nHost: t\r\n\r\nGET /c HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try test.expectEqual(count(p, "HTTP/1.1 200 OK"), 3);
+    try test.expect(contains(p, "\r\n\r\n/a") and contains(p, "\r\n\r\n/b") and contains(p, "\r\n\r\n/c"), "each response of the pipeline");
+    l := exchange(port, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhelloGET /after HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try test.expect(contains(l, "\r\n\r\nhello") and contains(l, "\r\n\r\n/after"), "a body of a length, then the next request");
+    ch := exchange(port, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nGET /after HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try test.expect(contains(ch, "\r\n\r\nhello world") and contains(ch, "\r\n\r\n/after"), "a chunked body, then the next request");
+    ec := exchange(port, "POST /echo HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    try test.expect(contains(ec, "\r\n\r\nok"), "a body after an expectation of 100-continue");
+    hd := exchange(port, "HEAD /a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try test.expect(contains(hd, "Content-Length: 2") and !contains(hd, "\r\n\r\n/a"), "the head of a HEAD alone");
+    st := exchange(port, "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try test.expect(contains(st, "Transfer-Encoding: chunked") and count(st, "5\r\nchunk\r\n") == 3 and contains(st, "0\r\n\r\n"), "the chunks of a producer");
+    bv := exchange(port, "GET /a HTTP/9.9\r\nHost: t\r\n\r\n");
+    try test.expect(contains(bv, "HTTP/1.1 505"), "505 for an unknown version");
+    sw := exchange(port, "GET /switch HTTP/1.1\r\nHost: t\r\nConnection: upgrade\r\nUpgrade: probe\r\n\r\nrest");
+    try test.expect(contains(sw, "HTTP/1.1 101") and contains(sw, "taken rest"), "the take of an upgrade gets the bytes past the request");
+    sv.stop();
+    stats := srv.stats();
+    try test.expectEqual(stats.acceptedTotal, 8);
+    try test.expectEqual(stats.closedTotal, 8);
+    try test.expectEqual(events.upgrades, 1);
+    try test.expectEqual(events.closes, 7);
+}
+
+tier2Io :: scope {
+    @test("a server with no worker loop serves keep-alive, pipelined, framed and streamed requests under each Io") {
+        cfgs : [2]http.Config = .[
+            .{ port = 0, bindAddr = "127.0.0.1", maxConn = 16 },
+            .{ port = 0, bindAddr = "127.0.0.1", maxConn = 16, streamRequestBody = true },
+        ];
+        for k in 0..2 {
+            try serve(cfgs[k]);
+            inline if @host.os == .macos {
+                d : io.Dispatch = .{};
+                d.setup() catch { @panic("no setup of io.Dispatch"); };
+                defer d.deinit();
+                push .{ io = *d } { try serve(cfgs[k]); }
+            }
+            ev : io.Evented = .{ threadLimit = 2, mode = .stealing };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } { try serve(cfgs[k]); }
+        }
+    }
+}
+
+tier2Stop :: scope {
+    @test("stop ends an idle connection at once and waits for a request in flight") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, timeoutKeepaliveMs = 5000 }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        idle := try context.io.netConnectIp(*to, .{});
+        defer closeSocket(idle.handle);
+        busy := try context.io.netConnectIp(*to, .{});
+        defer closeSocket(busy.handle);
+        one := "GET /idle HTTP/1.1\r\nHost: t\r\n\r\n";
+        _ = try context.io.operate(.netSend(.{ handle = idle.handle, data = one[0 .. one.len] }));
+        got : [512]u8 = ---;
+        parts : [1][]u8 = .[ got[0 .. 512] ];
+        _ = try io.operateTimeout(.netRead(.{ handle = idle.handle, data = parts[0 .. 1] }), io.ms(2000));
+        slow := "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n";
+        _ = try context.io.operate(.netSend(.{ handle = busy.handle, data = slow[0 .. slow.len] }));
+        context.io.sleep(io.ms(100)) catch {};
+        t0 := time.monoNs();
+        sv.stop();
+        ms := (time.monoNs() - t0) / 1000000;
+        n := io.operateTimeout(.netRead(.{ handle = busy.handle, data = parts[0 .. 1] }), io.ms(2000)) catch 0;
+        answer := string{ ptr = *got[0], len = n };
+        try test.expect(contains(answer, "HTTP/1.1 200") and contains(answer, "Connection: close") and contains(answer, "/slow"), "the request in flight gets its response");
+        try test.expect(ms < 2000, "run returns before the keep-alive timeout of the idle connection");
+    }
+
+    @test("a partial request past its timeout gets 408, and an idle connection closes at its keep-alive timeout") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, timeoutRequestMs = 150, timeoutKeepaliveMs = 150 }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        partial := exchange(srv.cfg.port, "GET /a HTTP/1.1\r\nHost: t\r\n");
+        try test.expect(contains(partial, "HTTP/1.1 408"), "408 for a partial request");
+        t0 := time.monoNs();
+        kept := exchange(srv.cfg.port, "GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+        ms := (time.monoNs() - t0) / 1000000;
+        try test.expect(contains(kept, "HTTP/1.1 200") and !contains(kept, "408"), "an idle connection closes with no response");
+        try test.expect(ms < 1000, "the idle connection closes at its keep-alive timeout");
+        try test.expect(srv.stats().timeouts >= 2, "both timeouts count");
+    }
+
+    @test("a request timeout of 2^62 - 1 ms ends in the future") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, timeoutRequestMs = (1 << 62) - 1 }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        s := try context.io.netConnectIp(*to, .{});
+        defer closeSocket(s.handle);
+        io.sleep(io.ms(100)) catch {};
+        req := "GET /a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        _ = try context.io.operate(.netSend(.{ handle = s.handle, data = req[0 .. req.len] }));
+        parts : [1][]u8 = .[ reply[0 .. 8192] ];
+        n := io.operateTimeout(.netRead(.{ handle = s.handle, data = parts[0 .. 1] }), io.ms(1500)) catch 0;
+        got := string{ ptr = *reply[0], len = n };
+        try test.expect(contains(got, "HTTP/1.1 200"), "a response to a request that comes 100 ms after its connection");
+        try test.expectEqual(srv.stats().timeouts, 0);
+    }
+}
+
+tier2H2 :: scope {
+    @test("a cleartext HTTP/2 connection runs on the task of its connection") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 });
+        r := try conn.request(.{ authority = "t", path = "/h2" });
+        try test.expectEqual(r.status, 200);
+        try test.expect(r.body == "/h2", "the body of the stream");
+        r.deinit();
+        conn.close();
+    }
+}
+
+tier2Body :: scope {
+    @test("a streamed upload that the client ends before its length gets no response") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, streamRequestBody = true }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        s := try context.io.netConnectIp(*to, .{});
+        defer closeSocket(s.handle);
+        part := "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nhello";
+        _ = try context.io.operate(.netSend(.{ handle = s.handle, data = part[0 .. part.len] }));
+        try context.io.netShutdown(s.handle, .send);
+        got : [512]u8 = ---;
+        parts : [1][]u8 = .[ got[0 .. 512] ];
+        n := io.operateTimeout(.netRead(.{ handle = s.handle, data = parts[0 .. 1] }), io.ms(2000)) catch 0;
+        try test.expectEqual(n, 0);
+        sv.stop();
+        try test.expectEqual(srv.stats().requestsServed, 0);
+    }
+
+    @test("a chunked upload past the trailer lines of maxHeaders gets the response of its handler at once") {
+        srv := try http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, maxHeaders = 4, streamRequestBody = true }, route);
+        defer srv.close();
+        sv : Served = .{ srv = *srv };
+        sv.start();
+        defer sv.stop();
+        drip := "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\nE: 1\r\nF: 1\r\n";
+        t0 := time.monoNs();
+        answer := exchange(srv.cfg.port, drip);
+        ms := (time.monoNs() - t0) / 1000000;
+        try test.expect(contains(answer, "HTTP/1.1 200") and contains(answer, "Connection: close") and contains(answer, "\r\n\r\nhello"), "the response of the handler");
+        try test.expect(ms < 1400, "the response comes before the timeout of the request");
+        try test.expectEqual(srv.stats().errors4xx, 1);
+    }
+}

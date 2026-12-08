@@ -19,13 +19,12 @@ const Lowering = lower.Lowering;
 ///   - `classify(src, dst)` — the built-in coercion ladder consumed by
 ///     `coerceToType` (the shared, recursive value-conversion path).
 ///   - `classifyXX(src, dst)` — the `xx`-operator head consumed by `lowerXX`
-///     (Any unbox, no-op, protocol erasure, protocol→pointer, else the ladder
-///     + the user-`Into` fallback).
+///     (Any unbox, no-op, protocol erasure, protocol→pointer, else the ladder).
 pub const CoercionResolver = struct {
     l: *Lowering,
 
     /// The built-in coercion the `coerceToType` ladder will emit for `src → dst`.
-    /// `.none` means no built-in applies; explicit conversion tries user `Into`.
+    /// `.none` means no built-in applies.
     pub const CoercionPlan = enum {
         no_op,
         unbox_any, // any → concrete
@@ -322,7 +321,7 @@ pub const CoercionResolver = struct {
 
         // Int ↔ payload-less enum. Such an enum IS an integer of its backing
         // type (§Enums), so the conversion is that integer conversion plus a
-        // retype. No range check: like every other `xx`/`.(T)` conversion
+        // retype. No range check: like every other `xx`/`as T` conversion
         // this is well-defined, not value-preserving, and a flags enum makes
         // non-variant bit patterns legal by construction.
         if (src_int and self.l.enumBackingType(dst_ty) != null) return .int_to_enum;
@@ -367,7 +366,7 @@ pub const CoercionResolver = struct {
         if (self.isVoidPointer(dst_ty) and self.isTypedAddress(src_ty)) return .ptr_to_void;
         if (self.isVoidPointer(src_ty)) {
             if (dst == .pointer or (dst == .many_pointer and dst.many_pointer.sentinel == null)) return .void_to_ptr;
-            if (dst == .function and dst.function.call_conv == .c) return .void_to_c_function;
+            if (dst == .function and dst.function.call_conv.isC()) return .void_to_c_function;
         }
         if (src == .many_pointer) {
             if (dst == .pointer and tt.sameType(src.many_pointer.element, dst.pointer.pointee)) return .many_to_single;
@@ -427,7 +426,7 @@ pub const CoercionResolver = struct {
     }
 
     /// The `xx`-operator head decision for `lowerXX`. `.coerce` defers to the
-    /// built-in ladder (`coerceToType` / `classify`) + the user-`Into` fallback.
+    /// built-in ladder (`coerceToType` / `classify`).
     /// Branch order mirrors `lowerXX` exactly.
     pub const XXPlan = enum {
         unbox_any, // src is Any → unbox (lowerXX adds the f32/f64 match dispatch)
@@ -437,12 +436,12 @@ pub const CoercionResolver = struct {
         reerase_protocol, // both are interfaces → one row of the target's conformance table
         reerase_protocol_wrap, // dst is ?Q, both interfaces → the same row, answered as an optional
         protocol_to_pointer, // src is a protocol, dst is a pointer → recover ctx
-        protocol_to_raw, // src is a protocol, dst is @Protocol → build {ctx, typeId} field-wise
+        protocol_to_raw, // src is a protocol, dst is @Interface → build {ctx, typeId} field-wise
         protocol_to_any, // src is a protocol, dst is any → the {ctx, typeId} prefix view
-        coerce, // built-in ladder + user `Into` fallback
+        coerce, // built-in ladder
     };
 
-    /// Is `dst_ty` the `@Protocol` view — the declared contract struct
+    /// Is `dst_ty` the `@Interface` view — the declared contract struct
     /// with a pointer field "ctx" and a `Type` field
     /// "typeId"? Name AND shape gate the modeled protocol→raw conversion
     /// together, so an unrelated same-named user struct with a different
@@ -453,7 +452,7 @@ pub const CoercionResolver = struct {
         const info = self.l.module.types.get(dst_ty);
         if (info != .@"struct") return false;
         const st = info.@"struct";
-        if (!std.mem.eql(u8, self.l.module.types.getString(st.name), "@Protocol")) return false;
+        if (!std.mem.eql(u8, self.l.module.types.getString(st.name), "@Interface")) return false;
         if (st.fields.len != 2) return false;
         if (!std.mem.eql(u8, self.l.module.types.getString(st.fields[0].name), "ctx")) return false;
         const fty = st.fields[0].ty;
@@ -464,8 +463,8 @@ pub const CoercionResolver = struct {
 
     /// Is `dst_ty` the `@Any` view — the declared contract struct with
     /// a pointer field "data" and a `Type` field "typeId"? Same
-    /// name-AND-shape gate as `isProtocolViewDst`. Consulted only by postfix
-    /// `av.(@Any)` (the view's own pair); `@unbox` is the payload read.
+    /// name-AND-shape gate as `isProtocolViewDst`. Consulted only by
+    /// `av as @Any` (the view's own pair); `@unbox` is the payload read.
     pub fn isAnyViewDst(self: CoercionResolver, dst_ty: TypeId) bool {
         if (dst_ty.isBuiltin()) return false;
         const info = self.l.module.types.get(dst_ty);

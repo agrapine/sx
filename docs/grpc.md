@@ -185,8 +185,8 @@ the call that each frame belongs to. While it waits for the socket, it also
 writes the queued frames that no call writes. One fiber at a time writes the
 frames that the calls queued, and another fiber reads frames while it writes.
 A call whose frames wait behind them parks until that fiber stops, and then
-writes the rest itself. A handler of `http.Server` with `Config.fibers` runs
-as a task of the `context.io` of the server, so its calls park it.
+writes the rest itself. A handler of `http.Server` runs under the
+`context.io` of the server, so its calls park it.
 
 ## Servers
 
@@ -217,7 +217,7 @@ impl route.RouteGuide for Guide {
     recordRoute :: (self: *Guide, requests: grpc.Recv(route.Point)) -> (route.RouteSummary, !grpc.Error) {
         n := 0;
         while p := try requests.recv() { n += 1; }
-        route.RouteSummary{ pointCount = n.(i32) }
+        route.RouteSummary{ pointCount = n as i32 }
     }
 }
 
@@ -242,6 +242,17 @@ main :: () -> ! {
   `options.bindAddr` where it is not "". A port of 0 takes a port that the
   kernel chooses, which `port()` gives. A port that the server cannot
   listen on raises `Unavailable`.
+- With `port = null`, the server listens on no port, and `port()` gives
+  null. An `http.Server` hands it its calls: the server is a handler of
+  `http.Server` (`http.Server.init(cfg, *server)`), and a route calls
+  `server.serve(req, resp)`. `server.mount(*router)` routes a `POST` to
+  `/package.Service/:method` of each service of the server on the
+  `http.Router` `router`. Mount the server after the register calls of its
+  services. The router borrows the server, which must outlive it. The config
+  of that `http.Server` gives the
+  listener, the TLS, the stream limit and the keepalive. Without
+  `streamRequestBody` in that config, a call starts once its request ended,
+  and each message of the request is a view of the request body.
 - With `options.tls`, each connection is TLS. The acceptor must offer `h2`
   through ALPN, and must outlive the server. Without it, each connection is
   cleartext HTTP/2 by prior knowledge.
@@ -260,9 +271,11 @@ main :: () -> ! {
 - `options.encoding` sets the default outgoing response encoding (`.identity`
   by default, or `.gzip` when the client advertises `gzip` in
   `grpc-accept-encoding`). A handler can select the response encoding before
-  sending its first message with `grpc.setEncoding`. The server decompresses
-  a request with `grpc-encoding: gzip`. An unsupported `grpc-encoding` ends
-  the call with `Unimplemented` and `grpc-accept-encoding: gzip`.
+  sending its first message with `grpc.setEncoding`. The head of the
+  response holds `grpc-encoding: gzip` only where a message follows it. The
+  server decompresses a request with `grpc-encoding: gzip`. An unsupported
+  `grpc-encoding` ends the call with `Unimplemented` and
+  `grpc-accept-encoding: gzip`.
 - `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
   A connection sends a `PING` after that many milliseconds with no inbound
   traffic, and closes if no `PING ACK` arrives within
@@ -303,7 +316,7 @@ messages:
 
 ```sx
 routeChat :: (self: *Guide, requests: grpc.Recv(route.RouteNote), responses: grpc.Send(route.RouteNote)) -> !grpc.Error {
-    scratch := mem.Arena.init(context.allocator, 4096);
+    scratch := mem.Arena.init(4096);
     defer scratch.deinit();
     while true {
         push .{ allocator = scratch } {
@@ -344,8 +357,10 @@ the interface. The impl must outlive the server in both forms.
 
 Before a handler runs, the server pushes the deadline of the caller, from
 its `grpc-timeout`, as `grpcDeadline`, and the metadata of the caller as
-`grpcIncoming`: a `grpc.Metadata` whose `headers` hold the fields of the
-request. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
+`grpcIncoming`: a `grpc.Metadata` that borrows the fields of the request.
+`header(name)` reads them in the request, with no copy, except for a `-bin`
+name. The first `fields()` copies them into `headers` once. The tasks of a
+call can read the metadata at the same time. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
 of `time.monoNs` gives no deadline. A call that the handler makes ends by
 the same deadline. The server does not push `grpcOutgoing`, so a call that
 the handler makes does not send the metadata of the caller on. A call that
@@ -409,13 +424,12 @@ server on each of its threads, each with `reusePort`, so that the kernel
 shares the connections of the port between them:
 
 ```sx
-serve :: (arg: *void) -> *void abi(.c) {
+serve :: (arg: *void) -> *void @abi(.c) {
     guide : *Guide = arg;
-    gpa := GPA.init();
     ev : io.Evented = .{ threadLimit = 0 };
     ev.setup() catch { return null; };
     defer ev.deinit();
-    push .{ allocator = gpa, io = *ev } {
+    push .{ io = *ev } {
         server := grpc.Server.init(.{ port = 50051, reusePort = true }) catch { return null; };
         route.registerRouteGuide(*server, guide);
         server.run();

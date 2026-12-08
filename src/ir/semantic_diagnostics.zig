@@ -53,6 +53,11 @@ pub const UnknownTypeChecker = struct {
     main_file: ?[]const u8,
     /// Namespace lists the binding-name walk has entered.
     binding_namespaces: *ast.DeclLists,
+    /// Declarations the binding-name walk has already checked.
+    checked_binding_decls: *std.AutoHashMap(*const Node, void),
+    /// The value names the scopes being walked bind so far: parameters and
+    /// locals. A type position that names one of them is told it is a value.
+    local_values: *std.ArrayList([]const u8),
     /// Source that authors the declaration currently being checked. This is
     /// semantic lookup authority, kept separate from the diagnostic renderer's
     /// mutable current file so an already-visited facade cannot reclassify a
@@ -84,36 +89,22 @@ pub const UnknownTypeChecker = struct {
         // tracks each module's source file (via the diagnostic list's
         // `current_source_file`, saved/restored per node) so an imported-module
         // diagnostic renders against that module's text.
-        for (authored) |decl| self.checkBindingNames(decl);
+        for (authored) |decl| {
+            if (self.claimBindingDecl(decl)) self.checkBindingNames(decl);
+        }
         const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
+        defer self.alloc.free(decls);
 
-        // `@` contract identity: an `@`-named declaration is legal only in the
-        // module the registry says owns it, so a lookalike cannot stand in for
-        // the canonical declaration. Every module is checked.
+        // `@` contract identity: an `@`-named declaration, and a member of an
+        // `@`-rooted scope by its dotted path, is legal only in the module the
+        // registry says owns it, so a lookalike cannot stand in for the
+        // canonical declaration. Every module is checked.
         {
             const saved = self.diagnostics.current_source_file;
             defer self.diagnostics.current_source_file = saved;
-            const roots: []const []const u8 = if (self.lowering) |l| l.stdlib_paths else &.{};
-            for (decls) |decl| {
-                const name = declaredName(decl) orelse continue;
-                if (!contracts.isAtName(name)) continue;
-                const file = decl.source_file orelse self.main_file;
-                const contract = contracts.find(name);
-                if (contract != null and contract.?.kind == .declared and
-                    contracts.declaredIn(self.alloc, contract.?, file, roots))
-                {
-                    self.checkContractShape(decl, contract.?, file);
-                    continue;
-                }
-                if (file) |f| self.diagnostics.current_source_file = f;
-                const span = ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(name.len)) };
-                if (contract) |c| switch (c.kind) {
-                    .compiler_formed => self.diagnostics.addFmt(.err, span, "'{s}' is formed by the compiler and has no declaration — it cannot be declared anywhere", .{name}),
-                    .declared => self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained contract declared by '{s}' — this module cannot declare it", .{ name, c.module }),
-                } else {
-                    self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained contract — '@' names belong to the compiler; a declaration name is an ordinary identifier", .{name});
-                }
-            }
+            var owners = contracts.Owners.init(self.alloc, if (self.lowering) |l| l.stdlib_paths else &.{});
+            defer owners.deinit();
+            self.checkContractIdentities(authored, null, &owners);
         }
 
         // Unknown-type diagnostic: main-file decls only; imported
@@ -126,7 +117,7 @@ pub const UnknownTypeChecker = struct {
         // unfiltered (imported sets count: `g :: () -> i64 !LibErr` is valid).
         var error_sets = std.StringHashMap(void).init(self.alloc);
         defer error_sets.deinit();
-        for (decls) |decl| self.collectErrorSetNames(decl, &error_sets);
+        for (decls) |decl| self.collectTopLevelErrorSetNames(decl, &error_sets);
         var checker = self;
         checker.error_sets = &error_sets;
         const saved_file = self.diagnostics.current_source_file;
@@ -167,6 +158,96 @@ pub const UnknownTypeChecker = struct {
                 .var_decl, .union_decl, .enum_decl => decl_checker.checkValueTypes(decl, &declared, &.{}, &.{}),
                 else => {},
             }
+        }
+    }
+
+    /// `at_path` is the path of the enclosing `@`-rooted scope, null outside
+    /// one. A scope that is not `@`-rooted resets nothing: an `@` name inside
+    /// `mem :: scope` is the contract of that name.
+    fn checkContractIdentities(self: UnknownTypeChecker, decls: []const *const Node, at_path: ?[]const u8, owners: *contracts.Owners) void {
+        for (decls) |decl| {
+            const file = decl.source_file orelse self.main_file;
+            if (decl.data == .scope_decl) {
+                const scope = decl.data.scope_decl;
+                const path = self.memberPath(at_path, scope.name);
+                defer if (at_path != null) self.alloc.free(path);
+                if (!contracts.isAtName(path)) {
+                    self.checkContractIdentities(scope.decls, null, owners);
+                    continue;
+                }
+                if (self.atScopeAdmitted(decl, path, file, owners)) self.checkContractIdentities(scope.decls, path, owners);
+                continue;
+            }
+            const own = declaredName(decl) orelse continue;
+            const name = self.memberPath(at_path, own);
+            defer if (at_path != null) self.alloc.free(name);
+            if (!contracts.isAtName(name)) continue;
+            const contract = contracts.find(name);
+            if (contract != null and contract.?.kind == .declared and owners.declares(contract.?, file)) {
+                self.checkContractShape(decl, contract.?, file);
+                continue;
+            }
+            if (file) |f| self.diagnostics.current_source_file = f;
+            const span = ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(own.len)) };
+            if (contract) |c| switch (c.kind) {
+                .compiler_formed => self.diagnostics.addFmt(.err, span, "'{s}' is formed by the compiler and has no declaration — it cannot be declared anywhere", .{name}),
+                .declared => self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained contract declared by '{s}' — this module cannot declare it", .{ name, c.module }),
+            } else {
+                self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained contract — '@' names belong to the compiler; a declaration name is an ordinary identifier", .{name});
+            }
+        }
+    }
+
+    fn memberPath(self: UnknownTypeChecker, at_path: ?[]const u8, name: []const u8) []const u8 {
+        const path = at_path orelse return name;
+        return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ path, name }) catch @panic("out of memory");
+    }
+
+    /// A module declares a block of the `@`-rooted scope `path` only when it
+    /// owns a contract in that scope. A refused block is reported once, and
+    /// its members are not checked one by one.
+    fn atScopeAdmitted(self: UnknownTypeChecker, decl: *const Node, path: []const u8, file: ?[]const u8, owners: *contracts.Owners) bool {
+        var owner_modules: std.ArrayList(u8) = .empty;
+        defer owner_modules.deinit(self.alloc);
+        for (contracts.entries) |c| {
+            if (c.kind != .declared or !contracts.inScope(c.name, path)) continue;
+            if (owners.declares(c, file)) return true;
+            if (std.mem.indexOf(u8, owner_modules.items, c.module) != null) continue;
+            if (owner_modules.items.len > 0) owner_modules.appendSlice(self.alloc, "' and '") catch @panic("out of memory");
+            owner_modules.appendSlice(self.alloc, c.module) catch @panic("out of memory");
+        }
+        if (file) |f| self.diagnostics.current_source_file = f;
+        const name_span = decl.data.scope_decl.name_span;
+        const span = if (name_span.end > name_span.start) name_span else ast.Span{ .start = decl.span.start, .end = decl.span.start + @as(u32, @intCast(decl.data.scope_decl.name.len)) };
+        if (owner_modules.items.len == 0) {
+            self.diagnostics.addFmt(.err, span, "'{s}' is not a compiler-maintained scope — '@' names belong to the compiler; a scope name is an ordinary identifier", .{path});
+        } else {
+            self.diagnostics.addFmt(.err, span, "'{s}' is a compiler-maintained scope declared by '{s}' — this module cannot declare it", .{ path, owner_modules.items });
+        }
+        return false;
+    }
+
+    fn claimBindingDecl(self: UnknownTypeChecker, node: *const Node) bool {
+        const gop = self.checked_binding_decls.getOrPut(node) catch @panic("out of memory");
+        return !gop.found_existing;
+    }
+
+    fn isMainFileDecl(self: UnknownTypeChecker, decl: *const Node) bool {
+        const mf = self.main_file orelse return true;
+        const sf = decl.source_file orelse return true;
+        return std.mem.eql(u8, sf, mf);
+    }
+
+    fn collectTopLevelErrorSetNames(self: UnknownTypeChecker, decl: *const Node, out: *std.StringHashMap(void)) void {
+        switch (decl.data) {
+            .error_set_decl => |esd| out.put(esd.name, {}) catch {},
+            .const_decl => |cd| {
+                if (cd.value.data == .error_set_decl)
+                    out.put(cd.value.data.error_set_decl.name, {}) catch {};
+                if (self.isMainFileDecl(decl)) self.collectErrorSetNames(cd.value, out);
+            },
+            .fn_decl => |fd| if (self.isMainFileDecl(decl)) self.collectErrorSetNames(fd.body, out),
+            else => if (self.isMainFileDecl(decl)) self.collectErrorSetNames(decl, out),
         }
     }
 
@@ -344,7 +425,9 @@ pub const UnknownTypeChecker = struct {
             // reserved-name binding is rejected too.
             .namespace_decl => |nd| {
                 self.checkDeclName(node, nd.name, nd.is_raw);
-                if (self.binding_namespaces.enter(nd.decls)) for (nd.decls) |d| self.checkBindingNames(d);
+                if (self.binding_namespaces.enter(nd.decls)) for (nd.decls) |d| {
+                    if (self.claimBindingDecl(d)) self.checkBindingNames(d);
+                };
             },
             .const_decl => |cd| {
                 // A const BINDS `cd.name`. Reject a bare reserved spelling
@@ -423,7 +506,7 @@ pub const UnknownTypeChecker = struct {
                 self.checkBindingNames(nc.rhs);
             },
             .deref_expr => |de| self.checkBindingNames(de.operand),
-            .postfix_cast => |pc| self.checkBindingNames(pc.operand),
+            .cast_expr => |pc| self.checkBindingNames(pc.operand),
             .try_expr => |te| self.checkBindingNames(te.operand),
             .comptime_expr => |ce| self.checkBindingNames(ce.expr),
             .insert_expr => |ins| self.checkBindingNames(ins.expr),
@@ -457,7 +540,9 @@ pub const UnknownTypeChecker = struct {
             .c_import_decl => |cid| if (cid.name) |n| self.checkDeclName(node, n, cid.is_raw),
             .scope_decl => |scope| {
                 self.checkDeclName(node, scope.name, scope.is_raw);
-                for (scope.decls) |decl| self.checkBindingNames(decl);
+                for (scope.decls) |decl| {
+                    if (self.claimBindingDecl(decl)) self.checkBindingNames(decl);
+                }
             },
             .spread_decl => {},
             // ── Leaves & pure type-expression nodes: no binding sites below. ──
@@ -529,11 +614,11 @@ pub const UnknownTypeChecker = struct {
                     // like `NotAType :: 123` must NOT satisfy the unknown-type
                     // check.
                     if (constValueIntroducesType(cd.value)) out.put(cd.name, {}) catch {};
-                    if (cd.value.data == .fn_decl) self.harvestScopeDecls(cd.value.data.fn_decl.body, out);
+                    if (cd.value.data == .fn_decl and self.isMainFileDecl(decl)) self.harvestScopeDecls(cd.value.data.fn_decl.body, out);
                 },
                 .struct_decl => |sd| out.put(sd.name, {}) catch {},
                 .error_set_decl => |esd| out.put(esd.name, {}) catch {},
-                .fn_decl => |fd| self.harvestScopeDecls(fd.body, out),
+                .fn_decl => |fd| if (self.isMainFileDecl(decl)) self.harvestScopeDecls(fd.body, out),
                 else => {},
             }
         }
@@ -621,7 +706,7 @@ pub const UnknownTypeChecker = struct {
                 self.harvestScopeDecls(nc.rhs, out);
             },
             .deref_expr => |de| self.harvestScopeDecls(de.operand, out),
-            .postfix_cast => |pc| self.harvestScopeDecls(pc.operand, out),
+            .cast_expr => |pc| self.harvestScopeDecls(pc.operand, out),
             .try_expr => |te| self.harvestScopeDecls(te.operand, out),
             .catch_expr => |ce| {
                 self.harvestScopeDecls(ce.operand, out);
@@ -718,6 +803,8 @@ pub const UnknownTypeChecker = struct {
         defer in_scope.shrinkRetainingCapacity(save_s);
         defer type_vals.shrinkRetainingCapacity(save_v);
         for (type_params) |tp| in_scope.append(self.alloc, tp) catch {};
+        const save_l = self.local_values.items.len;
+        defer self.local_values.shrinkRetainingCapacity(save_l);
         // Value params declared `: Type` (no `$`) — using one in a type position
         // is the $-prefix-in-cast-position misuse; track them so
         // `checkTypeNodeForUnknown` rejects the reference.
@@ -731,6 +818,7 @@ pub const UnknownTypeChecker = struct {
         }
         for (params) |p| self.checkTypeNodeForUnknown(p.type_expr, declared, in_scope.items, type_vals.items, false);
         for (params) |p| if (p.default_expr) |default| self.walkBodyTypes(default, declared, in_scope, type_vals);
+        for (params) |p| self.local_values.append(self.alloc, p.name) catch {};
         if (return_type) |rt| self.checkTypeNodeForUnknown(rt, declared, in_scope.items, type_vals.items, false);
         self.walkBodyTypes(body, declared, in_scope, type_vals);
     }
@@ -767,9 +855,13 @@ pub const UnknownTypeChecker = struct {
         type_vals: *std.ArrayList([]const u8),
     ) void {
         switch (node.data) {
-            .block => |b| for (b.stmts) |s| {
-                self.walkBodyTypes(s, declared, in_scope, type_vals);
-                if (self.lowering) |l| if (static_branch.staticallyDiverges(s, l.cpuArch())) break;
+            .block => |b| {
+                const save_l = self.local_values.items.len;
+                defer self.local_values.shrinkRetainingCapacity(save_l);
+                for (b.stmts) |s| {
+                    self.walkBodyTypes(s, declared, in_scope, type_vals);
+                    if (self.lowering) |l| if (static_branch.staticallyDiverges(s, l.cpuArch())) break;
+                }
             },
             .if_expr => |ie| {
                 self.walkBodyTypes(ie.condition, declared, in_scope, type_vals);
@@ -853,10 +945,12 @@ pub const UnknownTypeChecker = struct {
             .var_decl => |vd| {
                 if (vd.type_annotation) |ta| self.checkTypeNodeForUnknown(ta, declared, in_scope.items, type_vals.items, false);
                 if (vd.value) |v| self.walkBodyTypes(v, declared, in_scope, type_vals);
+                self.local_values.append(self.alloc, vd.name) catch {};
             },
             .const_decl => |cd| {
                 if (cd.type_annotation) |ta| self.checkTypeNodeForUnknown(ta, declared, in_scope.items, type_vals.items, false);
                 self.walkBodyTypes(cd.value, declared, in_scope, type_vals);
+                self.local_values.append(self.alloc, cd.name) catch {};
             },
             .struct_decl,
             .union_decl,
@@ -940,8 +1034,8 @@ pub const UnknownTypeChecker = struct {
                 self.walkBodyTypes(nc.rhs, declared, in_scope, type_vals);
             },
             .deref_expr => |de| self.walkBodyTypes(de.operand, declared, in_scope, type_vals),
-            // Postfix cast: the written target is a TYPE position.
-            .postfix_cast => |pc| {
+            // A cast: the written target is a TYPE position.
+            .cast_expr => |pc| {
                 self.walkBodyTypes(pc.operand, declared, in_scope, type_vals);
                 self.checkTypeNodeForUnknown(pc.type_expr, declared, in_scope.items, type_vals.items, false);
             },
@@ -1256,7 +1350,20 @@ pub const UnknownTypeChecker = struct {
                 return;
             }
         }
+        if (self.namesValue(name)) {
+            self.diagnostics.addFmt(.err, span, "'{s}' is not a type", .{name});
+            return;
+        }
         self.diagnostics.addFmt(.err, span, "unknown type '{s}'", .{name});
+    }
+
+    /// TRUE when `name` is bound as a value: a local of a body walked so far,
+    /// a module-scope constant or variable, or a function.
+    fn namesValue(self: UnknownTypeChecker, name: []const u8) bool {
+        for (self.local_values.items) |v| if (std.mem.eql(u8, v, name)) return true;
+        return self.index.lookup(.module_const, name) != null or
+            self.index.lookup(.global, name) != null or
+            self.index.lookup(.function, name) != null;
     }
 
     /// Reject a value binding (local/global `var` or a parameter) spelled as a

@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
+@import "modules/std/http/wire.sx";
 @import "modules/std/test.sx";
 
 private contains :: (hay: string, needle: string) -> bool {
@@ -43,6 +44,28 @@ private endsWith :: (hay: string, tail: string) -> bool {
         i += 1;
     }
     true
+}
+
+// Runs the server of a test as a task of `context.io`.
+private Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    // Stops the server and waits for its `run`.
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// Gives the server task `ms` milliseconds.
+private pump :: (ms: i64) {
+    context.io.sleep(io.ms(ms)) catch {};
 }
 
 private dialPort :: (port: i64) -> i32 {
@@ -92,7 +115,7 @@ private roundtripFixed :: (srv: *http.Server, reqtext: string, scratch: [*]u8, c
     tries := 0;
     out := "";
     while tries < 4000 {
-        srv.tick(2) catch {};
+        pump(2);
         n, re := socket.readNb(fd, *scratch[total], cap - total);
         if !re { total += n; }
         else if re == .Closed { out = string{ ptr = scratch, len = total }; break; }
@@ -111,7 +134,7 @@ private roundtripClose :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64)
     stall : i64 = 0;
     done := false;
     while !done and stall < 400 {
-        srv.tick(1) catch {};
+        pump(1);
         got : i64 = 0;
         while true {
             n, re := socket.readNb(fd, *buf[total], cap - total);
@@ -125,8 +148,8 @@ private roundtripClose :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64)
     string{ ptr = buf, len = total }
 }
 
-private drainNb :: (srv: *http.Server, fd: i32, buf: [*]u8, cap: i64, total: *i64) -> bool {
-    srv.tick(1) catch {};
+private drainNb :: (fd: i32, buf: [*]u8, cap: i64, total: *i64) -> bool {
+    pump(1);
     while true {
         n, re := socket.readNb(fd, *buf[total.*], cap - total.*);
         if !re { total.* += n; continue; }
@@ -147,7 +170,7 @@ private bodyOf :: (r: string) -> string {
     string{ ptr = *r.ptr[he + 4], len = r.len - (he + 4) }
 }
 
-private okHandler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+private okHandler :: (req: *http.Request, resp: *http.Response) {
     resp.body = "ok";
 }
 
@@ -162,8 +185,11 @@ parserHardening :: scope {
             maxHeaders = 20,
             maxHeaderLine = 256,
         };
-        srv := try http.Server.init(cfg, okHandler, 0);
+        srv := try http.Server.init(cfg, okHandler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         buf : [4096]u8 = ---;
 
@@ -197,6 +223,9 @@ parserHardening :: scope {
         r = roundtripFixed(*srv, "POST /ok HTTP/1.1\r\nHost: t\r\nTransfer-Encoding : chunked\r\nContent-Length: 5\r\n\r\nhello", *buf[0], 4096);
         try test.expect(contains(r, "HTTP/1.1 400 Bad Request"), "WS before colon");
 
+        r = roundtripFixed(*srv, "GET /ok HTTP/1.1\r\nHost: t\r\n: empty\r\n\r\n", *buf[0], 4096);
+        try test.expect(contains(r, "HTTP/1.1 400 Bad Request"), "empty field name");
+
         r = roundtripFixed(*srv, "GET /ok HTTP/1.1\r\nHost: example.com:8080\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r, "HTTP/1.1 200 OK"), "value with colon");
 
@@ -206,10 +235,10 @@ parserHardening :: scope {
         r = roundtripFixed(*srv, "GET /ok FOO/1.1\r\nHost: t\r\n\r\n", *buf[0], 4096);
         try test.expect(contains(r, "HTTP/1.1 400 Bad Request"), "malformed version");
 
-        arena := mem.Arena.init(context.allocator, 4096);
+        arena := mem.Arena.init(4096);
         defer arena.deinit();
         push .{ allocator = arena } {
-            big : [*]u8 = context.allocator.allocBytes(700);
+            big : [*]u8 = context.allocator.allocBytes(700, 1);
             f := 0;
             while f < 700 { big[f] = 120; f += 1; }
             longline := concat("GET /ok HTTP/1.1\r\nX-Big: ", concat(string{ ptr = big, len = 700 }, "\r\n\r\n"));
@@ -227,7 +256,7 @@ parserHardening :: scope {
 }
 
 requestBody :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/len" {
             resp.body = intToString(req.body.len);
             return;
@@ -251,7 +280,7 @@ requestBody :: scope {
                 c.write(fd, *reqtext.ptr[sent], n);
                 sent += n;
             }
-            srv.tick(2) catch {};
+            pump(2);
             rn, re := socket.readNb(fd, *scratch[total], 8192 - total);
             if !re { total += rn; }
             else if re == .Closed { out = string{ ptr = scratch, len = total }; break; }
@@ -260,6 +289,21 @@ requestBody :: scope {
         }
         c.close(fd);
         out
+    }
+
+    @test("a chunk size near i64 max gives TOO_BIG under maxBody and NEED_MORE past the bytes at hand") {
+        s := "1\r\na\r\n7fffffffffffffff\r\nxxxxxxxxxxxxxxxx";
+        buf : [64]u8 = ---;
+        @memcpy(*buf[0], s.ptr, s.len);
+        r := decodeChunked(*buf[0], s.len, 1024, .{});
+        try test.expect(r.status == ChunkStatus.TOO_BIG, "size past maxBody");
+
+        t := "1\r\na\r\n7ffffffffffffff0\r\nxxxxxxxxxxxxxxxx";
+        @memcpy(*buf[0], t.ptr, t.len);
+        r = decodeChunked(*buf[0], t.len, 0x7FFFFFFFFFFFFFFF, .{});
+        try test.expect(r.status == ChunkStatus.NEED_MORE, "size past the bytes at hand");
+        try test.expectEqual(r.resumeRp, 6);
+        try test.expectEqual(r.resumeDecoded, 1);
     }
 
     @test("inbound chunked and fixed request bodies decode and enforce maxBody") {
@@ -271,17 +315,20 @@ requestBody :: scope {
             maxConn = 8,
             maxBody = 64,
         };
-        srv := try http.Server.init(cfg, handler, 0);
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
-        scratch : [*]u8 = context.allocator.allocBytes(8192);
+        scratch : [*]u8 = context.allocator.allocBytes(8192, 1);
         defer context.allocator.deallocBytes(scratch);
 
         r := roundtripFixed(*srv, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello", scratch, 8192);
         try test.expect(contains(r, "HTTP/1.1 200 OK"), "fixed status");
         try test.expectEqual(bodyOf(r), "hello");
 
-        ta := mem.Arena.init(context.allocator, 4096);
+        ta := mem.Arena.init(4096);
         req := "";
         push .{ allocator = ta } {
             req = concat(
@@ -324,15 +371,18 @@ requestBody :: scope {
         r = roundtripFixed(*srv, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n100\r\n", scratch, 8192);
         try test.expect(contains(r, "HTTP/1.1 413"), "over-max chunk size");
 
+        r = roundtripFixed(*srv, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n7fffffffffffffff\r\n", scratch, 8192);
+        try test.expect(contains(r, "HTTP/1.1 413"), "chunk size that overflows the decoded length");
+
         fd := dialPort(srv.cfg.port);
         try test.expect(fd >= 0, "dial mid-body");
         partial := "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
         c.write(fd, partial.ptr, partial.len);
         t := 0;
-        while t < 50 { srv.tick(1) catch {}; t += 1; }
+        while t < 50 { pump(1); t += 1; }
         c.close(fd);
         t = 0;
-        while t < 200 { srv.tick(1) catch {}; t += 1; }
+        while t < 200 { pump(1); t += 1; }
         try test.expectEqual(srv.stats().activeConns, 0);
 
         r = roundtripFixed(*srv, "GET /len HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nabc", scratch, 8192);
@@ -363,7 +413,7 @@ fuzzSmoke :: scope {
         }
     }
 
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    handler :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/echo" { resp.body = req.body; return; }
         resp.body = "ok";
     }
@@ -408,13 +458,13 @@ fuzzSmoke :: scope {
             op := rng.upto(9);
             if op == 0 {
                 p := rng.upto(n);
-                dst[p] = rng.upto(256).(u8);
+                dst[p] = rng.upto(256) as u8;
             } else if op == 1 {
                 if n < cap {
                     p := rng.upto(n + 1);
                     k := n;
                     while k > p { dst[k] = dst[k - 1]; k -= 1; }
-                    dst[p] = rng.upto(256).(u8);
+                    dst[p] = rng.upto(256) as u8;
                     n += 1;
                 }
             } else if op == 2 {
@@ -438,7 +488,7 @@ fuzzSmoke :: scope {
                 while scan < n {
                     q := (p + scan) % n;
                     if dst[q] >= 48 and dst[q] <= 57 {
-                        dst[q] = (48 + rng.upto(10)).(u8);
+                        dst[q] = (48 + rng.upto(10)) as u8;
                         break;
                     }
                     scan += 1;
@@ -459,7 +509,7 @@ fuzzSmoke :: scope {
                 p := rng.upto(n);
                 run := 1 + rng.upto(16);
                 k := 0;
-                while k < run and p + k < n { dst[p + k] = rng.upto(256).(u8); k += 1; }
+                while k < run and p + k < n { dst[p + k] = rng.upto(256) as u8; k += 1; }
             }
             o += 1;
         }
@@ -482,7 +532,7 @@ fuzzSmoke :: scope {
                 wn, we := socket.writeNb(fd, *bytes[sent], piece);
                 if !we { sent += wn; }
             }
-            srv.tick(1) catch {};
+            pump(1);
             if total < scap {
                 n, re := socket.readNb(fd, *scratch[total], scap - total);
                 if !re { total += n; }
@@ -518,7 +568,7 @@ fuzzSmoke :: scope {
         tries := 0;
         out := false;
         while tries < 600 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *scratch[total], scap - total);
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -540,12 +590,15 @@ fuzzSmoke :: scope {
             maxHeaders = 50,
             maxHeaderLine = 1024,
         };
-        srv := try http.Server.init(cfg, handler, 0);
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
-        mutbuf : [*]u8 = context.allocator.allocBytes(MUTBUF);
+        mutbuf : [*]u8 = context.allocator.allocBytes(MUTBUF, 1);
         defer context.allocator.deallocBytes(mutbuf);
-        scratch : [*]u8 = context.allocator.allocBytes(8192);
+        scratch : [*]u8 = context.allocator.allocBytes(8192, 1);
         defer context.allocator.deallocBytes(scratch);
 
         rng : Rng = .{ s = SEED };
@@ -577,7 +630,7 @@ splitDelivery :: scope {
         h
     }
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/hdr" {
             resp.body = http.findHeader(req, "x-probe-23");
             return;
@@ -589,7 +642,7 @@ splitDelivery :: scope {
         resp.body = "plain-ok";
     }
 
-    sendSplit :: (srv: *http.Server, fd: i32, s: string, piece: i64) {
+    sendSplit :: (fd: i32, s: string, piece: i64) {
         sent : i64 = 0;
         while sent < s.len {
             want := piece;
@@ -598,18 +651,18 @@ splitDelivery :: scope {
             while off < want {
                 n, we := socket.writeNb(fd, *s.ptr[sent + off], want - off);
                 if !we { off += n; }
-                srv.tick(1) catch {};
+                pump(1);
             }
             sent += want;
-            srv.tick(1) catch {};
+            pump(1);
         }
     }
 
-    readResponse :: (srv: *http.Server, fd: i32, buf: [*]u8, cap: i64) -> string {
+    readResponse :: (fd: i32, buf: [*]u8, cap: i64) -> string {
         total : i64 = 0;
         stall : i64 = 0;
         while stall < 400 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(fd, *buf[total], cap - total);
@@ -648,9 +701,9 @@ splitDelivery :: scope {
 
     @test("heavily split header and chunked delivery parses byte-exact on keep-alive") {
         cap : i64 = 32768;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
-        reqArena := mem.Arena.init(context.allocator, 65536);
+        reqArena := mem.Arena.init(65536);
         defer reqArena.deinit();
 
         cfg : http.Config = .{
@@ -660,8 +713,11 @@ splitDelivery :: scope {
             requestCount = 50,
             maxConn = 4,
         };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         ca := dialPort(srv.cfg.port);
         try test.expect(ca >= 0, "dial failed");
@@ -675,17 +731,17 @@ splitDelivery :: scope {
                 i += 1;
             }
             r1 = concat(r1, "\r\n");
-            sendSplit(*srv, ca, r1, 7);
+            sendSplit(ca, r1, 7);
         }
-        resp1 := readResponse(*srv, ca, rbuf, cap);
+        resp1 := readResponse(ca, rbuf, cap);
         try test.expect(contains(resp1, "HTTP/1.1 200 OK") and contains(resp1, "val-23"), "split-header");
 
         bodyWant : i64 = N_CHUNKS * CHUNK_DATA;
         chk : i64 = 0;
         push .{ allocator = reqArena } {
-            full : [*]u8 = context.allocator.allocBytes(bodyWant);
+            full : [*]u8 = context.allocator.allocBytes(bodyWant, 1);
             i := 0;
-            while i < bodyWant { full[i] = (65 + (i % 26)).(u8); i += 1; }
+            while i < bodyWant { full[i] = (65 + (i % 26)) as u8; i += 1; }
             chk = checksum(string{ ptr = full, len = bodyWant });
 
             r2 := "POST /body HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -697,9 +753,9 @@ splitDelivery :: scope {
                 ci += 1;
             }
             r2 = concat(r2, "0\r\nX-Trailer: ignored\r\n\r\n");
-            sendSplit(*srv, ca, r2, 13);
+            sendSplit(ca, r2, 13);
         }
-        resp2 := readResponse(*srv, ca, rbuf, cap);
+        resp2 := readResponse(ca, rbuf, cap);
         expect2 := "";
         push .{ allocator = reqArena } {
             expect2 = concat(intToString(bodyWant), concat(":", intToString(chk)));
@@ -708,22 +764,25 @@ splitDelivery :: scope {
 
         r3 := "GET /plain HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         c.write(ca, r3.ptr, r3.len);
-        resp3 := readResponse(*srv, ca, rbuf, cap);
+        resp3 := readResponse(ca, rbuf, cap);
         try test.expect(contains(resp3, "HTTP/1.1 200 OK") and contains(resp3, "plain-ok"), "follow-up plain");
     }
 }
 
 hostRequired :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "served"; }
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
     @test("HTTP/1.1 requires exactly one Host header and HTTP/1.0 stays exempt") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         r := roundtripClose(*srv, "GET / HTTP/1.1\r\nX-Other: 1\r\nConnection: close\r\n\r\n", rbuf, cap);
         try test.expect(contains(r, "HTTP/1.1 400"), "missing Host");
@@ -740,18 +799,21 @@ hostRequired :: scope {
 }
 
 targetForms :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         resp.body = concat(req.authority, concat("|", req.path));
     }
 
     @test("request-target origin, absolute, asterisk, and authority forms obey RFC 9112") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         r := roundtripClose(*srv, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
         try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "|/hello"), "origin-form");
@@ -786,23 +848,31 @@ targetForms :: scope {
         r = roundtripClose(*srv, "GET ftp://example.com/ HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
         try test.expect(contains(r, "HTTP/1.1 400"), "ftp scheme");
 
-        cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, threadPoolCount = 1 };
-        srvp := try http.Server.init(cfgp, route, 0);
-        defer srvp.close();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srvp := try http.Server.init(cfgp, route);
+            defer srvp.close();
+            srvpTask : Served = .{ srv = *srvp };
+            srvpTask.start();
+            defer srvpTask.stop();
 
-        r = roundtripClose(*srvp, "GET http://pool.example:9/deep?a=b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "pool.example:9|/deep?a=b"), "pooled absolute");
+            r = roundtripClose(*srvp, "GET http://loop.example:9/deep?a=b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "loop.example:9|/deep?a=b"), "absolute on a worker loop");
 
-        r = roundtripClose(*srvp, "GET http://root.example HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "root.example|/"), "pooled static root");
+            r = roundtripClose(*srvp, "GET http://root.example HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "root.example|/"), "static root on a worker loop");
 
-        r = roundtripClose(*srvp, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "|*"), "pooled OPTIONS *");
+            r = roundtripClose(*srvp, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "|*"), "OPTIONS * on a worker loop");
+        }
     }
 }
 
 expectContinue :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         resp.body = concat("got:", req.body);
     }
 
@@ -814,14 +884,14 @@ expectContinue :: scope {
         if waitFor.len > 0 {
             spins : i64 = 0;
             while spins < 400 {
-                if drainNb(srv, fd, buf, cap, *total) { break; }
+                if drainNb(fd, buf, cap, *total) { break; }
                 if contains(string{ ptr = buf, len = total }, waitFor) { break; }
                 spins += 1;
             }
         } else {
             settle : i64 = 0;
             while settle < 50 {
-                if drainNb(srv, fd, buf, cap, *total) { break; }
+                if drainNb(fd, buf, cap, *total) { break; }
                 settle += 1;
             }
         }
@@ -830,7 +900,7 @@ expectContinue :: scope {
             if third.len > 0 {
                 mid : i64 = 0;
                 while mid < 20 {
-                    if drainNb(srv, fd, buf, cap, *total) { break; }
+                    if drainNb(fd, buf, cap, *total) { break; }
                     mid += 1;
                 }
             }
@@ -840,7 +910,7 @@ expectContinue :: scope {
         done := false;
         prev := total;
         while !done and stall < 400 {
-            done = drainNb(srv, fd, buf, cap, *total);
+            done = drainNb(fd, buf, cap, *total);
             if total > prev { stall = 0; prev = total; } else { stall += 1; }
         }
         c.close(fd);
@@ -849,12 +919,15 @@ expectContinue :: scope {
 
     @test("Expect 100-continue sends one interim for staged bodies and 417 on unknown tokens") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, maxBody = 1024 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         r := staged(*srv,
             "POST /e HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
@@ -909,24 +982,27 @@ headNoBody :: scope {
         n
     }
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/data" { resp.body = "hello world"; return; }
         if req.path == "/nc" { resp.status = 204; resp.body = "junk"; return; }
         if req.path == "/nm" { resp.status = 304; resp.body = "junk"; return; }
-        if req.path == "/stream" { resp.stream(producer, ctx); return; }
-        if req.path == "/hang" { c.usleep(200000); resp.body = "late"; return; }
+        if req.path == "/stream" { resp.stream(producer, @reinterpret(usize, *streamCalls)); return; }
+        if req.path == "/hang" { io.sleep(io.ms(200)) catch {}; resp.body = "late"; return; }
         resp.status = 404;
         resp.body = "nope";
     }
 
-    @test("HEAD, 204, and 304 suppress bodies across inline, streamed, and pooled responses") {
+    @test("HEAD, 204, and 304 suppress the bodies of fixed and streamed responses on tasks and on a worker loop") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, @reinterpret(usize, *streamCalls));
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         r := roundtripClose(*srv, "GET /data HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
         try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "Content-Length: 11") and contains(r, "hello world"), "GET control");
@@ -961,24 +1037,32 @@ headNoBody :: scope {
         try test.expect(contains(r, "streamdata") and contains(r, "0\r\n\r\n"), "GET stream");
         try test.expect(streamCalls > 0, "GET stream pulled");
 
-        cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, threadPoolCount = 1, handlerTimeoutMs = 30 };
-        srvp := try http.Server.init(cfgp, route, @reinterpret(usize, *streamCalls));
-        defer srvp.close();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, handlerTimeoutMs = 30 };
+            srvp := try http.Server.init(cfgp, route);
+            defer srvp.close();
+            srvpTask : Served = .{ srv = *srvp };
+            srvpTask.start();
+            defer srvpTask.stop();
 
-        r = roundtripClose(*srvp, "HEAD /data HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "Content-Length: 11") and !contains(r, "hello world"), "pooled HEAD");
+            r = roundtripClose(*srvp, "HEAD /data HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "Content-Length: 11") and !contains(r, "hello world"), "HEAD on a worker loop");
 
-        streamCalls = 0;
-        r = roundtripClose(*srvp, "HEAD /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "Transfer-Encoding: chunked") and !contains(r, "streamdata") and !contains(r, "0\r\n\r\n"), "pooled HEAD stream");
-        try test.expectEqual(streamCalls, 0);
+            streamCalls = 0;
+            r = roundtripClose(*srvp, "HEAD /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "Transfer-Encoding: chunked") and !contains(r, "streamdata") and !contains(r, "0\r\n\r\n"), "HEAD stream on a worker loop");
+            try test.expectEqual(streamCalls, 0);
 
-        r = roundtripClose(*srvp, "GET /nc HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 204 No Content") and !contains(r, "junk") and !contains(r, "Content-Length"), "pooled 204");
+            r = roundtripClose(*srvp, "GET /nc HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 204 No Content") and !contains(r, "junk") and !contains(r, "Content-Length"), "204 on a worker loop");
 
-        r = roundtripClose(*srvp, "HEAD /hang HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 504 Gateway Timeout"), "hung HEAD 504");
-        try test.expectEqual(countOccurrences(r, "Gateway Timeout"), 1);
+            r = roundtripClose(*srvp, "HEAD /hang HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 504 Gateway Timeout"), "hung HEAD 504");
+            try test.expectEqual(countOccurrences(r, "Gateway Timeout"), 1);
+        }
     }
 }
 
@@ -996,7 +1080,7 @@ dateServerHeader :: scope {
         n
     }
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/stream" {
             resp.stream(producer, 0);
             return;
@@ -1072,12 +1156,15 @@ dateServerHeader :: scope {
 
     @test("responses stamp valid IMF-fixdate Date and optional Server header") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         before := time.nowSecs();
         r := roundtripClose(*srv, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
@@ -1101,20 +1188,28 @@ dateServerHeader :: scope {
         ep = dateEpochOf(r);
         try test.expect(ep >= before - 2 and ep <= after + 2, "error Date");
 
-        cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, threadPoolCount = 1, serverName = "sx-test/1" };
-        srvp := try http.Server.init(cfgp, route, 0);
-        defer srvp.close();
-        before = time.nowSecs();
-        r = roundtripClose(*srvp, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        after = time.nowSecs();
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "\r\nServer: sx-test/1\r\n"), "pooled Server header");
-        ep = dateEpochOf(r);
-        try test.expect(ep >= before - 2 and ep <= after + 2, "pooled Date");
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, serverName = "sx-test/1" };
+            srvp := try http.Server.init(cfgp, route);
+            defer srvp.close();
+            srvpTask : Served = .{ srv = *srvp };
+            srvpTask.start();
+            defer srvpTask.stop();
+            before = time.nowSecs();
+            r = roundtripClose(*srvp, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            after = time.nowSecs();
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "\r\nServer: sx-test/1\r\n"), "Server header on a worker loop");
+            ep = dateEpochOf(r);
+            try test.expect(ep >= before - 2 and ep <= after + 2, "Date on a worker loop");
+        }
     }
 }
 
 connectionTokenList :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) { resp.body = "served"; }
+    route :: (req: *http.Request, resp: *http.Response) { resp.body = "served"; }
 
     exchange :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64, eof: *bool) -> string {
         fd := dialPort(srv.cfg.port);
@@ -1124,7 +1219,7 @@ connectionTokenList :: scope {
         stall : i64 = 0;
         done := false;
         while !done and stall < 200 {
-            srv.tick(1) catch {};
+            pump(1);
             got : i64 = 0;
             while true {
                 n, re := socket.readNb(fd, *buf[total], cap - total);
@@ -1141,12 +1236,15 @@ connectionTokenList :: scope {
 
     @test("Connection header parses comma-separated token lists with OWS") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         eof := false;
         r := exchange(*srv, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close, TE\r\n\r\n", rbuf, cap, *eof);
@@ -1169,7 +1267,7 @@ connectionTokenList :: scope {
 }
 
 headerOws :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         ev := http.findHeader(req, "x-echo");
         if ev.len > 0 {
             resp.body = concat("[", concat(ev, "]"));
@@ -1186,7 +1284,7 @@ headerOws :: scope {
         if waitFor.len > 0 {
             spins : i64 = 0;
             while spins < 400 {
-                if drainNb(srv, fd, buf, cap, *total) { break; }
+                if drainNb(fd, buf, cap, *total) { break; }
                 if contains(string{ ptr = buf, len = total }, waitFor) { break; }
                 spins += 1;
             }
@@ -1196,7 +1294,7 @@ headerOws :: scope {
         done := false;
         prev := total;
         while !done and stall < 400 {
-            done = drainNb(srv, fd, buf, cap, *total);
+            done = drainNb(fd, buf, cap, *total);
             if total > prev { stall = 0; prev = total; } else { stall += 1; }
         }
         c.close(fd);
@@ -1205,12 +1303,15 @@ headerOws :: scope {
 
     @test("header values trim leading and trailing OWS while preserving interior whitespace") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         r := staged(*srv, "POST / HTTP/1.1\r\nHost: t\r\nContent-Length:\t5\r\nConnection: close\r\n\r\nhello", "", "", rbuf, cap);
         try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "got:hello"), "CL-tab");
@@ -1232,7 +1333,7 @@ headerOws :: scope {
 }
 
 pathNormalization :: scope {
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    route :: (req: *http.Request, resp: *http.Response) {
         resp.body = concat("p:", req.path);
     }
 
@@ -1251,14 +1352,17 @@ pathNormalization :: scope {
 
     @test("paths percent-decode and remove dot segments while rejecting traversal and unsafe escapes") {
         cap : i64 = 16384;
-        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        rbuf : [*]u8 = context.allocator.allocBytes(cap, 1);
         defer context.allocator.deallocBytes(rbuf);
 
         cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
-        srv := try http.Server.init(cfg, route, 0);
+        srv := try http.Server.init(cfg, route);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
-        reqArena := mem.Arena.init(context.allocator, 65536);
+        reqArena := mem.Arena.init(65536);
         defer reqArena.deinit();
         push .{ allocator = reqArena } {
             try expectPath(*srv, "/a%20b", "/a b", rbuf, cap);
@@ -1274,15 +1378,23 @@ pathNormalization :: scope {
             try expectPath(*srv, "/a/.", "/a/", rbuf, cap);
         }
 
-        cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10, threadPoolCount = 1 };
-        srvp := try http.Server.init(cfgp, route, 0);
-        defer srvp.close();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfgp : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+            srvp := try http.Server.init(cfgp, route);
+            defer srvp.close();
+            srvpTask : Served = .{ srv = *srvp };
+            srvpTask.start();
+            defer srvpTask.stop();
 
-        r := roundtripClose(*srvp, "GET /x/%41/../y?k=%20 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and endsWith(r, "\r\n\r\np:/x/y?k=%20"), "pooled shrunken path");
+            r := roundtripClose(*srvp, "GET /x/%41/../y?k=%20 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and endsWith(r, "\r\n\r\np:/x/y?k=%20"), "shrunken path on a worker loop");
 
-        r = roundtripClose(*srvp, "GET http://h:8080/a%20b/./z/../c?q=%2F HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
-        try test.expect(contains(r, "HTTP/1.1 200 OK") and endsWith(r, "\r\n\r\np:/a b/c?q=%2F"), "absolute-form canonical path");
+            r = roundtripClose(*srvp, "GET http://h:8080/a%20b/./z/../c?q=%2F HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+            try test.expect(contains(r, "HTTP/1.1 200 OK") and endsWith(r, "\r\n\r\np:/a b/c?q=%2F"), "absolute-form canonical path");
+        }
     }
 }
 
@@ -1293,29 +1405,29 @@ responseWrite :: scope {
     }
 
     impl Allocator for Counting {
-        allocBytes :: (self: *Counting, size: i64) -> *void {
+        allocBytes :: (self: *Counting, size: i64, align: i64) -> *void {
             self.bytes += size;
-            self.inner.allocBytes(size)
+            self.inner.allocBytes(size, align)
         }
         deallocBytes :: (self: *Counting, ptr: *void) { self.inner.deallocBytes(ptr); }
     }
 
     @test("Response.write over HTTP/1 grows its buffer linearly and resets when body is assigned") {
-        arena := mem.Arena.init(context.allocator, 65536);
+        arena := mem.Arena.init(65536);
         defer arena.deinit();
         counting : Counting = .{ inner = arena };
         resp : http.Response = .{};
         part : [512]u8 = ---;
         push .{ allocator = counting } {
             for i in 0..512 {
-                for k in 0..part.len { part[k] = ('a' + i % 26).(u8); }
+                for k in 0..part.len { part[k] = ('a' + i % 26) as u8; }
                 try resp.write(part[..]);
             }
         }
         try test.expectEqual(resp.body.len, 512 * 512);
         same := true;
         for b, k in resp.body, 0.. {
-            if b != ('a' + (k / 512) % 26).(u8) { same = false; }
+            if b != ('a' + (k / 512) % 26) as u8 { same = false; }
         }
         try test.expect(same, "each part in its place");
         try test.expect(counting.bytes <= 4 * resp.body.len, "allocated at most 4 times the body");
@@ -1327,5 +1439,28 @@ responseWrite :: scope {
             try second.write("written");
             try test.expectEqual(second.body, "set, written");
         }
+    }
+
+    @test("Response.write keeps a body of up to 64 bytes inline and joins a longer one") {
+        arena := mem.Arena.init(4096);
+        defer arena.deinit();
+        counting : Counting = .{ inner = arena };
+        resp : http.Response = .{};
+        push .{ allocator = counting } {
+            try resp.writeInt(-9223372036854775807 - 1);
+            try resp.write(" ");
+            try resp.writeInt(0);
+        }
+        try test.expectEqual(counting.bytes, 0);
+        try test.expectEqual(resp.body, "");
+        try test.expectEqual(resp.content(), "-9223372036854775808 0");
+
+        copy := resp;
+        push .{ allocator = counting } {
+            try resp.write(" and forty-four more bytes to go past the end");
+        }
+        try test.expectEqual(resp.body, "-9223372036854775808 0 and forty-four more bytes to go past the end");
+        try test.expectEqual(resp.content(), resp.body);
+        try test.expectEqual(copy.content(), "-9223372036854775808 0");
     }
 }

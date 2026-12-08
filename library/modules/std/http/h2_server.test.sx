@@ -1,22 +1,22 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/test.sx";
 ..io;
 
 inline if @host.os == .macos {
-    tlsp   :: @import "modules/std/http/tls_mbedtls.sx";
+    tls :: @import "modules/std/http/tls.sx";
 
     CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
     KEY  :: "library/modules/std/http/testdata/tls-transport/key.pem";
     HOST :: "client-transport.test";
 
-    srvEntry :: (arg: *void) -> *void abi(.c) {
+    srvEntry :: (arg: *void) -> *void @abi(.c) {
         srv : *http.Server = arg;
-        gpa := GPA.init();
         ev : io.Evented = .{ threadLimit = 0 };
         ev.setup() catch { @panic("no setup of io.Evented"); };
-        push .{ allocator = gpa, io = *ev } { srv.run(); }
+        push .{ io = *ev } { srv.run(); }
         ev.deinit();
         null
     }
@@ -25,11 +25,12 @@ inline if @host.os == .macos {
         State :: struct {
             srv: *http.Server = null;
             canceled: bool = false;
+            entered: i64 = 0;
         }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            st : *State = @reinterpret(*State, ctx);
+        route :: (st: *State, req: *http.Request, resp: *http.Response) {
             if req.path == "/slow" {
+                @atomicStore(i64, *st.entered, 1, .release);
                 io.sleep(io.ms(10000)) catch {
                     st.canceled = true;
                     return;
@@ -38,12 +39,11 @@ inline if @host.os == .macos {
             resp.body = req.path;
         }
 
-        serverMain :: (arg: *void) -> *void abi(.c) {
+        serverMain :: (arg: *void) -> *void @abi(.c) {
             st : *State = arg;
-            gpa := GPA.init();
             ev : io.Evented = .{ threadLimit = 0 };
             ev.setup() catch { @panic("no setup of io.Evented"); };
-            push .{ allocator = gpa, io = *ev } { st.srv.run(); }
+            push .{ io = *ev } { st.srv.run(); }
             ev.deinit();
             null
         }
@@ -56,18 +56,23 @@ inline if @host.os == .macos {
                 defer ev.deinit();
                 push .{ io = *ev } {
                     st : State = .{};
-                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, shutdownTimeoutMs = 5000 };
-                    srv := try http.Server.init(cfg, route, @reinterpret(usize, *st));
+                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, shutdownTimeoutMs = 5000 };
+                    srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
+                    defer srv.close();
                     st.srv = *srv;
                     t := try thread.Thread.spawn(serverMain, *st);
+                    joined := false;
+                    defer { if !joined { srv.stop(); t.join(); } }
                     conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 });
+                    defer conn.close();
                     res := try conn.request(.{ authority = "t", path = "/one" });
+                    defer res.deinit();
                     try test.expectEqual(res.body, "/one");
-                    res.deinit();
 
                     start := time.monoMs();
                     srv.stop();
                     t.join();
+                    joined = true;
                     try test.expect(time.monoMs() - start < 1000, "run returned within 1s of stop");
 
                     start = time.monoMs();
@@ -75,9 +80,6 @@ inline if @host.os == .macos {
                     if !e2 { r2.deinit(); }
                     try test.expect(if e2 then true else false, "request after stop fails");
                     try test.expect(time.monoMs() - start < 1000, "request after stop fails within 1s");
-
-                    conn.close();
-                    srv.close();
                 }
             }
 
@@ -88,32 +90,41 @@ inline if @host.os == .macos {
                 defer ev.deinit();
                 push .{ io = *ev } {
                     st : State = .{};
-                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, shutdownTimeoutMs = 300 };
-                    srv := try http.Server.init(cfg, route, @reinterpret(usize, *st));
+                    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, shutdownTimeoutMs = 200 };
+                    srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
+                    defer srv.close();
                     st.srv = *srv;
                     t := try thread.Thread.spawn(serverMain, *st);
+                    joined := false;
+                    defer { if !joined { srv.stop(); t.join(); } }
                     conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 });
+                    defer conn.close();
                     s := try conn.start(.{ authority = "t", path = "/slow" });
-                    c.usleep(50000);
+                    defer s.close();
+                    waited := 0;
+                    while @atomicLoad(i64, *st.entered, .acquire) == 0 and waited < 3000 {
+                        c.usleep(1000);
+                        waited += 1;
+                    }
                     srv.stop();
                     t.join();
+                    joined = true;
                     try test.expect(st.canceled, "canceled when run returned");
-                    srv.close();
                     start := time.monoMs();
                     _, e := s.next();
                     try test.expect(if e then true else false, "open stream fails");
                     try test.expect(time.monoMs() - start < 1000, "open stream fails within 1s");
-                    s.close();
-                    conn.close();
                 }
             }
         }
     }
 
     h2StopDrains :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
-            if req.path == "/slow" { io.sleep(io.ms(300)) catch { resp.body = "canceled"; return; }; }
+        route :: (entered: *i64, req: *http.Request, resp: *http.Response) {
+            if req.path == "/slow" {
+                @atomicStore(i64, entered, 1, .release);
+                io.sleep(io.ms(150)) catch { resp.body = "canceled"; return; };
+            }
             resp.body = req.path;
         }
 
@@ -122,20 +133,27 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true };
-                srv := try http.Server.init(cfg, route, 0);
-                t := try thread.Thread.spawn(srvEntry, *srv);
+                slowEntered : i64 = 0;
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 };
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ entered = *slowEntered } route(entered, req, resp));
                 defer srv.close();
+                t := try thread.Thread.spawn(srvEntry, *srv);
+                joined := false;
+                defer { if !joined { srv.stop(); t.join(); } }
 
                 conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 5000 });
                 defer conn.close();
                 res := try conn.request(.{ authority = "t", path = "/one" });
+                defer res.deinit();
                 try test.expectEqual(res.body, "/one");
-                res.deinit();
 
                 s := try conn.start(.{ authority = "t", path = "/slow" });
                 defer s.close();
-                c.usleep(50000);
+                waited := 0;
+                while @atomicLoad(i64, *slowEntered, .acquire) == 0 and waited < 3000 {
+                    c.usleep(1000);
+                    waited += 1;
+                }
                 start := time.monoMs();
                 srv.stop();
                 out : List(u8) = .{};
@@ -150,6 +168,7 @@ inline if @host.os == .macos {
                 }
                 try test.expectEqual(string{ ptr = out.items.ptr, len = out.len }, "/slow");
                 t.join();
+                joined = true;
                 try test.expect(time.monoMs() - start < 2000, "run returned within 2s of stop");
                 r2, e2 := conn.request(.{ authority = "t", path = "/after" });
                 if !e2 { r2.deinit(); }
@@ -159,8 +178,7 @@ inline if @host.os == .macos {
     }
 
     h2Header500 :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
+        route :: (req: *http.Request, resp: *http.Response) {
             v := http.findHeader(req, "x-long");
             whole := v.len == 500;
             for ch in v { if ch != 'x' { whole = false; } }
@@ -172,8 +190,8 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true };
-                srv := try http.Server.init(cfg, route, 0);
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 };
+                srv := try http.Server.init(cfg, route);
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -196,33 +214,28 @@ inline if @host.os == .macos {
     }
 
     h2TlsAlpn :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
+        route :: (req: *http.Request, resp: *http.Response) {
             resp.body = format("{} {} over {}", req.method, req.path, req.version);
         }
 
         @test("http.Server over TLS serves H2 via ALPN and falls back to HTTP/1.1") {
-            ts : tlsp.TlsServer = .{};
-            try ts.setupFiles(CERT, KEY, context.allocator);
+            ts := try tls.Server.fromFiles(CERT, KEY, .{ alpn = .["h2", "http/1.1"] });
             defer ts.deinit();
-            ts.setAlpn(.["h2", "http/1.1"]);
 
             roots := try fs.readFile(CERT);
             defer context.allocator.deallocBytes(roots.ptr);
-            h2 : tlsp.TlsClientConfig = .{};
-            try h2.setup(.ca{roots}, alpn = .["h2"]);
+            h2 := try tls.Client.init(.ca{roots}, .{ alpn = .["h2"] });
             defer h2.deinit();
 
-            plain : tlsp.TlsClientConfig = .{};
-            try plain.setupFiles(CERT, context.allocator);
+            plain := try tls.Client.init(.caFile{CERT});
             defer plain.deinit();
 
             ev : io.Evented = .{ threadLimit = 0 };
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, tls = *ts };
-                srv := try http.Server.init(cfg, route, 0);
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, tls = ts };
+                srv := try http.Server.init(cfg, route);
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -230,7 +243,7 @@ inline if @host.os == .macos {
                     srv.close();
                 }
 
-                conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ tls = *h2, tlsHost = HOST, ioTimeoutMs = 5000 });
+                conn := try http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ tls = h2, tlsHost = HOST, ioTimeoutMs = 5000 });
                 {
                     defer conn.close();
                     r1 := try conn.request(.{ authority = HOST, path = "/first" });
@@ -246,7 +259,7 @@ inline if @host.os == .macos {
 
                 url := format("https://127.0.0.1:{}/plain", srv.cfg.port);
                 defer mem.free(context.allocator, url);
-                rp := try http.Client.fetch("GET", url, "", .none, .{ tls = *plain, tlsHost = HOST });
+                rp := try http.Client.fetch("GET", url, "", .none, .{ tls = plain, tlsHost = HOST });
                 defer rp.deinit();
                 try test.expectEqual(rp.status, 200);
                 try test.expectEqual(rp.body, "GET /plain over HTTP/1.1");
@@ -261,8 +274,7 @@ inline if @host.os == .macos {
             canceled: i64 = 0;
         }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            st : *State = @reinterpret(*State, ctx);
+        route :: (st: *State, req: *http.Request, resp: *http.Response) {
             if req.path == "/echo" {
                 got : List(u8) = .{};
                 buf : [4096]u8 = ---;
@@ -302,12 +314,11 @@ inline if @host.os == .macos {
             resp.body = format("{} {}", req.method, req.path);
         }
 
-        serverMain :: (arg: *void) -> *void abi(.c) {
+        serverMain :: (arg: *void) -> *void @abi(.c) {
             st : *State = arg;
-            gpa := GPA.init();
             ev : io.Evented = .{ threadLimit = 0 };
             ev.setup() catch { @panic("no setup of io.Evented"); };
-            push .{ allocator = gpa, io = *ev } { st.srv.run(); }
+            push .{ io = *ev } { st.srv.run(); }
             ev.deinit();
             null
         }
@@ -339,8 +350,8 @@ inline if @host.os == .macos {
             defer ev.deinit();
             push .{ io = *ev } {
                 st : State = .{};
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, streamRequestBody = true, h2MaxStreams = 4 };
-                srv := try http.Server.init(cfg, route, @reinterpret(usize, *st));
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, streamRequestBody = true, h2MaxStreams = 4 };
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
                 st.srv = *srv;
                 t := try thread.Thread.spawn(serverMain, *st);
                 defer {
@@ -375,7 +386,7 @@ inline if @host.os == .macos {
                     // 1 MiB echoed body with trailers
                     big := context.allocator.alloc(u8, 1048576);
                     defer context.allocator.free(big);
-                    for i in 0..big.len { big[i] = ('a' + i % 26).(u8); }
+                    for i in 0..big.len { big[i] = ('a' + i % 26) as u8; }
                     e := try conn.start(.{ method = "POST", authority = "t", path = "/echo" }, true);
                     defer e.close();
                     try e.send(big, true);
@@ -437,8 +448,7 @@ inline if @host.os == .macos {
             w: i32;
         }
 
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            st : *State = @reinterpret(*State, ctx);
+        route :: (st: *State, req: *http.Request, resp: *http.Response) {
             if req.path == "/wait" {
                 ready := socket.awaitReady(st.r, .read, time.monoNs() + 8000 * 1000000) catch { return; };
                 b : [1]u8 = ---;
@@ -495,10 +505,10 @@ inline if @host.os == .macos {
             push .{ io = *ev } {
                 st : State = .{ r = fds[0], w = fds[1] };
                 cfg : http.Config = .{
-                    port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true,
-                    timeoutKeepaliveMs = 100, requestCount = 2, h2IdleTimeoutMs = 1500,
+                    port = 0, bindAddr = "127.0.0.1", maxConn = 8,
+                    timeoutKeepaliveMs = 30, requestCount = 2, h2IdleTimeoutMs = 500,
                 };
-                srv := try http.Server.init(cfg, route, @reinterpret(usize, *st));
+                srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ st = *st } route(st, req, resp));
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -523,34 +533,34 @@ inline if @host.os == .macos {
 
                 sleepy := try conn.start(.{ authority = "t", path = "/sleepy" });
                 sawSleeping := false;
-                for _ in 0..200 {
+                for _ in 0..1000 {
                     res := try conn.request(.{ authority = "t", path = "/stats" });
                     if res.body == "sleeping 1 canceled 0" { sawSleeping = true; }
                     res.deinit();
                     if sawSleeping { break; }
-                    c.usleep(10000);
+                    c.usleep(2000);
                 }
                 try test.expect(sawSleeping, "sleepy handler parked");
                 sleepy.cancel();
                 sleepy.close();
 
                 sawCanceled := false;
-                for _ in 0..200 {
+                for _ in 0..1000 {
                     res := try conn.request(.{ authority = "t", path = "/stats" });
                     if res.body == "sleeping 0 canceled 1" { sawCanceled = true; }
                     res.deinit();
                     if sawCanceled { break; }
-                    c.usleep(10000);
+                    c.usleep(2000);
                 }
                 try test.expect(sawCanceled, "reset canceled handler sleep");
 
                 for _ in 0..4 {
-                    c.usleep(250000);
+                    c.usleep(50000);
                     res := try conn.request(.{ authority = "t", path = "/fast" });
                     try test.expectEqual(res.body, "fast");
                     res.deinit();
                 }
-                c.usleep(3000000);
+                c.usleep(700000);
                 rAfter, eAfter := conn.request(.{ authority = "t", path = "/fast" });
                 if !eAfter { rAfter.deinit(); }
                 try test.expect(if eAfter then true else false, "request after h2IdleTimeoutMs fails");
@@ -559,8 +569,7 @@ inline if @host.os == .macos {
     }
 
     h2ReadBody :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
+        route :: (req: *http.Request, resp: *http.Response) {
             buf : [4096]u8 = ---;
             total := 0;
             sum := 0;
@@ -579,8 +588,8 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, streamRequestBody = true };
-                srv := try http.Server.init(cfg, route, 0);
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, streamRequestBody = true };
+                srv := try http.Server.init(cfg, route);
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -592,7 +601,7 @@ inline if @host.os == .macos {
                 defer context.allocator.free(body);
                 sum := 0;
                 for i in 0..body.len {
-                    body[i] = ('a' + i % 26).(u8);
+                    body[i] = ('a' + i % 26) as u8;
                     sum += body[i];
                 }
                 try test.expectEqual(sum, 10949956);
@@ -608,8 +617,7 @@ inline if @host.os == .macos {
     }
 
     h2NegativeWindow :: scope {
-        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
+        route :: (req: *http.Request, resp: *http.Response) {
             part : [1000]u8 = ---;
             for i in 0..part.len { part[i] = 'a'; }
             resp.write(part[..]) catch { return; };
@@ -620,8 +628,7 @@ inline if @host.os == .macos {
             }
         }
 
-        bigRoute :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := ctx;
+        bigRoute :: (req: *http.Request, resp: *http.Response) {
             if req.path == "/big" {
                 big := context.allocator.alloc(u8, 200000);
                 for i in 0..big.len { big[i] = 'b'; }
@@ -646,19 +653,19 @@ inline if @host.os == .macos {
 
         readFrame :: (fd: i32) -> ?Frame {
             head := readExact(fd, 9) ?? { return null; };
-            length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+            length := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
             payload := readExact(fd, length) ?? { return null; };
             Frame{
                 kind = head[3], flags = head[4],
-                stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+                stream = (head[5] as i64 << 24) | (head[6] as i64 << 16) | (head[7] as i64 << 8) | head[8] as i64,
                 payload = payload,
             }
         }
 
         writeFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) {
             head : [9]u8 = .[
-                (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
-                (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+                (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8, kind as u8, flags as u8,
+                (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
             ];
             c.write(fd, head[..].ptr, 9);
             if payload.len > 0 { c.write(fd, payload.ptr, payload.len); }
@@ -669,8 +676,8 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true, streamRequestBody = true };
-                srv := try http.Server.init(cfg, route, 0);
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, streamRequestBody = true };
+                srv := try http.Server.init(cfg, route);
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -678,7 +685,7 @@ inline if @host.os == .macos {
                     srv.close();
                 }
 
-                arena := mem.Arena.init(context.allocator, 16384);
+                arena := mem.Arena.init(16384);
                 defer arena.deinit();
                 push .{ allocator = arena } {
                     addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
@@ -710,7 +717,7 @@ inline if @host.os == .macos {
                     while true {
                         f := readFrame(fd) ?? { return test.expect(false, "ended before END_STREAM"); };
                         if f.stream != 1 { continue; }
-                        if f.kind == 0x0 and (f.flags & 0x1) != 0 {
+                        if f.kind == 0x0 and f.flags & 0x1 != 0 {
                             endPayloadLen = f.payload.len;
                             break;
                         }
@@ -726,8 +733,8 @@ inline if @host.os == .macos {
             ev.setup() catch { @panic("no setup of io.Evented"); };
             defer ev.deinit();
             push .{ io = *ev } {
-                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true };
-                srv := try http.Server.init(cfg, bigRoute, 0);
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 };
+                srv := try http.Server.init(cfg, bigRoute);
                 t := try thread.Thread.spawn(srvEntry, *srv);
                 defer {
                     srv.stop();
@@ -735,7 +742,7 @@ inline if @host.os == .macos {
                     srv.close();
                 }
 
-                arena := mem.Arena.init(context.allocator, 16384);
+                arena := mem.Arena.init(16384);
                 defer arena.deinit();
                 push .{ allocator = arena } {
                     addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
@@ -768,11 +775,791 @@ inline if @host.os == .macos {
                     while true {
                         f := readFrame(fd) ?? { return test.expect(false, "ended before the end of stream 3"); };
                         if f.kind == 0x0 and f.stream == 1 { data1 += 1; }
-                        if f.stream == 3 and (f.flags & 0x1) != 0 { break; }
+                        if f.stream == 3 and f.flags & 0x1 != 0 { break; }
                     }
                     try test.expectEqual(data1, 0);
                 }
             }
         }
+    }
+
+    h2WrittenBody :: scope {
+        route :: (req: *http.Request, resp: *http.Response) {
+            _ := req;
+            resp.writeInt(12345) catch { return; };
+        }
+
+        // The frames of stream `id` after a request of `method`, up to the
+        // frame with END_STREAM, as "HEADERS content-length 5 | DATA 12345 end".
+        exchange :: (fd: i32, decoder: *http.HpackDecoder, id: i64, method: string) -> string {
+            fields : [4]http.H2Header = .[
+                .{ name = ":method", value = method }, .{ name = ":scheme", value = "http" },
+                .{ name = ":path", value = "/" }, .{ name = ":authority", value = "t" },
+            ];
+            h2NegativeWindow.writeFrame(fd, 0x1, 0x5, id, http.hpackEncode(fields[..]));
+            out := StringBuilder.init();
+            while true {
+                f := h2NegativeWindow.readFrame(fd) ?? {
+                    out.write("| closed");
+                    break;
+                };
+                if f.stream != id { continue; }
+                if out.bytes.len > 0 { out.write(" | "); }
+                if f.kind == 0x1 {
+                    out.write("HEADERS");
+                    got := decoder.fields(f.payload) catch {
+                        out.write(" undecodable");
+                        break;
+                    };
+                    for h in got {
+                        if h.name == "content-length" { out.write(format(" content-length {}", h.value)); }
+                    }
+                } else if f.kind == 0x0 {
+                    out.write(format("DATA {}", f.payload));
+                } else {
+                    out.write(format("frame {}", f.kind));
+                }
+                if f.flags & 0x1 != 0 {
+                    out.write(" end");
+                    break;
+                }
+            }
+            out.finish()
+        }
+
+        @test("H2 handler that writes a short body and returns sends it with its content-length in one DATA frame, and none to HEAD") {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 };
+                srv := try http.Server.init(cfg, route);
+                t := try thread.Thread.spawn(srvEntry, *srv);
+                defer {
+                    srv.stop();
+                    t.join();
+                    srv.close();
+                }
+
+                arena := mem.Arena.init(16384);
+                defer arena.deinit();
+                push .{ allocator = arena } {
+                    addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
+                    fd := try socket.connect(*addr);
+                    defer c.close(fd);
+                    socket.setIoTimeout(fd, 5000);
+
+                    preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                    c.write(fd, preface.ptr, preface.len);
+                    h2NegativeWindow.writeFrame(fd, 0x4, 0, 0, .[]);
+                    decoder := http.HpackDecoder.init();
+                    get := exchange(fd, *decoder, 1, "GET");
+                    head := exchange(fd, *decoder, 3, "HEAD");
+                    try test.expectEqual(format("GET: {} / HEAD: {}", get, head), "GET: HEADERS content-length 5 | DATA 12345 end / HEAD: HEADERS content-length 5 end");
+                }
+            }
+        }
+    }
+}
+
+h2s :: @import "modules/std/http/h2_server.sx";
+
+// A connection on Tier 1 that the test drives turn by turn: the handlers
+// never run, and each stream that the test marks as started stands for a
+// handler that runs off the reactor until the test calls `offReactorDone`.
+h2ResetRaces :: scope {
+    route :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
+        resp.body = "ok";
+    }
+
+    kick :: (ctx: usize, h: *h2s.H2ServerConn) {
+        _ := ctx;
+        _ := h;
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) {
+        _ := ctx;
+        _ := slot;
+        _ := gen;
+    }
+
+    Rig :: struct {
+        h: *h2s.H2ServerConn;
+        peer: i32;
+        server: i32;
+        live: i64 = 0;
+        liveWord: u32 = 0;
+    }
+
+    begin :: (rig: *Rig, streamBody: bool) -> ! {
+        try beginTimed(rig, streamBody, null, null);
+    }
+
+    // One thread drives both ends, so each socket buffer holds a whole
+    // exchange of a test. A socketpair of macOS has 8 KiB in each direction.
+    RIG_BUFFER :i32: 131072;
+
+    beginTimed :: (rig: *Rig, streamBody: bool, idleMs: ?i64, writeMs: ?i64) -> ! {
+        pair : [2]i32 = .[0, 0];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        for fd in pair {
+            size := RIG_BUFFER;
+            try test.expectEqual(socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_SNDBUF, *size, 4), 0);
+            try test.expectEqual(socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_RCVBUF, *size, 4), 0);
+        }
+        rig.peer = pair[0];
+        rig.server = pair[1];
+        opts : h2s.H2ServeOpts = .{
+            handler = route, maxStreams = 4, idleTimeoutMs = idleMs, writeTimeoutMs = writeMs,
+            streamBody = streamBody, maxBody = 65536, maxHeaderBlock = 65536, serverName = "t",
+            ended = ended, endedCtx = 0, slot = 0, gen = 0,
+            kick = kick, live = *rig.live, liveWord = *rig.liveWord,
+        };
+        rig.h = h2s.H2ServerConn.open(context.allocator, rig.server, null, opts, .[]);
+        pre := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        c.write(rig.peer, pre.ptr, pre.len);
+        try frame(rig, 4, 0, 0, .[]);
+        try turn(rig);
+    }
+
+    frame :: (rig: *Rig, kind: i64, flags: i64, stream: i64, payload: []u8) -> ! {
+        head : [9]u8 = .[
+            (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8, kind as u8, flags as u8,
+            (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+        ];
+        try test.expectEqual(c.write(rig.peer, head[..].ptr, 9), 9);
+        if payload.len > 0 { try test.expectEqual(c.write(rig.peer, payload.ptr, payload.len), payload.len); }
+    }
+
+    // HEADERS of a GET on `stream`, with END_STREAM where `end`.
+    open :: (rig: *Rig, stream: i64, end: bool) -> ! {
+        block := http.hpackEncode(.[
+            .{ name = ":method", value = "GET" },
+            .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+        defer context.allocator.free(block);
+        try frame(rig, 1, if end then 5 else 4, stream, block);
+        try turn(rig);
+    }
+
+    reset :: (rig: *Rig, stream: i64) -> ! {
+        code : [4]u8 = .[0, 0, 0, 8];
+        try frame(rig, 3, 0, stream, code[..]);
+        try turn(rig);
+    }
+
+    // Reads the frames that the peer wrote, and takes them.
+    turn :: (rig: *Rig) -> ! {
+        try test.expect(rig.h.read() != null);
+        onLoop := rig.h.process() catch { return test.expect(false); };
+        try test.expect(onLoop);
+    }
+
+    // The handler of each stream of `toStart` starts off the reactor.
+    dispatch :: (rig: *Rig) -> List(*h2s.H2ServerStream) {
+        out : List(*h2s.H2ServerStream) = .{};
+        h := rig.h;
+        while h.toStartAt < h.toStart.len {
+            s := h.toStart.items[h.toStartAt];
+            h.toStartAt += 1;
+            s.started = true;
+            _ = h.refs.fetchAdd(1, .relaxed);
+            h.offReactor += 1;
+            rig.live += 1;
+            out.append(s);
+        }
+        out
+    }
+
+    // The handler of `s` gave work: `s` goes on `attention`.
+    queue :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        s.attnQueued.store(1, .seqCst);
+        s.attnNext = rig.h.attention.load(.relaxed);
+        rig.h.attention.store(s, .seqCst);
+    }
+
+    returns :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, body = "ok", stream = s };
+        }
+        rig.h.offReactorDone(s);
+    }
+
+    // The handler of `s` is past its timeout.
+    overdue :: (rig: *Rig, s: *h2s.H2ServerStream) {
+        at := time.monoNs() - 1;
+        s.handlerDeadline = at;
+        rig.h.handlerDue = at;
+    }
+
+    close :: (rig: *Rig) {
+        rig.h.stopping.store(true, .release);
+        rig.h.end();
+        rig.h.release();
+        c.close(rig.peer);
+        c.close(rig.server);
+    }
+
+    @test("a reset of an h2 stream whose handler returned off the reactor ends the stream once") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        try reset(*rig, 1);
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.streams.len, 0);
+        try test.expectEqual(rig.h.goneLive, 0);
+        try test.expectEqual(rig.live, 0);
+        close(*rig);
+    }
+
+    @test("a reset h2 stream whose handler is on the attention list goes to no new stream before the connection took it") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        try open(*rig, 5, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        // Each handler gave work: stream 5 first, then stream 1.
+        queue(*rig, started.items[1]);
+        queue(*rig, started.items[0]);
+        try reset(*rig, 1);
+        returns(*rig, started.items[0]);
+        try open(*rig, 7, true);
+        rig.h.takeWork();
+        try test.expectEqual(started.items[1].attnQueued.load(.seqCst), 0);
+        late := dispatch(*rig);
+        defer late.deinit();
+        try test.expect(late.items[0] != started.items[0]);
+        returns(*rig, started.items[1]);
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.streams.len, 0);
+        close(*rig);
+    }
+
+    @test("a cancel of an h2 stream that waits to start leaves the started streams before the cursor") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        try open(*rig, 1, true);
+        first := dispatch(*rig);
+        defer first.deinit();
+        // The handler of stream 1 parked: the turn ends with the cursor
+        // after it. Its stream goes back to `spare` before the next turn.
+        returns(*rig, first.items[0]);
+        rig.h.takeWork();
+        try open(*rig, 3, false);
+        try open(*rig, 5, false);
+        try reset(*rig, 3);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 1);
+        try test.expectEqual(rig.h.toStart.items[rig.h.toStartAt].id, 5);
+        late := dispatch(*rig);
+        defer late.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        rig.h.flag(late.items[0]);
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 peer that resets each stream while its handler runs gets ENHANCE_YOUR_CALM past twice the stream limit") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        running : List(*h2s.H2ServerStream) = .{};
+        defer running.deinit();
+        id := 1;
+        while id < 20 {
+            try open(*rig, id, true);
+            got := dispatch(*rig);
+            for s in got.items { running.append(s); }
+            got.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            if rig.h.streams.len > 0 { try reset(*rig, id); }
+            id += 2;
+        }
+        try test.expectEqual(running.len, 8);
+        try test.expectEqual(rig.h.goneLive, 8);
+        for s in running.items { returns(*rig, s); }
+        rig.h.takeWork();
+        try test.expectEqual(rig.h.goneLive, 0);
+        try test.expect(rig.h.spare.len <= 4);
+        try open(*rig, 21, true);
+        try test.expectEqual(rig.h.streams.len, 1);
+        late := dispatch(*rig);
+        defer late.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, late.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+    @test("the write timeout of an h2 504 that waits for the socket counts from its first write") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try beginTimed(*rig, false, null, 100);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        try test.expect(rig.h.write());
+        c.usleep(150000);
+        // The socket takes no more bytes.
+        try test.expect(socket.setNonblocking(rig.server));
+        junk : [4096]u8 = ---;
+        @memset(*junk[0], 0, 4096);
+        while true {
+            _, e := socket.writeNb(rig.server, *junk[0], 4096);
+            if e { break; }
+        }
+        overdue(*rig, started.items[0]);
+        try test.expect(rig.h.timer(time.monoNs()));
+        try test.expect(rig.h.pending() > 0);
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 connection whose last handler passed its timeout is idle from the 504") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try beginTimed(*rig, false, 100, null);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        c.usleep(150000);
+        overdue(*rig, started.items[0]);
+        try test.expect(rig.h.timer(time.monoNs()));
+        try test.expectEqual(rig.h.streams.len, 0);
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a draining h2 connection whose last handler passed its timeout ends at that timer") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        rig.h.goaway(http.H2_NO_ERROR);
+        overdue(*rig, started.items[0]);
+        try test.expect(!rig.h.timer(time.monoNs()));
+        try test.expect(rig.h.dead.load(.acquire));
+        returns(*rig, started.items[0]);
+        rig.h.release();
+        c.close(rig.peer);
+        c.close(rig.server);
+    }
+
+    // The error code of the RST_STREAM that the connection sent on
+    // `stream`; null where it sent none.
+    resetCode :: (rig: *Rig, stream: i64) -> (?i64, !) {
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf : [16384]u8 = ---;
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            id := ((buf[at + 5] & 0x7f) as i64 << 24) | (buf[at + 6] as i64 << 16) | (buf[at + 7] as i64 << 8) | buf[at + 8] as i64;
+            if buf[at + 3] == 3 and id == stream and len == 4 and at + 13 <= got {
+                return (buf[at + 9] as i64 << 24) | (buf[at + 10] as i64 << 16) | (buf[at + 11] as i64 << 8) | buf[at + 12] as i64;
+            }
+            at += 9 + len;
+        }
+        null
+    }
+
+    // A request of `fields` on stream 1 starts no handler, and its stream
+    // ends with RST_STREAM PROTOCOL_ERROR.
+    refused :: (fields: []http.H2Header) -> ! {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        block := http.hpackEncode(fields);
+        try frame(*rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(*rig);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 0);
+        try test.expectEqual(rig.h.streams.len, 0);
+        code := (try resetCode(*rig, 1)) ?? { return test.expect(false, "no RST_STREAM on stream 1"); };
+        try test.expectEqual(code, http.H2_PROTOCOL_ERROR);
+        close(*rig);
+    }
+
+    // A request of `fields` on stream 1 starts its handler.
+    served :: (fields: []http.H2Header) -> ! {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        block := http.hpackEncode(fields);
+        try frame(*rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(*rig);
+        started := dispatch(*rig);
+        defer started.deinit();
+        try test.expectEqual(started.len, 1);
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 server announces a 1 MiB stream window and takes a 32 KiB DATA frame") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        rig.h.queueSettings();
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        got : [256]u8 = ---;
+        n, e := socket.readNb(rig.peer, *got[0], got.len);
+        try test.expect(!e);
+        // The SETTINGS ACK of the SETTINGS of `begin` leads.
+        at := 9;
+        try test.expect(n >= at + 9 + 18 + 9 + 4);
+        try test.expectEqual(got[at + 3], 4);
+        p := at + 9;
+        window := (got[p + 8] as i64 << 24) | (got[p + 9] as i64 << 16) | (got[p + 10] as i64 << 8) | got[p + 11] as i64;
+        frameMax := (got[p + 14] as i64 << 24) | (got[p + 15] as i64 << 16) | (got[p + 16] as i64 << 8) | got[p + 17] as i64;
+        try test.expectEqual(window, 1048576);
+        try test.expectEqual(frameMax, 65536);
+        w := p + 18;
+        try test.expectEqual(got[w + 3], 8);
+        grant := (got[w + 9] as i64 << 24) | (got[w + 10] as i64 << 16) | (got[w + 11] as i64 << 8) | got[w + 12] as i64;
+        try test.expectEqual(grant, 16777216 - 65535);
+        block := http.hpackEncode(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = ":authority", value = "t" },
+        ]);
+        try frame(*rig, 1, 4, 1, block);
+        context.allocator.free(block);
+        body := mem.alloc(context.allocator, u8, 32768);
+        defer mem.free(context.allocator, body);
+        for _, i in body, 0.. { body[i] = 'x'; }
+        try frame(*rig, 0, 1, 1, body);
+        try turn(*rig);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 1);
+        try test.expectEqual(rig.h.toStart.items[rig.h.toStartAt].inbox.len, 32768);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 response head larger than the frame size of the peer goes in HEADERS and CONTINUATION frames") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        big := mem.alloc(context.allocator, u8, 20000);
+        defer mem.free(context.allocator, big);
+        for _, i in big, 0.. { big[i] = 'v'; }
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, body = "ok", stream = s };
+            s.resp.h2Headers.append(.{ name = "x-big", value = big });
+        }
+        rig.h.offReactorDone(s);
+        rig.h.takeWork();
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf := mem.alloc(context.allocator, u8, 65536);
+        defer mem.free(context.allocator, buf);
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        kinds : List(i64) = .{};
+        defer kinds.deinit();
+        block := 0;
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            if buf[at + 8] == 1 {
+                kinds.append(buf[at + 3] as i64 * 16 + buf[at + 4] as i64);
+                if buf[at + 3] == 1 or buf[at + 3] == 9 { block += len; }
+            }
+            at += 9 + len;
+        }
+        try test.expectEqual(kinds.len, 3);
+        try test.expectEqual(kinds.items[0], 1 * 16);
+        try test.expectEqual(kinds.items[1], 9 * 16 + 4);
+        try test.expectEqual(kinds.items[2], 0 * 16 + 1);
+        try test.expect(block > 20000);
+        close(*rig);
+    }
+
+    @test("an h2 request with no :scheme is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":path", value = "/" },
+            .{ name = ":authority", value = "t" },
+        ]);
+    }
+
+    @test("an h2 request with a second :method or a second :path is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":method", value = "POST" },
+            .{ name = ":scheme", value = "http" }, .{ name = ":path", value = "/" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = ":path", value = "/admin" },
+        ]);
+    }
+
+    @test("an h2 request with an uppercase field name is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "X-Token", value = "a" },
+        ]);
+    }
+
+    @test("an h2 request with a connection-specific field is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "connection", value = "keep-alive" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "transfer-encoding", value = "chunked" },
+        ]);
+    }
+
+    @test("an h2 request is served with te: trailers and malformed with te: gzip") {
+        try served(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "te", value = "trailers" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "te", value = "gzip" },
+        ]);
+    }
+
+    @test("an h2 request with NUL, CR or LF in a field value is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\x00b" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\rb" },
+        ]);
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/" }, .{ name = "x-a", value = "a\nx-b: c" },
+        ]);
+    }
+
+    @test("an h2 request with an empty :scheme is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "" },
+            .{ name = ":path", value = "/" },
+        ]);
+    }
+
+    @test("an h2 request with CR or LF in a pseudo-field value is malformed") {
+        try refused(.[
+            .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+            .{ name = ":path", value = "/a\r\nx-b: c" },
+        ]);
+    }
+
+    // A request on stream 1 whose HEADERS leave the stream open, then the
+    // trailers `fields`, which end it.
+    trailed :: (rig: *Rig, fields: []http.H2Header) -> ! {
+        try begin(rig, false);
+        try open(rig, 1, false);
+        block := http.hpackEncode(fields);
+        try frame(rig, 1, 5, 1, block);
+        context.allocator.free(block);
+        try turn(rig);
+    }
+
+    @test("h2 trailers with a pseudo-field reset the stream and start no handler") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try trailed(*rig, .[.{ name = ":method", value = "GET" }]);
+        try test.expectEqual(rig.h.toStart.len - rig.h.toStartAt, 0);
+        try test.expectEqual(rig.h.streams.len, 0);
+        code := (try resetCode(*rig, 1)) ?? { return test.expect(false, "no RST_STREAM on stream 1"); };
+        try test.expectEqual(code, http.H2_PROTOCOL_ERROR);
+        close(*rig);
+    }
+
+    @test("h2 trailers of regular fields start the handler") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try trailed(*rig, .[.{ name = "x-sum", value = "7" }]);
+        started := dispatch(*rig);
+        defer started.deinit();
+        try test.expectEqual(started.len, 1);
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        returns(*rig, started.items[0]);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("an h2 CONNECT names its target in :authority alone") {
+        try served(.[.{ name = ":method", value = "CONNECT" }, .{ name = ":authority", value = "t:443" }]);
+        try refused(.[
+            .{ name = ":method", value = "CONNECT" }, .{ name = ":authority", value = "t:443" },
+            .{ name = ":path", value = "/" },
+        ]);
+    }
+
+    // The frames of stream 1 that the connection wrote, as
+    // "HEADERS :status server end | DATA ok end", from context.allocator.
+    frames :: (rig: *Rig) -> (string, !) {
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf : [16384]u8 = ---;
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        decoder := http.HpackDecoder.init();
+        defer decoder.deinit();
+        out := StringBuilder.init();
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            id := ((buf[at + 5] & 0x7f) as i64 << 24) | (buf[at + 6] as i64 << 16) | (buf[at + 7] as i64 << 8) | buf[at + 8] as i64;
+            payload := buf[at + 9 .. at + 9 + len];
+            if id == 1 {
+                if out.bytes.len > 0 { out.write(" | "); }
+                if buf[at + 3] == 1 {
+                    out.write("HEADERS");
+                    fields := try decoder.fields(payload);
+                    for f in fields { out.write(format(" {}", f.name)); }
+                } else if buf[at + 3] == 0 {
+                    out.write(format("DATA {}", payload));
+                } else {
+                    out.write(format("frame {}", buf[at + 3]));
+                }
+                if buf[at + 4] & 1 != 0 { out.write(" end"); }
+            }
+            at += 9 + len;
+        }
+        out.finish()
+    }
+
+    @test("an h2 304 carries no content-length and no body") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 304, contentType = "", extraHeaders = "etag: \"v1\"\r\n", body = "stale", stream = s };
+        }
+        rig.h.offReactorDone(s);
+        rig.h.takeWork();
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            try test.expectEqual(try frames(*rig), "HEADERS :status server etag end");
+        }
+        close(*rig);
+    }
+
+    @test("an h2 response whose handler gave Alt-Svc carries that alt-svc alone") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        rig.h.opts.altSvc = "h3=\":443\"";
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 204, contentType = "", stream = s };
+            s.resp.addHeader("Alt-Svc", "clear");
+        }
+        rig.h.offReactorDone(s);
+        rig.h.takeWork();
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            try test.expectEqual(try frames(*rig), "HEADERS :status server alt-svc end");
+        }
+        close(*rig);
+    }
+
+    holdDone :: (state: *void) {
+        n : *i64 = state;
+        n.* += 1;
+    }
+
+    @test("the hold of an h2 response ends once, after its body is queued") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, false);
+        try open(*rig, 1, true);
+        started := dispatch(*rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        ends : i64 = 0;
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, body = "ok", stream = s, hold = .{ done = holdDone, state = *ends } };
+        }
+        rig.h.offReactorDone(s);
+        rig.h.takeWork();
+        try test.expectEqual(ends, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            try test.expectEqual(try frames(*rig), "HEADERS :status content-type content-length server | DATA ok end");
+        }
+        close(*rig);
+        try test.expectEqual(ends, 1);
     }
 }

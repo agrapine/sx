@@ -58,14 +58,21 @@ static void ssl_tls13_select_ciphersuite(
         return;
     }
 
-    for (const unsigned char *p = cipher_suites;
-         p < cipher_suites_end; p += 2) {
-        /*
-         * "cipher_suites_end - p is even" is an invariant of the loop. As
-         * cipher_suites_end - p > 0, we have cipher_suites_end - p >= 2 and it
-         * is thus safe to read two bytes.
-         */
-        uint16_t id = MBEDTLS_GET_UINT16_BE(p, 0);
+    /* sx: the order of the server's list picks the suite, among those that
+     * the client offers. */
+    for (const int *s = ssl->conf->ciphersuite_list; *s != 0; s++) {
+        uint16_t id = (uint16_t) *s;
+        int offered = 0;
+        for (const unsigned char *p = cipher_suites;
+             p < cipher_suites_end; p += 2) {
+            if (MBEDTLS_GET_UINT16_BE(p, 0) == id) {
+                offered = 1;
+                break;
+            }
+        }
+        if (!offered) {
+            continue;
+        }
 
         const mbedtls_ssl_ciphersuite_t *info =
             ssl_tls13_validate_peer_ciphersuite(ssl, id);
@@ -3614,6 +3621,15 @@ int mbedtls_ssl_tls13_handshake_server_step(mbedtls_ssl_context *ssl)
         default:
             MBEDTLS_SSL_DEBUG_MSG(1, ("invalid state %d", ssl->state));
             return MBEDTLS_ERR_SSL_FEATURE_UNAVAILABLE;
+    }
+
+    /* sx: a TLS 1.3 server handles no post-handshake message of the client
+     * with its handshake state, so the session frees that state here and not
+     * at mbedtls_ssl_free. */
+    if (ret == 0 && ssl->state == MBEDTLS_SSL_HANDSHAKE_OVER) {
+        mbedtls_ssl_handshake_free(ssl);
+        mbedtls_free(ssl->handshake);
+        ssl->handshake = NULL;
     }
 
     return ret;

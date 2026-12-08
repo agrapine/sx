@@ -468,6 +468,12 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
                 .float_literal => |fl| constFloatLeaf(self, -fl.value, expected_ty, expr.span),
                 else => null,
             },
+            .xx => blk: {
+                const src = self.inferExprType(uo.operand);
+                if (src == .unresolved or expected_ty == .unresolved) break :blk null;
+                const value = constNaturalValue(self, uo.operand, src, frame) orelse break :blk null;
+                break :blk self.castConstant(value, src, expected_ty, expr.span);
+            },
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
@@ -481,7 +487,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         // an enum field inside a global struct) serializes to its tag int
         // against the leaf's declared enum type.
         .enum_literal => |el| self.constEnumLiteral(&el, expected_ty, expr.span),
-        .postfix_cast => |pc| constCastValue(self, &pc, expected_ty, expr.span, frame),
+        .cast_expr => |pc| constCastValue(self, &pc, expected_ty, expr.span, frame),
         // Any other shape: a compile-time CONST EXPRESSION over named consts
         // and const-aggregate leaves (`r = K + 1`, `g = LIT.r`, `b = K[1]`)
         // serializes through the shared folders — source-aware, like every
@@ -497,6 +503,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
                     },
                     else => {},
                 }
+                if (self.constFuncRef(expr, expected_ty)) |value| break :blk value;
             }
             if (expr.data == .field_access) {
                 const fa = expr.data.field_access;
@@ -556,10 +563,10 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
     };
 }
 
-/// `operand.(T)` over a constant operand: the operand's constant in its own
+/// `operand as T` over a constant operand: the operand's constant in its own
 /// type, cast to `T`, then carried to `expected_ty` implicitly.
-pub fn constCastValue(self: *Lowering, pc: *const ast.PostfixCast, expected_ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
-    if (pc.is_optional_chain) return null;
+pub fn constCastValue(self: *Lowering, pc: *const ast.CastExpr, expected_ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (pc.is_checked) return null;
     const dst = self.resolveTypeArg(pc.type_expr);
     const src = self.inferExprType(pc.operand);
     if (dst == .unresolved or src == .unresolved) return null;
@@ -1111,7 +1118,7 @@ pub const InlineMatchSel = union(enum) {
 /// statically-BOUND generic type param: classify the bound type against
 /// each arm at lower time and select the first match (else-arm fallback).
 /// The siblings are DROPPED WHOLE — each kind arm only type-checks for its
-/// own kind (`x.ptr` exists on slices, `x.(@Protocol)` on protocol
+/// own kind (`x.ptr` exists on slices, `x as @Interface` on protocol
 /// values), so lowering them all would reject every mixed-kind generic
 /// body. Same discipline as `evalComptimeMatch` / `inline if` branch
 /// elimination; a `compile_error(…)` arm fires only when SELECTED.
@@ -1326,7 +1333,10 @@ pub fn evalComptimeInt(self: *Lowering, node: *const Node) ?i64 {
 /// interpretation), plus a global constant to hold the result. While a fold
 /// awaits, no constant is made: its wrapper could call bodies the fold returns
 /// to their stubs, and the fold's next attempt reads the constant again.
-pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, name: []const u8, expr: *const Node, type_ann: ?*const Node) void {
+pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, cd: *const ast.ConstDecl) void {
+    const name = cd.name;
+    const expr = cd.value.data.comptime_expr.expr;
+    const type_ann = cd.type_annotation;
     if (self.program_index.get(.global, declaration) != null) return;
     if (self.expansion.awaiting()) return;
     // A cyclic reference reaches the constant while its initializer lowers and
@@ -1349,6 +1359,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
         .comptime_func = func_id,
     });
     self.module.getFunctionMut(func_id).initializes = gid;
+    lower_decl.placeConstGlobal(self, gid, cd);
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
@@ -1811,7 +1822,7 @@ pub fn evalComptimeString(self: *Lowering, expr: *const Node) ?[:0]const u8 {
     // Case 2: evaluate on the comptime VM (the SOLE evaluator), reusing
     // the parent module. The parent's `scanDecls` pass has already registered
     // every type / protocol / impl / thunk the comptime call may need
-    // (Allocator, CAllocator, Context, the per-impl thunks); a fresh empty
+    // (Allocator, SystemAllocator, Context, the per-impl thunks); a fresh empty
     // module would miss those and break `context.allocator.X`.
     //
     // Lowering-time IR can be malformed (e.g. a `ret Ref.none` left by an
@@ -3902,7 +3913,7 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
     self.scope = null;
     self.setAuthorContext(author.id);
     self.enterTypeView(null);
-    self.lowerComptimeGlobal(author.id, cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+    self.lowerComptimeGlobal(author.id, cd);
     return self.program_index.get(.global, author.id);
 }
 
@@ -4055,7 +4066,8 @@ pub fn foldComptimeFloatInit(self: *Lowering, node: *const Node, dst: TypeId) ?R
     // and is left to the normal path untouched. (Calling `inferExprType` on
     // a pack-index value before this guard would spuriously resolve the
     // enclosing pack type outside an active binding.)
-    const fv = program_index_mod.evalConstFloatExpr(node, self) orelse return null;
+    const ctx = lower.ValueFoldCtx{ .lowering = self };
+    const fv = program_index_mod.evalConstFloatExpr(node, ctx) orelse return null;
     // Only a FLOAT-flavored initializer narrows here; a plain comptime int
     // (`5`, `M + 2`) is left to the normal integer path. Safe to infer now —
     // `evalConstFloatExpr` only succeeds for literal / const-arithmetic
@@ -4064,6 +4076,6 @@ pub fn foldComptimeFloatInit(self: *Lowering, node: *const Node, dst: TypeId) ?R
     // `i64` for an untyped float-EXPRESSION const (`ME :: 4.0 + 1.0`), so
     // `ME / 2` would look like integer division; `isFloatValuedExpr` (judging
     // by VALUE) catches that case so it narrows under the unified rule too.
-    if (!isFloat(self.inferExprType(node)) and !program_index_mod.isFloatValuedExpr(node, self)) return null;
+    if (!isFloat(self.inferExprType(node)) and !program_index_mod.isFloatValuedExpr(node, ctx)) return null;
     return self.builder.constInt(self.foldIntegralFloat(fv, dst, node.span) orelse 0, dst);
 }

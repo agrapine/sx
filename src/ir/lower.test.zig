@@ -3963,3 +3963,701 @@ test "pending spreads keep member finality separate from environment closure" {
     work.retire(other_driver);
     try std.testing.expect(work.environmentFinal(api_env));
 }
+
+test "deferred spread in untaken branch preserves declaration order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const main_src =
+        \\M :: scope { secret :: 1; }
+        \\bad :: secret;
+        \\inline if false { ..M; }
+        \\main :: () -> i64 { 0 }
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.sx", .data = main_src });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    try std.testing.expect(cache.declarations.environment(mod.environment).file_has_spreads);
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    const bad_decl = mod.decls[1];
+    lowering.setDeclarationContext(bad_decl);
+    try std.testing.expect(lowering.lookupContext(mod.environment).order != null);
+    try std.testing.expect(lowering.untakenDeclaration("secret", .bare) == null);
+    for (diagnostics.items.items) |diag| {
+        try std.testing.expect(std.mem.indexOf(u8, diag.message, "declared only in a branch that is not taken") == null);
+    }
+}
+
+test "scanDecls finishes declarations across namespaces after primary registration" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "a.sx",
+        .data =
+        \\@import "main.sx";
+        \\ITEM :: Box(i64){ v = 42 };
+        \\impl Show for Target {
+        \\    get :: (self: *Target) -> i64 { self.v }
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\@import "main.sx";
+        \\B_ITEM :: Box(i64){ v = 42 };
+        \\Pair :: [2]Color;
+        \\IntBox :: Box(i64);
+        \\N :: ARR.len;
+        \\count :: () -> i64 {
+        \\    p : Pair = .[Color.red, Color.green];
+        \\    b := IntBox{ v = N + B_ITEM.v };
+        \\    b.v + p.len
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\@import "a.sx";
+        \\ARR :: .[10, 20, 30];
+        \\ns :: @import "b.sx";
+        \\Show :: constraint {
+        \\    get :: (self: *Self) -> i64;
+        \\}
+        \\Target :: struct {
+        \\    v: i64;
+        \\}
+        \\Color :: enum {
+        \\    red;
+        \\    green;
+        \\}
+        \\Box :: struct ($T: Type) {
+        \\    v: T;
+        \\}
+        \\useShow :: (x: $T/Show) -> i64 { x.get() }
+        \\main :: () -> i64 {
+        \\    t := Target{ v = ITEM.v };
+        \\    useShow(t) + ns.count()
+        \\}
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const a_path = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/a.sx", .{absdir}));
+    const b_path = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/b.sx", .{absdir}));
+    const idx = &lowering.program_index;
+    const b_env = idx.declarations().fileEnvironment(b_path);
+    const item = idx.lookupInEnvironment(.module_const, idx.declarations().fileEnvironment(a_path), "ITEM").?;
+    try std.testing.expect(item.value.data == .struct_literal);
+    const b_item = idx.lookupInEnvironment(.module_const, b_env, "B_ITEM").?;
+    try std.testing.expect(b_item.value.data == .struct_literal);
+    const pair_ty = idx.lookupInEnvironment(.type_alias, b_env, "Pair").?;
+    try std.testing.expect(pair_ty != .unresolved);
+    const pair_info = module.types.get(pair_ty);
+    try std.testing.expect(pair_info == .array);
+    try std.testing.expectEqual(@as(u32, 2), pair_info.array.length);
+    try std.testing.expect(module.types.get(pair_info.array.element) == .@"enum");
+    const int_box_ty = idx.lookupInEnvironment(.type_alias, b_env, "IntBox").?;
+    try std.testing.expect(int_box_ty != .unresolved);
+    try std.testing.expect(module.types.get(int_box_ty) == .@"struct");
+    const n_const = idx.lookupInEnvironment(.module_const, b_env, "N").?;
+    try std.testing.expectEqual(TypeId.i64, n_const.ty);
+    try std.testing.expectEqual(@as(u32, 1), lowering.registered_protocol_impls.count());
+}
+
+test "invalid const_decl in acyclic namespace is diagnosed once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\BAD : i32 : "oops";
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\ns :: @import "b.sx";
+        \\main :: () -> i64 { 0 }
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.items.items.len);
+}
+
+test "cyclic namespace binds ready builtin type constructor alias before fields and signatures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\@import "main.sx";
+        \\Vec4 :: @Vector(4, f32);
+        \\Holder :: struct {
+        \\    v: Vec4;
+        \\}
+        \\head :: (v: Vec4) -> f32 { v[0] }
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\b :: @import "b.sx";
+        \\MainHolder :: struct {
+        \\    v: b.Vec4;
+        \\}
+        \\main :: () -> i64 {
+        \\    v : b.Vec4 = .[1.0, 2.0, 3.0, 4.0];
+        \\    h := b.Holder{ v = v };
+        \\    mh := MainHolder{ v = h.v };
+        \\    if b.head(mh.v) > 0.0 { return 1; }
+        \\    0
+        \\}
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const b_path = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/b.sx", .{absdir}));
+    const idx = &lowering.program_index;
+    const b_env = idx.declarations().fileEnvironment(b_path);
+    const vec4_ty = idx.lookupInEnvironment(.type_alias, b_env, "Vec4").?;
+    const vec4_info = module.types.get(vec4_ty);
+    try std.testing.expect(vec4_info == .vector);
+    try std.testing.expectEqual(@as(u32, 4), vec4_info.vector.length);
+    try std.testing.expectEqual(TypeId.f32, vec4_info.vector.element);
+
+    const holder_ty = module.types.findByName(module.types.internString("Holder")).?;
+    const holder_info = module.types.get(holder_ty);
+    try std.testing.expect(holder_info == .@"struct");
+    try std.testing.expectEqual(@as(usize, 1), holder_info.@"struct".fields.len);
+    try std.testing.expectEqual(vec4_ty, holder_info.@"struct".fields[0].ty);
+
+    const main_holder_ty = module.types.findByName(module.types.internString("MainHolder")).?;
+    const main_holder_info = module.types.get(main_holder_ty);
+    try std.testing.expect(main_holder_info == .@"struct");
+    try std.testing.expectEqual(@as(usize, 1), main_holder_info.@"struct".fields.len);
+    try std.testing.expectEqual(vec4_ty, main_holder_info.@"struct".fields[0].ty);
+
+    lowering.setCurrentEnvironment(mod.environment);
+    const head_fd = lowering.qualifiedFnMember("b.head").?;
+    const head_fid = lowering.declFuncId(head_fd).?;
+    const head_fn = module.getFunction(head_fid);
+    try std.testing.expectEqual(@as(usize, 1), head_fn.params.len);
+    try std.testing.expectEqual(vec4_ty, head_fn.params[0].ty);
+    try std.testing.expectEqual(TypeId.f32, head_fn.ret);
+}
+
+test "failing generic alias resolved on demand in cyclic namespace diagnoses once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\@import "main.sx";
+        \\Holder :: struct {
+        \\    bad: BadBox;
+        \\}
+        \\BadBox :: Box(-1);
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\b :: @import "b.sx";
+        \\Box :: struct ($N: u32) {
+        \\    x: i64;
+        \\}
+        \\main :: () -> i64 { 0 }
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.items.items.len);
+}
+
+test "acyclic child namespace of cyclic module finishes before caller fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "x.sx",
+        .data =
+        \\X_ARR :: .[1, 2, 3];
+        \\X_N :: X_ARR.len;
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\@import "main.sx";
+        \\x :: @import "x.sx";
+        \\Buf :: struct {
+        \\    data: [x.X_N]u8;
+        \\}
+        \\len :: () -> i64 {
+        \\    buf := Buf{ data = .[1, 2, 3] };
+        \\    buf.data.len
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\b :: @import "b.sx";
+        \\main :: () -> i64 { b.len() }
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const buf_ty = module.types.findByName(module.types.internString("Buf")).?;
+    const buf_info = module.types.get(buf_ty);
+    try std.testing.expect(buf_info == .@"struct");
+    try std.testing.expectEqual(@as(usize, 1), buf_info.@"struct".fields.len);
+    const data_info = module.types.get(buf_info.@"struct".fields[0].ty);
+    try std.testing.expect(data_info == .array);
+    try std.testing.expectEqual(@as(u32, 3), data_info.array.length);
+    try std.testing.expectEqual(TypeId.u8, data_info.array.element);
+}
+
+test "namespace boundary defers dependency whose branch-expanded import is unclaimed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = lowerTestIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "d2.sx",
+        .data =
+        \\D2Alias :: i64;
+        \\D2ARR :: .[10, 20, 30];
+        \\D2Box :: struct ($T: Type) {
+        \\    v: T;
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "d1.sx",
+        .data =
+        \\inline if true {
+        \\    @import "d2.sx";
+        \\}
+        \\Pair :: [2]D2Alias;
+        \\N :: D2ARR.len;
+        \\ITEM :: D2Box(i64){ v = 42 };
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "b.sx",
+        .data =
+        \\@import "d1.sx";
+        \\B_N :: N;
+        \\useD1 :: () -> i64 {
+        \\    p : Pair = .[1, 2];
+        \\    ITEM.v + B_N + p.len
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.sx",
+        .data =
+        \\@import "d1.sx";
+        \\ns :: @import "b.sx";
+        \\check :: () -> bool { true }
+        \\inline if @run check() {
+        \\    OK :: 1;
+        \\}
+        \\main :: () -> i64 {
+        \\    ns.useD1() + OK
+        \\}
+        \\
+        ,
+    });
+
+    const absdir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const main_path = try std.fmt.allocPrint(alloc, "{s}/main.sx", .{absdir});
+    const main_bytes = try std.Io.Dir.readFileAlloc(.cwd(), io, main_path, alloc, .limited(1 << 20));
+    const main_source = try alloc.dupeZ(u8, main_bytes);
+    var p = try parser.Parser.init(alloc, main_source);
+    const root = p.parse() catch return error.ParseFailed;
+
+    var chain = std.StringHashMap(void).init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
+    var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+    var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
+
+    const mod = try imports.resolveImports(
+        alloc,
+        io,
+        root,
+        absdir,
+        main_path,
+        &chain,
+        &cache,
+        null,
+        null,
+        &import_graph,
+        &flat_import_graph,
+    );
+
+    const resolved_root = try alloc.create(Node);
+    resolved_root.* = .{ .span = root.span, .data = .{ .root = .{ .decls = mod.decls } } };
+
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, main_source, main_path);
+    var lowering = Lowering.init(&module);
+    lowering.main_file = main_path;
+    lowering.resolved_root = resolved_root;
+    lowering.diagnostics = &diagnostics;
+    lowering.program_index.import_graph = &import_graph;
+    lowering.program_index.flat_import_graph = &flat_import_graph;
+    lowering.program_index.decl_table = &cache.declarations;
+    lowering.program_index.module_cache = &cache;
+
+    lowering.lowerRoot(resolved_root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const d1_path = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/d1.sx", .{absdir}));
+    const b_path = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/b.sx", .{absdir}));
+    const idx = &lowering.program_index;
+    const d1_env = idx.declarations().fileEnvironment(d1_path);
+    const b_env = idx.declarations().fileEnvironment(b_path);
+    const pair_ty = idx.lookupInEnvironment(.type_alias, d1_env, "Pair").?;
+    const pair_info = module.types.get(pair_ty);
+    try std.testing.expect(pair_info == .array);
+    try std.testing.expectEqual(@as(u32, 2), pair_info.array.length);
+    try std.testing.expectEqual(TypeId.i64, pair_info.array.element);
+    const n_const = idx.lookupInEnvironment(.module_const, d1_env, "N").?;
+    try std.testing.expectEqual(TypeId.i64, n_const.ty);
+    const item = idx.lookupInEnvironment(.module_const, d1_env, "ITEM").?;
+    try std.testing.expect(item.value.data == .struct_literal);
+    try std.testing.expect(module.types.get(item.ty) == .@"struct");
+    const b_n = idx.lookupInEnvironment(.module_const, b_env, "B_N").?;
+    try std.testing.expectEqual(TypeId.i64, b_n.ty);
+}
+
+test "deferred site index materializes on prefixFor and count" {
+    const source_site = @import("../source_site.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = try parser.Parser.init(alloc, "emit :: () { send(); }");
+    const root = try p.parse();
+
+    var by_prefix = source_site.initDeferred(alloc, root.data.root.decls, .{ .main_file = "app/main.sx" });
+    defer by_prefix.deinit();
+    try std.testing.expect(by_prefix.prefixFor("app.main.emit") != null);
+
+    var by_count = source_site.initDeferred(alloc, root.data.root.decls, .{ .main_file = "app/main.sx" });
+    defer by_count.deinit();
+    try std.testing.expect(by_count.count() > 0);
+}

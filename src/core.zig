@@ -11,6 +11,22 @@ const Node = ast.Node;
 pub const TargetConfig = target_mod.TargetConfig;
 pub const JniClassEmission = target_mod.JniClassEmission;
 
+/// A C runtime shim that lowering adds to an AOT build when the program needs it.
+pub const RuntimeShim = enum {
+    jni_env_tl,
+    trace,
+    fiber,
+
+    /// The path relative to a stdlib root.
+    pub fn path(shim: RuntimeShim) []const u8 {
+        return switch (shim) {
+            .jni_env_tl => "vendors/sx_jni_runtime/sx_jni_env_tl.c",
+            .trace => "vendors/sx_trace_runtime/sx_trace.c",
+            .fiber => "vendors/sx_fiber_runtime/sx_fiber.c",
+        };
+    }
+};
+
 pub const Compilation = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -229,6 +245,12 @@ pub const Compilation = struct {
         return if (p.len == 0) null else p;
     }
 
+    /// The `?string` field `name` of `@BuildOptions`; null when unset or null.
+    pub fn getBuildOptionalString(self: *Compilation, name: []const u8) ?[]const u8 {
+        const mod = self.ir_module orelse return null;
+        return mod.build_config.getOptionalString(&mod.types, name);
+    }
+
     /// `@BuildOptions.wasmShell` when `@run` set it.
     pub fn getBuildWasmShell(self: *Compilation) ?[]const u8 {
         const mod = self.ir_module orelse return null;
@@ -263,6 +285,27 @@ pub const Compilation = struct {
         try merged.appendSlice(self.allocator, ast_sources);
         try merged.appendSlice(self.allocator, self.lowering_extra_c_sources.items);
         return merged.toOwnedSlice(self.allocator);
+    }
+
+    /// The C units that the cache key of a linked binary reads before lowering:
+    /// each `@import c` unit of import resolution and, for an AOT target, each
+    /// runtime shim that lowering can add.
+    pub fn linkableCUnits(self: *Compilation) ![]const c_import.CImportInfo {
+        var units = std.ArrayList(c_import.CImportInfo).empty;
+        try units.appendSlice(self.allocator, self.module_cache.c_imports.items);
+        if (self.target_config.is_aot) {
+            for (std.enums.values(RuntimeShim)) |shim| {
+                if (try self.runtimeShimUnit(shim)) |unit| try units.append(self.allocator, unit);
+            }
+        }
+        return units.toOwnedSlice(self.allocator);
+    }
+
+    fn runtimeShimUnit(self: *Compilation, shim: RuntimeShim) !?c_import.CImportInfo {
+        const abs_path = (try self.resolveStdlibPath(shim.path())) orelse return null;
+        const sources = try self.allocator.alloc([]const u8, 1);
+        sources[0] = abs_path;
+        return .{ .sources = sources, .includes = &.{}, .defines = &.{}, .flags = &.{} };
     }
 
     /// Resolve a stdlib-relative path through the configured `stdlib_paths`.
@@ -303,7 +346,7 @@ pub const Compilation = struct {
         var violations = ir.verify.verifyModule(&module, lowering.allowedRecovery());
         defer violations.deinit();
         ir.verify.require(&module, violations);
-        // Every `extern <ref>` must name a @library constant or a named
+        // Every `@extern(<ref>)` must name a @library constant or a named
         // `@import c` unit — a typo'd ref otherwise resolves silently through
         // whatever image happens to carry the symbol. Runs after `lowerRoot`,
         // which splices each selected module-scope expansion group into
@@ -313,52 +356,17 @@ pub const Compilation = struct {
         if (self.diagnostics.hasErrors()) return error.CompileError;
         lowering.assertNoPoisonBeforeError(&self.diagnostics);
 
-        // Auto-link the JNI env TL runtime when lowering used it. The .c file
-        // ships with the sx library; we resolve it through stdlib_paths so
-        // consumers don't need to vendor a copy.
-        if (lowering.needs_jni_env_tl_runtime) {
-            if (try self.resolveStdlibPath("vendors/sx_jni_runtime/sx_jni_env_tl.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
-            }
-        }
-
-        // Same pattern for the error return-trace runtime: link sx_trace.c
-        // whenever lowering emitted push/clear OR any runtime-reachable call
-        // reaches an extern `sx_trace_*` symbol (e.g. `trace.swap` via `io.sx`
-        // under `--opt 0`/`--opt 1` where `@host.errorTraces` is true, or
-        // `trace.printCurrent()`). Release builds (`@host.errorTraces == false`)
-        // prune those calls so they keep linking no trace runtime.
-        if (lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_")) {
-            if (try self.resolveStdlibPath("vendors/sx_trace_runtime/sx_trace.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
-            }
-        }
-
-        // The worker slot of the fiber scheduler of std/evented.sx.
-        if (moduleReachesExtern(self.allocator, &module, "sx_fiber_")) {
-            if (try self.resolveStdlibPath("vendors/sx_fiber_runtime/sx_fiber.c")) |abs_path| {
-                var sources = std.ArrayList([]const u8).empty;
-                try sources.append(self.allocator, abs_path);
-                try self.lowering_extra_c_sources.append(self.allocator, .{
-                    .sources = try sources.toOwnedSlice(self.allocator),
-                    .includes = &.{},
-                    .defines = &.{},
-                    .flags = &.{},
-                });
+        // AOT outputs compile and link the C runtime shims; the JIT resolves
+        // their symbols directly from the host `sx` executable via dlsym.
+        if (self.target_config.is_aot) {
+            for (std.enums.values(RuntimeShim)) |shim| {
+                const needed = switch (shim) {
+                    .jni_env_tl => lowering.needs_jni_env_tl_runtime,
+                    .trace => lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_"),
+                    .fiber => moduleReachesExtern(self.allocator, &module, "sx_fiber_"),
+                };
+                if (!needed) continue;
+                if (try self.runtimeShimUnit(shim)) |unit| try self.lowering_extra_c_sources.append(self.allocator, unit);
             }
         }
 

@@ -12,6 +12,7 @@ const TypeInfo = ir_types.TypeInfo;
 const TypeTable = ir_types.TypeTable;
 const StringId = ir_types.StringId;
 const errors = @import("../errors.zig");
+const scratch_dir = @import("../scratch_dir.zig");
 const llvm_types = @import("../backend/llvm/types.zig");
 const llvm_abi = @import("../backend/llvm/abi.zig");
 const llvm_debug = @import("../backend/llvm/debug.zig");
@@ -35,14 +36,6 @@ const compiler_hooks = @import("compiler_hooks.zig");
 const Value = @import("comptime_value.zig").Value;
 const comptime_vm = @import("comptime_vm.zig");
 const reachability = @import("reachability.zig");
-
-// The vendored error-trace ring buffer (library/vendors/sx_trace_runtime/sx_trace.c)
-// is linked into the compiler. Comptime `@run` evaluation pushes frames to it via
-// extern `sx_trace_push` calls; after a `@run` we read it here to render the
-// return trace for an escaping comptime error.
-extern fn sx_trace_len() u32;
-extern fn sx_trace_frame_at(i: u32) u64;
-extern fn sx_trace_clear() void;
 
 fn isIdentByte(b: u8) bool {
     return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_';
@@ -270,6 +263,9 @@ pub const LLVMEmitter = struct {
     // when set, so an invalid/placeholder initializer never reaches the object
     // file or the JIT — the emit-time diagnostic is the surfaced error.
     comptime_failed: bool = false,
+    /// The emitter printed a warning. An object cache hit skips the emitter,
+    /// so a compile with a warning is not cached.
+    warned: bool = false,
     // Set when LLVM emission encounters an IR invariant violation that has
     // already produced a specific diagnostic. The driver aborts before
     // verification/optimization/object emission, so malformed placeholder IR
@@ -305,6 +301,13 @@ pub const LLVMEmitter = struct {
 
     // Maps IR GlobalId → LLVM global value
     global_map: std.AutoHashMap(u32, c.LLVMValueRef),
+    /// The exported functions that `@section` places: elements of
+    /// `@llvm.used`.
+    llvm_used: std.ArrayList(c.LLVMValueRef) = .empty,
+    /// The exported globals that `@section` places, by global index: elements
+    /// of `@llvm.used`. An index, because a comptime initializer can move the
+    /// global to a new LLVM value (`initializeGlobal`).
+    llvm_used_globals: std.ArrayList(u32) = .empty,
 
     // Maps (func_idx, block_idx) → LLVM BasicBlock
     block_map: std.AutoHashMap(u64, c.LLVMBasicBlockRef),
@@ -528,8 +531,8 @@ pub const LLVMEmitter = struct {
                 target_config.getCpu(),
                 target_config.getFeatures(),
                 target_config.opt_level.toLLVM(),
-                c.LLVMRelocPIC,
-                c.LLVMCodeModelDefault,
+                target_config.reloc_model.toLLVM(),
+                target_config.code_model.toLLVM(),
             );
             const dl = c.LLVMCreateTargetDataLayout(tm);
             c.LLVMSetModuleDataLayout(llvm_module, dl);
@@ -592,6 +595,8 @@ pub const LLVMEmitter = struct {
         self.jni_slots.deinit();
         self.jni_class_slots.deinit(self.alloc);
         self.global_map.deinit();
+        self.llvm_used.deinit(self.alloc);
+        self.llvm_used_globals.deinit(self.alloc);
         self.pending_comptime_inits.deinit(self.alloc);
         self.image_globals.deinit();
         self.block_map.deinit();
@@ -629,7 +634,7 @@ pub const LLVMEmitter = struct {
         // Top-level global asm: append each block verbatim
         // to the module. Multiple blocks concatenate in source order; LLVM emits
         // them as module-level `module asm`. Symbols they define are reached via
-        // lib-less `extern` declarations.
+        // lib-less `@extern` declarations.
         for (self.ir_mod.global_asm.items) |asm_text| {
             c.LLVMAppendModuleInlineAsm(self.llvm_module, asm_text.ptr, asm_text.len);
         }
@@ -675,7 +680,7 @@ pub const LLVMEmitter = struct {
             if (self.reach) |r| {
                 if (!r.emits(ir_inst.FuncId.fromIndex(@intCast(i)))) continue;
             }
-            // `abi(.naked)` functions emit normally — the `naked` attribute (set
+            // `@abi(.naked)` functions emit normally — the `naked` attribute (set
             // in the declaration pass) makes the backend emit the body (inline
             // asm + its own `ret`) with no prologue/epilogue. See Function.is_naked.
             self.emitFunction(&func, @intCast(i));
@@ -708,6 +713,9 @@ pub const LLVMEmitter = struct {
         // Finder/`open` launches the binary with CWD=/.
         self.emitMacosBundleChdir();
 
+        self.addTargetFunctionAttributes();
+        self.emitLlvmUsed();
+
         // Pass 3: Verify typeSizeBytes matches LLVM's ABI sizes, and that
         // memory-resident values never appear first-class.
         self.verifySizes();
@@ -717,6 +725,28 @@ pub const LLVMEmitter = struct {
         // DISubprograms / DILocations are created and before the module
         // is verified or emitted.
         self.debugInfo().finalizeDebugInfo();
+    }
+
+    /// Gives each function that the module defines the attributes of the
+    /// target: `"no-builtins"` with `--no-builtins`, `noredzone` on an
+    /// x86-64 `.none` kernel, and `"no-stack-arg-probe"` on a UEFI target,
+    /// whose image has no `__chkstk` to call.
+    fn addTargetFunctionAttributes(self: *LLVMEmitter) void {
+        const no_builtins = self.target_config.no_builtins;
+        const no_red_zone = self.target_config.hasNoRedZone();
+        const no_stack_probe = self.target_config.isUefi();
+        if (!no_builtins and !no_red_zone and !no_stack_probe) return;
+        const func_idx_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
+        const no_builtins_key = "no-builtins";
+        const no_stack_probe_key = "no-stack-arg-probe";
+        const noredzone_id = c.LLVMGetEnumAttributeKindForName("noredzone", 9);
+        var func = c.LLVMGetFirstFunction(self.llvm_module);
+        while (func != null) : (func = c.LLVMGetNextFunction(func)) {
+            if (c.LLVMIsDeclaration(func) != 0) continue;
+            if (no_builtins) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, no_builtins_key.ptr, no_builtins_key.len, "", 0));
+            if (no_red_zone) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateEnumAttribute(self.context, noredzone_id, 0));
+            if (no_stack_probe) c.LLVMAddAttributeAtIndex(func, func_idx_attr, c.LLVMCreateStringAttribute(self.context, no_stack_probe_key.ptr, no_stack_probe_key.len, "", 0));
+        }
     }
 
     // ── DWARF debug info ──────────────────────────────────
@@ -753,7 +783,7 @@ pub const LLVMEmitter = struct {
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
     /// absent. The symbol always takes its exact name: a function that is not
-    /// external and holds it (an `export "sx.foo"` after an internal `foo`)
+    /// external and holds it (an `@export("sx.foo")` after an internal `foo`)
     /// yields, renamed to a unique name, and every reference follows because
     /// references hold the function value.
     pub fn cFunction(self: *LLVMEmitter, name: [:0]const u8, fn_ty: c.LLVMTypeRef) c.LLVMValueRef {
@@ -765,6 +795,110 @@ pub const LLVMEmitter = struct {
         // Reclaiming a taken name uniquifies it as `name.N`.
         c.LLVMSetValueName2(holder, name.ptr, name.len);
         return symbol;
+    }
+
+    /// The module's global for the exported symbol `name`, added as `ty`. The
+    /// symbol always takes its exact name: a global that holds it yields,
+    /// renamed to a unique name, and every reference follows because
+    /// references hold the global value.
+    fn cGlobal(self: *LLVMEmitter, name: [:0]const u8, ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const holder = c.LLVMGetNamedGlobal(self.llvm_module, name.ptr) orelse
+            return c.LLVMAddGlobal(self.llvm_module, ty, name.ptr);
+        c.LLVMSetValueName2(holder, "", 0);
+        const symbol = c.LLVMAddGlobal(self.llvm_module, ty, name.ptr);
+        // Reclaiming a taken name uniquifies it as `name.N`.
+        c.LLVMSetValueName2(holder, name.ptr, name.len);
+        return symbol;
+    }
+
+    /// Put `value` in `section`. LLVM aborts on a Mach-O section name it
+    /// cannot read, so the compiler reports such a name at `site`.
+    fn setSection(self: *LLVMEmitter, value: c.LLVMValueRef, section: StringId, site: ?ir_inst.DeclSite) void {
+        const name = self.ir_mod.types.getString(section);
+        if (self.target_config.isMacOS() or self.target_config.isIOS()) {
+            if (machOSectionDefect(name)) |defect| {
+                self.emission_failed = true;
+                const prefix = "an Apple target names a section 'segment,section', such as '__DATA,__boot'";
+                const message = switch (defect) {
+                    .no_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has no ','", .{name}),
+                    .second_comma => std.fmt.allocPrint(self.alloc, prefix ++ ": '{s}' has more than one ','", .{name}),
+                    .edge_blank => |field| std.fmt.allocPrint(self.alloc, prefix ++ ": the {s} of '{s}' starts or ends with a blank", .{ @tagName(field), name }),
+                    .segment_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the segment of '{s}' has {d} characters, and a segment has 1 to 16", .{ name, n }),
+                    .section_length => |n| std.fmt.allocPrint(self.alloc, prefix ++ ": the section of '{s}' has {d} characters, and a section has 1 to 16", .{ name, n }),
+                } catch unreachable;
+                defer self.alloc.free(message);
+                self.reportAt(site, .err, message);
+                return;
+            }
+        }
+        const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
+        defer self.alloc.free(name_z);
+        c.LLVMSetSection(value, name_z.ptr);
+    }
+
+    const MachOSectionDefect = union(enum) {
+        no_comma,
+        second_comma,
+        edge_blank: enum { segment, section },
+        segment_length: usize,
+        section_length: usize,
+    };
+
+    /// What keeps the Mach-O section name `name` from being `segment,section`
+    /// with a segment and a section of 1 to 16 characters each, or null.
+    /// LLVM reads each field without the blanks around it. Such a blank is
+    /// refused so that a section has one spelling: the section claims of
+    /// lowering compare names. A field after the section (a section
+    /// type) is refused: LLVM aborts when it differs from the type of an
+    /// existing section of that name, `__TEXT,__text` included.
+    fn machOSectionDefect(name: []const u8) ?MachOSectionDefect {
+        const blanks = " \t\n\x0b\x0c\r";
+        var fields = std.mem.splitScalar(u8, name, ',');
+        const segment = fields.first();
+        const section = fields.next() orelse return .no_comma;
+        if (fields.next() != null) return .second_comma;
+        if (std.mem.trim(u8, segment, blanks).len != segment.len) return .{ .edge_blank = .segment };
+        if (std.mem.trim(u8, section, blanks).len != section.len) return .{ .edge_blank = .section };
+        if (segment.len < 1 or segment.len > 16) return .{ .segment_length = segment.len };
+        if (section.len < 1 or section.len > 16) return .{ .section_length = section.len };
+        return null;
+    }
+
+    /// Warn that dead-code elimination drops `what` `name`, which `@section`
+    /// places in `section`: nothing exports it and nothing reaches it.
+    fn warnDroppedSection(self: *LLVMEmitter, site: ?ir_inst.DeclSite, what: []const u8, name: []const u8, section: StringId) void {
+        self.warned = true;
+        const message = std.fmt.allocPrint(self.alloc, "the {s} '{s}' in section '{s}' is not exported and nothing uses it, so the binary drops it", .{
+            what, name, self.ir_mod.types.getString(section),
+        }) catch unreachable;
+        defer self.alloc.free(message);
+        self.reportAt(site, .warn, message);
+    }
+
+    fn reportAt(self: *LLVMEmitter, site: ?ir_inst.DeclSite, level: errors.Level, message: []const u8) void {
+        if (!self.print_emission_diagnostics) return;
+        const at = site orelse {
+            std.debug.print("{s}: {s}\n", .{ if (level == .err) "error" else "warning", message });
+            return;
+        };
+        const file = at.file orelse self.main_file;
+        var diagnostics = errors.DiagnosticList.init(self.alloc, self.sourceForFile(file), file);
+        defer diagnostics.deinit();
+        diagnostics.add(level, message, .{ .start = at.start, .end = at.end });
+        diagnostics.renderStderr();
+    }
+
+    /// `@llvm.used`: each exported global and function that `@section`
+    /// places, kept by every pass that removes unused symbols.
+    fn emitLlvmUsed(self: *LLVMEmitter) void {
+        for (self.llvm_used_globals.items) |i| self.llvm_used.append(self.alloc, self.global_map.get(i).?) catch unreachable;
+        if (self.llvm_used.items.len == 0) return;
+        const ptr_ty = c.LLVMPointerTypeInContext(self.context, 0);
+        const array_ty = c.LLVMArrayType2(ptr_ty, self.llvm_used.items.len);
+        const used = c.LLVMAddGlobal(self.llvm_module, array_ty, "llvm.used");
+        c.LLVMSetLinkage(used, c.LLVMAppendingLinkage);
+        c.LLVMSetSection(used, "llvm.metadata");
+        c.LLVMSetInitializer(used, c.LLVMConstArray2(ptr_ty, self.llvm_used.items.ptr, self.llvm_used.items.len));
     }
 
     /// The symbol of a function the program neither exports nor imports. The
@@ -1159,7 +1293,7 @@ pub const LLVMEmitter = struct {
     /// return null. On success, return the value part (error channel stripped):
     /// `void_val` for a pure failable, the lone value for `(T, !)`, the
     /// value-tuple for multi-value.
-    pub fn checkComptimeFailable(self: *LLVMEmitter, result: Value, fail_ty: TypeId, label: []const u8) ?Value {
+    pub fn checkComptimeFailable(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, result: Value, fail_ty: TypeId, label: []const u8) ?Value {
         const channel = self.comptimeErrChannel(fail_ty) orelse return result;
         var tag: u32 = 0;
         var success: Value = .void_val;
@@ -1177,11 +1311,9 @@ pub const LLVMEmitter = struct {
             success = if (fields.len == 2) fields[0] else .{ .aggregate = fields[0 .. fields.len - 1] };
         }
         if (tag == 0) {
-            sx_trace_clear();
             return success;
         }
-        self.reportComptimeEscape(label, tag);
-        sx_trace_clear();
+        self.reportComptimeEscape(evaluation, label, tag);
         self.comptime_failed = true;
         return null;
     }
@@ -1197,16 +1329,19 @@ pub const LLVMEmitter = struct {
     }
 
     /// Print the locked comptime-escape diagnostic: the raised tag name, the
-    /// resolved return trace from the thread-local buffer, and a help line.
-    fn reportComptimeEscape(self: *LLVMEmitter, label: []const u8, tag: u32) void {
+    /// resolved return trace from the evaluation's ring, and a help line.
+    fn reportComptimeEscape(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, label: []const u8, tag: u32) void {
         const tname = self.ir_mod.types.tags.getName(tag);
         std.debug.print("error: comptime `@run` ({s}) raised an unhandled error: {s}\n", .{ label, tname });
-        const n = sx_trace_len();
+        const n = evaluation.traceLen();
         if (n > 0) {
             std.debug.print("error return trace (most recent call last):\n", .{});
+            if (evaluation.traceTruncated()) {
+                std.debug.print("  ... older frames omitted (buffer full)\n", .{});
+            }
             var i: u32 = 0;
             while (i < n) : (i += 1) {
-                const packed_frame = sx_trace_frame_at(i);
+                const packed_frame = evaluation.traceFrameAt(i) orelse continue;
                 const fid: u32 = @intCast(packed_frame >> 32);
                 const offset: u32 = @truncate(packed_frame);
                 if (fid >= self.ir_mod.functions.items.len) continue;
@@ -1259,7 +1394,6 @@ pub const LLVMEmitter = struct {
             if (!std.mem.startsWith(u8, fname, "__run")) continue;
 
             const func_id = ir_inst.FuncId.fromIndex(@intCast(i));
-            sx_trace_clear();
             // The comptime VM is the SOLE evaluator. A `@run` side-effect writes
             // its `print` output directly to fd 1 via host-FFI. A bail is a
             // build-gating error naming the reason.
@@ -1272,7 +1406,7 @@ pub const LLVMEmitter = struct {
             };
             // A bare failable `@run f();` whose error escapes → diagnostic + halt.
             if (self.comptimeErrChannel(func.ret) != null) {
-                _ = self.checkComptimeFailable(result, func.ret, "top-level statement");
+                _ = self.checkComptimeFailable(evaluation, result, func.ret, "top-level statement");
             }
         }
     }
@@ -1304,13 +1438,18 @@ pub const LLVMEmitter = struct {
         var pending = std.ArrayList(u32).empty;
         defer pending.deinit(self.alloc);
         for (self.ir_mod.globals.items, 0..) |global, i| {
+            if (global.is_export) used.put(@intCast(i), {}) catch {};
             if (global.comptime_func != null or used.contains(@intCast(i))) pending.append(self.alloc, @intCast(i)) catch {};
         }
         while (pending.pop()) |i| {
             if (self.ir_mod.globals.items[i].init_val) |iv| self.markConstGlobalRefs(iv, &used, &pending);
         }
         for (self.ir_mod.globals.items, 0..) |global, i| {
-            if (global.comptime_func == null and !used.contains(@intCast(i))) continue;
+            if (global.comptime_func == null and !used.contains(@intCast(i))) {
+                if (global.section) |section|
+                    self.warnDroppedSection(global.site, "global", self.ir_mod.types.getString(global.name), section);
+                continue;
+            }
             const comptime_value: ?Value = if (global.comptime_func) |func_id| self.evalComptimeGlobal(global.name, func_id) else null;
             // A void global holds no value; its `@run` still ran above.
             if (global.ty == .void) continue;
@@ -1319,9 +1458,17 @@ pub const LLVMEmitter = struct {
             const name_z = self.alloc.dupeZ(u8, name) catch continue;
             defer self.alloc.free(name_z);
 
-            const llvm_global = c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
+            const llvm_global = if (global.is_export)
+                self.cGlobal(name_z, llvm_ty)
+            else
+                c.LLVMAddGlobal(self.llvm_module, llvm_ty, name_z.ptr);
+            if (global.alignment) |alignment| c.LLVMSetAlignment(llvm_global, alignment);
+            if (global.section) |section| {
+                self.setSection(llvm_global, section, global.site);
+                if (global.is_export) self.llvm_used_globals.append(self.alloc, @intCast(i)) catch unreachable;
+            }
 
-            // Extern globals (`<name> : <type> extern;`) resolve at link time
+            // Extern globals (`<name> : <type> @extern();`) resolve at link time
             // to a libSystem / framework symbol — no initializer, default linkage.
             if (global.is_extern) {
                 c.LLVMSetLinkage(llvm_global, c.LLVMExternalLinkage);
@@ -1329,7 +1476,7 @@ pub const LLVMEmitter = struct {
                 continue;
             }
 
-            c.LLVMSetLinkage(llvm_global, c.LLVMInternalLinkage);
+            c.LLVMSetLinkage(llvm_global, if (global.is_export) c.LLVMExternalLinkage else c.LLVMInternalLinkage);
 
             if (global.is_thread_local) {
                 c.LLVMSetThreadLocal(llvm_global, 1);
@@ -1387,7 +1534,6 @@ pub const LLVMEmitter = struct {
     fn evalComptimeGlobal(self: *LLVMEmitter, global_name: StringId, func_id: FuncId) ?Value {
         // The comptime VM is the SOLE evaluator. A bail is ALWAYS a
         // build-gating error naming the reason.
-        sx_trace_clear();
         const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, self.build_config, self.import_sources, null, .{});
         defer evaluation.destroy();
         const gname = self.ir_mod.types.getString(global_name);
@@ -1401,7 +1547,7 @@ pub const LLVMEmitter = struct {
         // is the value.
         const cf_ret = self.ir_mod.getFunction(func_id).ret;
         if (self.comptimeErrChannel(cf_ret) == null) return result;
-        return self.checkComptimeFailable(result, cf_ret, gname);
+        return self.checkComptimeFailable(evaluation, result, cf_ret, gname);
     }
 
     fn markConstGlobalRefs(self: *LLVMEmitter, cv: ir_inst.ConstantValue, used: *std.AutoHashMap(u32, void), pending: *std.ArrayList(u32)) void {
@@ -1890,6 +2036,7 @@ pub const LLVMEmitter = struct {
         c.LLVMSetLinkage(moved, c.LLVMGetLinkage(global));
         c.LLVMSetThreadLocal(moved, c.LLVMIsThreadLocal(global));
         c.LLVMSetGlobalConstant(moved, c.LLVMIsGlobalConstant(global));
+        if (c.LLVMGetSection(global)) |section| c.LLVMSetSection(moved, section);
         const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
         const alignment: c_uint = @intCast(@max(self.ir_mod.types.typeAlignBytes(ty), c.LLVMABIAlignmentOfType(dl, c.LLVMGlobalGetValueType(global))));
         c.LLVMSetAlignment(moved, @max(alignment, c.LLVMGetAlignment(global)));
@@ -1912,7 +2059,11 @@ pub const LLVMEmitter = struct {
         // with no `define`, which fails LLVM verification. Nothing the binary can
         // reach refers to it, so there is nothing to declare it for.
         if (self.reach) |r| {
-            if (!r.emits(ir_inst.FuncId.fromIndex(func_idx))) return;
+            if (!r.emits(ir_inst.FuncId.fromIndex(func_idx))) {
+                if (func.section) |section| if (func.linkage != .external)
+                    self.warnDroppedSection(func.site, "function", name, section);
+                return;
+            }
         }
 
         // An intrinsic has no symbol: it folded to a constant, lowered to ops, or
@@ -1942,15 +2093,15 @@ pub const LLVMEmitter = struct {
 
         // main always returns i32 at the LLVM level (JIT expects it)
         const raw_ret_ty = self.toLLVMType(func.ret);
-        const needs_c_abi = func.is_extern or func.call_conv == .c;
+        const c_abi = self.cAbiOf(func.call_conv, func.is_extern);
         // The caller allocates the result, passes its address as a hidden
         // first argument with `sret(<T>)`, and the function writes through it
         // and returns void.
-        const uses_sret = !is_main and self.returnsThroughSret(func.ret, needs_c_abi, func.is_extern);
-        const ret_ty = if (is_main) self.cached_i32 else if (uses_sret) self.cached_void else if (needs_c_abi) self.abiCoerceParamTypeEx(func.ret, raw_ret_ty, func.is_extern) else raw_ret_ty;
+        const uses_sret = !is_main and self.returnsThroughSret(func.ret, c_abi, func.is_extern);
+        const ret_ty = if (is_main) self.cached_i32 else if (uses_sret) self.cached_void else if (c_abi) |abi| abi.abiCoerceParamTypeEx(func.ret, raw_ret_ty, func.is_extern) else raw_ret_ty;
 
         // Build parameter types.
-        // C ABI (extern / abi(.c)): full size-bucket coercion (string→ptr, ≤8→i64, …).
+        // C ABI (extern / @abi(.c)): full size-bucket coercion (string→ptr, ≤8→i64, …).
         // Default sx ABI: still pack ≤8-byte non-HFA structs into i64 so AArch64
         // does not expand `{i8×4}` (e.g. Color) into four i8 args that mis-spill
         // when a second such param overflows the integer registers. A
@@ -1971,8 +2122,8 @@ pub const LLVMEmitter = struct {
             if (param.ty == .void) continue;
             const llvm_ty = self.toLLVMType(param.ty);
             byval_types[slot] = null;
-            if (needs_c_abi) {
-                const cross = self.abiLowering().classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
+            if (c_abi) |abi| {
+                const cross = abi.classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
                 param_types[slot + sret_offset] = cross.llvmType(self.cached_ptr);
                 if (cross == .indirect) byval_types[slot] = llvm_ty;
             } else {
@@ -2002,7 +2153,7 @@ pub const LLVMEmitter = struct {
             const param1_idx: c.LLVMAttributeIndex = @bitCast(@as(i32, 1));
             c.LLVMAddAttributeAtIndex(llvm_func, param1_idx, sret_attr);
         }
-        if (needs_c_abi and self.abiLowering().usesLlvmByvalAttr()) {
+        if (c_abi != null and c_abi.?.usesLlvmByvalAttr()) {
             for (byval_types, 0..) |maybe_raw, j| {
                 const raw_ty = maybe_raw orelse continue;
                 self.markByvalParam(llvm_func, @intCast(j + sret_offset + 1), raw_ty);
@@ -2016,17 +2167,19 @@ pub const LLVMEmitter = struct {
             .internal => c.LLVMSetLinkage(llvm_func, c.LLVMInternalLinkage),
             .private => c.LLVMSetLinkage(llvm_func, c.LLVMPrivateLinkage),
         }
-
-        // Set calling convention
-        if (func.call_conv == .c) {
-            c.LLVMSetFunctionCallConv(llvm_func, c.LLVMCCallConv);
+        if (func.alignment) |alignment| c.LLVMSetAlignment(llvm_func, alignment);
+        if (func.section) |section| {
+            self.setSection(llvm_func, section, func.site);
+            if (func.linkage == .external) self.llvm_used.append(self.alloc, llvm_func) catch unreachable;
         }
+
+        if (func.call_conv.isC()) c.LLVMSetFunctionCallConv(llvm_func, llvmCallConv(func.call_conv));
 
         // Add frame-pointer and nounwind attributes for correct ARM64 codegen
         {
             const func_idx_attr: c.LLVMAttributeIndex = @bitCast(@as(i32, -1));
             if (func.is_naked) {
-                // `abi(.naked)`: emit via LLVM's `naked` attribute — the backend
+                // `@abi(.naked)`: emit via LLVM's `naked` attribute — the backend
                 // emits the body verbatim (our inline asm + its own `ret`) with
                 // NO prologue/epilogue/frame. Do NOT request `frame-pointer`
                 // (incompatible with a frameless function). `noinline` keeps the
@@ -2096,8 +2249,8 @@ pub const LLVMEmitter = struct {
         // i+1 — mapping without the shift would hand the body the sret
         // pointer as its first argument. Must mirror declareFunction's
         // classification exactly. A `void` param has no LLVM param.
-        const needs_c_abi_sig = func.is_extern or func.call_conv == .c;
-        const fn_uses_sret = !self.current_func_is_main and self.returnsThroughSret(func.ret, needs_c_abi_sig, func.is_extern);
+        const c_abi_sig = self.cAbiOf(func.call_conv, func.is_extern);
+        const fn_uses_sret = !self.current_func_is_main and self.returnsThroughSret(func.ret, c_abi_sig, func.is_extern);
         self.indexRefTypes(func);
         self.undef_refs.clearRetainingCapacity();
         self.param_slots.clearRetainingCapacity();
@@ -2129,15 +2282,16 @@ pub const LLVMEmitter = struct {
 
         // A byval param arrives as a pointer to the callee's copy. A
         // memory-resident one IS that storage; any other is loaded at entry.
-        if (needs_c_abi_sig and func.blocks.items.len > 0) {
+        if (c_abi_sig != null and func.blocks.items.len > 0) {
+            const abi = c_abi_sig.?;
             const entry_key = makeBlockKey(func_idx, 0);
             const entry_bb = self.block_map.get(entry_key) orelse unreachable;
             c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
-            var reg_budget = self.abiLowering().initRegBudget(fn_uses_sret);
+            var reg_budget = abi.initRegBudget(fn_uses_sret);
             for (func.params, 0..) |param, pi| {
                 if (param.ty == .void) continue;
                 const raw_llvm_ty = self.toLLVMType(param.ty);
-                const cross = self.abiLowering().classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
+                const cross = abi.classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
                 if (!self.isMemoryResident(param.ty) and cross == .indirect) {
                     const ptr_val = self.ref_map.get(@intCast(pi)).?;
                     const loaded = c.LLVMBuildLoad2(self.builder, raw_llvm_ty, ptr_val, "byval.load");
@@ -2155,7 +2309,7 @@ pub const LLVMEmitter = struct {
                 if (param.ty == .void or self.isMemoryResident(param.ty)) continue;
                 const passed = self.ref_map.get(@intCast(pi)).?;
                 const own = self.toLLVMType(param.ty);
-                if (!needs_c_abi_sig and self.holdsWideVector(param.ty)) {
+                if (c_abi_sig == null and self.holdsWideVector(param.ty)) {
                     self.ref_map.put(@intCast(pi), c.LLVMBuildLoad2(self.builder, own, passed, "wide")) catch unreachable;
                     continue;
                 }
@@ -2804,9 +2958,9 @@ pub const LLVMEmitter = struct {
     /// Whether a `ret`-typed result returns through a hidden `sret` pointer at
     /// parameter 0: a memory-resident result in either convention, a result
     /// that holds a wide vector in the default convention, and every result
-    /// the C ABI returns indirectly.
-    pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: bool, is_extern: bool) bool {
-        if (c_abi) return self.needsByval(ret, self.toLLVMType(ret), is_extern);
+    /// the C convention `c_abi` returns indirectly.
+    pub fn returnsThroughSret(self: *LLVMEmitter, ret: TypeId, c_abi: ?llvm_abi.AbiLowering, is_extern: bool) bool {
+        if (c_abi) |abi| return abi.needsByval(ret, self.toLLVMType(ret), is_extern);
         return self.isMemoryResident(ret) or self.holdsWideVector(ret);
     }
 
@@ -3138,11 +3292,18 @@ pub const LLVMEmitter = struct {
 
         // Set up basic blocks
         const cur_fn = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(b));
+        const nonempty_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.nonempty");
         const memcmp_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.memcmp");
         const merge_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "str.merge");
 
         const cur_bb = c.LLVMGetInsertBlock(b);
-        _ = c.LLVMBuildCondBr(b, len_eq, memcmp_bb, merge_bb);
+        _ = c.LLVMBuildCondBr(b, len_eq, nonempty_bb, merge_bb);
+
+        // Two empty sequences are equal, and their pointers can be null, which
+        // memcmp must not receive.
+        c.LLVMPositionBuilderAtEnd(b, nonempty_bb);
+        const is_empty = c.LLVMBuildICmp(b, c.LLVMIntEQ, lhs_n, c.LLVMConstInt(size_ty, 0, 0), "str.empty");
+        _ = c.LLVMBuildCondBr(b, is_empty, merge_bb, memcmp_bb);
 
         // memcmp block
         c.LLVMPositionBuilderAtEnd(b, memcmp_bb);
@@ -3161,9 +3322,10 @@ pub const LLVMEmitter = struct {
         c.LLVMPositionBuilderAtEnd(b, merge_bb);
         const phi = c.LLVMBuildPhi(b, i1_ty, "str.eq");
         const false_val = c.LLVMConstInt(i1_ty, 0, 0);
-        var phi_vals = [_]c.LLVMValueRef{ false_val, content_eq };
-        var phi_bbs = [_]c.LLVMBasicBlockRef{ cur_bb, memcmp_bb };
-        c.LLVMAddIncoming(phi, &phi_vals, &phi_bbs, 2);
+        const true_val = c.LLVMConstInt(i1_ty, 1, 0);
+        var phi_vals = [_]c.LLVMValueRef{ false_val, true_val, content_eq };
+        var phi_bbs = [_]c.LLVMBasicBlockRef{ cur_bb, nonempty_bb, memcmp_bb };
+        c.LLVMAddIncoming(phi, &phi_vals, &phi_bbs, 3);
 
         const result = if (is_eq)
             phi
@@ -3238,7 +3400,7 @@ pub const LLVMEmitter = struct {
     }
 
     /// Returns the LLVM type for C `size_t`: i32 on wasm32, i64 on 64-bit targets (including wasm64).
-    fn sizeType(self: *LLVMEmitter) c.LLVMTypeRef {
+    pub fn sizeType(self: *LLVMEmitter) c.LLVMTypeRef {
         return if (self.target_config.isWasm32()) self.cached_i32 else self.cached_i64;
     }
 
@@ -3311,7 +3473,7 @@ pub const LLVMEmitter = struct {
         return c.LLVMFunctionType(ft, &param_types, 2, 0);
     }
 
-    fn getOrDeclareMemcmp(self: *LLVMEmitter) c.LLVMValueRef {
+    pub fn getOrDeclareMemcmp(self: *LLVMEmitter) c.LLVMValueRef {
         // memcmp(ptr, ptr, size_t) → i32
         var param_types = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr, self.sizeType() };
         return self.cFunction("memcmp", c.LLVMFunctionType(self.cached_i32, &param_types, 3, 0));
@@ -3600,8 +3762,26 @@ pub const LLVMEmitter = struct {
         return .{ .e = self };
     }
 
+    /// The crossing of the C convention of the target.
     pub fn abiLowering(self: *LLVMEmitter) llvm_abi.AbiLowering {
-        return .{ .e = self };
+        return .{ .e = self, .win64 = self.target_config.isWin64() };
+    }
+
+    /// The crossing of a function of convention `cc`.
+    pub fn abiLoweringFor(self: *LLVMEmitter, cc: TypeInfo.CallConv) llvm_abi.AbiLowering {
+        return .{ .e = self, .win64 = cc == .win64 or self.target_config.isWin64() };
+    }
+
+    /// The crossing of a function of convention `cc`, or null for a function
+    /// of the sx convention that is not `@extern`.
+    pub fn cAbiOf(self: *LLVMEmitter, cc: TypeInfo.CallConv, is_extern: bool) ?llvm_abi.AbiLowering {
+        if (!is_extern and !cc.isC()) return null;
+        return self.abiLoweringFor(cc);
+    }
+
+    /// The LLVM calling convention of `cc`.
+    pub fn llvmCallConv(cc: TypeInfo.CallConv) c_uint {
+        return @intCast(if (cc == .win64) c.LLVMWin64CallConv else c.LLVMCCallConv);
     }
 
     fn debugInfo(self: *LLVMEmitter) llvm_debug.DebugInfo {
@@ -3902,7 +4082,8 @@ pub const LLVMEmitter = struct {
     /// (success — exit code truncated to u8 downstream); else resolve the
     /// member's `Owner.Member` spelling, hand it + the tag to
     /// `sx_trace_report_unhandled` (prints the header + return trace to stderr),
-    /// and `ret i32 1`.
+    /// and `ret i32 1`. A freestanding target (`.none`, `.sox`, `.uefi`) has
+    /// no trace runtime: its error branch is `ret i32 1` alone.
     pub fn emitFailableMainRet(self: *LLVMEmitter, value: ?c.LLVMValueRef, tag_val: c.LLVMValueRef, tag_ty: TypeId) void {
         const llvm_func = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(self.builder));
         const tag_i32 = self.coerceArg(self.channelTag(tag_val, tag_ty), self.cached_i32);
@@ -3919,6 +4100,10 @@ pub const LLVMEmitter = struct {
 
         // Error: resolve the member spelling, report to stderr, exit 1.
         c.LLVMPositionBuilderAtEnd(self.builder, err_bb);
+        if (self.target_config.isFreestanding()) {
+            _ = c.LLVMBuildRet(self.builder, c.LLVMConstInt(self.cached_i32, 1, 0));
+            return;
+        }
         const global = self.reflection().getOrBuildTagQualifiedNameArray();
         const idx = c.LLVMBuildZExt(self.builder, tag_i32, self.cached_i64, "main.tagidx");
         const string_ty = self.getStringStructType();
@@ -3963,10 +4148,12 @@ pub const LLVMEmitter = struct {
         if (c.LLVMVerifyModule(self.llvm_module, c.LLVMReturnStatusAction, &err_msg) != 0) {
             if (err_msg != null) {
                 const msg = std.mem.span(err_msg);
-                // Dump IR to /tmp for debugging
-                _ = c.LLVMPrintModuleToFile(self.llvm_module, "/tmp/sx_debug.ll", null);
                 std.debug.print("LLVM verification failed: {s}\n", .{msg});
                 c.LLVMDisposeMessage(err_msg);
+                const dump = try std.fmt.allocPrintSentinel(self.alloc, "{s}/sx-debug-{d}.ll", .{ scratch_dir.path(), std.c.getpid() }, 0);
+                defer self.alloc.free(dump);
+                if (c.LLVMPrintModuleToFile(self.llvm_module, dump.ptr, null) == 0)
+                    std.debug.print("module written to {s}\n", .{dump});
             }
             return error.VerificationFailed;
         }

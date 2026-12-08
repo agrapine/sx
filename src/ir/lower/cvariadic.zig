@@ -74,13 +74,17 @@ fn reach(self: *Lowering, ty: TypeId) types.TypeTable.CursorReach {
 /// `*name`. `action` completes "cannot <action>". Returns true when refused.
 pub fn refuseValue(self: *Lowering, ty: TypeId, span: ?ast.Span, action: []const u8) bool {
     if (reach(self, ty) != .owned) return false;
+    diagnoseValue(self, ty, span, action);
+    return true;
+}
+
+fn diagnoseValue(self: *Lowering, ty: TypeId, span: ?ast.Span, action: []const u8) void {
     if (self.diagnostics) |d| {
         if (isCursorType(self, ty))
             d.addFmt(.err, span, "cannot {s} '{s}' — a C-variadic cursor has no value form; declare it as a local and pass '*name'", .{ action, cursor_name })
         else
             d.addFmt(.err, span, "cannot {s} '{s}' — it holds a '{s}', which has no value form", .{ action, self.formatTypeName(ty), cursor_name });
     }
-    return true;
 }
 
 /// Refuse a position a cursor could ESCAPE through — a return, a field, a
@@ -88,15 +92,22 @@ pub fn refuseValue(self: *Lowering, ty: TypeId, span: ?ast.Span, action: []const
 /// to the frame whose tail it reads and the borrow dangles once that frame is
 /// gone. Returns true when refused.
 pub fn refuseEscape(self: *Lowering, ty: TypeId, span: ?ast.Span, action: []const u8) bool {
-    if (refuseValue(self, ty, span, action)) return true;
-    if (reach(self, ty) != .borrowed) return false;
-    if (self.diagnostics) |d| {
-        if (isCursorPointer(self, ty))
-            d.addFmt(.err, span, "cannot {s} '*{s}' — a C-variadic cursor cannot outlive the call frame whose tail it reads", .{ action, cursor_name })
-        else
-            d.addFmt(.err, span, "cannot {s} '{s}' — it addresses a '{s}', which cannot outlive the call frame whose tail it reads", .{ action, self.formatTypeName(ty), cursor_name });
+    switch (reach(self, ty)) {
+        .none => return false,
+        .owned => {
+            diagnoseValue(self, ty, span, action);
+            return true;
+        },
+        .borrowed => {
+            if (self.diagnostics) |d| {
+                if (isCursorPointer(self, ty))
+                    d.addFmt(.err, span, "cannot {s} '*{s}' — a C-variadic cursor cannot outlive the call frame whose tail it reads", .{ action, cursor_name })
+                else
+                    d.addFmt(.err, span, "cannot {s} '{s}' — it addresses a '{s}', which cannot outlive the call frame whose tail it reads", .{ action, self.formatTypeName(ty), cursor_name });
+            }
+            return true;
+        },
     }
-    return true;
 }
 
 /// Refuse a query that would publish the cursor's shape — a layout or reflection
@@ -167,7 +178,7 @@ pub fn refuseParam(self: *Lowering, ty: TypeId, span: ?ast.Span, is_c: bool) boo
     if (isCursorType(self, ty)) {
         if (is_c) return false;
         if (self.diagnostics) |d|
-            d.addFmt(.err, span, "'{s}' is the C boundary parameter — declare this signature 'abi(.c)', 'extern', or 'export', or take the sx-internal borrow '*{s}'", .{ cursor_name, cursor_name });
+            d.addFmt(.err, span, "'{s}' is the C boundary parameter — declare this signature '@abi(.c)', '@extern(…)', or '@export(…)', or take the sx-internal borrow '*{s}'", .{ cursor_name, cursor_name });
         return true;
     }
     if (isCursorPointer(self, ty)) {
@@ -183,71 +194,99 @@ pub fn refuseParam(self: *Lowering, ty: TypeId, span: ?ast.Span, is_c: bool) boo
 }
 
 /// Refuse a signature that spells a cursor for the wrong side of the boundary,
-/// wherever `ty` carries one. A type carries no linkage slot, so `abi(.c)` is
+/// wherever `ty` carries one. A type carries no linkage slot, so `@abi(.c)` is
 /// the only spelling that makes a signature the C one, and no side returns a
 /// list. Returns true when refused.
 pub fn refuseSignature(self: *Lowering, ty: TypeId, span: ?ast.Span) bool {
-    return refuseSignatureWithin(self, ty, span, null);
-}
-
-/// A type the search is inside. The chain of them is the cycle test: a type that
-/// repeats carries exactly the signatures its earlier visit carried.
-const SignatureEdge = struct {
-    ty: TypeId,
-    from: ?*const SignatureEdge,
-
-    fn walked(path: ?*const SignatureEdge, ty: TypeId) bool {
-        var it = path;
-        while (it) |e| : (it = e.from) {
-            if (e.ty == ty) return true;
-        }
-        return false;
+    if (ty.isBuiltin() or self.module.types.va_list_name == null) return false;
+    if (self.clean_cursor_signatures_rev != self.module.types.layout_revision) {
+        self.clean_cursor_signatures.clearRetainingCapacity();
+        self.clean_cursor_signatures_rev = self.module.types.layout_revision;
     }
-};
+    if (self.clean_cursor_signatures.contains(ty)) return false;
+    var visited = std.AutoHashMap(TypeId, void).init(self.alloc);
+    defer visited.deinit();
+    var hit_visited = false;
+    if (refuseSignatureWithin(self, ty, span, &visited, &hit_visited)) return true;
+    self.clean_cursor_signatures.put(ty, {}) catch {};
+    return false;
+}
 
 /// Every signature `ty` carries, checked at each leaf. A wrapper states the same
 /// contract its element does, so an array, a slice, an optional, a tuple, an
 /// aggregate, and an indirection each hand the search on to what they hold.
-fn refuseSignatureWithin(self: *Lowering, ty: TypeId, span: ?ast.Span, path: ?*const SignatureEdge) bool {
+fn refuseSignatureWithin(
+    self: *Lowering,
+    ty: TypeId,
+    span: ?ast.Span,
+    visited: *std.AutoHashMap(TypeId, void),
+    hit_visited: *bool,
+) bool {
     if (ty.isBuiltin()) return false;
-    if (SignatureEdge.walked(path, ty)) return false;
-    const here = SignatureEdge{ .ty = ty, .from = path };
-    return switch (self.module.types.get(ty)) {
-        .function => |f| refuseCallableSignature(self, f.params, f.ret, f.call_conv == .c, span, &here),
-        .closure => |co| refuseClosureSignature(self, co, span, &here),
-        .@"struct" => |s| anyFieldRefusesSignature(self, s.fields, span, &here),
-        .@"union" => |u| anyFieldRefusesSignature(self, u.fields, span, &here),
+    if (self.clean_cursor_signatures.contains(ty)) return false;
+    const gop = visited.getOrPut(ty) catch @panic("out of memory");
+    if (gop.found_existing) {
+        hit_visited.* = true;
+        return false;
+    }
+    var sub_hit = false;
+    const refused = switch (self.module.types.get(ty)) {
+        .function => |f| refuseCallableSignature(self, f.params, f.ret, f.call_conv == .c, span, visited, &sub_hit),
+        .closure => |co| refuseClosureSignature(self, co, span, visited, &sub_hit),
+        .@"struct" => |s| anyFieldRefusesSignature(self, s.fields, span, visited, &sub_hit),
+        .@"union" => |u| anyFieldRefusesSignature(self, u.fields, span, visited, &sub_hit),
         .@"enum" => |e| blk: {
-            for (e.variants) |v| if (refuseSignatureWithin(self, v.payload, span, &here)) break :blk true;
+            for (e.variants) |v| if (refuseSignatureWithin(self, v.payload, span, visited, &sub_hit)) break :blk true;
             break :blk false;
         },
-        .array => |a| refuseSignatureWithin(self, a.element, span, &here),
-        .vector => |v| refuseSignatureWithin(self, v.element, span, &here),
-        .optional => |o| refuseSignatureWithin(self, o.child, span, &here),
-        .pointer => |p| refuseSignatureWithin(self, p.pointee, span, &here),
-        .many_pointer => |p| refuseSignatureWithin(self, p.element, span, &here),
-        .slice => |s| refuseSignatureWithin(self, s.element, span, &here),
+        .array => |a| refuseSignatureWithin(self, a.element, span, visited, &sub_hit),
+        .vector => |v| refuseSignatureWithin(self, v.element, span, visited, &sub_hit),
+        .optional => |o| refuseSignatureWithin(self, o.child, span, visited, &sub_hit),
+        .pointer => |p| refuseSignatureWithin(self, p.pointee, span, visited, &sub_hit),
+        .many_pointer => |p| refuseSignatureWithin(self, p.element, span, visited, &sub_hit),
+        .slice => |s| refuseSignatureWithin(self, s.element, span, visited, &sub_hit),
         else => false,
     };
+    if (refused) return true;
+    if (!sub_hit) {
+        self.clean_cursor_signatures.put(ty, {}) catch {};
+    } else {
+        hit_visited.* = true;
+    }
+    return false;
 }
 
 /// One callable leaf: each parameter against the side of the boundary its own
 /// convention puts it on, the return against the escape rule, and both against
 /// the signatures they carry in turn. Every resolved callable — a function
 /// type, a closure type, a protocol method — funnels through here.
-fn refuseCallableSignature(self: *Lowering, params: []const TypeId, ret: TypeId, is_c: bool, span: ?ast.Span, path: ?*const SignatureEdge) bool {
+fn refuseCallableSignature(
+    self: *Lowering,
+    params: []const TypeId,
+    ret: TypeId,
+    is_c: bool,
+    span: ?ast.Span,
+    visited: *std.AutoHashMap(TypeId, void),
+    hit_visited: *bool,
+) bool {
     for (params) |p| {
         if (refuseParam(self, p, span, is_c)) return true;
-        if (refuseSignatureWithin(self, p, span, path)) return true;
+        if (refuseSignatureWithin(self, p, span, visited, hit_visited)) return true;
     }
     if (refuseEscape(self, ret, span, "return")) return true;
-    return refuseSignatureWithin(self, ret, span, path);
+    return refuseSignatureWithin(self, ret, span, visited, hit_visited);
 }
 
 /// A `Closure` carries an sx environment, so it has no C side: a by-value list
 /// gets the closure-shaped refusal rather than the "declare it C" advice, and
 /// everything else takes the non-C rules.
-fn refuseClosureSignature(self: *Lowering, co: types.TypeInfo.ClosureInfo, span: ?ast.Span, path: ?*const SignatureEdge) bool {
+fn refuseClosureSignature(
+    self: *Lowering,
+    co: types.TypeInfo.ClosureInfo,
+    span: ?ast.Span,
+    visited: *std.AutoHashMap(TypeId, void),
+    hit_visited: *bool,
+) bool {
     for (co.params) |p| {
         if (isCursorType(self, p)) {
             if (self.diagnostics) |d|
@@ -255,15 +294,21 @@ fn refuseClosureSignature(self: *Lowering, co: types.TypeInfo.ClosureInfo, span:
             return true;
         }
         if (refuseParam(self, p, span, false)) return true;
-        if (refuseSignatureWithin(self, p, span, path)) return true;
+        if (refuseSignatureWithin(self, p, span, visited, hit_visited)) return true;
     }
     if (refuseEscape(self, co.ret, span, "return")) return true;
-    return refuseSignatureWithin(self, co.ret, span, path);
+    return refuseSignatureWithin(self, co.ret, span, visited, hit_visited);
 }
 
-fn anyFieldRefusesSignature(self: *Lowering, fields: []const types.TypeInfo.StructInfo.Field, span: ?ast.Span, path: ?*const SignatureEdge) bool {
+fn anyFieldRefusesSignature(
+    self: *Lowering,
+    fields: []const types.TypeInfo.StructInfo.Field,
+    span: ?ast.Span,
+    visited: *std.AutoHashMap(TypeId, void),
+    hit_visited: *bool,
+) bool {
     for (fields) |f| {
-        if (refuseSignatureWithin(self, f.ty, span, path)) return true;
+        if (refuseSignatureWithin(self, f.ty, span, visited, hit_visited)) return true;
     }
     return false;
 }
@@ -432,7 +477,7 @@ fn requireVariadicDefinition(self: *Lowering, name: []const u8, span: ast.Span) 
         if (fd.is_c_variadic and fd.extern_export != .extern_) return;
     }
     if (self.diagnostics) |d|
-        d.addFmt(.err, span, "'{s}' needs a C-variadic tail to open — end this definition's parameter list in '...' (`(fixed, ...) -> R abi(.c)`)", .{name});
+        d.addFmt(.err, span, "'{s}' needs a C-variadic tail to open — end this definition's parameter list in '...' (`(fixed, ...) -> R @abi(.c)`)", .{name});
 }
 
 /// The address of a cursor this function OWNS: `*name`, where `name` is a local
@@ -496,7 +541,7 @@ fn argumentType(self: *Lowering, node: *const Node) ?TypeId {
     }
     if (!self.tailAdmissible(ty)) {
         if (self.diagnostics) |d|
-            d.addFmt(.err, node.span, "'{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an 'abi(.c)' function value", .{self.formatTypeName(ty)});
+            d.addFmt(.err, node.span, "'{s}' cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value", .{self.formatTypeName(ty)});
         return null;
     }
     return ty;

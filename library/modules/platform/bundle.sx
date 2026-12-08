@@ -1234,13 +1234,16 @@ codesign :: (bundle: string, identity: string, entPath: string) -> bool {
 //      compile via `javac --release 11 -classpath android.jar`, then
 //      dex via `d8 --release --lib android.jar --output <stage>`.
 //   5. `aapt2 link -I android.jar --manifest <m> -o <apk>.unaligned`, with
-//      the icon's mipmaps (`aapt2 compile`) when the app has an icon.
-//   6. `zip <unaligned> lib/` (from stage cwd) + `zip classes.dex` if
-//      a dex was produced + zip each registered asset dir.
-//   7. `zipalign -f 4 <unaligned> <aligned>`.
-//   8. Ensure debug keystore (via `keytool`) at $HOME/.android or
-//      `keystorePath` override.
-//   9. `apksigner sign --ks ... --out <apk> <aligned>`.
+//      the icon's mipmaps (`aapt2 compile`) when the app has an icon, and
+//      the app's version over the version a supplied manifest states.
+//   6. `zip -0 <unaligned> lib/` (from stage cwd), stored, + `zip
+//      classes.dex` if a dex was produced + zip each registered asset dir.
+//   7. `zipalign -P 16 -f 4 <unaligned> <aligned>`, which puts each stored
+//      library at a 16 KB page, where the loader maps it from the APK.
+//   8. Without `androidSigningKey`, ensure the debug keystore (via
+//      `keytool`) at $HOME/.android or the `keystorePath` override.
+//   9. `apksigner sign --ks ... --out <apk> <aligned>` with the app's key,
+//      else the debug key.
 // =====================================================================
 
 // Resolve a relative path against the current working directory at call
@@ -1357,7 +1360,9 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
     aaptCmd = concat(aaptCmd, manifestUsed);
     aaptCmd = concat(aaptCmd, "\" -o \"");
     aaptCmd = concat(aaptCmd, unaligned);
-    aaptCmd = concat(aaptCmd, "\"", resources, " 2>&1");
+    aaptCmd = concat(aaptCmd, "\"", resources);
+    if manifest.len > 0 { aaptCmd = concat(aaptCmd, aapt2VersionFlags(opts)); }
+    aaptCmd = concat(aaptCmd, " 2>&1");
     if !runTool(aaptCmd, "aapt2 link") { return false; }
 
     // Append lib/ tree. Using the `zip` command rather than re-encoding
@@ -1365,7 +1370,7 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
     // directories and zip is on every macOS/Linux host by default.
     // Need to cd into stage so the relative `lib/` path is preserved
     // in the zip archive.
-    if !runInDir(stage, concat("zip -q -r \"", concat(unaligned, "\" lib/"))) {
+    if !runInDir(stage, concat("zip -q -r -0 \"", concat(unaligned, "\" lib/"))) {
         return false;
     }
     if opts.jniClassRuntimePaths.len > 0 {
@@ -1389,14 +1394,15 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
     // zipalign → aligned apk.
     aligned := concat(apkPath, ".aligned");
     alignCmd := concat("\"", zipalignPath);
-    alignCmd = concat(alignCmd, "\" -f 4 \"");
+    alignCmd = concat(alignCmd, "\" -P 16 -f 4 \"");
     alignCmd = concat(alignCmd, unaligned);
     alignCmd = concat(alignCmd, "\" \"");
     alignCmd = concat(alignCmd, aligned);
     alignCmd = concat(alignCmd, "\" 2>&1");
     if !runTool(alignCmd, "zipalign") { return false; }
 
-    // Debug keystore (auto-generated on first use) + apksigner.
+    // apksigner signs with the app's key, else with the debug key, which a
+    // keystore that does not exist gets on first use.
     keystore := opts.keystorePath;
     if keystore.len == 0 {
         if home := process.env("HOME") {
@@ -1406,13 +1412,16 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
             return false;
         }
     }
-    if !ensureDebugKeystore(keystore) {
+    key := ANDROID_DEBUG_KEY;
+    if k := opts.androidSigningKey {
+        key = k;
+    } else if !ensureDebugKeystore(keystore) {
         return false;
     }
     signCmd := concat("\"", apksignerPath);
     signCmd = concat(signCmd, "\" sign --ks \"");
     signCmd = concat(signCmd, keystore);
-    signCmd = concat(signCmd, "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out \"");
+    signCmd = concat(signCmd, "\"", apksignerKeyFlags(key), " --out \"");
     signCmd = concat(signCmd, apkPath);
     signCmd = concat(signCmd, "\" \"");
     signCmd = concat(signCmd, aligned);
@@ -1543,15 +1552,25 @@ libNameFromSoBasename :: (basename: string) -> string {
 // the boot permission for and a fetch the network permission, and each that
 // extends BroadcastReceiver a receiver, exported to the senders of the
 // action it claims or else reached by the app's own broadcasts only. The app
-// may ask the user to let it notify, and takes the permissions it claims. An
-// app with an icon names its mipmaps in `android:icon`.
+// takes the permissions it claims. Back stays the system's, and the app opts
+// in to `OnBackInvokedCallback`, which gives it the predictive Back of API
+// 33 on. The Activity's default theme has no action bar and keeps the status
+// bar. An app with an icon names its mipmaps in `android:icon`.
 // Otherwise it falls back to the legacy NativeActivity shape with an
-// `android.app.lib_name` meta-data entry pointing at the .so.
+// `android.app.lib_name` meta-data entry pointing at the .so, whose native
+// code reads Back as a key. From API 23 either app maps its library from the
+// APK, with no extracted copy. Either Activity is resizeable and takes each
+// configuration change a fold, a resize, a keyboard or a UI mode makes, so
+// Android keeps it, with its EGL surface and its audio, rather than making
+// it again.
 buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string) -> string {
     pkgEsc := xml.escape(package);
     libEsc := xml.escape(libName);
+    labelEsc := xml.escape(opts.androidLabel ?? libName);
     versionCode := xml.escape(opts.buildNumber ?? "1");
     versionName := xml.escape(opts.appVersion ?? "1.0");
+    minSdk := opts.androidMinSdk ?? ANDROID_MIN_SDK;
+    targetSdk := opts.androidTargetSdk ?? ANDROID_TARGET_SDK;
     if opts.jniMainRuntimePaths.len > 0 {
         // First `main = true` decl drives the Activity. The runtimePath
         // uses `/` separators; Java fully-qualified class names use
@@ -1559,22 +1578,23 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
         runtimePath := opts.jniMainRuntimePaths.items[0];
         cls := slashToDot(runtimePath);
         clsEsc := xml.escape(cls);
+        themeEsc := xml.escape(opts.androidTheme ?? ANDROID_THEME);
         return format(@string MANIFEST
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{}"
     android:versionCode="{}"
     android:versionName="{}">
-    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-{}    <application android:label="{}"{} android:hasCode="true">
+    <uses-sdk android:minSdkVersion="{}" android:targetSdkVersion="{}" />
+{}    <application android:label="{}"{} android:hasCode="true" android:extractNativeLibs="false" android:enableOnBackInvokedCallback="true">
         <activity
             android:name="{}"
             android:exported="true"
             android:label="{}"
             android:launchMode="singleTask"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-            android:configChanges="orientation|keyboardHidden|screenSize">
+            android:theme="{}"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|density|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -1582,7 +1602,7 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
 {}        </activity>
 {}{}    </application>
 </manifest>
-MANIFEST, pkgEsc, versionCode, versionName, androidPermissions(opts), libEsc, androidIconAttribute(opts), clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
+MANIFEST, pkgEsc, versionCode, versionName, minSdk, targetSdk, androidPermissions(opts), labelEsc, androidIconAttribute(opts), clsEsc, labelEsc, themeEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
     }
     // NativeActivity fallback — the .so provides ANativeActivity_onCreate.
     format(@string MANIFEST
@@ -1591,13 +1611,14 @@ MANIFEST, pkgEsc, versionCode, versionName, androidPermissions(opts), libEsc, an
     package="{}"
     android:versionCode="{}"
     android:versionName="{}">
-    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
-    <application android:label="{}"{} android:hasCode="false">
+    <uses-sdk android:minSdkVersion="{}" android:targetSdkVersion="{}" />
+    <application android:label="{}"{} android:hasCode="false" android:extractNativeLibs="false">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:label="{}"
-            android:configChanges="orientation|keyboardHidden|screenSize">
+            android:resizeableActivity="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|density|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="{}" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -1606,8 +1627,14 @@ MANIFEST, pkgEsc, versionCode, versionName, androidPermissions(opts), libEsc, an
         </activity>
     </application>
 </manifest>
-MANIFEST, pkgEsc, versionCode, versionName, libEsc, androidIconAttribute(opts), libEsc, libEsc)
+MANIFEST, pkgEsc, versionCode, versionName, minSdk, targetSdk, labelEsc, androidIconAttribute(opts), labelEsc, libEsc)
 }
+
+// What a synthesized manifest takes where the app names none: the API levels
+// of its `<uses-sdk>`, and the theme of its main class's Activity.
+ANDROID_MIN_SDK :: 21;
+ANDROID_TARGET_SDK :: 34;
+ANDROID_THEME :: "@android:style/Theme.DeviceDefault.NoActionBar";
 
 ANDROID_JOB_SERVICE :: "android.app.job.JobService";
 ANDROID_BROADCAST_RECEIVER :: "android.content.BroadcastReceiver";
@@ -1719,7 +1746,7 @@ slashToDot :: (path: string) -> string {
     i := 0;
     while i < path.len {
         c := path[i];
-        buf[i] = if c == '/' then '.'.(u8) else c;
+        buf[i] = if c == '/' then '.' as u8 else c;
         i += 1;
     }
     buf
@@ -1837,17 +1864,18 @@ discoverJavac :: () -> ?string {
 // The APK directory the AAssetManager reads, which `assets.read` takes as
 // the root of the bundle's assets.
 APK_ASSET_ROOT :: "assets";
-APK_ASSET_STAGE :: ".sx-tmp/apk-assets";
 
 // Zip the contents of `<src>` into the APK at `assets/<dest>/`; `apk` is
-// absolute. Uses a staging copy under `.sx-tmp/apk-assets/assets/<dest>` so
+// absolute. Uses a staging copy under `<apk>.assets/assets/<dest>` so
 // we can run `zip -r` from a temporary cwd that produces clean entries (no
-// `../` noise). Missing src is treated as "nothing to do" so projects can
-// register optional asset trees.
+// `../` noise). The stage sits beside its APK, so concurrent builds of other
+// APKs share no path, and it goes away after the zip. Missing src is treated
+// as "nothing to do" so projects can register optional asset trees.
 zipAssetDir :: (src: string, dest: string, apk: string) -> bool {
     if !(fs.exists(src) catch false) { return true; }
+    stage := concat(apk, ".assets");
     entry := pathJoin(APK_ASSET_ROOT, dest);
-    staged := pathJoin(APK_ASSET_STAGE, entry);
+    staged := pathJoin(stage, entry);
     // `cp -R` puts `src` inside `staged` when `staged` exists.
     if !runTool(concat("rm -rf \"", staged, "\" 2>&1"), "rm") { return false; }
     fs.createDirAll(dirPart(staged)) catch {
@@ -1863,8 +1891,45 @@ zipAssetDir :: (src: string, dest: string, apk: string) -> bool {
     zipCmd = concat(zipCmd, "\" \"");
     zipCmd = concat(zipCmd, entry);
     zipCmd = concat(zipCmd, "\"");
-    if !runInDir(APK_ASSET_STAGE, zipCmd) { return false; }
-    true
+    if !runInDir(stage, zipCmd) { return false; }
+    runTool(concat("rm -rf \"", stage, "\" 2>&1"), "rm")
+}
+
+// The key `ensureDebugKeystore` makes.
+ANDROID_DEBUG_KEY :: AndroidSigningKey{ alias = "androiddebugkey", storePassword = "pass:android", keyPassword = "pass:android" };
+
+// apksigner's flags for `key`, each value one /bin/sh word.
+apksignerKeyFlags :: (key: AndroidSigningKey) -> string {
+    flags := concat(" --ks-pass ", shellQuote(key.storePassword));
+    if p := key.keyPassword { flags = concat(flags, " --key-pass ", shellQuote(p)); }
+    if a := key.alias { flags = concat(flags, " --ks-key-alias ", shellQuote(a)); }
+    flags
+}
+
+// aapt2 link's flags that put the app's version and build number over the
+// ones a supplied manifest states.
+aapt2VersionFlags :: (opts: *@BuildOptions) -> string {
+    flags := "";
+    if v := opts.appVersion { flags = concat(flags, " --version-name ", shellQuote(v)); }
+    if n := opts.buildNumber { flags = concat(flags, " --version-code ", shellQuote(n)); }
+    if flags.len > 0 { flags = concat(flags, " --replace-version"); }
+    flags
+}
+
+// `s` as one /bin/sh word: in single quotes, where each `'` closes the
+// quote, comes escaped, and opens it again.
+shellQuote :: (s: string) -> string {
+    quoted := "'";
+    start : i64 = 0;
+    i : i64 = 0;
+    while i < s.len {
+        if s[i] == '\'' {
+            quoted = concat(quoted, s[start .. i], "'\\''");
+            start = i + 1;
+        }
+        i += 1;
+    }
+    concat(quoted, s[start .. s.len], "'")
 }
 
 // Generate the Android debug keystore on first use. The defaults

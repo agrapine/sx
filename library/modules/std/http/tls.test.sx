@@ -5,7 +5,9 @@
 @import "modules/std/http/websocket.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/test.sx";
-tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+@import "modules/std/sysio.sx";
+tls :: @import "modules/std/http/tls.sx";
+tlsm :: @import "modules/std/http/tls/mbedtls.sx";
 
 TRANSPORT_CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
 TRANSPORT_KEY  :: "library/modules/std/http/testdata/tls-transport/key.pem";
@@ -14,6 +16,28 @@ HTTPS_KEY      :: "library/modules/std/http/testdata/tls-https/key.pem";
 ECDSA_CERT     :: "library/modules/std/http/testdata/tls-ecdsa/cert.pem";
 ECDSA_KEY      :: "library/modules/std/http/testdata/tls-ecdsa/key.pem";
 ALPN_DIR       :: "library/modules/std/http/testdata/tls-alpn-sni-mtls/";
+
+// Runs the server of a test as a task of `context.io`.
+Served :: struct {
+    srv: *http.Server;
+    g: io.Group = .{};
+
+    start :: (self: *Served) {
+        srv := self.srv;
+        self.g.async(||_{ srv } { srv.run(); });
+    }
+
+    // Stops the server and waits for its `run`.
+    stop :: (self: *Served) {
+        self.srv.stop();
+        self.g.await() catch {};
+    }
+}
+
+// Gives the server task `ms` milliseconds.
+pump :: (ms: i64) {
+    context.io.sleep(io.ms(ms)) catch {};
+}
 
 dialNb :: (port: i64) -> i32 {
     addr := socket.sockaddrIn(port, 0x0100007F);
@@ -35,28 +59,51 @@ contains :: (hay: string, needle: string) -> bool {
     return false;
 }
 
-cliSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
+cliSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
     fd : *i32 = ctx;
-    n := socket.sendNoSigpipe(fd.*, buf, len.(i64));
-    if n >= 0 { return n.(i32); }
+    n := socket.sendNoSigpipe(fd.*, buf, len as i64);
+    if n >= 0 { return n as i32; }
     e := socket.errno();
     if e == posix.EINTR or socket.isWouldblock(e) { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
     return -1;
 }
 
-cliRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
+cliRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 @abi(.c) {
     fd : *i32 = ctx;
-    n := c.read(fd.*, buf, len.(i64));
-    if n > 0 { return n.(i32); }
+    n := c.read(fd.*, buf, len as i64);
+    if n > 0 { return n as i32; }
     if n == 0 { return 0; }
     e := socket.errno();
     if e == posix.EINTR or socket.isWouldblock(e) { return mbedtls.MBEDTLS_ERR_SSL_WANT_READ; }
     return -1;
 }
 
+// Steps the server session `server` and the mbedTLS client `ssl` in turn
+// until both handshakes finish.
+handshakeBoth :: (server: http.TlsConn, ssl: *mbedtls.SslContext, site: @SourceSite = @caller) -> !test.TestError {
+    srvDone := false;
+    cliDone := false;
+    i := 0;
+    while i < 1000 and !(srvDone and cliDone) {
+        if !srvDone {
+            step := server.handshake();
+            srvDone = step == http.TlsStep.Done;
+            try test.expect(srvDone or step == http.TlsStep.WantRead or step == http.TlsStep.WantWrite, "server step", site);
+        }
+        if !cliDone {
+            r := mbedtls.mbedtls_ssl_handshake(ssl);
+            cliDone = r == 0;
+            try test.expect(cliDone or r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step", site);
+        }
+        pump(1);
+        i += 1;
+    }
+    try test.expect(srvDone and cliDone, "handshakes", site);
+}
+
 tlsHttps :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := req; _ := ctx;
+    handler :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
         resp.body = "secure-ok";
     }
 
@@ -91,28 +138,29 @@ tlsHttps :: scope {
     }
 
     @test("HTTPS server rejects missing cert, drops bad ClientHello, and serves 200") {
-        bad : tlsp.TlsServer = .{};
-        badErr := bad.setupFiles("library/modules/std/http/testdata/tls-https/does-not-exist.pem", HTTPS_KEY, context.allocator);
+        _, badErr := tls.Server.fromFiles("library/modules/std/http/testdata/tls-https/does-not-exist.pem", HTTPS_KEY);
         try test.expect(badErr == .Read, "missing cert raises Read");
 
-        ts : tlsp.TlsServer = .{};
-        try ts.setupFiles(HTTPS_CERT, HTTPS_KEY, context.allocator);
+        ts := try tls.Server.fromFiles(HTTPS_CERT, HTTPS_KEY);
         defer ts.deinit();
 
         cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
-        cfg.tls = *ts;
-        srv := try http.Server.init(cfg, handler, 0);
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         // Plaintext garbage on TLS port drops the slot cleanly.
         badFd := dialNb(srv.cfg.port);
         try test.expect(badFd >= 0, "dial badFd");
         c.write(badFd, "GET / HTTP/1.1\r\n\r\n".ptr, 18);
         t : i64 = 0;
-        while t < 50 { srv.tick(5) catch {}; t += 1; }
+        while t < 50 { pump(5); t += 1; }
         c.close(badFd);
         t = 0;
-        while t < 20 { srv.tick(5) catch {}; t += 1; }
+        while t < 20 { pump(5); t += 1; }
 
         // Good HTTPS round-trip.
         fd := dialNb(srv.cfg.port);
@@ -128,7 +176,7 @@ tlsHttps :: scope {
         done := false;
         i : i64 = 0;
         while i < 1000 and !done {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
             if r == 0 { done = true; }
             else if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
@@ -141,8 +189,8 @@ tlsHttps :: scope {
         req := "GET /vault HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         sent := false; j : i64 = 0;
         while j < 200 and !sent {
-            srv.tick(5) catch {};
-            w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len.(usize));
+            pump(5);
+            w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len as usize);
             if w > 0 { sent = true; }
             else if w != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and w != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
                 return test.expect(false, "ssl_write error");
@@ -154,12 +202,12 @@ tlsHttps :: scope {
         rbuf : [4096]u8 = ---;
         total : i64 = 0; k : i64 = 0; got := false;
         while k < 1000 and !got {
-            srv.tick(5) catch {};
-            r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total).(usize));
+            pump(5);
+            r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total) as usize);
             if r > 0 {
                 total += r;
                 s := string{ ptr = *rbuf[0], len = total };
-                if contains(s, "\r\n\r\n") { got = true; }
+                if contains(s, "secure-ok") { got = true; }
             } else if r == mbedtls.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY or r == 0 {
                 got = true;
             } else if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE {
@@ -216,8 +264,8 @@ tlsCrossWant :: scope {
         read :: (self: *FakeConn, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
             if self.pendOff < self.pendLen {
                 n := self.pendLen - self.pendOff;
-                if n > cap.(i64) { n = cap.(i64); }
-                c.memcpy(buf, *self.pend[self.pendOff], n);
+                if n > cap { n = cap; }
+                @memcpy(buf, *self.pend[self.pendOff], n);
                 self.pendOff += n;
                 if self.pendOff == self.pendLen { self.pendOff = 0; self.pendLen = 0; }
                 return n, http.TlsStep.Done;
@@ -276,6 +324,20 @@ tlsCrossWant :: scope {
             return n, http.TlsStep.Done;
         }
 
+        writev :: (self: *FakeConn, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p in parts {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
         alpn :: (self: *FakeConn) -> ?string { null }
 
         close :: (self: *FakeConn) {
@@ -307,8 +369,7 @@ tlsCrossWant :: scope {
         }
     }
 
-    route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := ctx;
+    route :: (req: *http.Request, resp: *http.Response) {
         if req.path == "/c" {
             scratch : [64]u8 = ---;
             total : i64 = 0;
@@ -330,11 +391,11 @@ tlsCrossWant :: scope {
         resp.body = "pong";
     }
 
-    readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64, needle: string) -> bool {
+    readResponse :: (fd: i32, rbuf: [*]u8, cap: i64, needle: string) -> bool {
         total : i64 = 0;
         t : i64 = 0;
         while t < 2500 {
-            srv.tick(1) catch {};
+            pump(1);
             n, re := socket.readNb(fd, *rbuf[total], (cap - total));
             if !re { total += n; }
             else if re == .Closed { break; }
@@ -346,80 +407,87 @@ tlsCrossWant :: scope {
     }
 
     @test("TLS cross-direction WantWrite/WantRead drives opposite readiness without spin") {
-        acc : FakeAcceptor = .{ a = context.allocator };
-        cfg : http.Config = .{
-            port = 0,
-            timeoutRequestMs = 800,
-            timeoutKeepaliveMs = 3000,
-            maxConn = 8,
-            threadPoolCount = 1,
-            threadPoolBacklog = 8,
-            streamRequestBody = true,
-        };
-        cfg.tls = *acc;
-        srv := try http.Server.init(cfg, route, 0);
-        defer srv.close();
+        // The server runs on the loop of a worker.
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : FakeAcceptor = .{ a = context.allocator };
+            cfg : http.Config = .{
+                port = 0,
+                timeoutRequestMs = 800,
+                timeoutKeepaliveMs = 3000,
+                maxConn = 8,
+                streamRequestBody = true,
+            };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, route);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
 
-        rbuf : [4096]u8 = ---;
+            rbuf : [4096]u8 = ---;
 
-        // R: read-want-write
-        c1 := dialNb(srv.cfg.port);
-        try test.expect(c1 >= 0, "dial c1");
-        reqA := "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c1, reqA.ptr, reqA.len);
-        okA := readResponse(*srv, c1, *rbuf[0], 4096, "ok-a");
-        c.close(c1);
-        try test.expect(okA, "mode R served");
+            // R: read-want-write
+            c1 := dialNb(srv.cfg.port);
+            try test.expect(c1 >= 0, "dial c1");
+            reqA := "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c1, reqA.ptr, reqA.len);
+            okA := readResponse(c1, *rbuf[0], 4096, "ok-a");
+            c.close(c1);
+            try test.expect(okA, "mode R served");
 
-        // W: write-want-read
-        c2 := dialNb(srv.cfg.port);
-        try test.expect(c2 >= 0, "dial c2");
-        defer c.close(c2);
-        reqB := "GET /b HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c2, reqB.ptr, reqB.len);
-        t : i64 = 0;
-        while acc.wrDeclared == 0 and t < 2500 { srv.tick(1) catch {}; t += 1; }
-        try test.expectEqual(acc.wrDeclared, 1);
-        t = 0;
-        while t < 20 { srv.tick(1) catch {}; t += 1; }
-        tickle := "\n";
-        c.write(c2, tickle.ptr, 1);
-        try test.expect(readResponse(*srv, c2, *rbuf[0], 4096, "ok-b"), "mode W served");
-        try test.expectEqual(acc.wrExtraRetries, 0);
-        reqB2 := "GET /b2 HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c2, reqB2.ptr, reqB2.len);
-        try test.expect(readResponse(*srv, c2, *rbuf[0], 4096, "pong"), "mode W keep-alive healed");
+            // W: write-want-read
+            c2 := dialNb(srv.cfg.port);
+            try test.expect(c2 >= 0, "dial c2");
+            defer c.close(c2);
+            reqB := "GET /b HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c2, reqB.ptr, reqB.len);
+            t : i64 = 0;
+            while acc.wrDeclared == 0 and t < 2500 { pump(1); t += 1; }
+            try test.expectEqual(acc.wrDeclared, 1);
+            t = 0;
+            while t < 20 { pump(1); t += 1; }
+            tickle := "\n";
+            c.write(c2, tickle.ptr, 1);
+            try test.expect(readResponse(c2, *rbuf[0], 4096, "ok-b"), "mode W served");
+            try test.expectEqual(acc.wrExtraRetries, 0);
+            reqB2 := "GET /b2 HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c2, reqB2.ptr, reqB2.len);
+            try test.expect(readResponse(c2, *rbuf[0], 4096, "pong"), "mode W keep-alive healed");
 
-        // B: body-cross on CONN_BODY pump
-        c3 := dialNb(srv.cfg.port);
-        try test.expect(c3 >= 0, "dial c3");
-        reqC := "POST /c HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nabcd";
-        c.write(c3, reqC.ptr, reqC.len);
-        t = 0;
-        while t < 30 { srv.tick(1) catch {}; t += 1; }
-        tail := "efghijkl";
-        c.write(c3, tail.ptr, tail.len);
-        okC := readResponse(*srv, c3, *rbuf[0], 4096, "got-12");
-        c.close(c3);
-        try test.expect(okC, "mode B streamed");
+            // B: body-cross on CONN_BODY pump
+            c3 := dialNb(srv.cfg.port);
+            try test.expect(c3 >= 0, "dial c3");
+            reqC := "POST /c HTTP/1.1\r\nHost: t\r\nContent-Length: 12\r\n\r\nabcd";
+            c.write(c3, reqC.ptr, reqC.len);
+            t = 0;
+            while t < 30 { pump(1); t += 1; }
+            tail := "efghijkl";
+            c.write(c3, tail.ptr, tail.len);
+            okC := readResponse(c3, *rbuf[0], 4096, "got-12");
+            c.close(c3);
+            try test.expect(okC, "mode B streamed");
 
-        // H: unresolved want dropped at dispatch
-        c4 := dialNb(srv.cfg.port);
-        try test.expect(c4 >= 0, "dial c4");
-        reqH := "GET /h HTTP/1.1\r\nHost: t\r\n\r\n";
-        c.write(c4, reqH.ptr, reqH.len);
-        okH := readResponse(*srv, c4, *rbuf[0], 4096, "ok-h");
-        c.close(c4);
-        try test.expect(okH, "mode H served");
+            // H: unresolved want dropped at dispatch
+            c4 := dialNb(srv.cfg.port);
+            try test.expect(c4 >= 0, "dial c4");
+            reqH := "GET /h HTTP/1.1\r\nHost: t\r\n\r\n";
+            c.write(c4, reqH.ptr, reqH.len);
+            okH := readResponse(c4, *rbuf[0], 4096, "ok-h");
+            c.close(c4);
+            try test.expect(okH, "mode H served");
 
-        try test.expectEqual(acc.rdInjections, 2);
-        try test.expectEqual(acc.hInjections, 1);
+            try test.expectEqual(acc.rdInjections, 2);
+            try test.expectEqual(acc.hInjections, 1);
+        }
     }
 }
 
 tlsAlpnSniMtls :: scope {
-    handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-        _ := req; _ := ctx;
+    handler :: (req: *http.Request, resp: *http.Response) {
+        _ := req;
         resp.body = "secure-ok";
     }
 
@@ -435,10 +503,10 @@ tlsAlpnSniMtls :: scope {
         data, dataErr := fs.readFile(path);
         if !dataErr {
             n : i64 = data.len;
-            p : [*]u8 = context.allocator.allocBytes(n + 1);
-            if n > 0 { c.memcpy(p, data.ptr, n); }
+            p : [*]u8 = context.allocator.allocBytes(n + 1, 1);
+            if n > 0 { @memcpy(p, data.ptr, n); }
             p[n] = 0;
-            ok = mbedtls.mbedtls_x509_crt_parse(crt, p, (n + 1).(usize)) == 0;
+            ok = mbedtls.mbedtls_x509_crt_parse(crt, p, (n + 1) as usize) == 0;
             context.allocator.deallocBytes(p);
             context.allocator.deallocBytes(data.ptr);
         }
@@ -450,10 +518,10 @@ tlsAlpnSniMtls :: scope {
         data, dataErr := fs.readFile(path);
         if !dataErr {
             n : i64 = data.len;
-            p : [*]u8 = context.allocator.allocBytes(n + 1);
-            if n > 0 { c.memcpy(p, data.ptr, n); }
+            p : [*]u8 = context.allocator.allocBytes(n + 1, 1);
+            if n > 0 { @memcpy(p, data.ptr, n); }
             p[n] = 0;
-            ok = mbedtls.mbedtls_pk_parse_key(pk, p, (n + 1).(usize), null, 0, mbedtls.mbedtls_ctr_drbg_random, drbg) == 0;
+            ok = mbedtls.mbedtls_pk_parse_key(pk, p, (n + 1) as usize, null, 0, mbedtls.mbedtls_ctr_drbg_random, drbg) == 0;
             context.allocator.deallocBytes(p);
             context.allocator.deallocBytes(data.ptr);
         }
@@ -533,10 +601,10 @@ tlsAlpnSniMtls :: scope {
         mbedtls.mbedtls_pk_free(*cl.pk);
     }
 
-    driveHandshake :: (srv: *http.Server, cl: *TlsClient) -> i64 {
+    driveHandshake :: (cl: *TlsClient) -> i64 {
         i : i64 = 0;
         while i < 1000 {
-            srv.tick(5) catch {};
+            pump(5);
             r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
             if r == 0 { return 1; }
             if r != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and r != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0; }
@@ -545,12 +613,12 @@ tlsAlpnSniMtls :: scope {
         return -1;
     }
 
-    oneGet :: (srv: *http.Server, cl: *TlsClient) -> i32 {
+    oneGet :: (cl: *TlsClient) -> i32 {
         req := "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
         sent := false; j : i64 = 0;
         while j < 200 and !sent {
-            srv.tick(5) catch {};
-            w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len.(usize));
+            pump(5);
+            w := mbedtls.mbedtls_ssl_write(*cl.ssl, req.ptr, req.len as usize);
             if w > 0 { sent = true; }
             else if w != mbedtls.MBEDTLS_ERR_SSL_WANT_READ and w != mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 1; }
             j += 1;
@@ -559,8 +627,8 @@ tlsAlpnSniMtls :: scope {
         rbuf : [4096]u8 = ---;
         total : i64 = 0; k : i64 = 0; got := false;
         while k < 1000 and !got {
-            srv.tick(5) catch {};
-            r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total).(usize));
+            pump(5);
+            r := mbedtls.mbedtls_ssl_read(*cl.ssl, *rbuf[total], (4096 - total) as usize);
             if r > 0 {
                 total += r;
                 s := string{ ptr = *rbuf[0], len = total };
@@ -579,22 +647,21 @@ tlsAlpnSniMtls :: scope {
     }
 
     @test("TLS ALPN negotiation, SNI cert selection, default fallback, and mTLS enforcement") {
-        ts : tlsp.TlsServer = .{};
-        try ts.setupFiles("library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem",
-                          "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-key.pem",
-                          context.allocator);
+        ts := try tls.Server.fromFiles("library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem",
+            "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-key.pem", .{ alpn = .["http/1.1"] });
         defer ts.deinit();
-        protos : [1]string = .{ "http/1.1" };
-        try test.expect(ts.setAlpn(.{ ptr = *protos[0], len = 1 }), "setAlpn");
-        try test.expect(ts.addSniCertFiles("alt.test",
+        try ts.addSniCertFiles("alt.test",
             "library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-cert.pem",
-            "library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-key.pem"), "addSniCertFiles");
-        try test.expect(ts.requireClientCertFiles("library/modules/std/http/testdata/tls-alpn-sni-mtls/client-cert.pem"), "requireClientCertFiles");
+            "library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-key.pem");
+        try ts.requireClientCertFiles("library/modules/std/http/testdata/tls-alpn-sni-mtls/client-cert.pem");
 
         cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
-        cfg.tls = *ts;
-        srv := try http.Server.init(cfg, handler, 0);
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         // C. ALPN mismatch
         {
@@ -605,7 +672,7 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clC, fdC, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", alpn = 2 }), "init C");
             defer clientFree(*clC);
-            try test.expectEqual(driveHandshake(*srv, *clC), 0);
+            try test.expectEqual(driveHandshake(*clC), 0);
         }
 
         // D. mTLS refuses cert-less client
@@ -617,9 +684,9 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clD, fdD, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", sendCert = false }), "init D");
             defer clientFree(*clD);
-            hd := driveHandshake(*srv, *clD);
+            hd := driveHandshake(*clD);
             refused := hd == 0;
-            if hd == 1 { refused = oneGet(*srv, *clD) != 0; }
+            if hd == 1 { refused = oneGet(*clD) != 0; }
             try test.expect(refused, "cert-less client refused");
         }
 
@@ -632,10 +699,10 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clA, fdA, .{ hostname = "default.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/default-cert.pem", alpn = 1 }), "init A");
             defer clientFree(*clA);
-            try test.expectEqual(driveHandshake(*srv, *clA), 1);
+            try test.expectEqual(driveHandshake(*clA), 1);
             neg := mbedtls.mbedtls_ssl_get_alpn_protocol(*clA.ssl);
             try test.expect(cstrEq(neg, "http/1.1"), "ALPN http/1.1 negotiated");
-            ga := oneGet(*srv, *clA);
+            ga := oneGet(*clA);
             mbedtls.mbedtls_ssl_close_notify(*clA.ssl);
             try test.expectEqual(ga, 0);
         }
@@ -649,8 +716,8 @@ tlsAlpnSniMtls :: scope {
             try test.expect(clientInit(*clB, fdB, .{ hostname = "alt.test",
                 caPath = "library/modules/std/http/testdata/tls-alpn-sni-mtls/alt-cert.pem" }), "init B");
             defer clientFree(*clB);
-            try test.expectEqual(driveHandshake(*srv, *clB), 1);
-            gb := oneGet(*srv, *clB);
+            try test.expectEqual(driveHandshake(*clB), 1);
+            gb := oneGet(*clB);
             mbedtls.mbedtls_ssl_close_notify(*clB.ssl);
             try test.expectEqual(gb, 0);
         }
@@ -698,7 +765,7 @@ tlsLargeWrite :: scope {
             idx := 0;
             for n in SIZES {
                 buf := context.allocator.alloc(u8, n);
-                for i in 0..n { buf[i] = ((start + i) % 251).(u8); }
+                for i in 0..n { buf[i] = ((start + i) % 251) as u8; }
                 at := 0;
                 calls := 0;
                 while at < n {
@@ -736,7 +803,7 @@ tlsLargeWrite :: scope {
                     continue;
                 }
                 for i in 0..k {
-                    if buf[i] != ((got + i) % 251).(u8) { same = false; }
+                    if buf[i] != ((got + i) % 251) as u8 { same = false; }
                 }
                 got += k;
             }
@@ -744,12 +811,10 @@ tlsLargeWrite :: scope {
             side.same = same;
         }
 
-        @test("TLS write larger than one record takes all bytes in one call") {
-            ts : tlsp.TlsServer = .{};
-            try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+        @test("a TLS write larger than one record takes at most 65536 bytes in one call") {
+            ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
             defer ts.deinit();
-            tc : tlsp.TlsClientConfig = .{};
-            try tc.setupFiles(TRANSPORT_CERT, context.allocator);
+            tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
             defer tc.deinit();
 
             fds : [2]i32 = .[-1, -1];
@@ -777,11 +842,58 @@ tlsLargeWrite :: scope {
 
             try test.expect(client.ok and server.ok, "TLS handshakes and writes succeeded");
             try test.expectEqual(client.calls[0], 1);
-            try test.expectEqual(client.calls[1], 1);
+            try test.expectEqual(client.calls[1], 4);
             try test.expectEqual(server.readBytes, 216384);
             try test.expect(server.same, "all bytes matched");
         }
+
+        @test("a TLS writev of empty parts takes no byte and is done") {
+            ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+            defer ts.deinit();
+            fds : [2]i32 = .[-1, -1];
+            try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+            defer c.close(fds[0]);
+            defer c.close(fds[1]);
+            socket.setNonblocking(fds[1]);
+            conn := ts.accept(fds[1]) ?? { return test.expect(false, "accept"); };
+            defer conn.close();
+            parts : [2]string = .["", ""];
+            n, step := conn.writev(parts[..]);
+            try test.expectEqual(n, 0);
+            try test.expect(step == http.TlsStep.Done, "a writev of no byte is done");
+        }
     }
+
+tlsPeerGone :: scope {
+    @test("a TLS write to a peer that closed its socket fails the session and leaves the process running") {
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
+        defer tc.deinit();
+        fds : [2]i32 = .[-1, -1];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+        defer c.close(fds[1]);
+        socket.setNonblocking(fds[0]);
+        socket.setNonblocking(fds[1]);
+        client := tc.connect(fds[0], "client-transport.test") ?? { return test.expect(false, "connect"); };
+        server := ts.accept(fds[1]) ?? { return test.expect(false, "accept"); };
+        defer server.close();
+        clientDone := false;
+        serverDone := false;
+        rounds := 0;
+        while !(clientDone and serverDone) and rounds < 100 {
+            if !clientDone { clientDone = client.handshake() == http.TlsStep.Done; }
+            if !serverDone { serverDone = server.handshake() == http.TlsStep.Done; }
+            rounds += 1;
+        }
+        try test.expect(clientDone and serverDone, "handshakes");
+        client.close();
+        c.close(fds[0]);
+        body := "gone";
+        _, step := server.write(body.ptr, body.len);
+        try test.expect(step == http.TlsStep.Fatal, "the write fails");
+    }
+}
 
 tlsMultiThread :: scope {
     THREADS  :: 8;
@@ -801,10 +913,9 @@ tlsMultiThread :: scope {
     }
     hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText, onClose = onClose }); }
 
-    srvEntry :: (arg: *void) -> *void abi(.c) {
+    srvEntry :: (arg: *void) -> *void @abi(.c) {
         srv : *http.Server = arg;
-        gpa := GPA.init();
-        push .{ allocator = gpa } { srv.run(); }
+        srv.run();
         return null;
     }
 
@@ -856,9 +967,9 @@ tlsMultiThread :: scope {
         echoed
     }
 
-    clientEntry :: (arg: *void) -> *void abi(.c) {
+    clientEntry :: (arg: *void) -> *void @abi(.c) {
         w : *Worker = arg;
-        gpa := TrackingAllocator.init(cAllocator);
+        gpa := TrackingAllocator.init();
         push .{ allocator = gpa } {
             _ := @atomicFetchAdd(i64, *ready, 1, .acqRel);
             while @atomicLoad(i64, *ready, .acquire) < THREADS { c.usleep(100); }
@@ -873,30 +984,28 @@ tlsMultiThread :: scope {
         return null;
     }
 
-    @test("concurrent HTTPS and WSS threads share TlsClientConfig and TlsServer cleanly") {
+    @test("concurrent HTTPS and WSS threads share a tls.Client and a tls.Server cleanly") {
         @atomicStore(i64, *ready, 0, .release);
         @atomicStore(i64, *serverCloses, 0, .release);
 
         buf := mem.alloc(context.allocator, u8, BODY_LEN);
         defer mem.free(context.allocator, buf);
         i := 0;
-        while i < BODY_LEN { buf[i] = ('a' + i % 26).(u8); i += 1; }
+        while i < BODY_LEN { buf[i] = ('a' + i % 26) as u8; i += 1; }
         body = .{ ptr = buf.ptr, len = BODY_LEN };
 
-        ts : tlsp.TlsServer = .{};
-        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
         defer ts.deinit();
-        tcc : tlsp.TlsClientConfig = .{};
-        try tcc.setupFiles(TRANSPORT_CERT, context.allocator);
+        tcc := try tls.Client.init(.caFile{TRANSPORT_CERT});
         defer tcc.deinit();
 
         router := http.Router.init(0);
         defer router.deinit();
         router.get("/body", hBody);
         router.get("/ws", hWs);
-        cfg : http.Config = .{ port = 0, threadPoolCount = 2, streamRequestBody = true };
-        cfg.tls = *ts;
-        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
+        cfg : http.Config = .{ port = 0, streamRequestBody = true };
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, *router);
         st := try thread.Thread.spawn(srvEntry, *srv);
         defer {
             srv.stop();
@@ -905,7 +1014,7 @@ tlsMultiThread :: scope {
         }
 
         opts : http.ClientOpts = .{ connectTimeoutMs = 5000, ioTimeoutMs = 5000,
-                                    tls = *tcc, tlsHost = "client-transport.test" };
+                                    tls = tcc, tlsHost = "client-transport.test" };
         workers : [THREADS]Worker = ---;
         threads : [THREADS]thread.Thread = ---;
         n := 0;
@@ -945,25 +1054,23 @@ mbedtlsThreading :: scope {
 
 inline if @host.os == .macos {
     tlsSystemTrust :: scope {
-        handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
-            _ := req; _ := ctx;
+        handler :: (req: *http.Request, resp: *http.Response) {
+            _ := req;
             resp.body = "pong";
         }
 
-        serve :: (arg: *void) -> *void abi(.c) {
+        serve :: (arg: *void) -> *void @abi(.c) {
             server : *http.Server = arg;
-            gpa := GPA.init();
-            push .{ allocator = gpa } { server.run(); }
+            server.run();
             return null;
         }
 
         @test("system trust store refuses a self-signed server certificate") {
-            ts : tlsp.TlsServer = .{};
-            try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+            ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
             defer ts.deinit();
             cfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
-            cfg.tls = *ts;
-            server := try http.Server.init(cfg, handler, 0);
+            cfg.tls = ts;
+            server := try http.Server.init(cfg, handler);
             worker := try thread.Thread.spawn(serve, *server);
             defer {
                 server.stop();
@@ -971,10 +1078,9 @@ inline if @host.os == .macos {
                 server.close();
             }
 
-            own : tlsp.TlsClientConfig = .{};
-            try own.setupFiles(TRANSPORT_CERT, context.allocator);
+            own := try tls.Client.init(.caFile{TRANSPORT_CERT});
             defer own.deinit();
-            optsOwn : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000, tls = *own, tlsHost = "client-transport.test" };
+            optsOwn : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000, tls = own, tlsHost = "client-transport.test" };
             conn := try http.Client.open("127.0.0.1", server.cfg.port, optsOwn);
             {
                 defer http.Client.closeConn(*conn);
@@ -985,10 +1091,9 @@ inline if @host.os == .macos {
                 try test.expectEqual(resp.body, "pong");
             }
 
-            sys : tlsp.TlsClientConfig = .{};
-            try sys.setup(.system);
+            sys := try tls.Client.init(.system);
             defer sys.deinit();
-            optsSys : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000, tls = *sys, tlsHost = "client-transport.test" };
+            optsSys : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000, tls = sys, tlsHost = "client-transport.test" };
             connSys, eSys := http.Client.open("127.0.0.1", server.cfg.port, optsSys);
             if !eSys { http.Client.closeConn(*connSys); }
             try test.expect(if eSys then true else false, "system trust store rejected self-signed cert");
@@ -997,16 +1102,32 @@ inline if @host.os == .macos {
 }
 
 tlsSetupErrors :: scope {
-    @test("TlsServer.setupFiles raises the failed step and allows reuse without deinit") {
-        ts : tlsp.TlsServer = .{};
-        missing := ts.setupFiles("library/modules/std/http/testdata/no-such-cert.pem", TRANSPORT_KEY, context.allocator);
-        try test.expect(missing == .Read, "missing cert raises Read");
-        keyAsCert := ts.setupFiles(TRANSPORT_KEY, TRANSPORT_KEY, context.allocator);
-        try test.expect(keyAsCert == .Cert, "key as cert raises Cert");
-        certAsKey := ts.setupFiles(TRANSPORT_CERT, TRANSPORT_CERT, context.allocator);
-        try test.expect(certAsKey == .Key, "cert as key raises Key");
-        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
-        ts.deinit();
+    @test("Server.fromFiles raises the step that failed") {
+        gpa := TrackingAllocator.init();
+        push .{ allocator = gpa } {
+            _, missing := tls.Server.fromFiles("library/modules/std/http/testdata/no-such-cert.pem", TRANSPORT_KEY);
+            try test.expect(missing == .Read, "missing cert raises Read");
+            _, keyAsCert := tls.Server.fromFiles(TRANSPORT_KEY, TRANSPORT_KEY);
+            try test.expect(keyAsCert == .Cert, "key as cert raises Cert");
+            _, certAsKey := tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_CERT);
+            try test.expect(certAsKey == .Key, "cert as key raises Key");
+        }
+        try test.expectEqual(gpa.leakCount(), 0);
+    }
+
+    @test("Server.fromPem raises Cert for a chain whose certificate after the leaf does not parse") {
+        cert, certErr := fs.readFile(TRANSPORT_CERT);
+        try test.expect(!certErr, "read cert");
+        defer mem.free(context.allocator, cert);
+        key, keyErr := fs.readFile(TRANSPORT_KEY);
+        try test.expect(!keyErr, "read key");
+        defer mem.free(context.allocator, key);
+        chain : List(u8) = .{ allocator = context.allocator };
+        defer chain.deinit();
+        for b in cert { chain.append(b); }
+        for b in "-----BEGIN CERTIFICATE-----\nnot base64 at all\n-----END CERTIFICATE-----\n" { chain.append(b); }
+        _, corrupt := tls.Server.fromPem(chain.items, key);
+        try test.expect(corrupt == .Cert, "a corrupt certificate after the leaf raises Cert");
     }
 }
 
@@ -1019,7 +1140,7 @@ tlsHeldKey :: scope {
     letGo : i64 = 0;
     gateTimedOut : i64 = 0;
 
-    gateRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 abi(.c) {
+    gateRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 @abi(.c) {
         if @atomicLoad(i64, *holding, .acquire) == 0 {
             @atomicStore(i64, *holding, 1, .release);
             waited := 0;
@@ -1037,11 +1158,11 @@ tlsHeldKey :: scope {
         drbg: *mbedtls.CtrDrbg;
     }
 
-    holdKey :: (arg: *void) -> *void abi(.c) {
+    holdKey :: (arg: *void) -> *void @abi(.c) {
         h : *Held = arg;
         hash : [32]u8 = ---;
         i := 0;
-        while i < 32 { hash[i] = i.(u8); i += 1; }
+        while i < 32 { hash[i] = i as u8; i += 1; }
         sig : [512]u8 = ---;
         n : usize = 0;
         _ := mbedtls.mbedtls_pk_sign(h.key, mbedtls.MBEDTLS_MD_SHA256, *hash[0], 32, *sig[0], 512, *n, gateRng, h.drbg);
@@ -1062,13 +1183,15 @@ tlsHeldKey :: scope {
 
     @test("a TLS handshake completes while another private-key operation holds the server's RSA key") {
         resetGate();
-        ts : tlsp.TlsServer = .{};
-        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+        ts := try tlsm.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
         defer ts.deinit();
         cfg : http.Config = .{ port = 0, maxConn = 8 };
-        cfg.tls = *ts;
-        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
         held : Held = .{ key = *ts.pkey, drbg = *ts.drbg };
         holder := try thread.Thread.spawn(holdKey, *held);
@@ -1083,22 +1206,603 @@ tlsHeldKey :: scope {
             caPath = TRANSPORT_CERT, sendCert = false }), "client init");
         defer tlsAlpnSniMtls.clientFree(*cl);
 
-        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
         try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
     }
+}
 
-    @test("the second ClientHello of a HelloRetryRequest signs with a key copy that no other handshake holds") {
-        resetGate();
-        ts : tlsp.TlsServer = .{};
-        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+tlsAcceptDrain :: scope {
+    order : [32]u8 = ---;
+    orderLen : i64 = 0;
+
+    note :: (ch: u8) {
+        i := @atomicFetchAdd(i64, *orderLen, 1, .acqRel);
+        if i < 32 { order[i] = ch; }
+    }
+
+    onEvent :: (ctx: usize, ev: http.EventKind, slot: i64, detail: i64) {
+        _ := ctx; _ := slot; _ := detail;
+        if ev == .ACCEPT { note('A'); }
+    }
+
+    // A session whose handshake notes 'H' and fails.
+    Session :: struct { a: Allocator; }
+
+    impl http.TlsConn for Session {
+        handshake :: (self: *Session) -> http.TlsStep {
+            _ := self;
+            note('H');
+            http.TlsStep.Fatal
+        }
+        read :: (self: *Session, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) { _ := self; _ := buf; _ := cap; return 0, http.TlsStep.Fatal; }
+        write :: (self: *Session, buf: [*]u8, len: i64) -> (i64, http.TlsStep) { _ := self; _ := buf; _ := len; return 0, http.TlsStep.Fatal; }
+        writev :: (self: *Session, parts: []string) -> (i64, http.TlsStep) { _ := self; _ := parts; return 0, http.TlsStep.Fatal; }
+        alpn :: (self: *Session) -> ?string { _ := self; null }
+        close :: (self: *Session) { mem.free(self.a, self); }
+    }
+
+    Acceptor :: struct { unused: i64 = 0; }
+
+    impl http.TlsAcceptor for Acceptor {
+        accept :: (self: *Acceptor, fd: i32) -> ?http.TlsConn {
+            _ := self; _ := fd;
+            s := mem.create(context.allocator, Session);
+            s.a = context.allocator;
+            s
+        }
+    }
+
+    @test("the accept drain takes each queued TLS connection before any of their handshakes runs") {
+        @atomicStore(i64, *orderLen, 0, .release);
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            td := try test.tmpDir();
+            defer td.deinit();
+            sockPath := pathJoin(td.path, "drain.sock");
+            defer mem.free(context.allocator, sockPath);
+            acc : Acceptor = .{};
+            cfg : http.Config = .{ unixPath = sockPath, maxConn = 8, onEvent = onEvent };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
+            defer srv.close();
+            ua, uok := socket.addrUnix(sockPath);
+            try test.expect(uok, "addrUnix");
+            fds : [3]i32 = .[-1, -1, -1];
+            defer { for fd in fds { if fd >= 0 { c.close(fd); } } }
+            // A Unix-socket connect puts the connection on the accept queue
+            // of the listener before it returns. A TCP connect can return
+            // before the listener has the last ACK of the handshake.
+            for i in 0..3 {
+                fds[i] = socket.socket(socket.addrFamily(*ua), socket.SOCK_STREAM, 0);
+                try test.expect(fds[i] >= 0, "socket");
+                try test.expect(socket.connectTo(fds[i], *ua) == 0 and socket.setNoSigpipe(fds[i]), "dial");
+                try test.expectEqual(socket.sendNoSigpipe(fds[i], "x".ptr, 1), 1);
+            }
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+            waited := 0;
+            while @atomicLoad(i64, *orderLen, .acquire) < 6 and waited < 400 { pump(5); waited += 1; }
+            try test.expectEqual(@atomicLoad(i64, *orderLen, .acquire), 6);
+            try test.expectEqual(string{ ptr = *order[0], len = 6 }, "AAAHHH");
+        }
+    }
+}
+
+tlsKernel :: scope {
+    BODY_LEN :: 100000;
+    body : string = "";
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        resp.body = if req.body.len > 0 then req.body else body;
+    }
+
+    // The value of the counter `name` of /proc/net/tls_stat, which the
+    // kernel has while its tls module is loaded; null without it.
+    stat :: (name: string) -> ?i64 {
+        text, e := fs.readFile("/proc/net/tls_stat");
+        if e { return null; }
+        defer mem.free(context.allocator, text);
+        at := 0;
+        while at + name.len <= text.len {
+            if text[at .. at + name.len] == name {
+                i := at + name.len;
+                while i < text.len and (text[i] == ' ' or text[i] == '\t') { i += 1; }
+                v : i64 = 0;
+                while i < text.len and text[i] >= '0' and text[i] <= '9' { v = v * 10 + (text[i] - '0') as i64; i += 1; }
+                return v;
+            }
+            at += 1;
+        }
+        null
+    }
+
+    SOL_TLS :i32: 282;
+    TLS_TX :i32: 1;
+    TLS_RX :i32: 2;
+
+    // The kernel holds the key of the direction `dir` (TLS_TX or TLS_RX) of
+    // the socket `fd`. A length of 4 asks for the version and the cipher of
+    // the key alone, any other length but the size of the whole key fails.
+    kernelRuns :: (fd: i32, dir: i32) -> bool {
+        info : i32 = 0;
+        len : u32 = 4;
+        socket.getsockopt(fd, SOL_TLS, dir, *info, *len) == 0 and info != 0
+    }
+
+    @test("the kernel takes both record directions of each end of a TLS 1.3 connection where Linux offers kTLS") {
+        before := stat("TlsTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
+        rxBefore := stat("TlsRxSw")?!;
+        buf := mem.alloc(context.allocator, u8, BODY_LEN);
+        defer mem.free(context.allocator, buf);
+        for i in 0..BODY_LEN { buf[i] = ('a' + i % 26) as u8; }
+        body = .{ ptr = buf.ptr, len = BODY_LEN };
+
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
         defer ts.deinit();
-        serverGroups : [2]u16 = .{ mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
-        mbedtls.mbedtls_ssl_conf_groups(*ts.conf, *serverGroups[0]);
+        tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
+        defer tc.deinit();
         cfg : http.Config = .{ port = 0, maxConn = 8 };
-        cfg.tls = *ts;
-        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, echo);
         defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
 
+        conn := try http.Client.open("127.0.0.1", srv.cfg.port, .{ connectTimeoutMs = 5000, ioTimeoutMs = 5000,
+            tls = tc, tlsHost = "client-transport.test" });
+        defer http.Client.closeConn(*conn);
+        for i in 0..4 {
+            req : http.ClientRequest = .{ path = "/", host = "t" };
+            want := body;
+            if i % 2 == 1 {
+                want = body[0 .. 50000 + i];
+                req.method = "POST";
+                req.body = .bytes{want};
+            }
+            try http.Client.sendOn(*conn, req);
+            resp := try http.Client.recvOn(*conn);
+            defer resp.deinit();
+            try test.expectEqual(resp.status, 200);
+            try test.expect(resp.body == want, "the body round-trips");
+        }
+        try test.expect(kernelRuns(conn.fd, TLS_TX) and kernelRuns(conn.fd, TLS_RX), "the kernel runs both directions of the client");
+        try test.expect(stat("TlsTxSw")?! >= before + 2, "the kernel takes the sending direction of both ends");
+        try test.expect(stat("TlsRxSw")?! >= rxBefore + 2, "the kernel takes the receiving direction of both ends");
+        try test.expectEqual(stat("TlsDecryptError")?!, 0);
+    }
+}
+
+tlsKernelKeyUpdate :: scope {
+    BODY_LEN :: 50000;
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        resp.body = req.body;
+    }
+
+    // Reads from the kTLS socket `fd` of `cl` into `out` until the peer
+    // ends the stream, and gives the bytes read; null where a read fails.
+    readAll :: (cl: *tlsHttps.TlsClient, fd: i32, out: []u8) -> ?i64 {
+        total : i64 = 0;
+        tries := 0;
+        while tries < 2000 and total < out.len {
+            n := c.read(fd, *out[total], out.len - total);
+            if n > 0 { total += n; continue; }
+            if n == 0 { return total; }
+            e := socket.errno();
+            if socket.isWouldblock(e) { pump(2); tries += 1; continue; }
+            if e != 5 { return null; }
+            record := mbedtls.sx_mbedtls_ktls_control_record(*cl.ssl, fd);
+            if record == 0 { return total; }
+            if record == 2 { pump(2); tries += 1; continue; }
+            if record != 1 { return null; }
+        }
+        null
+    }
+
+    @test("a KeyUpdate that asks for an update moves both directions of a kTLS connection to their next keys") {
+        rxBefore := tlsKernel.stat("TlsRxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
+        txBefore := tlsKernel.stat("TlsTxRekeyOk")?!;
+
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        cfg : http.Config = .{ port = 0, maxConn = 8 };
+        cfg.tls = ts;
+        srv := try http.Server.init(cfg, echo);
+        defer srv.close();
+        srvTask : Served = .{ srv = *srv };
+        srvTask.start();
+        defer srvTask.stop();
+
+        fd := dialNb(srv.cfg.port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
+        defer tlsHttps.clientFree(*cl);
+        done := false;
+        i := 0;
+        while i < 1000 and !done {
+            pump(2);
+            r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+            if r == 0 { done = true; }
+            else { try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step"); }
+            i += 1;
+        }
+        try test.expect(done, "handshake");
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, fd), 3);
+        try test.expectEqual(mbedtls.sx_mbedtls_ktls_key_update(*cl.ssl, fd, 1), 0);
+
+        body := mem.alloc(context.allocator, u8, BODY_LEN);
+        defer mem.free(context.allocator, body);
+        for k in 0..BODY_LEN { body[k] = ('a' + k % 26) as u8; }
+        head := "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 50000\r\n\r\n";
+        parts : [2]string = .[ head, string{ ptr = body.ptr, len = BODY_LEN } ];
+        sent : i64 = 0;
+        tries := 0;
+        while sent < head.len + BODY_LEN and tries < 2000 {
+            at := sent;
+            rest : [2]string = parts;
+            if at < head.len { rest[0] = head[at ..]; } else { rest[0] = ""; rest[1] = body[at - head.len ..]; }
+            n := mbedtls.sx_mbedtls_ktls_writev(fd, *rest[0], 2);
+            if n > 0 { sent += n; } else { pump(2); tries += 1; }
+        }
+        try test.expectEqual(sent, head.len + BODY_LEN);
+
+        out := mem.alloc(context.allocator, u8, 2 * BODY_LEN);
+        defer mem.free(context.allocator, out);
+        got := readAll(*cl, fd, out) ?? { return test.expect(false, "the response reads"); };
+        resp : string = out[0 .. got];
+        try test.expect(contains(resp, "HTTP/1.1 200 OK"), "200 OK");
+        try test.expect(got > BODY_LEN and resp[got - BODY_LEN ..] == string{ ptr = body.ptr, len = BODY_LEN }, "the body round-trips");
+        try test.expect(tlsKernel.stat("TlsRxRekeyOk")?! >= rxBefore + 2, "both ends take the next receiving key");
+        try test.expect(tlsKernel.stat("TlsTxRekeyOk")?! >= txBefore + 2, "both ends take the next sending key");
+    }
+
+    // A loopback TCP connection: the nonblocking client end and the accepted
+    // server end, also nonblocking.
+    Tcp :: struct {
+        lfd: i32 = -1;
+        client: i32 = -1;
+        server: i32 = -1;
+    }
+
+    tcpOpen :: (t: *Tcp, site: @SourceSite = @caller) -> !test.TestError {
+        t.lfd = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        addr := socket.sockaddrIn(0, 0x0100007F);
+        try test.expectEqual(socket.bind(t.lfd, *addr, @sizeOf(socket.SockAddr) as u32), 0, site);
+        try test.expectEqual(socket.listen(t.lfd, 1), 0, site);
+        t.client = dialNb(socket.localPort(t.lfd)?!);
+        try test.expect(t.client >= 0, "dial", site);
+        t.server = socket.accept(t.lfd) catch { return test.expect(false, "accept", site); };
+        try test.expect(socket.setNonblocking(t.server), "nonblocking", site);
+    }
+
+    tcpClose :: (t: *Tcp) {
+        c.close(t.server);
+        c.close(t.client);
+        c.close(t.lfd);
+    }
+
+    // Sends `body` as one record of the type `kind` on the kTLS socket `fd`,
+    // and gives the bytes sent.
+    sendRecord :: (fd: i32, kind: u8, body: []u8) -> i64 {
+        // A cmsghdr of SOL_TLS (282) and TLS_SET_RECORD_TYPE (1), with
+        // cmsg_len CMSG_LEN(1), then its byte: CMSG_SPACE(1) bytes.
+        ctl : [3]u64 = .[17, (1 << 32) | 282, kind as u64];
+        iov : sysio.IoVec = .{ base = body.ptr, len = body.len };
+        msg : sysio.MsgHdr = .{ iov = *iov, iovLen = 1, control = *ctl[0], controlLen = 24 };
+        socket.sendMsgNoSigpipe(fd, *msg) as i64
+    }
+
+    // Writes `chunk` on `server` until its socket takes no more bytes, and
+    // gives the bytes written.
+    fillUp :: (server: http.TlsConn, chunk: []u8) -> i64 {
+        sent : i64 = 0;
+        for k in 0..10000 {
+            n, step := server.write(chunk.ptr, chunk.len);
+            sent += n;
+            if step != http.TlsStep.Done { break; }
+        }
+        sent
+    }
+
+    @test("a read that owes the peer a KeyUpdate gives WantWrite while the socket takes no bytes, and its retry sends it") {
+        _ := tlsKernel.stat("TlsTxRekeyOk") ?? { try test.skip("the kernel has no kTLS KeyUpdate"); return; };
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tcp : Tcp = .{};
+        defer tcpClose(*tcp);
+        try tcpOpen(*tcp);
+        fd := tcp.client;
+        server := ts.accept(tcp.server) ?? { return test.expect(false, "session"); };
+        defer server.close();
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, fd), "client init");
+        defer tlsHttps.clientFree(*cl);
+        try handshakeBoth(server, *cl.ssl);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, fd), 3);
+
+        chunk := mem.alloc(context.allocator, u8, 65536);
+        defer mem.free(context.allocator, chunk);
+        for k in 0..chunk.len { chunk[k] = ('a' + k % 26) as u8; }
+        sent := fillUp(server, chunk);
+        try test.expectEqual(mbedtls.sx_mbedtls_ktls_key_update(*cl.ssl, fd, 1), 0);
+
+        // The client reads nothing, and the server fills its socket again
+        // before each read.
+        buf : [256]u8 = ---;
+        step := http.TlsStep.WantRead;
+        tries := 0;
+        while step == http.TlsStep.WantRead and tries < 500 {
+            pump(2);
+            sent += fillUp(server, chunk);
+            _, readStep := server.read(*buf[0], 256);
+            step = readStep;
+            tries += 1;
+        }
+        try test.expect(step == http.TlsStep.WantWrite, "the read waits for the socket to take the KeyUpdate");
+
+        last := "done";
+        got : i64 = 0;
+        ending : [4]u8 = .[0, 0, 0, 0];
+        keyUpdateSent := false;
+        rounds := 0;
+        while got < sent + last.len and rounds < 5000 {
+            n := c.read(fd, chunk.ptr, chunk.len);
+            if n > 0 {
+                for b in 0..n { ending[(got + b) % 4] = chunk[b]; }
+                got += n;
+                continue;
+            }
+            try test.expect(n != 0, "the stream stays open");
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                if !keyUpdateSent {
+                    _, retry := server.read(*buf[0], 256);
+                    keyUpdateSent = retry == http.TlsStep.WantRead;
+                    if keyUpdateSent {
+                        w, ws := server.write(last.ptr, last.len);
+                        try test.expect(ws == http.TlsStep.Done and w == last.len, "the write after the KeyUpdate");
+                    }
+                }
+                pump(1);
+                rounds += 1;
+                continue;
+            }
+            try test.expectEqual(e, 5);
+            try test.expectEqual(mbedtls.sx_mbedtls_ktls_control_record(*cl.ssl, fd), 1);
+        }
+        try test.expectEqual(got, sent + last.len);
+        for b in 0..4 { try test.expectEqual(ending[(got + b) % 4], last[b]); }
+    }
+
+    @test("a kTLS read passes over a NewSessionTicket record of more than 4096 bytes") {
+        _ := tlsKernel.stat("TlsTxSw") ?? { try test.skip("the kernel has no tls module"); return; };
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tcp : Tcp = .{};
+        defer tcpClose(*tcp);
+        try tcpOpen(*tcp);
+        server := ts.accept(tcp.server) ?? { return test.expect(false, "session"); };
+        defer server.close();
+        cl : tlsHttps.TlsClient = .{};
+        try test.expect(tlsHttps.clientInit(*cl, tcp.client), "client init");
+        defer tlsHttps.clientFree(*cl);
+        try handshakeBoth(server, *cl.ssl);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_ktls_offload(*cl.ssl, tcp.client), 3);
+
+        // A NewSessionTicket message of 8000 bytes, whose body the read
+        // does not parse.
+        ticket := mem.alloc(context.allocator, u8, 8004);
+        defer mem.free(context.allocator, ticket);
+        @memset(ticket.ptr, 0, 8004);
+        ticket[0] = 4;
+        ticket[2] = (8000 >> 8) as u8;
+        ticket[3] = (8000 & 0xff) as u8;
+        try test.expectEqual(sendRecord(tcp.client, 22, ticket), 8004);
+        ping := "ping";
+        try test.expectEqual(c.write(tcp.client, ping.ptr, ping.len), ping.len);
+
+        buf : [64]u8 = ---;
+        n : i64 = 0;
+        step := http.TlsStep.WantRead;
+        tries := 0;
+        while step == http.TlsStep.WantRead and tries < 500 {
+            pump(2);
+            got, readStep := server.read(*buf[0], 64);
+            n = got;
+            step = readStep;
+            tries += 1;
+        }
+        try test.expect(step == http.TlsStep.Done, "the read after the ticket");
+        try test.expect(string{ ptr = *buf[0], len = n } == ping, "the data after the ticket");
+    }
+}
+
+tlsServerSession :: scope {
+    // A server context of the config of a tls.Server on one end of a socket
+    // pair; the client of a test takes the other end.
+    Pair :: struct {
+        fds: [2]i32 = .{ -1, -1 };
+        srv: mbedtls.SslContext;
+    }
+
+    open :: (p: *Pair, ts: *tlsm.Server, site: @SourceSite = @caller) -> !test.TestError {
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *p.fds[0]), 0, site);
+        try test.expect(socket.setNonblocking(p.fds[0]) and socket.setNonblocking(p.fds[1]), "nonblocking", site);
+        mbedtls.mbedtls_ssl_init(*p.srv);
+        try test.expectEqual(mbedtls.mbedtls_ssl_setup(*p.srv, *ts.conf), 0, site);
+        mbedtls.mbedtls_ssl_set_bio(*p.srv, *p.fds[0], cliSend, cliRecv, null);
+    }
+
+    close :: (p: *Pair) {
+        mbedtls.mbedtls_ssl_free(*p.srv);
+        c.close(p.fds[0]);
+        c.close(p.fds[1]);
+    }
+
+    // Steps the server and the client in turn until both handshakes finish.
+    handshake :: (p: *Pair, cl: *tlsAlpnSniMtls.TlsClient, site: @SourceSite = @caller) -> !test.TestError {
+        srvDone := false;
+        cliDone := false;
+        i := 0;
+        while i < 1000 and !(srvDone and cliDone) {
+            if !srvDone {
+                r := mbedtls.mbedtls_ssl_handshake(*p.srv);
+                if r == 0 { srvDone = true; }
+                else { try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "server step", site); }
+            }
+            if !cliDone {
+                r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+                if r == 0 { cliDone = true; }
+                else { try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step", site); }
+            }
+            i += 1;
+        }
+        try test.expect(srvDone and cliDone, "handshakes finish", site);
+    }
+
+    client :: (cl: *tlsAlpnSniMtls.TlsClient, fd: i32, site: @SourceSite = @caller) -> !test.TestError {
+        try test.expect(tlsAlpnSniMtls.clientInit(cl, fd, .{ hostname = "client-transport.test",
+            caPath = TRANSPORT_CERT, sendCert = false }), "client init", site);
+    }
+
+    @test("a server session whose handshake failed gives Fatal on the retry that sends its held alert") {
+        ts := try tlsm.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        fds : [2]i32 = .[-1, -1];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+        defer c.close(fds[0]);
+        defer c.close(fds[1]);
+        try test.expect(socket.setNonblocking(fds[0]) and socket.setNonblocking(fds[1]), "nonblocking");
+        server := ts.accept(fds[1]) ?? { return test.expect(false, "accept"); };
+        defer server.close();
+        junk : [4096]u8 = ---;
+        @memset(*junk[0], 0, 4096);
+        filled : i64 = 0;
+        size : i64 = 4096;
+        while size > 0 {
+            n := c.write(fds[1], *junk[0], size);
+            if n > 0 { filled += n; } else { size = size / 2; }
+        }
+        // A ClientHello whose body is empty.
+        hello : [9]u8 = .[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00];
+        try test.expectEqual(c.write(fds[0], *hello[0], 9), 9);
+        try test.expect(server.handshake() == http.TlsStep.WantWrite, "the alert waits for the socket");
+        drained : i64 = 0;
+        while drained < filled {
+            n := c.read(fds[0], *junk[0], 4096);
+            if n <= 0 { break; }
+            drained += n;
+        }
+        try test.expectEqual(drained, filled);
+        try test.expect(server.handshake() == http.TlsStep.Fatal, "the retry sends the alert and gives Fatal");
+    }
+
+    @test("a TLS 1.3 server session holds no handshake state once its handshake is over") {
+        ts := try tlsm.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        p : Pair = .{};
+        try open(*p, ts);
+        defer close(*p);
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try client(*cl, p.fds[1]);
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        try handshake(*p, *cl);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_handshake_held(*p.srv), 0);
+    }
+
+    @test("a TLS 1.3 server picks TLS_AES_128_GCM_SHA256 over the AES-256 suite that the client prefers") {
+        ts := try tlsm.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        p : Pair = .{};
+        try open(*p, ts);
+        defer close(*p);
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try client(*cl, p.fds[1]);
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        offered : [3]i32 = .{ 0x1302, mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256, 0 };
+        mbedtls.mbedtls_ssl_conf_ciphersuites(*cl.cfg, *offered[0]);
+        try handshake(*p, *cl);
+        try test.expectEqual(mbedtls.mbedtls_ssl_get_ciphersuite_id_from_ssl(*cl.ssl), mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256);
+    }
+
+    @test("a TLS 1.3 server of std/http/tls.sx picks TLS_AES_128_GCM_SHA256 over the AES-256 suite that the client prefers") {
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        fds : [2]i32 = .[-1, -1];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+        defer c.close(fds[0]);
+        defer c.close(fds[1]);
+        try test.expect(socket.setNonblocking(fds[0]) and socket.setNonblocking(fds[1]), "nonblocking");
+        server := ts.accept(fds[1]) ?? { return test.expect(false, "accept"); };
+        defer server.close();
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try client(*cl, fds[0]);
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        offered : [3]i32 = .{ 0x1302, mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256, 0 };
+        mbedtls.mbedtls_ssl_conf_ciphersuites(*cl.cfg, *offered[0]);
+        try handshakeBoth(server, *cl.ssl);
+        try test.expectEqual(mbedtls.mbedtls_ssl_get_ciphersuite_id_from_ssl(*cl.ssl), mbedtls.MBEDTLS_TLS1_3_AES_128_GCM_SHA256);
+    }
+
+    @test("a client resumes the session of the ticket that a TLS 1.3 server gave it") {
+        ts := try tlsm.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        session : mbedtls.SslSession = .{};
+        mbedtls.mbedtls_ssl_session_init(*session);
+        defer mbedtls.mbedtls_ssl_session_free(*session);
+        {
+            p : Pair = .{};
+            try open(*p, ts);
+            defer close(*p);
+            cl : tlsAlpnSniMtls.TlsClient = .{};
+            try client(*cl, p.fds[1]);
+            defer tlsAlpnSniMtls.clientFree(*cl);
+            mbedtls.mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(*cl.cfg, 1);
+            try handshake(*p, *cl);
+            try test.expectEqual(mbedtls.sx_mbedtls_ssl_tls13_client_resumed(*cl.ssl), 0);
+            buf : [64]u8 = ---;
+            r := mbedtls.MBEDTLS_ERR_SSL_WANT_READ;
+            i := 0;
+            while r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ and i < 100 {
+                r = mbedtls.mbedtls_ssl_read(*cl.ssl, *buf[0], 64);
+                i += 1;
+            }
+            try test.expectEqual(r, mbedtls.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET);
+            try test.expectEqual(mbedtls.mbedtls_ssl_get_session(*cl.ssl, *session), 0);
+        }
+        p : Pair = .{};
+        try open(*p, ts);
+        defer close(*p);
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try client(*cl, p.fds[1]);
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        try test.expectEqual(mbedtls.mbedtls_ssl_set_session(*cl.ssl, *session), 0);
+        try handshake(*p, *cl);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_tls13_client_resumed(*cl.ssl), 1);
+    }
+}
+
+@test("a client resumes the session of the ticket that a TLS 1.3 server of std/http/tls.sx sends before any response") {
+    ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+    defer ts.deinit();
+    cfg : http.Config = .{ port = 0, maxConn = 8 };
+    cfg.tls = ts;
+    srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
+    defer srv.close();
+    srvTask : Served = .{ srv = *srv };
+    srvTask.start();
+    defer srvTask.stop();
+
+    session : mbedtls.SslSession = .{};
+    mbedtls.mbedtls_ssl_session_init(*session);
+    defer mbedtls.mbedtls_ssl_session_free(*session);
+    for round in 0..2 {
         fd := dialNb(srv.cfg.port);
         try test.expect(fd >= 0, "dial");
         defer c.close(fd);
@@ -1106,44 +1810,40 @@ tlsHeldKey :: scope {
         try test.expect(tlsAlpnSniMtls.clientInit(*cl, fd, .{ hostname = "client-transport.test",
             caPath = TRANSPORT_CERT, sendCert = false }), "client init");
         defer tlsAlpnSniMtls.clientFree(*cl);
-        // The key share of the first ClientHello is of a group that the server
-        // does not take, so the server sends a HelloRetryRequest.
-        clientGroups : [3]u16 = .{ mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
-            mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
-        mbedtls.mbedtls_ssl_conf_groups(*cl.cfg, *clientGroups[0]);
-
-        // The server call that sends the HelloRetryRequest gives the copy of
-        // the first ClientHello back to the spare copies.
-        i := 0;
-        while ts.spare.len == 0 and i < 1000 {
-            r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
-            try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step");
-            srv.tick(5) catch {};
-            i += 1;
+        if round == 0 {
+            mbedtls.mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(*cl.cfg, 1);
+        } else {
+            try test.expectEqual(mbedtls.mbedtls_ssl_set_session(*cl.ssl, *session), 0);
         }
-        first := try test.expectNonNull(ts.spare.pop());
-        defer ts.spare.append(first);
-        held : Held = .{ key = first, drbg = *ts.drbg };
-        holder := try thread.Thread.spawn(holdKey, *held);
-        defer { @atomicStore(i64, *letGo, 1, .release); holder.join(); }
-        try awaitHolding();
-
-        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
-        try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
-        // The spare copy is that of the second ClientHello: the test holds
-        // the first.
-        try test.expectEqual(ts.spare.len, 1);
+        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
+        try test.expectEqual(mbedtls.sx_mbedtls_ssl_tls13_client_resumed(*cl.ssl), round as i32);
+        if round == 0 {
+            buf : [64]u8 = ---;
+            r := mbedtls.MBEDTLS_ERR_SSL_WANT_READ;
+            i := 0;
+            while r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ and i < 200 {
+                pump(5);
+                r = mbedtls.mbedtls_ssl_read(*cl.ssl, *buf[0], 64);
+                i += 1;
+            }
+            try test.expectEqual(r, mbedtls.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET);
+            try test.expectEqual(mbedtls.mbedtls_ssl_get_session(*cl.ssl, *session), 0);
+            mbedtls.mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(*cl.cfg, 0);
+        }
+        try test.expectEqual(tlsAlpnSniMtls.oneGet(*cl), 0);
     }
 }
 
 @test("a TLS handshake presents the ECDSA certificate of setup") {
-    ts : tlsp.TlsServer = .{};
-    try ts.setupFiles(ECDSA_CERT, ECDSA_KEY, context.allocator);
+    ts := try tls.Server.fromFiles(ECDSA_CERT, ECDSA_KEY);
     defer ts.deinit();
     cfg : http.Config = .{ port = 0, maxConn = 8 };
-    cfg.tls = *ts;
-    srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+    cfg.tls = ts;
+    srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler);
     defer srv.close();
+    srvTask : Served = .{ srv = *srv };
+    srvTask.start();
+    defer srvTask.stop();
 
     fd := dialNb(srv.cfg.port);
     try test.expect(fd >= 0, "dial");
@@ -1152,5 +1852,300 @@ tlsHeldKey :: scope {
     try test.expect(tlsAlpnSniMtls.clientInit(*cl, fd, .{ hostname = "ecdsa.test",
         caPath = ECDSA_CERT, sendCert = false }), "client init");
     defer tlsAlpnSniMtls.clientFree(*cl);
-    try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+    try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*cl), 1);
+}
+
+tlsVecEcho :: scope {
+    Pass :: struct {
+        fd: i32 = -1;
+        a: Allocator;
+        acc: *PassAcceptor = null;
+    }
+
+    // `vecBytes`: the bytes that writev calls took from their last part.
+    PassAcceptor :: struct {
+        a: Allocator;
+        vecBytes: i64 = 0;
+    }
+
+    impl http.TlsAcceptor for PassAcceptor {
+        accept :: (self: *PassAcceptor, fd: i32) -> ?http.TlsConn {
+            s := mem.create(self.a, Pass);
+            s.* = .{ fd = fd, a = self.a, acc = self };
+            return s;
+        }
+    }
+
+    impl http.TlsConn for Pass {
+        handshake :: (self: *Pass) -> http.TlsStep { http.TlsStep.Done }
+
+        read :: (self: *Pass, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
+            n, re := socket.readNb(self.fd, buf, cap);
+            if re == .WouldBlock { return 0, http.TlsStep.WantRead; }
+            if re == .Closed { return 0, http.TlsStep.Closed; }
+            if re { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        write :: (self: *Pass, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
+            n, we := socket.writeNb(self.fd, buf, len);
+            if we == .WouldBlock { return 0, http.TlsStep.WantWrite; }
+            if we { return 0, http.TlsStep.Fatal; }
+            return n, http.TlsStep.Done;
+        }
+
+        writev :: (self: *Pass, parts: []string) -> (i64, http.TlsStep) {
+            total : i64 = 0;
+            for p, i in parts, 0.. {
+                n, step := self.write(p.ptr, p.len);
+                if step != http.TlsStep.Done {
+                    if total > 0 { return total, http.TlsStep.Done; }
+                    return 0, step;
+                }
+                if i == parts.len - 1 { self.acc.vecBytes += n; }
+                total += n;
+                if n < p.len { break; }
+            }
+            return total, http.TlsStep.Done;
+        }
+
+        alpn :: (self: *Pass) -> ?string { null }
+
+        close :: (self: *Pass) {
+            a := self.a;
+            mem.free(a, self);
+        }
+    }
+
+    echo :: (req: *http.Request, resp: *http.Response) {
+        if req.method == "POST" {
+            resp.body = req.body;
+            return;
+        }
+        resp.body = "after";
+    }
+
+    @test("a TLS response body that views the read buffer goes out through writev with the next request intact") {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            acc : PassAcceptor = .{ a = context.allocator };
+            cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
+            cfg.tls = *acc;
+            srv := try http.Server.init(cfg, echo);
+            defer srv.close();
+            srvTask : Served = .{ srv = *srv };
+            srvTask.start();
+            defer srvTask.stop();
+
+            BODY :: 20000;
+            data := mem.Arena.init(131072);
+            defer data.deinit();
+            body := mem.alloc(data, u8, BODY);
+            for i in 0..BODY { body[i] = ('a' + i % 23) as u8; }
+            out := StringBuilder.init(data);
+            out.write("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n");
+            out.write(body);
+            out.write("GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+            wire := out.finish();
+
+            fd := dialNb(srv.cfg.port);
+            try test.expect(fd >= 0, "dial");
+            defer c.close(fd);
+            at : i64 = 0;
+            t : i64 = 0;
+            while at < wire.len and t < 2000 {
+                n, we := socket.writeNb(fd, *wire.ptr[at], wire.len - at);
+                if !we { at += n; } else { pump(1); }
+                t += 1;
+            }
+            try test.expectEqual(at, wire.len);
+
+            got := mem.alloc(data, u8, 32768);
+            total : i64 = 0;
+            t = 0;
+            while t < 3000 and !contains(got[0 .. total], "after") {
+                n, re := socket.readNb(fd, *got.ptr[total], got.len - total);
+                if !re { total += n; } else if re == .Closed { break; } else { pump(1); }
+                t += 1;
+            }
+            text := got[0 .. total];
+            head := "Content-Length: 20000\r\n";
+            try test.expect(contains(text, head), "echo head");
+            start : i64 = 0;
+            while start + 4 <= text.len and text[start .. start + 4] != "\r\n\r\n" { start += 1; }
+            start += 4;
+            same := start + BODY <= text.len;
+            if same {
+                for i in 0..BODY {
+                    if text[start + i] != ('a' + i % 23) as u8 { same = false; break; }
+                }
+            }
+            try test.expect(same, "the echo body is the request body");
+            try test.expect(contains(text[start + BODY ..], "HTTP/1.1 200 OK"), "second response");
+            try test.expect(contains(text, "after"), "the pipelined request is served");
+            try test.expectEqual(acc.vecBytes, BODY);
+        }
+    }
+}
+
+tlsLiveStream :: scope {
+    HOST :: "client-transport.test";
+    PIECE :: 65536;
+    // 16 MiB, more than the socket buffers of loopback hold: the stream
+    // waits for the client.
+    PIECES :: 256;
+
+    Seen :: struct {
+        canceled: bool = false;
+        cleaned: bool = false;
+    }
+
+    route :: (seen: *Seen, req: *http.Request, resp: *http.Response) {
+        if req.path == "/big" {
+            resp.flush() catch { return; };
+            piece := mem.alloc(context.allocator, u8, PIECE);
+            for i in 0..PIECES {
+                for j in 0..PIECE { piece[j] = ((i * PIECE + j) % 251) as u8; }
+                resp.write(piece) catch { return; };
+            }
+            return;
+        }
+        if req.path == "/after" {
+            resp.write("after") catch {};
+            return;
+        }
+        defer { seen.cleaned = true; }
+        resp.write("data: one\n\n") catch { return; };
+        resp.flush() catch { return; };
+        io.sleep(io.ms(5000)) catch { seen.canceled = true; };
+    }
+
+    waitFor :: (fd: i32, step: http.TlsStep) -> bool {
+        if step == http.TlsStep.WantRead {
+            socket.awaitReady(fd, .read, null) catch { return false; };
+            return true;
+        }
+        if step == http.TlsStep.WantWrite {
+            socket.awaitReady(fd, .write, null) catch { return false; };
+            return true;
+        }
+        false
+    }
+
+    open :: (tc: *tls.Client, port: i64, fd: *i32) -> ?http.TlsConn {
+        fd.* = dialNb(port);
+        conn := tc.connect(fd.*, HOST) ?? { return null; };
+        while true {
+            step := conn.handshake();
+            if step == http.TlsStep.Done { break; }
+            if !waitFor(fd.*, step) { return null; }
+        }
+        conn
+    }
+
+    sendReq :: (conn: http.TlsConn, fd: i32, req: string) -> bool {
+        at := 0;
+        while at < req.len {
+            n, step := conn.write(*req.ptr[at], req.len - at);
+            if step == http.TlsStep.Done {
+                at += n;
+                continue;
+            }
+            if !waitFor(fd, step) { return false; }
+        }
+        true
+    }
+
+    // Reads into `buf` until the bytes end with `tail`.
+    readUntil :: (conn: http.TlsConn, fd: i32, buf: []u8, tail: string) -> i64 {
+        got := 0;
+        while got < buf.len {
+            n, step := conn.read(*buf[got], buf.len - got);
+            if step != http.TlsStep.Done {
+                if !waitFor(fd, step) { break; }
+                continue;
+            }
+            if n == 0 { break; }
+            got += n;
+            if got >= tail.len and buf[got - tail.len .. got] == tail { break; }
+        }
+        got
+    }
+
+    // The length of the body of the chunked response in `s`, or null where
+    // a byte is not the byte of the stream of `route`.
+    dechunk :: (s: []u8) -> ?i64 {
+        at := 0;
+        while at + 3 < s.len and s[at .. at + 4] != "\r\n\r\n" { at += 1; }
+        at += 4;
+        total := 0;
+        while at < s.len {
+            size := 0;
+            while at < s.len and s[at] != '\r' {
+                d := s[at];
+                size = size * 16 + (if d >= 'a' then (d - 'a' + 10) as i64 else (d - '0') as i64);
+                at += 1;
+            }
+            at += 2;
+            if size == 0 { break; }
+            for k in 0..size {
+                if s[at + k] != ((total + k) % 251) as u8 { return null; }
+            }
+            total += size;
+            at += size + 2;
+        }
+        total
+    }
+
+    @test("a TLS handler on a worker loop streams past a full socket, a request that comes while a write of the stream waits is served after it, and the close of its client cancels it") {
+        seen : Seen = .{};
+        ts := try tls.Server.fromFiles(TRANSPORT_CERT, TRANSPORT_KEY);
+        defer ts.deinit();
+        tc := try tls.Client.init(.caFile{TRANSPORT_CERT});
+        defer tc.deinit();
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            cfg : http.Config = .{ port = 0, maxConn = 4, timeoutRequestMs = 3000 };
+            cfg.tls = ts;
+            srv := try http.Server.init(cfg, |req: *http.Request, resp: *http.Response|_{ seen = *seen } route(seen, req, resp));
+            defer srv.close();
+            st : Served = .{ srv = *srv };
+            st.start();
+            defer st.stop();
+
+            bfd : i32 = -1;
+            big := open(tc, srv.cfg.port, *bfd) ?? { return test.expect(false, "open"); };
+            try test.expect(sendReq(big, bfd, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n"), "send");
+            pump(200);
+            try test.expect(sendReq(big, bfd, "GET /after HTTP/1.1\r\nHost: t\r\n\r\n"), "send while the stream waits");
+            pump(50);
+            cap := PIECE * PIECES + 65536;
+            buf := mem.alloc(context.allocator, u8, cap);
+            defer mem.free(context.allocator, buf);
+            n := readUntil(big, bfd, buf, "after");
+            total := dechunk(buf[0 .. n]);
+            big.close();
+            c.close(bfd);
+            try test.expect(total == PIECE * PIECES, "each byte of the stream");
+            try test.expect(n >= 5 and buf[n - 5 .. n] == "after", "the response of the next request");
+
+            fd : i32 = -1;
+            conn := open(tc, srv.cfg.port, *fd) ?? { return test.expect(false, "open"); };
+            try test.expect(sendReq(conn, fd, "GET /events HTTP/1.1\r\nHost: t\r\n\r\n"), "send");
+            small : [4096]u8 = ---;
+            try test.expect(readUntil(conn, fd, small[..], "data: one\n\n\r\n") > 0, "the first chunk");
+            conn.close();
+            c.close(fd);
+            w := 0;
+            while !seen.cleaned and w < 100 {
+                pump(5);
+                w += 1;
+            }
+            try test.expect(seen.cleaned and seen.canceled, "the close cancels the handler");
+        }
+    }
 }

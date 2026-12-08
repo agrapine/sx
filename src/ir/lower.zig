@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const Node = ast.Node;
@@ -36,6 +37,7 @@ const ObjcLowering = @import("ffi_objc.zig").ObjcLowering;
 const semantic_diagnostics = @import("semantic_diagnostics.zig");
 const source_site = @import("../source_site.zig");
 const contracts = @import("../contracts.zig");
+const intrinsics = @import("intrinsics.zig");
 const lower_error = @import("lower/error.zig");
 const lower_comptime = @import("lower/comptime.zig");
 const lower_stmt = @import("lower/stmt.zig");
@@ -349,6 +351,70 @@ pub const SourceConstCtx = struct {
     }
     pub fn qualifiedNodeIsFloatTyped(self: SourceConstCtx, node: *const Node) bool {
         return self.lowering.qualifiedConstNodeIsFloatTyped(node, self.frame);
+    }
+};
+
+/// Folding context for a VALUE position: a node the ordinary lowering answers
+/// when the fold declines. Each leaf folds as it does in the body, but a layout
+/// query that waits on the open-set freeze declines instead of being refused.
+pub const ValueFoldCtx = struct {
+    lowering: *Lowering,
+    pub fn lookupDimName(self: ValueFoldCtx, name: []const u8) ?i128 {
+        return self.lowering.lookupDimName(name);
+    }
+    pub fn lookupPackLen(self: ValueFoldCtx, name: []const u8) ?i64 {
+        return self.lowering.lookupPackLen(name);
+    }
+    pub fn typeLimitInt(self: ValueFoldCtx, receiver: *const Node, field: []const u8) ?i128 {
+        return self.lowering.typeLimitInt(receiver, field);
+    }
+    pub fn untypedLeaf(self: ValueFoldCtx, node: *const Node) ?program_index_mod.Untyped {
+        return self.lowering.untypedLeaf(node);
+    }
+    pub fn floatLeafType(self: ValueFoldCtx, node: *const Node) ?TypeId {
+        return self.lowering.floatLeafType(node);
+    }
+    pub fn adoptFloatValue(self: ValueFoldCtx, value: f64, ty: TypeId, span: ast.Span) f64 {
+        return self.lowering.adoptFloatValue(value, ty, span);
+    }
+    pub fn lookupFloatName(self: ValueFoldCtx, name: []const u8) ?f64 {
+        return self.lowering.lookupFloatName(name);
+    }
+    pub fn nameIsFloatTyped(self: ValueFoldCtx, name: []const u8) bool {
+        return self.lowering.nameIsFloatTyped(name);
+    }
+    pub fn lookupConstAggLen(self: ValueFoldCtx, name: []const u8) ?i64 {
+        return self.lowering.lookupConstAggLen(name);
+    }
+    pub fn lookupConstArrayElem(self: ValueFoldCtx, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
+        return self.lowering.lookupConstArrayElem(name, idx, span);
+    }
+    pub fn lookupConstStructField(self: ValueFoldCtx, name: []const u8, field: []const u8, span: ?ast.Span) ?i128 {
+        return self.lowering.lookupConstStructField(name, field, span);
+    }
+    pub fn evalConstCallInt(self: ValueFoldCtx, node: *const Node) ?i64 {
+        return self.lowering.foldConstCallInt(node, .value);
+    }
+    pub fn evalConstFieldAccessInt(self: ValueFoldCtx, node: *const Node) ?i64 {
+        return self.lowering.evalConstFieldAccessInt(node);
+    }
+    pub fn lookupQualifiedConst(self: ValueFoldCtx, ns: []const u8, field: []const u8) ?i128 {
+        return self.lowering.lookupQualifiedConst(ns, field);
+    }
+    pub fn lookupQualifiedConstFloat(self: ValueFoldCtx, ns: []const u8, field: []const u8) ?f64 {
+        return self.lowering.lookupQualifiedConstFloat(ns, field);
+    }
+    pub fn qualifiedNameIsFloatTyped(self: ValueFoldCtx, ns: []const u8, field: []const u8) bool {
+        return self.lowering.qualifiedNameIsFloatTyped(ns, field);
+    }
+    pub fn lookupQualifiedConstNode(self: ValueFoldCtx, node: *const Node) ?i128 {
+        return self.lowering.lookupQualifiedConstNode(node);
+    }
+    pub fn lookupQualifiedConstNodeFloat(self: ValueFoldCtx, node: *const Node) ?f64 {
+        return self.lowering.lookupQualifiedConstNodeFloat(node);
+    }
+    pub fn qualifiedNodeIsFloatTyped(self: ValueFoldCtx, node: *const Node) bool {
+        return self.lowering.qualifiedNodeIsFloatTyped(node);
     }
 };
 
@@ -673,7 +739,7 @@ pub fn nameVisibleOverEdges(
     return false;
 }
 
-/// The operand of an explicit `.(T)` or `xx`, which the cast converts. Only an
+/// The operand of an explicit `as T` or `xx`, which the cast converts. Only an
 /// untyped constant operand truncates by request; a literal inside a typed
 /// operand must fit the type it takes.
 pub const CastOperand = enum { typed, untyped };
@@ -777,6 +843,15 @@ pub const NominalAuthor = struct {
         if (a.source != null and b.source != null) return std.mem.eql(u8, a.source.?, b.source.?);
         return false;
     }
+};
+
+/// A function a static initializer names by address. `shadow` is set when
+/// the author is not the one its bare name keys.
+pub const StaticFnRef = struct {
+    fd: *const ast.FnDecl,
+    fid: FuncId,
+    name: []const u8,
+    shadow: bool,
 };
 
 pub const Lowering = struct {
@@ -916,6 +991,9 @@ pub const Lowering = struct {
     /// Each context field's default as it folded, by its expression: null for
     /// one that does not fold.
     context_defaults: std.AutoHashMapUnmanaged(*const Node, ?inst_mod.ConstantValue) = .empty,
+    /// The functions a static initializer names by address; Pass 2c lowers
+    /// their bodies.
+    static_fn_refs: std.ArrayList(StaticFnRef) = .empty,
     /// Whether the default context is emitted. Until then a global
     /// initializer's read of `context` does not fold and sets `context_wait`.
     context_settled: bool = false,
@@ -1033,6 +1111,12 @@ pub const Lowering = struct {
     /// Array constants whose initializer holds such a part, by the global a
     /// builder evaluates it into.
     evaluated_constants: std.AutoHashMapUnmanaged(*const ast.ConstDecl, inst_mod.GlobalId) = .empty,
+    /// The first declaration placed in each `@section`, by section name.
+    section_claims: std.StringHashMapUnmanaged(lower_decl.SectionClaim) = .empty,
+    /// The declaration that exports each symbol, by symbol.
+    export_claims: std.StringHashMapUnmanaged(lower_decl.ExportClaim) = .empty,
+    /// The first `@extern` that imports each symbol, by symbol.
+    import_claims: std.StringHashMapUnmanaged(lower_decl.ImportClaim) = .empty,
     /// Set while a global's initializer is folded with each part no constant
     /// holds standing in as a zero value; `reached` records one.
     unfoldable_probe: ?UnfoldableProbe = null,
@@ -1274,28 +1358,37 @@ pub const Lowering = struct {
     /// (possibly EARLY, from a scan-time type-fn eval; the assembly is
     /// reconciling, so this only gates default-context emission).
     context_assembled: bool = false,
-    /// Declarations already registered by a scan. Only consulted once
-    /// `incremental_scan` is armed — a driver's comptime evaluation registers
-    /// the DECIDED declaration space before it runs, and the whole-program pass
-    /// then adds exactly what the taken groups contributed since.
+    /// Declarations already registered by a scan.
     scanned_decls: std.AutoHashMap(*const Node, void),
     /// Declarations a driver-time scan left to a later scan, each with the name
     /// it waits on that an undecided group can still declare.
     held_decls: std.AutoHashMap(imports_mod.DeclId, []const u8),
-    incremental_scan: bool = false,
     /// Namespace lists scanned, settled by the module front, and reserved by
     /// the layout and error-set passes that run ahead of each scan.
     scanned_namespaces: ast.DeclLists,
     /// How many namespace scans the running scan is inside.
     namespace_scan_depth: u32 = 0,
-    /// The globals of the namespace lists that the outermost running scan
-    /// entered, in scan order. That scan initializes them after it registered
-    /// its own globals: a module that loads while a module it imports back
-    /// still loads has a list without that module's declarations.
+    /// Canonical paths of enclosing namespace-owner sources currently being
+    /// scanned, refcounted per frame.
+    active_scan_sources: std.StringHashMap(u32),
+    /// True while scanning a namespace whose target module reaches an active
+    /// enclosing scan.
+    in_cyclic_namespace: bool = false,
+    /// Declarations from nested namespace scans whose globals initialize once
+    /// the outermost scan registers its own globals.
     namespace_globals: std.ArrayListUnmanaged(*const Node) = .empty,
+    /// Declarations from cyclic namespace scans finished once their enclosing
+    /// non-cyclic scan completes primary registration.
+    deferred_namespace_decls: std.ArrayListUnmanaged(*const Node) = .empty,
     settled_namespaces: ast.DeclLists,
+    settled_decls: std.AutoHashMap(*const Node, void),
     layout_reserved_namespaces: ast.DeclLists,
+    layout_reserved_decls: std.AutoHashMap(*const Node, void),
     error_set_reserved_namespaces: ast.DeclLists,
+    error_set_reserved_decls: std.AutoHashMap(*const Node, void),
+    /// Types already verified to carry no invalid C-variadic cursor signatures.
+    clean_cursor_signatures: std.AutoHashMap(TypeId, void),
+    clean_cursor_signatures_rev: u64 = 0,
     /// Namespace nodes whose runtime classes are registered.
     runtime_class_namespaces: std.AutoHashMap(*const ast.NamespaceDecl, void),
     /// Runtime-class sx name → the opaque type it denotes, shared by every
@@ -1503,7 +1596,7 @@ pub const Lowering = struct {
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
-    /// True while lowering postfix `expr.(T)` — dest is written on the value.
+    /// True while lowering `expr as T` — dest is written on the value.
     /// Prefix `xx` uses the slot dest and is an error when implicit already applies.
     xx_is_postfix: bool = false,
     /// Whole-program-converged inferred error sets: a bare-`!` DECLARATION →
@@ -2291,9 +2384,14 @@ pub const Lowering = struct {
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .held_decls = std.AutoHashMap(imports_mod.DeclId, []const u8).init(module.alloc),
             .scanned_namespaces = .init(module.alloc),
+            .active_scan_sources = std.StringHashMap(u32).init(module.alloc),
             .settled_namespaces = .init(module.alloc),
+            .settled_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .layout_reserved_namespaces = .init(module.alloc),
+            .layout_reserved_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
             .error_set_reserved_namespaces = .init(module.alloc),
+            .error_set_reserved_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
+            .clean_cursor_signatures = std.AutoHashMap(TypeId, void).init(module.alloc),
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .runtime_class_type_by_name = std.StringHashMap(TypeId).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
@@ -2816,7 +2914,16 @@ pub const Lowering = struct {
         return .{ .kind = kind, .type_arg = c.args[0] };
     }
 
+    /// Where a folded number goes. A `fixed` position (an array dimension, a
+    /// `::` constant, an `inline for` bound) keeps it where it is written; a
+    /// `value` position is lowered when its fold declines.
+    pub const FoldPosition = enum { fixed, value };
+
     pub fn evalConstCallInt(self: *Lowering, node: *const Node) ?i64 {
+        return self.foldConstCallInt(node, .fixed);
+    }
+
+    pub fn foldConstCallInt(self: *Lowering, node: *const Node, position: FoldPosition) ?i64 {
         if (self.fieldCall(node) != null) return self.foldFieldInt(node, null);
         const query = layoutQuery(node) orelse return null;
         // A runtime Type arg is not a compile-time integer — and resolveTypeArg
@@ -2827,14 +2934,16 @@ pub const Lowering = struct {
         if (ty == .unresolved) return null;
         self.settleLayout(ty, node.span);
         // An open set's layout is not a number yet unless nothing can still grow
-        // it: a folded position is fixed WHERE IT IS WRITTEN, so answering it here
-        // would bake a size a member declared later contradicts.
-        if (self.openSetLayoutDependsOnSet(ty) and !self.openSetLayoutFinal(ty)) {
-            self.refuseUnfrozenLayout(ty, node.span);
+        // it: a fixed position keeps the number WHERE IT IS WRITTEN, so answering
+        // it here would bake a size a member declared later contradicts. A value
+        // position declines, and its lowering reads the frozen layout.
+        if (self.openSetLayoutDependsOnSet(ty) and !self.openSetLayoutFinal(ty)) switch (position) {
+            .value => return null,
             // Refused, not unfoldable: the measurement as it stands keeps the
             // type it dimensions well-formed for the rest of the pass, and the
             // build stops on the error before any of it is emitted.
-        }
+            .fixed => self.refuseUnfrozenLayout(ty, node.span),
+        };
         return switch (query.kind) {
             .size => @intCast(self.typeSizeBytes(ty)),
             .alignment => @intCast(self.typeAlignBytes(ty)),
@@ -3157,6 +3266,19 @@ pub const Lowering = struct {
         return open orelse table.errorSetType(.empty, members.items);
     }
 
+    /// Reports an `@abi(.win64)` at `span` on a target that is not x86-64.
+    pub fn refuseWin64OffX86_64(self: *Lowering, span: ast.Span) void {
+        const tc = self.target_config orelse return;
+        if (tc.isX86_64()) return;
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64", .{});
+    }
+
+    /// Reports the `@abi(.win64)` of the function `fd` on a target that is not
+    /// x86-64.
+    pub fn refuseWin64Function(self: *Lowering, fd: *const ast.FnDecl) void {
+        if (fd.abi == .win64) self.refuseWin64OffX86_64(if (fd.name_span.end > 0) fd.name_span else fd.body.span);
+    }
+
     /// Resolve a type node, checking type_bindings first for generic type params.
     pub fn resolveTypeWithBindings(self: *Lowering, node: *const Node) TypeId {
         const saved_context = self.lexicalContext();
@@ -3298,6 +3420,7 @@ pub const Lowering = struct {
         // the full stateful resolver (`resolveInner` → here) so generic structs
         // / bindings keep their resolution. resolveCompound returns null only
         // for the pack-shaped forms (`Closure(..p)`, spread tuples) below.
+        if (node.data == .function_type_expr and node.data.function_type_expr.abi == .win64) self.refuseWin64OffX86_64(node.span);
         if (TypeResolver.resolveCompound(&self.module.types, node, self)) |t| {
             self.checkTerminatorFits(node, t);
             return t;
@@ -3622,15 +3745,17 @@ pub const Lowering = struct {
     }
 
     pub fn lookupContext(self: *Lowering, environment: imports_mod.EnvironmentId) resolver_mod.LookupContext {
-        return .{ .table = self.program_index.declarations(), .environment = environment, .block = if (environment == self.current_environment) self.current_lexical_block else null, .order = if (environment == self.current_environment) self.current_lookup_order else null };
+        return resolver_mod.normalizeContext(.{ .table = self.program_index.declarations(), .environment = environment, .block = if (environment == self.current_environment) self.current_lexical_block else null, .order = if (environment == self.current_environment) self.current_lookup_order else null });
     }
 
     pub fn setAuthorContext(self: *Lowering, id: imports_mod.DeclId) void {
         const info = self.program_index.declaration(id);
         self.setCurrentEnvironment(info.environment);
         self.current_lexical_block = info.lexical_block;
-        if (info.node) |node| if (self.program_index.declarations().written_targets.get(node)) |target| {
-            self.current_lookup_order = .{ .source = target.source, .position = target.position };
+        if (info.node) |node| if (node.data == .const_decl or node.data == .spread_decl) {
+            if (self.program_index.declarations().written_targets.get(node)) |target| {
+                self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            }
         };
     }
 
@@ -3718,7 +3843,9 @@ pub const Lowering = struct {
         if (node.lexical_block) |block| {
             self.setCurrentEnvironment(self.program_index.declarations().block(block).environment);
             self.current_lexical_block = block;
-            if (self.program_index.declarations().written_targets.get(node)) |target| self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            if (node.data == .const_decl or node.data == .spread_decl) {
+                if (self.program_index.declarations().written_targets.get(node)) |target| self.current_lookup_order = .{ .source = target.source, .position = target.position };
+            }
             return;
         }
         if (self.program_index.declarations().by_node.get(@intFromPtr(node))) |id| {
@@ -3739,6 +3866,45 @@ pub const Lowering = struct {
 
     pub fn functionEnvironment(self: *Lowering, fd: *const ast.FnDecl) ?imports_mod.EnvironmentId {
         return self.declarationEnvironment(.{ .fn_decl = fd }, fd.body.source_file);
+    }
+
+    /// The name of a function declared in an `@`-rooted scope is its path
+    /// (`@comptime.fs.open`): the name of its contract and of its intrinsic
+    /// entry. Null for a function of any other scope.
+    pub fn atScopedName(self: *Lowering, fd: *const ast.FnDecl) ?[]const u8 {
+        const path = self.atScopePath(fd) orelse return null;
+        var name: std.ArrayList(u8) = .empty;
+        for (path) |part| {
+            name.appendSlice(self.alloc, part) catch @panic("out of memory");
+            name.append(self.alloc, '.') catch @panic("out of memory");
+        }
+        name.appendSlice(self.alloc, fd.name) catch @panic("out of memory");
+        return name.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    }
+
+    fn atScopePath(self: *Lowering, fd: *const ast.FnDecl) ?[]const []const u8 {
+        const id = self.program_index.idForRef(.{ .fn_decl = fd }) orelse return null;
+        const env = self.program_index.declaration(id).environment orelse return null;
+        const path = self.program_index.declarations().environment(env).scope_path;
+        if (path.len == 0 or !contracts.isAtName(path[0])) return null;
+        return path;
+    }
+
+    /// The function a qualified member selects when an `@`-rooted scope
+    /// declares it. Its member name is not its name, so a lookup of that name
+    /// finds another function (`@comptime.malloc` is not libc `malloc`).
+    pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
+        const fd = self.selectedFunction(member) orelse return null;
+        return if (self.atScopePath(fd) != null) fd else null;
+    }
+
+    /// The intrinsic a getter of an `@`-rooted scope reads
+    /// (`active :: () -> bool @get`): `path.name` is its value, and no call
+    /// of it exists. Null for a function that is not such a getter.
+    pub fn atScopedGetter(self: *Lowering, fd: *const ast.FnDecl) ?*const intrinsics.Entry {
+        if (!fd.is_get) return null;
+        const entry = intrinsics.find(self.atScopedName(fd) orelse return null, fd.body.source_file) orelse return null;
+        return if (entry.arity == 0) entry else null;
     }
 
     /// Stamp a caller-provided comptime `$`-arg node with the caller's source
@@ -4541,7 +4707,7 @@ pub const Lowering = struct {
             const end = if (std.mem.indexOfScalarPos(u8, path, start, '.')) |dot| dot else path.len;
             const name = path[start..end];
             const member = if (from_context) resolver_.selectPath(path[0..end], context) else resolver_.selectMember(qualifier, name, from);
-            if (std.debug.runtime_safety and from_context) std.debug.assert(std.meta.eql(member, resolver_.selectMember(qualifier, name, from)));
+            if (build_options.verify_lookup_memo and from_context) std.debug.assert(std.meta.eql(member, resolver_.selectMember(qualifier, name, from)));
             selected = switch (member) {
                 .selected => |value| value,
                 .ambiguous => return .{ .ambiguous = .{ .name = path[0..end], .scope_member = qualifier == .scope } },
@@ -5089,7 +5255,7 @@ pub const Lowering = struct {
 
     /// The unselected branch `name` would have read, and the declaration it
     /// would have read there. Null when anything published answers the name.
-    fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
+    pub fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -5246,7 +5412,7 @@ pub const Lowering = struct {
         if (value < r.min or value > r.max) {
             if (self.diagnostics) |d| {
                 const tn = self.formatTypeName(ty);
-                d.addFmt(.err, span, "integer literal {} does not fit in {s} (range {}..{}) — use an explicit `.({s})` to truncate", .{ value, tn, r.min, r.max, tn });
+                d.addFmt(.err, span, "integer literal {} does not fit in {s} (range {}..{}) — use an explicit `as {s}` to truncate", .{ value, tn, r.min, r.max, tn });
             }
         }
     }
@@ -5361,7 +5527,7 @@ pub const Lowering = struct {
         const d = self.diagnostics orelse return true;
         const beside_bool: ?TypeId = if (lhs_ty == .bool) rhs_ty else if (rhs_ty == .bool) lhs_ty else null;
         if (beside_bool) |ty| if (self.coercionResolver().isNumericScalar(ty) and self.operandsFit(op, ty, ty)) {
-            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`.({s})`)", .{
+            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`as {s}`)", .{
                 binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty), self.formatTypeName(ty),
             });
             return true;
@@ -5472,8 +5638,6 @@ pub const Lowering = struct {
     pub const finishCatchHandler = lower_error.finishCatchHandler;
     pub const runCatchBody = lower_error.runCatchBody;
     pub const checkEscapeWidening = lower_error.checkEscapeWidening;
-    pub const isErasedAssertNode = lower_error.isErasedAssertNode;
-    pub const desugarErasedAssert = lower_error.desugarErasedAssert;
     pub const astChannelNode = lower_error.astChannelNode;
     pub const astChannelIsInferred = lower_error.astChannelIsInferred;
     pub const declaredChannelTags = lower_error.declaredChannelTags;
@@ -5714,7 +5878,6 @@ pub const Lowering = struct {
     pub const findVariantIndex = lower_decl.findVariantIndex;
     pub const lowerDeferredTypeFns = lower_decl.lowerDeferredTypeFns;
     pub const lowerDecls = lower_decl.lowerDecls;
-    pub const detectContextDecl = lower_decl.detectContextDecl;
     pub const adoptContextMode = lower_decl.adoptContextMode;
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;
@@ -5722,6 +5885,7 @@ pub const Lowering = struct {
     pub const readsContext = lower_context_ext.readsContext;
     pub const defaultContextValue = lower_context_ext.defaultContextValue;
     pub const registerBorrowedDefaultGlobals = lower_context_ext.registerBorrowedDefaultGlobals;
+    pub const declareDefaultFunctions = lower_context_ext.declareDefaultFunctions;
     pub const assembleContextIfReady = lower_context_ext.assembleContextIfReady;
     pub const contextExtensionDefault = lower_context_ext.contextExtensionDefault;
     pub const hasContextExtension = lower_context_ext.hasContextExtension;
@@ -5744,6 +5908,7 @@ pub const Lowering = struct {
     pub const registerTopLevelGlobal = lower_decl.registerTopLevelGlobal;
     pub const registerGlobalAhead = lower_decl.registerGlobalAhead;
     pub const globalInitValue = lower_decl.globalInitValue;
+    pub const constFuncRef = lower_decl.constFuncRef;
     pub const globalInitValuePayload = lower_decl.globalInitValuePayload;
     pub const diagnoseNonConstGlobal = lower_decl.diagnoseNonConstGlobal;
     pub const resolveForwardIdentifierAliases = lower_decl.resolveForwardIdentifierAliases;
@@ -5787,6 +5952,7 @@ pub const Lowering = struct {
     pub const declId = lower_decl.declId;
     pub const declIdOf = lower_decl.declIdOf;
     pub const declFuncId = lower_decl.declFuncId;
+    pub const stubFuncId = lower_decl.stubFuncId;
     pub const bindDeclFuncId = lower_decl.bindDeclFuncId;
     pub const numericConstValue = lower_decl.numericConstValue;
     pub const emitModuleConst = lower_decl.emitModuleConst;
@@ -5885,10 +6051,7 @@ pub const Lowering = struct {
     pub const conformanceTable = lower_protocol.conformanceTable;
     pub const fillConformanceTables = lower_protocol.fillConformanceTables;
 
-    pub const lowerProtocolProbe = lower_protocol.lowerProtocolProbe;
     pub const protocolTypeIdWord = lower_protocol.protocolTypeIdWord;
-    pub const lowerSoftPointerRecovery = lower_protocol.lowerSoftPointerRecovery;
-    pub const allocViaAllocatorValue = lower_protocol.allocViaAllocatorValue;
     pub const firstUnimplementedMethod = lower_protocol.firstUnimplementedMethod;
     pub const conformanceAnswer = lower_protocol.conformanceAnswer;
     pub const defaultConstraint = lower_protocol.defaultConstraint;
@@ -6038,9 +6201,9 @@ pub const Lowering = struct {
     pub const ufcsFunction = lower_call.ufcsFunction;
     pub const selectUfcsGenericByReceiver = lower_call.selectUfcsGenericByReceiver;
     pub const diagnoseMissingContext = lower_call.diagnoseMissingContext;
-    pub const ambientAllocator = lower_call.ambientAllocator;
     pub const prependCtxIfNeeded = lower_call.prependCtxIfNeeded;
     pub const resolveFuncByName = lower_call.resolveFuncByName;
+    pub const reportHiddenFunction = lower_call.reportHiddenFunction;
     pub const resolveBuiltin = lower_call.resolveBuiltin;
     pub const lowerGenericCall = lower_call.lowerGenericCall;
     pub const tryLowerReflectionCall = lower_call.tryLowerReflectionCall;
@@ -6178,6 +6341,7 @@ pub const Lowering = struct {
     // --- lower/expr.zig (lower_expr) ---
     pub const lowerStructLiteral = lower_expr.lowerStructLiteral;
     pub const refuseEmptyLiteral = lower_expr.refuseEmptyLiteral;
+    pub const refuseSliceCollapsingValue = lower_expr.refuseSliceCollapsingValue;
     pub const payloadEnumHead = lower_expr.payloadEnumHead;
     pub const StructLiteralIndices = lower_expr.StructLiteralIndices;
     pub const literalSpreadTypes = lower_expr.literalSpreadTypes;
@@ -6268,7 +6432,7 @@ pub const Lowering = struct {
     pub const diagOptionalOperand = lower_expr.diagOptionalOperand;
     pub const unwrapOptionalOperand = lower_expr.unwrapOptionalOperand;
     pub const lowerNullCoalesce = lower_expr.lowerNullCoalesce;
-    pub const castErrorSet = lower_expr.castErrorSet;
+    pub const lowerCastOperand = lower_expr.lowerCastOperand;
     pub const resolveOptionalInner = lower_expr.resolveOptionalInner;
     pub const lowerExpr = lower_expr.lowerExpr;
     pub const lowerMarkedExpr = lower_expr.lowerMarkedExpr;
@@ -6337,8 +6501,6 @@ pub const Lowering = struct {
     pub const noteOpenSetInstantiation = lower_open_set.noteInstantiation;
     pub const openSetMembershipHelp = lower_open_set.membershipHelp;
     pub const refuseUntemperedDowncast = lower_open_set.refuseUntemperedDowncast;
-    pub const lowerOpenSetDowncast = lower_open_set.lowerDowncast;
-    pub const narrowOpenSetMember = lower_open_set.narrowMember;
     pub const coerceMemberToSet = lower_open_set.coerceMemberToSet;
     pub const openSetSlotAddress = lower_open_set.slotAddress;
     pub const openSetMemberTypeId = lower_open_set.memberTypeId;

@@ -1,0 +1,114 @@
+// A handler on the reactor fiber of a worker sends a large body from memory
+// outside its request arena, and puts the state of its `Response.hold` in
+// that arena. The body goes to the socket from its own memory, and the
+// server calls `hold.done` before the arena goes back: `done` reads the
+// state that the handler wrote.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+BODY_LEN :: 500000;
+MARK :: 7341;
+
+// Zeroes each block before it gives it back: a read of a freed block finds
+// no mark.
+Poison :: struct {
+    inner: Allocator;
+}
+impl Allocator for Poison {
+    allocBytes :: (self: *Poison, size: i64, align: i64) -> *void {
+        raw : [*]i64 = self.inner.allocBytes(size + 16, 16) as [*]i64;
+        if raw == null { return null; }
+        raw[0] = size;
+        return *raw[2];
+    }
+    deallocBytes :: (self: *Poison, ptr: *void) {
+        if ptr == null { return; }
+        raw : [*]i64 = ptr as [*]i64;
+        head : [*]i64 = *raw[-2];
+        @memset(ptr, 0, head[0]);
+        self.inner.deallocBytes(head as *void);
+    }
+}
+
+// The state of a hold. `pad` makes the request arena take a chunk that it
+// frees when it goes back.
+Lent :: struct {
+    mark: i64;
+    pad: [300000]u8;
+}
+
+body : string = "";
+holds : i64 = 0;
+marks : i64 = 0;
+
+done :: (state: *void) {
+    lent : *Lent = state;
+    holds += 1;
+    if lent.mark == MARK { marks += 1; }
+}
+
+route :: (req: *http.Request, resp: *http.Response) {
+    lent := mem.create(context.allocator, Lent);
+    lent.mark = MARK;
+    resp.body = body;
+    resp.hold = .{ done = done, state = lent };
+}
+
+// Sends `text` on `fd` and reads its response: true where `BODY_LEN` body
+// bytes follow the head.
+ask :: (fd: i64, text: string) -> bool {
+    _ = context.io.operate(.netSend(.{ handle = fd, data = text[0 .. text.len] })) catch { return false; };
+    buf : [16384]u8 = ---;
+    ends : i64 = 0;
+    got : i64 = 0;
+    while got < BODY_LEN {
+        parts : [1][]u8 = .[buf[0 .. 16384]];
+        n := io.operateTimeout(.netRead(.{ handle = fd, data = parts[0 .. 1] }), .duration(.{ ns = 3000000000 })) catch { return false; };
+        if n <= 0 { return false; }
+        i : i64 = 0;
+        while i < n and ends < 4 {
+            b := buf[i];
+            if b == 13 and (ends == 0 or ends == 2) { ends += 1; }
+            else if b == 10 and (ends == 1 or ends == 3) { ends += 1; }
+            else if b == 13 { ends = 1; }
+            else { ends = 0; }
+            i += 1;
+        }
+        if ends == 4 { got += n - i; }
+    }
+    return got == BODY_LEN;
+}
+
+main :: () -> i64 {
+    bytes := mem.alloc(context.allocator, u8, BODY_LEN);
+    @memset(bytes.ptr, 46, BODY_LEN);
+    body = string{ ptr = bytes.ptr, len = BODY_LEN };
+    poison : Poison = .{ inner = context.allocator };
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv : http.Server = ---;
+        push .{ allocator = *poison } {
+            s, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 4 }, route);
+            if e { return 1; }
+            srv = s;
+        }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        conn := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        get := "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+        whole := ask(conn.handle, get) and ask(conn.handle, get);
+        print("each response arrives whole: {}\n", whole);
+        socks : [1]i64 = .[conn.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+    }
+    ev.deinit();
+    print("hold.done ran once for each response: {}\n", holds == 2);
+    print("each hold.done read the mark that its handler wrote: {}\n", marks == 2);
+    0
+}

@@ -28,6 +28,15 @@ fn baseName(name: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, name, '.')) |idx| name[idx + 1 ..] else name;
 }
 
+/// `@comptime.active` as a builtin name, as `context` is one: `std/core.sx`
+/// declares the getter in every program, but the index holds only the modules
+/// the file imports.
+fn isComptimeActive(fa: ast.FieldAccess) bool {
+    return fa.object.data == .identifier and !fa.is_optional and
+        std.mem.eql(u8, fa.object.data.identifier.name, "@comptime") and
+        std.mem.eql(u8, fa.field, "active");
+}
+
 /// An integer written without a type: a literal, its negation or complement,
 /// arithmetic or a bitwise operation over such integers, or a shift of one.
 fn isUntypedInteger(node: *const Node) bool {
@@ -208,14 +217,24 @@ pub const Analyzer = struct {
         if (root.data != .root) return error.InvalidRoot;
         self.selection.context = self.declarations;
         try self.selection.register(root.data.root.decls);
-        var imported_names = std.StringHashMap(void).init(self.allocator);
-        defer imported_names.deinit();
-        for (self.imported_candidates) |symbol| {
-            const selected = self.selection.select(symbol.name) orelse continue;
-            if (!std.meta.eql(@as(?Declaration, selected), symbol.declaration)) continue;
-            const entry = try imported_names.getOrPut(symbol.name);
-            if (entry.found_existing) continue;
-            try self.preRegisterSymbol(symbol);
+        if (self.imported_candidates.len > 0) {
+            const CandidateState = struct {
+                selected: ?Declaration,
+                registered: bool = false,
+            };
+            var checked = std.StringHashMap(CandidateState).init(self.allocator);
+            defer checked.deinit();
+            for (self.imported_candidates) |symbol| {
+                const entry = try checked.getOrPut(symbol.name);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = .{ .selected = self.selection.select(symbol.name) };
+                }
+                if (entry.value_ptr.registered) continue;
+                const selected = entry.value_ptr.selected orelse continue;
+                if (!std.meta.eql(@as(?Declaration, selected), symbol.declaration)) continue;
+                entry.value_ptr.registered = true;
+                try self.preRegisterSymbol(symbol);
+            }
         }
 
         // Pass 1: Register all top-level declarations so forward references work.
@@ -257,8 +276,9 @@ pub const Analyzer = struct {
         try self.struct_types.merge(other.struct_types);
         try self.enum_types.merge(other.enum_types);
         try self.type_aliases.merge(other.type_aliases);
+        try self.context_members.ensureUnusedCapacity(other.context_members.count());
         var context = other.context_members.iterator();
-        while (context.next()) |entry| try self.context_members.put(entry.key_ptr.*, entry.value_ptr.*);
+        while (context.next()) |entry| self.context_members.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
     }
 
     fn setSelection(self: *Analyzer, selection: *Selection) void {
@@ -960,6 +980,8 @@ pub const Analyzer = struct {
                 return inner;
             },
             .field_access => |fa| {
+                if (self.scopeGetterType(fa)) |ty| return ty;
+                if (isComptimeActive(fa)) return .boolean;
                 var obj_ty = self.inferExprType(fa.object);
                 // `p.field` where `p` is `*T` resolves on the pointee `T`.
                 if (obj_ty.isPointer()) {
@@ -1100,7 +1122,12 @@ pub const Analyzer = struct {
                 if (ptr_ty.isPointer()) return self.pointerType(ptr_ty.pointer_type);
                 return .void_type;
             },
-            .postfix_cast => |pc| return self.resolveTypeNode(pc.type_expr),
+            .cast_expr => |c| {
+                const target = self.resolveTypeNode(c.type_expr);
+                if (!c.is_checked) return target;
+                const name = target.displayName(self.allocator) catch return .void_type;
+                return .{ .optional_type = .{ .child_name = name, .is_raw = typeExprIsRaw(c.type_expr) } };
+            },
             .null_literal => .void_type,
             .array_literal => .void_type,
             .type_expr => |te| .{ .meta_type = .{ .name = te.name } },
@@ -1178,7 +1205,7 @@ pub const Analyzer = struct {
         switch (node.data) {
             .fn_decl => |fd| {
                 const saved_cc = self.in_c_conv;
-                self.in_c_conv = fd.abi == .c;
+                self.in_c_conv = fd.abi == .c or fd.abi == .win64;
                 try self.pushScope();
                 try self.analyzeParams(fd.params);
                 try self.analyzeNode(fd.body);
@@ -1208,7 +1235,7 @@ pub const Analyzer = struct {
                     if (mnode.data == .fn_decl) {
                         const m = mnode.data.fn_decl;
                         const saved_cc = self.in_c_conv;
-                        self.in_c_conv = m.abi == .c;
+                        self.in_c_conv = m.abi == .c or m.abi == .win64;
                         try self.pushScope();
                         try self.analyzeParams(m.params);
                         try self.analyzeNode(m.body);
@@ -1373,7 +1400,7 @@ pub const Analyzer = struct {
             try self.diagnostics.append(self.allocator, .{
                 .level = .warn,
                 .span = span,
-                .message = "`context` is unavailable in an `abi(.c)` function — the C ABI has no implicit context parameter; pass what you need explicitly",
+                .message = "`context` is unavailable in an `@abi(.c)` or `@abi(.win64)` function — a C convention has no implicit context parameter; pass what you need explicitly",
             });
             return;
         }
@@ -1383,7 +1410,7 @@ pub const Analyzer = struct {
         }
 
         // Built-in names that aren't declared in source
-        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context" };
+        const builtins = [_][]const u8{ "io", "true", "false", "malloc", "free", "memcpy", "memset", "context", "@comptime" };
         for (builtins) |b| {
             if (std.mem.eql(u8, name, b)) return;
         }
@@ -1393,6 +1420,17 @@ pub const Analyzer = struct {
             .span = span,
             .message = "undefined variable",
         });
+    }
+
+    /// The type a getter of a scope reads as (`@comptime.active`): the return
+    /// type its declaration gives. Null when the path selects no such getter.
+    fn scopeGetterType(self: *Analyzer, fa: ast.FieldAccess) ?Type {
+        const scope = self.qualifiedTypeName(fa.object) orelse return null;
+        if (self.pathRootIsLocalValue(scope) or !self.selection.isScope(scope)) return null;
+        const path = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ scope, fa.field }) catch return null;
+        const member = (self.selection.select(path) orelse return null).info().node orelse return null;
+        if (member.data != .fn_decl or !member.data.fn_decl.is_get) return null;
+        return self.resolveReturnType(member.data.fn_decl);
     }
 
     fn pathRootIsLocalValue(self: *Analyzer, path: []const u8) bool {
@@ -1430,7 +1468,7 @@ pub const Analyzer = struct {
                     });
                 }
                 const saved_cc = self.in_c_conv;
-                self.in_c_conv = fd.abi == .c;
+                self.in_c_conv = fd.abi == .c or fd.abi == .win64;
                 try self.pushScope();
                 try self.analyzeParams(fd.params);
                 try self.analyzeNode(fd.body);
@@ -1827,7 +1865,7 @@ pub const Analyzer = struct {
                 if (fd.is_extern and fd.is_main) {
                     try self.diagnostics.append(self.allocator, .{
                         .level = .err,
-                        .message = "'extern' and 'main = true' / 'main = true' are mutually exclusive — a extern-referenced class can't be the app's main entry",
+                        .message = "'@extern()' and 'main = true' are mutually exclusive — a runtime class that '@extern()' references can't be the app's main entry",
                         .span = node.span,
                     });
                 }
@@ -1836,7 +1874,7 @@ pub const Analyzer = struct {
                         .method => |md| if (md.body != null) {
                             try self.diagnostics.append(self.allocator, .{
                                 .level = .err,
-                                .message = "methods on a 'extern' class can't have bodies — they reference runtime implementations",
+                                .message = "methods on an '@extern()' class can't have bodies — they reference runtime implementations",
                                 .span = node.span,
                             });
                         },
@@ -1888,7 +1926,7 @@ pub const Analyzer = struct {
             .deref_expr => |de| {
                 try self.analyzeNode(de.operand);
             },
-            .postfix_cast => |pc| {
+            .cast_expr => |pc| {
                 try self.analyzeNode(pc.operand);
             },
             .namespace_decl => |ns| {
@@ -2356,7 +2394,7 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .deref_expr => |de| {
             if (findNodeAtOffset(de.operand, offset)) |found| return found;
         },
-        .postfix_cast => |pc| {
+        .cast_expr => |pc| {
             if (findNodeAtOffset(pc.operand, offset)) |found| return found;
             if (findNodeAtOffset(pc.type_expr, offset)) |found| return found;
         },
@@ -2574,8 +2612,8 @@ test "sema: a function type carries its C-variadic tail and convention" {
     const parser_mod = @import("parser.zig");
 
     const source =
-        \\take :: (cb: (n: i32, ...) -> i64 abi(.c), fx: (n: i32) -> i64 abi(.c),
-        \\         zero: (...) -> i64 abi(.c), empty: () -> i64 abi(.c),
+        \\take :: (cb: (n: i32, ...) -> i64 @abi(.c), fx: (n: i32) -> i64 @abi(.c),
+        \\         zero: (...) -> i64 @abi(.c), empty: () -> i64 @abi(.c),
         \\         sx: (n: i32) -> i64) { 0; }
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2597,10 +2635,10 @@ test "sema: a function type carries its C-variadic tail and convention" {
     try std.testing.expectEqual(ast.ABI.default, result.symbols[5].ty.?.function_type.abi);
 
     for ([_][]const u8{
-        "(i32, ...) -> i64 abi(.c)",
-        "(i32) -> i64 abi(.c)",
-        "(...) -> i64 abi(.c)",
-        "() -> i64 abi(.c)",
+        "(i32, ...) -> i64 @abi(.c)",
+        "(i32) -> i64 @abi(.c)",
+        "(...) -> i64 @abi(.c)",
+        "() -> i64 @abi(.c)",
         "(i32) -> i64",
     }, 1..) |want, i| {
         try std.testing.expectEqualStrings(want, try result.symbols[i].ty.?.displayName(alloc));
@@ -2941,7 +2979,7 @@ test "sema: member references record fields, methods, and enum variants" {
     try std.testing.expect(red_use);
 }
 
-test "sema: context in an abi(.c) function reports a specific diagnostic" {
+test "sema: context in an @abi(.c) function reports a specific diagnostic" {
     const parser_mod = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2949,7 +2987,7 @@ test "sema: context in an abi(.c) function reports a specific diagnostic" {
 
     const source =
         "Context :: struct { allocator: i64; data: i64; }" ++
-        "cb :: () -> i64 abi(.c) { context; 0; }" ++
+        "cb :: () -> i64 @abi(.c) { context; 0; }" ++
         "ok :: () -> i64 { context; 0; }";
     var parser = try parser_mod.Parser.init(alloc, source);
     const root = try parser.parse();
@@ -2960,7 +2998,7 @@ test "sema: context in an abi(.c) function reports a specific diagnostic" {
     var c_conv_diag = false;
     var undefined_diag = false;
     for (res.diagnostics) |d| {
-        if (std.mem.indexOf(u8, d.message, "abi(.c)") != null) c_conv_diag = true;
+        if (std.mem.indexOf(u8, d.message, "@abi(.c)") != null) c_conv_diag = true;
         if (std.mem.indexOf(u8, d.message, "undefined") != null) undefined_diag = true;
     }
     try std.testing.expect(c_conv_diag); // `cb` accesses context under the C ABI

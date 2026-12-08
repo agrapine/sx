@@ -14,21 +14,27 @@ const corpus_paths = @import("corpus_paths");
 //
 // Each example runs in its OWN subprocess (via std.process.run), so a crashing
 // example reports its exit code (or 128+signal, matching a shell's `$?`) instead
-// of taking down the test binary. A per-run deadline guards against hangs.
+// of taking down the test binary. A per-run deadline guards against hangs. The
+// `sx ir` checks and the compile of each `diagnostics` example run in a
+// `sx --batch` worker of the pool thread instead: each job runs in a forked
+// child of a worker that loaded LLVM and Clang and parsed the stdlib once.
 //
-// Execution model: the sweep first COLLECTS every runnable item (all categories,
-// sequential directory walk), then runs them on a bounded worker-thread pool
-// (default `min(8, cores - 2)`, override with `SX_CORPUS_JOBS=<n>`). Each item
-// writes into its own preassigned result slot, and slots are reported in
-// collection order after the pool drains — so failure output is deterministic
-// regardless of completion order. An example whose `.build` sets
-// `"serial": true` is held out of the pool and run sequentially afterwards —
-// the escape hatch for wall-clock-sensitive tests (socket deadlines) that
-// cannot tolerate a loaded machine. EVERY `"aot"` example sets it: a
-// freshly linked binary pays a one-time macOS code-signature/XProtect scan on
-// its first exec (~0.25s idle, >1.5s under pool load), and that OS cost lands
-// in the measured run phase, where it has nothing to do with the example's
-// own workload.
+// Execution model: the sweep first collects every runnable item (all categories,
+// sequential directory walk), then runs them on a worker-thread pool
+// (default `cores - 2`, override with `SX_CORPUS_JOBS=<n>`), ordering heavy
+// categories (`http`, `vendor`, `ui`, `platform`) and AOT/APK builds first so
+// long compiles start immediately. Socket-heavy `http` examples run inside the
+// parallel pool under a concurrency cap (`httpRunSlots`) so workers stay busy on other
+// categories without loopback or socket burst contention. Each item writes into
+// its own preassigned result slot, and slots are reported in collection order
+// after the pool drains so failure output is deterministic regardless of
+// completion order. An example whose `.build` sets `"serial": true` runs
+// sequentially after the pool drains — for wall-clock-sensitive tests (socket
+// deadlines) and AOT exec timing (a freshly linked binary pays a one-time macOS
+// code-signature/XProtect scan on first exec that inflates `run_ns` under load).
+// For `"aot"` + `"serial"` examples, the compile, link, symbol/bundle checks,
+// and `sx ir` capture run in the parallel pool, and only executing the linked
+// binary waits for the serial tail.
 //
 // Timing: every run is measured. JIT examples additionally pass `--time` to
 // `sx run`, whose stage table (a well-delimited stderr suffix, stripped before
@@ -87,11 +93,11 @@ const SandboxPath = struct {
     }
 
     /// An output the RUNNER names (as opposed to one a sidecar declares),
-    /// placed directly under the sandbox root. `fmt` must not contain a path
-    /// separator — that is what keeps the result inside the sandbox without
-    /// re-parsing.
+    /// placed directly under the run directory of this process (see
+    /// `RunDir`). `fmt` must not contain a path separator — that is what keeps
+    /// the result inside the sandbox without re-parsing.
     fn own(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !SandboxPath {
-        return .{ .rel = try std.fmt.allocPrint(a, SANDBOX_DIR ++ "/" ++ fmt, args) };
+        return .{ .rel = try std.fmt.allocPrint(a, SANDBOX_DIR ++ "/run-{d}/" ++ fmt, .{std.c.getpid()} ++ args) };
     }
 
     /// A sibling named by appending `suffix` (e.g. `.stage`). `suffix` must not
@@ -116,13 +122,31 @@ const SandboxPath = struct {
     }
 };
 
+/// `<SANDBOX_DIR>/run-<pid>`: the directory that holds every output `own`
+/// names, so that concurrent runs from one checkout share no path.
+const RunDir = struct {
+    path: SandboxPath,
+
+    fn prepare(a: std.mem.Allocator, io: std.Io, repo_root: []const u8) !RunDir {
+        const path: SandboxPath = .{ .rel = try std.fmt.allocPrint(a, SANDBOX_DIR ++ "/run-{d}", .{std.c.getpid()}) };
+        try std.Io.Dir.createDirPath(.cwd(), io, try path.abs(a, repo_root));
+        return .{ .path = path };
+    }
+
+    /// Delete the directory when it is empty: a test keeps no output, but
+    /// another test of the process can still use the directory.
+    fn release(self: RunDir, a: std.mem.Allocator, io: std.Io, repo_root: []const u8) void {
+        const abs = self.path.abs(a, repo_root) catch return;
+        std.Io.Dir.deleteDir(.cwd(), io, abs) catch {};
+    }
+};
+
 /// The outputs a `.build` sidecar declares, resolved against the sandbox.
 /// `escaped` names the first declared path that left it; the runner reports
 /// that and builds nothing, so an escaping path is never created — and never
 /// deleted.
 const DeclaredOutputs = struct {
     bundle_app: ?SandboxPath = null,
-    apk_out: ?SandboxPath = null,
     escaped: ?[]const u8 = null,
 };
 
@@ -130,9 +154,6 @@ fn declaredOutputs(cfg: BuildConfig) DeclaredOutputs {
     var res: DeclaredOutputs = .{};
     if (cfg.bundle) |bc| {
         res.bundle_app = SandboxPath.parse(bc.app) orelse return .{ .escaped = bc.app };
-    }
-    if (cfg.apk) |ac| {
-        res.apk_out = SandboxPath.parse(ac.out) orelse return .{ .escaped = ac.out };
     }
     return res;
 }
@@ -147,21 +168,46 @@ fn currentEnviron() std.process.Environ {
     return .{ .block = .{ .slice = std.mem.span(raw) } };
 }
 
-/// Socket-heavy categories run with BOUNDED concurrency. The warm object
-/// cache leaves no natural compile stagger, so their run phases otherwise
-/// collide inside a few seconds — loopback/kqueue/accept/timeout contention
-/// produces sporadic single-example failures (1674 bind, 1705 timeout case)
-/// that never reproduce solo. Two lanes stagger them without serializing
-/// the whole category.
-/// (Io.Semaphore futexes on shared addresses, so it synchronizes across the
-/// workers' separate Io.Threaded instances.)
-var g_http_slots: std.Io.Semaphore = .{ .permits = 2 };
+/// Bounded concurrency gate for socket-heavy categories. `Io.Mutex` and
+/// `Io.Condition` futex on shared addresses, so this synchronizes across the
+/// workers' separate `Io.Threaded` instances.
+const RunSlots = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    permits: usize,
 
-/// The run-slot semaphore for a category, or null when unbounded.
-fn categoryRunSlots(rel_prefix: []const u8) ?*std.Io.Semaphore {
-    const base = std.fs.path.basename(rel_prefix);
-    if (std.mem.eql(u8, base, "http")) return &g_http_slots;
-    return null;
+    fn tryAcquire(self: *RunSlots, io: std.Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.permits == 0) return false;
+        self.permits -= 1;
+        return true;
+    }
+
+    fn acquire(self: *RunSlots, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.permits == 0) self.cond.waitUncancelable(io, &self.mutex);
+        self.permits -= 1;
+        if (self.permits > 0) self.cond.signal(io);
+    }
+
+    fn release(self: *RunSlots, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.permits += 1;
+        self.cond.signal(io);
+    }
+};
+
+/// How many `http` examples run at once: a third of the cores, from 1 to 8.
+fn httpRunSlots() usize {
+    const cores = std.Thread.getCpuCount() catch 4;
+    return std.math.clamp(cores / 3, 1, 8);
+}
+
+fn isCappedCategory(rel_prefix: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(rel_prefix), "http");
 }
 
 var g_test_threaded: ?std.Io.Threaded = null;
@@ -176,17 +222,21 @@ fn isLowerHex(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
 }
 
-/// Collapse `0x` + 4-or-more lowercase-hex digits to `0xADDR` so heap/fn
-/// addresses don't desync snapshots. (The path-collapse rule is intentionally
-/// omitted — see file header.)
+/// Collapse an address to `0xADDR` so heap/fn addresses don't desync
+/// snapshots. An address is `0x` and lowercase-hex digits after a character
+/// that is not a letter or a digit, with `@` before it or 8 or more digits:
+/// the `0x` of `1080x2400` is not one.
 fn normalizeStd(arena: std.mem.Allocator, in: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < in.len) {
-        if (in[i] == '0' and i + 1 < in.len and in[i + 1] == 'x') {
+        const boundary = i == 0 or !std.ascii.isAlphanumeric(in[i - 1]);
+        if (boundary and in[i] == '0' and i + 1 < in.len and in[i + 1] == 'x') {
             var j = i + 2;
             while (j < in.len and isLowerHex(in[j])) j += 1;
-            if (j - (i + 2) >= 4) {
+            const digits = j - (i + 2);
+            const after_at = i > 0 and in[i - 1] == '@';
+            if ((after_at and digits > 0) or digits >= 8) {
                 try out.appendSlice(arena, "0xADDR");
                 i = j;
                 continue;
@@ -239,6 +289,11 @@ fn appendIrSubst(arena: std.mem.Allocator, out: *std.ArrayList(u8), line: []cons
                 continue;
             }
         }
+        if (spanNameEnd(line[i..])) |len| {
+            try out.appendSlice(arena, "$span$N_N$decl$N");
+            i += len;
+            continue;
+        }
         if (line[i] == '%') {
             const lstart = i + 1;
             var j = lstart;
@@ -257,6 +312,23 @@ fn appendIrSubst(arena: std.mem.Allocator, out: *std.ArrayList(u8), line: []cons
         try out.append(arena, line[i]);
         i += 1;
     }
+}
+
+/// The length of the `$span$<n>_<n>$decl$<n>` that starts `s`, or null when
+/// none does. The numbers are source offsets and a declaration index of the
+/// library, which move with each edit of it.
+fn spanNameEnd(s: []const u8) ?usize {
+    var k: usize = 0;
+    for ([_][]const u8{ "$span$", "_", "$decl$", "" }) |sep| {
+        if (k > 0) {
+            const start = k;
+            while (k < s.len and std.ascii.isDigit(s[k])) k += 1;
+            if (k == start) return null;
+        }
+        if (!std.mem.startsWith(u8, s[k..], sep)) return null;
+        k += sep.len;
+    }
+    return k;
 }
 
 /// Normalize `sx ir` output for snapshot diffing: drop volatile module
@@ -315,18 +387,47 @@ fn readOptional(io: std.Io, gpa: std.mem.Allocator, abs_path: []const u8) ?[]u8 
 }
 
 /// True when `rel_path` (a repo-relative `.sx` path like `examples/0213-foo.sx`)
-/// matches the `-Dname` filter — a comma-separated list of full `.sx` paths.
-/// Each entry is whitespace-trimmed and a leading `./` is ignored, so both
-/// `examples/0213-foo.sx` and `./examples/0213-foo.sx` match.
+/// matches the `-Dname` filter — a comma-separated list. An entry is a full
+/// `.sx` path, a directory that holds the example (`examples/std`), or a glob
+/// whose `*` matches any run of characters, `/` included, and whose `?`
+/// matches one. Each entry is whitespace-trimmed and a leading `./` is
+/// ignored.
 fn nameMatchesFilter(filter: []const u8, rel_path: []const u8) bool {
     var it = std.mem.splitScalar(u8, filter, ',');
     while (it.next()) |raw| {
         var entry = std.mem.trim(u8, raw, " \t\r\n");
         if (std.mem.startsWith(u8, entry, "./")) entry = entry[2..];
         if (entry.len == 0) continue;
+        if (std.mem.indexOfAny(u8, entry, "*?") != null) {
+            if (globMatch(entry, rel_path)) return true;
+            continue;
+        }
         if (std.mem.eql(u8, entry, rel_path)) return true;
+        const dir = std.mem.trimEnd(u8, entry, "/");
+        if (dir.len > 0 and rel_path.len > dir.len and std.mem.startsWith(u8, rel_path, dir) and rel_path[dir.len] == '/') return true;
     }
     return false;
+}
+
+fn globMatch(pat: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star: ?struct { pi: usize, ti: usize } = null;
+    while (ti < text.len) {
+        if (pi < pat.len and (pat[pi] == '?' or pat[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pat.len and pat[pi] == '*') {
+            star = .{ .pi = pi, .ti = ti };
+            pi += 1;
+        } else if (star) |*s| {
+            s.ti += 1;
+            pi = s.pi + 1;
+            ti = s.ti;
+        } else return false;
+    }
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
 }
 
 /// Per-example build/run directives, parsed from an optional `<name>.build`
@@ -369,6 +470,10 @@ const BuildConfig = struct {
     /// `std.Target.Os.Tag` spelling (`macos` / `linux` / `windows`); `darwin`
     /// is accepted as an alias for `macos`.
     host_os: ?[]const u8 = null,
+    /// Host-CPU gate: the example runs only on a host whose CPU architecture
+    /// matches (`x86_64`, `aarch64`, `arm64` as an alias for `aarch64`). On
+    /// any other host it skips.
+    host_arch: ?[]const u8 = null,
 
     /// Compile-only mode: the example asserts exit code + stderr ONLY — no
     /// `.ir` snapshot exists or is compared, and it is never executed. IR text
@@ -404,12 +509,26 @@ const BuildConfig = struct {
     /// output binary.
     self_contained: bool = false,
 
-    /// Run this example OUTSIDE the worker pool, sequentially after the
-    /// parallel batch drains. For wall-clock-sensitive examples (socket read
-    /// deadlines, stream pacing) that are correct on an idle machine but can
-    /// tip over when N sibling compiles saturate the cores. Serial examples
-    /// still count toward the run/skip totals and the timing report.
+    /// The soft `RLIMIT_NOFILE` limit that `sx build` starts under (requires
+    /// `aot`). The hard limit stays the runner's.
+    soft_open_file_limit: ?u32 = null,
+
+    /// Run this example sequentially after the parallel pool drains. For `"aot"`
+    /// examples, compilation, linking, and static checks run in the pool and
+    /// only binary execution waits for the serial tail. A JIT example is
+    /// compiled into the object cache in the pool, so the tail only runs it.
     serial: bool = false,
+
+    /// Byte strings the normalized `sx ir --opt 0` output must hold, and ones
+    /// it must not hold: the code-shape facts an example pins, in place of an
+    /// `.ir` snapshot of the whole module. An example with either keeps no
+    /// `.ir` snapshot.
+    ir_expect: ?[]const []const u8 = null,
+    ir_forbid: ?[]const []const u8 = null,
+
+    fn checksIr(cfg: BuildConfig) bool {
+        return cfg.ir_expect != null or cfg.ir_forbid != null;
+    }
 };
 
 const BundleCheck = struct {
@@ -428,10 +547,9 @@ const FileHolds = struct {
     bytes: []const []const u8,
 };
 
+/// The runner builds the APK at `apk_<name>.apk` in its run directory and
+/// deletes it, plus the bundler's intermediates beside it, after the check.
 const ApkCheck = struct {
-    /// Repo-relative output `.apk` path. Must be under `SANDBOX_DIR` — the
-    /// runner deletes it plus the bundler's intermediates beside it.
-    out: []const u8,
     bundle_id: []const u8,
     /// Zip entries asserted present (substring match against `unzip -l` output).
     expect: []const []const u8,
@@ -559,6 +677,12 @@ fn hostOsMatches(name: []const u8) bool {
     return std.mem.eql(u8, want, @tagName(builtin.os.tag));
 }
 
+/// True when `name` (a `host_arch` directive) names the running host's CPU
+/// architecture.
+fn hostArchMatches(name: []const u8) bool {
+    return std.mem.eql(u8, normalizeArch(name), @tagName(builtin.cpu.arch));
+}
+
 /// The host OS a whole CATEGORY folder is pinned to, or null if the category is
 /// portable. `ffi-objc` links Apple's Objective-C runtime + Foundation/AppKit,
 /// which exist only on macOS — so the entire folder skips off a macOS host
@@ -680,13 +804,14 @@ fn bundleFailure(
 }
 
 /// Remove the APK, the staged `.so`, and the bundler's intermediates
-/// (`<apk>.stage` dir, `<apk>.unaligned`/`.aligned`) so a smoke test leaves no
-/// litter.
+/// (`<apk>.stage` and `<apk>.assets` dirs, `<apk>.unaligned`/`.aligned`) so a
+/// smoke test leaves no litter.
 fn cleanupApk(a: std.mem.Allocator, io: std.Io, repo_root: []const u8, out_path: SandboxPath, so_path: SandboxPath) void {
     const targets = [_]SandboxPath{
         out_path,
         so_path,
         out_path.suffixed(a, ".stage") catch return,
+        out_path.suffixed(a, ".assets") catch return,
         out_path.suffixed(a, ".unaligned") catch return,
         out_path.suffixed(a, ".aligned") catch return,
         out_path.suffixed(a, ".idsig") catch return, // apksigner sidecar
@@ -719,6 +844,8 @@ const Outcome = struct {
     failure: ?[]const u8 = null,
     skip_note: ?[]const u8 = null,
     updated: bool = false,
+    /// A snapshot differs from the output: `-Dupdate-goldens` can record it.
+    mismatch: bool = false,
     /// Whole-item wall clock (all subprocesses for this example).
     total_ns: u64 = 0,
     /// The program's run phase: the `jit` stage for JIT examples, the exec
@@ -732,16 +859,18 @@ const Outcome = struct {
 /// program's real stderr, snapshot-compared) and the parsed `jit` stage
 /// duration from the table itself. The table is a suffix — `printAll` runs
 /// after the JIT'd main returns — so splitting at the LAST marker keeps any
-/// program-printed lookalike in the body. No table (compile error, crash,
-/// jit-fail fallback) → body = whole stderr, jit_ns = null.
-const TimedStderr = struct { body: []const u8, jit_ns: ?u64 };
+/// program-printed lookalike in the body. No table (compile error, crash)
+/// → body = whole stderr, jit_ns = null. A `jit-fail` stage names a run whose
+/// JIT failed and that `sx run` fell back to an AOT build.
+const TimedStderr = struct { body: []const u8, jit_ns: ?u64, jit_failed: bool };
 
 fn splitTimedStderr(raw: []const u8) TimedStderr {
     const marker = "\n--- timing ---\n";
     const idx = std.mem.lastIndexOf(u8, raw, marker) orelse
-        return .{ .body = raw, .jit_ns = null };
+        return .{ .body = raw, .jit_ns = null, .jit_failed = false };
     const table = raw[idx + marker.len ..];
     var jit_ns: ?u64 = null;
+    var jit_failed = false;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
         var it = std.mem.tokenizeAny(u8, line, " \t");
@@ -749,12 +878,13 @@ fn splitTimedStderr(raw: []const u8) TimedStderr {
         const val = it.next() orelse continue;
         const unit = it.next() orelse continue;
         if (!std.mem.eql(u8, unit, "ms")) continue;
+        if (std.mem.eql(u8, stage, "jit-fail")) jit_failed = true;
         if (std.mem.eql(u8, stage, "jit")) {
             const ms = std.fmt.parseFloat(f64, val) catch continue;
             jit_ns = @intFromFloat(@max(ms, 0.0) * 1_000_000.0);
         }
     }
-    return .{ .body = raw[0..idx], .jit_ns = jit_ns };
+    return .{ .body = raw[0..idx], .jit_ns = jit_ns, .jit_failed = jit_failed };
 }
 
 /// Collect one category's examples into `items`: every `<name>.sx` directly in
@@ -843,9 +973,220 @@ fn collectRoot(
     }
 }
 
-/// Run one corpus item start-to-finish and fill its outcome slot. Never
-/// touches shared mutable state: scratch comes from a local arena, and result
-/// strings come from `results_gpa` (thread-safe DebugAllocator).
+const BuiltAot = struct {
+    bin_path: []const u8,
+    act_ir: ?[]const u8,
+
+    fn deinit(self: BuiltAot, gpa: std.mem.Allocator) void {
+        gpa.free(self.bin_path);
+        if (self.act_ir) |ir| gpa.free(ir);
+    }
+};
+
+const AotBuild = union(enum) {
+    done,
+    ready: BuiltAot,
+};
+
+const ExpectedSnapshots = struct {
+    exit_raw: ?[]const u8,
+    out_raw: ?[]const u8,
+    err_raw: ?[]const u8,
+    ir_raw: ?[]const u8,
+};
+
+const ActualOutput = struct {
+    exit: u32,
+    stdout: []const u8,
+    stderr: []const u8,
+    ir: ?[]const u8 = null,
+};
+
+fn readExpectedSnapshots(a: std.mem.Allocator, io: std.Io, exp_dir: []const u8, name: []const u8) !ExpectedSnapshots {
+    return .{
+        .exit_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.exit", .{ exp_dir, name })),
+        .out_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.stdout", .{ exp_dir, name })),
+        .err_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.stderr", .{ exp_dir, name })),
+        .ir_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.ir", .{ exp_dir, name })),
+    };
+}
+
+/// A `sx --batch` worker of one pool thread. The `sx ir` checks and the
+/// compile phase of the `diagnostics` examples run in it: each job runs in a
+/// forked child of a worker that loaded LLVM and Clang and parsed the stdlib
+/// once. Programs still run in a process of their own.
+const BatchWorker = struct {
+    child: ?std.process.Child = null,
+    reader: std.Io.File.Reader = undefined,
+    reader_buf: [64 * 1024]u8 = undefined,
+
+    /// Runs `args` (the arguments after `sx`) in the worker. A job that the
+    /// worker ended with SIGALRM ran past its deadline: `error.Timeout`. A
+    /// worker that stops answering is ended, and the next job starts another.
+    /// Windows has no `sx --batch`: there each job runs in a process of its own.
+    fn run(self: *BatchWorker, a: std.mem.Allocator, io: std.Io, repo_root: []const u8, args: []const []const u8) !std.process.RunResult {
+        if (builtin.os.tag == .windows) {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(a, corpus_paths.sx_exe);
+            try argv.appendSlice(a, args);
+            return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = repo_root }, .timeout = deadline(io) });
+        }
+        if (self.child == null) {
+            self.child = try std.process.spawn(io, .{
+                .argv = &.{ corpus_paths.sx_exe, "--batch" },
+                .cwd = .{ .path = repo_root },
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .inherit,
+            });
+            self.reader = self.child.?.stdout.?.readerStreaming(io, &self.reader_buf);
+        }
+        errdefer self.kill(io);
+        var record: std.ArrayList(u8) = .empty;
+        try record.print(a, "{d}\x00", .{args.len});
+        for (args) |arg| {
+            try record.appendSlice(a, arg);
+            try record.append(a, 0);
+        }
+        try self.child.?.stdin.?.writeStreamingAll(io, record.items);
+        const r = &self.reader.interface;
+        var fields = std.mem.tokenizeScalar(u8, try r.takeSentinel('\n'), ' ');
+        const kind = fields.next() orelse return error.BatchProtocol;
+        const value = try std.fmt.parseInt(u32, fields.next() orelse return error.BatchProtocol, 10);
+        const out_len = try std.fmt.parseInt(usize, fields.next() orelse return error.BatchProtocol, 10);
+        const err_len = try std.fmt.parseInt(usize, fields.next() orelse return error.BatchProtocol, 10);
+        const term: std.process.Child.Term = if (std.mem.eql(u8, kind, "exit"))
+            .{ .exited = @intCast(value) }
+        else if (std.mem.eql(u8, kind, "signal"))
+            .{ .signal = @enumFromInt(value) }
+        else
+            return error.BatchProtocol;
+        const stdout = try r.readAlloc(a, out_len);
+        const stderr = try r.readAlloc(a, err_len);
+        if (term == .signal and term.signal == .ALRM) return error.Timeout;
+        return .{ .term = term, .stdout = stdout, .stderr = stderr };
+    }
+
+    fn stop(self: *BatchWorker, io: std.Io) void {
+        var child = self.child orelse return;
+        self.child = null;
+        if (child.stdin) |stdin| stdin.close(io);
+        child.stdin = null;
+        _ = child.wait(io) catch {};
+    }
+
+    /// Ends a worker whose answer is not read to its end: it can wait to
+    /// write the rest of the answer, or still run the job.
+    fn kill(self: *BatchWorker, io: std.Io) void {
+        var child = self.child orelse return;
+        self.child = null;
+        child.kill(io);
+    }
+};
+
+/// The `diagnostics` examples compile in a batch worker first: one whose
+/// compile fails is checked from that compile alone.
+fn compilesInBatch(rel_prefix: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(rel_prefix), "diagnostics");
+}
+
+fn captureIr(
+    results_gpa: std.mem.Allocator,
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    rel_path: []const u8,
+    item: *const Item,
+    out: *Outcome,
+    batch: *BatchWorker,
+) !?[]const u8 {
+    const ir_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, item.cfg);
+    const ir_res = batch.run(a, io, repo_root, ir_argv[1..]) catch |err| {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx ir` {s}", .{ item.name, @errorName(err) });
+        return null;
+    };
+    const merged = try std.fmt.allocPrint(a, "{s}{s}", .{ ir_res.stdout, ir_res.stderr });
+    return trimNl(try normalizeIr(a, merged));
+}
+
+fn checkSnapshots(
+    results_gpa: std.mem.Allocator,
+    a: std.mem.Allocator,
+    io: std.Io,
+    mode: Mode,
+    item: *const Item,
+    no_exec: bool,
+    exp: ExpectedSnapshots,
+    act: ActualOutput,
+    out: *Outcome,
+) !void {
+    const name = item.name;
+    const exp_dir = item.exp_dir;
+    const exit_text: ?[]const u8 = if (exp.exit_raw) |raw| std.mem.trim(u8, raw, " \t\r\n") else null;
+    const exp_exit: ?u32 = if (exit_text) |t| std.fmt.parseInt(u32, t, 10) catch null else null;
+    const exp_out = trimNl(try normalizeStd(a, exp.out_raw orelse ""));
+    const exp_err = trimNl(try normalizeStd(a, exp.err_raw orelse ""));
+    const exp_ir: ?[]const u8 = if (exp.ir_raw) |raw| trimNl(try normalizeIr(a, raw)) else null;
+    const out_differs = !no_exec and !std.mem.eql(u8, act.stdout, exp_out);
+    const err_differs = !std.mem.eql(u8, act.stderr, exp_err);
+    const ir_differs = if (exp_ir) |e| !std.mem.eql(u8, act.ir.?, e) else false;
+
+    var ir_wrong: std.ArrayList(u8) = .empty;
+    if (item.cfg.checksIr()) {
+        for (item.cfg.ir_expect orelse &.{}) |want| {
+            if (std.mem.indexOf(u8, act.ir.?, want) == null)
+                try ir_wrong.appendSlice(a, try std.fmt.allocPrint(a, "  IR: lacks '{s}'\n", .{want}));
+        }
+        for (item.cfg.ir_forbid orelse &.{}) |bad| {
+            if (std.mem.indexOf(u8, act.ir.?, bad) != null)
+                try ir_wrong.appendSlice(a, try std.fmt.allocPrint(a, "  IR: holds '{s}', which `ir_forbid` excludes\n", .{bad}));
+        }
+    }
+    if (ir_wrong.items.len > 0 and mode == .update) {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}:\n{s}", .{ name, trimNl(ir_wrong.items) });
+        return;
+    }
+
+    if (mode == .update) {
+        const preserve_runtime_exit = no_exec and exp_err.len == 0 and act.stderr.len == 0 and act.exit == 0 and exp_exit != null;
+        const write_exit = !preserve_runtime_exit and exp_exit != act.exit;
+        const write_out = out_differs or (!no_exec and exp.out_raw == null);
+        const write_err = err_differs or exp.err_raw == null;
+        out.updated = write_exit or write_out or write_err or ir_differs;
+        if (!out.updated) return;
+        try std.Io.Dir.createDirPath(.cwd(), io, exp_dir);
+        if (write_exit) try writeGolden(io, a, exp_dir, name, "exit", try std.fmt.allocPrint(a, "{d}", .{act.exit}));
+        if (write_out) try writeGolden(io, a, exp_dir, name, "stdout", act.stdout);
+        if (write_err) try writeGolden(io, a, exp_dir, name, "stderr", act.stderr);
+        if (ir_differs) try writeGolden(io, a, exp_dir, name, "ir", act.ir.?);
+        return;
+    }
+
+    const recorded_exit = exp_exit orelse {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: unparseable expected exit '{s}'", .{ name, exit_text.? });
+        return;
+    };
+    const want_exit = expectedExit(no_exec, recorded_exit, exp_err);
+
+    var diag: std.ArrayList(u8) = .empty;
+    if (act.exit != want_exit)
+        try diag.appendSlice(a, try std.fmt.allocPrint(a, "  exit: expected={d} actual={d}\n", .{ want_exit, act.exit }));
+    if (out_differs)
+        try appendDiff(a, &diag, "stdout", exp_out, act.stdout);
+    if (err_differs)
+        try appendDiff(a, &diag, "stderr", exp_err, act.stderr);
+    if (ir_differs)
+        try appendDiff(a, &diag, "IR", exp_ir.?, act.ir.?);
+    out.mismatch = diag.items.len > 0;
+    try diag.appendSlice(a, ir_wrong.items);
+
+    if (diag.items.len > 0)
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}:\n{s}", .{ name, trimNl(diag.items) });
+}
+
+/// Run one corpus item and fill its outcome slot. When `deferred_aot` is
+/// non-null, a host-executing AOT build stores its linked binary and captured
+/// IR there and leaves binary execution and snapshot checking to `execAotPhase`.
 fn runOne(
     results_gpa: std.mem.Allocator,
     io: std.Io,
@@ -853,6 +1194,8 @@ fn runOne(
     mode: Mode,
     item: *const Item,
     out: *Outcome,
+    deferred_aot: ?*AotBuild,
+    batch: *BatchWorker,
 ) !void {
     var work_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer work_state.deinit();
@@ -881,14 +1224,15 @@ fn runOne(
     }
 
     const rel_path = try std.fmt.allocPrint(a, "{s}/{s}.sx", .{ item.rel_prefix, name });
-    const exit_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.exit", .{ exp_dir, name }));
-    if (exit_raw == null and (mode == .verify or !item.named)) {
+    const exp = try readExpectedSnapshots(a, io, exp_dir, name);
+    if (cfg.checksIr() and exp.ir_raw != null) {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: an example with `ir_expect` or `ir_forbid` must not keep an .ir snapshot (delete expected/{s}.ir)", .{ name, name });
+        return;
+    }
+    if (exp.exit_raw == null and (mode == .verify or !item.named)) {
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: {s} has no snapshots — record them with `zig build test -Dupdate-goldens -Dname={s}` or delete it; a module an example imports lives in a subdirectory", .{ name, rel_path, rel_path });
         return;
     }
-    const out_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.stdout", .{ exp_dir, name }));
-    const err_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.stderr", .{ exp_dir, name }));
-    const ir_raw = readOptional(io, a, try std.fmt.allocPrint(a, "{s}/{s}.ir", .{ exp_dir, name }));
 
     // A bundle smoke test (`.app`/codesign) only makes sense on a macOS host —
     // skip it elsewhere (the bundler branches per-OS / codesign is Apple-only).
@@ -915,9 +1259,20 @@ fn runOne(
             return;
         }
     }
+    if (cfg.host_arch) |want_arch| {
+        if (!hostArchMatches(want_arch)) {
+            out.ran = false;
+            out.skip_note = try std.fmt.allocPrint(results_gpa, "skip {s} ({s}-host only)", .{ name, want_arch });
+            return;
+        }
+    }
     const is_aot = cfg.aot;
     if (cfg.self_contained and !is_aot) {
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `self_contained` requires `aot`", .{name});
+        return;
+    }
+    if (cfg.soft_open_file_limit != null and !is_aot) {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `soft_open_file_limit` requires `aot`", .{name});
         return;
     }
 
@@ -949,7 +1304,7 @@ fn runOne(
     // produced APK's zip entries and then returns, never falling through
     // to the stream snapshot comparison below.
     if (cfg.apk) |ac| {
-        const out_path = outputs.apk_out.?;
+        const out_path = try SandboxPath.own(a, "apk_{s}.apk", .{name});
         const out_abs = try out_path.abs(a, repo_root);
         // Android requires the shared-lib basename to start with `lib`.
         const so_path = try SandboxPath.own(a, "libsxapk_{s}.so", .{name});
@@ -999,7 +1354,7 @@ fn runOne(
         var missing: std.ArrayList(u8) = .empty;
         for (ac.expect) |entry| {
             if (std.mem.indexOf(u8, list_res.stdout, entry) == null) {
-                try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: apk missing entry '{s}' in {s}\n", .{ name, entry, ac.out }));
+                try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: apk missing entry '{s}' in {s}\n", .{ name, entry, out_path.rel }));
             }
         }
         if (missing.items.len > 0)
@@ -1020,19 +1375,16 @@ fn runOne(
         // with no IR text pinned (IR snapshots test LLVM's printer, not sx).
         // A non-compile_only example still REQUIRES its .ir snapshot: its
         // absence is a loud failure, never a silent pass.
-        if (ir_raw == null and !cfg.compile_only) {
-            out.failure = try std.fmt.allocPrint(results_gpa, "{s}: cross-target example (target={s}) needs an .ir snapshot for ir-only mode (or `compile_only`)", .{ name, cfg.target.? });
+        if (exp.ir_raw == null and !cfg.compile_only and !cfg.checksIr()) {
+            out.failure = try std.fmt.allocPrint(results_gpa, "{s}: cross-target example (target={s}) needs an .ir snapshot, `ir_expect` or `ir_forbid` for ir-only mode (or `compile_only`)", .{ name, cfg.target.? });
             return;
         }
-        if (ir_raw != null and cfg.compile_only) {
+        if (exp.ir_raw != null and cfg.compile_only) {
             out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `compile_only` example must not keep an .ir snapshot (delete expected/{s}.ir)", .{ name, name });
             return;
         }
-        const ir_res = std.process.run(a, io, .{
-            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg),
-            .cwd = .{ .path = repo_root },
-            .timeout = deadline(io),
-        }) catch |err| {
+        const ir_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg);
+        const ir_res = batch.run(a, io, repo_root, ir_argv[1..]) catch |err| {
             out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx ir` {s}{s}", .{ name, @errorName(err), timeoutNote(err) });
             return;
         };
@@ -1048,6 +1400,10 @@ fn runOne(
         // linker error on stderr.
         const bin_path = try (try SandboxPath.own(a, "aot_{s}", .{name})).abs(a, repo_root);
         var build_argv: std.ArrayList([]const u8) = .empty;
+        if (cfg.soft_open_file_limit) |limit| {
+            const script = try std.fmt.allocPrint(a, "ulimit -S -n {d} && exec \"$@\"", .{limit});
+            try build_argv.appendSlice(a, &.{ "/bin/sh", "-c", script, "sh" });
+        }
         try build_argv.appendSlice(a, try withTargetFlags(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path }, cfg));
         if (cfg.self_contained) try build_argv.append(a, "--self-contained");
         const build_res = std.process.run(a, io, .{
@@ -1085,6 +1441,28 @@ fn runOne(
                 return;
             }
         } else {
+            if (cfg.bundle) |bc| {
+                const exe_rel = try std.fs.path.join(a, &.{ "Contents/MacOS", std.fs.path.basename(bin_path) });
+                if (try bundleFailure(a, io, repo_root, name, bc, outputs.bundle_app.?, exe_rel)) |lacks| {
+                    out.failure = try results_gpa.dupe(u8, lacks);
+                    return;
+                }
+            }
+            if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
+                out.failure = try results_gpa.dupe(u8, wrong);
+                return;
+            }
+            if (deferred_aot) |slot| {
+                const act_ir_copy: ?[]const u8 = if (exp.ir_raw != null or cfg.checksIr()) blk: {
+                    const ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out, batch) orelse return;
+                    break :blk try results_gpa.dupe(u8, ir);
+                } else null;
+                errdefer if (act_ir_copy) |ir| results_gpa.free(ir);
+                const bin_copy = try results_gpa.dupe(u8, bin_path);
+                slot.* = .{ .ready = .{ .bin_path = bin_copy, .act_ir = act_ir_copy } };
+                return;
+            }
+
             const exec_started = nowNs(io);
             const exec_res = std.process.run(a, io, .{
                 .argv = &.{bin_path},
@@ -1100,22 +1478,6 @@ fn runOne(
             act_exit = termCode(exec_res.term);
             act_out = trimNl(try normalizeStd(a, exec_res.stdout));
             act_err = trimNl(try normalizeStd(a, exec_res.stderr));
-
-            if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
-                out.failure = try results_gpa.dupe(u8, wrong);
-                return;
-            }
-
-            // Bundle smoke test: the `sx build` above ran the sx bundler
-            // (defaultPipeline → bundleMain) and produced an `.app`. Assert
-            // its structure, then `rm -rf` it so it doesn't linger.
-            if (cfg.bundle) |bc| {
-                const exe_rel = try std.fs.path.join(a, &.{ "Contents/MacOS", std.fs.path.basename(bin_path) });
-                if (try bundleFailure(a, io, repo_root, name, bc, outputs.bundle_app.?, exe_rel)) |lacks| {
-                    out.failure = try results_gpa.dupe(u8, lacks);
-                    return;
-                }
-            }
         }
     } else {
         // --- sx run --- (`--time` is stripped back out of stderr before the
@@ -1126,10 +1488,15 @@ fn runOne(
         // The key hashes the compiler binary itself, so a rebuilt compiler
         // always recompiles; examples whose compilation reaches the host
         // self-exempt.)
-        const slots = categoryRunSlots(item.rel_prefix);
-        if (slots) |s| s.waitUncancelable(io);
-        defer if (slots) |s| s.post(io);
-        const run_res = std.process.run(a, io, .{
+        const compiled: ?std.process.RunResult = if (compilesInBatch(item.rel_prefix)) compile: {
+            const compile_argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache", "--compile-only" }, cfg);
+            const res = batch.run(a, io, repo_root, compile_argv[1..]) catch |err| {
+                out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx run --compile-only` {s}{s}", .{ name, @errorName(err), timeoutNote(err) });
+                return;
+            };
+            break :compile if (termCode(res.term) != 0) res else null;
+        } else null;
+        const run_res = if (compiled) |res| res else std.process.run(a, io, .{
             .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache" }, cfg),
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
@@ -1143,76 +1510,64 @@ fn runOne(
         };
 
         const timed = splitTimedStderr(run_res.stderr);
+        if (timed.jit_failed) {
+            out.failure = try std.fmt.allocPrint(results_gpa, "{s}: the JIT failed and `sx run` fell back to an AOT build\n{s}", .{ name, trimNl(timed.body) });
+            return;
+        }
         out.run_ns = timed.jit_ns;
         act_exit = termCode(run_res.term);
         act_out = trimNl(try normalizeStd(a, run_res.stdout));
         act_err = trimNl(try normalizeStd(a, timed.body));
     }
 
-    // --- sx ir (execute-mode only; ir-only produced act_ir above). Runs
-    // when a snapshot already exists; mirrors the shell's `$has_ir` gate —
-    // update mode never CREATES new .ir files. ---
-    if (!ir_only and ir_raw != null) {
-        const ir_res = std.process.run(a, io, .{
-            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg),
-            .cwd = .{ .path = repo_root },
-            .timeout = deadline(io),
-        }) catch |err| {
-            out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `sx ir` {s}", .{ name, @errorName(err) });
-            return;
-        };
-        // `sx ir` writes IR to stdout; mirror the shell's `2>&1` by appending
-        // stderr (empty for a clean dump).
-        const merged = try std.fmt.allocPrint(a, "{s}{s}", .{ ir_res.stdout, ir_res.stderr });
-        act_ir = trimNl(try normalizeIr(a, merged));
+    if (!ir_only and (exp.ir_raw != null or cfg.checksIr())) {
+        act_ir = try captureIr(results_gpa, a, io, repo_root, rel_path, item, out, batch) orelse return;
     }
 
-    const exit_text: ?[]const u8 = if (exit_raw) |raw| std.mem.trim(u8, raw, " \t\r\n") else null;
-    const exp_exit: ?u32 = if (exit_text) |t| std.fmt.parseInt(u32, t, 10) catch null else null;
-    const exp_out = trimNl(try normalizeStd(a, out_raw orelse ""));
-    const exp_err = trimNl(try normalizeStd(a, err_raw orelse ""));
-    const exp_ir: ?[]const u8 = if (ir_raw) |raw| trimNl(try normalizeIr(a, raw)) else null;
-    const no_exec = ir_only or cross_self_contained;
-    const out_differs = !no_exec and !std.mem.eql(u8, act_out, exp_out);
-    const err_differs = !std.mem.eql(u8, act_err, exp_err);
-    const ir_differs = if (exp_ir) |e| !std.mem.eql(u8, act_ir.?, e) else false;
+    try checkSnapshots(results_gpa, a, io, mode, item, ir_only or cross_self_contained, exp, .{
+        .exit = act_exit,
+        .stdout = act_out,
+        .stderr = act_err,
+        .ir = act_ir,
+    }, out);
+}
 
-    // --- update mode: rewrite only the snapshots that are missing or differ,
-    // so a matching one keeps its bytes ---
-    if (mode == .update) {
-        const preserve_runtime_exit = no_exec and exp_err.len == 0 and act_err.len == 0 and act_exit == 0 and exp_exit != null;
-        const write_exit = !preserve_runtime_exit and exp_exit != act_exit;
-        const write_out = out_differs or (!no_exec and out_raw == null);
-        const write_err = err_differs or err_raw == null;
-        out.updated = write_exit or write_out or write_err or ir_differs;
-        if (!out.updated) return;
-        try std.Io.Dir.createDirPath(.cwd(), io, exp_dir);
-        if (write_exit) try writeGolden(io, a, exp_dir, name, "exit", try std.fmt.allocPrint(a, "{d}", .{act_exit}));
-        if (write_out) try writeGolden(io, a, exp_dir, name, "stdout", act_out);
-        if (write_err) try writeGolden(io, a, exp_dir, name, "stderr", act_err);
-        if (ir_differs) try writeGolden(io, a, exp_dir, name, "ir", act_ir.?);
-        return;
-    }
+fn execAotPhase(
+    results_gpa: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    mode: Mode,
+    item: *const Item,
+    built: BuiltAot,
+    out: *Outcome,
+) !void {
+    var work_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work_state.deinit();
+    const a = work_state.allocator();
 
-    // --- verify against stored snapshot ---
-    const recorded_exit = exp_exit orelse {
-        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: unparseable expected exit '{s}'", .{ name, exit_text.? });
+    const started = nowNs(io);
+    defer out.total_ns += elapsedNs(started, nowNs(io));
+
+    const exec_started = nowNs(io);
+    const exec_res = std.process.run(a, io, .{
+        .argv = &.{built.bin_path},
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    }) catch |err| {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: exec AOT binary {s}{s}", .{
+            item.name, @errorName(err), timeoutNote(err),
+        });
         return;
     };
-    const want_exit = expectedExit(no_exec, recorded_exit, exp_err);
+    out.run_ns = elapsedNs(exec_started, nowNs(io));
 
-    var diag: std.ArrayList(u8) = .empty;
-    if (act_exit != want_exit)
-        try diag.appendSlice(a, try std.fmt.allocPrint(a, "  exit: expected={d} actual={d}\n", .{ want_exit, act_exit }));
-    if (out_differs)
-        try appendDiff(a, &diag, "stdout", exp_out, act_out);
-    if (err_differs)
-        try appendDiff(a, &diag, "stderr", exp_err, act_err);
-    if (ir_differs)
-        try appendDiff(a, &diag, "IR", exp_ir.?, act_ir.?);
-
-    if (diag.items.len > 0)
-        out.failure = try std.fmt.allocPrint(results_gpa, "{s}:\n{s}", .{ name, diag.items });
+    const exp = try readExpectedSnapshots(a, io, item.exp_dir, item.name);
+    try checkSnapshots(results_gpa, a, io, mode, item, false, exp, .{
+        .exit = termCode(exec_res.term),
+        .stdout = trimNl(try normalizeStd(a, exec_res.stdout)),
+        .stderr = trimNl(try normalizeStd(a, exec_res.stderr)),
+        .ir = built.act_ir,
+    }, out);
 }
 
 /// `sx ir` compiles without running `main`, so in `ir_only` mode a valid
@@ -1232,24 +1587,129 @@ fn runOneCaught(
     mode: Mode,
     item: *const Item,
     out: *Outcome,
+    deferred_aot: ?*AotBuild,
+    batch: *BatchWorker,
 ) void {
-    runOne(results_gpa, io, repo_root, mode, item, out) catch |err| {
+    runOne(results_gpa, io, repo_root, mode, item, out, deferred_aot, batch) catch |err| {
         out.ran = true;
         out.failure = std.fmt.allocPrint(results_gpa, "{s}: internal runner error ({s})", .{ item.name, @errorName(err) }) catch
             "internal runner error (allocation failed formatting it)";
     };
 }
 
-/// Bounded pool size: `SX_CORPUS_JOBS=<n>` wins; else `min(8, cores - 2)`,
-/// never below 1. The subtraction leaves room for the build runner and the
-/// spawned `sx` processes' own threads.
-fn workerCount() usize {
+fn execAotPhaseCaught(
+    results_gpa: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    mode: Mode,
+    item: *const Item,
+    built: BuiltAot,
+    out: *Outcome,
+) void {
+    execAotPhase(results_gpa, io, repo_root, mode, item, built, out) catch |err| {
+        out.ran = true;
+        out.failure = std.fmt.allocPrint(results_gpa, "{s}: internal runner error ({s})", .{ item.name, @errorName(err) }) catch
+            "internal runner error (allocation failed formatting it)";
+    };
+}
+
+/// Pool size: `SX_CORPUS_JOBS=<n>` wins; else `cores - 2`, never below 1.
+/// The subtraction leaves room for the build runner and the spawned `sx`
+/// processes' own threads. `-Djobs` overrides it for a sweep.
+pub fn workerCount() usize {
     if (std.c.getenv("SX_CORPUS_JOBS")) |raw| {
         const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
         if (n > 0) return n;
     }
     const cores = std.Thread.getCpuCount() catch 4;
-    return @max(1, @min(@as(usize, 8), cores -| 2));
+    return @max(1, cores -| 2);
+}
+
+fn isHeavyCategory(rel_prefix: []const u8) bool {
+    const base = std.fs.path.basename(rel_prefix);
+    return std.mem.eql(u8, base, "http") or
+        std.mem.eql(u8, base, "vendor") or
+        std.mem.eql(u8, base, "ui") or
+        std.mem.eql(u8, base, "platform");
+}
+
+const ScheduleTier = enum(u8) {
+    heavy_aot,
+    aot,
+    heavy,
+    normal,
+};
+
+fn scheduleTier(item: *const Item) ScheduleTier {
+    const heavy = isHeavyCategory(item.rel_prefix);
+    if (item.cfg.aot or item.cfg.apk != null) return if (heavy) .heavy_aot else .aot;
+    return if (heavy) .heavy else .normal;
+}
+
+const Queues = struct {
+    parallel: []usize,
+    capped: []usize,
+    serial: []usize,
+};
+
+/// True when a serial example runs under `sx run --cache` on this host, so
+/// that the pool can compile it into the object cache before the tail runs it.
+fn prewarmsCache(item: *const Item) bool {
+    const cfg = item.cfg;
+    if (!cfg.serial or cfg.aot or item.cfg_error != null) return false;
+    if (cfg.target != null or cfg.compile_only or cfg.apk != null or cfg.bundle != null) return false;
+    if (cfg.host_arch) |want_arch| if (!hostArchMatches(want_arch)) return false;
+    if (cfg.host_os orelse categoryHostOs(item.rel_prefix)) |want_os| return hostOsMatches(want_os);
+    return true;
+}
+
+/// Compile a serial JIT example into the object cache. The tail's run of it
+/// reports its outcome, a failure to compile included.
+fn prewarm(io: std.Io, repo_root: []const u8, item: *const Item) void {
+    var work_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work_state.deinit();
+    const a = work_state.allocator();
+    const rel_path = std.fmt.allocPrint(a, "{s}/{s}.sx", .{ item.rel_prefix, item.name }) catch return;
+    const argv = withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--cache", "--compile-only" }, item.cfg) catch return;
+    _ = std.process.run(a, io, .{
+        .argv = argv,
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    }) catch {};
+}
+
+/// Partition items into parallel, slot-capped, and serial queues. Serial AOT
+/// items enter both `parallel` and `serial` so compilation, linking, and static
+/// checks run in the pool while binary execution waits for the serial tail. A
+/// serial JIT item that `prewarmsCache` enters both too: the pool compiles it.
+/// Non-serial `http` items enter `capped` so at most `httpRunSlots()` run at
+/// once while other workers keep draining `parallel`.
+fn partitionQueues(a: std.mem.Allocator, items: []const Item) !Queues {
+    var parallel: std.ArrayList(usize) = .empty;
+    var capped: std.ArrayList(usize) = .empty;
+    var serial: std.ArrayList(usize) = .empty;
+    for (items, 0..) |*item, i| {
+        if (item.cfg.serial) {
+            try serial.append(a, i);
+            if (item.cfg.aot or prewarmsCache(item)) try parallel.append(a, i);
+        } else if (isCappedCategory(item.rel_prefix)) {
+            try capped.append(a, i);
+        } else {
+            try parallel.append(a, i);
+        }
+    }
+    const Sorter = struct {
+        items: []const Item,
+        fn lt(self: @This(), x: usize, y: usize) bool {
+            const tx = @intFromEnum(scheduleTier(&self.items[x]));
+            const ty = @intFromEnum(scheduleTier(&self.items[y]));
+            if (tx != ty) return tx < ty;
+            return x < y;
+        }
+    };
+    std.mem.sort(usize, parallel.items, Sorter{ .items = items }, Sorter.lt);
+    std.mem.sort(usize, capped.items, Sorter{ .items = items }, Sorter.lt);
+    return .{ .parallel = parallel.items, .capped = capped.items, .serial = serial.items };
 }
 
 /// Whether a sweep prints progress lines while it runs. Only `main`, whose
@@ -1295,9 +1755,30 @@ const WorkerCtx = struct {
     mode: Mode,
     items: []const Item,
     outcomes: []Outcome,
-    queue: []const usize, // indices into items/outcomes
+    aot_builds: []AotBuild,
+    queue: []const usize, // indices into items/outcomes/aot_builds
     next: *std.atomic.Value(usize),
+    capped: []const usize,
+    capped_next: *std.atomic.Value(usize),
+    capped_slots: *RunSlots,
     progress: ?*Progress,
+    fail_fast: bool,
+    /// Set at the first failure of a `fail_fast` sweep: no worker claims
+    /// another item.
+    stop: *std.atomic.Value(bool),
+
+    fn stopped(ctx: *const WorkerCtx) bool {
+        return ctx.fail_fast and ctx.stop.load(.monotonic);
+    }
+
+    fn noteFailure(ctx: *const WorkerCtx, i: usize) void {
+        if (ctx.outcomes[i].failure != null) ctx.stop.store(true, .monotonic);
+    }
+
+    fn finished(ctx: *const WorkerCtx, i: usize) void {
+        ctx.noteFailure(i);
+        if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
+    }
 };
 
 /// Pool worker: claim queue slots until drained. Each worker owns a private
@@ -1306,12 +1787,51 @@ fn workerMain(ctx: *const WorkerCtx) void {
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = currentEnviron() });
     defer threaded.deinit();
     const io = threaded.io();
+    var batch: BatchWorker = .{};
+    defer batch.stop(io);
     while (true) {
+        if (ctx.stopped()) return;
+        if (ctx.capped_next.load(.monotonic) < ctx.capped.len and ctx.capped_slots.tryAcquire(io)) {
+            const ci = ctx.capped_next.fetchAdd(1, .monotonic);
+            if (ci < ctx.capped.len) {
+                defer ctx.capped_slots.release(io);
+                const i = ctx.capped[ci];
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null, &batch);
+                ctx.finished(i);
+                continue;
+            }
+            ctx.capped_slots.release(io);
+        }
+
         const qi = ctx.next.fetchAdd(1, .monotonic);
-        if (qi >= ctx.queue.len) return;
-        const i = ctx.queue[qi];
-        runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i]);
-        if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
+        if (qi < ctx.queue.len) {
+            const i = ctx.queue[qi];
+            const item = &ctx.items[i];
+            if (item.cfg.serial and item.cfg.aot) {
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], &ctx.aot_builds[i], &batch);
+                ctx.noteFailure(i);
+            } else if (item.cfg.serial) {
+                prewarm(io, ctx.repo_root, item);
+            } else {
+                runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, item, &ctx.outcomes[i], null, &batch);
+                ctx.finished(i);
+            }
+            continue;
+        }
+
+        if (ctx.stopped() or ctx.capped_next.load(.monotonic) >= ctx.capped.len) return;
+        ctx.capped_slots.acquire(io);
+        const ci = ctx.capped_next.fetchAdd(1, .monotonic);
+        if (ci >= ctx.capped.len) {
+            ctx.capped_slots.release(io);
+            return;
+        }
+        {
+            defer ctx.capped_slots.release(io);
+            const i = ctx.capped[ci];
+            runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i], null, &batch);
+            ctx.finished(i);
+        }
     }
 }
 
@@ -1379,8 +1899,15 @@ fn writeTimingReport(
     }
     const dir_path = try std.fmt.allocPrint(a, "{s}/.sx-tmp", .{repo_root});
     std.Io.Dir.createDirPath(.cwd(), io, dir_path) catch {};
+    // A concurrent sweep writes the same report: each writes its own file and
+    // renames it over the report, so a reader never sees two mixed.
     const path = try std.fmt.allocPrint(a, "{s}/corpus-timing-{s}.txt", .{ dir_path, label });
-    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = buf.items }) catch |err| {
+    const staged = try std.fmt.allocPrint(a, "{s}.{d}", .{ path, std.c.getpid() });
+    std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = staged, .data = buf.items }) catch |err| {
+        std.debug.print("[corpus-run] timing report write failed: {s} ({s})\n", .{ staged, @errorName(err) });
+        return;
+    };
+    std.Io.Dir.rename(.cwd(), staged, .cwd(), path, io) catch |err| {
         std.debug.print("[corpus-run] timing report write failed: {s} ({s})\n", .{ path, @errorName(err) });
         return;
     };
@@ -1389,13 +1916,47 @@ fn writeTimingReport(
 }
 
 /// One sweep's tally: `selected` examples were collected, and `ran` of those
-/// executed — a host gate skips a selected one.
-const Sweep = struct { selected: usize, ran: usize };
+/// executed — a host gate skips a selected one, and a stopped `fail_fast`
+/// sweep leaves `not_run` of them.
+const Sweep = struct { selected: usize, ran: usize, not_run: usize = 0 };
+
+/// Part `index` (from 1) of `count` parts of the sweep: the examples whose
+/// position in the sorted selection is `index - 1` modulo `count`.
+const Shard = struct {
+    index: usize,
+    count: usize,
+
+    fn parse(text: []const u8) !Shard {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidShard;
+        const index = std.fmt.parseInt(usize, text[0..slash], 10) catch return error.InvalidShard;
+        const count = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return error.InvalidShard;
+        if (index == 0 or index > count) return error.InvalidShard;
+        return .{ .index = index, .count = count };
+    }
+
+    fn holds(shard: Shard, position: usize) bool {
+        return position % shard.count == shard.index - 1;
+    }
+};
+
+const SweepOpts = struct {
+    jobs: ?usize = null,
+    shard: ?Shard = null,
+    fail_fast: bool = false,
+    /// Print the slowest examples to stdout after the sweep.
+    timings: bool = false,
+    /// Receives the repo-relative path of each example whose snapshot
+    /// differs, owned by the sweep's `fail_gpa`.
+    mismatched: ?*std.ArrayList([]const u8) = null,
+};
+
+const TIMINGS_SHOWN = 10;
 
 /// Run every example `filter` selects under `root_dir`: collect, run on the
 /// pool (serial items afterwards), then report in collection order. Appends a
 /// formatted diagnostic to `failures` (owned by `fail_gpa`) for each failing
-/// example.
+/// example: its repo-relative path, what failed, and the command that runs it
+/// again.
 fn sweepRoot(
     fail_gpa: std.mem.Allocator,
     io: std.Io,
@@ -1404,6 +1965,7 @@ fn sweepRoot(
     mode: Mode,
     report: Report,
     failures: *std.ArrayList([]const u8),
+    sweep_opts: SweepOpts,
 ) !Sweep {
     // Repo root (parent of examples/) is the child's cwd: relative source
     // paths land in diagnostics already-normalized, and tests/fixtures/
@@ -1419,6 +1981,9 @@ fn sweepRoot(
     try collectRoot(a, io, root_dir, filter, &items);
     if (items.items.len == 0) return .{ .selected = 0, .ran = 0 };
 
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.path.remove(a, io, repo_root);
+
     // Directory iteration order is filesystem-dependent; sort so slot order —
     // and with it failure reporting, skip notes, and the timing report — is
     // identical on every machine.
@@ -1429,58 +1994,83 @@ fn sweepRoot(
             return std.mem.order(u8, x.name, y.name) == .lt;
         }
     }.lt);
+    if (sweep_opts.shard) |shard| {
+        var kept: usize = 0;
+        for (items.items, 0..) |item, position| {
+            if (!shard.holds(position)) continue;
+            items.items[kept] = item;
+            kept += 1;
+        }
+        items.shrinkRetainingCapacity(kept);
+        if (kept == 0) return .{ .selected = 0, .ran = 0 };
+    }
 
     const outcomes = try a.alloc(Outcome, items.items.len);
     for (outcomes) |*o| o.* = .{};
 
-    // Slot-capped categories (http) go to the END of the parallel queue:
-    // sorted collection clusters a category's items, and a worker blocked on
-    // a run slot does no other work — draining the unbounded categories
-    // first keeps the pool saturated until only the capped tail remains.
-    var parallel_q: std.ArrayList(usize) = .empty;
-    var capped_q: std.ArrayList(usize) = .empty;
-    var serial_q: std.ArrayList(usize) = .empty;
-    for (items.items, 0..) |*item, i| {
-        if (item.cfg.serial)
-            try serial_q.append(a, i)
-        else if (categoryRunSlots(item.rel_prefix) != null)
-            try capped_q.append(a, i)
-        else
-            try parallel_q.append(a, i);
-    }
-    try parallel_q.appendSlice(a, capped_q.items);
+    const queues = try partitionQueues(a, items.items);
+
+    const aot_builds = try a.alloc(AotBuild, items.items.len);
+    for (aot_builds) |*b| b.* = .done;
+    defer for (aot_builds) |*b| switch (b.*) {
+        .done => {},
+        .ready => |built| built.deinit(fail_gpa),
+    };
 
     var progress: Progress = .{ .label = root_base, .total = items.items.len };
     var next = std.atomic.Value(usize).init(0);
+    var capped_next = std.atomic.Value(usize).init(0);
+    var capped_slots: RunSlots = .{ .permits = httpRunSlots() };
+    var stop = std.atomic.Value(bool).init(false);
     var ctx = WorkerCtx{
         .results_gpa = fail_gpa,
         .repo_root = repo_root,
         .mode = mode,
         .items = items.items,
         .outcomes = outcomes,
-        .queue = parallel_q.items,
+        .aot_builds = aot_builds,
+        .queue = queues.parallel,
         .next = &next,
+        .capped = queues.capped,
+        .capped_next = &capped_next,
+        .capped_slots = &capped_slots,
         .progress = switch (report) {
             .quiet => null,
             .progress => &progress,
         },
+        .fail_fast = sweep_opts.fail_fast,
+        .stop = &stop,
     };
-    const jobs = @min(workerCount(), @max(parallel_q.items.len, 1));
-    var threads: std.ArrayList(std.Thread) = .empty;
-    for (0..jobs) |_| {
-        const t = std.Thread.spawn(.{}, workerMain, .{&ctx}) catch break;
-        try threads.append(a, t);
+    const pool_items = queues.parallel.len + queues.capped.len;
+    if (pool_items > 0) {
+        const jobs = @min(sweep_opts.jobs orelse workerCount(), pool_items);
+        var threads: std.ArrayList(std.Thread) = .empty;
+        for (0..jobs) |_| {
+            const t = std.Thread.spawn(.{}, workerMain, .{&ctx}) catch break;
+            try threads.append(a, t);
+        }
+        if (threads.items.len == 0) {
+            // Could not spawn any worker — degrade to inline execution.
+            workerMain(&ctx);
+        }
+        for (threads.items) |t| t.join();
     }
-    if (threads.items.len == 0) {
-        // Could not spawn any worker — degrade to inline execution.
-        workerMain(&ctx);
-    }
-    for (threads.items) |t| t.join();
 
-    // Wall-clock-sensitive examples run alone on the quiesced machine.
-    for (serial_q.items) |i| {
-        runOneCaught(fail_gpa, io, repo_root, mode, &items.items[i], &outcomes[i]);
-        if (ctx.progress) |p| p.finished(&outcomes[i]);
+    // Wall-clock-sensitive examples and serial AOT executions run alone on the
+    // quiesced machine.
+    var tail_batch: BatchWorker = .{};
+    defer tail_batch.stop(io);
+    for (queues.serial) |i| {
+        if (ctx.stopped()) break;
+        if (items.items[i].cfg.aot) {
+            switch (aot_builds[i]) {
+                .done => {},
+                .ready => |built| execAotPhaseCaught(fail_gpa, io, repo_root, mode, &items.items[i], built, &outcomes[i]),
+            }
+        } else {
+            runOneCaught(fail_gpa, io, repo_root, mode, &items.items[i], &outcomes[i], null, &tail_batch);
+        }
+        ctx.finished(i);
     }
 
     // Report strictly in collection order — deterministic regardless of the
@@ -1488,8 +2078,9 @@ fn sweepRoot(
     var ran: usize = 0;
     var skipped: usize = 0;
     var updated: usize = 0;
+    var not_run: usize = 0;
     var notes: std.ArrayList([]const u8) = .empty;
-    for (outcomes) |*o| {
+    for (outcomes, items.items) |*o, *item| {
         if (o.ran) ran += 1;
         if (o.updated) updated += 1;
         if (o.skip_note) |note| {
@@ -1497,14 +2088,20 @@ fn sweepRoot(
             try notes.append(a, try a.dupe(u8, note));
             fail_gpa.free(note);
             o.skip_note = null;
-        }
+        } else if (!o.ran) not_run += 1;
         if (o.failure) |f| {
-            try failures.append(fail_gpa, f);
+            defer fail_gpa.free(f);
             o.failure = null;
+            const rel_path = try std.fmt.allocPrint(a, "{s}/{s}.sx", .{ item.rel_prefix, item.name });
+            try failures.append(fail_gpa, try std.fmt.allocPrint(fail_gpa, "{s}\n{s}\n  run it again: zig build test-corpus -Dname={s}", .{ rel_path, f, rel_path }));
+            if (o.mismatch) if (sweep_opts.mismatched) |list| try list.append(fail_gpa, try fail_gpa.dupe(u8, rel_path));
         }
     }
     if (skipped > 0)
         try notes.append(a, try std.fmt.allocPrint(a, "{s}: {d} example(s) skipped", .{ root_base, skipped }));
+    if (not_run > 0 and (report == .progress or corpusVerbose()))
+        std.debug.print("[corpus-run] {s}: {d} example(s) not run: -Dfail-fast stopped the sweep at its first failure\n", .{ root_base, not_run });
+    if (sweep_opts.timings) try printSlowest(a, items.items, outcomes);
     if (mode == .update)
         try notes.append(a, try std.fmt.allocPrint(a, "{s}: {d} snapshot(s) regenerated", .{ root_base, updated }));
     if (corpusVerbose()) for (notes.items) |n| std.debug.print("[corpus-run] {s}\n", .{n});
@@ -1512,7 +2109,30 @@ fn sweepRoot(
     writeTimingReport(a, io, repo_root, root_base, notes.items, items.items, outcomes) catch |err| {
         std.debug.print("[corpus-run] timing report failed ({s})\n", .{@errorName(err)});
     };
-    return .{ .selected = items.items.len, .ran = ran };
+    return .{ .selected = items.items.len, .ran = ran, .not_run = not_run };
+}
+
+/// Print the `TIMINGS_SHOWN` examples of the longest wall clock to stdout.
+fn printSlowest(a: std.mem.Allocator, items: []const Item, outcomes: []const Outcome) !void {
+    var order: std.ArrayList(usize) = .empty;
+    for (outcomes, 0..) |o, i| if (o.ran) try order.append(a, i);
+    std.mem.sort(usize, order.items, outcomes, struct {
+        fn lt(os: []const Outcome, x: usize, y: usize) bool {
+            return os[x].total_ns > os[y].total_ns;
+        }
+    }.lt);
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(a, "[corpus-run] the {d} slowest examples (wall clock, run phase):\n", .{@min(TIMINGS_SHOWN, order.items.len)});
+    for (order.items[0..@min(TIMINGS_SHOWN, order.items.len)]) |i| {
+        const total_ms = @as(f64, @floatFromInt(outcomes[i].total_ns)) / 1_000_000.0;
+        try buf.print(a, "{d:>10.1} ms", .{total_ms});
+        if (outcomes[i].run_ns) |r|
+            try buf.print(a, "{d:>10.1} ms", .{@as(f64, @floatFromInt(r)) / 1_000_000.0})
+        else
+            try buf.appendSlice(a, "         -   ");
+        try buf.print(a, "  {s}/{s}.sx\n", .{ items[i].rel_prefix, items[i].name });
+    }
+    _ = std.c.write(1, buf.items.ptr, buf.items.len);
 }
 
 /// Overwrite `<exp_dir>/<name>.<ext>` with `content` + a trailing newline —
@@ -1531,16 +2151,131 @@ fn writeGolden(
     try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = data });
 }
 
-const DIFF_CAP = 2000;
+/// Lines of context around each change of a unified diff.
+const DIFF_CONTEXT = 3;
+/// A diff stops after this many lines and says how many it leaves out.
+const DIFF_MAX_LINES = 400;
+/// The largest table the line matcher fills. A larger differing middle shows
+/// as all its expected lines removed and all its actual lines added.
+const DIFF_MAX_CELLS = 4_000_000;
 
-fn appendDiff(a: std.mem.Allocator, diag: *std.ArrayList(u8), label: []const u8, expected: []const u8, actual: []const u8) !void {
-    try diag.appendSlice(a, try std.fmt.allocPrint(a, "  --- {s}: expected ---\n{s}\n  --- {s}: actual ---\n{s}\n", .{
-        label, cap(expected), label, cap(actual),
-    }));
+const DiffOp = enum { keep, del, add };
+const DiffLine = struct { op: DiffOp, text: []const u8 };
+
+/// The edit script from `expected` to `actual`, line by line, of the longest
+/// common subsequence.
+fn diffLines(a: std.mem.Allocator, expected: []const []const u8, actual: []const []const u8) ![]DiffLine {
+    var head: usize = 0;
+    while (head < expected.len and head < actual.len and std.mem.eql(u8, expected[head], actual[head])) head += 1;
+    var tail: usize = 0;
+    while (tail < expected.len - head and tail < actual.len - head and
+        std.mem.eql(u8, expected[expected.len - 1 - tail], actual[actual.len - 1 - tail])) tail += 1;
+    const e = expected[head .. expected.len - tail];
+    const m = actual[head .. actual.len - tail];
+
+    var ops: std.ArrayList(DiffLine) = .empty;
+    for (expected[0..head]) |l| try ops.append(a, .{ .op = .keep, .text = l });
+    if (e.len * m.len <= DIFF_MAX_CELLS) {
+        const w = m.len + 1;
+        const table = try a.alloc(u32, (e.len + 1) * w);
+        defer a.free(table);
+        @memset(table, 0);
+        var i = e.len;
+        while (i > 0) {
+            i -= 1;
+            var j = m.len;
+            while (j > 0) {
+                j -= 1;
+                table[i * w + j] = if (std.mem.eql(u8, e[i], m[j]))
+                    table[(i + 1) * w + j + 1] + 1
+                else
+                    @max(table[(i + 1) * w + j], table[i * w + j + 1]);
+            }
+        }
+        var x: usize = 0;
+        var y: usize = 0;
+        while (x < e.len or y < m.len) {
+            if (x < e.len and y < m.len and std.mem.eql(u8, e[x], m[y])) {
+                try ops.append(a, .{ .op = .keep, .text = e[x] });
+                x += 1;
+                y += 1;
+            } else if (y == m.len or (x < e.len and table[(x + 1) * w + y] >= table[x * w + y + 1])) {
+                try ops.append(a, .{ .op = .del, .text = e[x] });
+                x += 1;
+            } else {
+                try ops.append(a, .{ .op = .add, .text = m[y] });
+                y += 1;
+            }
+        }
+    } else {
+        for (e) |l| try ops.append(a, .{ .op = .del, .text = l });
+        for (m) |l| try ops.append(a, .{ .op = .add, .text = l });
+    }
+    for (expected[expected.len - tail ..]) |l| try ops.append(a, .{ .op = .keep, .text = l });
+    return ops.items;
 }
 
-fn cap(s: []const u8) []const u8 {
-    return if (s.len > DIFF_CAP) s[0..DIFF_CAP] else s;
+fn splitLines(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    if (text.len == 0) return lines.items;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| try lines.append(a, l);
+    return lines.items;
+}
+
+/// A unified line diff of `expected` (`-`) against `actual` (`+`), in hunks
+/// with `DIFF_CONTEXT` lines of context.
+fn appendDiff(a: std.mem.Allocator, diag: *std.ArrayList(u8), label: []const u8, expected: []const u8, actual: []const u8) !void {
+    const ops = try diffLines(a, try splitLines(a, expected), try splitLines(a, actual));
+    const old_at = try a.alloc(usize, ops.len + 1);
+    const new_at = try a.alloc(usize, ops.len + 1);
+    old_at[0] = 1;
+    new_at[0] = 1;
+    for (ops, 0..) |op, k| {
+        old_at[k + 1] = old_at[k] + @intFromBool(op.op != .add);
+        new_at[k + 1] = new_at[k] + @intFromBool(op.op != .del);
+    }
+    try diag.print(a, "  --- {s} (expected snapshot)\n  +++ {s} (actual output)\n", .{ label, label });
+    var shown: usize = 0;
+    var k: usize = 0;
+    while (k < ops.len) {
+        while (k < ops.len and ops[k].op == .keep) k += 1;
+        if (k == ops.len) break;
+        const start = k -| DIFF_CONTEXT;
+        var end = k;
+        var j = k;
+        while (j < ops.len) {
+            if (ops[j].op != .keep) {
+                j += 1;
+                end = j;
+                continue;
+            }
+            var run = j;
+            while (run < ops.len and ops[run].op == .keep) run += 1;
+            if (run == ops.len or run - j > 2 * DIFF_CONTEXT) break;
+            j = run;
+        }
+        const stop = @min(ops.len, end + DIFF_CONTEXT);
+        try diag.print(a, "  @@ -{d},{d} +{d},{d} @@\n", .{
+            old_at[start], old_at[stop] - old_at[start], new_at[start], new_at[stop] - new_at[start],
+        });
+        for (ops[start..stop], start..) |op, at| {
+            if (shown == DIFF_MAX_LINES) {
+                var left: usize = 0;
+                for (ops[at..]) |rest| left += @intFromBool(rest.op != .keep);
+                try diag.print(a, "  … the diff stops at {d} lines: {d} more changed lines are not shown\n", .{ DIFF_MAX_LINES, left });
+                return;
+            }
+            const mark: u8 = switch (op.op) {
+                .keep => ' ',
+                .del => '-',
+                .add => '+',
+            };
+            try diag.print(a, "  {c}{s}\n", .{ mark, op.text });
+            shown += 1;
+        }
+        k = stop;
+    }
 }
 
 /// Anything a PASSING test writes to stderr makes the Zig build runner print
@@ -1551,38 +2286,213 @@ fn corpusVerbose() bool {
     return std.c.getenv("SX_CORPUS_VERBOSE") != null;
 }
 
-/// Print the failures of a sweep, and return whether it passed.
-fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) bool {
+/// Print the failures of a sweep, and return whether it passed. `mismatched`
+/// names the examples whose snapshots differ from their output.
+fn reportFailures(label: []const u8, ran: usize, mode: Mode, failures: []const []const u8, mismatched: []const []const u8) bool {
     if (failures.len > 0 or corpusVerbose())
         std.debug.print("[corpus-run] {s}: {d} ran, {d} failed\n", .{ label, ran, failures.len });
     for (failures) |f| std.debug.print("FAIL {s}\n", .{f});
-    if (failures.len > 0 and !corpus_paths.update_goldens) std.debug.print(
-        \\
-        \\  ── snapshot mismatch ──────────────────────────────────────────────
-        \\  If the new output is CORRECT (intentional change), regenerate snapshots:
-        \\      zig build test -Dupdate-goldens
-        \\      git diff examples/   # review before committing
-        \\  Otherwise this is a regression — fix the code, don't update the snapshot.
-        \\  ───────────────────────────────────────────────────────────────────
-        \\
-    , .{});
+    if (mismatched.len > 0 and mode != .update) {
+        std.debug.print(
+            \\
+            \\  ── snapshot mismatch ──────────────────────────────────────────────
+            \\  If the new output is CORRECT (intentional change), regenerate snapshots:
+            \\      zig build test-corpus -Dupdate-goldens -Dname=
+        , .{});
+        for (mismatched, 0..) |m, i| std.debug.print("{s}{s}", .{ if (i > 0) "," else "", m });
+        std.debug.print(
+            \\
+            \\      git diff examples/   # review before committing
+            \\  Otherwise this is a regression — fix the code, don't update the snapshot.
+            \\  ───────────────────────────────────────────────────────────────────
+            \\
+        , .{});
+    }
     return failures.len == 0;
+}
+
+const CliOpts = struct {
+    mode: Mode = .verify,
+    name_filter: ?[]const u8 = null,
+    sweep: SweepOpts = .{},
+};
+
+fn parseArgs(args: []const [:0]const u8) !CliOpts {
+    var opts: CliOpts = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (std.mem.eql(u8, arg, "--update-goldens")) {
+            opts.mode = .update;
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            if (opts.name_filter != null) return error.DuplicateName;
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.MissingNameValue;
+            opts.name_filter = args[i];
+        } else if (std.mem.cutPrefix(u8, arg, "--name=")) |val| {
+            if (opts.name_filter != null) return error.DuplicateName;
+            if (val.len == 0) return error.MissingNameValue;
+            opts.name_filter = val;
+        } else if (std.mem.eql(u8, arg, "--jobs")) {
+            i += 1;
+            if (i >= args.len) return error.MissingJobsValue;
+            const n = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidJobs;
+            if (n == 0) return error.InvalidJobs;
+            opts.sweep.jobs = n;
+        } else if (std.mem.eql(u8, arg, "--shard")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidShard;
+            opts.sweep.shard = try Shard.parse(args[i]);
+        } else if (std.mem.eql(u8, arg, "--fail-fast")) {
+            opts.sweep.fail_fast = true;
+        } else if (std.mem.eql(u8, arg, "--timings")) {
+            opts.sweep.timings = true;
+        } else {
+            return error.UnknownArg;
+        }
+    }
+    return opts;
 }
 
 /// Every examples/*.sx runs and matches its snapshot. `zig build test` runs
 /// this file as the `corpus` executable, whose run inherits stdio, so the
 /// sweep's progress lines reach a pipe while it runs.
 pub fn main(init: std.process.Init) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const opts = parseArgs(args) catch |err| {
+        std.debug.print("[corpus-run] invalid arguments ({s})\n", .{@errorName(err)});
+        return 1;
+    };
+
     var failures: std.ArrayList([]const u8) = .empty;
     defer failures.deinit(init.gpa);
+    var mismatched: std.ArrayList([]const u8) = .empty;
+    defer mismatched.deinit(init.gpa);
 
-    const sweep = try sweepRoot(init.gpa, init.io, corpus_paths.examples_dir, corpus_paths.name, if (corpus_paths.update_goldens) .update else .verify, .progress, &failures);
+    var sweep_opts = opts.sweep;
+    sweep_opts.mismatched = &mismatched;
+    const sweep = try sweepRoot(init.gpa, init.io, corpus_paths.examples_dir, opts.name_filter orelse "", opts.mode, .progress, &failures, sweep_opts);
     defer for (failures.items) |f| init.gpa.free(f);
+    defer for (mismatched.items) |m| init.gpa.free(m);
     if (sweep.selected == 0) {
         std.debug.print("[corpus-run] examples: the sweep selects no example\n", .{});
         return 1;
     }
-    return if (reportFailures("examples", sweep.ran, failures.items)) 0 else 1;
+    return if (reportFailures("examples", sweep.ran, opts.mode, failures.items, mismatched.items)) 0 else 1;
+}
+
+test "parseArgs: parses --update-goldens and --name and rejects unknown, empty, incomplete, or duplicate flags" {
+    const defaults = try parseArgs(&[_][:0]const u8{"corpus"});
+    try std.testing.expectEqual(Mode.verify, defaults.mode);
+    try std.testing.expect(defaults.name_filter == null);
+
+    const both = try parseArgs(&[_][:0]const u8{ "corpus", "--update-goldens", "--name", "examples/a.sx,examples/b.sx" });
+    try std.testing.expectEqual(Mode.update, both.mode);
+    try std.testing.expectEqualStrings("examples/a.sx,examples/b.sx", both.name_filter.?);
+
+    const inline_name = try parseArgs(&[_][:0]const u8{ "corpus", "--name=examples/a.sx" });
+    try std.testing.expectEqual(Mode.verify, inline_name.mode);
+    try std.testing.expectEqualStrings("examples/a.sx", inline_name.name_filter.?);
+
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name" }));
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name", "" }));
+    try std.testing.expectError(error.MissingNameValue, parseArgs(&[_][:0]const u8{ "corpus", "--name=" }));
+    try std.testing.expectError(error.DuplicateName, parseArgs(&[_][:0]const u8{ "corpus", "--name", "examples/a.sx", "--name=examples/b.sx" }));
+    try std.testing.expectError(error.UnknownArg, parseArgs(&[_][:0]const u8{ "corpus", "--bogus" }));
+
+    const sweep = try parseArgs(&[_][:0]const u8{ "corpus", "--jobs", "3", "--fail-fast", "--timings" });
+    try std.testing.expectEqual(@as(?usize, 3), sweep.sweep.jobs);
+    try std.testing.expect(sweep.sweep.fail_fast);
+    try std.testing.expect(sweep.sweep.timings);
+    try std.testing.expectError(error.InvalidJobs, parseArgs(&[_][:0]const u8{ "corpus", "--jobs", "0" }));
+    try std.testing.expectError(error.MissingJobsValue, parseArgs(&[_][:0]const u8{ "corpus", "--jobs" }));
+
+    const sharded = try parseArgs(&[_][:0]const u8{ "corpus", "--shard", "2/3" });
+    try std.testing.expectEqual(Shard{ .index = 2, .count = 3 }, sharded.sweep.shard.?);
+    for ([_][:0]const u8{ "0/3", "4/3", "3", "a/b" }) |bad|
+        try std.testing.expectError(error.InvalidShard, parseArgs(&[_][:0]const u8{ "corpus", "--shard", bad }));
+}
+
+test "hostArchMatches: a host_arch of arm64 names an aarch64 host" {
+    try std.testing.expect(hostArchMatches(@tagName(builtin.cpu.arch)));
+    try std.testing.expectEqual(builtin.cpu.arch == .aarch64, hostArchMatches("arm64"));
+}
+
+test "Shard: the shards of a sweep hold each position once" {
+    const count = 3;
+    for (0..10) |position| {
+        var holders: usize = 0;
+        for (1..count + 1) |index| holders += @intFromBool((Shard{ .index = index, .count = count }).holds(position));
+        try std.testing.expectEqual(@as(usize, 1), holders);
+    }
+}
+
+test "nameMatchesFilter: an entry is a path, a directory that holds the example, or a glob" {
+    const rel = "examples/std/a-fiber-reads-a-file.sx";
+    try std.testing.expect(nameMatchesFilter("./examples/std/a-fiber-reads-a-file.sx", rel));
+    try std.testing.expect(nameMatchesFilter("examples/std", rel));
+    try std.testing.expect(nameMatchesFilter("examples/http, examples/std/", rel));
+    try std.testing.expect(!nameMatchesFilter("examples/st", rel));
+    try std.testing.expect(nameMatchesFilter("examples/*fiber*", rel));
+    try std.testing.expect(nameMatchesFilter("examples/std/a-fiber-reads-a-fil?.sx", rel));
+    try std.testing.expect(!nameMatchesFilter("examples/http/*", rel));
+}
+
+test "normalizeStd: an address follows a non-alphanumeric character and has @ before it or 8 hex digits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("1080x2400 at 0xADDR, Point@0xADDR, 0x1234", try normalizeStd(a, "1080x2400 at 0x7ffd5a3c1234, Point@0x1a2b, 0x1234"));
+    try std.testing.expectEqualStrings("v0x12345678", try normalizeStd(a, "v0x12345678"));
+}
+
+test "normalizeIr: the numbers of a span name are N" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "call i32 @\"sx.volatileLoad$src$6c$span$N_N$decl$N__i32\"(ptr %loadN) ; $span$7",
+        try normalizeIr(a, "call i32 @\"sx.volatileLoad$src$6c$span$26598_26610$decl$1515__i32\"(ptr %load3) ; $span$7"),
+    );
+}
+
+test "appendDiff: a change past byte 2000 shows as a hunk of the lines around it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var expected: std.ArrayList(u8) = .empty;
+    var actual: std.ArrayList(u8) = .empty;
+    for (0..300) |i| {
+        try expected.print(a, "line {d}\n", .{i});
+        try actual.print(a, "line {d}\n", .{if (i == 280) 9999 else i});
+    }
+    var diag: std.ArrayList(u8) = .empty;
+    try appendDiff(a, &diag, "stdout", trimNl(expected.items), trimNl(actual.items));
+    try std.testing.expectEqualStrings(
+        \\  --- stdout (expected snapshot)
+        \\  +++ stdout (actual output)
+        \\  @@ -278,7 +278,7 @@
+        \\   line 277
+        \\   line 278
+        \\   line 279
+        \\  -line 280
+        \\  +line 9999
+        \\   line 281
+        \\   line 282
+        \\   line 283
+        \\
+    , diag.items);
+}
+
+test "appendDiff: a diff longer than its line cap says how many changed lines it leaves out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var actual: std.ArrayList(u8) = .empty;
+    for (0..DIFF_MAX_LINES + 50) |i| try actual.print(a, "{d}\n", .{i});
+    var diag: std.ArrayList(u8) = .empty;
+    try appendDiff(a, &diag, "stdout", "", trimNl(actual.items));
+    try std.testing.expect(std.mem.endsWith(u8, diag.items, "  … the diff stops at 400 lines: 50 more changed lines are not shown\n"));
 }
 
 test "progress: a sweep prints a line at each twentieth of its examples and at its last, or at each example of a sweep of fewer" {
@@ -1601,6 +2511,8 @@ test "sweepRoot: a selected example that skips on this host stays selected; an u
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "corpus-selection-root", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1626,12 +2538,12 @@ test "sweepRoot: a selected example that skips on this host stays selected; an u
     var failures: std.ArrayList([]const u8) = .empty;
     defer failures.deinit(std.testing.allocator);
 
-    const matched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/elsewhere.sx", .verify, .quiet, &failures);
+    const matched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/elsewhere.sx", .verify, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 1), matched.selected);
     try std.testing.expectEqual(@as(usize, 0), matched.ran);
     try std.testing.expect(failures.items.len == 0);
 
-    const unmatched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/absent.sx", .verify, .quiet, &failures);
+    const unmatched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/absent.sx", .verify, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 0), unmatched.selected);
 }
 
@@ -1642,6 +2554,8 @@ test "sweepRoot: an example with no snapshots fails a verify and an unnamed upda
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "corpus-goldenless-root", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1667,12 +2581,173 @@ test "sweepRoot: an example with no snapshots fails a verify and an unnamed upda
         defer failures.deinit(std.testing.allocator);
         defer for (failures.items) |f| std.testing.allocator.free(f);
 
-        const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", mode, .quiet, &failures);
+        const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", mode, .quiet, &failures, .{});
         try std.testing.expectEqual(@as(usize, 2), sweep.selected);
         try std.testing.expectEqual(@as(usize, 1), failures.items.len);
-        try std.testing.expectEqualStrings("bare: corpus/cat/bare.sx has no snapshots — record them with `zig build test -Dupdate-goldens -Dname=corpus/cat/bare.sx` or delete it; a module an example imports lives in a subdirectory", failures.items[0]);
+        try std.testing.expectEqualStrings("corpus/cat/bare.sx\nbare: corpus/cat/bare.sx has no snapshots — record them with `zig build test -Dupdate-goldens -Dname=corpus/cat/bare.sx` or delete it; a module an example imports lives in a subdirectory\n  run it again: zig build test-corpus -Dname=corpus/cat/bare.sx", failures.items[0]);
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.access(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected/bare.exit", .{corpus_abs}), .{}));
+}
+
+test "sweepRoot: an example whose JIT fails and that `sx run` builds AOT in its place fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-jit-fail-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const files = [_][2][]const u8{
+        .{ "cat/unresolved.sx", "libc :: @library \"c\";\nsx_corpus_symbol_no_library_holds :: () -> i32 @extern(libc);\n\nmain :: () -> i32 {\n    sx_corpus_symbol_no_library_holds()\n}\n" },
+        .{ "cat/expected/unresolved.exit", "1\n" },
+        .{ "cat/expected/unresolved.stdout", "" },
+        .{ "cat/expected/unresolved.stderr", "" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 1), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, failures.items[0], "unresolved: the JIT failed and `sx run` fell back to an AOT build\n") != null);
+}
+
+test "sweepRoot: an example whose JIT fails and whose AOT build exits non-zero fails" {
+    // libc.so.6 exports pthread_atfork only as a non-default version, which
+    // the JIT does not find. The link takes it from libc_nonshared.a.
+    if (!@import("builtin").target.isGnuLibC()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-jit-fail-exit-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const files = [_][2][]const u8{
+        .{ "cat/atfork.sx", "libc :: @library \"c\";\npthread_atfork :: (prepare: *void, parent: *void, child: *void) -> i32 @extern(libc);\n\nmain :: () -> i32 {\n    _ = pthread_atfork(null, null, null);\n    3\n}\n" },
+        .{ "cat/expected/atfork.exit", "3\n" },
+        .{ "cat/expected/atfork.stdout", "" },
+        .{ "cat/expected/atfork.stderr", "" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 1), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, failures.items[0], "atfork: the JIT failed and `sx run` fell back to an AOT build\n") != null);
+}
+
+test "sweepRoot: a fail_fast sweep runs no example after its first failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-fail-fast-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    for ([_][]const u8{ "first", "second" }) |name| {
+        const files = [_][2][]const u8{
+            .{ try std.fmt.allocPrint(a, "cat/{s}.sx", .{name}), "main :: () -> i32 { 3 }\n" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.exit", .{name}), "0\n" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.stdout", .{name}), "" },
+            .{ try std.fmt.allocPrint(a, "cat/expected/{s}.stderr", .{name}), "" },
+        };
+        for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+            .data = f[1],
+        });
+    }
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{ .jobs = 1, .fail_fast = true });
+    try std.testing.expectEqual(@as(usize, 1), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), sweep.not_run);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
+}
+
+test "sweepRoot: ir_expect and ir_forbid hold the IR of an example to byte strings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-ir-assert-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const files = [_][2][]const u8{
+        .{ "cat/held.sx", "main :: () -> i32 { 0 }\n" },
+        .{ "cat/expected/held.build", "{ \"ir_expect\": [\"define i32 @main(\"], \"ir_forbid\": [\"load volatile\"] }\n" },
+        .{ "cat/expected/held.exit", "0\n" },
+        .{ "cat/expected/held.stdout", "" },
+        .{ "cat/expected/held.stderr", "" },
+        .{ "cat/broken.sx", "main :: () -> i32 { 0 }\n" },
+        .{ "cat/expected/broken.build", "{ \"ir_expect\": [\"load volatile\"], \"ir_forbid\": [\"define i32 @main(\"] }\n" },
+        .{ "cat/expected/broken.exit", "0\n" },
+        .{ "cat/expected/broken.stdout", "" },
+        .{ "cat/expected/broken.stderr", "" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 2), sweep.ran);
+    try std.testing.expectEqual(@as(usize, 1), failures.items.len);
+    try std.testing.expectEqualStrings(
+        \\corpus/cat/broken.sx
+        \\broken:
+        \\  IR: lacks 'load volatile'
+        \\  IR: holds 'define i32 @main(', which `ir_forbid` excludes
+        \\  run it again: zig build test-corpus -Dname=corpus/cat/broken.sx
+    , failures.items[0]);
 }
 
 test "sweepRoot update: a named example with no snapshots records them; a matching snapshot keeps its bytes" {
@@ -1682,6 +2757,8 @@ test "sweepRoot update: a named example with no snapshots records them; a matchi
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "corpus-update-root", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1707,7 +2784,7 @@ test "sweepRoot update: a named example with no snapshots records them; a matchi
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/pinned/stale.sx,corpus/fresh/new.sx", .update, .quiet, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/pinned/stale.sx,corpus/fresh/new.sx", .update, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 2), updated.ran);
     try std.testing.expect(failures.items.len == 0);
 
@@ -1724,7 +2801,7 @@ test "sweepRoot update: a named example with no snapshots records them; a matchi
         try std.testing.expectEqualStrings(s[1], try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(MAX_OUTPUT)));
     }
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 2), verified.ran);
     try std.testing.expect(failures.items.len == 0);
 }
@@ -1739,6 +2816,8 @@ test "sandbox: a declared output outside .sx-tmp is refused and never deleted" {
     // Stand in for the repo root so the scenario is reproduced without writing
     // into the real one, and give it the same untracked content to lose.
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "sandbox-0391-root", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1772,36 +2851,35 @@ test "sandbox: a declared output outside .sx-tmp is refused and never deleted" {
         try std.testing.expect(SandboxPath.parse(bad) == null);
 
         // The runner reports the sidecar and builds nothing — there is no
-        // `SandboxPath` for either output, so nothing can reach `rm -rf`.
+        // `SandboxPath` for the output, so nothing can reach `rm -rf`.
         const bundled = declaredOutputs(.{ .bundle = .{ .app = bad, .expect = &.{} } });
         try std.testing.expectEqualStrings(bad, bundled.escaped.?);
         try std.testing.expect(bundled.bundle_app == null);
 
-        const apked = declaredOutputs(.{ .apk = .{ .out = bad, .bundle_id = "co.example.x", .expect = &.{} } });
-        try std.testing.expectEqualStrings(bad, apked.escaped.?);
-        try std.testing.expect(apked.apk_out == null);
-
-        // Drive the cleanup the runner performs once a check is done. Both
-        // decisions resolve to "nothing to delete" — the deletion the sidecar
-        // asked for is the one that took `assets/` with it.
+        // Drive the cleanup the runner performs once a check is done. It
+        // resolves to "nothing to delete" — the deletion the sidecar asked
+        // for is the one that took `assets/` with it.
         if (bundled.bundle_app) |p| p.remove(a, io, root_abs);
-        if (apked.apk_out) |p| cleanupApk(a, io, root_abs, p, try SandboxPath.own(a, "libsxapk_x.so", .{}));
     }
 
     const after = try std.Io.Dir.readFileAlloc(.cwd(), io, canary_abs, a, .limited(MAX_OUTPUT));
     try std.testing.expectEqualSlices(u8, sentinel, after);
 
-    // A sandbox path is accepted, and cleanup removes it — plus the
-    // intermediates the APK bundler leaves beside it.
-    const good = declaredOutputs(.{ .apk = .{ .out = ".sx-tmp/x.apk", .bundle_id = "co.example.x", .expect = &.{} } });
+    // A sandbox path is accepted, and the cleanup of an APK removes it — plus
+    // the intermediates the APK bundler leaves beside it.
+    const good = declaredOutputs(.{ .bundle = .{ .app = ".sx-tmp/x.app", .expect = &.{} } });
     try std.testing.expect(good.escaped == null);
-    try std.testing.expectEqualStrings(".sx-tmp/x.apk", good.apk_out.?.rel);
+    try std.testing.expectEqualStrings(".sx-tmp/x.app", good.bundle_app.?.rel);
 
-    const litter_abs = try good.apk_out.?.abs(a, root_abs);
-    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, SANDBOX_DIR }));
-    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = litter_abs, .data = "apk" });
-    cleanupApk(a, io, root_abs, good.apk_out.?, try SandboxPath.own(a, "libsxapk_x.so", .{}));
-    if (std.Io.Dir.access(.cwd(), io, litter_abs, .{})) |_| return error.TestUnexpectedResult else |_| {}
+    const apk = try SandboxPath.own(a, "x.apk", .{});
+    const litter = [_]SandboxPath{ apk, try apk.suffixed(a, ".assets") };
+    for (litter) |p| {
+        const abs = try p.abs(a, root_abs);
+        try std.Io.Dir.createDirPath(.cwd(), io, std.fs.path.dirname(abs).?);
+        try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = abs, .data = "apk" });
+    }
+    cleanupApk(a, io, root_abs, apk, try SandboxPath.own(a, "libsxapk_x.so", .{}));
+    for (litter) |p| if (std.Io.Dir.access(.cwd(), io, try p.abs(a, root_abs), .{})) |_| return error.TestUnexpectedResult else |_| {};
 }
 
 test "parseBuildConfig: defaults, fields, unknown key" {
@@ -1838,9 +2916,8 @@ test "parseBuildConfig: defaults, fields, unknown key" {
     try std.testing.expectEqual(@as(usize, 2), bnd.bundle.?.expect.len);
     try std.testing.expectEqualStrings("Contents/Info.plist", bnd.bundle.?.expect[1]);
 
-    const apk = try parseBuildConfig(a, "{ \"apk\": { \"out\": \".sx-tmp/x.apk\", \"bundle_id\": \"co.example.x\", \"expect\": [\"AndroidManifest.xml\", \"classes.dex\", \"lib/arm64-v8a/\"] } }");
+    const apk = try parseBuildConfig(a, "{ \"apk\": { \"bundle_id\": \"co.example.x\", \"expect\": [\"AndroidManifest.xml\", \"classes.dex\", \"lib/arm64-v8a/\"] } }");
     try std.testing.expect(apk.apk != null);
-    try std.testing.expectEqualStrings(".sx-tmp/x.apk", apk.apk.?.out);
     try std.testing.expectEqualStrings("co.example.x", apk.apk.?.bundle_id);
     try std.testing.expectEqual(@as(usize, 3), apk.apk.?.expect.len);
     try std.testing.expectEqualStrings("lib/arm64-v8a/", apk.apk.?.expect[2]);
@@ -1879,6 +2956,8 @@ test "ir_only: valid cross-target example expects compile exit 0 and preserves r
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "corpus-ironly-exit", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1901,11 +2980,11 @@ test "ir_only: valid cross-target example expects compile exit 0 and preserves r
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 1), verified.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 1), updated.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
@@ -1920,6 +2999,8 @@ test "self_contained: a cross-target AOT example links without executing and pre
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const root = try SandboxPath.own(a, "corpus-self-contained-cross", .{});
     const root_abs = try root.abs(a, repo_root);
     defer root.remove(a, io, repo_root);
@@ -1944,11 +3025,11 @@ test "self_contained: a cross-target AOT example links without executing and pre
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 1), verified.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures, .{});
     try std.testing.expectEqual(@as(usize, 1), updated.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
@@ -1978,6 +3059,8 @@ test "an http example passes beside a concurrent run of itself" {
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const bin = try SandboxPath.own(a, "concurrent-http", .{});
     const bin_abs = try bin.abs(a, repo_root);
     defer bin.remove(a, io, repo_root);
@@ -2008,6 +3091,8 @@ test "concurrent builds in one directory each link their own program" {
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     var srcs: [2]SandboxPath = undefined;
     var bins: [2]SandboxPath = undefined;
     for (&srcs, &bins, 1..) |*s, *b, i| {
@@ -2047,6 +3132,8 @@ test "an --emit-obj build leaves only the output and its object in the output di
     const io = test_io();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
     const src = try SandboxPath.own(a, "emit-obj-wasm.sx", .{});
     const stub_emcc = try SandboxPath.own(a, "emit-obj-wasm-emcc", .{});
     const out_dir = try SandboxPath.own(a, "emit-obj-wasm", .{});
@@ -2090,9 +3177,12 @@ test "object cache: second identical run hits, source edit invalidates" {
     const a = arena_state.allocator();
 
     const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
-    const fixture_rel = ".sx-tmp/cache_mech_0336.sx";
-    const fixture_abs = try std.fs.path.join(a, &.{ repo_root, fixture_rel });
-    defer std.Io.Dir.deleteFile(.cwd(), io, fixture_abs) catch {};
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const fixture = try SandboxPath.own(a, "cache_mech_0336.sx", .{});
+    const fixture_rel = fixture.rel;
+    const fixture_abs = try fixture.abs(a, repo_root);
+    defer fixture.remove(a, io, repo_root);
 
     const runFixture = struct {
         fn go(alloc: std.mem.Allocator, io_: std.Io, root: []const u8, rel: []const u8) !std.process.RunResult {
@@ -2128,6 +3218,41 @@ test "object cache: second identical run hits, source edit invalidates" {
     try std.testing.expect(timedStageRecorded(r3.stderr, "codegen"));
 }
 
+test "object cache: a --compile-only run stores the object and runs nothing" {
+    const io = test_io();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const fixture = try SandboxPath.own(a, "compile-only-warms.sx", .{});
+    defer fixture.remove(a, io, repo_root);
+
+    // The pid makes the first compile a miss: the cache outlives the run.
+    try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try fixture.abs(a, repo_root),
+        .data = try std.fmt.allocPrint(a, "// pid {d}\nmain :: () -> i32 {{ return 41; }}\n", .{std.c.getpid()}),
+    });
+    const warm = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", fixture.rel, "--time", "--cache", "--compile-only" },
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    });
+    try std.testing.expectEqual(@as(u32, 0), termCode(warm.term));
+    try std.testing.expect(timedStageRecorded(warm.stderr, "codegen"));
+    try std.testing.expect(!timedStageRecorded(warm.stderr, "jit"));
+
+    const ran = try std.process.run(a, io, .{
+        .argv = &.{ corpus_paths.sx_exe, "run", fixture.rel, "--time", "--cache" },
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    });
+    try std.testing.expectEqual(@as(u32, 41), termCode(ran.term));
+    try std.testing.expect(timedStageRecorded(ran.stderr, "cache"));
+}
+
 test "object cache: a compile that reaches the host is never served" {
     const io = test_io();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2145,6 +3270,27 @@ test "object cache: a compile that reaches the host is never served" {
         try std.testing.expectEqualStrings("building Boxed\n42\n", r.stdout);
         try std.testing.expect(!timedStageRecorded(r.stderr, "cache"));
     }
+}
+
+test "object cache: a hit runs the C unit and the @run of a taken module-scope inline if branch" {
+    const io = test_io();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    var r: std.process.RunResult = undefined;
+    for (0..2) |_| {
+        r = try std.process.run(a, io, .{
+            .argv = &.{ corpus_paths.sx_exe, "run", "examples/cimport/a-cached-run-takes-the-c-unit-and-the-run-of-a-taken-inline-if-branch.sx", "--time", "--cache" },
+            .cwd = .{ .path = repo_root },
+            .timeout = deadline(io),
+        });
+        try std.testing.expectEqual(@as(u32, 0), termCode(r.term));
+        try std.testing.expectEqualStrings("--- build done ---\n3\n", r.stdout);
+        try std.testing.expectEqualStrings("", splitTimedStderr(r.stderr).body);
+    }
+    try std.testing.expect(timedStageRecorded(r.stderr, "cache"));
 }
 
 test "splitTimedStderr: table stripped, jit stage parsed, body preserved" {
@@ -2167,9 +3313,103 @@ test "splitTimedStderr: table stripped, jit stage parsed, body preserved" {
     try std.testing.expectEqualStrings("fake\n--- timing ---\nnot really\n", t.body);
     try std.testing.expectEqual(@as(?u64, 1_000_000), t.jit_ns);
 
-    // jit-fail fallback table has no `jit` stage — split still strips it.
+    // The table of a JIT that failed and fell back to AOT names `jit-fail`.
     const jf = "\n--- timing ---\n  jit-fail      0.1 ms\n  total         9.9 ms\n";
     const j = splitTimedStderr(jf);
     try std.testing.expectEqualStrings("", j.body);
     try std.testing.expect(j.jit_ns == null);
+    try std.testing.expect(j.jit_failed);
+    try std.testing.expect(!split.jit_failed);
+}
+
+test "partitionQueues orders heavy AOT, AOT, and heavy tiers first, caps http, and puts serial AOT and JIT items in the pool too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const items = [_]Item{
+        .{ .source_dir = "", .rel_prefix = "examples/basic", .exp_dir = "", .name = "norm", .named = false, .cfg = .{}, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/ui", .exp_dir = "", .name = "heavy", .named = false, .cfg = .{}, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/http", .exp_dir = "", .name = "http_jit", .named = false, .cfg = .{}, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/std", .exp_dir = "", .name = "ser_jit", .named = false, .cfg = .{ .serial = true }, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/types", .exp_dir = "", .name = "ser_aot", .named = false, .cfg = .{ .aot = true, .serial = true }, .cfg_error = null },
+        .{ .source_dir = "", .rel_prefix = "examples/http", .exp_dir = "", .name = "http_aot", .named = false, .cfg = .{ .aot = true, .serial = true }, .cfg_error = null },
+    };
+
+    const q = try partitionQueues(a, &items);
+    try std.testing.expectEqualSlices(usize, &.{ 5, 4, 1, 0, 3 }, q.parallel);
+    try std.testing.expectEqualSlices(usize, &.{2}, q.capped);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4, 5 }, q.serial);
+
+    const io = test_io();
+    const permits = httpRunSlots();
+    try std.testing.expect(permits >= 1 and permits <= 8);
+    var slots: RunSlots = .{ .permits = permits };
+    for (0..permits) |_| try std.testing.expect(slots.tryAcquire(io));
+    try std.testing.expect(!slots.tryAcquire(io));
+    slots.release(io);
+    try std.testing.expect(slots.tryAcquire(io));
+    for (0..permits) |_| slots.release(io);
+    try std.testing.expectEqual(permits, slots.permits);
+}
+
+test "serial AOT examples build in the parallel pool and execute in the serial tail" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const run_dir = try RunDir.prepare(a, io, repo_root);
+    defer run_dir.release(a, io, repo_root);
+    const root = try SandboxPath.own(a, "corpus-serial-aot-root", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const cross_target = if (builtin.os.tag == .windows) "aarch64-apple-macos" else "x86_64-windows-msvc";
+    const cross_build = try std.fmt.allocPrint(
+        a,
+        "{{ \"aot\": true, \"serial\": true, \"target\": \"{s}\", \"compile_only\": true }}\n",
+        .{cross_target},
+    );
+    const files = [_][2][]const u8{
+        .{ "cat/serial_aot_ok.sx", "main :: () -> i32 { 7 }\n" },
+        .{ "cat/expected/serial_aot_ok.build", "{ \"aot\": true, \"serial\": true }\n" },
+        .{ "cat/expected/serial_aot_ok.exit", "0\n" },
+        .{ "cat/expected/serial_aot_ok.stdout", "" },
+        .{ "cat/expected/serial_aot_ok.stderr", "" },
+        .{ "cat/expected/serial_aot_ok.ir", "stale\n" },
+        .{ "cat/serial_aot_cross.sx", "main :: () -> i32 { 42 }\n" },
+        .{ "cat/expected/serial_aot_cross.build", cross_build },
+        .{ "cat/expected/serial_aot_cross.exit", "42\n" },
+        .{ "cat/expected/serial_aot_cross.stdout", "" },
+        .{ "cat/expected/serial_aot_cross.stderr", "" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 2), updated.selected);
+    try std.testing.expectEqual(@as(usize, 2), updated.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
+
+    const ok_exit = try std.Io.Dir.readFileAlloc(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected/serial_aot_ok.exit", .{corpus_abs}), a, .limited(MAX_OUTPUT));
+    try std.testing.expectEqualStrings("7\n", ok_exit);
+    const ok_ir = try std.Io.Dir.readFileAlloc(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected/serial_aot_ok.ir", .{corpus_abs}), a, .limited(MAX_OUTPUT));
+    try std.testing.expect(!std.mem.eql(u8, "stale\n", ok_ir));
+    const cross_exit = try std.Io.Dir.readFileAlloc(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected/serial_aot_cross.exit", .{corpus_abs}), a, .limited(MAX_OUTPUT));
+    try std.testing.expectEqualStrings("42\n", cross_exit);
+
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures, .{});
+    try std.testing.expectEqual(@as(usize, 2), verified.selected);
+    try std.testing.expectEqual(@as(usize, 2), verified.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 }

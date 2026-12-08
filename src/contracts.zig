@@ -14,7 +14,7 @@
 //!   - `.declared` — stdlib owns the canonical declaration, and the compiler
 //!     recognizes it by (module, name) identity plus, for a struct, its field
 //!     shape. `@SourceSite`, `@BuildSink`, `@BuildShape`, `@VaList`,
-//!     `@volatileLoad`, `@volatileStore`, `@isComptime`, `@panic`, the `@va`
+//!     `@volatileLoad`, `@volatileStore`, `@comptime.malloc`, `@panic`, the `@va`
 //!     cursor operations.
 //!   - `.compiler_formed` — the compiler FORMS the type; there is no
 //!     declaration anywhere, so declaring the name is an error wherever it
@@ -129,26 +129,30 @@ pub const entries = [_]Contract{
     .{ .name = "@emitObject", .module = "modules/compiler.sx" },
     .{ .name = "@link", .module = "modules/compiler.sx" },
     .{ .name = "@buildFlags", .module = "modules/compiler.sx" },
-    .{ .name = "@comptimeFsOpen", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsClose", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRead", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsWrite", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSeek", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetLength", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsAccess", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsCreateDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsDeleteFile", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsDeleteDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRename", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetMode", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSetModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsRealPath", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsSymLink", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsReadLink", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsOpenDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsReadDir", .module = "modules/std/fs/comptime.sx" },
-    .{ .name = "@comptimeFsCloseDir", .module = "modules/std/fs/comptime.sx" },
+    // Members of the `@comptime` scope, named by their path in it.
+    .{ .name = "@comptime.active", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.malloc", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.free", .module = "modules/std/core.sx" },
+    .{ .name = "@comptime.fs.open", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.close", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.read", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.write", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.seek", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setLength", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.modifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.access", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.createDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.deleteFile", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.deleteDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.rename", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setMode", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.setModifiedSeconds", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.realPath", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.symLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.readLink", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.openDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.readDir", .module = "modules/std/fs/comptime.sx" },
+    .{ .name = "@comptime.fs.closeDir", .module = "modules/std/fs/comptime.sx" },
     // The build state: the compiler snapshots and materializes the instance
     // by this field order, and the driver reads / writes fields by name.
     .{
@@ -160,6 +164,8 @@ pub const entries = [_]Contract{
             .{ .name = "assetDirs", .type_name = "List(AssetDir)" },
             .{ .name = "outputPath", .type_name = "string" },
             .{ .name = "wasmShell", .type_name = "string" },
+            .{ .name = "linkerScript", .type_name = "?string" },
+            .{ .name = "entry", .type_name = "?string" },
             .{ .name = "mainDir", .type_name = "string" },
             .{ .name = "binaryPath", .type_name = "string" },
             .{ .name = "bundlePath", .type_name = "string" },
@@ -175,6 +181,11 @@ pub const entries = [_]Contract{
             .{ .name = "targetFrameworkPaths", .type_name = "List(string)" },
             .{ .name = "manifestPath", .type_name = "string" },
             .{ .name = "keystorePath", .type_name = "string" },
+            .{ .name = "androidSigningKey", .type_name = "?AndroidSigningKey" },
+            .{ .name = "androidLabel", .type_name = "?string" },
+            .{ .name = "androidTheme", .type_name = "?string" },
+            .{ .name = "androidMinSdk", .type_name = "?i64" },
+            .{ .name = "androidTargetSdk", .type_name = "?i64" },
             .{ .name = "urlSchemes", .type_name = "List(string)" },
             .{ .name = "linkDomains", .type_name = "List(string)" },
             .{ .name = "backgroundFetch", .type_name = "bool" },
@@ -209,11 +220,13 @@ pub const entries = [_]Contract{
     .{ .name = "@unbox", .module = "modules/std/core.sx" },
     .{ .name = "@tag", .module = "modules/std/core.sx" },
     .{ .name = "@variant", .module = "modules/std/core.sx" },
-    .{ .name = "@as", .module = "modules/std/core.sx" },
     .{ .name = "@convert", .module = "modules/std/core.sx" },
-    .{ .name = "@coerce", .module = "modules/std/core.sx" },
     .{ .name = "@reinterpret", .module = "modules/std/core.sx" },
-    .{ .name = "@isComptime", .module = "modules/std/core.sx" },
+    .{ .name = "@trap", .module = "modules/std/core.sx" },
+    .{ .name = "@memcpy", .module = "modules/std/core.sx" },
+    .{ .name = "@memmove", .module = "modules/std/core.sx" },
+    .{ .name = "@memset", .module = "modules/std/core.sx" },
+    .{ .name = "@memcmp", .module = "modules/std/core.sx" },
     .{ .name = "@vaStart", .module = "modules/std/core.sx" },
     .{ .name = "@vaArg", .module = "modules/std/core.sx" },
     .{ .name = "@vaCopy", .module = "modules/std/core.sx" },
@@ -226,7 +239,6 @@ pub const entries = [_]Contract{
     // sole authorship of the name and lets any module reach it.
     .{ .name = "@panic", .module = "modules/std/core.sx" },
     .{ .name = "@error", .module = "modules/std/core.sx" },
-    .{ .name = "@cast", .module = "modules/std/core.sx" },
     .{ .name = "@assert", .module = "modules/std/core.sx" },
     .{ .name = "@mathSqrt", .module = "modules/std/math/scalar.sx" },
     .{ .name = "@mathAbs", .module = "modules/std/math/scalar.sx" },
@@ -289,7 +301,7 @@ pub const entries = [_]Contract{
         },
     },
     .{
-        .name = "@Protocol",
+        .name = "@Interface",
         .module = "modules/std/core.sx",
         .fields = &.{
             .{ .name = "ctx", .type_name = "*void" },
@@ -500,13 +512,68 @@ pub fn declaredIn(
     const f = file orelse return false;
     for (stdlib_roots) |root| {
         const candidate = candidatePath(allocator, root, contract.module) catch continue;
+        defer allocator.free(candidate);
         if (imports.sameFileIdentity(allocator, f, candidate)) return true;
     }
     return false;
 }
 
+/// The answers of `declaredIn` for the declarations of one check. Each
+/// candidate path of a module and each declaring file is stat'ed once: a check
+/// asks about one file for many contracts, and about one contract for many
+/// files.
+pub const Owners = struct {
+    allocator: std.mem.Allocator,
+    stdlib_roots: []const []const u8,
+    /// The identity of `<root>/<module>` for each root, by module.
+    modules: std.StringHashMapUnmanaged([]const ?imports.FileIdentity) = .empty,
+    files: std.StringHashMapUnmanaged(?imports.FileIdentity) = .empty,
+
+    /// The paths given to `declares` are borrowed until `deinit`.
+    pub fn init(allocator: std.mem.Allocator, stdlib_roots: []const []const u8) Owners {
+        return .{ .allocator = allocator, .stdlib_roots = stdlib_roots };
+    }
+
+    pub fn deinit(self: *Owners) void {
+        var it = self.modules.valueIterator();
+        while (it.next()) |ids| self.allocator.free(ids.*);
+        self.modules.deinit(self.allocator);
+        self.files.deinit(self.allocator);
+    }
+
+    /// `declaredIn(contract, file, stdlib_roots)`.
+    pub fn declares(self: *Owners, contract: Contract, file: ?[]const u8) bool {
+        const f = file orelse return false;
+        const file_gop = self.files.getOrPut(self.allocator, f) catch @panic("out of memory");
+        if (!file_gop.found_existing) file_gop.value_ptr.* = imports.fileIdentity(self.allocator, f);
+        const own = file_gop.value_ptr.* orelse return false;
+        const module_gop = self.modules.getOrPut(self.allocator, contract.module) catch @panic("out of memory");
+        if (!module_gop.found_existing) {
+            const ids = self.allocator.alloc(?imports.FileIdentity, self.stdlib_roots.len) catch @panic("out of memory");
+            for (ids, self.stdlib_roots) |*id, root| {
+                const candidate = candidatePath(self.allocator, root, contract.module) catch @panic("out of memory");
+                defer self.allocator.free(candidate);
+                id.* = imports.fileIdentity(self.allocator, candidate);
+            }
+            module_gop.value_ptr.* = ids;
+        }
+        for (module_gop.value_ptr.*) |candidate| {
+            if (candidate) |id| if (std.meta.eql(id, own)) return true;
+        }
+        return false;
+    }
+};
+
 pub fn isAtName(name: []const u8) bool {
     return name.len > 0 and name[0] == '@';
+}
+
+/// True when the contract `name` is a member of the `@`-rooted scope `path`
+/// or of a scope nested in it: `@comptime.fs.open` is in `@comptime` and in
+/// `@comptime.fs`. A module that declares such a contract may declare a block
+/// of that scope, and no other module may.
+pub fn inScope(name: []const u8, path: []const u8) bool {
+    return name.len > path.len + 1 and std.mem.startsWith(u8, name, path) and name[path.len] == '.';
 }
 
 test "every contract is found by its own name" {
@@ -516,6 +583,14 @@ test "every contract is found by its own name" {
         try std.testing.expect(isAtName(e.name));
     }
     try std.testing.expect(find("@NotAContract") == null);
+}
+
+test "a scoped contract is in its scope and in each enclosing scope" {
+    try std.testing.expect(inScope("@comptime.fs.open", "@comptime"));
+    try std.testing.expect(inScope("@comptime.fs.open", "@comptime.fs"));
+    try std.testing.expect(!inScope("@comptime.fs.open", "@comptime.f"));
+    try std.testing.expect(!inScope("@comptime.malloc", "@comptime.fs"));
+    try std.testing.expect(!inScope("@comptime", "@comptime"));
 }
 
 test "the @SourceSite shape is the one lowering builds" {
@@ -584,7 +659,7 @@ test "the recognized field spellings are the ones the compiler matches on" {
     const want = [_]struct { name: []const u8, fields: []const []const u8 }{
         .{ .name = "@BuildShape", .fields = &.{ "staticExpressions", "dynamicRegions", "knownBytes", "maxAlignment" } },
         .{ .name = "@Closure", .fields = &.{ "fnPtr", "env" } },
-        .{ .name = "@Protocol", .fields = &.{ "ctx", "typeId" } },
+        .{ .name = "@Interface", .fields = &.{ "ctx", "typeId" } },
         .{ .name = "@Any", .fields = &.{ "data", "typeId" } },
     };
     for (want) |w| {
@@ -616,6 +691,27 @@ test "declaredIn proves nothing without a library root" {
     const c = find("@SourceSite").?;
     try std.testing.expect(!declaredIn(std.testing.allocator, c, "library/modules/std/core.sx", &.{}));
     try std.testing.expect(!declaredIn(std.testing.allocator, c, null, &.{}));
+}
+
+test "Owners gives the answers of declaredIn, also when it asks its memo" {
+    const corpus_paths = @import("corpus_paths");
+    const a = std.testing.allocator;
+    const roots: []const []const u8 = &.{corpus_paths.library_dir};
+    const c = find("@SourceSite").?;
+    const owner = try std.fs.path.join(a, &.{ corpus_paths.library_dir, c.module });
+    defer a.free(owner);
+    const other = try std.fs.path.join(a, &.{ corpus_paths.library_dir, "modules/std.sx" });
+    defer a.free(other);
+    try std.testing.expect(declaredIn(a, c, owner, roots));
+    try std.testing.expect(!declaredIn(a, c, other, roots));
+
+    var owners = Owners.init(a, roots);
+    defer owners.deinit();
+    for (0..2) |_| {
+        try std.testing.expect(owners.declares(c, owner));
+        try std.testing.expect(!owners.declares(c, other));
+        try std.testing.expect(!owners.declares(c, null));
+    }
 }
 
 test "std/target/cpu.sx declares the fields of src/cpu_features.zig, in its order" {

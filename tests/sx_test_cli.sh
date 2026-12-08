@@ -46,7 +46,7 @@ privScope :: scope {
 
 @test("host isTest", stage = .comptime) {
     try test.expect(@host.isTest);
-    try test.expect(@isComptime());
+    try test.expect(@comptime.active);
 }
 
 @test("static skip", skip = "not enabled") {

@@ -535,7 +535,7 @@ fn writeType(id: TypeId, tt: *const TypeTable, writer: Writer) !void {
             }
             try writer.writeAll(") -> ");
             try writeType(f.ret, tt, writer);
-            if (f.call_conv == .c) try writer.writeAll(" abi(.c)");
+            try writer.writeAll(f.call_conv.typeSuffix());
         },
         .signed, .unsigned => try writer.print("{f}", .{tt.integerLayout(id).?}),
         .closure => |c| {

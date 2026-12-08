@@ -934,7 +934,7 @@ pub const ProtocolResolver = struct {
             {
                 if (proto.decl.kind == .erased) {
                     if (self.l.diagnostics) |d|
-                        d.addFmt(.err, decl.span, "'{s}' is an interface handle, not a concrete conformer — 'p.({s})' is the conversion", .{ ib.target_type, proto_name });
+                        d.addFmt(.err, decl.span, "'{s}' is an interface handle, not a concrete conformer — 'p as {s}' is the conversion", .{ ib.target_type, proto_name });
                     self.l.registered_protocol_impls.put(ib, {}) catch @panic("out of memory");
                     return;
                 }

@@ -1,6 +1,6 @@
 //! The comptime `compiler` library's name registry — the curated set of the
 //! compiler's own functions reachable from comptime sx via
-//! `abi(.zig) extern compiler`.
+//! `@extern(compiler)`.
 //!
 //! **This registry IS the safety boundary.** Only the names registered here are
 //! bindable from user comptime code; a name not on the export list is rejected
@@ -14,7 +14,7 @@
 
 const std = @import("std");
 
-/// The name of the only compiler library. A `fn abi(.zig) extern <lib>` with a
+/// The name of the only compiler library. A function `@extern(<lib>)` with a
 /// different `<lib>` is rejected — `compiler` is the sole comptime bind source.
 pub const lib_name = "compiler";
 

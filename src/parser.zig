@@ -76,6 +76,10 @@ pub const Parser = struct {
     /// the way `;` does. Cleared by every nested block.
     comma_separates_items: bool = false,
     in_defer_body: bool = false,
+    /// The depth of the enclosing scope blocks of an `@`-rooted scope
+    /// (`@comptime :: scope { fs :: scope { … } }`). There a member
+    /// signature with no body is a compiler-owned function.
+    in_at_scope: u32 = 0,
     /// Set for the statement just parsed: true when it is an EXPRESSION
     /// statement, whose value the enclosing block can hand on (`endExprStatement`);
     /// false for a declaration (`endDeclaration`). `parseBlock` reads it after the
@@ -96,6 +100,9 @@ pub const Parser = struct {
     /// True while parsing a parameter's default expression — the one place
     /// `@caller` may be written.
     in_param_default: bool = false,
+    /// False while parsing the target type of `as` / `as?`: there a `/` after
+    /// a `$T` binder is division, not a bound list (`x as $T / 2`).
+    allow_type_bounds: bool = true,
 
     /// Lexes `source` and owns the resulting list from `allocator`.
     pub fn init(allocator: std.mem.Allocator, source: [:0]const u8) error{OutOfMemory}!Parser {
@@ -298,6 +305,11 @@ pub const Parser = struct {
     fn parseScopeDecl(self: *Parser, name: []const u8, name_span: ast.Span, start: u32, is_raw: bool) anyerror!*Node {
         try self.expect(.kw_scope);
         try self.expect(.l_brace);
+        const at_rooted = self.in_at_scope > 0 or contracts.isAtName(name);
+        if (at_rooted) self.in_at_scope += 1;
+        defer if (at_rooted) {
+            self.in_at_scope -= 1;
+        };
         var decls = std.ArrayList(*Node).empty;
         while (self.tokens.tag(self.tok) != .r_brace and !self.atEof()) {
             try decls.append(self.allocator, try self.parseTopLevel());
@@ -446,7 +458,7 @@ pub const Parser = struct {
             }
         }
 
-        // Runtime-class binding: `Name :: @JniClass("path", extends = Super, implements = .[I], main = true) extern { … }`
+        // Runtime-class binding: `Name :: @JniClass("path", extends = Super, implements = .[I], main = true) @extern() { … }`
         if (self.tokens.tag(self.tok) == .at_identifier) {
             if (self.runtimeKindForAtName(self.tokens.slice(self.tok))) |kind| {
                 return self.parseRuntimeClassDecl(name, start_pos, kind, name_is_raw);
@@ -484,6 +496,11 @@ pub const Parser = struct {
         // ahead of the function-definition heuristic, which reads a bodyless
         // `(types) -> R` as a function-type alias.
         if (name.len > 0 and name[0] == '@' and self.tokens.tag(self.tok) == .l_paren) {
+            return self.parseAtFnDecl(name, name_span, start_pos, name_is_raw);
+        }
+        // A member of an `@`-rooted scope is a compiler-owned function too: the
+        // sigil of the scope covers its members.
+        if (placement == .module and self.in_at_scope > 0 and self.tokens.tag(self.tok) == .l_paren) {
             return self.parseAtFnDecl(name, name_span, start_pos, name_is_raw);
         }
 
@@ -571,36 +588,20 @@ pub const Parser = struct {
         // After `name :`
         // Parse type
         const type_node = try self.parseTypeExpr();
+        const attrs = try self.parseBindingAttributes();
+        const linkage: Linkage = attrs.linkage orelse .{ .modifier = .none };
+        const is_extern = linkage.modifier == .extern_;
+        const is_export = linkage.modifier == .export_;
 
-        if (self.atStatementEnd()) {
-            // name : type; is name : type = @default;
-            const value = try self.allocator.create(Node);
-            value.* = .{ .span = type_node.span, .data = .{ .default_value = {} } };
-            try self.expectStatementEnd();
-            return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .colon) {
-            // name : type : value; (typed constant)
-            self.advance();
-            const value = try self.parseExpr();
-            try self.endDeclaration(value);
-            return try self.createNode(start_pos, .{ .const_decl = .{ .name = name, .type_annotation = type_node, .value = value, .name_span = name_span, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .equal) {
-            // name : type = value; (typed variable)
-            self.advance();
-            const value = try self.parseExpr();
-            try self.endDeclaration(value);
-            return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
-        }
-
-        if (self.tokens.tag(self.tok) == .kw_extern) {
-            // name : type extern [LIB] ["csym"];   (extern data global, resolved
+        if (is_extern) {
+            // name : type @extern(LIB, "csym");   (extern data global, resolved
             // at link time)
-            self.advance();
-            const tail = try self.parseLinkageTail(true);
+            if (attrs.storage.section != null or attrs.storage.alignment != null) {
+                const at = if (attrs.storage.alignment) |alignment| alignment.span else attrs.storage.section_span;
+                return self.failAt(at, "'@align' and '@section' place storage: an '@extern' binding has none");
+            }
+            if (!self.atStatementEnd())
+                return self.fail("an '@extern' binding has no value: end it with ';'");
             try self.expectStatementEnd();
             return try self.createNode(start_pos, .{ .var_decl = .{
                 .name = name,
@@ -608,13 +609,123 @@ pub const Parser = struct {
                 .type_annotation = type_node,
                 .value = null,
                 .is_extern = true,
-                .extern_lib = tail.lib,
-                .extern_name = tail.name,
+                .extern_lib = linkage.lib,
+                .extern_name = linkage.name,
                 .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .linkage_span = attrs.linkage_span,
             } });
         }
 
-        return self.fail("expected ':', '=', ';', or 'extern' after type annotation");
+        if (self.atStatementEnd()) {
+            // name : type; is name : type = @default;
+            const value = try self.allocator.create(Node);
+            value.* = .{ .span = type_node.span, .data = .{ .default_value = {} } };
+            try self.expectStatementEnd();
+            return try self.createNode(start_pos, .{ .var_decl = .{
+                .name = name,
+                .name_span = name_span,
+                .type_annotation = type_node,
+                .value = value,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+                .linkage_span = attrs.linkage_span,
+            } });
+        }
+
+        if (self.tokens.tag(self.tok) == .colon) {
+            // name : type : value; (typed constant)
+            self.advance();
+            const value = try self.parseExpr();
+            try self.endDeclaration(value);
+            return try self.createNode(start_pos, .{ .const_decl = .{
+                .name = name,
+                .type_annotation = type_node,
+                .value = value,
+                .name_span = name_span,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+            } });
+        }
+
+        if (self.tokens.tag(self.tok) == .equal) {
+            // name : type = value; (typed variable)
+            self.advance();
+            const value = try self.parseExpr();
+            try self.endDeclaration(value);
+            return try self.createNode(start_pos, .{ .var_decl = .{
+                .name = name,
+                .name_span = name_span,
+                .type_annotation = type_node,
+                .value = value,
+                .is_raw = name_is_raw,
+                .storage = attrs.storage,
+                .is_export = is_export,
+                .export_name = linkage.name,
+                .linkage_span = attrs.linkage_span,
+            } });
+        }
+
+        return self.fail("expected ':', '=', ';', '@align(…)', '@section(…)', '@export(…)' or '@extern(…)' after type annotation");
+    }
+
+    const BindingAttributes = struct {
+        storage: ast.StorageAttrs = .{},
+        linkage: ?Linkage = null,
+        linkage_span: ast.Span = .{ .start = 0, .end = 0 },
+    };
+
+    /// The `@align(N)`, `@section("…")` and `@export(…)` or `@extern(…)`
+    /// attributes after a binding's type, in any order, each at most once.
+    fn parseBindingAttributes(self: *Parser) anyerror!BindingAttributes {
+        var out: BindingAttributes = .{};
+        while (true) {
+            const ann_start = self.tokens.start(self.tok);
+            switch (self.tokens.tag(self.tok)) {
+                .at_align, .at_section => try self.parseStorageAttr(&out.storage, "a binding"),
+                .at_extern, .at_export => {
+                    if (out.linkage) |prior| {
+                        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+                        if (is_extern != (prior.modifier == .extern_))
+                            return self.fail("conflicting linkage: '@extern' and '@export' cannot be combined — a declaration is either an import ('@extern') or a definition ('@export')");
+                        return self.fail(if (is_extern) "a binding takes one '@extern(…)'" else "a binding takes one '@export(…)'");
+                    }
+                    out.linkage = try self.parseLinkage(.lib_and_symbol);
+                    out.linkage_span = .{ .start = ann_start, .end = self.tokens.end(self.tokens.prev(self.tok)) };
+                },
+                else => return out,
+            }
+        }
+    }
+
+    /// One `@align(N)` or `@section("…")`, the attribute token current, into
+    /// `storage`. `owner` names the declaration kind in the diagnostics.
+    fn parseStorageAttr(self: *Parser, storage: *ast.StorageAttrs, comptime owner: []const u8) anyerror!void {
+        const ann_start = self.tokens.start(self.tok);
+        if (self.tokens.tag(self.tok) == .at_align) {
+            if (storage.alignment != null) return self.fail(owner ++ " takes one '@align(…)'");
+            self.advance();
+            try self.expect(.l_paren);
+            storage.alignment = try self.parseExpr();
+            try self.expect(.r_paren);
+            return;
+        }
+        if (storage.section != null) return self.fail(owner ++ " takes one '@section(…)'");
+        self.advance();
+        try self.expect(.l_paren);
+        if (self.tokens.tag(self.tok) != .string_literal)
+            return self.fail("'@section' takes the section name as a string literal: '@section(\".text.boot\")'");
+        const raw = self.tokens.slice(self.tok);
+        const section = raw[1 .. raw.len - 1];
+        if (section.len == 0) return self.fail("'@section' takes a section name that is not empty");
+        self.advance();
+        try self.expect(.r_paren);
+        storage.section = section;
+        storage.section_span = .{ .start = ann_start, .end = self.tokens.end(self.tokens.prev(self.tok)) };
     }
 
     /// Parse a function/method/lambda/closure/fn-pointer return type.
@@ -819,7 +930,7 @@ pub const Parser = struct {
                     .index = idx_val,
                 } });
             }
-            const pc = try self.parseBoundList();
+            const pc: []const *Node = if (self.allow_type_bounds) try self.parseBoundList() else &.{};
             return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = true, .binder = .sigil, .protocol_constraints = pc } });
         }
         // Function type: (ParamTypes) -> ReturnType
@@ -920,14 +1031,17 @@ pub const Parser = struct {
                 self.advance(); // skip '->'
                 const return_type = try self.parseFnReturnType();
                 const abi = try self.parseOptionalAbi();
-                // A type has no linkage slot, so `abi(.c)` is the only spelling
+                // A type has no linkage slot, so `@abi(.c)` is the only spelling
                 // that gives the tail its C signature.
                 if (is_c_variadic) {
-                    if (abi == .naked) {
-                        return self.failAt(tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use 'abi(.c)'");
+                    if (abi == .naked or abi == .win64) {
+                        return self.failAt(tail_span, if (abi == .naked)
+                            "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)'"
+                        else
+                            "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)'");
                     }
                     if (abi != .c) {
-                        return self.failAt(tail_span, "a C-variadic '...' tail requires 'abi(.c)'");
+                        return self.failAt(tail_span, "a C-variadic '...' tail requires '@abi(.c)'");
                     }
                 }
                 return try self.createNode(start, .{ .function_type_expr = .{
@@ -1232,13 +1346,14 @@ pub const Parser = struct {
             // An arg is either a TYPE (`f32`, `*T`, `[]u8`, `List(T)`) or a
             // compile-time integer expression in a value position — a
             // `@Vector` lane count or a generic `$N: u32` arg: `@Vector(N, f32)`,
-            // `@Vector(M + 1, f32)`. Parse the primary as a literal / type,
-            // then continue as a const-int expression iff an arithmetic
-            // operator follows. A complete type arg is always followed by
+            // `@Vector(M + 1, f32)`, `@Vector(1 << 2, f32)`. Parse the primary
+            // as a literal / type, then continue as a const-int expression iff
+            // an operator follows. A complete type arg is always followed by
             // `,` / `)`, so `parseBinaryRhs` is a no-op for plain types and
-            // the continuation is unambiguous; `Prec.additive` bounds it to
-            // `+ - * / %`. The shared evaluator folds the expression; a
-            // non-const value position is diagnosed during lowering.
+            // the continuation is unambiguous; `Prec.bit_or` bounds it to the
+            // arithmetic, shift and bitwise tiers and the ones above them. The
+            // shared evaluator folds the expression; a non-const value
+            // position is diagnosed during lowering.
             var arg: *Node = undefined;
             if (self.tokens.tag(self.tok) == .dot and self.peekTag(1) == .identifier) {
                 // An enum literal is a CHOICE argument — the signedness of
@@ -1276,7 +1391,7 @@ pub const Parser = struct {
             } else {
                 arg = try self.parseTypeExpr();
             }
-            arg = try self.parseBinaryRhs(arg, Prec.additive, .bit_or);
+            arg = try self.parseBinaryRhs(arg, Prec.bit_or, .bit_or);
             try args.append(self.allocator, arg);
         }
         try self.expect(.r_paren);
@@ -1583,13 +1698,25 @@ pub const Parser = struct {
         open_variant_span: ?ast.Span,
     ) anyerror!*Node {
 
-        // Optional `struct abi(.c) extern <lib> { … }` annotation.
-        const struct_abi = try self.parseOptionalAbi();
-        const struct_extern = self.parseOptionalExternExport();
-        var struct_extern_lib: ?[]const u8 = null;
-        if (struct_extern != .none) {
-            struct_extern_lib = (try self.parseLinkageTail(false)).lib;
-        }
+        // Optional `struct @abi(.c) @extern(LIB) { … }` attributes, in either
+        // order.
+        var struct_abi: ?ast.ABI = null;
+        var struct_linkage: ?Linkage = null;
+        while (true) switch (self.tokens.tag(self.tok)) {
+            .at_abi => {
+                if (struct_abi != null) return self.fail("a struct takes one '@abi(…)'");
+                const abi_start = self.tokens.start(self.tok);
+                struct_abi = try self.parseOptionalAbi();
+                if (struct_abi == .win64)
+                    return self.failAt(.{ .start = abi_start, .end = self.tokens.start(self.tok) }, "'@abi(.win64)' is a calling convention: a struct takes '@abi(.c)'");
+            },
+            .at_extern, .at_export => {
+                if (struct_linkage != null) return self.fail("a struct takes one '@extern(…)' or '@export(…)'");
+                struct_linkage = try self.parseLinkage(.lib);
+            },
+            else => break,
+        };
+        const struct_extern_lib: ?[]const u8 = if (struct_linkage) |l| l.lib else null;
 
         // Optional type params: struct($N: u32, $T: Type) { ... }
         var type_params = std.ArrayList(ast.StructTypeParam).empty;
@@ -1818,7 +1945,7 @@ pub const Parser = struct {
             .type_params = try type_params.toOwnedSlice(self.allocator),
             .methods = try methods.toOwnedSlice(self.allocator),
             .constants = try constants.toOwnedSlice(self.allocator),
-            .abi = struct_abi,
+            .abi = struct_abi orelse .default,
             .extern_lib = struct_extern_lib,
             .is_raw = name_is_raw,
             .open_variant_of = open_variant_of,
@@ -2251,13 +2378,12 @@ pub const Parser = struct {
             return self.fail("'main = true' is only legal on @JniClass or @ObjcClass");
         }
 
-        // Postfix `extern` / `export` after the constructor:
-        //   `… extern { … }`  ⇒ reference an existing runtime class.
-        //   `… export { … }`  ⇒ define + register a new sx class (the default).
+        // `@extern()` / `@export()` after the constructor:
+        //   `… @extern() { … }`  ⇒ reference an existing runtime class.
+        //   `… @export() { … }`  ⇒ define + register a new sx class (the default).
         var is_extern_eff = false;
-        if (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export) {
-            is_extern_eff = self.tokens.tag(self.tok) == .kw_extern;
-            self.advance();
+        if (self.tokens.tag(self.tok) == .at_extern or self.tokens.tag(self.tok) == .at_export) {
+            is_extern_eff = (try self.parseLinkage(.none)).modifier == .extern_;
         }
 
         try self.expect(.l_brace);
@@ -2933,12 +3059,12 @@ pub const Parser = struct {
     /// `@NAME :: (params) [-> R] { body }` or, where the implementation is the
     /// compiler's, `@NAME :: (params) [-> R];`. A bodyless declaration takes
     /// the `.intrinsic_expr` body node, so every downstream consumer reads one
-    /// shape. Either form carries no ABI,
-    /// linkage, `ufcs`, or accessor modifier.
+    /// shape. Either form carries no ABI, linkage or `ufcs` modifier. A getter
+    /// with no parameter (`active :: () -> bool @get;`) is read without `()`.
     fn parseAtFnDecl(self: *Parser, name: []const u8, name_span: ast.Span, start_pos: u32, name_is_raw: bool) anyerror!*Node {
         const list = try self.parseParams();
         if (list.is_c_variadic) {
-            return self.failAt(list.tail_span, "a C-variadic '...' tail requires 'abi(.c)', 'extern', or 'export'");
+            return self.failAt(list.tail_span, "a C-variadic '...' tail requires '@abi(.c)', '@extern(…)', or '@export(…)'");
         }
         const params = list.params;
 
@@ -2946,6 +3072,14 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok) == .arrow) {
             self.advance();
             return_type = try self.parseFnReturnType();
+        }
+
+        var is_get = false;
+        if (self.tokens.tag(self.tok) == .at_get) {
+            if (params.len != 0) return self.fail("an '@get' compiler-owned function takes no parameter");
+            if (return_type == null) return self.fail("an '@get' compiler-owned function returns a value: add '-> T'");
+            is_get = true;
+            self.advance();
         }
 
         const body = if (self.tokens.tag(self.tok) == .l_brace)
@@ -2965,6 +3099,7 @@ pub const Parser = struct {
             .type_params = type_params,
             .name_span = name_span,
             .is_raw = name_is_raw,
+            .is_get = is_get,
         } });
     }
 
@@ -3000,52 +3135,39 @@ pub const Parser = struct {
                 return self.fail("a '@set' accessor takes exactly the receiver and one value parameter");
         }
 
-        const cpu = try self.parseFnAnnotations();
-        const abi = cpu.abi orelse .default;
-        const extern_export = self.parseOptionalExternExport();
-        if (cpu.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
-            return self.failAt(cpu.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
-
-        // `extern` and `export` are mutually exclusive — one declaration is either
-        // an import or a definition, never both. Reject the redundant second keyword
-        // with a clear message rather than the bare "expected ';'" the body parser
-        // would otherwise emit.
-        if (extern_export != .none and (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export)) {
-            return self.fail("conflicting linkage: 'extern' and 'export' cannot be combined — a declaration is either an import ('extern') or a definition ('export')");
-        }
+        const ann = try self.parseFnAnnotations();
+        const abi = ann.abi orelse .default;
+        const linkage: Linkage = ann.linkage orelse .{ .modifier = .none };
+        const extern_export = linkage.modifier;
+        if (ann.llvm_intrinsic != null and (abi != .default or extern_export != .none or is_get or is_set))
+            return self.failAt(ann.llvm_intrinsic_span, "an '@intrinsic' declaration takes no ABI, linkage or accessor modifier");
+        if ((ann.llvm_intrinsic != null or extern_export == .extern_) and (ann.storage.alignment != null or ann.storage.section != null))
+            return self.fail("'@align' and '@section' place a function body: an '@extern' or '@intrinsic' declaration has none");
 
         // A `...` tail is legal only on an EFFECTIVE-C SIGNATURE: a
-        // definition carrying `abi(.c)` or `export`, or an `extern` declaration.
-        // Every one of those emits the C shape with no implicit sx context.
+        // definition carrying `@abi(.c)` or `@export(…)`, or an `@extern(…)`
+        // declaration. Every one of those emits the C shape with no implicit
+        // sx context.
         if (param_list.is_c_variadic) {
-            if (abi == .naked) {
-                return self.failAt(param_list.tail_span, "a C-variadic '...' tail cannot use explicit ABI '.naked'; use 'abi(.c)' or omit it on an 'extern' or 'export'");
+            if (abi == .naked or abi == .win64) {
+                return self.failAt(param_list.tail_span, if (abi == .naked)
+                    "a C-variadic '...' tail cannot use explicit ABI '.naked'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'"
+                else
+                    "a C-variadic '...' tail cannot use explicit ABI '.win64'; use '@abi(.c)' or omit it on an '@extern(…)' or '@export(…)'");
             }
             if (abi != .c and extern_export == .none) {
-                return self.failAt(param_list.tail_span, "a C-variadic '...' tail requires 'abi(.c)', 'extern', or 'export'");
+                return self.failAt(param_list.tail_span, "a C-variadic '...' tail requires '@abi(.c)', '@extern(…)', or '@export(…)'");
             }
-        }
-
-        // Optional `[LIB] ["csym"]` tail after extern/export — a library-alias
-        // ident then a C symbol-name string, both optional (mirrors
-        // `extern LIB "csym"`). Stored on extern_lib/extern_name; the rename
-        // is consumed in `declareFunction`, the lib reference in Part B.
-        var extern_lib: ?[]const u8 = null;
-        var extern_name: ?[]const u8 = null;
-        if (extern_export != .none) {
-            const tail = try self.parseLinkageTail(true);
-            extern_lib = tail.lib;
-            extern_name = tail.name;
         }
 
         // Body: block `{ ... }`, arrow `=> expr;`, or #compiler marker.
-        // An `extern` import has NO body — just `;`. The extern_export modifier
+        // An `@extern` import has NO body — just `;`. The extern_export modifier
         // carries the linkage; we synthesize an empty block as the (non-optional)
         // body placeholder, and lowering routes on the modifier rather than this
-        // block (no `*_expr` node — naming-constraint rule). `export` keeps its
+        // block (no `*_expr` node — naming-constraint rule). `@export` keeps its
         // `{ … }` body and flows through the normal chain below.
         var is_arrow = false;
-        const body = if (cpu.llvm_intrinsic != null) blk: {
+        const body = if (ann.llvm_intrinsic != null) blk: {
             if (self.tokens.tag(self.tok) != .semicolon)
                 return self.fail("an '@intrinsic' declaration has no body: the LLVM intrinsic is its implementation");
             const semi_start = self.tokens.start(self.tok);
@@ -3080,29 +3202,33 @@ pub const Parser = struct {
             .is_arrow = is_arrow,
             .abi = abi,
             .extern_export = extern_export,
-            .extern_lib = extern_lib,
-            .extern_name = extern_name,
+            .extern_lib = linkage.lib,
+            .extern_name = linkage.name,
             .name_span = name_span,
             .is_raw = name_is_raw,
             .is_get = is_get,
             .is_set = is_set,
             .is_c_variadic = param_list.is_c_variadic,
-            .llvm_intrinsic = cpu.llvm_intrinsic,
-            .llvm_intrinsic_span = cpu.llvm_intrinsic_span,
-            .cpu_require = cpu.require,
-            .cpu_enable = cpu.enable,
+            .llvm_intrinsic = ann.llvm_intrinsic,
+            .llvm_intrinsic_span = ann.llvm_intrinsic_span,
+            .cpu_require = ann.require,
+            .cpu_enable = ann.enable,
+            .storage = ann.storage,
         } });
     }
 
     const FnAnnotations = struct {
         abi: ?ast.ABI = null,
+        linkage: ?Linkage = null,
         llvm_intrinsic: ?[]const u8 = null,
         llvm_intrinsic_span: ast.Span = .{ .start = 0, .end = 0 },
         require: ?ast.CpuFeatureSet = null,
         enable: ?ast.CpuFeatureSet = null,
+        storage: ast.StorageAttrs = .{},
     };
 
-    /// The `abi(…)`, `@intrinsic("llvm.…")`, `@cpu.require(…)` and
+    /// The `@abi(…)`, `@align(N)`, `@section("…")`, `@extern(…)` or
+    /// `@export(…)`, `@intrinsic("llvm.…")`, `@cpu.require(…)` and
     /// `@cpu.enable(…)` annotations after a function's return type, in any
     /// order, each at most once.
     fn parseFnAnnotations(self: *Parser) anyerror!FnAnnotations {
@@ -3110,9 +3236,19 @@ pub const Parser = struct {
         while (true) {
             const ann_start = self.tokens.start(self.tok);
             switch (self.tokens.tag(self.tok)) {
-                .kw_abi => {
-                    if (out.abi != null) return self.fail("a function takes one 'abi(…)'");
+                .at_abi => {
+                    if (out.abi != null) return self.fail("a function takes one '@abi(…)'");
                     out.abi = try self.parseOptionalAbi();
+                },
+                .at_align, .at_section => try self.parseStorageAttr(&out.storage, "a function"),
+                .at_extern, .at_export => {
+                    if (out.linkage) |prior| {
+                        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+                        if (is_extern != (prior.modifier == .extern_))
+                            return self.fail("conflicting linkage: '@extern' and '@export' cannot be combined — a declaration is either an import ('@extern') or a definition ('@export')");
+                        return self.fail(if (is_extern) "a function takes one '@extern(…)'" else "a function takes one '@export(…)'");
+                    }
+                    out.linkage = try self.parseLinkage(.lib_and_symbol);
                 },
                 .at_intrinsic => {
                     if (out.llvm_intrinsic != null) return self.fail("a function takes one '@intrinsic'");
@@ -3274,7 +3410,7 @@ pub const Parser = struct {
             self.advance();
             const param_list = try self.parseParamsUntil(.pipe);
             if (param_list.is_c_variadic) {
-                return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R abi(.c)'; Closure values carry an sx environment");
+                return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R @abi(.c)'; Closure values carry an sx environment");
             }
             params = param_list.params;
             env = try self.parseEnv();
@@ -3607,40 +3743,8 @@ pub const Parser = struct {
     }
 
     fn parseBinary(self: *Parser, min_prec: u8, pipe: PipeRole) anyerror!*Node {
-        const lhs = try self.parseCatchExpr(pipe);
+        const lhs = try self.parseUnary(pipe);
         return self.parseBinaryRhs(lhs, min_prec, pipe);
-    }
-
-    /// `catch_expr = unary ('catch' ('|' IDENT '|')? expr)?` — the operand
-    /// tier a binary operator takes, so the handler covers the whole unary in
-    /// front of it (`try foo() catch 0` is `(try foo()) catch 0`). The body is
-    /// a whole expression, so nothing to the `catch`'s right is outside it. A
-    /// `|` after `catch` opens the binding, never a closure literal.
-    fn parseCatchExpr(self: *Parser, pipe: PipeRole) anyerror!*Node {
-        const operand = try self.parseUnary(pipe);
-        if (self.tokens.tag(self.tok) != .kw_catch) return operand;
-        self.advance(); // consume 'catch'
-        var binding: ?[]const u8 = null;
-        var binding_span: ?ast.Span = null;
-        var binding_is_raw = false;
-        if (self.tokens.tag(self.tok) == .pipe) {
-            const name = self.tokens.next(self.tok);
-            if (self.tokens.tag(name) != .identifier or self.tokens.tag(self.tokens.next(name)) != .pipe) {
-                return self.fail("after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`");
-            }
-            binding = self.tokens.slice(name);
-            binding_span = .{ .start = self.tokens.start(name), .end = self.tokens.end(name) };
-            binding_is_raw = self.tokens.flagsOf(name).is_raw;
-            self.tok = self.tokens.next(self.tokens.next(name));
-        }
-        const body = try self.parseExprRole(pipe);
-        return try self.createNode(operand.span.start, .{ .catch_expr = .{
-            .operand = operand,
-            .binding = binding,
-            .binding_span = binding_span,
-            .binding_is_raw = binding_is_raw,
-            .body = body,
-        } });
     }
 
     fn parseBinaryRhs(self: *Parser, initial_lhs: *Node, min_prec: u8, pipe: PipeRole) anyerror!*Node {
@@ -3649,7 +3753,37 @@ pub const Parser = struct {
         while (true) {
             if (pipe == .closer and self.tokens.tag(self.tok) == .pipe) break;
 
-            // Null coalescing: expr ?? default
+            // `expr catch (|e|)? fallback`, right-associative: the fallback
+            // takes a following `catch`, and an operator below the tier ends
+            // it. A `|` after `catch` opens the binding, never a closure
+            // literal.
+            if (self.tokens.tag(self.tok) == .kw_catch and Prec.catch_op >= min_prec) {
+                self.advance();
+                var binding: ?[]const u8 = null;
+                var binding_span: ?ast.Span = null;
+                var binding_is_raw = false;
+                if (self.tokens.tag(self.tok) == .pipe) {
+                    const name = self.tokens.next(self.tok);
+                    if (self.tokens.tag(name) != .identifier or self.tokens.tag(self.tokens.next(name)) != .pipe) {
+                        return self.fail("after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`");
+                    }
+                    binding = self.tokens.slice(name);
+                    binding_span = .{ .start = self.tokens.start(name), .end = self.tokens.end(name) };
+                    binding_is_raw = self.tokens.flagsOf(name).is_raw;
+                    self.tok = self.tokens.next(self.tokens.next(name));
+                }
+                const body = try self.parseBinary(Prec.catch_op, pipe);
+                lhs = try self.createNode(lhs.span.start, .{ .catch_expr = .{
+                    .operand = lhs,
+                    .binding = binding,
+                    .binding_span = binding_span,
+                    .binding_is_raw = binding_is_raw,
+                    .body = body,
+                } });
+                continue;
+            }
+
+            // `expr ?? default`, right-associative.
             if (self.tokens.tag(self.tok) == .question_question and Prec.null_coalesce >= min_prec) {
                 self.advance();
                 const rhs = try self.parseBinary(Prec.null_coalesce, pipe);
@@ -3657,20 +3791,40 @@ pub const Parser = struct {
                 continue;
             }
 
+            // `x as T` / `x as? T`: the `?` glued to `as` makes the checked
+            // query; a spaced `?` opens an optional target (`x as ?u8`).
+            if (self.tokens.tag(self.tok) == .kw_as and Prec.cast >= min_prec) {
+                self.advance();
+                var checked = false;
+                if (self.tokens.tag(self.tok) == .question and self.tokens.flagsOf(self.tok).glued_left) {
+                    checked = true;
+                    self.advance();
+                }
+                const saved_bounds = self.allow_type_bounds;
+                self.allow_type_bounds = false;
+                defer self.allow_type_bounds = saved_bounds;
+                const target = try self.parseTypeExpr();
+                lhs = try self.createNode(lhs.span.start, .{ .cast_expr = .{ .operand = lhs, .type_expr = target, .is_checked = checked } });
+                continue;
+            }
+
             const info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
             if (info.prec < min_prec) break;
 
             const op = info.op;
+            var op_tok = self.tok;
             self.advance();
 
-            const rhs = if (op == .is_op)
-                try self.parseIsTarget()
-            else
-                try self.parseBinary(info.prec + 1, pipe);
+            const rhs = if (op == .is_op) blk: {
+                const saved_bounds = self.allow_type_bounds;
+                self.allow_type_bounds = false;
+                defer self.allow_type_bounds = saved_bounds;
+                const target = try self.parseIsTarget();
+                try self.rejectTighterAfterIs(pipe);
+                break :blk target;
+            } else try self.parseBinary(info.prec + 1, pipe);
 
-            // Chained comparison detection: if op is a comparison and the next
-            // token is also a comparison at the same precedence, accumulate
-            // into a ChainedComparison node.
+            // Comparisons at the tier chain into one ChainedComparison node.
             if (isComparisonOp(op) and self.atComparison()) {
                 var operands = std.ArrayList(*Node).empty;
                 var ops = std.ArrayList(ast.BinaryOp.Op).empty;
@@ -3680,6 +3834,7 @@ pub const Parser = struct {
 
                 while (self.atComparison()) {
                     const chain_info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
+                    op_tok = self.tok;
                     self.advance();
                     const chain_rhs = try self.parseBinary(info.prec + 1, pipe);
                     try operands.append(self.allocator, chain_rhs);
@@ -3693,9 +3848,43 @@ pub const Parser = struct {
             } else {
                 lhs = try self.createNode(lhs.span.start, .{ .binary_op = .{ .op = op, .lhs = lhs, .rhs = rhs } });
             }
+
+            // `is` and `in` share the comparison tier but chain with nothing:
+            // the chain above took every comparison that chains.
+            if (info.prec == Prec.comparison) {
+                const next = binaryInfo(self.tokens.tag(self.tok));
+                if (next != null and next.?.prec == Prec.comparison) {
+                    const first = self.tokens.slice(op_tok);
+                    const second = self.tokens.slice(self.tok);
+                    return self.fail(try std.fmt.allocPrint(
+                        self.allocator,
+                        "`{s}` does not chain with `{s}` — put one comparison in parentheses: `(a {s} b) {s} c`",
+                        .{ second, first, first, second },
+                    ));
+                }
+            }
         }
 
         return lhs;
+    }
+
+    /// The right of `is` is a type, and a type is no operand of an operator
+    /// that binds tighter than `is`. Such an operator needs the test in
+    /// parentheses.
+    fn rejectTighterAfterIs(self: *Parser, pipe: PipeRole) error{ ParseError, OutOfMemory }!void {
+        const tag = self.tokens.tag(self.tok);
+        if (tag == .pipe and pipe == .closer) return;
+        const tighter = switch (tag) {
+            .kw_catch, .question_question, .kw_as => true,
+            else => if (binaryInfo(tag)) |next| next.prec > Prec.comparison else false,
+        };
+        if (!tighter) return;
+        const op = self.tokens.slice(self.tok);
+        return self.fail(try std.fmt.allocPrint(
+            self.allocator,
+            "`{s}` binds tighter than `is` — put the `is` test in parentheses: `(a is T) {s} b`",
+            .{ op, op },
+        ));
     }
 
     fn parseUnary(self: *Parser, pipe: PipeRole) anyerror!*Node {
@@ -3893,13 +4082,7 @@ pub const Parser = struct {
                 if (self.tokens.tag(self.tok) != .dot) break;
             } else if (self.tokens.tag(self.tok) == .dot) {
                 self.advance();
-                if (self.tokens.tag(self.tok) == .l_paren) {
-                    // Postfix cast `expr.(T)`: one type.
-                    self.advance(); // '('
-                    const target = try self.parseTypeExpr();
-                    try self.expect(.r_paren);
-                    expr = try self.createNode(expr.span.start, .{ .postfix_cast = .{ .operand = expr, .type_expr = target } });
-                } else if (self.tokens.tag(self.tok) == .l_brace) {
+                if (self.tokens.tag(self.tok) == .l_brace) {
                     // `expr.{ |s| stmts }` — a self-trailing block binding the
                     // value's pointer to the header name or to `self`. It rides
                     // on a juxtaposition (settling copies it onto the aggregate)
@@ -3974,16 +4157,6 @@ pub const Parser = struct {
                 self.advance();
                 if (self.dotMember()) |member| {
                     expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = member.name, .field_is_raw = member.is_raw, .is_optional = true } });
-                } else if (self.tokens.tag(self.tok) == .l_paren) {
-                    // Optional-chained postfix cast `x?.(T)`: null
-                    // propagates, the cast/assertion applies to the
-                    // payload; the result is `?T`.
-                    self.advance(); // '('
-                    const target = try self.parseTypeExpr();
-                    if (self.tokens.tag(self.tok) == .comma)
-                        return self.fail("a postfix cast '.(T)' takes exactly one type");
-                    try self.expect(.r_paren);
-                    expr = try self.createNode(expr.span.start, .{ .postfix_cast = .{ .operand = expr, .type_expr = target, .is_optional_chain = true } });
                 } else {
                     return self.fail("expected field name after '?.'");
                 }
@@ -4377,8 +4550,7 @@ pub const Parser = struct {
                     return try self.createNode(start, .{ .array_literal = .{ .elements = try elements.toOwnedSlice(self.allocator) } });
                 }
                 // `.( )` is not an aggregate literal: the one aggregate
-                // literal is `.{ … }`. The spelling is reserved for the
-                // postfix cast.
+                // literal is `.{ … }`.
                 if (self.tokens.tag(self.tok) == .l_paren) {
                     return self.fail("'.( )' is not an aggregate literal — write '.{ … }'");
                 }
@@ -4550,44 +4722,9 @@ pub const Parser = struct {
             } });
         }
 
-        // Parse condition above comparison level, leaving comparisons
-        // unconsumed so a chain (`a < b < c`) is collected as one node.
         const saved_if_cond = self.header;
         self.header = .{ .kind = .if_condition, .depth = self.tokens.depth(self.tok) };
-        var condition = try self.parseBinary(Prec.shift, .bit_or);
-
-        // All comparisons (< <= > >= == !=) are at the same precedence.
-        if (self.atComparison()) {
-            var operands = std.ArrayList(*Node).empty;
-            var ops = std.ArrayList(ast.BinaryOp.Op).empty;
-            try operands.append(self.allocator, condition);
-
-            while (self.atComparison()) {
-                const cmp_info = binaryInfo(self.tokens.tag(self.tok)) orelse break;
-                self.advance();
-                const rhs = try self.parseBinary(Prec.shift, .bit_or);
-                try operands.append(self.allocator, rhs);
-                try ops.append(self.allocator, cmp_info.op);
-            }
-
-            if (ops.items.len == 1) {
-                // Single comparison — regular binary_op
-                condition = try self.createNode(condition.span.start, .{ .binary_op = .{
-                    .op = ops.items[0],
-                    .lhs = operands.items[0],
-                    .rhs = operands.items[1],
-                } });
-            } else {
-                // Chained comparison
-                condition = try self.createNode(condition.span.start, .{ .chained_comparison = .{
-                    .operands = try operands.toOwnedSlice(self.allocator),
-                    .ops = try ops.toOwnedSlice(self.allocator),
-                } });
-            }
-        }
-
-        // Handle and/or with proper Pratt precedence
-        condition = try self.parseBinaryRhs(condition, Prec.logical_or, .bit_or);
+        const condition = try self.parseExpr();
         self.header = saved_if_cond;
 
         // Inline form: `if cond then? result (else result)?`. `then` delimits a
@@ -5159,7 +5296,7 @@ pub const Parser = struct {
         // A closure carries an sx environment, so it has no C signature to hang
         // a tail on; the C-variadic function pointer is a function TYPE.
         if (param_list.is_c_variadic) {
-            return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R abi(.c)'; Closure values carry an sx environment");
+            return self.failAt(param_list.tail_span, "C-variadic function pointers use '(fixed, ...) -> R @abi(.c)'; Closure values carry an sx environment");
         }
         const params = param_list.params;
         const env = try self.parseEnv();
@@ -5265,15 +5402,15 @@ pub const Parser = struct {
 
     fn isFunctionDef(self: *Parser) bool {
         const tag = self.peekPastParens() orelse return false;
-        // `(T1, T2) -> R` without a trailing body (`{`, `=>`, or an extern/
+        // `(T1, T2) -> R` without a trailing body (`{`, `=>`, or a linkage/
         // builtin marker) is a function-type literal, not a function def.
         if (tag == .arrow) return self.hasFnBodyAfterArrow();
-        // `kw_extern`/`kw_export`: a postfix linkage modifier (e.g. `f :: () extern;`
-        // with no return type) marks a fn decl just like `abi(...)`.
+        // `@extern(…)`/`@export(…)`: a linkage attribute (e.g. `f :: () @extern();`
+        // with no return type) marks a fn decl just like `@abi(…)`.
         // `@set` is a bodied accessor with NO return type, so it sits directly
         // after `)` (`(self, v) @set { … }`) — a fn-def marker like `{`/`=>`.
-        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .kw_abi or tag == .kw_extern or tag == .kw_export or
-            tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable;
+        return tag == .l_brace or tag == .fat_arrow or tag == .at_set or tag == .at_abi or tag == .at_extern or tag == .at_export or
+            tag == .at_intrinsic or tag == .at_cpu_require or tag == .at_cpu_enable or tag == .at_align or tag == .at_section;
     }
 
     fn hasFnBodyAfterArrow(self: *Parser) bool {
@@ -5323,18 +5460,18 @@ pub const Parser = struct {
             if (self.tokens.tag(self.tok) == .at_get) return true; // `-> R @get => …` is a fn def
             if (self.tokens.tag(self.tok) == .at_set) return true; // `-> R @set { … }` is a fn def
             switch (self.tokens.tag(self.tok)) {
-                .at_intrinsic, .at_cpu_require, .at_cpu_enable => return true,
+                .at_intrinsic, .at_cpu_require, .at_cpu_enable, .at_align, .at_section => return true,
                 else => {},
             }
-            // Postfix linkage modifier after the return type: `-> R extern;` /
-            // `-> R export { … }` (and `-> R abi(.c) extern`). Marks a fn def.
-            if (self.tokens.tag(self.tok) == .kw_extern or self.tokens.tag(self.tok) == .kw_export) return true;
+            // A linkage attribute after the return type: `-> R @extern();` /
+            // `-> R @export() { … }` (and `-> R @abi(.c) @extern()`). Marks a fn def.
+            if (self.tokens.tag(self.tok) == .at_extern or self.tokens.tag(self.tok) == .at_export) return true;
             if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isTypeKeyword() or
-                // `abi(...)` states a convention, not a body: `-> R abi(.c) { … }`
-                // is a definition and `-> R abi(.c);` a function-type alias, so
+                // `@abi(…)` states a convention, not a body: `-> R @abi(.c) { … }`
+                // is a definition and `-> R @abi(.c);` a function-type alias, so
                 // the scan reads through the annotation to whatever follows.
                 // (Its `(`/`.`/name/`)` tokens are already skipped below.)
-                self.tokens.tag(self.tok) == .kw_abi or
+                self.tokens.tag(self.tok) == .at_abi or
                 // A compiler-formed `@Init(T)` is a type spelling like any
                 // other here: skipping it keeps the scan on course to the body
                 // brace, so the decl is classified as a fn DEF and the
@@ -5356,7 +5493,7 @@ pub const Parser = struct {
                 self.tokens.tag(self.tok) == .star or self.tokens.tag(self.tok) == .slash or
                 self.tokens.tag(self.tok) == .percent or self.tokens.tag(self.tok) == .plus or
                 self.tokens.tag(self.tok) == .minus or self.tokens.tag(self.tok) == .question or
-                self.tokens.tag(self.tok) == .bang or
+                self.tokens.tag(self.tok) == .bang or self.tokens.tag(self.tok) == .kw_as or
                 // `|` composes the sets of a channel: `-> !(A | B)`.
                 self.tokens.tag(self.tok) == .pipe or
                 // A named multi-return slot DEFAULT (`-> (sum: i32 = 0, …)`):
@@ -5374,61 +5511,88 @@ pub const Parser = struct {
         return false;
     }
 
+    /// `@abi(.c)` or `@abi(.naked)`; `.default` when the current token is
+    /// not `@abi`.
     fn parseOptionalAbi(self: *Parser) anyerror!ast.ABI {
-        if (self.tokens.tag(self.tok) != .kw_abi) return .default;
+        if (self.tokens.tag(self.tok) != .at_abi) return .default;
         self.advance();
         try self.expect(.l_paren);
-        try self.expect(.dot);
+        if (self.tokens.tag(self.tok) != .dot)
+            return self.fail("'@abi' takes the ABI name: '@abi(.c)', '@abi(.win64)' or '@abi(.naked)'");
+        self.advance();
         if (self.tokens.tag(self.tok) != .identifier)
-            return self.fail("expected ABI name ('.c' or '.naked') after '.'");
+            return self.fail("expected ABI name ('.c', '.win64' or '.naked') after '.'");
         const abi_name = self.tokens.slice(self.tok);
         const abi: ast.ABI = if (std.mem.eql(u8, abi_name, "c"))
             .c
+        else if (std.mem.eql(u8, abi_name, "win64"))
+            .win64
         else if (std.mem.eql(u8, abi_name, "naked"))
             .naked
         else
-            return self.fail("unknown ABI (expected '.c' or '.naked')");
+            return self.fail("unknown ABI (expected '.c', '.win64' or '.naked')");
         self.advance();
         try self.expect(.r_paren);
         return abi;
     }
 
-    const LinkageTail = struct {
+    const Linkage = struct {
+        modifier: ast.ExternExportModifier,
         lib: ?[]const u8 = null,
         name: ?[]const u8 = null,
     };
 
-    /// The `[LIB] ["csym"]` tail after `extern` / `export`. Both slots are
-    /// optional, LIB may be a dotted path, and the declaration's `;` is what
-    /// closes the tail.
-    fn parseLinkageTail(self: *Parser, admits_symbol: bool) !LinkageTail {
-        var tail: LinkageTail = .{};
-        if (self.tokens.tag(self.tok) == .identifier) {
-            tail.lib = (try self.parseQualifiedName()).name;
+    /// The arguments a declaration admits in `@extern(…)` / `@export(…)`.
+    const LinkageArgs = enum {
+        /// A function or a global: `@extern(LIB, "sym")`, either slot
+        /// optional; `@export("sym")`, the slot optional.
+        lib_and_symbol,
+        /// A struct: `@extern(LIB)`, the slot optional; `@export()`.
+        lib,
+        /// A runtime class: `@extern()` or `@export()`.
+        none,
+    };
+
+    /// `@extern(…)` or `@export(…)`, the attribute token current. LIB may be
+    /// a dotted path. An `@export` defines its symbol here, so it names no
+    /// library.
+    fn parseLinkage(self: *Parser, args: LinkageArgs) anyerror!Linkage {
+        const is_extern = self.tokens.tag(self.tok) == .at_extern;
+        self.advance();
+        try self.expect(.l_paren);
+        var out: Linkage = .{ .modifier = if (is_extern) .extern_ else .export_ };
+        const admits_symbol = args == .lib_and_symbol;
+        var wants_symbol = admits_symbol;
+        if (is_extern and args != .none and self.tokens.tag(self.tok) == .identifier) {
+            out.lib = (try self.parseQualifiedName()).name;
+            wants_symbol = admits_symbol and self.tokens.tag(self.tok) == .comma;
+            if (wants_symbol) {
+                self.advance();
+                if (self.tokens.tag(self.tok) != .string_literal)
+                    return self.fail("expected the symbol name as a string literal: '@extern(LIB, \"sym\")'");
+            }
         }
-        if (!admits_symbol) return tail;
-        if (self.tokens.tag(self.tok) == .string_literal) {
+        if (wants_symbol and self.tokens.tag(self.tok) == .string_literal) {
             const raw = self.tokens.slice(self.tok);
-            tail.name = raw[1 .. raw.len - 1];
+            out.name = raw[1 .. raw.len - 1];
             self.advance();
         }
-        return tail;
-    }
-
-    /// Postfix linkage modifier in the slot after `abi(...)`:
-    /// `extern` (import) or `export` (define + expose), or `.none` if neither.
-    fn parseOptionalExternExport(self: *Parser) ast.ExternExportModifier {
-        switch (self.tokens.tag(self.tok)) {
-            .kw_extern => {
-                self.advance();
-                return .extern_;
-            },
-            .kw_export => {
-                self.advance();
-                return .export_;
-            },
-            else => return .none,
-        }
+        if (self.tokens.tag(self.tok) != .r_paren) return self.fail(switch (args) {
+            .lib_and_symbol => if (is_extern)
+                "'@extern' takes an optional library and an optional symbol name: '@extern()', '@extern(LIB)', '@extern(\"sym\")' or '@extern(LIB, \"sym\")'"
+            else
+                "'@export' takes an optional symbol name: '@export()' or '@export(\"sym\")'",
+            .lib => if (is_extern)
+                "a struct's '@extern' takes an optional library: '@extern()' or '@extern(LIB)'"
+            else
+                "a struct's '@export' takes no argument: '@export()'",
+            .none => if (is_extern)
+                "a runtime class's '@extern' takes no argument: '@extern()'"
+            else
+                "a runtime class's '@export' takes no argument: '@export()'",
+        });
+        self.advance();
+        return out;
     }
 
     fn assignmentInfo(tag: Tag) ?ast.Assignment.Op {
@@ -5486,10 +5650,8 @@ pub const Parser = struct {
             .kw_impl,
             .kw_Self,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             .colon,
@@ -5556,6 +5718,11 @@ pub const Parser = struct {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
+            .at_align,
+            .at_section,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -5630,16 +5797,18 @@ pub const Parser = struct {
 
     const Prec = struct {
         const none: u8 = 0;
-        const null_coalesce: u8 = 1; // ??
-        const logical_or: u8 = 2; // or
-        const logical_and: u8 = 3; // and
+        const logical_or: u8 = 1; // or
+        const logical_and: u8 = 2; // and
+        const comparison: u8 = 3; // == != < <= > >= in is
         const bit_or: u8 = 4; // |
         const bit_xor: u8 = 5; // ^
         const bit_and: u8 = 6; // &
-        const comparison: u8 = 7; // == != < <= > >= in is
-        const shift: u8 = 8; // << >>
-        const additive: u8 = 9; // + -
-        const multiplicative: u8 = 10; // * / %
+        const shift: u8 = 7; // << >>
+        const additive: u8 = 8; // + -
+        const multiplicative: u8 = 9; // * / %
+        const null_coalesce: u8 = 10; // ??
+        const catch_op: u8 = 11; // catch
+        const cast: u8 = 12; // as as?
     };
 
     const BinaryInfo = struct { prec: u8, op: ast.BinaryOp.Op, comparison: bool };
@@ -5707,10 +5876,8 @@ pub const Parser = struct {
             .kw_impl,
             .kw_Self,
             .kw_inline,
-            .kw_abi,
-            .kw_extern,
-            .kw_export,
             .kw_asm,
+            .kw_as,
             .kw_private,
             .kw_scope,
             .colon,
@@ -5772,6 +5939,11 @@ pub const Parser = struct {
             .at_cpu_require,
             .at_cpu_enable,
             .at_cpu_has,
+            .at_abi,
+            .at_extern,
+            .at_export,
+            .at_align,
+            .at_section,
             .triple_minus,
             .minus_minus,
             .eof,
@@ -6214,25 +6386,6 @@ test "parse minimal main" {
     try std.testing.expectEqual(@as(i64, 42), body.data.block.stmts[0].data.int_literal.value);
 }
 
-test "parseOptionalExternExport recognizes linkage keywords (unconsumed)" {
-    // The helper maps the keywords; no decl path calls it, so drive it
-    // directly.
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    {
-        var parser = try Parser.init(arena.allocator(), "extern");
-        try std.testing.expectEqual(ast.ExternExportModifier.extern_, parser.parseOptionalExternExport());
-    }
-    {
-        var parser = try Parser.init(arena.allocator(), "export");
-        try std.testing.expectEqual(ast.ExternExportModifier.export_, parser.parseOptionalExternExport());
-    }
-    {
-        var parser = try Parser.init(arena.allocator(), "foo");
-        try std.testing.expectEqual(ast.ExternExportModifier.none, parser.parseOptionalExternExport());
-    }
-}
-
 test "extern/export AST fields default to absent (unconsumed)" {
     // FnDecl.extern_export defaults to .none on a normally-parsed function;
     // the fn-decl path does not consume the modifier.
@@ -6379,10 +6532,53 @@ test "parse void function with builtin body" {
     try std.testing.expect(decl.data.fn_decl.body.data == .intrinsic_expr);
 }
 
+test "a bodyless member of an `@`-rooted scope, nested scopes included, is a compiler-owned function" {
+    const source =
+        \\@comptime :: scope {
+        \\    active :: () -> bool @get;
+        \\    fs :: scope {
+        \\        close :: (handle: i64) -> !OpErr;
+        \\    }
+        \\}
+        \\geo :: scope {
+        \\    Map :: (x: i64) -> i64;
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    const root = try parser.parse();
+    const at_scope = root.data.root.decls[0].data.scope_decl;
+    try std.testing.expectEqualStrings("@comptime", at_scope.name);
+    const active = at_scope.decls[0].data.fn_decl;
+    try std.testing.expectEqualStrings("active", active.name);
+    try std.testing.expect(active.is_get);
+    try std.testing.expect(active.body.data == .intrinsic_expr);
+    const close = at_scope.decls[1].data.scope_decl.decls[0].data.fn_decl;
+    try std.testing.expectEqualStrings("close", close.name);
+    try std.testing.expect(close.body.data == .intrinsic_expr);
+    // Outside an `@`-rooted scope the same shape is a function type alias.
+    try std.testing.expect(root.data.root.decls[1].data.scope_decl.decls[0].data == .const_decl);
+}
+
+test "a flat dotted `@comptime` declaration does not parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "@comptime.malloc :: (size: i64, align: i64) -> *void;");
+    try std.testing.expectError(error.ParseError, parser.parse());
+}
+
+test "an '@get' compiler-owned function takes no parameter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "@comptime :: scope { active :: (x: i64) -> bool @get; }");
+    try std.testing.expectError(error.ParseError, parser.parse());
+}
+
 test "parse void function with extern import" {
-    // A postfix `extern LIB` fn import builds an empty-block body +
+    // An `@extern(LIB)` fn import builds an empty-block body +
     // extern_export = .extern_ + extern_lib.
-    const source = "InitWindow :: (width: i32, height: i32, title: *u8) -> void extern rl;";
+    const source = "InitWindow :: (width: i32, height: i32, title: *u8) -> void @extern(rl);";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(), source);
@@ -6626,6 +6822,14 @@ test "the first `|` on a pipe-parameter default's own spine closes the list" {
     try expectBitOr(lam.body, "b", "x");
 }
 
+test "a `|` after the type of an `is` default closes the list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lam = try pipeLambda(arena.allocator(), "|x: bool = a is i64| x");
+    try std.testing.expectEqual(ast.BinaryOp.Op.is_op, lam.params[0].default_expr.?.data.binary_op.op);
+    try std.testing.expectEqualStrings("x", lam.body.data.identifier.name);
+}
+
 test "an inline `if` is a pipe-parameter default" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -6718,9 +6922,9 @@ test "a parenthesized closure literal is a block tail" {
     try std.testing.expect(branch.data.block.stmts[0].data == .lambda);
 }
 
-test "a closure literal takes no `=>` and no abi tail" {
+test "a closure literal takes no `=>` and no @abi tail" {
     try expectParseErrorAt("f :: () { g := |x: i32| => x; }", "unexpected token in expression", 24);
-    try expectParseErrorAt("f :: () { g := |x: i32| abi(.c) x; }", "unexpected token in expression", 24);
+    try expectParseErrorAt("f :: () { g := |x: i32| @abi(.c) x; }", "unexpected token in expression", 24);
 }
 
 test "a closure literal cannot open a statement" {
@@ -7301,7 +7505,7 @@ test "round-trip print: function, closure, binder and inline aggregate types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][:0]const u8{
-        "(n: i32, [*]u8, ...) -> i32 abi(.c)",
+        "(n: i32, [*]u8, ...) -> i32 @abi(.c)",
         "Closure(*Event, ..$args) -> (i64, !)",
         "Closure(..A) -> R",
         "$T/Eq",
@@ -7400,62 +7604,117 @@ fn e02FirstValue(alloc: std.mem.Allocator, src: [:0]const u8) anyerror!*Node {
     return stmt.data.var_decl.value.?;
 }
 
+/// An operator expression's tree in prefix form: `(add a (?? b c))`.
+fn e02Shape(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
+    return switch (node.data) {
+        .identifier => |id| id.name,
+        .type_expr => |t| t.name,
+        .int_literal => |l| try std.fmt.allocPrint(alloc, "{d}", .{l.value}),
+        .bool_literal => |l| if (l.value) "true" else "false",
+        .null_literal => "null",
+        .call => |c| try std.fmt.allocPrint(alloc, "{s}()", .{try e02Shape(alloc, c.callee)}),
+        .binary_op => |b| try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{ @tagName(b.op), try e02Shape(alloc, b.lhs), try e02Shape(alloc, b.rhs) }),
+        .chained_comparison => |c| blk: {
+            var out = std.Io.Writer.Allocating.init(alloc);
+            try out.writer.print("({s} {s}", .{ @tagName(c.ops[0]), try e02Shape(alloc, c.operands[0]) });
+            for (c.operands[1..], 0..) |operand, i| {
+                if (i > 0) try out.writer.print(" {s}", .{@tagName(c.ops[i])});
+                try out.writer.print(" {s}", .{try e02Shape(alloc, operand)});
+            }
+            try out.writer.writeByte(')');
+            break :blk out.writer.toArrayList().items;
+        },
+        .null_coalesce => |n| try std.fmt.allocPrint(alloc, "(?? {s} {s})", .{ try e02Shape(alloc, n.lhs), try e02Shape(alloc, n.rhs) }),
+        .catch_expr => |c| try std.fmt.allocPrint(alloc, "(catch {s} {s})", .{ try e02Shape(alloc, c.operand), try e02Shape(alloc, c.body) }),
+        .cast_expr => |c| try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{ if (c.is_checked) "as?" else "as", try e02Shape(alloc, c.operand), try e02Shape(alloc, c.type_expr) }),
+        .try_expr => |t| try std.fmt.allocPrint(alloc, "(try {s})", .{try e02Shape(alloc, t.operand)}),
+        .return_expr => |r| try std.fmt.allocPrint(alloc, "(return {s})", .{try e02Shape(alloc, r.value.?)}),
+        .if_expr => |ie| try std.fmt.allocPrint(alloc, "(if {s})", .{try e02Shape(alloc, ie.condition)}),
+        else => @tagName(node.data),
+    };
+}
+
+/// Each `.{ expression, shape }` parses as `v := expression;` to the tree
+/// `e02Shape` spells as `shape`.
+fn expectShapes(cases: []const [2][]const u8) !void {
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
+        std.testing.expectEqualStrings(case[1], try e02Shape(a, try e02FirstValue(a, src))) catch |err| {
+            std.debug.print("expression: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 fn e02ExpectPrints(alloc: std.mem.Allocator, node: *const Node, expected: []const u8) !void {
     var aw = std.Io.Writer.Allocating.init(alloc);
     try print.printNode(node, &aw.writer);
     try std.testing.expectEqualStrings(expected, aw.writer.toArrayList().items);
 }
 
-test "postfix cast parses: a.(i8)" {
+test "cast parses: a as i8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a.(i8); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try e02ExpectPrints(arena.allocator(), v, "a.(i8)");
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a as i8; }");
+    try std.testing.expect(v.data == .cast_expr and !v.data.cast_expr.is_checked);
+    try e02ExpectPrints(arena.allocator(), v, "a as i8");
 }
 
-test "postfix cast: int-literal receiver does not lex as a float" {
+test "a glued ? makes the checked query, a spaced ? an optional target" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := 56.(i8); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try std.testing.expect(v.data.postfix_cast.operand.data == .int_literal);
+    const q = try e02FirstValue(arena.allocator(), "f :: () { v := x as? i64; }");
+    try std.testing.expect(q.data == .cast_expr and q.data.cast_expr.is_checked);
+    try std.testing.expect(q.data.cast_expr.type_expr.data != .optional_type_expr);
+    const o = try e02FirstValue(arena.allocator(), "f :: () { v := x as ?i64; }");
+    try std.testing.expect(o.data == .cast_expr and !o.data.cast_expr.is_checked);
+    try std.testing.expect(o.data.cast_expr.type_expr.data == .optional_type_expr);
 }
 
-test "postfix cast: composite targets *T / []u8 / ?T" {
+test "cast is looser than unary minus and tighter than *" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const p = try e02FirstValue(arena.allocator(), "f :: () { v := x.(*Point); }");
-    try std.testing.expect(p.data == .postfix_cast);
-    try e02ExpectPrints(arena.allocator(), p, "x.(*Point)");
-    const s = try e02FirstValue(arena.allocator(), "f :: () { v := x.([]u8); }");
-    try std.testing.expect(s.data == .postfix_cast);
-    const o = try e02FirstValue(arena.allocator(), "f :: () { v := x.(?i64); }");
-    try std.testing.expect(o.data == .postfix_cast);
-    try std.testing.expect(o.data.postfix_cast.type_expr.data == .optional_type_expr);
+    const n = try e02FirstValue(arena.allocator(), "f :: () { v := -x as i8; }");
+    try std.testing.expect(n.data == .cast_expr);
+    try std.testing.expect(n.data.cast_expr.operand.data == .unary_op);
+    const m = try e02FirstValue(arena.allocator(), "f :: () { v := a * b as f64; }");
+    try std.testing.expect(m.data == .binary_op and m.data.binary_op.rhs.data == .cast_expr);
+    try e02ExpectPrints(arena.allocator(), n, "-x as i8");
 }
 
-test "postfix cast binds tighter than unary minus: -x.(i8)" {
+test "a cast under a prefix or a postfix prints parenthesized" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := -x.(i8); }");
-    try std.testing.expect(v.data == .unary_op and v.data.unary_op.op == .negate);
-    try std.testing.expect(v.data.unary_op.operand.data == .postfix_cast);
+    const n = try e02FirstValue(arena.allocator(), "f :: () { v := -(x as f64); }");
+    try e02ExpectPrints(arena.allocator(), n, "-(x as f64)");
+    const m = try e02FirstValue(arena.allocator(), "f :: () { v := (x as Foo).bar; }");
+    try e02ExpectPrints(arena.allocator(), m, "(x as Foo).bar");
 }
 
-test "postfix cast takes one type: a second element is a parse error" {
+test "a / after a cast to a binder divides" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x.(P, alloc); }"));
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := x as $T / 2; }");
+    try std.testing.expect(v.data == .binary_op and v.data.binary_op.op == .div);
+    try std.testing.expect(v.data.binary_op.lhs.data == .cast_expr);
 }
 
-test "optional-chained cast parses: x?.(i64)" {
+test "the cast spellings x.(T) and x?.(T) are parse errors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := x?.(i64); }");
-    try std.testing.expect(v.data == .postfix_cast);
-    try std.testing.expect(v.data.postfix_cast.is_optional_chain);
-    try e02ExpectPrints(arena.allocator(), v, "x?.(i64)");
+    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x.(i64); }"));
+    try std.testing.expectError(error.ParseError, e02FirstValue(arena.allocator(), "f :: () { v := x?.(i64); }"));
+}
+
+test "a member named as takes ?! after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := s.as?!; }");
+    try std.testing.expect(v.data == .force_unwrap);
+    try std.testing.expect(v.data.force_unwrap.operand.data == .field_access);
 }
 
 test "try binds tighter than ??: try foo() ?? try boo()" {
@@ -7555,14 +7814,100 @@ test "a `catch` without a binding takes a body without braces" {
     try std.testing.expectEqualStrings("fallback", v.data.catch_expr.body.data.identifier.name);
 }
 
-test "a `catch` body runs to the end of the expression the `catch` stands in" {
+test "catch binds tighter than ?? and the infix tiers below it, and looser than as" {
+    try expectShapes(&.{
+        .{ "a + foo() catch 1 + 2", "(add (add a (catch foo() 1)) 2)" },
+        .{ "a() catch x as i64", "(catch a() (as x i64))" },
+        .{ "a() catch null ?? 0", "(?? (catch a() null) 0)" },
+        .{ "a() catch try b() ?? 0", "(?? (catch a() (try b())) 0)" },
+        .{ "opt ?? a() catch 0", "(?? opt (catch a() 0))" },
+        .{ "a() catch 0 == 1", "(eq (catch a() 0) 1)" },
+        .{ "a() catch false and ok", "(and_op (catch a() false) ok)" },
+    });
+}
+
+test "?? binds tighter than * / % and looser than catch and as" {
+    try expectShapes(&.{
+        .{ "a ?? b + c", "(add (?? a b) c)" },
+        .{ "a + b ?? c", "(add a (?? b c))" },
+        .{ "a ?? b == c", "(eq (?? a b) c)" },
+        .{ "a ?? b and c", "(and_op (?? a b) c)" },
+        .{ "a or b ?? c", "(or_op a (?? b c))" },
+        .{ "av as? i64 ?? 0", "(?? (as? av i64) 0)" },
+        .{ "a ?? b as i64", "(?? a (as b i64))" },
+        .{ "a ?? return b + c", "(?? a (return (add b c)))" },
+        .{ "a ?? b * c", "(mul (?? a b) c)" },
+        .{ "a * b ?? c", "(mul a (?? b c))" },
+    });
+}
+
+test "a bitwise operator binds tighter than a comparison" {
+    try expectShapes(&.{
+        .{ "a & b == c", "(eq (bit_and a b) c)" },
+        .{ "a | b == c", "(eq (bit_or a b) c)" },
+        .{ "if a & b == 0 then 1 else 2", "(if (eq (bit_and a b) 0))" },
+    });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a + foo() catch 1 + 2; }");
-    try std.testing.expectEqualStrings("a", v.data.binary_op.lhs.data.identifier.name);
-    const body = v.data.binary_op.rhs.data.catch_expr.body;
-    try std.testing.expect(body.data.binary_op.op == .add);
-    try std.testing.expectEqual(@as(i64, 2), body.data.binary_op.rhs.data.int_literal.value);
+    const s = try e02FirstStmt(arena.allocator(), "f :: () { if a & b == 0 { } }");
+    try std.testing.expect(!s.data.if_expr.is_inline);
+    try std.testing.expectEqualStrings("(eq (bit_and a b) 0)", try e02Shape(arena.allocator(), s.data.if_expr.condition));
+}
+
+test "is and in chain with no comparison" {
+    for ([_][:0]const u8{
+        "f :: () { v := a is i64 is bool; }",
+        "f :: () { v := a == b is bool; }",
+        "f :: () { v := a < b < c is bool; }",
+        "f :: () { v := a in b in c; }",
+    }) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), src);
+        try std.testing.expectError(error.ParseError, parser.parse());
+    }
+    try expectParseErrorAt(
+        "f :: () { v := a is i64 == true; }",
+        "`==` does not chain with `is` — put one comparison in parentheses: `(a is b) == c`",
+        24,
+    );
+    try expectShapes(&.{
+        .{ "(a is i64) is bool", "(is_op (is_op a i64) bool)" },
+        .{ "(a is i64) == true", "(eq (is_op a i64) true)" },
+        .{ "a is i64 and b is f64", "(and_op (is_op a i64) (is_op b f64))" },
+        .{ "a < b <= c", "(lt a b lte c)" },
+    });
+}
+
+test "an operator that binds tighter than `is` takes no `is` test on its left" {
+    for ([_][:0]const u8{
+        "f :: () { v := a is i64 & true; }",
+        "f :: () { v := a is i64 + 1; }",
+        "f :: () { v := a is i64 & true == false; }",
+    }) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), src);
+        try std.testing.expectError(error.ParseError, parser.parse());
+    }
+    try expectParseErrorAt(
+        "f :: () { v := a is i64 as bool; }",
+        "`as` binds tighter than `is` — put the `is` test in parentheses: `(a is T) as b`",
+        24,
+    );
+    try expectShapes(&.{
+        .{ "(a is i64) as bool", "(as (is_op a i64) bool)" },
+        .{ "a is i64 and b", "(and_op (is_op a i64) b)" },
+    });
+}
+
+test "a type argument takes a shift" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "f :: (v: @Vector(1 << 2, f32)) {}");
+    const root = try parser.parse();
+    const vector = root.data.root.decls[0].data.fn_decl.params[0].type_expr.data.parameterized_type_expr;
+    try std.testing.expectEqualStrings("(shl 1 2)", try e02Shape(arena.allocator(), vector.args[0]));
 }
 
 test "a `|` after `catch` opens the binding, never a closure literal" {
@@ -7717,6 +8062,32 @@ test "round-trip print: try / or precedence / raise / catch" {
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch |e| bar(); }"), "foo() catch |e| bar()");
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch |e| { bar(); }; }"), "foo() catch |e| { bar(); }");
     try e02ExpectPrints(a, try e02FirstValue(a, "f :: () { v := foo() catch { bar(); }; }"), "foo() catch { bar(); }");
+}
+
+test "round-trip print: parentheses where the operator tiers regroup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "a ?? (b + c)", "a ?? (b + c)" },
+        .{ "foo() catch (1 + 2)", "foo() catch (1 + 2)" },
+        .{ "(a ?? b) + c", "a ?? b + c" },
+        .{ "(a & b) == c", "a & b == c" },
+        .{ "try f() catch 0", "try f() catch 0" },
+        .{ "(a catch b) catch c", "(a catch b) catch c" },
+        .{ "(f() catch 0) as i32", "(f() catch 0) as i32" },
+        .{ "(f() catch return 1) + 2", "(f() catch return 1) + 2" },
+        .{ "(a ?? return 1) + 2", "(a ?? return 1) + 2" },
+        .{ "if c then (a ?? if d { g(); }) else 2", "if c then (a ?? if d { g(); }) else 2" },
+        .{ "(a is i64) == true", "(a is i64) == true" },
+        .{ "(a is i64) as bool", "(a is i64) as bool" },
+        .{ "(a ?? b) ?? c", "(a ?? b) ?? c" },
+        .{ "a & (b == c)", "a & (b == c)" },
+        .{ "(a in s) == true", "(a in s) == true" },
+    }) |case| {
+        const src = try std.fmt.allocPrintSentinel(a, "f :: () {{ v := {s}; }}", .{case[0]}, 0);
+        try e02ExpectPrints(a, try e02FirstValue(a, src), case[1]);
+    }
 }
 
 test "round-trip print: a match over the catch binding" {

@@ -193,6 +193,7 @@ pub fn conformanceTable(self: *Lowering, contract: TypeId) ?inst_mod.GlobalId {
 pub fn fillConformanceTables(self: *Lowering) void {
     var it = self.conformance_tables.iterator();
     while (it.next()) |entry| fillOneTable(self, entry.key_ptr.*, entry.value_ptr.*);
+    self.module.conformance_rows_written = true;
 }
 
 fn fillOneTable(self: *Lowering, contract: TypeId, gid: inst_mod.GlobalId) void {
@@ -638,75 +639,10 @@ pub const CallableNominal = struct {
 
 /// The concrete `Type` word of a protocol value: the stamped slot 1 (§7.2,
 /// §7.3). Everything that reads a protocol value's RTTI — `@typeOf`, the
-/// downcast, the type switch, `@Protocol`, the `any` bridge — goes through
+/// downcast, the type switch, `@Interface`, the `any` bridge — goes through
 /// here.
 pub fn protocolTypeIdWord(self: *Lowering, value: Ref) Ref {
     return self.builder.structGet(value, 1, .type_value);
-}
-
-/// The concrete type a `?*T` postfix target tests, when `child` is a plain
-/// pointer whose pointee names one. A protocol pointee is the type lie the
-/// hard ctx recovery refuses; `void` and `any` name no concrete type, so
-/// neither can be a membership question.
-pub fn softRecoveryPointee(self: *Lowering, child: TypeId) ?TypeId {
-    if (child.isBuiltin()) return null;
-    const info = self.module.types.get(child);
-    if (info != .pointer) return null;
-    const pointee = info.pointer.pointee;
-    if (pointee == .void or pointee == .any or pointee == .unresolved) return null;
-    if (self.getProtocolInfo(pointee) != null) return null;
-    return pointee;
-}
-
-/// `p.(?*T)` — the SOFT ctx recovery (§6.8). It asks the downcast's membership
-/// question and differs from `p.(?T)` only in the answer it hands back: the
-/// receiver's own ctx typed as `*T`, so the concrete value is BORROWED in place
-/// instead of copied out. The target is `T`, never `*T`, which is what the
-/// any-view helpers could not answer. Returns null when the written target is
-/// not `?*T`.
-pub fn lowerSoftPointerRecovery(
-    self: *Lowering,
-    pc: *const ast.PostfixCast,
-    full_dst: TypeId,
-) ?Ref {
-    if (pc.type_expr.data != .optional_type_expr) return null;
-    if (full_dst.isBuiltin() or self.module.types.get(full_dst) != .optional) return null;
-    const ptr_ty = self.module.types.get(full_dst).optional.child;
-    if (ptr_ty.isBuiltin() or self.module.types.get(ptr_ty) != .pointer) return null;
-
-    const pointee = softRecoveryPointee(self, ptr_ty) orelse {
-        const written = self.module.types.get(ptr_ty).pointer.pointee;
-        if (self.diagnostics) |d| {
-            if (self.getProtocolInfo(written) != null) {
-                d.addFmt(.err, pc.type_expr.span, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type ('p.(?*YourConcrete)'); to point at the handle itself, take its address with prefix '*'", .{});
-            } else {
-                d.addFmt(.err, pc.type_expr.span, "the soft ctx recovery tests the pointee type, and '{s}' names no concrete type — name the conformer ('p.(?*YourConcrete)'), or take the unchecked raw ctx with 'p.(*void)'", .{self.formatTypeName(written)});
-            }
-        }
-        return self.builder.constUndef(full_dst);
-    };
-    const operand = self.lowerExpr(pc.operand);
-
-    const got = protocolTypeIdWord(self, operand);
-    const want = self.builder.constType(pointee);
-    const matches = self.builder.emit(.{ .cmp_eq = .{ .lhs = got, .rhs = want } }, .bool);
-
-    const ok_bb = self.freshBlock("ptrcast.ok");
-    const fail_bb = self.freshBlock("ptrcast.fail");
-    const merge_bb = self.freshBlockWithParams("ptrcast.merge", &.{full_dst});
-    self.builder.condBr(matches, ok_bb, &.{}, fail_bb, &.{});
-
-    self.builder.switchToBlock(ok_bb);
-    const void_ptr_ty = self.module.types.ptrTo(.void);
-    const ctx = self.builder.emit(.{ .struct_get = .{ .base = operand, .field_index = 0 } }, void_ptr_ty);
-    const typed = self.builder.emit(.{ .bitcast = .{ .operand = ctx, .from = void_ptr_ty, .to = ptr_ty } }, ptr_ty);
-    self.builder.br(merge_bb, &.{self.builder.optionalWrap(typed, full_dst)});
-
-    self.builder.switchToBlock(fail_bb);
-    self.builder.br(merge_bb, &.{self.builder.constNull(full_dst)});
-
-    self.builder.switchToBlock(merge_bb);
-    return self.builder.blockParam(merge_bb, 0, full_dst);
 }
 
 /// The protocol reached through `ty`'s composite spine (`*P`, `?P`, `[]P`,
@@ -1086,9 +1022,9 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
 /// Emit the process-wide default Context as an LLVM static constant.
 ///
 ///   @kDefaultContext = internal constant %Context {
-///     %Allocator { ptr null, i64 <CAllocator typeId>,       (each field in
-///                  ptr @__thunk_CAllocator_Allocator_alloc_bytes,
-///                  ptr @__thunk_CAllocator_Allocator_dealloc_bytes },
+///     %Allocator { ptr null, i64 <SystemAllocator typeId>,       (each field in
+///                  ptr @__thunk_SystemAllocator_Allocator_allocBytes,
+///                  ptr @__thunk_SystemAllocator_Allocator_deallocBytes },
 ///     %Io { … },                                     its protocol's own
 ///     <each @context.extend field's evaluated default>   declared layout)
 ///   }
@@ -1102,7 +1038,7 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
 ///
 /// Used by FFI inbound wrappers and the interp's default-context call entry.
 /// Only emitted when the program imports `std.sx` — without that, Context /
-/// Allocator / CAllocator aren't registered and the global has no purpose.
+/// Allocator / SystemAllocator aren't registered and the global has no purpose.
 pub fn emitDefaultContextGlobal(self: *Lowering) void {
     emitDefaultContextGlobalImpl(self, .final);
 }
@@ -1122,6 +1058,7 @@ pub fn emitDefaultContextGlobalEarly(self: *Lowering) void {
     const mute = Lowering.Mute.enter(self);
     defer mute.restore();
     self.registerBorrowedDefaultGlobals();
+    self.declareDefaultFunctions();
     emitDefaultContextGlobalImpl(self, .early);
 }
 
@@ -1136,7 +1073,7 @@ fn emitDefaultContextGlobalImpl(self: *Lowering, mode: enum { early, final }) vo
     // `@context.extend` declaration (the struct decl itself is empty —
     // allocator/io are declared in std/mem.sx and std/io.sx like any user
     // field), so the whole initializer flows through the declaration-default
-    // serializer; the stateless thunk tables come from the `xx mem.cAllocator` /
+    // serializer; the stateless thunk tables come from the `xx mem.kAllocator` /
     // `xx io.cBlocking` erasure folds. A field with NO matching declaration
     // (a hand-declared Context struct with its own fields, outside std) has
     // no constructible default — emit no global at all rather than a
@@ -1696,16 +1633,13 @@ pub fn typesClearlyDiffer(self: *Lowering, a: TypeId, b: TypeId) bool {
     return a != b;
 }
 
-/// Refusal for a postfix ASSERTION with a PROTOCOL target on an `any`
-/// receiver: an any's type tag is always the CONCRETE type of the boxed
-/// value — never an erased protocol — so `av.(Sizable)` (and its soft /
-/// failable forms) can never succeed. Diagnose at compile time instead of
-/// shipping a defined-but-always-failing runtime check. `type_node` is the
-/// assertion's target (an optional target's INNER type is checked too);
-/// returns true when a diagnostic was emitted.
+/// Refusal for `av as? P` with a PROTOCOL target on an `any` receiver: an
+/// any's type tag is always the CONCRETE type of the boxed value — never an
+/// erased protocol — so the query could only answer null. Diagnose at compile
+/// time instead of shipping an always-null runtime check. `type_node` is the
+/// query's target; returns true when a diagnostic was emitted.
 pub fn refuseProtocolAssertTargetOnAny(self: *Lowering, type_node: *const Node, span: ast.Span) bool {
-    const inner = if (type_node.data == .optional_type_expr) type_node.data.optional_type_expr.inner_type else type_node;
-    const tname: []const u8 = switch (inner.data) {
+    const tname: []const u8 = switch (type_node.data) {
         .identifier => |id| id.name,
         .type_expr => |te| te.name,
         .call => |c| switch (c.callee.data) {
@@ -1718,23 +1652,14 @@ pub fn refuseProtocolAssertTargetOnAny(self: *Lowering, type_node: *const Node, 
     if (!self.program_index.contains(.protocol, tname) and
         !self.program_index.contains(.protocol_ast, tname)) return false;
     if (self.diagnostics) |d| {
-        d.addFmt(.err, span, "an 'any' value's type tag is always a concrete type — it never holds an erased '{s}', so this assertion can never succeed; assert the concrete type instead ('av.(T)') or switch on the tag ('match av {{ case T: … }}')", .{tname});
+        d.addFmt(.err, span, "an 'any' value's type tag is always a concrete type — it never holds an erased '{s}', so this assertion can never succeed; ask for the concrete type instead ('av as? T') or switch on the tag ('match av {{ case T: … }}')", .{tname});
     }
     return true;
 }
 
-/// Allocate `size_ref` bytes through an ALLOCATOR VALUE. Goes through the
-/// ordinary method dispatch, so `Allocator`'s declaration stays the stdlib's.
-pub fn allocViaAllocatorValue(self: *Lowering, allocator: Ref, size_ref: Ref) Ref {
-    const alloc_ty = self.builder.getRefType(allocator);
-    const pd = self.getProtocolInfo(alloc_ty) orelse return self.emitError("allocator", null);
-    const cs = self.builder.current_span;
-    return emitProtocolDispatch(self, allocator, alloc_ty, pd, "allocBytes", &.{size_ref}, .{ .start = cs.start, .end = cs.end });
-}
-
-/// Postfix erasure `expr.(I)` — an interface handle BORROWS its referent, so
+/// Erasure `expr as I` — an interface handle BORROWS its referent, so
 /// there is no allocating spelling.
-pub fn lowerInterfaceErasure(self: *Lowering, pc: *const ast.PostfixCast, dst_ty: TypeId, span: ast.Span) Ref {
+pub fn lowerInterfaceErasure(self: *Lowering, pc: *const ast.CastExpr, dst_ty: TypeId, span: ast.Span) Ref {
     if (self.refuseValuelessProtocol(dst_ty, span, "make a value of")) return self.builder.constUndef(dst_ty);
     if (self.getProtocolInfo(dst_ty) == null) return self.builder.constUndef(dst_ty);
 
@@ -1774,42 +1699,6 @@ pub fn buildProtocolValue(self: *Lowering, concrete_ptr: Ref, proto_name: []cons
     if (thunks.len != dispatchableCount(pd.methods)) return concrete_ptr;
 
     return buildErasedValue(self, concrete_ptr, proto_name, concrete_type_name, proto_ty, concrete_ty, thunks);
-}
-
-/// The soft probe `x.(?P)` on a CONCRETE receiver (§7.9): under `?`, a
-/// protocol target on a concrete value asks site-local impl visibility instead
-/// of converting, so a non-conformer answers `null` where the erasure would
-/// error. Returns null when the site is not a probe ANSWER: the pair conforms,
-/// and the ordinary soft erasure lowers it.
-pub fn lowerProtocolProbe(self: *Lowering, pc: *const ast.PostfixCast, proto_ty: TypeId, dst_ty: TypeId) ?Ref {
-    // A constraint protocol has no values at all, which is a different fact
-    // from this type not conforming — leave it to the valueless refusal.
-    if (valuelessProtocolIn(self, proto_ty) != null) return null;
-    const recv_ty = self.inferExprType(pc.operand);
-    if (recv_ty == .unresolved or recv_ty == .void) return null;
-    const concrete_ty = if (recv_ty.isBuiltin()) recv_ty else switch (self.module.types.get(recv_ty)) {
-        .pointer => |p| p.pointee,
-        else => recv_ty,
-    };
-    const cname = self.resolveConcreteTypeName(concrete_ty) orelse return null;
-    if (firstUnimplementedMethod(self, proto_ty, cname, concrete_ty) == null) return null;
-    if (self.getProtocolInfo(proto_ty)) |pi| _ = implFactWaits(self, proto_ty, pi.name, concrete_ty, false);
-    return self.builder.constNull(dst_ty);
-}
-
-/// The storage the probe's answer would borrow. A pointer receiver IS the
-/// address; an lvalue borrows the storage its value was read through; an
-/// rvalue gets a frame temporary.
-fn probeReceiverAddress(self: *Lowering, node: *const ast.Node, recv_ty: TypeId) ?Ref {
-    if (recv_ty == .void) return null;
-    if (!recv_ty.isBuiltin() and self.module.types.get(recv_ty) == .pointer) return self.lowerExpr(node);
-    const val = self.lowerExpr(node);
-    if (self.isLvalueExpr(node)) {
-        if (self.refStorageAddress(val)) |addr| return addr;
-    }
-    const slot = self.builder.alloca(recv_ty);
-    self.builder.store(slot, val);
-    return slot;
 }
 
 /// The conformance gate shared by every erasure spelling: a concrete type may

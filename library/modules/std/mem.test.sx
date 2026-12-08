@@ -27,7 +27,7 @@ Pair :: struct { a: i32; b: i32; }
 
     // fill, zero, zeroValue
     bytes : [5]u8 = @default;
-    mem.fill(bytes[..], 0xAB.(u8));
+    mem.fill(bytes[..], 0xAB as u8);
     try test.expect(bytes[0] == 0xAB and bytes[4] == 0xAB);
     mem.zero(bytes[1..4]);
     try test.expect(bytes[0] == 0xAB and bytes[1] == 0 and bytes[3] == 0 and bytes[4] == 0xAB);
@@ -66,7 +66,7 @@ Pair :: struct { a: i32; b: i32; }
     try test.expect(mem.alignUp(1, 8) == 8);
     try test.expect(mem.alignUp(8, 8) == 8);
     try test.expect(mem.alignUp(9, 8) == 16);
-    try test.expect(mem.alignUp(13.(usize), 16.(usize)) == 16.(usize));
+    try test.expect(mem.alignUp(13 as usize, 16 as usize) == 16 as usize);
     try test.expect(mem.alignDown(15, 8) == 8);
     try test.expect(mem.alignDown(16, 8) == 16);
     try test.expect(mem.isAligned(0, 8) and mem.isAligned(24, 8) and !mem.isAligned(25, 8));
@@ -81,11 +81,10 @@ Pair :: struct { a: i32; b: i32; }
     try test.expect(mem.volatileLoad(*slot) == 15);
 }
 
-fallbackAlloc : Allocator = cAllocator;
+fallbackAlloc : Allocator = mem.kAllocator;
 
-@test("the C allocator is the one mem names and allocates through an Allocator value") {
-    try test.expect(*cAllocator == *mem.cAllocator);
-    p := fallbackAlloc.allocBytes(16);
+@test("the system allocator allocates through an Allocator value") {
+    p := fallbackAlloc.allocBytes(16, 16);
     try test.expect(p != null);
     fallbackAlloc.deallocBytes(p);
 }
@@ -97,24 +96,16 @@ fallbackAlloc : Allocator = cAllocator;
     context.allocator.free(p);
 }
 
-@test("std.sx spreads mem so a static method head on GPA resolves bare") {
-    gpa := GPA.init();
-    values := alloc(gpa, i64, 1);
-    values[0] = 7;
-    try test.expectEqual(values[0], 7);
-    free(gpa, values);
-}
-
 TrackWork :: struct {
     alloc: Allocator;
     done: i64 = 0;
 }
 
-trackWorker :: (arg: *void) -> *void abi(.c) {
-    w : *TrackWork = arg.(*TrackWork);
+trackWorker :: (arg: *void) -> *void @abi(.c) {
+    w : *TrackWork = arg as *TrackWork;
     push .{ allocator = w.alloc } {
         for i in 0..20000 {
-            p := context.allocator.allocBytes(32);
+            p := context.allocator.allocBytes(32, 16);
             context.allocator.deallocBytes(p);
             w.done += 1;
         }
@@ -135,25 +126,218 @@ trackWorker :: (arg: *void) -> *void abi(.c) {
 }
 
 @test("the page allocator gives a block that starts at a page and holds its bytes until it frees it") {
-    page := c.getpagesize().(usize);
+    page := c.getpagesize() as usize;
     a : Allocator = mem.pageAllocator;
-    p := a.allocBytes(page.(i64) + 1);
+    p := a.allocBytes(page as i64 + 1, 1);
     try test.expect(p != null);
     try test.expect(@reinterpret(usize, p) % page == 0);
-    b : [*]u8 = p.([*]u8);
+    b : [*]u8 = p as [*]u8;
     b[0] = 7;
-    b[page.(i64)] = 9;
-    try test.expect(b[0] == 7 and b[page.(i64)] == 9);
+    b[page as i64] = 9;
+    try test.expect(b[0] == 7 and b[page as i64] == 9);
     a.deallocBytes(p);
 }
 
 @test("the page allocator gives a block of 0 bytes room for 1 byte, and no block for a negative size") {
     a : Allocator = mem.pageAllocator;
-    p := a.allocBytes(0);
+    p := a.allocBytes(0, 1);
     try test.expect(p != null);
-    b : [*]u8 = p.([*]u8);
+    b : [*]u8 = p as [*]u8;
     b[0] = 5;
     try test.expect(b[0] == 5);
     a.deallocBytes(p);
-    try test.expect(a.allocBytes(-1) == null);
+    try test.expect(a.allocBytes(-1, 1) == null);
+}
+
+ALIGNS : [8]i64 = .[1, 8, 16, 32, 64, 256, 4096, 65536];
+
+// An allocation of `size` bytes from `a` for each of `ALIGNS`: each is a
+// multiple of its `align` and keeps the bytes it was filled with.
+allocatesAligned :: (a: Allocator, size: i64) -> bool {
+    ptrs : [8]*void = ---;
+    ok := true;
+    for i in 0..8 {
+        p := a.allocBytes(size, ALIGNS[i]);
+        if p == null or @reinterpret(usize, p) % (ALIGNS[i] as usize) != 0 { ok = false; }
+        if p != null { @memset(p, (i + 1) as u8, size); }
+        ptrs[i] = p;
+    }
+    for i in 0..8 {
+        b : [*]u8 = ptrs[i] as [*]u8;
+        if b != null {
+            for k in 0..size {
+                if b[k] != (i + 1) as u8 { ok = false; }
+            }
+        }
+        a.deallocBytes(ptrs[i]);
+    }
+    ok
+}
+
+@test("the system allocator aligns each block to its align") {
+    a : Allocator = mem.kAllocator;
+    try test.expect(allocatesAligned(a, 0));
+    try test.expect(allocatesAligned(a, 24));
+    try test.expect(a.allocBytes(-1, 64) == null);
+    try test.expect(a.allocBytes(8, 48) == null);
+}
+
+@test("an arena aligns each allocation to its align, across chunks") {
+    arena := mem.Arena.init(1024);
+    a : Allocator = arena;
+    try test.expect(allocatesAligned(a, 24));
+    try test.expect(allocatesAligned(a, 100));
+    arena.reset();
+    try test.expect(allocatesAligned(a, 24));
+    arena.deinit();
+}
+
+@test("a local arena aligns each allocation to its align, after a reset too") {
+    arena := mem.LocalArena.init(1024);
+    a : Allocator = arena;
+    try test.expect(allocatesAligned(a, 0));
+    try test.expect(allocatesAligned(a, 24));
+    try test.expect(allocatesAligned(a, 100));
+    arena.reset();
+    try test.expect(allocatesAligned(a, 24));
+    arena.deinit();
+    try test.expect(allocatesAligned(a, 24));
+    arena.deinit();
+}
+
+@test("a local arena that becomes shared gives no byte twice") {
+    arena := mem.LocalArena.init(1 << 18);
+    ptrs : [48]*void = ---;
+    for i in 0..8 {
+        ptrs[i] = arena.allocBytes(100, ALIGNS[i % 8]);
+        @memset(ptrs[i], (i + 1) as u8, 100);
+    }
+    push .{ allocator = arena } {
+        mem.shareContextArena();
+        for i in 8..48 {
+            ptrs[i] = context.allocator.allocBytes(100, ALIGNS[i % 8]);
+            @memset(ptrs[i], (i + 1) as u8, 100);
+        }
+    }
+    for i in 0..48 {
+        try test.expect(@reinterpret(usize, ptrs[i]) % (ALIGNS[i % 8] as usize) == 0);
+        b : [*]u8 = ptrs[i] as [*]u8;
+        for k in 0..100 { try test.expect(b[k] == (i + 1) as u8); }
+    }
+    arena.reset();
+    try test.expect(allocatesAligned(arena, 24));
+    arena.deinit();
+}
+
+@test("a buffer allocator aligns the address of each allocation") {
+    storage := context.allocator.allocBytes(1 << 18, 16);
+    buf := mem.BufAlloc.init(storage as [*]u8, 1 << 18);
+    try test.expect(allocatesAligned(buf, 24));
+    buf.reset();
+    bytes : [*]u8 = storage as [*]u8;
+    small := mem.BufAlloc.init(*bytes[1], 64);
+    try test.expect(small.allocBytes(8, 1) == *bytes[1]);
+    try test.expect(small.allocBytes(56, 8) == null);
+    try test.expect(small.allocBytes(49, 8) == *bytes[16]);
+    context.allocator.deallocBytes(storage);
+}
+
+@test("the page allocator aligns a block past a page to its align") {
+    a : Allocator = mem.pageAllocator;
+    try test.expect(allocatesAligned(a, 24));
+    try test.expect(allocatesAligned(a, 70000));
+    try test.expect(a.allocBytes(8, 3) == null);
+}
+
+@test("a tracking allocator forwards the align and refuses one that is not a power of two") {
+    t := mem.TrackingAllocator.init(mem.kAllocator);
+    try test.expect(allocatesAligned(t, 24));
+    try test.expect(t.allocBytes(8, 0) == null);
+    try test.expect(t.allocBytes(8, 24) == null);
+    try test.expectEqual(t.allocCount.load(.relaxed), 8);
+    try test.expectEqual(t.leakCount(), 0);
+}
+
+@test("a poisoned tracking allocator fills each new block with 0xAA and forwards the align") {
+    t := mem.TrackingAllocator.initPoisoned(mem.kAllocator);
+    try test.expect(allocatesAligned(t, 24));
+    block := t.allocBytes(5, 1) as [*]u8;
+    for i in 0..5 { try test.expectEqual(block[i], 0xAA as u8); }
+    t.deallocBytes(block);
+    try test.expectEqual(t.leakCount(), 0);
+}
+
+@test("a poisoned tracking allocator fills each freed block with 0xDD") {
+    storage : [64]u8 = @default;
+    buf := mem.BufAlloc.init(*storage[0], 64);
+    t := mem.TrackingAllocator.initPoisoned(*buf);
+    block := t.allocBytes(5, 1) as [*]u8;
+    t.deallocBytes(block);
+    for i in 0..5 { try test.expectEqual(block[i], 0xDD as u8); }
+    try test.expectEqual(t.leakCount(), 0);
+}
+
+@test("a leak-checked test allocates from a poisoned tracking allocator") {
+    block := mem.alloc(context.allocator, u8, 3);
+    defer mem.free(context.allocator, block);
+    try test.expect(block[0] == 0xAA and block[1] == 0xAA and block[2] == 0xAA);
+}
+
+comptimeMallocAligns :: () -> bool {
+    if @comptime.active {
+        ok := true;
+        for i in 0..8 {
+            p := @comptime.malloc(24, ALIGNS[i]);
+            if p == null or @reinterpret(usize, p) % (ALIGNS[i] as usize) != 0 { ok = false; }
+        }
+        if @comptime.malloc(8, 3) != null or @comptime.malloc(8, 0) != null or @comptime.malloc(-1, 8) != null { ok = false; }
+        return ok;
+    }
+    false
+}
+
+COMPTIME_MALLOC_ALIGNS :: @run comptimeMallocAligns();
+
+@test("@comptime.malloc under @run gives a block aligned to its align") {
+    try test.expect(COMPTIME_MALLOC_ALIGNS);
+}
+
+V8 :: @Vector(8, f32);
+V16 :: @Vector(16, f32);
+
+isAligned :: (p: *void, align: i64) -> bool => @reinterpret(usize, p) % (align as usize) == 0;
+
+// Storage for an over-aligned type from `context.allocator` is aligned to it.
+overAlignedStorage :: () -> bool {
+    ok := true;
+    xs : List(V8) = .{};
+    for i in 0..9 {
+        f := i as f32;
+        xs.append(.[f, f, f, f, f, f, f, f]);
+    }
+    ok = ok and isAligned(xs.items.ptr, @alignOf(V8)) and xs.items[8][7] == 8.0;
+    xs.deinit();
+    m : HashMap(i64, V16) = .{};
+    m.put(3, .[3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]);
+    if v := m.getPtr(3) { ok = ok and isAligned(v, @alignOf(V16)) and v.*[15] == 3.0; } else { ok = false; }
+    m.deinit();
+    p := context.allocator.create(V16);
+    ok = ok and isAligned(p, @alignOf(V16));
+    context.allocator.free(p);
+    zero : V8 = @default;
+    q := context.allocator.make(zero);
+    ok = ok and isAligned(q, @alignOf(V8));
+    r := mem.realloc(context.allocator, q, @sizeOf(V8), 4 * @sizeOf(V16), @alignOf(V16));
+    ok = ok and isAligned(r, @alignOf(V16));
+    context.allocator.deallocBytes(r);
+    ok
+}
+
+@test("List, HashMap, create, make and realloc align storage for an over-aligned type") {
+    try test.expectEqual(@alignOf(V8), 32);
+    try test.expectEqual(@alignOf(V16), 64);
+    try test.expect(overAlignedStorage());
+    arena := mem.LocalArena.init(256);
+    push .{ allocator = arena } { try test.expect(overAlignedStorage()); }
+    arena.deinit();
 }

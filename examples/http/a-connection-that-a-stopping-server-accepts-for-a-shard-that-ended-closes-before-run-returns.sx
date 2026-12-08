@@ -1,0 +1,59 @@
+// A server without `reusePort` on a core of 4 workers accepts on worker 0 and
+// gives each connection to the shard of the next worker in turn. A
+// connection that worker 0 accepts after `stop`, where the shard of its turn
+// already ended, closes before `run` returns.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+route :: (req: *http.Request, resp: *http.Response) {
+    resp.body = "ok";
+}
+
+srvAt : *http.Server = null;
+port : i64 = 0;
+late : i32 = -1;
+armed := true;
+
+// At the first accept, on worker 0: stop the server, connect one more client
+// (the kernel takes it into the backlog of the listener), and wait until the
+// shards of workers 1 to 3 ended.
+onEvent :: (ctx: usize, ev: http.EventKind, slot: i64, detail: i64) {
+    if ev != .ACCEPT or !armed { return; }
+    armed = false;
+    srvAt.stop();
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if socket.connectTo(fd, *to) == 0 { late = fd; } else { c.close(fd); }
+    until := time.monoNs() + 3000000000;
+    while srvAt.shardsLive.load(.seqCst) > 0 and time.monoNs() < until {}
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 3 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 16, onEvent = onEvent }, route);
+        if e { return 1; }
+        srvAt = *srv;
+        port = srv.cfg.port;
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        to, ok := socket.parseAddr("127.0.0.1", port);
+        first := context.io.netConnectIp(*to, .{}) catch { print("no connection\n"); return 1; };
+        g.await() catch {};
+        print("shards: {}\n", srv.shardN);
+        print("late client connected: {}\n", late >= 0);
+        if late >= 0 {
+            _ = socket.setNonblocking(late);
+            buf : [16]u8 = ---;
+            n, re := socket.readNb(late, *buf[0], 16);
+            print("the late connection closed before run returned: {}\n", re == .Closed);
+            c.close(late);
+        }
+        context.io.netClose(.[first.handle]);
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

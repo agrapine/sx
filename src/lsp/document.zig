@@ -150,6 +150,53 @@ pub const DocumentStore = struct {
         self.retired.clearRetainingCapacity();
     }
 
+    pub fn deinit(self: *DocumentStore) void {
+        self.reclaim();
+        var it = self.by_path.valueIterator();
+        while (it.next()) |doc| self.destroyDocument(doc.*);
+        self.by_path.deinit();
+        self.retired.deinit(self.allocator);
+    }
+
+    fn destroyDocument(self: *DocumentStore, doc: *Document) void {
+        if (doc.last_good) |last_good| last_good.release();
+        if (doc.analysis) |analysis| analysis.release();
+        doc.text.release();
+        self.allocator.free(doc.path);
+        self.allocator.destroy(doc);
+    }
+
+    /// Returns true when `path` is inside `prefix`, or when containment cannot be decided.
+    fn isWithinPrefix(self: *const DocumentStore, prefix: []const u8, path: []const u8) bool {
+        const path_canon = sx.imports.canonicalizePath(self.backing, path) catch return true;
+        defer self.backing.free(path_canon);
+        const rel = (sx.imports.relativePath(self.backing, prefix, path_canon) catch return true) orelse return true;
+        defer self.backing.free(rel);
+        return !std.mem.eql(u8, rel, "..") and !std.mem.startsWith(u8, rel, "../");
+    }
+
+    /// Evicts every loaded document outside `keep_prefix`, or all documents when null.
+    /// A non-null empty prefix is a no-op; pass null to evict all documents.
+    pub fn evictExceptPrefix(self: *DocumentStore, keep_prefix: ?[]const u8) void {
+        const keep_canon: ?[]const u8 = if (keep_prefix) |prefix| blk: {
+            if (prefix.len == 0) return;
+            break :blk sx.imports.canonicalizePath(self.backing, prefix) catch return;
+        } else null;
+        defer if (keep_canon) |prefix| self.backing.free(prefix);
+
+        var it = self.by_path.iterator();
+        while (it.next()) |entry| {
+            const path = entry.key_ptr.*;
+            if (keep_canon) |prefix| {
+                if (self.isWithinPrefix(prefix, path)) continue;
+            }
+            const doc = entry.value_ptr.*;
+            self.by_path.removeByPtr(entry.key_ptr);
+            self.destroyDocument(doc);
+        }
+        self.reclaim();
+    }
+
     fn retire(self: *DocumentStore, analysis: *SharedArena) !void {
         try self.retired.append(self.allocator, analysis);
     }
@@ -190,30 +237,6 @@ pub const DocumentStore = struct {
         };
         defer self.backing.free(bytes);
         return self.createDocument(key, bytes, -1);
-    }
-
-    /// Try to list .sx files in a directory. Returns null if path is not a directory.
-    pub fn listDirectoryFiles(self: *DocumentStore, dir_path: []const u8) ?[]const []const u8 {
-        const dir = std.Io.Dir.openDir(.cwd(), self.io, dir_path, .{ .iterate = true }) catch return null;
-        defer dir.close(self.io);
-
-        var file_paths = std.ArrayList([]const u8).empty;
-        var it = dir.iterate();
-        while (it.next(self.io) catch null) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".sx")) continue;
-            const full_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
-            file_paths.append(self.allocator, full_path) catch continue;
-        }
-
-        // Sort for deterministic order
-        std.mem.sort([]const u8, file_paths.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-
-        return file_paths.toOwnedSlice(self.allocator) catch null;
     }
 
     /// Recursively load and analyse every `.sx` file under the workspace root so
@@ -261,18 +284,29 @@ pub const DocumentStore = struct {
         return self.createDocument(key, source, version);
     }
 
-    /// The one place `source` changes. Copies and lexes into a fresh arena
-    /// first, so an allocation failure leaves the document's previous
-    /// source/tokens/version triple intact and mutually consistent.
-    fn setSource(self: *DocumentStore, doc: *Document, source: []const u8, version: i64) !void {
+    const SourceText = struct {
+        arena: *SharedArena,
+        source: [:0]const u8,
+        tokens: sx.token_list.TokenList,
+    };
+
+    fn buildSourceText(self: *DocumentStore, source: []const u8) !SourceText {
         const text = try SharedArena.create(self.backing);
         errdefer text.release();
         const owned = try text.allocator().dupeZ(u8, source);
         const tokens = try sx.lexer.lex(text.allocator(), owned);
+        return .{ .arena = text, .source = owned, .tokens = tokens };
+    }
+
+    /// The one place `source` changes. Copies and lexes into a fresh arena
+    /// first, so an allocation failure leaves the document's previous
+    /// source/tokens/version triple intact and mutually consistent.
+    fn setSource(self: *DocumentStore, doc: *Document, source: []const u8, version: i64) !void {
+        const built = try self.buildSourceText(source);
         doc.text.release();
-        doc.text = text;
-        doc.tokens = tokens;
-        doc.source = owned;
+        doc.text = built.arena;
+        doc.tokens = built.tokens;
+        doc.source = built.source;
         doc.version = version;
     }
 
@@ -281,19 +315,19 @@ pub const DocumentStore = struct {
         errdefer self.allocator.destroy(doc);
         const path_owned = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_owned);
+        const built = try self.buildSourceText(source);
+        errdefer built.arena.release();
         doc.* = .{
             .path = path_owned,
-            .source = undefined,
-            .tokens = undefined,
-            .text = try SharedArena.create(self.backing),
-            .version = undefined,
+            .source = built.source,
+            .tokens = built.tokens,
+            .text = built.arena,
+            .version = version,
             .root = null,
             .sema = null,
             .imports = &.{},
             .c_source_locations = std.StringHashMap(sx.c_import.CSourceLocation).init(self.allocator),
         };
-        errdefer doc.text.release();
-        try self.setSource(doc, source, version);
         try self.by_path.put(path_owned, doc);
         return doc;
     }
@@ -375,9 +409,10 @@ pub const DocumentStore = struct {
             if (decl.data == .c_import_decl and publication == .published) {
                 if (sx.imports.processCImport(allocator, decl, sx.imports.dirName(doc.path), paths, null)) |result| {
                     const ci = decl.data.c_import_decl;
+                    const doc_path = try allocator.dupe(u8, doc.path);
                     for (result.fn_decls, result.locations) |fd, loc| {
                         if (ci.name == null) {
-                            fd.source_file = doc.path;
+                            fd.source_file = doc_path;
                             try expanded.append(allocator, fd);
                         }
                         if (fd.data == .fn_decl) {
@@ -388,13 +423,13 @@ pub const DocumentStore = struct {
                         const ns = try allocator.create(sx.ast.Node);
                         ns.* = .{
                             .span = decl.span,
-                            .source_file = doc.path,
+                            .source_file = doc_path,
                             .visibility = decl.visibility,
                             .data = .{ .namespace_decl = .{
                                 .name = name,
                                 .decls = result.fn_decls,
                                 .own_decls = result.fn_decls,
-                                .target_module_path = doc.path,
+                                .target_module_path = doc_path,
                                 .is_raw = ci.is_raw,
                             } },
                         };
@@ -526,6 +561,7 @@ pub const DocumentStore = struct {
             for ([_][]const sx.sema.Symbol{ imp_sema.symbols, imp_sema.imported_candidates }) |symbols| {
                 for (symbols) |sym| {
                     const declaration = sym.declaration orelse continue;
+                    if (declaration.info().visibility == .private) continue;
                     const entry = try candidate_declarations.getOrPut(declaration);
                     if (entry.found_existing) continue;
                     var candidate = sym;

@@ -774,7 +774,7 @@ pub const DeclaredMethod = struct { fcd: *const ast.RuntimeClassDecl, method: as
 
 /// The method `super.<method_name>(...)` calls from a bodied method of
 /// `fcd`: the enclosing method when the names match, else the method of that
-/// name `fcd`'s `@JniClass(…) extern` parent declares.
+/// name `fcd`'s `@JniClass(…) @extern()` parent declares.
 pub fn superMethod(self: *Lowering, fcd: *const ast.RuntimeClassDecl, method_name: []const u8) ?DeclaredMethod {
     if (self.current_runtime_method) |em| {
         if (std.mem.eql(u8, em.name, method_name)) return .{ .fcd = fcd, .method = em };
@@ -802,7 +802,7 @@ pub fn superMethod(self: *Lowering, fcd: *const ast.RuntimeClassDecl, method_nam
 /// method's name (the common case — `super.onCreate(b)` from inside
 /// `onCreate :: (self, b)` override), the enclosing method's
 /// signature is reused. Other method names require the parent class
-/// to be declared via `@JniClass(…) extern` so the signature can be
+/// to be declared via `@JniClass(…) @extern()` so the signature can be
 /// looked up.
 pub fn lowerSuperCall(
     self: *Lowering,
@@ -831,7 +831,7 @@ pub fn lowerSuperCall(
     };
 
     const declaring = superMethod(self, fcd, method_name) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "no method '{s}' found for `super.{s}(...)` — declare the parent class via `@JniClass(…) extern` to make cross-method super calls available", .{ method_name, method_name });
+        if (self.diagnostics) |d| d.addFmt(.err, span, "no method '{s}' found for `super.{s}(...)` — declare the parent class via `@JniClass(…) @extern()` to make cross-method super calls available", .{ method_name, method_name });
         return self.poison(.unresolved);
     };
 
@@ -879,7 +879,7 @@ pub fn lowerSuperCall(
 /// index's `.runtime_class` facet, and its type (`reserveRuntimeClassType`)
 /// selects the class for method dispatch.
 ///
-/// sx-defined Obj-C classes (no `extern`, runtime == .objc_class)
+/// sx-defined Obj-C classes (no `@extern`, runtime == .objc_class)
 /// also land in `module.objc_defined_class_cache` in declaration
 /// order AND have their bodied methods registered into `fn_ast_map`
 /// under qualified names `<ClassName>.<methodName>`. Lazy lowering
