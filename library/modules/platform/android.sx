@@ -771,6 +771,23 @@ ANativeWindow_getWidth    :: (window: *void) -> i32 @extern();
 ANativeWindow_getHeight   :: (window: *void) -> i32 @extern();
 ANativeWindow_setBuffersGeometry :: (w: *void, width: i32, height: i32, fmt: i32) -> i32 @extern();
 
+// ANativeWindow_setFrameRate of libnativewindow.so, from API 30. An app with
+// a lower minimum SDK loads on a device without it: it comes through dlopen,
+// as the render thread starts. Off Android none loads.
+AndroidWindowNdk :: struct {
+    setFrameRate: (window: *void, frameRate: f32, compatibility: i8) -> i32 @abi(.c);
+}
+ANDROID_FRAME_RATE_COMPATIBILITY_DEFAULT :i8: 0;
+inline if @host.os == .android {
+    // Null before API 30.
+    sxAndroidLoadWindowNdk :: () -> ?AndroidWindowNdk {
+        lib := c.dlopen("libnativewindow.so", c.RTLD_NOW) ?? return null;
+        AndroidWindowNdk{
+            setFrameRate = (c.dlsym(lib, "ANativeWindow_setFrameRate") ?? return null) as (*void, f32, i8) -> i32 @abi(.c),
+        }
+    }
+}
+
 // The UI thread's looper runs a callback when an fd it watches turns
 // readable; the render thread wakes it through an eventfd.
 ALOOPER_POLL_CALLBACK :i32: -2;
@@ -1065,6 +1082,14 @@ AndroidPlatform :: struct {
     // android_jni.sx); 60 is the fallback when unset/unavailable.
     frameHz: f32 = 60.0;
 
+    // The rates the app asked for through `setFrameRate`, null for the
+    // panel's own, under `surfaceMutex`. The render thread alone writes
+    // it, and reads it without the lock. The preferred rate paces the frame
+    // loop where it is below `frameHz`, and each window the render thread
+    // takes votes for it through `windowNdk`, which is null before API 30.
+    frameRate: ?FrameRateRange = null;
+    windowNdk: ?AndroidWindowNdk = null;
+
     // The render thread's own: the moment, on the clock of `time.monoNs`, the
     // frame before began, from which `beginFrame` measures `deltaTime`. Null
     // before the first frame into a window.
@@ -1092,6 +1117,10 @@ AndroidPlatform :: struct {
     redrawsAsked: u64 = 0;
     redrawsDrawn: u64 = 0;
     frameRedraws: u64 = 0;
+    // Under `surfaceMutex`: a touch down, a key or an IME edit came while
+    // the frame loop is paced below `frameHz`, which ends the wait for the
+    // next frame.
+    inputWake: bool = false;
 
     // Whether the Activity is paused, from its `onPause` to its `onResume`,
     // and whether it is stopped, from its `onStop` to its `onStart`, under
@@ -1658,6 +1687,7 @@ sxAndroidRefreshRate :: (env: *void, activity: *ActivityClass) -> f32 {
 sxAndroidStartRenderThread :: (plat: *AndroidPlatform, entryFn: () -> void) {
     if plat.renderThreadStarted { return; }
     plat.userMainFn = entryFn;
+    inline if @host.os == .android { plat.windowNdk = sxAndroidLoadWindowNdk(); }
     sxAndroidMonotonicCond(*plat.surfaceCond);
     c.pthread_create(*plat.renderThread, null, sxAndroidRenderThreadEntry, plat);
     plat.renderThreadStarted = true;
@@ -1793,19 +1823,59 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform, looping: bool) -> bool {
 // Render thread, after a frame: while the Activity is resumed and the app is
 // in the foreground, waits until `deadline`, the end of the frame's budget,
 // and wakes early as the window it is to draw into changes, a redraw is
-// asked for, the Activity pauses, or the platform stops.
+// asked for, the Activity pauses, the platform stops, or an input comes
+// while the frame loop is paced below `frameHz`.
 sxAndroidAwaitNextFrame :: (plat: *AndroidPlatform, deadline: i64) {
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground {
+    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground and !plat.inputWake {
         if !sxAndroidSurfaceWait(plat, deadline) { break; }
     }
+    plat.inputWake = false;
     c.pthread_mutex_unlock(*plat.surfaceMutex);
+}
+
+// Render thread: the time from the start of a frame to the start of the
+// next, one refresh at `frameHz` or at the lower preferred rate the app
+// asked for.
+sxAndroidFrameBudgetNs :: (plat: *AndroidPlatform) -> i64 {
+    hz := plat.frameHz;
+    if r := plat.frameRate {
+        if r.preferred < hz { hz = r.preferred; }
+    }
+    (1000000000.0 / hz) as i64
+}
+
+// UI thread: a touch down, a key or an IME edit was queued for the render
+// thread, which wakes for it while its frame loop is paced below `frameHz`.
+sxAndroidWakeForInput :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    if r := plat.frameRate {
+        if r.preferred < plat.frameHz {
+            plat.inputWake = true;
+            c.pthread_cond_broadcast(*plat.surfaceCond);
+        }
+    }
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
+}
+
+// The rate a window votes for: the preferred rate the app asked for, or 0,
+// which leaves the rate to the system.
+sxAndroidWindowRate :: (range: ?FrameRateRange) -> f32 {
+    if r := range { return r.preferred; }
+    0.0
+}
+
+// Render thread: `window` votes for the rate the app asked for.
+sxAndroidVoteFrameRate :: (plat: *AndroidPlatform, window: *void) {
+    ndk := plat.windowNdk ?? return;
+    ndk.setFrameRate(window, sxAndroidWindowRate(plat.frameRate), ANDROID_FRAME_RATE_COMPATIBILITY_DEFAULT);
 }
 
 // Makes an EGL surface on `window` and the context current on it, and the
 // render thread draws into the window from then on. False, the window not
 // held, when EGL makes no surface on it or makes no context current on that.
-// The first frame into the window measures no time from a frame before it.
+// The first frame into the window measures no time from a frame before it,
+// and the window votes for the rate the app asked for.
 sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) -> bool {
     visualId : i32 = 0;
     eglGetConfigAttrib(plat.eglDisplay, plat.eglConfig, EGL_NATIVE_VISUAL_ID, *visualId);
@@ -1826,6 +1896,7 @@ sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) -> bool {
     plat.drawnWindow = window;
     plat.eglSurface = surface;
     plat.lastFrameNs = null;
+    sxAndroidVoteFrameRate(plat, window);
     true
 }
 
@@ -1887,6 +1958,7 @@ sxAndroidPushMotionEvent :: (plat: *AndroidPlatform, e: *MotionEvent) {
         }
     }
     c.pthread_mutex_unlock(*plat.touchMutex);
+    if phase == .down { sxAndroidWakeForInput(plat); }
 }
 
 // What a MotionEvent's masked action does to the pointers it names; none
@@ -2133,6 +2205,7 @@ sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, edit: ImeEdit) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.typing.append(.edit(edit));
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidWakeForInput(plat);
 }
 
 // UI thread: the text of an IME CharSequence, owned by the edit queue.
@@ -2200,6 +2273,7 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
         plat.typing.append(.keyUp(key));
     }
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidWakeForInput(plat);
     true
 }
 
@@ -2991,6 +3065,7 @@ sxAndroidTextMenuItem :: (plat: *AndroidPlatform, mode: *ActionMode, item: *JMen
             c.pthread_mutex_lock(*plat.uiMutex);
             plat.typing.append(.menuKey(edit));
             c.pthread_mutex_unlock(*plat.uiMutex);
+            sxAndroidWakeForInput(plat);
             if edit != .selectAll { mode.finish(); }
             return true;
         }
@@ -4125,14 +4200,14 @@ impl Platform for AndroidPlatform {
         // the swap on vsync where the driver honours it, but some surfaces
         // (notably the emulator's host-GPU pipe) swap immediately and let the
         // loop free-run at full CPU/GPU. So each frame is also budgeted to
-        // the panel's refresh (`frameHz`): when the frame (swap included)
-        // already ate the budget there is nothing to wait for, otherwise the
-        // thread waits out the remainder instead of spinning.
-        budgetNs : i64 = (1000000000.0 / self.frameHz) as i64;
+        // the panel's refresh (`frameHz`), or to the lower rate the app asked
+        // for in the frame: when the frame (swap included) already ate the
+        // budget there is nothing to wait for, otherwise the thread waits out
+        // the remainder instead of spinning.
         while sxAndroidFollowWindow(self, true) {
             t0 := time.monoNs();
             frameFn();
-            sxAndroidAwaitNextFrame(self, t0 + budgetNs);
+            sxAndroidAwaitNextFrame(self, t0 + sxAndroidFrameBudgetNs(self));
         }
     }
 
@@ -4192,6 +4267,19 @@ impl Platform for AndroidPlatform {
             sxAndroidEglReleaseWindow(self);
             c.pthread_cond_broadcast(*self.surfaceCond);
             c.pthread_mutex_unlock(*self.surfaceMutex);
+        }
+    }
+
+    // From the render thread. The window the render thread draws into votes
+    // for the preferred rate as it changes.
+    setFrameRate :: (self: *AndroidPlatform, range: ?FrameRateRange) {
+        rate := sxAndroidWindowRate(range);
+        c.pthread_mutex_lock(*self.surfaceMutex);
+        changed := rate != sxAndroidWindowRate(self.frameRate);
+        self.frameRate = range;
+        c.pthread_mutex_unlock(*self.surfaceMutex);
+        if changed {
+            if window := self.drawnWindow { sxAndroidVoteFrameRate(self, window); }
         }
     }
 
