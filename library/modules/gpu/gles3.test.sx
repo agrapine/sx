@@ -33,6 +33,17 @@ gles3Test :: scope {
     linkStatus : i32 = 0;
     deletedProgram : u32 = 0;
     syncToken : i64 = 0;
+    // The framebuffer bound for drawing. Each attachment that
+    // glInvalidateFramebuffer took, in order, with the target it took it
+    // at, the framebuffer bound then, and the fences made before it.
+    // `noInvalidate` loads a GL with no glInvalidateFramebuffer.
+    drawFbo : u32 = 0;
+    invalidated : [8]u32 = ---;
+    invalidatedAt : [8]u32 = ---;
+    invalidatedIn : [8]u32 = ---;
+    fencesAtInvalidate : [8]i64 = ---;
+    invalidations : i64 = 0;
+    noInvalidate : bool = false;
 
     reset :: () {
         names = 0;
@@ -51,6 +62,9 @@ gles3Test :: scope {
         scissor = .[0, 0, 0, 0];
         linkStatus = GL_TRUE;
         deletedProgram = 0;
+        drawFbo = 0;
+        invalidations = 0;
+        noInvalidate = false;
     }
 
     nothing :: () @abi(.c) { }
@@ -97,6 +111,18 @@ gles3Test :: scope {
         blits += 1;
     }
     scissorBox :: (x: i32, y: i32, w: i32, h: i32) @abi(.c) { scissor = .[x, y, w, h]; }
+    bindFramebuffer :: (target: u32, fbo: u32) @abi(.c) {
+        if target != GL_READ_FRAMEBUFFER { drawFbo = fbo; }
+    }
+    invalidateFramebuffer :: (target: u32, count: i32, attachments: [*]u32) @abi(.c) {
+        for i in 0..count {
+            invalidated[invalidations] = attachments[i];
+            invalidatedAt[invalidations] = target;
+            invalidatedIn[invalidations] = drawFbo;
+            fencesAtInvalidate[invalidations] = fencesMade;
+            invalidations += 1;
+        }
+    }
     createShader :: (kind: u32) -> u32 @abi(.c) => 5;
     shaderiv :: (shader: u32, pname: u32, out: *i32) @abi(.c) { out.* = GL_TRUE; }
     createProgram :: () -> u32 @abi(.c) => PROGRAM;
@@ -131,6 +157,11 @@ gles3Test :: scope {
         if named(name, "glCheckFramebufferStatus") { return @reinterpret(*void, checkFramebufferStatus); }
         if named(name, "glBlitFramebuffer") { return @reinterpret(*void, blitFramebuffer); }
         if named(name, "glScissor") { return @reinterpret(*void, scissorBox); }
+        if named(name, "glBindFramebuffer") { return @reinterpret(*void, bindFramebuffer); }
+        if named(name, "glInvalidateFramebuffer") {
+            if noInvalidate { return null; }
+            return @reinterpret(*void, invalidateFramebuffer);
+        }
         if named(name, "glCreateShader") { return @reinterpret(*void, createShader); }
         if named(name, "glGetShaderiv") { return @reinterpret(*void, shaderiv); }
         if named(name, "glCreateProgram") { return @reinterpret(*void, createProgram); }
@@ -332,5 +363,79 @@ gles3Test :: scope {
         g.destroyShader(sh);
         try test.expectEqual(gles3Test.deletedProgram, gles3Test.PROGRAM);
         try test.expectEqual(gpu.currentShader, 0);
+    }
+}
+
+@test("GLES3 invalidates GL_DEPTH of the default framebuffer and GL_DEPTH_ATTACHMENT of the offscreen one before the frame's fence") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gles3Test.reset();
+        loadGl(gles3Test.proc);
+        onScreen : Gles3Gpu = .{};
+        try test.expect(onScreen.init(null, 64, 64));
+        g := onScreen as GPU;
+        try test.expect(g.beginFrame(gles3Test.BLACK));
+        g.endFrame(0.0);
+        try test.expectEqual(gles3Test.invalidations, 1);
+        try test.expectEqual(gles3Test.invalidated[0], 0x1801);
+        try test.expectEqual(gles3Test.invalidatedAt[0], GL_FRAMEBUFFER);
+        try test.expectEqual(gles3Test.invalidatedIn[0], 0);
+        try test.expectEqual(gles3Test.fencesAtInvalidate[0], 0);
+
+        offscreen : Gles3Gpu = .{};
+        try test.expect(offscreen.initOffscreen(64, 64));
+        o := offscreen as GPU;
+        try test.expect(o.beginFrame(gles3Test.BLACK));
+        o.endFrame(0.0);
+        try test.expectEqual(gles3Test.invalidations, 2);
+        try test.expectEqual(gles3Test.invalidated[1], 0x8D00);
+        try test.expectEqual(gles3Test.invalidatedIn[1], offscreen.offscreenFbo);
+        try test.expectEqual(gles3Test.fencesAtInvalidate[1], 1);
+        try test.expectEqual(gles3Test.fencesMade, 2);
+    }
+}
+
+@test("GLES3 invalidates the depth of a pass into a target with no depth texture, and keeps a depth texture a shader samples") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gles3Test.reset();
+        loadGl(gles3Test.proc);
+        gpu : Gles3Gpu = .{};
+        try test.expect(gpu.init(null, 64, 64));
+        g := gpu as GPU;
+        hidden := try test.expectNonNull(g.createRenderTarget(16, 16, .rgba8, .none));
+        sampled := try test.expectNonNull(g.createRenderTarget(16, 16, .none, .depth32f));
+        try test.expect(g.beginFrame(gles3Test.BLACK));
+        try test.expect(g.beginPass(sampled, gles3Test.BLACK));
+        g.endPass();
+        try test.expectEqual(gles3Test.invalidations, 0);
+        try test.expect(g.beginPass(hidden, gles3Test.BLACK));
+        g.endPass();
+        try test.expectEqual(gles3Test.invalidations, 1);
+        try test.expectEqual(gles3Test.invalidated[0], 0x8D00);
+        try test.expectEqual(gles3Test.invalidatedIn[0], gpu.targets.items[hidden - 1]?!.fbo);
+        try test.expectEqual(gles3Test.drawFbo, 0);
+    }
+}
+
+@test("GLES3 draws frames and passes with a GL that has no glInvalidateFramebuffer") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gles3Test.reset();
+        gles3Test.noInvalidate = true;
+        loadGl(gles3Test.proc);
+        gpu : Gles3Gpu = .{};
+        try test.expect(gpu.init(null, 64, 64));
+        g := gpu as GPU;
+        target := try test.expectNonNull(g.createRenderTarget(16, 16, .rgba8, .none));
+        try test.expect(g.beginFrame(gles3Test.BLACK));
+        try test.expect(g.beginPass(target, gles3Test.BLACK));
+        g.endPass();
+        g.endFrame(0.0);
+        try test.expectEqual(gles3Test.invalidations, 0);
+        try test.expectEqual(gles3Test.fencesMade, 1);
     }
 }
