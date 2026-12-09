@@ -1090,6 +1090,14 @@ AndroidPlatform :: struct {
     redrawsDrawn: u64 = 0;
     frameRedraws: u64 = 0;
 
+    // Whether the Activity is stopped, from its `onStop` to its `onStart`,
+    // under `surfaceMutex`. The render thread holds no window while it is.
+    // `inBackground` is the render thread's own: whether the app is in the
+    // background, from the frame that reads `.background` to the frame that
+    // reads `.foreground`.
+    stopped:      bool = false;
+    inBackground: bool = false;
+
     // EGL state, which the render thread brings up as it starts. One context
     // draws into each window's surface in turn, so the GL objects it holds
     // outlive the surfaces. `eglSurface` is the surface on `drawnWindow`,
@@ -1178,13 +1186,11 @@ AndroidPlatform :: struct {
     wakeFd: ?i32 = null;
 
     // The UI thread's own: the handles of the attached view, the traits its
-    // editor is configured with, the field its autofill was last told it
-    // entered, and whether the Activity is paused, from its `onPause` to its
-    // `onResume`.
+    // editor is configured with, and the field its autofill was last told it
+    // entered.
     textInput: ?AndroidTextInput = null;
     editorTraits:    TextInputTraits = .{};
     autofillEntered: ?AndroidAutofillField = null;
-    paused:          bool = false;
     // The UI thread's own: whether a drag lies over the view.
     dragOver:        bool = false;
 
@@ -1224,12 +1230,10 @@ AndroidPlatform :: struct {
     menuEnded:       ?i32 = null;
     // The text the share sheet is to offer and the interval the background
     // fetch is to run at, for the UI thread; and the links the Activity was
-    // opened with and its moves to the background and back, for the next
-    // batch. The text is `imeQueue.gpa`'s.
+    // opened with, for the next batch. The text is `imeQueue.gpa`'s.
     shareWanted:     ?string = null;
     fetchWanted:     ?f64 = null;
     links:           List(string) = .{};
-    lifecycle:       List(PlatformEvent) = .{};
     // The picker the render thread asked for, for the UI thread, and what the
     // user handed the app, for the next batch: the files of a pick, and the
     // moves and the drop of a drag. The payloads are `imeQueue.gpa`'s.
@@ -1440,8 +1444,8 @@ AndroidViewport :: struct {
 //     the display the Activity shows on.
 //   - `sxAndroidStartRenderThread(plat, mainFn)` from surfaceCreated,
 //     once the window is attached.
-//   - `sxAndroidPause(plat)` from onPause, and `sxAndroidResume(plat)` from
-//     onResume.
+//   - `sxAndroidEnterBackground(plat)` from onStop, and
+//     `sxAndroidEnterForeground(plat)` from onStart.
 //   - `sxAndroidPushMotionEvent(plat, event)` from onTouchEvent.
 
 // How long `sxAndroidRedrawWindow` waits for a frame, and how long the render
@@ -1519,10 +1523,10 @@ sxAndroidAwaitLetGo :: (plat: *AndroidPlatform, window: *void) {
 // Asks the render thread for a frame, and waits until a frame that began
 // after the ask swapped, for at most `ANDROID_REDRAW_WAIT_NS`. It returns at
 // once when no frame can draw: before the render thread starts, once the
-// platform stops, and while the app has no window. Call this from your
-// Activity's `surfaceRedrawNeeded`: Android shows the window once it
-// returns, and a window shown before its surface holds a frame shows the
-// SurfaceView's black background.
+// platform stops, while the app has no window, and while the Activity is
+// stopped. Call this from your Activity's `surfaceRedrawNeeded`: Android
+// shows the window once it returns, and a window shown before its surface
+// holds a frame shows the SurfaceView's black background.
 sxAndroidRedrawWindow :: (plat: *AndroidPlatform) {
     if !plat.renderThreadStarted { return; }
     deadline := time.monoNs() + ANDROID_REDRAW_WAIT_NS;
@@ -1530,7 +1534,7 @@ sxAndroidRedrawWindow :: (plat: *AndroidPlatform) {
     plat.redrawsAsked += 1;
     asked := plat.redrawsAsked;
     c.pthread_cond_broadcast(*plat.surfaceCond);
-    while plat.redrawsDrawn < asked and !plat.shouldStop and plat.appWindow != null {
+    while plat.redrawsDrawn < asked and !plat.shouldStop and sxAndroidWantedWindow(plat) != null {
         if !sxAndroidSurfaceWait(plat, deadline) { break; }
     }
     c.pthread_mutex_unlock(*plat.surfaceMutex);
@@ -1545,35 +1549,37 @@ sxAndroidSurfaceWait :: (plat: *AndroidPlatform, deadline: i64) -> bool {
     true
 }
 
-// The Activity paused, and `.background` goes out in the next batch. The
-// microphone of a dictation stops as `stopDictation` stops it. Call this
-// from your Activity's `onPause`.
-sxAndroidPause :: (plat: *AndroidPlatform) {
-    if plat.paused { return; }
-    plat.paused = true;
+// The Activity stopped, and the system shows none of it. The render thread
+// lets go of its window and runs one frame without a window, which reads
+// `.background`, also where Android destroyed the surface first. No EGL
+// context is current in that frame, so it draws nothing, and no other frame
+// runs until a frame into a window reads `.foreground`. Android lets the app
+// run on once this returns. The microphone of a dictation stops as
+// `stopDictation` stops it. Call this from your Activity's `onStop`.
+sxAndroidEnterBackground :: (plat: *AndroidPlatform) {
     sxAndroidStopHearing(plat);
-    c.pthread_mutex_lock(*plat.uiMutex);
-    plat.lifecycle.append(.background);
-    c.pthread_mutex_unlock(*plat.uiMutex);
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    plat.stopped = true;
+    c.pthread_cond_broadcast(*plat.surfaceCond);
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
-// The Activity resumed. Back from a pause `.foreground` goes out in the next
-// batch; the resume of a launch sends nothing. Call this from your
-// Activity's `onResume`.
-sxAndroidResume :: (plat: *AndroidPlatform) {
-    if !plat.paused { return; }
-    plat.paused = false;
-    c.pthread_mutex_lock(*plat.uiMutex);
-    plat.lifecycle.append(.foreground);
-    c.pthread_mutex_unlock(*plat.uiMutex);
+// The Activity started: at launch, or again after a stop. The first frame
+// into a window after the frame that read `.background` reads
+// `.foreground`. A stop and a start that come before the render thread sees
+// the stop send nothing. Call this from your Activity's `onStart`.
+sxAndroidEnterForeground :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    plat.stopped = false;
+    c.pthread_cond_broadcast(*plat.surfaceCond);
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
-// Render thread: the Activity's moves go out in the batch.
-sxAndroidDrainLifecycle :: (plat: *AndroidPlatform) {
-    c.pthread_mutex_lock(*plat.uiMutex);
-    for move in plat.lifecycle.items { plat.events.append(move); }
-    plat.lifecycle.len = 0;
-    c.pthread_mutex_unlock(*plat.uiMutex);
+// Under `surfaceMutex`: the window the render thread is to draw into, none
+// while the Activity is stopped.
+sxAndroidWantedWindow :: (plat: *AndroidPlatform) -> ?*void {
+    if plat.stopped { return null; }
+    plat.appWindow
 }
 
 // The window's new size in pixels, and the scale derived from it, which a
@@ -1634,7 +1640,7 @@ sxAndroidRenderThreadEntry :: (arg: *void) -> *void @abi(.c) {
     plat : *AndroidPlatform = arg as *AndroidPlatform;
     if !sxAndroidEglInit(plat) {
         __android_log_print(6, "sxapp".ptr, "EGL bootstrap failed\n".ptr);
-    } else if sxAndroidFollowWindow(plat) {
+    } else if sxAndroidFollowWindow(plat, false) {
         fn := plat.userMainFn;
         fn();
     }
@@ -1699,26 +1705,39 @@ sxAndroidEglConfigIsRgbx8888 :: (display: *void, cfg: *void) -> bool {
 }
 
 // Render thread, before each frame: the EGL surface follows the window the
-// UI thread handed in. The surface of a window taken back goes, which wakes
-// `sxAndroidDetachWindow`, and while the thread holds no window it can draw
-// into, it waits for the next. A window EGL makes no surface on is tried
-// again every `ANDROID_SURFACE_RETRY_NS`. The frame covers the redraws asked
-// for before it begins. False once the platform stops.
-sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
+// UI thread handed in, and the thread holds no window while the Activity is
+// stopped. The surface of a window let go of goes, which wakes
+// `sxAndroidDetachWindow`. A window EGL makes no surface on is tried again
+// every `ANDROID_SURFACE_RETRY_NS`. True once a frame is to run: into the
+// window the thread holds, or, where `windowless`, the frame without a
+// window that reads `.background` after the Activity stopped. A frame into
+// a window covers the redraws asked for before it begins, and reads
+// `.foreground` while the app is in the background. While no frame is to
+// run, the thread waits. False once the platform stops.
+sxAndroidFollowWindow :: (plat: *AndroidPlatform, windowless: bool) -> bool {
     c.pthread_mutex_lock(*plat.surfaceMutex);
     defer c.pthread_mutex_unlock(*plat.surfaceMutex);
     while !plat.shouldStop {
-        if plat.drawnWindow != plat.appWindow {
+        wanted := sxAndroidWantedWindow(plat);
+        if plat.drawnWindow != wanted {
             if plat.drawnWindow != null {
                 sxAndroidEglReleaseWindow(plat);
                 c.pthread_cond_broadcast(*plat.surfaceCond);
-            } else if window := plat.appWindow {
+            } else if window := wanted {
                 if !sxAndroidEglTakeWindow(plat, window) {
                     sxAndroidSurfaceWait(plat, time.monoNs() + ANDROID_SURFACE_RETRY_NS);
                 }
             }
         } else if plat.drawnWindow != null {
             plat.frameRedraws = plat.redrawsAsked;
+            if plat.inBackground {
+                plat.inBackground = false;
+                plat.events.append(.foreground);
+            }
+            return true;
+        } else if windowless and plat.stopped and !plat.inBackground {
+            plat.inBackground = true;
+            plat.events.append(.background);
             return true;
         } else {
             c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
@@ -1728,11 +1747,11 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
 }
 
 // Render thread, after a frame: waits until `deadline`, the end of the
-// frame's budget, and wakes early as the window changes, a redraw is asked
-// for or the platform stops.
+// frame's budget, and wakes early as the window it is to draw into changes,
+// a redraw is asked for or the platform stops.
 sxAndroidAwaitNextFrame :: (plat: *AndroidPlatform, deadline: i64) {
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    while !plat.shouldStop and plat.drawnWindow == plat.appWindow and plat.redrawsAsked == plat.frameRedraws {
+    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws {
         if !sxAndroidSurfaceWait(plat, deadline) { break; }
     }
     c.pthread_mutex_unlock(*plat.surfaceMutex);
@@ -4065,7 +4084,7 @@ impl Platform for AndroidPlatform {
         // already ate the budget there is nothing to wait for, otherwise the
         // thread waits out the remainder instead of spinning.
         budgetNs : i64 = (1000000000.0 / self.frameHz) as i64;
-        while sxAndroidFollowWindow(self) {
+        while sxAndroidFollowWindow(self, true) {
             t0 := time.monoNs();
             frameFn();
             sxAndroidAwaitNextFrame(self, t0 + budgetNs);
@@ -4074,7 +4093,6 @@ impl Platform for AndroidPlatform {
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
         sxAndroidDrainTouches(self, *self.events);
-        sxAndroidDrainLifecycle(self);
         sxAndroidDrainAppearance(self);
         sxAndroidDrainLinks(self);
         sxAndroidDrainHanded(self);
