@@ -1117,10 +1117,13 @@ AndroidPlatform :: struct {
     redrawsAsked: u64 = 0;
     redrawsDrawn: u64 = 0;
     frameRedraws: u64 = 0;
-    // Under `surfaceMutex`: a touch down, a key or an IME edit came while
-    // the frame loop is paced below `frameHz`, which ends the wait for the
-    // next frame.
-    inputWake: bool = false;
+    // Under `surfaceMutex`: the count of the touches, keys and IME edits the
+    // UI thread queued. `polledInput` is the render thread's own: the count
+    // as the latest `pollEvents` began. While the frame loop is paced below
+    // `frameHz`, an input the frame did not read ends the wait for the next
+    // frame.
+    inputSerial: u64 = 0;
+    polledInput: u64 = 0;
 
     // Whether the Activity is paused, from its `onPause` to its `onResume`,
     // and whether it is stopped, from its `onStop` to its `onStart`, under
@@ -1823,38 +1826,45 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform, looping: bool) -> bool {
 // Render thread, after a frame: while the Activity is resumed and the app is
 // in the foreground, waits until `deadline`, the end of the frame's budget,
 // and wakes early as the window it is to draw into changes, a redraw is
-// asked for, the Activity pauses, the platform stops, or an input comes
-// while the frame loop is paced below `frameHz`.
+// asked for, the Activity pauses, the platform stops, or, while the frame
+// loop is paced below `frameHz`, an input comes that the frame did not read.
 sxAndroidAwaitNextFrame :: (plat: *AndroidPlatform, deadline: i64) {
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground and !plat.inputWake {
+    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground and !sxAndroidUnreadInput(plat) {
         if !sxAndroidSurfaceWait(plat, deadline) { break; }
     }
-    plat.inputWake = false;
     c.pthread_mutex_unlock(*plat.surfaceMutex);
+}
+
+// Render thread, under `surfaceMutex`: the frame loop is paced below
+// `frameHz`, and the UI thread queued an input after the latest
+// `pollEvents` began.
+sxAndroidUnreadInput :: (plat: *AndroidPlatform) -> bool {
+    sxAndroidPacedRate(plat) != null and plat.inputSerial != plat.polledInput
+}
+
+// The preferred rate the app asked for, where it is below `frameHz`, which
+// paces the frame loop. Under `surfaceMutex`, or on the render thread.
+sxAndroidPacedRate :: (plat: *AndroidPlatform) -> ?f32 {
+    r := plat.frameRate ?? return null;
+    if r.preferred < plat.frameHz { return r.preferred; }
+    null
 }
 
 // Render thread: the time from the start of a frame to the start of the
 // next, one refresh at `frameHz` or at the lower preferred rate the app
-// asked for.
+// asked for, and at most 10 s.
 sxAndroidFrameBudgetNs :: (plat: *AndroidPlatform) -> i64 {
-    hz := plat.frameHz;
-    if r := plat.frameRate {
-        if r.preferred < hz { hz = r.preferred; }
-    }
-    (1000000000.0 / hz) as i64
+    hz := sxAndroidPacedRate(plat) ?? plat.frameHz;
+    (1000000000.0 / math.max(hz, 0.1)) as i64
 }
 
-// UI thread: a touch down, a key or an IME edit was queued for the render
+// UI thread: a touch, a key or an IME edit was queued for the render
 // thread, which wakes for it while its frame loop is paced below `frameHz`.
 sxAndroidWakeForInput :: (plat: *AndroidPlatform) {
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    if r := plat.frameRate {
-        if r.preferred < plat.frameHz {
-            plat.inputWake = true;
-            c.pthread_cond_broadcast(*plat.surfaceCond);
-        }
-    }
+    plat.inputSerial += 1;
+    if sxAndroidPacedRate(plat) != null { c.pthread_cond_broadcast(*plat.surfaceCond); }
     c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
@@ -1958,7 +1968,7 @@ sxAndroidPushMotionEvent :: (plat: *AndroidPlatform, e: *MotionEvent) {
         }
     }
     c.pthread_mutex_unlock(*plat.touchMutex);
-    if phase == .down { sxAndroidWakeForInput(plat); }
+    sxAndroidWakeForInput(plat);
 }
 
 // What a MotionEvent's masked action does to the pointers it names; none
@@ -4212,6 +4222,9 @@ impl Platform for AndroidPlatform {
     }
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
+        c.pthread_mutex_lock(*self.surfaceMutex);
+        self.polledInput = self.inputSerial;
+        c.pthread_mutex_unlock(*self.surfaceMutex);
         sxAndroidDrainTouches(self, *self.events);
         sxAndroidDrainAppearance(self);
         sxAndroidDrainLinks(self);
@@ -4272,7 +4285,8 @@ impl Platform for AndroidPlatform {
 
     // From the render thread. The window the render thread draws into votes
     // for the preferred rate as it changes.
-    setFrameRate :: (self: *AndroidPlatform, range: ?FrameRateRange) {
+    setFrameRate :: (self: *AndroidPlatform, asked: ?FrameRateRange) {
+        range := normalizeFrameRate(asked);
         rate := sxAndroidWindowRate(range);
         c.pthread_mutex_lock(*self.surfaceMutex);
         changed := rate != sxAndroidWindowRate(self.frameRate);
