@@ -39,10 +39,13 @@ MTL_PIXEL_FORMAT_RGBA8_UNORM :u64: 70;
 MTL_PIXEL_FORMAT_R8_UNORM    :u64: 10;
 MTL_PIXEL_FORMAT_DEPTH32_FLOAT :u64: 252;
 
-// MTLLoadAction / MTLStoreAction.
+// MTLLoadAction / MTLStoreAction. An encoder opened with the store action
+// unknown takes its store action before it ends.
 MTL_LOAD_ACTION_LOAD   :u64: 1;
 MTL_LOAD_ACTION_CLEAR  :u64: 2;
-MTL_STORE_ACTION_STORE :u64: 1;
+MTL_STORE_ACTION_DONT_CARE :u64: 0;
+MTL_STORE_ACTION_STORE     :u64: 1;
+MTL_STORE_ACTION_UNKNOWN   :u64: 4;
 
 // MTLStorageMode. For UI atlases + sprites the CPU needs to write pixels
 // and the GPU needs to sample — `.shared` is the safe default. On iOS-sim
@@ -208,6 +211,7 @@ MTLRenderPassDescriptor :: @ObjcClass("MTLRenderPassDescriptor") @extern() {
 
 MTLRenderCommandEncoder :: @ObjcClass("MTLRenderCommandEncoder") @extern() {
     endEncoding :: (self: *Self);
+    setDepthStoreAction :: (self: *Self, action: u64);
     setRenderPipelineState :: (self: *Self, state: *MTLRenderPipelineState);
     setVertexBuffer_offset_atIndex :: (self: *Self, buf: *MTLBuffer, offset: u64, index: u64);
     setFragmentTexture_atIndex :: (self: *Self, tex: *MTLTexture, index: u64);
@@ -336,6 +340,12 @@ MetalGPU :: struct {
     // The entry of `textures` frameColor points at `frameTexture`.
     frameColorSlot: ?TextureHandle = null;
     presentsWithTransaction: bool = false;
+    // The layer's framebufferOnly, and the framebufferOnly of the open
+    // frame's drawable, whose texture no shader can sample while it is on.
+    // On keeps Apple GPUs' lossless framebuffer compression and lets the
+    // display scan the drawable out directly.
+    framebufferOnly: bool = true;
+    drawableFramebufferOnly: bool = false;
     // The open pass's colour format and size.
     passFormat: u64 = MTL_PIXEL_FORMAT_INVALID;
     passW: i32 = 0;
@@ -489,7 +499,16 @@ MetalGPU :: struct {
         color0.setTexture(self.frameTexture);
         color0.setLoadAction(MTL_LOAD_ACTION_LOAD);
         color0.setStoreAction(MTL_STORE_ACTION_STORE);
-        self.openPass(pass, self.depthTex, MTL_LOAD_ACTION_LOAD, self.targetFormat, self.pixelW, self.pixelH)
+        self.openPass(pass, self.depthTex, MTL_LOAD_ACTION_LOAD, MTL_STORE_ACTION_UNKNOWN, self.targetFormat, self.pixelW, self.pixelH)
+    }
+
+    // Ends the frame's encoder, which stores its depth only for a pass
+    // inside the frame: the frame's encoder opened again after the pass
+    // loads it.
+    endFrameEncoder :: (self: *MetalGPU, depthStore: u64) {
+        self.encoder.setDepthStoreAction(depthStore);
+        self.encoder.endEncoding();
+        self.encoder = null;
     }
 
     bindPipeline :: (self: *MetalGPU) {
@@ -603,13 +622,14 @@ MetalGPU :: struct {
 
     // Open the encoder of `pass`, colour format `format` and w × h, with
     // the sticky per-draw state applied. Its depth attachment `depth` is
-    // cleared to the far plane or loaded, by `depthLoad`. It encodes into
-    // the open command buffer, or a new one.
-    openPass :: (self: *MetalGPU, pass: *MTLRenderPassDescriptor, depth: *MTLTexture, depthLoad: u64, format: u64, w: i32, h: i32) -> bool {
+    // cleared to the far plane or loaded, by `depthLoad`, and stored or
+    // discarded by `depthStore`. It encodes into the open command buffer,
+    // or a new one.
+    openPass :: (self: *MetalGPU, pass: *MTLRenderPassDescriptor, depth: *MTLTexture, depthLoad: u64, depthStore: u64, format: u64, w: i32, h: i32) -> bool {
         d := pass.depthAttachment();
         d.setTexture(depth);
         d.setLoadAction(depthLoad);
-        d.setStoreAction(MTL_STORE_ACTION_STORE);
+        d.setStoreAction(depthStore);
         d.setClearDepth(1.0);
 
         opened := self.cmdBuffer == null;
@@ -683,6 +703,15 @@ MetalGPU :: struct {
         self.depthW = self.pixelW;
         self.depthH = self.pixelH;
         self.depthTex
+    }
+
+    // The layer's framebufferOnly, which the drawables that nextDrawable
+    // gives from then on take. A frame that reads its drawable through
+    // frameColor begins with it off.
+    setFramebufferOnly :: (self: *MetalGPU, on: bool) {
+        if self.framebufferOnly == on { return; }
+        self.framebufferOnly = on;
+        if self.layer != null { self.layer.setFramebufferOnly(on as BOOL); }
     }
 
     // Offscreen (windowless) init: no CAMetalLayer, no WindowServer. The
@@ -785,8 +814,8 @@ impl GPU for MetalGPU {
         if self.layer != null {
             self.layer.setDevice(self.device);
             self.layer.setPixelFormat(MTL_PIXEL_FORMAT_BGRA8_UNORM);
-            // A pass inside a frame samples the drawable (frameColor).
-            self.layer.setFramebufferOnly(0);
+            self.framebufferOnly = true;
+            self.layer.setFramebufferOnly(1);
 
             // setDrawableSize:(0,0) makes nextDrawable abort via XPC. Skip the
             // size set when dims are not yet known — the layer's drawableSize
@@ -822,6 +851,7 @@ impl GPU for MetalGPU {
 
         targetTexture := self.offscreenTex;
         if self.layer != null {
+            self.drawableFramebufferOnly = self.framebufferOnly;
             self.drawable = self.layer.nextDrawable();
             if self.drawable == null { return false; }
             targetTexture = self.drawable.texture();
@@ -841,7 +871,7 @@ impl GPU for MetalGPU {
 
         depth := self.ensureDepthTexture();
         if depth == null { self.drawable = null; return false; }
-        if !self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, self.targetFormat, self.pixelW, self.pixelH) {
+        if !self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, MTL_STORE_ACTION_UNKNOWN, self.targetFormat, self.pixelW, self.pixelH) {
             self.drawable = null;
             return false;
         }
@@ -867,8 +897,7 @@ impl GPU for MetalGPU {
         if t == null { return false; }
 
         if self.frameTexture != null and self.encoder != null {
-            self.encoder.endEncoding();
-            self.encoder = null;
+            self.endFrameEncoder(MTL_STORE_ACTION_STORE);
         }
 
         pass := MTLRenderPassDescriptor.renderPassDescriptor();   // autoreleased
@@ -881,13 +910,25 @@ impl GPU for MetalGPU {
             color0.setClearColor(.{ red = clear.r, green = clear.g, blue = clear.b, alpha = clear.a });
             format = MTL_PIXEL_FORMAT_RGBA8_UNORM;
         }
+        // Only a depth texture a shader samples keeps its depth past the
+        // pass.
         depth := t.hiddenDepth;
-        if d := t.depth { depth = self.textures.items[d - 1].tex; }
-        self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, format, t.w, t.h)
+        depthStore := MTL_STORE_ACTION_DONT_CARE;
+        if d := t.depth {
+            depth = self.textures.items[d - 1].tex;
+            depthStore = MTL_STORE_ACTION_STORE;
+        }
+        self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, depthStore, format, t.w, t.h)
     }
 
+    // Null for a framebuffer-only drawable: framebufferOnly turns off, and
+    // the next frame's drawable gives its pixels.
     frameColor :: (self: *MetalGPU, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
         if self.frameTexture == null { return null; }
+        if self.drawableFramebufferOnly {
+            self.setFramebufferOnly(false);
+            return null;
+        }
         if slot := self.frameColorSlot {
             self.textures.items[slot - 1].tex = self.frameTexture;
             return slot;
@@ -901,7 +942,7 @@ impl GPU for MetalGPU {
         if self.frameTexture == null { return; }
         if self.cmdBuffer == null { return; }
 
-        if self.encoder != null { self.encoder.endEncoding(); }
+        if self.encoder != null { self.endFrameEncoder(MTL_STORE_ACTION_DONT_CARE); }
 
         if self.drawable != null and self.presentsWithTransaction {
             // The present has to land inside the current CATransaction:
