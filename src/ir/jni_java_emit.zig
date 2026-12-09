@@ -42,7 +42,8 @@ pub const EmitError = error{
     OutOfMemory,
     UnsupportedType,
     /// A method's `@JniMethod(descriptor = ...)` is not a method descriptor,
-    /// or it names another count of parameters than the method takes.
+    /// or a type it names is not the Java type that the sx type of its
+    /// parameter or of its result passes as.
     BadDescriptor,
 };
 
@@ -413,31 +414,36 @@ pub const Signature = struct {
 
 /// The Java types of the method `md` from its
 /// `@JniMethod(descriptor = "(…)R")`; null for a method that gives none.
+/// The descriptor names, for each parameter and for the result, the Java
+/// type that the sx type passes as: the primitive of an sx primitive (`int`
+/// for `i32`), an object or an array for a pointer, and `V` where the method
+/// gives no result.
 pub fn descriptorSignature(allocator: Allocator, md: ast.RuntimeMethodDecl) EmitError!?Signature {
     const desc = md.jni_descriptor_override orelse return null;
-    if (desc.len == 0 or desc[0] != '(') return EmitError.BadDescriptor;
+    const start: usize = if (md.is_static) 0 else 1;
+    if (desc.len == 0 or desc[0] != '(' or md.params.len < start) return EmitError.BadDescriptor;
     var params: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (params.items) |p| allocator.free(p);
         params.deinit(allocator);
     }
     var at: usize = 1;
-    while (at < desc.len and desc[at] != ')') {
-        try params.append(allocator, try descriptorJavaType(allocator, desc, &at, false));
+    for (md.params[start..]) |param| {
+        try params.append(allocator, try descriptorJavaType(allocator, desc, &at, param, false));
     }
-    if (at >= desc.len) return EmitError.BadDescriptor;
+    if (at >= desc.len or desc[at] != ')') return EmitError.BadDescriptor;
     at += 1;
-    const ret = try descriptorJavaType(allocator, desc, &at, true);
+    const ret = try descriptorJavaType(allocator, desc, &at, md.return_type, true);
     errdefer allocator.free(ret);
-    const start: usize = if (md.is_static) 0 else 1;
-    if (at != desc.len or md.params.len < start or params.items.len != md.params.len - start) return EmitError.BadDescriptor;
+    if (at != desc.len) return EmitError.BadDescriptor;
     return .{ .params = try params.toOwnedSlice(allocator), .ret = ret };
 }
 
 /// The Java type of the field descriptor at `desc[at.*..]`, which `at` steps
 /// past: `I` is `int`, `[B` is `byte[]`, `Ljava/lang/String;` is
-/// `java.lang.String`. `V` is a type only where `is_return`.
-fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, is_return: bool) EmitError![]u8 {
+/// `java.lang.String`. `V` is a type only where `is_return`. The type is the
+/// one that the sx type `sx` passes as.
+fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, sx: ?*const ast.Node, is_return: bool) EmitError![]u8 {
     var dims: usize = 0;
     while (at.* < desc.len and desc[at.*] == '[') : (at.* += 1) dims += 1;
     if (at.* >= desc.len) return EmitError.BadDescriptor;
@@ -453,7 +459,7 @@ fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, is_ret
             at.* = end + 1;
         },
         'V' => {
-            if (!is_return or dims > 0) return EmitError.BadDescriptor;
+            if (!is_return or dims > 0 or givesResult(sx)) return EmitError.BadDescriptor;
             try buf.appendSlice(allocator, "void");
         },
         else => try buf.appendSlice(allocator, switch (ch) {
@@ -467,6 +473,15 @@ fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, is_ret
             'D' => "double",
             else => return EmitError.BadDescriptor,
         }),
+    }
+    if (ch == 'L' or dims > 0) {
+        const t = sx orelse return EmitError.BadDescriptor;
+        if (t.data != .pointer_type_expr) return EmitError.BadDescriptor;
+    } else if (ch != 'V') {
+        const t = sx orelse return EmitError.BadDescriptor;
+        if (t.data != .type_expr) return EmitError.BadDescriptor;
+        const primitive = javaPrimitiveName(t.data.type_expr.name) orelse return EmitError.BadDescriptor;
+        if (!std.mem.eql(u8, primitive, buf.items)) return EmitError.BadDescriptor;
     }
     for (0..dims) |_| try buf.appendSlice(allocator, "[]");
     return buf.toOwnedSlice(allocator);

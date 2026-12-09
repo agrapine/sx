@@ -307,6 +307,61 @@ test "a method's descriptor gives its Java types, arrays included" {
     try std.testing.expectError(emit.EmitError.BadDescriptor, emit.emitJavaSource(a, &mismatched, .{}));
 }
 
+test "a descriptor names the Java type that each parameter and the result pass as" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const int_ty = try makeTypeExpr(aa, "i32");
+    const bool_ty = try makeTypeExpr(aa, "bool");
+    const object_ty = try makePointer(aa, try makeTypeExpr(aa, "void"));
+    const body = try makeBodyMarker(aa);
+
+    const key_down: ast.RuntimeClassMember = .{ .method = .{
+        .name = "onKeyDown",
+        .params = &.{ self_ty, int_ty, object_ty },
+        .param_names = &.{ "self", "keyCode", "event" },
+        .return_type = bool_ty,
+        .jni_descriptor_override = "(ILandroid/view/KeyEvent;)Z",
+        .body = body,
+    } };
+    const fcd: ast.RuntimeClassDecl = .{
+        .name = "SxApp",
+        .runtime_path = "co/sample/SxApp",
+        .runtime = .jni_class,
+        .is_main = true,
+        .members = &.{key_down},
+    };
+    const out = try emit.emitJavaSource(a, &fcd, .{});
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "    public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {\n        return sx_onKeyDown(keyCode, event);\n    }\n") != null);
+
+    const mismatches = [_]struct { params: []const *Node, ret: ?*Node, descriptor: []const u8 }{
+        .{ .params = &.{ self_ty, int_ty }, .ret = null, .descriptor = "(I)Z" },
+        .{ .params = &.{ self_ty, int_ty }, .ret = null, .descriptor = "(J)V" },
+        .{ .params = &.{ self_ty, object_ty }, .ret = null, .descriptor = "(I)V" },
+    };
+    for (mismatches) |m| {
+        const member: ast.RuntimeClassMember = .{ .method = .{
+            .name = "onEvent",
+            .params = m.params,
+            .param_names = &.{ "self", "value" },
+            .return_type = m.ret,
+            .jni_descriptor_override = m.descriptor,
+            .body = body,
+        } };
+        const listener: ast.RuntimeClassDecl = .{
+            .name = "SxListener",
+            .runtime_path = "co/sample/SxListener",
+            .runtime = .jni_class,
+            .members = &.{member},
+        };
+        try std.testing.expectError(emit.EmitError.BadDescriptor, emit.emitJavaSource(a, &listener, .{}));
+    }
+}
+
 test "a method of return type void calls its delegate with no return" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);

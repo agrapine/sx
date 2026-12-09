@@ -1308,9 +1308,9 @@ pub fn synthesizeJniClassStubs(self: *Lowering) void {
 }
 
 /// Whether the `@JniMethod(descriptor = ...)` of the method `md`, where it
-/// gives one, is a method descriptor of as many parameters as the method
-/// takes, which the Java class takes its types from. One that is not is an
-/// error at the method's first parameter.
+/// gives one, names the Java type that each parameter and the result of the
+/// method pass as, which the Java class takes its types from. One that does
+/// not is an error at the method's first parameter.
 fn javaSignatureHolds(self: *Lowering, id: imports.DeclId, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) bool {
     const desc = md.jni_descriptor_override orelse return true;
     const sig = jni_java_emit.descriptorSignature(self.alloc, md) catch |err| {
@@ -1319,7 +1319,8 @@ fn javaSignatureHolds(self: *Lowering, id: imports.DeclId, fcd: *const ast.Runti
             const source = if (self.program_index.decl_table) |table| table.get(id).source else null;
             const span: ?ast.Span = if (md.param_name_spans.len > 0) md.param_name_spans[0] else null;
             const start: usize = if (md.is_static) 0 else 1;
-            d.addFmtInFile(.err, source, span, "the JNI descriptor \"{s}\" of '{s}.{s}' does not name the Java types of its {d} parameters", .{ desc, fcd.name, md.name, md.params.len -| start });
+            const count = md.params.len -| start;
+            d.addFmtInFile(.err, source, span, "the JNI descriptor \"{s}\" of '{s}.{s}' does not name the Java types of its {d} {s} and of its return type", .{ desc, fcd.name, md.name, count, if (count == 1) "parameter" else "parameters" });
         }
         return false;
     };

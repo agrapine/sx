@@ -2630,8 +2630,11 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   A method with `@JniMethod(descriptor = "(…)R")` takes its Java parameter
   and return types from the descriptor, so it overrides a method that takes
   an array: `onBufferReceived :: (self: *Self, b: *JObject) @JniMethod(descriptor = "([B)V") { … }`
-  is `void onBufferReceived(byte[] b)`. A descriptor that names another count
-  of parameters than the method takes is a compile error.
+  is `void onBufferReceived(byte[] b)`. The descriptor names, for each
+  parameter and for the result, the Java type that the sx type passes as: the
+  primitive of an sx primitive (`I` for `i32`), an object or an array for a
+  pointer, and `V` for a method that gives no result. A descriptor that does
+  not is a compile error.
 
 ### Alignment and Sections
 
