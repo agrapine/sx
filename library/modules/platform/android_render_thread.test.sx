@@ -44,6 +44,9 @@ androidRenderThreadTest :: scope {
     gRetried := FakeWindow{ name = "the retried window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 }, createFails = 1 };
     gReplaced := FakeWindow{ name = "the replaced window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
     gReplacing := FakeWindow{ name = "the replacing window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gLeft := FakeWindow{ name = "the left window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gReturned := FakeWindow{ name = "the returned window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gKept := FakeWindow{ name = "the kept window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
 
     gRgba1010102 := FakeConfig{ name = "RGBA_1010102", red = 10, green = 10, blue = 10, alpha = 2 };
     gRgba8888 := FakeConfig{ name = "RGBA_8888", red = 8, green = 8, blue = 8, alpha = 8 };
@@ -67,6 +70,14 @@ androidRenderThreadTest :: scope {
     // When the latest frame began, and when the frame of the latest swap did.
     gBegan : i64 = 0;
     gSwapBegan : atomic.Atomic(i64) = .{ value = 0 };
+
+    // The frames that ran without a window, those that had run at the latest
+    // `onStop`, and whether a frame waits at the hold before it reads its
+    // batch, until the test lets it go.
+    gWindowless : atomic.Atomic(i64) = .{ value = 0 };
+    gStopWindowless : i64 = 0;
+    gHold : atomic.Atomic(i32) = .{ value = 0 };
+    gHeld : atomic.Atomic(i32) = .{ value = 0 };
 
     gPlat : *AndroidPlatform = null;
     gOut : *test.Golden = null;
@@ -267,13 +278,80 @@ androidRenderThreadTest :: scope {
         gPlat.shutdown();
     }
 
+    // A frame that logs each move to the background and back it reads, and
+    // the window it runs in.
+    movesFrame :: () {
+        if gHold.load(.seqCst) == 1 {
+            gHeld.store(1, .seqCst);
+            while gHold.load(.seqCst) == 1 { c.usleep(1000); }
+        }
+        place := "no window";
+        if window := gPlat.drawnWindow { place = (window as *FakeWindow).name; }
+        for e in gPlat.pollEvents() {
+            match e {
+                case .background: { log("  a frame in {} reads background\n", place); }
+                case .foreground: { log("  a frame in {} reads foreground\n", place); }
+                else: {}
+            }
+        }
+        fc := gPlat.beginFrame();
+        if gPlat.drawnWindow == null {
+            gWindowless.fetchAdd(1, .seqCst);
+        } else {
+            gFrameW.store(fc.pixelW, .seqCst);
+            gFrameH.store(fc.pixelH, .seqCst);
+        }
+        gPlat.endFrame();
+    }
+
+    movesMain :: () {
+        log("  the app's main runs\n");
+        gPlat.runFrameLoop(movesFrame);
+        gPlat.shutdown();
+    }
+
     surfaceCreated :: (window: *FakeWindow) {
+        surfaceCreatedFor(window, appMain);
+    }
+
+    surfaceCreatedFor :: (window: *FakeWindow, entry: () -> void) {
         log("surfaceCreated on {}:\n", window.name);
         e := env();
         push .{ jni = e } {
             sxAndroidAttachWindow(gPlat, e, window as *void as *SurfaceHolder);
-            sxAndroidStartRenderThread(gPlat, appMain);
+            sxAndroidStartRenderThread(gPlat, entry);
         }
+    }
+
+    onStop :: () {
+        log("onStop:\n");
+        gStopWindowless = gWindowless.load(.seqCst);
+        sxAndroidEnterBackground(gPlat);
+    }
+
+    onStart :: () {
+        log("onStart:\n");
+        sxAndroidEnterForeground(gPlat);
+    }
+
+    // Waits until a frame without a window ran after the latest `onStop`,
+    // for at most 10 s.
+    awaitWindowless :: () {
+        waited := 0;
+        while gWindowless.load(.seqCst) == gStopWindowless and waited < 10000 {
+            c.usleep(1000);
+            waited += 1;
+        }
+        if gWindowless.load(.seqCst) == gStopWindowless { log("  no frame runs without a window\n"); }
+    }
+
+    // Logs the frames that ran over the next 100 ms: without a window, and
+    // into `window`.
+    frames100ms :: (window: *FakeWindow) {
+        windowless := gWindowless.load(.seqCst);
+        drawn := window.frames.load(.seqCst);
+        c.usleep(100000);
+        log("  over 100 ms, {} frames run without a window and {} frames draw into {}\n", gWindowless.load(.seqCst) - windowless, window.frames.load(.seqCst) - drawn, window.name);
     }
 
     surfaceDestroyed :: (window: *FakeWindow) {
@@ -502,6 +580,78 @@ androidRenderThreadTest :: scope {
         androidRenderThreadTest.finish(plat);
 
         try g.expect("expected/android_window_replaced.txt");
+    }
+}
+
+// Android destroys the surface before it stops the Activity, and the
+// Activity starts again before its next surface comes.
+@test("Android Activity's stop after its surface went runs one frame without a window, which reads background, and the first frame into the next window reads foreground") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+
+        androidRenderThreadTest.onStart();
+        androidRenderThreadTest.surfaceCreatedFor(*androidRenderThreadTest.gLeft, androidRenderThreadTest.movesMain);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gLeft, 3);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gLeft);
+        androidRenderThreadTest.onStop();
+        androidRenderThreadTest.awaitWindowless();
+        androidRenderThreadTest.frames100ms(*androidRenderThreadTest.gLeft);
+
+        androidRenderThreadTest.onStart();
+        androidRenderThreadTest.frames100ms(*androidRenderThreadTest.gLeft);
+        androidRenderThreadTest.surfaceCreated(*androidRenderThreadTest.gReturned);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gReturned, 3);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gReturned);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_background_after_the_surface.txt");
+    }
+}
+
+// The surface stays while the Activity is stopped. A frame then waits at the
+// hold while the Activity stops and starts again.
+@test("Android Activity's stop lets go of the window that stays, and the start draws into it again; a stop and a start within one frame send nothing") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+
+        androidRenderThreadTest.surfaceCreatedFor(*androidRenderThreadTest.gKept, androidRenderThreadTest.movesMain);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gKept, 3);
+
+        androidRenderThreadTest.onStop();
+        androidRenderThreadTest.awaitWindowless();
+        androidRenderThreadTest.frames100ms(*androidRenderThreadTest.gKept);
+
+        androidRenderThreadTest.log("surfaceRedrawNeeded:\n");
+        asked := time.monoNs();
+        sxAndroidRedrawWindow(plat);
+        androidRenderThreadTest.log("  returns {}\n", androidRenderThreadTest.halfSecond(asked));
+
+        androidRenderThreadTest.onStart();
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gKept);
+
+        androidRenderThreadTest.log("a frame holds before it reads its batch:\n");
+        androidRenderThreadTest.gHeld.store(0, .seqCst);
+        androidRenderThreadTest.gHold.store(1, .seqCst);
+        while androidRenderThreadTest.gHeld.load(.seqCst) == 0 { c.usleep(1000); }
+        androidRenderThreadTest.onStop();
+        androidRenderThreadTest.onStart();
+        androidRenderThreadTest.gHold.store(0, .seqCst);
+        androidRenderThreadTest.awaitMoreFrames(*androidRenderThreadTest.gKept);
+
+        androidRenderThreadTest.surfaceDestroyed(*androidRenderThreadTest.gKept);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_background_with_the_surface.txt");
     }
 }
 
