@@ -11,8 +11,14 @@
 // the JVM at its first call and stays attached until it ends, so that a
 // render thread that writes texts in each frame is attached once. Each call
 // frees the local references it makes.
+//
+// Making an ICU formatter costs ten times or more what writing with it does,
+// so the host's locale and zone keep their formatters. A call in them reads
+// the host's locale, and its zone where the call writes a date, and drops the
+// formatters where one changed.
 
 @import "modules/std.sx";
+@import "modules/std/park.sx";
 @import "modules/platform/android.sx";
 @import "modules/platform/jni_env.sx";
 @import "modules/platform/locale.sx";
@@ -71,11 +77,30 @@ private CLOCK_UNITS_API :i32: 28;
 // The local references one call makes stay well under this.
 private FRAME_CAPACITY :i32: 16;
 
+// The cases of `locale.Style`.
+private STYLES :: 5;
+
+// The formatters of the host's locale and zone, as global references. An ICU
+// formatter is not thread-safe: a call holds the lock while it uses one.
+private HostFormatters :: struct {
+    lock: park.Lock = .{};
+    // The host's locale and zone ID that the formatters write in. Null until
+    // a call reads them.
+    locale: ?*JLocale = null;
+    zone: ?*JString = null;
+    // One for each pair of styles, at `date * STYLES + time`.
+    styled: [STYLES * STYLES]?*IcuDateFormat = @default;
+    // One for each skeleton. The map owns its keys.
+    fields: HashMap(string, *IcuDateFormat) = .{};
+    relative: ?*RelativeFormatter = null;
+}
+
 private AndroidLocale :: struct {
     vm: *void;
     // Holds the JNIEnv of each thread that the module attached. The thread
     // detaches from the JVM as it ends.
     attached: u64 = 0;
+    host: HostFormatters = .{};
 }
 
 private androidLocale : ?*AndroidLocale = null;
@@ -104,6 +129,54 @@ private localeEnv :: () -> *void {
     };
     jniPushLocalFrame(env, FRAME_CAPACITY);
     env
+}
+
+// The host's formatters, locked: the caller unlocks them. Their `locale` is
+// the host's on return, and with `zone`, their `zone` too. Where it was
+// another, they are dropped first.
+private hostFormatters :: (env: *void, zone: bool) -> *HostFormatters {
+    host := *androidLocale?!.host;
+    host.lock.lock();
+    current := LocaleList.getDefault().get(0);
+    if !holds(host.locale, current) {
+        dropFormatters(env, host);
+        if held := host.locale { jniDeleteGlobalRef(env, held); }
+        host.locale = jniNewGlobalRef(env, current) as *JLocale;
+    }
+    if zone {
+        id := JTimeZone.getDefault().getID();
+        if !holds(host.zone, id) {
+            dropFormatters(env, host);
+            if held := host.zone { jniDeleteGlobalRef(env, held); }
+            host.zone = jniNewGlobalRef(env, id) as *JString;
+        }
+    }
+    host
+}
+
+// Whether `held` is a Java object equal to `current`.
+private holds :: (held: ?*void, current: *void) -> bool {
+    if h := held { return (h as *JObject).equals(current as *JObject); }
+    false
+}
+
+private dropFormatters :: (env: *void, host: *HostFormatters) {
+    for i in 0..STYLES * STYLES {
+        if f := host.styled[i] {
+            jniDeleteGlobalRef(env, f);
+            host.styled[i] = null;
+        }
+    }
+    entries := host.fields.iterator();
+    while entry := entries.next() {
+        jniDeleteGlobalRef(env, entry.valuePtr.*);
+        host.fields.allocator.free(entry.keyPtr.*);
+    }
+    host.fields.clear();
+    if f := host.relative {
+        jniDeleteGlobalRef(env, f);
+        host.relative = null;
+    }
 }
 
 // The zone named `zone`, null for the host's.
@@ -211,9 +284,19 @@ sxAndroidStyled :: (at: i64, date: locale.Style, time: locale.Style, zone: ?stri
     defer jniPopLocalFrame(env);
     out := "";
     push .{ jni = env } {
-        f := IcuDateFormat.getDateTimeInstance(icuStyle(date), icuStyle(time), icuLocale(env));
-        f.setTimeZone(icuZone(env, zone));
-        out = jniStringUtf8(env, f.format(javaDate(at)));
+        if zone != null or context.localeTag != null {
+            out = jniStringUtf8(env, styledFormat(date, time, icuLocale(env), icuZone(env, zone)).format(javaDate(at)));
+        } else {
+            host := hostFormatters(env, true);
+            defer host.lock.unlock();
+            pair := date as i64 * STYLES + time as i64;
+            f := host.styled[pair] ?? {
+                made := styledFormat(date, time, ULocale.forLocale(host.locale?!), IcuTimeZone.getTimeZone(host.zone?!));
+                host.styled[pair] = jniNewGlobalRef(env, made) as *IcuDateFormat;
+                made
+            };
+            out = jniStringUtf8(env, f.format(javaDate(at)));
+        }
     }
     out
 }
@@ -223,12 +306,33 @@ sxAndroidFields :: (at: i64, skeleton: string, zone: ?string) -> string {
     defer jniPopLocalFrame(env);
     out := "";
     push .{ jni = env } {
-        f := IcuDateFormat.getInstanceForSkeleton(jniString(env, skeleton) as *JString, icuLocale(env));
-        if jniTakeException(env) != null { @panic("locale: the skeleton names a field that ICU does not know"); }
-        f.setTimeZone(icuZone(env, zone));
-        out = jniStringUtf8(env, f.format(javaDate(at)));
+        if zone != null or context.localeTag != null {
+            out = jniStringUtf8(env, fieldsFormat(env, skeleton, icuLocale(env), icuZone(env, zone)).format(javaDate(at)));
+        } else {
+            host := hostFormatters(env, true);
+            defer host.lock.unlock();
+            f := host.fields.get(skeleton) ?? {
+                made := fieldsFormat(env, skeleton, ULocale.forLocale(host.locale?!), IcuTimeZone.getTimeZone(host.zone?!));
+                host.fields.put(host.fields.allocator.clone(skeleton), jniNewGlobalRef(env, made) as *IcuDateFormat);
+                made
+            };
+            out = jniStringUtf8(env, f.format(javaDate(at)));
+        }
     }
     out
+}
+
+private styledFormat :: (date: locale.Style, time: locale.Style, l: *ULocale, zone: *IcuTimeZone) -> *IcuDateFormat {
+    f := IcuDateFormat.getDateTimeInstance(icuStyle(date), icuStyle(time), l);
+    f.setTimeZone(zone);
+    f
+}
+
+private fieldsFormat :: (env: *void, skeleton: string, l: *ULocale, zone: *IcuTimeZone) -> *IcuDateFormat {
+    f := IcuDateFormat.getInstanceForSkeleton(jniString(env, skeleton) as *JString, l);
+    if jniTakeException(env) != null { @panic("locale: the skeleton names a field that ICU does not know"); }
+    f.setTimeZone(zone);
+    f
 }
 
 // The ICU unit of `unit` that a quantity counts.
@@ -295,10 +399,24 @@ sxAndroidRelative :: (value: i64, unit: locale.Unit, numeric: locale.Numeric) ->
     defer jniPopLocalFrame(env);
     out := "";
     push .{ jni = env } {
-        f := RelativeFormatter.getInstance(icuLocale(env));
-        named : ?string = null;
-        if numeric == .auto { named = namedText(env, f, value, unit); }
-        out = named ?? quantityText(env, f, value, unit);
+        if context.localeTag != null {
+            out = relativeText(env, RelativeFormatter.getInstance(icuLocale(env)), value, unit, numeric);
+        } else {
+            host := hostFormatters(env, false);
+            defer host.lock.unlock();
+            f := host.relative ?? {
+                made := RelativeFormatter.getInstance(ULocale.forLocale(host.locale?!));
+                host.relative = jniNewGlobalRef(env, made) as *RelativeFormatter;
+                made
+            };
+            out = relativeText(env, f, value, unit, numeric);
+        }
     }
     out
+}
+
+private relativeText :: (env: *void, f: *RelativeFormatter, value: i64, unit: locale.Unit, numeric: locale.Numeric) -> string {
+    named : ?string = null;
+    if numeric == .auto { named = namedText(env, f, value, unit); }
+    named ?? quantityText(env, f, value, unit)
 }
