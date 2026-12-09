@@ -307,6 +307,37 @@ test "a method's descriptor gives its Java types, arrays included" {
     try std.testing.expectError(emit.EmitError.BadDescriptor, emit.emitJavaSource(a, &mismatched, .{}));
 }
 
+test "a method of return type void calls its delegate with no return" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const bundle_ty = try makePointer(aa, try makeTypeExpr(aa, "void"));
+    const void_ty = try makeTypeExpr(aa, "void");
+    const body = try makeBodyMarker(aa);
+
+    const member: ast.RuntimeClassMember = .{ .method = .{
+        .name = "onCreate",
+        .params = &.{ self_ty, bundle_ty },
+        .param_names = &.{ "self", "b" },
+        .return_type = void_ty,
+        .body = body,
+    } };
+    const fcd: ast.RuntimeClassDecl = .{
+        .name = "SxApp",
+        .runtime_path = "co/sample/SxApp",
+        .runtime = .jni_class,
+        .is_main = true,
+        .members = &.{member},
+    };
+    const out = try emit.emitJavaSource(a, &fcd, .{});
+    defer a.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "    public void onCreate(Object b) {\n        sx_onCreate(b);\n    }\n") != null);
+}
+
 test "declaration-only methods are skipped" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);

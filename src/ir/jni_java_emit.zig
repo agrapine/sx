@@ -288,12 +288,9 @@ fn emitOverride(
     try buf.appendSlice(allocator, md.name);
     try buf.append(allocator, '(');
     try emitJavaParamList(allocator, buf, md, sig, opts);
-    // Non-void return types `return` the native delegate's result; void
-    // returns just call it. The user's sx-side body decides what to
-    // return — the Java side is a pass-through.
-    const has_ret = md.return_type != null;
+    // The Java side is a pass-through: it returns what the delegate gives.
     try buf.appendSlice(allocator, ") {\n        ");
-    if (has_ret) try buf.appendSlice(allocator, "return ");
+    if (givesResult(md.return_type)) try buf.appendSlice(allocator, "return ");
     try buf.appendSlice(allocator, "sx_");
     try buf.appendSlice(allocator, md.name);
     try buf.append(allocator, '(');
@@ -473,6 +470,13 @@ fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, is_ret
     }
     for (0..dims) |_| try buf.appendSlice(allocator, "[]");
     return buf.toOwnedSlice(allocator);
+}
+
+/// Whether a method of the sx return type `ret` gives a result: one with no
+/// return type, or `-> void`, gives none.
+fn givesResult(ret: ?*const ast.Node) bool {
+    const t = ret orelse return false;
+    return !(t.data == .type_expr and std.mem.eql(u8, t.data.type_expr.name, "void"));
 }
 
 fn javaPrimitiveName(name: []const u8) ?[]const u8 {
