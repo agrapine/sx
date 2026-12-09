@@ -20,6 +20,76 @@ inline if @host.os == .macos {
             gpu.endFrame(0.0);
             given
         }
+
+        // Draws one frame into the layer of `gpu` that turns framebufferOnly
+        // off before it reads frameColor, and answers whether frameColor
+        // gave the frame's pixels.
+        frameColorGivenOffInFrame :: (gpu: *MetalGPU) -> (bool, !test.TestError) {
+            pool := objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            try test.expect(gpu.beginFrame(ClearColor.black()));
+            gpu.setFramebufferOnly(false);
+            given := gpu.frameColor(0, 0, 8, 8) != null;
+            gpu.endFrame(0.0);
+            given
+        }
+    }
+
+    // A command queue whose command buffers and render command encoders
+    // tell each encoder that opens or ends, each depth store action an
+    // encoder takes, each commit, and each call at which Metal's API
+    // validation stops the process.
+    metalEncoderTest :: scope {
+        gOut : *test.Golden = null;
+
+        storeName :: (action: u64) -> string {
+            if action == MTL_STORE_ACTION_UNKNOWN { return "unknown"; }
+            if action == MTL_STORE_ACTION_STORE { return "store"; }
+            "dont care"
+        }
+
+        SxStandInMetalQueue :: @ObjcClass("SxStandInMetalQueue", extends = NSObject) @export() {
+            commandBuffer :: (self: *Self) -> *void { SxStandInMetalCommandBuffer.alloc().init() }
+        }
+
+        SxStandInMetalCommandBuffer :: @ObjcClass("SxStandInMetalCommandBuffer", extends = NSObject) @export() {
+            open: *SxStandInMetalEncoder;
+
+            renderCommandEncoderWithDescriptor :: (self: *Self, pass: *void) -> *void {
+                if self.open != null and !self.open.ended { gOut.line("  Metal stops: an encoder opens while another is open"); }
+                store := (pass as *MTLRenderPassDescriptor).depthAttachment().storeAction();
+                gOut.print("  an encoder opens with the depth store action {}\n", storeName(store));
+                e := SxStandInMetalEncoder.alloc().init();
+                e.unknown = store == MTL_STORE_ACTION_UNKNOWN;
+                self.open = e;
+                e
+            }
+            commit :: (self: *Self) { gOut.line("  the command buffer commits"); }
+            status :: (self: *Self) -> u64 { MTL_COMMAND_BUFFER_STATUS_COMPLETED }
+            waitUntilCompleted :: (self: *Self) {}
+        }
+
+        SxStandInMetalEncoder :: @ObjcClass("SxStandInMetalEncoder", extends = NSObject) @export() {
+            unknown: bool;
+            ended: bool;
+
+            setDepthStoreAction :: (self: *Self, action: u64) {
+                if !self.unknown {
+                    gOut.line("  Metal stops: the depth store action of an encoder that opened with it known changes");
+                    return;
+                }
+                self.unknown = false;
+                gOut.print("  the encoder takes the depth store action {}\n", storeName(action));
+            }
+            endEncoding :: (self: *Self) {
+                if self.unknown { gOut.line("  Metal stops: an encoder ends with its depth store action unknown"); }
+                self.ended = true;
+                gOut.line("  the encoder ends");
+            }
+            setDepthStencilState :: (self: *Self, state: *void) {}
+            setFrontFacingWinding :: (self: *Self, winding: u64) {}
+            setCullMode :: (self: *Self, mode: u64) {}
+        }
     }
 }
 
@@ -102,7 +172,7 @@ fragment float4 fmain(VOut v [[stage_in]]) { return v.color; }
 MSL;
 }
 
-@test("zeroed MetalGPU sets default pixel format before shader creation") {
+@test("zeroed MetalGPU sets its default pixel format and framebufferOnly as init makes its device") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(2 * 1024 * 1024);
         defer arena.deinit();
@@ -111,6 +181,7 @@ MSL;
             @memset(gpu, 0, @sizeOf(MetalGPU));
             try test.expect(gpu.init(null, 0, 0));
             try test.expectEqual(gpu.targetFormat, MTL_PIXEL_FORMAT_BGRA8_UNORM);
+            try test.expect(gpu.framebufferOnly);
             sh := gpu.createShader(metalTest.MSL_MIN, "");
             try test.expectEqual(sh, 1);
             gpu.destroyShader(sh);
@@ -455,6 +526,73 @@ MSL;
             _ = try metalLayerTest.frameColorGiven(*gpu);
             try test.expect(!gpu.presentsWithTransaction);
             try test.expectEqual(gpu.committed, 3);
+        }
+    } else {
+        try test.skip("Metal GPU tests run on macOS");
+    }
+}
+
+@test("MetalGPU gives a layer the framebufferOnly set before the layer attaches, and frameColor gives null in a frame begun with it on") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            layer := CAMetalLayer.alloc().init();
+            defer layer.release();
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.init(null, 0, 0));
+            gpu.setFramebufferOnly(false);
+            try test.expect(gpu.init(layer, 64, 64));
+            try test.expect(!gpu.framebufferOnly);
+            try test.expectEqual(layer.framebufferOnly(), 0);
+            try test.expect(try metalLayerTest.frameColorGiven(*gpu));
+
+            gpu.setFramebufferOnly(true);
+            try test.expect(!(try metalLayerTest.frameColorGivenOffInFrame(*gpu)));
+            try test.expect(try metalLayerTest.frameColorGiven(*gpu));
+        }
+    } else {
+        try test.skip("Metal GPU tests run on macOS");
+    }
+}
+
+@test("MetalGPU sets the depth store action only of the frame's encoder, ends no encoder with it unknown, and opens no encoder over an open one, through passes that do not pair") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            g := test.Golden.init();
+            defer g.deinit();
+            metalEncoderTest.gOut = *g;
+            defer { metalEncoderTest.gOut = null; }
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 64));
+            sampled := try test.expectNonNull(gpu.createRenderTarget(8, 8, .rgba8, .depth32f));
+            hidden := try test.expectNonNull(gpu.createRenderTarget(8, 8, .rgba8, .none));
+            gpu.queue = metalEncoderTest.SxStandInMetalQueue.alloc().init() as *void as *MTLCommandQueue;
+
+            g.line("a pass begins outside a frame");
+            try test.expect(gpu.beginPass(hidden, ClearColor.black()));
+            g.line("a frame begins while the pass is open");
+            try test.expect(gpu.beginFrame(ClearColor.black()));
+            g.line("an endPass of the pass that ended as the frame began");
+            gpu.endPass();
+            g.line("a pass begins");
+            try test.expect(gpu.beginPass(sampled, ClearColor.black()));
+            g.line("a pass begins while the first is open");
+            try test.expect(gpu.beginPass(hidden, ClearColor.black()));
+            g.line("the frame ends while the pass is open");
+            gpu.endFrame(0.0);
+            g.line("a frame begins");
+            try test.expect(gpu.beginFrame(ClearColor.black()));
+            g.line("an endPass of the pass that ended with the last frame");
+            gpu.endPass();
+            g.line("the frame ends");
+            gpu.endFrame(0.0);
+
+            gpu.destroyRenderTarget(hidden);
+            gpu.destroyRenderTarget(sampled);
+            try g.expect("expected/metal_encoder_depth_store.txt");
         }
     } else {
         try test.skip("Metal GPU tests run on macOS");

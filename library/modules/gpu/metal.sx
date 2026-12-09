@@ -199,6 +199,7 @@ MTLRenderPassColorAttachmentArray :: @ObjcClass("MTLRenderPassColorAttachmentDes
 MTLRenderPassDepthAttachment :: @ObjcClass("MTLRenderPassDepthAttachmentDescriptor") @extern() {
     setTexture :: (self: *Self, tex: *MTLTexture);
     setLoadAction :: (self: *Self, action: u64);
+    storeAction :: (self: *Self) -> u64;
     setStoreAction :: (self: *Self, action: u64);
     setClearDepth :: (self: *Self, depth: f64);
 }
@@ -340,12 +341,17 @@ MetalGPU :: struct {
     frameColorSlot: ?TextureHandle = null;
     // The layer's presentsWithTransaction as the open frame began.
     presentsWithTransaction: bool = false;
-    // The layer's framebufferOnly, and the framebufferOnly of the open
-    // frame's drawable, whose texture no shader can sample while it is on.
-    // On keeps Apple GPUs' lossless framebuffer compression and lets the
-    // display scan the drawable out directly.
+    // The layer's framebufferOnly, which init gives a layer it attaches,
+    // and the framebufferOnly of the open frame's drawable, whose texture
+    // no shader can sample while it is on. On keeps Apple GPUs' lossless
+    // framebuffer compression and lets the display scan the drawable out
+    // directly.
     framebufferOnly: bool = true;
     drawableFramebufferOnly: bool = false;
+    // Whether the open encoder's depth store action is unknown, which it
+    // takes as it ends, and whether a pass is open.
+    depthStoreUnknown: bool = false;
+    inPass: bool = false;
     // The open pass's colour format and size.
     passFormat: u64 = MTL_PIXEL_FORMAT_INVALID;
     passW: i32 = 0;
@@ -502,11 +508,12 @@ MetalGPU :: struct {
         self.openPass(pass, self.depthTex, MTL_LOAD_ACTION_LOAD, MTL_STORE_ACTION_UNKNOWN, self.targetFormat, self.pixelW, self.pixelH)
     }
 
-    // Ends the frame's encoder, which stores its depth only for a pass
-    // inside the frame: the frame's encoder opened again after the pass
-    // loads it.
-    endFrameEncoder :: (self: *MetalGPU, depthStore: u64) {
-        self.encoder.setDepthStoreAction(depthStore);
+    // Ends the open encoder. The frame's encoder opens with its depth
+    // store action unknown, and stores its depth by `depthStore`: only for
+    // a pass inside the frame, as the frame's encoder opened again after
+    // the pass loads it. A pass's encoder opens with its own.
+    endEncoder :: (self: *MetalGPU, depthStore: u64) {
+        if self.depthStoreUnknown { self.encoder.setDepthStoreAction(depthStore); }
         self.encoder.endEncoding();
         self.encoder = null;
     }
@@ -644,6 +651,7 @@ MetalGPU :: struct {
             return false;
         }
 
+        self.depthStoreUnknown = depthStore == MTL_STORE_ACTION_UNKNOWN;
         self.passFormat = format;
         self.passW = w;
         self.passH = h;
@@ -805,6 +813,7 @@ impl GPU for MetalGPU {
         if self.device == null {
             self.device = MTLCreateSystemDefaultDevice();
             if self.device == null { return false; }
+            self.framebufferOnly = true;
         }
         if self.queue == null {
             self.queue = self.device.newCommandQueue();
@@ -814,8 +823,7 @@ impl GPU for MetalGPU {
         if self.layer != null {
             self.layer.setDevice(self.device);
             self.layer.setPixelFormat(MTL_PIXEL_FORMAT_BGRA8_UNORM);
-            self.framebufferOnly = true;
-            self.layer.setFramebufferOnly(1);
+            self.layer.setFramebufferOnly(self.framebufferOnly as BOOL);
 
             // setDrawableSize:(0,0) makes nextDrawable abort via XPC. Skip the
             // size set when dims are not yet known — the layer's drawableSize
@@ -825,7 +833,6 @@ impl GPU for MetalGPU {
                 self.layer.setDrawableSize(.{ width = self.pixelW, height = self.pixelH });
             }
             self.layer.setMaximumDrawableCount(3);
-            self.layer.setPresentsWithTransaction(0);
         }
 
         true
@@ -849,6 +856,7 @@ impl GPU for MetalGPU {
         if self.pixelW <= 0 or self.pixelH <= 0 { return false; }
 
         targetTexture := self.offscreenTex;
+        self.drawableFramebufferOnly = false;
         if self.layer != null {
             self.presentsWithTransaction = self.layer.presentsWithTransaction() != 0;
             self.drawableFramebufferOnly = self.framebufferOnly;
@@ -871,6 +879,12 @@ impl GPU for MetalGPU {
 
         depth := self.ensureDepthTexture();
         if depth == null { self.drawable = null; return false; }
+        // A pass begun outside a frame and still open ends in the frame's
+        // command buffer.
+        if self.inPass {
+            self.inPass = false;
+            self.endEncoder(MTL_STORE_ACTION_DONT_CARE);
+        }
         if !self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, MTL_STORE_ACTION_UNKNOWN, self.targetFormat, self.pixelW, self.pixelH) {
             self.drawable = null;
             return false;
@@ -880,10 +894,9 @@ impl GPU for MetalGPU {
     }
 
     endPass :: (self: *MetalGPU) {
-        if self.encoder == null { return; }
-        if self.cmdBuffer == null { return; }
-        self.encoder.endEncoding();
-        self.encoder = null;
+        if !self.inPass { return; }
+        self.inPass = false;
+        self.endEncoder(MTL_STORE_ACTION_DONT_CARE);
         if self.frameTexture != null { return; }
         // A queue runs its command buffers in commit order, so the frame
         // committed after this one samples what the pass drew.
@@ -896,9 +909,7 @@ impl GPU for MetalGPU {
         t := self.lookupTarget(rt);
         if t == null { return false; }
 
-        if self.frameTexture != null and self.encoder != null {
-            self.endFrameEncoder(MTL_STORE_ACTION_STORE);
-        }
+        if self.encoder != null { self.endEncoder(MTL_STORE_ACTION_STORE); }
 
         pass := MTLRenderPassDescriptor.renderPassDescriptor();   // autoreleased
         format := MTL_PIXEL_FORMAT_INVALID;
@@ -918,7 +929,8 @@ impl GPU for MetalGPU {
             depth = self.textures.items[d - 1].tex;
             depthStore = MTL_STORE_ACTION_STORE;
         }
-        self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, depthStore, format, t.w, t.h)
+        self.inPass = self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, depthStore, format, t.w, t.h);
+        self.inPass
     }
 
     // Null for a framebuffer-only drawable: framebufferOnly turns off, and
@@ -942,7 +954,8 @@ impl GPU for MetalGPU {
         if self.frameTexture == null { return; }
         if self.cmdBuffer == null { return; }
 
-        if self.encoder != null { self.endFrameEncoder(MTL_STORE_ACTION_DONT_CARE); }
+        if self.encoder != null { self.endEncoder(MTL_STORE_ACTION_DONT_CARE); }
+        self.inPass = false;
 
         if self.drawable != null and self.presentsWithTransaction {
             // The present has to land inside the current CATransaction:
