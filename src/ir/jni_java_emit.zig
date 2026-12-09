@@ -31,6 +31,8 @@
 //     `@JniClass(…)`) lower to Foo's runtime path → Java
 //     fully-qualified type
 //   - `*void` → `Object` (opaque jobject)
+//   - a method with `@JniMethod(descriptor = "(…)R")` takes its Java
+//     parameter and return types from the descriptor, arrays included
 
 const std = @import("std");
 const ast = @import("../ast.zig");
@@ -39,6 +41,10 @@ const Allocator = std.mem.Allocator;
 pub const EmitError = error{
     OutOfMemory,
     UnsupportedType,
+    /// A method's `@JniMethod(descriptor = ...)` is not a method descriptor,
+    /// or a type it names is not the Java type that the sx type of its
+    /// parameter or of its result passes as.
+    BadDescriptor,
 };
 
 pub const Options = struct {
@@ -250,7 +256,7 @@ fn emitConstructor(
     try buf.appendSlice(allocator, "    public ");
     try buf.appendSlice(allocator, cls);
     try buf.append(allocator, '(');
-    try emitJavaParamList(allocator, buf, md, opts);
+    try emitJavaParamList(allocator, buf, md, null, opts);
     try buf.appendSlice(allocator, ") {\n        super(");
     try emitJavaArgList(allocator, buf, md);
     try buf.appendSlice(allocator, ");\n    }\n");
@@ -276,17 +282,16 @@ fn emitOverride(
     } else {
         try buf.appendSlice(allocator, "    @Override\n    public ");
     }
-    try emitJavaReturnType(allocator, buf, md.return_type, opts);
+    const sig = try descriptorSignature(allocator, md);
+    defer if (sig) |s| s.deinit(allocator);
+    try emitJavaReturnType(allocator, buf, md.return_type, sig, opts);
     try buf.append(allocator, ' ');
     try buf.appendSlice(allocator, md.name);
     try buf.append(allocator, '(');
-    try emitJavaParamList(allocator, buf, md, opts);
-    // Non-void return types `return` the native delegate's result; void
-    // returns just call it. The user's sx-side body decides what to
-    // return — the Java side is a pass-through.
-    const has_ret = md.return_type != null;
+    try emitJavaParamList(allocator, buf, md, sig, opts);
+    // The Java side is a pass-through: it returns what the delegate gives.
     try buf.appendSlice(allocator, ") {\n        ");
-    if (has_ret) try buf.appendSlice(allocator, "return ");
+    if (givesResult(md.return_type)) try buf.appendSlice(allocator, "return ");
     try buf.appendSlice(allocator, "sx_");
     try buf.appendSlice(allocator, md.name);
     try buf.append(allocator, '(');
@@ -300,12 +305,14 @@ fn emitNativeDecl(
     md: ast.RuntimeMethodDecl,
     opts: Options,
 ) EmitError!void {
+    const sig = try descriptorSignature(allocator, md);
+    defer if (sig) |s| s.deinit(allocator);
     try buf.appendSlice(allocator, "    private native ");
-    try emitJavaReturnType(allocator, buf, md.return_type, opts);
+    try emitJavaReturnType(allocator, buf, md.return_type, sig, opts);
     try buf.appendSlice(allocator, " sx_");
     try buf.appendSlice(allocator, md.name);
     try buf.append(allocator, '(');
-    try emitJavaParamList(allocator, buf, md, opts);
+    try emitJavaParamList(allocator, buf, md, sig, opts);
     try buf.appendSlice(allocator, ");\n");
 }
 
@@ -313,8 +320,13 @@ fn emitJavaReturnType(
     allocator: Allocator,
     buf: *std.ArrayList(u8),
     ret: ?*ast.Node,
+    sig: ?Signature,
     opts: Options,
 ) EmitError!void {
+    if (sig) |s| {
+        try buf.appendSlice(allocator, s.ret);
+        return;
+    }
     if (ret == null) {
         try buf.appendSlice(allocator, "void");
         return;
@@ -326,12 +338,17 @@ fn emitJavaParamList(
     allocator: Allocator,
     buf: *std.ArrayList(u8),
     md: ast.RuntimeMethodDecl,
+    sig: ?Signature,
     opts: Options,
 ) EmitError!void {
     const start: usize = if (md.is_static) 0 else 1; // skip self
     for (md.params[start..], 0..) |p, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
-        try emitJavaType(allocator, buf, p, opts);
+        if (sig) |s| {
+            try buf.appendSlice(allocator, s.params[i]);
+        } else {
+            try emitJavaType(allocator, buf, p, opts);
+        }
         try buf.append(allocator, ' ');
         try buf.appendSlice(allocator, md.param_names[start + i]);
     }
@@ -380,6 +397,101 @@ fn emitJavaType(
         },
         else => return EmitError.UnsupportedType,
     }
+}
+
+/// The Java types a method descriptor names: one for each parameter, and
+/// the return type. Each is the caller's.
+pub const Signature = struct {
+    params: []const []const u8,
+    ret: []const u8,
+
+    pub fn deinit(self: Signature, allocator: Allocator) void {
+        for (self.params) |p| allocator.free(p);
+        allocator.free(self.params);
+        allocator.free(self.ret);
+    }
+};
+
+/// The Java types of the method `md` from its
+/// `@JniMethod(descriptor = "(…)R")`; null for a method that gives none.
+/// The descriptor names, for each parameter and for the result, the Java
+/// type that the sx type passes as: the primitive of an sx primitive (`int`
+/// for `i32`), an object or an array for a pointer, and `V` where the method
+/// gives no result.
+pub fn descriptorSignature(allocator: Allocator, md: ast.RuntimeMethodDecl) EmitError!?Signature {
+    const desc = md.jni_descriptor_override orelse return null;
+    const start: usize = if (md.is_static) 0 else 1;
+    if (desc.len == 0 or desc[0] != '(' or md.params.len < start) return EmitError.BadDescriptor;
+    var params: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (params.items) |p| allocator.free(p);
+        params.deinit(allocator);
+    }
+    var at: usize = 1;
+    for (md.params[start..]) |param| {
+        try params.append(allocator, try descriptorJavaType(allocator, desc, &at, param, false));
+    }
+    if (at >= desc.len or desc[at] != ')') return EmitError.BadDescriptor;
+    at += 1;
+    const ret = try descriptorJavaType(allocator, desc, &at, md.return_type, true);
+    errdefer allocator.free(ret);
+    if (at != desc.len) return EmitError.BadDescriptor;
+    return .{ .params = try params.toOwnedSlice(allocator), .ret = ret };
+}
+
+/// The Java type of the field descriptor at `desc[at.*..]`, which `at` steps
+/// past: `I` is `int`, `[B` is `byte[]`, `Ljava/lang/String;` is
+/// `java.lang.String`. `V` is a type only where `is_return`. The type is the
+/// one that the sx type `sx` passes as.
+fn descriptorJavaType(allocator: Allocator, desc: []const u8, at: *usize, sx: ?*const ast.Node, is_return: bool) EmitError![]u8 {
+    var dims: usize = 0;
+    while (at.* < desc.len and desc[at.*] == '[') : (at.* += 1) dims += 1;
+    if (at.* >= desc.len) return EmitError.BadDescriptor;
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const ch = desc[at.*];
+    at.* += 1;
+    switch (ch) {
+        'L' => {
+            const end = std.mem.indexOfScalarPos(u8, desc, at.*, ';') orelse return EmitError.BadDescriptor;
+            if (end == at.*) return EmitError.BadDescriptor;
+            try appendDotted(allocator, &buf, desc[at.*..end]);
+            at.* = end + 1;
+        },
+        'V' => {
+            if (!is_return or dims > 0 or givesResult(sx)) return EmitError.BadDescriptor;
+            try buf.appendSlice(allocator, "void");
+        },
+        else => try buf.appendSlice(allocator, switch (ch) {
+            'Z' => "boolean",
+            'B' => "byte",
+            'C' => "char",
+            'S' => "short",
+            'I' => "int",
+            'J' => "long",
+            'F' => "float",
+            'D' => "double",
+            else => return EmitError.BadDescriptor,
+        }),
+    }
+    if (ch == 'L' or dims > 0) {
+        const t = sx orelse return EmitError.BadDescriptor;
+        if (t.data != .pointer_type_expr) return EmitError.BadDescriptor;
+    } else if (ch != 'V') {
+        const t = sx orelse return EmitError.BadDescriptor;
+        if (t.data != .type_expr) return EmitError.BadDescriptor;
+        const primitive = javaPrimitiveName(t.data.type_expr.name) orelse return EmitError.BadDescriptor;
+        if (!std.mem.eql(u8, primitive, buf.items)) return EmitError.BadDescriptor;
+    }
+    for (0..dims) |_| try buf.appendSlice(allocator, "[]");
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Whether a method of the sx return type `ret` gives a result: one with no
+/// return type, or `-> void`, gives none.
+fn givesResult(ret: ?*const ast.Node) bool {
+    const t = ret orelse return false;
+    return !(t.data == .type_expr and std.mem.eql(u8, t.data.type_expr.name, "void"));
 }
 
 fn javaPrimitiveName(name: []const u8) ?[]const u8 {

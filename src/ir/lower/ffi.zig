@@ -7,6 +7,8 @@ const inst_mod = @import("../inst.zig");
 const mod_mod = @import("../module.zig");
 const type_bridge = @import("../type_bridge.zig");
 const jni_descriptor = @import("../jni_descriptor.zig");
+const jni_java_emit = @import("../jni_java_emit.zig");
+const imports = @import("../../imports.zig");
 const ObjcLowering = @import("../ffi_objc.zig").ObjcLowering;
 
 const TypeId = types.TypeId;
@@ -1297,11 +1299,33 @@ pub fn synthesizeJniClassStubs(self: *Lowering) void {
             .method => |md| {
                 if (md.body == null) continue;
                 if (md.is_static) continue; // future: emit static native ABI without `self`
+                if (!javaSignatureHolds(self, entry.id, fcd, md)) continue;
                 self.synthesizeJniClassStub(fcd, md);
             },
             else => {},
         };
     }
+}
+
+/// Whether the `@JniMethod(descriptor = ...)` of the method `md`, where it
+/// gives one, names the Java type that each parameter and the result of the
+/// method pass as, which the Java class takes its types from. One that does
+/// not is an error at the method's first parameter.
+fn javaSignatureHolds(self: *Lowering, id: imports.DeclId, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) bool {
+    const desc = md.jni_descriptor_override orelse return true;
+    const sig = jni_java_emit.descriptorSignature(self.alloc, md) catch |err| {
+        if (err == error.OutOfMemory) @panic("out of memory");
+        if (self.diagnostics) |d| {
+            const source = if (self.program_index.decl_table) |table| table.get(id).source else null;
+            const span: ?ast.Span = if (md.param_name_spans.len > 0) md.param_name_spans[0] else null;
+            const start: usize = if (md.is_static) 0 else 1;
+            const count = md.params.len -| start;
+            d.addFmtInFile(.err, source, span, "the JNI descriptor \"{s}\" of '{s}.{s}' does not name the Java types of its {d} {s} and of its return type", .{ desc, fcd.name, md.name, count, if (count == 1) "parameter" else "parameters" });
+        }
+        return false;
+    };
+    if (sig) |s| s.deinit(self.alloc);
+    return true;
 }
 
 pub fn synthesizeJniClassStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {

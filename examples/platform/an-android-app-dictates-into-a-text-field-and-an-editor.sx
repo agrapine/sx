@@ -1,0 +1,267 @@
+// Android-only: a fluent TextField and a TextEditor on an AndroidPlatform
+// rendering through GLES3, which take what the user says. "Dictate"
+// dictates into the focused field, or into the TextField where none has the
+// focus, and "Stop" stops the microphone. While the user speaks, each
+// partial result of the system's speech recognizer shows at the caret, and
+// the final text lands once the user stops speaking. Each dictation's end
+// and the text of its field go to the log.
+//
+// The first dictation asks the user to let the app record audio. The
+// Activity hands the answer from its `onRequestPermissionsResult` to the
+// platform. The build gives the reasons for the microphone and for speech
+// recognition, so the manifest claims `RECORD_AUDIO` and queries the speech
+// recognition service.
+//
+// Build + run:
+//   sx build --target android \
+//     examples/platform/an-android-app-dictates-into-a-text-field-and-an-editor.sx \
+//     -o /tmp/libsxdictate.so --apk /tmp/SxDictate.apk \
+//     --bundle-id co.swipelab.sxdictate
+//   adb install -r /tmp/SxDictate.apk
+//   adb shell am start -n co.swipelab.sxdictate/co.swipelab.sxdictate.SxApp
+//   adb logcat -s sxdictate
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/build.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/gles3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+configure :: () {
+    opts := @buildOptions();
+    opts.microphoneUsage = "The note hears what you say to write it.";
+    opts.speechRecognitionUsage = "The note turns what you say into text.";
+}
+@run configure();
+
+// The face is the device's, never the repo's.
+DEVICE_FACE :: "/system/fonts/Roboto-Regular.ttf";
+
+DESIGN_WIDTH :: 414.0;
+FONT_SIZE :: 20.0;
+FIELD_HEIGHT :: 44.0;
+
+gPlat     : *AndroidPlatform    = null;
+gGpu      : *Gles3Gpu           = null;
+gRenderer : *UIRenderer         = null;
+gGlyphs   : *GlyphCache         = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gTitle    : *fluent.TextInputSession = null;
+gNote     : *fluent.TextInputSession = null;
+// The session the dictation gives text to, null while none goes, and what
+// the latest dictation that did not end `done` says.
+gDictated : ?*fluent.TextInputSession = null;
+gNotice   : ?string = null;
+// The keyboard this app asked for, and the keyboard on screen.
+gKeyboard     : ?fluent.TextInputTraits = null;
+gKeyboardSeen : bool = false;
+
+// Logs `line`, which it frees, under the tag `sxdictate`.
+log :: (line: string) {
+    z := format("{}\0", line);
+    __android_log_print(4, "sxdictate".ptr, z.ptr);
+    context.allocator.free(z);
+    context.allocator.free(line);
+}
+
+SxApp :: @JniClass("co/swipelab/sxdictate/SxApp", implements = .[SurfaceHolderCallback2], main = true) {
+    onCreate :: (self: *Self, b: *Bundle) {
+        super.onCreate(b);
+        activity := self as *ActivityClass;
+        if gPlat == null {
+            gPlat = mem.make(context.allocator, AndroidPlatform{
+                logicalW = DESIGN_WIDTH,
+                frameHz = sxAndroidRefreshRate(context.jni, activity),
+            });
+        }
+        view := androidAppAttach(gPlat, context.jni, activity, b);
+        view.getHolder().addCallback(self as *SurfaceHolderCallback);
+        activity.setContentView(view);
+    }
+
+    onRequestPermissionsResult :: (self: *Self, requestCode: i32, permissions: *JObject, grantResults: *JObject) @JniMethod(descriptor = "(I[Ljava/lang/String;[I)V") {
+        sxAndroidPermissionsAnswered(gPlat, context.jni, requestCode, grantResults);
+    }
+
+    surfaceCreated :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidAttachWindow(gPlat, context.jni, holder);
+        sxAndroidStartRenderThread(gPlat, appMain);
+    }
+
+    surfaceChanged :: (self: *Self, holder: *SurfaceHolder, format: i32, w: i32, h: i32) {
+        sxAndroidSetViewport(gPlat, w, h);
+    }
+
+    surfaceRedrawNeeded :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidRedrawWindow(gPlat);
+    }
+
+    surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
+        sxAndroidDetachWindow(gPlat, context.jni, holder);
+    }
+
+    onPause :: (self: *Self) {
+        super.onPause();
+        sxAndroidPause(gPlat);
+    }
+
+    onResume :: (self: *Self) {
+        super.onResume();
+        sxAndroidResume(gPlat);
+    }
+
+    onTouchEvent :: (self: *Self, e: *MotionEvent) -> bool {
+        sxAndroidPushMotionEvent(gPlat, e);
+        true
+    }
+}
+
+// The dictation ended `how`, and the log takes the text of its session.
+ended :: (how: DictationEnd) {
+    session := gDictated?!;
+    gDictated = null;
+    if n := gNotice { context.allocator.free(n); }
+    gNotice = match how {
+        case .done: null;
+        case .denied: context.allocator.clone("Dictation needs the microphone.");
+        case .unavailable: context.allocator.clone("Dictation is not available now.");
+        case .failed: |reason| context.allocator.clone(reason);
+    };
+    said := match how {
+        case .done: "done";
+        case .denied: "denied";
+        case .unavailable: "unavailable";
+        case .failed: |reason| reason;
+    };
+    log(format("the dictation ended {}, and the field holds \"{}\"", said, session.committedText()));
+}
+
+button :: (title: string, onTap: Closure()) -> fluent.View {
+    v : fluent.View = fluent.tappable(fluent.place(fluent.Label{ text = title },
+        fluent.Mod{ bg = fluent.palette().surface, corner = 8.0, padding = fluent.EdgeInsets.symmetric(12.0, 8.0) }), onTap);
+    v
+}
+
+build :: () -> fluent.View {
+    insets := context.fluentSafeInsets;
+    box := fluent.Mod{ bg = fluent.palette().surface, corner = 8.0, padding = fluent.EdgeInsets.all(8.0) };
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = fluent.palette().background };
+        fluent.place(fluent.vstack(12.0) {
+            fluent.place(fluent.textField(gTitle, FONT_SIZE), fluent.Mod{ height = FIELD_HEIGHT, bg = box.bg, corner = box.corner });
+            fluent.place(fluent.textEditor(gNote, "Note", minLines = 4, fontSize = FONT_SIZE), box);
+            if n := gNotice { fluent.Label{ text = n }; }
+            fluent.hstack(12.0) {
+                if gDictated != null {
+                    fluent.Label{ text = "Listening" };
+                    button("Stop", mem.closure(|| { gPlat.stopDictation(); }));
+                } else {
+                    button("Dictate", mem.closure(|| {
+                        session := gRoot.focus.session() ?? gTitle;
+                        gDictated = session;
+                        gPlat.dictate(session);
+                    }));
+                }
+            };
+        }, fluent.Mod{ padding = fluent.EdgeInsets{ top = insets.top + 16.0, left = 16.0, bottom = 16.0, right = 16.0 } });
+    };
+    v
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    // The session already applied the edits it reports, so its own arms
+    // stop here; the intake would apply them a second time.
+    for e in gPlat.pollEvents() {
+        match e {
+            case .input: |ie| {
+                match ie {
+                    case .text: |_| {}
+                    case .composition: |_| {}
+                    case .deleteBackward: |_| {}
+                    else: { gRoot.queue.push(ie); }
+                }
+            }
+            case .appearance: |appearance| { gRoot.appearance = appearance; }
+            case .dictationEnded: |how| { ended(how); }
+            else: {}
+        }
+    }
+
+    backdrop := fluent.Theme{}.of(gRoot.appearance).background;
+    bg : ClearColor = .{ r = backdrop.rf(), g = backdrop.gf(), b = backdrop.bf(), a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    gRoot.reduceMotion = gPlat.reduceMotion();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame();
+    }
+
+    // The back key or the IME's own hide key dismisses the keyboard without
+    // passing through the focus router, so the field lets its focus go with it.
+    if gPlat.keyboard().visible {
+        gKeyboardSeen = true;
+    } else if gKeyboardSeen {
+        gKeyboardSeen = false;
+        gKeyboard = null;
+        gRoot.focus.clearFocus();
+    }
+    want := gRoot.focus.keyboard();
+    if want != gKeyboard {
+        if traits := want { gPlat.showKeyboard(traits); } else { gPlat.hideKeyboard(); }
+        gKeyboard = want;
+    }
+    gPlat.focusSession(gRoot.focus.session());
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId());
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+}
+
+// The render thread's entry, once EGL is current.
+appMain :: () {
+    plat := gPlat;
+    if !plat.init("Sx Dictate", 0, 0) { return; }
+
+    viewport := plat.viewport();
+    gGpu = mem.make(context.allocator, Gles3Gpu{});
+    if !gGpu.init(null, viewport.pixelW, viewport.pixelH) { return; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu as GPU;
+    gRenderer.init();
+    gRenderer.dpiScale = viewport.dpiScale;
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu as GPU;
+    gGlyphs.init();
+    if !gGlyphs.addFace(DEVICE_FACE, "Roboto") { return; }
+    gGlyphs.setDpiScale(viewport.dpiScale);
+    fluent.setGlobalFont(gGlyphs);
+
+    gTitle = mem.make(context.allocator, fluent.TextInputSession.init(*plat.imeQueue));
+    gNote = mem.make(context.allocator, fluent.TextInputSession.init(*plat.imeQueue));
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gRoot.clipboard = plat as fluent.Clipboard;
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    plat.runFrameLoop(frame);
+    plat.shutdown();
+}
+
+main :: () -> i32 { 0 }
