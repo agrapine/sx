@@ -113,15 +113,46 @@ private Mask :: struct {
     kept: ?Kept = null;
 }
 
-// The gradients a batch draws in, as the fragment stage reads them: three
-// vectors a gradient — the two rows of its space with its shape after the
-// first, then its first stop and stop count — and two a stop: its colour
-// with the alpha multiplied in, then its place. A node's fill and stroke
-// both fit the stops. The fragment stages declare the table at these sizes.
-private BATCH_GRADIENTS :i64: 16;
-private BATCH_STOPS :i64: GRADIENT_STOPS * 2;
-private GRADIENT_TABLE_FLOATS :i64: (BATCH_GRADIENTS * 3 + BATCH_STOPS * 2) * 4;
+// The gradients a batch draws in, as the fragment stage reads them: two
+// vectors a gradient, the two rows of its space, the first with its kind
+// after it and the second with its run of stops; then a vector a stop, its
+// colour with the alpha multiplied in; then the stops' places, four to a
+// vector. A gradient's kind is 1 for a radial one, plus 2 for one read at
+// the box's uv; its run is its first stop times STOP_RUN plus its stop
+// count. A node's fill and stroke both fit the stops. The fragment stages
+// declare the table at these sizes, which keep it within the 4096 bytes
+// Metal takes inline.
+private BATCH_GRADIENTS :i64: 48;
+private BATCH_STOPS :i64: GRADIENT_STOPS * 3;
+private STOP_RUN :i64: 64;
+private STOP_COLORS_AT :i64: BATCH_GRADIENTS * 2 * 4;
+private STOP_PLACES_AT :i64: STOP_COLORS_AT + BATCH_STOPS * 4;
+private GRADIENT_TABLE_FLOATS :i64: STOP_PLACES_AT + BATCH_STOPS;
 private GRADIENT_TABLE_BYTES :i64: GRADIENT_TABLE_FLOATS * 4;
+
+// A gradient of the table, as `ink` placed it.
+private TableGradient :: struct {
+    space: Affine = .{};
+    shape: RampShape = .linear;
+    // The space takes a point of the box's uv, not of the scene.
+    onBox: bool = false;
+    firstStop: i64 = 0;
+    stopCount: i64 = 0;
+}
+
+// The most that the ramp parameters of two gradients sharing a place of the
+// table differ by, at any point either is read at.
+private GRADIENT_MATCH :f32: 0.0001;
+
+// `g` as the table holds it for the vertices of the quad over `box`, whose
+// uv runs over [0, 1]² across it, or of anything else at a null box.
+private tableGradient :: (g: SceneGradient, box: ?Frame) -> TableGradient {
+    if b := box {
+        toScene := Affine{ a = b.size.width, d = b.size.height, tx = b.origin.x, ty = b.origin.y };
+        return .{ space = toScene.then(g.space), shape = g.shape, onBox = true, stopCount = g.stopCount };
+    }
+    .{ space = g.space, shape = g.shape, stopCount = g.stopCount }
+}
 
 // The red of a vertex colour painted in the table's gradient 0; gradient `i`
 // is `i` past it and the colour's alpha scales what the gradient gives.
@@ -256,6 +287,9 @@ UIRenderer :: struct {
     gradientCount: i64 = 0;
     gradientStopCount: i64 = 0;
     gradientsChanged: bool = false;
+    // What the table holds, to find a gradient or a run of stops in it.
+    tableGradients: [BATCH_GRADIENTS]TableGradient = @default;
+    tableStops: [BATCH_STOPS]GradientStop = @default;
     // GL side: the buffer behind the fragment stage's `uFrag0`.
     gradientUbo: u32 = 0;
 
@@ -603,18 +637,25 @@ UIRenderer :: struct {
     }
 
     // Room in the table for the gradients among `fill` and `stroke`, which
-    // the paints of one node are; a table too full for them starts over
-    // after the batch that reads it.
-    reserveGradients :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint) {
+    // the paints of one node are, on the quad over `box` or, at a null box,
+    // on anything else; a table too full for them starts over after the
+    // batch that reads it.
+    reserveGradients :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint, box: ?Frame) {
         gradients := 0;
         stops := 0;
         if fill == .gradient {
-            gradients += 1;
-            stops += tree.gradients.items[fill.gradient].stopCount;
+            g := tree.gradients.items[fill.gradient];
+            if self.findGradient(tableGradient(g, box), tree.stopsOf(g)) == null {
+                gradients += 1;
+                if self.findStops(tree.stopsOf(g)) == null { stops += g.stopCount; }
+            }
         }
         if stroke == .gradient {
-            gradients += 1;
-            stops += tree.gradients.items[stroke.gradient].stopCount;
+            g := tree.gradients.items[stroke.gradient];
+            if self.findGradient(tableGradient(g, box), tree.stopsOf(g)) == null {
+                gradients += 1;
+                if self.findStops(tree.stopsOf(g)) == null { stops += g.stopCount; }
+            }
         }
         if self.gradientCount + gradients <= BATCH_GRADIENTS and self.gradientStopCount + stops <= BATCH_STOPS { return; }
         self.flush();
@@ -623,45 +664,104 @@ UIRenderer :: struct {
     }
 
     // What a vertex painted in `paint` carries, `alpha` scaling the paint's
-    // own. A gradient takes the table's next place, which `reserveGradients`
-    // made room for.
-    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32) -> Ink {
+    // own, on the quad over `box` or, at a null box, on anything else. A
+    // gradient takes the table's gradient that reads as it does, or the
+    // table's next place, which `reserveGradients` made room for.
+    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32, box: ?Frame) -> Ink {
         match paint {
             case .color: |col| Ink{ r = col.rf(), g = col.gf(), b = col.bf(), a = col.af() * alpha };
             case .gradient: |index| {
                 g := tree.gradients.items[index];
-                at := self.gradientCount * 12;
-                t := self.gradientTable;
-                t[at + 0] = g.space.a;
-                t[at + 1] = g.space.c;
-                t[at + 2] = g.space.tx;
-                t[at + 3] = if g.shape == .radial then 1.0 else 0.0;
-                t[at + 4] = g.space.b;
-                t[at + 5] = g.space.d;
-                t[at + 6] = g.space.ty;
-                t[at + 7] = 0.0;
-                t[at + 8] = self.gradientStopCount as f32;
-                t[at + 9] = g.stopCount as f32;
-                t[at + 10] = 0.0;
-                t[at + 11] = 0.0;
-                for stop in tree.stopsOf(g) {
-                    so := (BATCH_GRADIENTS * 3 + self.gradientStopCount * 2) * 4;
-                    sa := stop.color.af();
-                    t[so + 0] = stop.color.rf() * sa;
-                    t[so + 1] = stop.color.gf() * sa;
-                    t[so + 2] = stop.color.bf() * sa;
-                    t[so + 3] = sa;
-                    t[so + 4] = stop.at;
-                    t[so + 5] = 0.0;
-                    t[so + 6] = 0.0;
-                    t[so + 7] = 0.0;
-                    self.gradientStopCount += 1;
-                }
-                self.gradientCount += 1;
-                self.gradientsChanged = true;
-                Ink{ r = GRADIENT_PAINT + (self.gradientCount - 1) as f32, g = 0.0, b = 0.0, a = alpha }
+                want := tableGradient(g, box);
+                stops := tree.stopsOf(g);
+                slot : i64 = 0;
+                if held := self.findGradient(want, stops) { slot = held; } else { slot = self.addGradient(want, stops); }
+                Ink{ r = GRADIENT_PAINT + slot as f32, g = 0.0, b = 0.0, a = alpha }
             }
         }
+    }
+
+    // The table's gradient that reads as `want` does with `stops`, or null.
+    // A space on a box is read over its uv's [0, 1]², one on the scene over
+    // the screen.
+    findGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop) -> ?@int(63, .signed) {
+        w : f32 = if want.onBox then 1.0 else self.screenWidth;
+        h : f32 = if want.onBox then 1.0 else self.screenHeight;
+        for i in 0..self.gradientCount {
+            have := self.tableGradients[i];
+            if have.shape != want.shape or have.onBox != want.onBox or have.stopCount != want.stopCount { continue; }
+            a := have.space;
+            b := want.space;
+            drift := math.abs(a.a - b.a) * w + math.abs(a.c - b.c) * h + math.abs(a.tx - b.tx);
+            if want.shape == .radial {
+                drift += math.abs(a.b - b.b) * w + math.abs(a.d - b.d) * h + math.abs(a.ty - b.ty);
+            }
+            if drift <= GRADIENT_MATCH and self.holdsStops(have.firstStop, stops) { return i as @int(63, .signed); }
+        }
+        null
+    }
+
+    // Where the table's stops hold `stops` as a run, or null.
+    findStops :: (self: *UIRenderer, stops: []GradientStop) -> ?@int(63, .signed) {
+        at : i64 = 0;
+        while at + stops.len <= self.gradientStopCount {
+            if self.holdsStops(at, stops) { return at as @int(63, .signed); }
+            at += 1;
+        }
+        null
+    }
+
+    // Whether the table's stops from `at` on are `stops`.
+    holdsStops :: (self: *UIRenderer, at: i64, stops: []GradientStop) -> bool {
+        for i in 0..stops.len {
+            have := self.tableStops[at + i];
+            if have.at != stops[i].at or have.color != stops[i].color { return false; }
+        }
+        true
+    }
+
+    // Puts `want` in the table's next place, with `stops` as a run the
+    // table holds or in its next places for stops.
+    addGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop) -> i64 {
+        g := want;
+        if held := self.findStops(stops) { g.firstStop = held; } else { g.firstStop = self.addStops(stops); }
+        kind : f32 = 0.0;
+        if g.shape == .radial { kind += 1.0; }
+        if g.onBox { kind += 2.0; }
+        i := self.gradientCount;
+        self.tableGradients[i] = g;
+        t := self.gradientTable;
+        at := i * 8;
+        t[at + 0] = g.space.a;
+        t[at + 1] = g.space.c;
+        t[at + 2] = g.space.tx;
+        t[at + 3] = kind;
+        t[at + 4] = g.space.b;
+        t[at + 5] = g.space.d;
+        t[at + 6] = g.space.ty;
+        t[at + 7] = (g.firstStop * STOP_RUN + g.stopCount) as f32;
+        self.gradientCount += 1;
+        self.gradientsChanged = true;
+        i
+    }
+
+    // Puts `stops` in the table's next places for stops, and gives the first.
+    addStops :: (self: *UIRenderer, stops: []GradientStop) -> i64 {
+        first := self.gradientStopCount;
+        t := self.gradientTable;
+        for stop in stops {
+            s := self.gradientStopCount;
+            self.tableStops[s] = stop;
+            so := STOP_COLORS_AT + s * 4;
+            sa := stop.color.af();
+            t[so + 0] = stop.color.rf() * sa;
+            t[so + 1] = stop.color.gf() * sa;
+            t[so + 2] = stop.color.bf() * sa;
+            t[so + 3] = sa;
+            t[STOP_PLACES_AT + s] = stop.at;
+            self.gradientStopCount += 1;
+        }
+        first
     }
 
     // Walk the render tree and emit quads
@@ -672,19 +772,19 @@ UIRenderer :: struct {
             if drawsIn2d(node.type) { self.usePipeline(.ui); }
             match node.type {
                 case .rect: {
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.pushQuad(node.frame, self.ink(tree, node.fill, node.opacity), NO_INK, 0.0, 0.0);
+                    self.reserveGradients(tree, node.fill, node.stroke, node.frame);
+                    self.pushQuad(node.frame, self.ink(tree, node.fill, node.opacity, node.frame), NO_INK, 0.0, 0.0);
                 }
                 case .roundedRect: {
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    fill := self.ink(tree, node.fill, node.opacity);
-                    stroke := self.ink(tree, node.stroke, node.opacity);
+                    self.reserveGradients(tree, node.fill, node.stroke, node.frame);
+                    fill := self.ink(tree, node.fill, node.opacity, node.frame);
+                    stroke := self.ink(tree, node.stroke, node.opacity, node.frame);
                     self.pushQuad(node.frame, fill, stroke, node.cornerRadius, node.strokeWidth);
                 }
                 case .text: {
                     if face := node.face {
-                        self.reserveGradients(tree, node.fill, node.stroke);
-                        self.renderText(node, face, self.ink(tree, node.fill, node.opacity));
+                        self.reserveGradients(tree, node.fill, node.stroke, null);
+                        self.renderText(node, face, self.ink(tree, node.fill, node.opacity, null));
                     }
                 }
                 case .image: {
@@ -704,8 +804,8 @@ UIRenderer :: struct {
                 }
                 case .fillPath: {
                     self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.drawPath(self.ink(tree, node.fill, node.opacity * self.paths.alpha));
+                    self.reserveGradients(tree, node.fill, node.stroke, null);
+                    self.drawPath(self.ink(tree, node.fill, node.opacity * self.paths.alpha, null));
                 }
                 case .strokePath: {
                     self.paths.stroke(tree.verbsOf(node.path), tree.pointsOf(node.path), StrokeStyle{
@@ -716,8 +816,8 @@ UIRenderer :: struct {
                         dash = tree.dashesOf(node.path),
                         dashPhase = node.dashPhase,
                     }, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha));
+                    self.reserveGradients(tree, node.fill, node.stroke, null);
+                    self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha, null));
                 }
                 case .shadow: {
                     self.pushShadow(tree, node);
@@ -791,10 +891,10 @@ UIRenderer :: struct {
             self.clipsChanged = true;
             prevTexture := self.currentTexture;
             self.currentTexture = kept.target.texture;
-            self.reserveGradients(tree, mask.fill, .color(COLOR_TRANSPARENT));
+            self.reserveGradients(tree, mask.fill, .color(COLOR_TRANSPARENT), null);
             self.pushQuadUv(
                 Frame.make(kept.at.x as f32 / k, kept.at.y as f32 / k, kept.at.w as f32 / k, kept.at.h as f32 / k),
-                self.ink(tree, mask.fill, 1.0), NO_INK, MASK_MODE, 0.0,
+                self.ink(tree, mask.fill, 1.0, null), NO_INK, MASK_MODE, 0.0,
                 .{ x = 0.0, y = 0.0 },
                 .{ x = kept.at.w as f32 / kept.target.w as f32, y = kept.at.h as f32 / kept.target.h as f32 });
             if self.gpu != null {
@@ -1146,7 +1246,7 @@ UIRenderer :: struct {
             self.flush();
         }
 
-        ink := self.ink(tree, node.fill, node.opacity);
+        ink := self.ink(tree, node.fill, node.opacity, null);
         cx := node.frame.midX();
         cy := node.frame.midY();
         x0 := quad.origin.x;
@@ -1545,8 +1645,9 @@ in vec2 vPos;
 uniform sampler2D uTex;
 
 layout(std140) uniform uFrag0 {
-    vec4 uGradients[48];
-    vec4 uStops[128];
+    vec4 uGradients[96];
+    vec4 uStops[96];
+    vec4 uPlaces[24];
 };
 
 layout(std140) uniform uFrag1 {
@@ -1557,24 +1658,27 @@ layout(std140) uniform uFrag1 {
 out vec4 FragColor;
 
 // The colour a vertex colour stands for here: itself, or the gradient it
-// names read at vPos.
+// names read at vPos, or at vUV for a gradient on a box.
 vec4 paint(vec4 c) {
     if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
+    int g = int(c.r - 1.5) * 2;
     vec4 row = uGradients[g];
-    float t = dot(row.xy, vPos) + row.z;
-    if (row.w > 0.5) {
-        vec4 across = uGradients[g + 1];
-        t = length(vec2(t, dot(across.xy, vPos) + across.z));
+    vec4 across = uGradients[g + 1];
+    int kind = int(row.w + 0.5);
+    vec2 p = (kind & 2) != 0 ? vUV : vPos;
+    float t = dot(row.xy, p) + row.z;
+    if ((kind & 1) != 0) {
+        t = length(vec2(t, dot(across.xy, p) + across.z));
     }
-    vec4 run = uGradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
+    int run = int(across.w + 0.5);
+    int s = run / 64;
+    int n = run - s * 64;
     vec4 col = uStops[s];
-    float at = uStops[s + 1].x;
+    float at = uPlaces[s / 4][s % 4];
     for (int i = 1; i < n; i++) {
-        float next = uStops[s + i * 2 + 1].x;
-        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        int k = s + i;
+        float next = uPlaces[k / 4][k % 4];
+        col = mix(col, uStops[k], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
         at = next;
     }
     return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
@@ -1809,8 +1913,9 @@ in highp vec2 vPos;
 uniform sampler2D uTex;
 
 layout(std140) uniform uFrag0 {
-    highp vec4 uGradients[48];
-    highp vec4 uStops[128];
+    highp vec4 uGradients[96];
+    highp vec4 uStops[96];
+    highp vec4 uPlaces[24];
 };
 
 layout(std140) uniform uFrag1 {
@@ -1821,24 +1926,27 @@ layout(std140) uniform uFrag1 {
 out vec4 FragColor;
 
 // The colour a vertex colour stands for here: itself, or the gradient it
-// names read at vPos.
+// names read at vPos, or at vUV for a gradient on a box.
 vec4 paint(vec4 c) {
     if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
+    int g = int(c.r - 1.5) * 2;
     highp vec4 row = uGradients[g];
-    highp float t = dot(row.xy, vPos) + row.z;
-    if (row.w > 0.5) {
-        highp vec4 across = uGradients[g + 1];
-        t = length(vec2(t, dot(across.xy, vPos) + across.z));
+    highp vec4 across = uGradients[g + 1];
+    int kind = int(row.w + 0.5);
+    highp vec2 p = (kind & 2) != 0 ? vUV : vPos;
+    highp float t = dot(row.xy, p) + row.z;
+    if ((kind & 1) != 0) {
+        t = length(vec2(t, dot(across.xy, p) + across.z));
     }
-    vec4 run = uGradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
+    highp int run = int(across.w + 0.5);
+    highp int s = run / 64;
+    highp int n = run - s * 64;
     highp vec4 col = uStops[s];
-    highp float at = uStops[s + 1].x;
+    highp float at = uPlaces[s / 4][s % 4];
     for (int i = 1; i < n; i++) {
-        highp float next = uStops[s + i * 2 + 1].x;
-        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        highp int k = s + i;
+        highp float next = uPlaces[k / 4][k % 4];
+        col = mix(col, uStops[k], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
         at = next;
     }
     return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
@@ -2068,8 +2176,9 @@ struct VOut {
 };
 
 struct GradientTable {
-    float4 gradients[48];
-    float4 stops[128];
+    float4 gradients[96];
+    float4 stops[96];
+    float4 places[24];
 };
 
 struct ClipTable {
@@ -2091,25 +2200,28 @@ vertex VOut vmain(uint vid [[vertex_id]],
     return o;
 }
 
-// The colour a vertex colour stands for at `p`: itself, or the gradient it
-// names read there.
-static float4 paint(float4 c, float2 p, constant GradientTable& table) {
+// The colour a vertex colour stands for: itself, or the gradient it names
+// read at `scene`, or at `uv` for a gradient on a box.
+static float4 paint(float4 c, float2 uv, float2 scene, constant GradientTable& table) {
     if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
+    int g = int(c.r - 1.5) * 2;
     float4 row = table.gradients[g];
+    float4 across = table.gradients[g + 1];
+    int kind = int(row.w + 0.5);
+    float2 p = (kind & 2) != 0 ? uv : scene;
     float t = dot(row.xy, p) + row.z;
-    if (row.w > 0.5) {
-        float4 across = table.gradients[g + 1];
+    if ((kind & 1) != 0) {
         t = length(float2(t, dot(across.xy, p) + across.z));
     }
-    float4 run = table.gradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
+    int run = int(across.w + 0.5);
+    int s = run / 64;
+    int n = run - s * 64;
     float4 col = table.stops[s];
-    float at = table.stops[s + 1].x;
+    float at = table.places[s / 4][s % 4];
     for (int i = 1; i < n; i++) {
-        float next = table.stops[s + i * 2 + 1].x;
-        col = mix(col, table.stops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        int k = s + i;
+        float next = table.places[k / 4][k % 4];
+        col = mix(col, table.stops[k], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
         at = next;
     }
     return float4(col.rgb / max(col.a, 0.0001), col.a * c.a);
@@ -2215,7 +2327,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         if (mode < -8.5) {
             // Mask mode (mode == -9.0): tex as opaque, multiplied by the
             // alpha the paint of color leaves out.
-            return float4(tex.sample(s, in.uv).rgb, 1.0) * (1.0 - paint(in.color, in.scene, table).a);
+            return float4(tex.sample(s, in.uv).rgb, 1.0) * (1.0 - paint(in.color, in.uv, in.scene, table).a);
         } else if (mode < -7.5) {
             // Backdrop mode (mode == -8.0): tex blurred down params.y
             // texels inside its first color.xy texels, over the box of
@@ -2267,7 +2379,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         float k = in.params.z;
         float cover = clamp((border - length(in.uv)) * k + 0.5, 0.0, 1.0)
             * clamp(in.params.w * k + 0.5, 0.0, 1.0);
-        float4 ink = paint(in.color, in.scene, table);
+        float4 ink = paint(in.color, in.uv, in.scene, table);
         return float4(ink.rgb, ink.a * cover);
     } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
@@ -2275,7 +2387,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
     } else if (mode < 0.0) {
         // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
         float alpha = tex.sample(s, in.uv).r;
-        float4 ink = paint(in.color, in.scene, table);
+        float4 ink = paint(in.color, in.uv, in.scene, table);
         return float4(ink.rgb, ink.a * alpha);
     } else if (mode > 0.0 || border > 0.0) {
         // Rounded rect: SDF alpha over its paints
@@ -2284,13 +2396,13 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         float dist = roundedBoxSDF(center, half_size, mode);
         float aa = aaWidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
-        float4 body = paint(in.color, in.scene, table);
+        float4 body = paint(in.color, in.uv, in.scene, table);
         if (border > 0.0) {
             // Stroke ring composited OVER the fill, source-over in straight
             // alpha so a transparent fill leaves no dark halo at the seam.
             float inner = roundedBoxSDF(center, half_size - float2(border), max(mode - border, 0.0));
             float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            float4 edge = paint(in.stroke, in.scene, table);
+            float4 edge = paint(in.stroke, in.uv, in.scene, table);
             float sa = edge.a * ring;
             float fa = body.a * (1.0 - sa);
             float oa = sa + fa;
@@ -2299,7 +2411,7 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
         return float4(body.rgb, body.a * alpha);
     } else {
         // Plain rect: its paint only
-        return paint(in.color, in.scene, table);
+        return paint(in.color, in.uv, in.scene, table);
     }
 }
 
