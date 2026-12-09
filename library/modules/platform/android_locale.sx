@@ -1,0 +1,304 @@
+// The Android backend of locale: the zone, the locale and the texts of dates,
+// times and relative times, through java.util, android.os and android.icu,
+// from API 24.
+//
+// The host's zone is java.util.TimeZone's default. The host's locale is the
+// first locale of LocaleList's default, with the Unicode extensions it
+// carries.
+//
+// The Activity's onCreate calls `locale.attach` before the module is first
+// used. Any thread may then call it. A thread without a JNIEnv is attached to
+// the JVM at its first call and stays attached until it ends, so that a
+// render thread that writes texts in each frame is attached once. Each call
+// frees the local references it makes.
+
+@import "modules/std.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/jni_env.sx";
+@import "modules/platform/locale.sx";
+
+private JTimeZone :: @JniClass("java/util/TimeZone") @extern() {
+    getDefault :: () -> *JTimeZone;
+    getID      :: (self: *Self) -> *JString;
+}
+private IcuTimeZone :: @JniClass("android/icu/util/TimeZone") @extern() {
+    // Etc/Unknown, at offset 0, for an ID that names no zone.
+    getTimeZone    :: (id: *JString) -> *IcuTimeZone;
+    // Null for an ID that names no zone.
+    getCanonicalID :: (id: *JString) -> *JString;
+    // Milliseconds east of UTC at unix millisecond `date`, daylight saving
+    // time included.
+    getOffset      :: (self: *Self, date: i64) -> i32;
+}
+private JLocale :: @JniClass("java/util/Locale") @extern() {
+    toLanguageTag :: (self: *Self) -> *JString;
+}
+private LocaleList :: @JniClass("android/os/LocaleList") @extern() {
+    getDefault :: () -> *LocaleList;
+    get        :: (self: *Self, index: i32) -> *JLocale;
+}
+private ULocale :: @JniClass("android/icu/util/ULocale") @extern() {
+    forLanguageTag :: (tag: *JString) -> *ULocale;
+    forLocale      :: (locale: *JLocale) -> *ULocale;
+}
+private JDate :: @JniClass("java/util/Date") @extern() {
+    new :: (ms: i64) -> *Self;
+}
+private IcuDateFormat :: @JniClass("android/icu/text/DateFormat") @extern() {
+    getDateTimeInstance    :: (dateStyle: i32, timeStyle: i32, locale: *ULocale) -> *IcuDateFormat;
+    // Throws for a skeleton that names a field ICU does not know.
+    getInstanceForSkeleton :: (skeleton: *JString, locale: *ULocale) -> *IcuDateFormat;
+    setTimeZone            :: (self: *Self, zone: *IcuTimeZone);
+    format                 :: (self: *Self, date: *JDate) -> *JString;
+}
+private RelativeFormatter :: @JniClass("android/icu/text/RelativeDateTimeFormatter") @extern() {
+    getInstance :: (locale: *ULocale) -> *RelativeFormatter;
+}
+
+private DIRECTION :: "android/icu/text/RelativeDateTimeFormatter$Direction";
+private DIRECTION_SIG :: "Landroid/icu/text/RelativeDateTimeFormatter$Direction;";
+private RELATIVE_UNIT :: "android/icu/text/RelativeDateTimeFormatter$RelativeUnit";
+private RELATIVE_UNIT_SIG :: "Landroid/icu/text/RelativeDateTimeFormatter$RelativeUnit;";
+private ABSOLUTE_UNIT :: "android/icu/text/RelativeDateTimeFormatter$AbsoluteUnit";
+private ABSOLUTE_UNIT_SIG :: "Landroid/icu/text/RelativeDateTimeFormatter$AbsoluteUnit;";
+// RelativeDateTimeFormatter's format of a quantity, and of a named unit.
+private FORMAT_QUANTITY :: "(DLandroid/icu/text/RelativeDateTimeFormatter$Direction;Landroid/icu/text/RelativeDateTimeFormatter$RelativeUnit;)Ljava/lang/String;";
+private FORMAT_NAMED :: "(Landroid/icu/text/RelativeDateTimeFormatter$Direction;Landroid/icu/text/RelativeDateTimeFormatter$AbsoluteUnit;)Ljava/lang/String;";
+
+// AbsoluteUnit has HOUR and MINUTE from this API.
+private CLOCK_UNITS_API :i32: 28;
+
+// The local references one call makes stay well under this.
+private FRAME_CAPACITY :i32: 16;
+
+private AndroidLocale :: struct {
+    vm: *void;
+    // Holds the JNIEnv of each thread that the module attached. The thread
+    // detaches from the JVM as it ends.
+    attached: u64 = 0;
+}
+
+private androidLocale : ?*AndroidLocale = null;
+
+// `locale.attach` is this function. An Activity made again in the same
+// process finds the module attached.
+sxAndroidAttachLocale :: (env: *void) {
+    if androidLocale != null { return; }
+    state := mem.make(context.allocator, AndroidLocale{ vm = jniJavaVm(env) });
+    c.pthread_key_create(*state.attached, sxAndroidLocaleDetach);
+    androidLocale = state;
+}
+
+private sxAndroidLocaleDetach :: (env: *void) @abi(.c) {
+    jniDetachThread(androidLocale?!.vm);
+}
+
+// The calling thread's JNIEnv, with a local frame pushed that the caller
+// pops.
+private localeEnv :: () -> *void {
+    state := androidLocale ?? { @panic("locale: the Activity's onCreate calls locale.attach before the module is used"); };
+    env := jniThreadEnv(state.vm) ?? {
+        attached := jniAttachThread(state.vm);
+        c.pthread_setspecific(state.attached, attached);
+        attached
+    };
+    jniPushLocalFrame(env, FRAME_CAPACITY);
+    env
+}
+
+// The zone named `zone`, null for the host's.
+private icuZone :: (env: *void, zone: ?string) -> *IcuTimeZone {
+    if z := zone { return IcuTimeZone.getTimeZone(jniString(env, z) as *JString); }
+    IcuTimeZone.getTimeZone(JTimeZone.getDefault().getID())
+}
+
+private icuLocale :: (env: *void) -> *ULocale {
+    if t := context.localeTag { return ULocale.forLanguageTag(jniString(env, t) as *JString); }
+    ULocale.forLocale(LocaleList.getDefault().get(0))
+}
+
+private javaDate :: (at: i64) -> *JDate => JDate.new(at * 1000);
+
+sxAndroidZone :: () -> string {
+    if z := context.localeZone { return context.allocator.clone(z.name()); }
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    name := "";
+    push .{ jni = env } { name = jniStringUtf8(env, JTimeZone.getDefault().getID()); }
+    name
+}
+
+// Whether ICU knows a zone by the name `name`.
+sxAndroidZoneKnown :: (name: string) -> bool {
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    known := false;
+    push .{ jni = env } { known = IcuTimeZone.getCanonicalID(jniString(env, name) as *JString) != null; }
+    known
+}
+
+// Seconds east of UTC of the zone named `zone`, null for the host's, at
+// instant `at`.
+sxAndroidOffset :: (at: i64, zone: ?string) -> i64 {
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    ms : i32 = 0;
+    push .{ jni = env } { ms = icuZone(env, zone).getOffset(at * 1000); }
+    ms as i64 / 1000
+}
+
+sxAndroidLocaleTag :: () -> string {
+    if t := context.localeTag { return context.allocator.clone(t); }
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    full := "";
+    push .{ jni = env } { full = jniStringUtf8(env, LocaleList.getDefault().get(0).toLanguageTag()); }
+    defer context.allocator.free(full);
+    context.allocator.clone(baseTag(full))
+}
+
+// The language, the script and the region of BCP 47 tag `tag`: `sr-Latn-RS`
+// of `sr-Latn-RS-u-hc-h23`.
+private baseTag :: (tag: string) -> string {
+    end := 0;
+    // 0: the language. 1: a script or a region may follow. 2: a region may
+    // follow. 3: the tag ends.
+    next := 0;
+    start := 0;
+    while start <= tag.len and next < 3 {
+        stop := start;
+        while stop < tag.len and tag[stop] != '-' { stop += 1; }
+        part := tag[start .. stop];
+        if next == 0 {
+            next = 1;
+        } else if next == 1 and part.len == 4 and allLetters(part) {
+            next = 2;
+        } else if (part.len == 2 and allLetters(part)) or (part.len == 3 and allDigits(part)) {
+            next = 3;
+        } else {
+            return tag[0 .. end];
+        }
+        end = stop;
+        start = stop + 1;
+    }
+    tag[0 .. end]
+}
+
+private allLetters :: (s: string) -> bool {
+    for b in s { if !((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')) { return false; } }
+    true
+}
+
+private allDigits :: (s: string) -> bool {
+    for b in s { if b < '0' or b > '9' { return false; } }
+    true
+}
+
+// android.icu.text.DateFormat's style of `style`.
+private icuStyle :: (style: locale.Style) -> i32 {
+    match style {
+        case .none:   return -1;
+        case .short:  return 3;
+        case .medium: return 2;
+        case .long:   return 1;
+        case .full:   return 0;
+    }
+}
+
+sxAndroidStyled :: (at: i64, date: locale.Style, time: locale.Style, zone: ?string) -> string {
+    if date == .none and time == .none { return ""; }
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    out := "";
+    push .{ jni = env } {
+        f := IcuDateFormat.getDateTimeInstance(icuStyle(date), icuStyle(time), icuLocale(env));
+        f.setTimeZone(icuZone(env, zone));
+        out = jniStringUtf8(env, f.format(javaDate(at)));
+    }
+    out
+}
+
+sxAndroidFields :: (at: i64, skeleton: string, zone: ?string) -> string {
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    out := "";
+    push .{ jni = env } {
+        f := IcuDateFormat.getInstanceForSkeleton(jniString(env, skeleton) as *JString, icuLocale(env));
+        if jniTakeException(env) != null { @panic("locale: the skeleton names a field that ICU does not know"); }
+        f.setTimeZone(icuZone(env, zone));
+        out = jniStringUtf8(env, f.format(javaDate(at)));
+    }
+    out
+}
+
+// The ICU unit of `unit` that a quantity counts.
+private relativeUnit :: (env: *void, unit: locale.Unit) -> *void {
+    name : [*:0]u8 = "SECONDS";
+    match unit {
+        case .year:   name = "YEARS";
+        case .month:  name = "MONTHS";
+        case .week:   name = "WEEKS";
+        case .day:    name = "DAYS";
+        case .hour:   name = "HOURS";
+        case .minute: name = "MINUTES";
+        case .second: name = "SECONDS";
+    }
+    jniStaticObjectField(env, RELATIVE_UNIT, name, RELATIVE_UNIT_SIG)
+}
+
+// `value` units from now with the number: `in 3 hours`, `3 hours ago`.
+private quantityText :: (env: *void, f: *RelativeFormatter, value: i64, unit: locale.Unit) -> string {
+    direction := jniStaticObjectField(env, DIRECTION, if value < 0 then "LAST" else "NEXT", DIRECTION_SIG);
+    quantity := (if value < 0 then -value else value) as f64;
+    jniStringUtf8(env, @JniCall(*JString, env, f, "format", FORMAT_QUANTITY, quantity, direction, relativeUnit(env, unit)))
+}
+
+// The name of `value` units from now, `yesterday` or `next week`; null where
+// the locale has none. Names reach from 2 units before now to 2 units after,
+// and 0 seconds is `now`, as ICU's format of a RelativeDateTimeUnit picks
+// them. An hour and a minute have names from API 28.
+private namedText :: (env: *void, f: *RelativeFormatter, value: i64, unit: locale.Unit) -> ?string {
+    if value < -2 or value > 2 { return null; }
+    directions : [5][*:0]u8 = .{ "LAST_2", "LAST", "THIS", "NEXT", "NEXT_2" };
+    direction : [*:0]u8 = directions[value + 2];
+    name : [*:0]u8 = "NOW";
+    match unit {
+        case .year:  name = "YEAR";
+        case .month: name = "MONTH";
+        case .week:  name = "WEEK";
+        case .day:   name = "DAY";
+        case .hour: {
+            if jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT") < CLOCK_UNITS_API { return null; }
+            name = "HOUR";
+        }
+        case .minute: {
+            if jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT") < CLOCK_UNITS_API { return null; }
+            name = "MINUTE";
+        }
+        case .second: {
+            if value != 0 { return null; }
+            direction = "PLAIN";
+        }
+    }
+    s := @JniCall(*JString, env, f, "format", FORMAT_NAMED, jniStaticObjectField(env, DIRECTION, direction, DIRECTION_SIG), jniStaticObjectField(env, ABSOLUTE_UNIT, name, ABSOLUTE_UNIT_SIG));
+    if s == null { return null; }
+    out := jniStringUtf8(env, s);
+    if out.len == 0 {
+        context.allocator.free(out);
+        return null;
+    }
+    out
+}
+
+sxAndroidRelative :: (value: i64, unit: locale.Unit, numeric: locale.Numeric) -> string {
+    env := localeEnv();
+    defer jniPopLocalFrame(env);
+    out := "";
+    push .{ jni = env } {
+        f := RelativeFormatter.getInstance(icuLocale(env));
+        named : ?string = null;
+        if numeric == .auto { named = namedText(env, f, value, unit); }
+        out = named ?? quantityText(env, f, value, unit);
+    }
+    out
+}
