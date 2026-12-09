@@ -50,6 +50,10 @@ androidRenderThreadTest :: scope {
     gUnder := FakeWindow{ name = "the window under the dialog", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
     gNext := FakeWindow{ name = "the next window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
     gQuiet := FakeWindow{ name = "the quiet window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gPaced := FakeWindow{ name = "the paced window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gUnread := FakeWindow{ name = "the unread window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gVoting := FakeWindow{ name = "the voting window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
+    gVotingNext := FakeWindow{ name = "the next voting window", width = 1080, height = 2400, bufferW = .{ value = 1080 }, bufferH = .{ value = 2400 } };
 
     gRgba1010102 := FakeConfig{ name = "RGBA_1010102", red = 10, green = 10, blue = 10, alpha = 2 };
     gRgba8888 := FakeConfig{ name = "RGBA_8888", red = 8, green = 8, blue = 8, alpha = 8 };
@@ -83,6 +87,17 @@ androidRenderThreadTest :: scope {
     gPauseBackgrounds : i64 = 0;
     gHold : atomic.Atomic(i32) = .{ value = 0 };
     gHeld : atomic.Atomic(i32) = .{ value = 0 };
+
+    // The rates the test hands a frame to ask for, under `gAskMu`; the count
+    // of the frames that asked and swapped; whether a frame read a touch;
+    // the MotionEvent of the touch, and the masked action it answers.
+    RateAsk :: struct { range: ?FrameRateRange; }
+    gAskMu : c.MutexBuf = .{};
+    gAsk : ?RateAsk = null;
+    gAsks : atomic.Atomic(i64) = .{ value = 0 };
+    gTouchRead : atomic.Atomic(i32) = .{ value = 0 };
+    gTouch : i64 = 0;
+    gAction : i32 = ANDROID_MOTION_ACTION_DOWN;
 
     gPlat : *AndroidPlatform = null;
     gOut : *test.Golden = null;
@@ -215,6 +230,23 @@ androidRenderThreadTest :: scope {
     fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
     fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void @abi(.c) { obj }
     fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
+    // The touch of `pushTouch`: pointer 0 does `gAction`.
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 @abi(.c) {
+        name := androidStubs.handleName(mid);
+        if name == "getPointerCount" { return 1; }
+        if name == "getActionMasked" { return gAction; }
+        0
+    }
+    fakeCallFloatMethod :: (env: *void, obj: *void, mid: *void, ...) -> f32 @abi(.c) { 100.0 }
+    fakeSetFrameRate :: (window: *void, rate: f32, compatibility: i8) -> i32 @abi(.c) {
+        name := (window as *FakeWindow).name;
+        if rate == 0.0 {
+            log("  {} leaves its rate to the system\n", name);
+        } else {
+            log("  {} votes for {} frames a second\n", name, rate as i64);
+        }
+        0
+    }
 
     // The JNIEnv the fake windows' holders answer through.
     env :: () -> *void {
@@ -225,6 +257,8 @@ androidRenderThreadTest :: scope {
         gTable[31] = @reinterpret(*void, fakeObjectClass);
         gTable[33] = @reinterpret(*void, fakeGetMethodID);
         gTable[34] = @reinterpret(*void, fakeCallObjectMethod);
+        gTable[49] = @reinterpret(*void, fakeCallIntMethod);
+        gTable[55] = @reinterpret(*void, fakeCallFloatMethod);
         gTable[228] = @reinterpret(*void, fakeExceptionCheck);
         gTablePtr = (*gTable[0]) as *void;
         (*gTablePtr) as *void
@@ -240,6 +274,12 @@ androidRenderThreadTest :: scope {
         c.pthread_mutex_init(*plat.surfaceMutex, null);
         c.pthread_cond_init(*plat.surfaceCond, null);
         c.pthread_mutex_init(*plat.uiMutex, null);
+        c.pthread_mutex_init(*plat.touchMutex, null);
+        c.pthread_mutex_init(*gAskMu, null);
+        gAsk = null;
+        gTouchRead.store(0, .seqCst);
+        gHold.store(0, .seqCst);
+        gHeld.store(0, .seqCst);
         gPlat = plat;
         plat
     }
@@ -364,6 +404,86 @@ androidRenderThreadTest :: scope {
         log("  the app's main runs\n");
         gPlat.runFrameLoop(quietFrame);
         gPlat.shutdown();
+    }
+
+    // The frame of an app that asks for no rates as it reads a touch, and
+    // then for the rates the test hands it. While `gHold` is 1, a frame waits
+    // after it reads its batch until `gHold` is 0.
+    rateFrame :: () {
+        for e in gPlat.pollEvents() {
+            match e {
+                case .input: |ie| {
+                    match ie {
+                        case .pointerDown: |p| { readTouch(); }
+                        case .pointerMove: |p| { readTouch(); }
+                        else: {}
+                    }
+                }
+                else: {}
+            }
+        }
+        if gHold.load(.seqCst) == 1 {
+            gHeld.store(1, .seqCst);
+            while gHold.load(.seqCst) == 1 { c.usleep(1000); }
+        }
+        c.pthread_mutex_lock(*gAskMu);
+        ask := gAsk;
+        gAsk = null;
+        c.pthread_mutex_unlock(*gAskMu);
+        if a := ask { gPlat.setFrameRate(a.range); }
+        fc := gPlat.beginFrame();
+        gFrameW.store(fc.pixelW, .seqCst);
+        gFrameH.store(fc.pixelH, .seqCst);
+        gPlat.endFrame();
+        if ask != null { gAsks.fetchAdd(1, .seqCst); }
+    }
+
+    readTouch :: () {
+        gPlat.setFrameRate(null);
+        gTouchRead.store(1, .seqCst);
+    }
+
+    rateMain :: () {
+        log("  the app's main runs\n");
+        gPlat.runFrameLoop(rateFrame);
+        gPlat.shutdown();
+    }
+
+    // Hands a frame `range` to ask for, and waits until the frame that asked
+    // swapped, for at most 10 s.
+    askRate :: (range: ?FrameRateRange) {
+        asked := gAsks.load(.seqCst);
+        c.pthread_mutex_lock(*gAskMu);
+        gAsk = RateAsk{ range = range };
+        c.pthread_mutex_unlock(*gAskMu);
+        waited := 0;
+        while gAsks.load(.seqCst) == asked and waited < 10000 {
+            c.usleep(1000);
+            waited += 1;
+        }
+        if gAsks.load(.seqCst) == asked { log("  no frame asks for the rates\n"); }
+    }
+
+    // A touch on the view does the masked `action`.
+    pushTouch :: (action: i32) {
+        gTouchRead.store(0, .seqCst);
+        gAction = action;
+        e := env();
+        push .{ jni = e } { sxAndroidPushMotionEvent(gPlat, (*gTouch) as *void as *MotionEvent); }
+    }
+
+    // Waits until a frame read the touch pushed at `pushed`, for at most 10 s.
+    awaitTouchRead :: (pushed: i64) {
+        waited := 0;
+        while gTouchRead.load(.seqCst) == 0 and waited < 10000 {
+            c.usleep(1000);
+            waited += 1;
+        }
+        if gTouchRead.load(.seqCst) == 0 {
+            log("  no frame reads the touch\n");
+        } else {
+            log("  a frame reads the touch {}, and asks for no rates\n", halfSecond(pushed));
+        }
     }
 
     redrawsAsked :: () -> u64 {
@@ -900,4 +1020,109 @@ viewportTest :: scope {
     viewportTest.show(*g, "the next frame", plat.beginFrame());
 
     try g.expect("expected/android_viewport.txt");
+}
+
+// One frame a second leaves the render thread a second to wait after each
+// frame, and the touch moves 100 ms into that wait.
+@test("Android frame loop waits out a refresh at the lower rate the app asks for, a touch that moves ends the wait, and the frames after no rates run at the panel's rate") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+        paced := *androidRenderThreadTest.gPaced;
+
+        androidRenderThreadTest.surfaceCreatedFor(paced, androidRenderThreadTest.rateMain);
+        androidRenderThreadTest.awaitFrames(paced, 3);
+
+        androidRenderThreadTest.log("a frame asks for one frame a second:\n");
+        androidRenderThreadTest.askRate(.{ min = 1.0, max = 1.0, preferred = 1.0 });
+        drawn := paced.frames.load(.seqCst);
+        c.usleep(100000);
+        androidRenderThreadTest.log("  over 100 ms, {} frames draw into {}\n", paced.frames.load(.seqCst) - drawn, paced.name);
+
+        androidRenderThreadTest.log("a touch moves:\n");
+        moved := time.monoNs();
+        androidRenderThreadTest.pushTouch(ANDROID_MOTION_ACTION_MOVE);
+        androidRenderThreadTest.awaitTouchRead(moved);
+        fast := time.monoNs();
+        androidRenderThreadTest.awaitMoreFrames(paced);
+        androidRenderThreadTest.log("  three more frames draw {}\n", androidRenderThreadTest.halfSecond(fast));
+
+        androidRenderThreadTest.surfaceDestroyed(paced);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_frame_rate_pacing.txt");
+    }
+}
+
+@test("Android window votes for the preferred rate the app asks for as it changes, and the next window votes for it as the render thread takes it") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+        plat.windowNdk = AndroidWindowNdk{ setFrameRate = androidRenderThreadTest.fakeSetFrameRate };
+        voting := *androidRenderThreadTest.gVoting;
+        next := *androidRenderThreadTest.gVotingNext;
+
+        androidRenderThreadTest.surfaceCreatedFor(voting, androidRenderThreadTest.rateMain);
+        androidRenderThreadTest.awaitFrames(voting, 3);
+
+        androidRenderThreadTest.log("a frame asks for 30 to 60 frames a second, at 30:\n");
+        androidRenderThreadTest.askRate(.{ min = 30.0, max = 60.0, preferred = 30.0 });
+        androidRenderThreadTest.log("a frame asks for 24 to 60 frames a second, at 30:\n");
+        androidRenderThreadTest.askRate(.{ min = 24.0, max = 60.0, preferred = 30.0 });
+
+        androidRenderThreadTest.surfaceDestroyed(voting);
+        androidRenderThreadTest.surfaceCreated(next);
+        androidRenderThreadTest.awaitFrames(next, 1);
+
+        androidRenderThreadTest.log("a frame asks for no rates:\n");
+        androidRenderThreadTest.askRate(null);
+
+        androidRenderThreadTest.surfaceDestroyed(next);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_frame_rate_votes.txt");
+    }
+}
+
+// The touch goes down after the frame read its batch, and before the frame
+// asks for one frame a second.
+@test("Android frame loop starts the next frame at once for a touch that came after the frame read its batch, where the frame asks for a lower rate") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := androidRenderThreadTest.start(*g, 120.0);
+        unread := *androidRenderThreadTest.gUnread;
+
+        androidRenderThreadTest.surfaceCreatedFor(unread, androidRenderThreadTest.rateMain);
+        androidRenderThreadTest.awaitFrames(unread, 3);
+
+        androidRenderThreadTest.log("a frame reads its batch, a touch goes down, and the frame asks for one frame a second:\n");
+        androidRenderThreadTest.gHold.store(1, .seqCst);
+        while androidRenderThreadTest.gHeld.load(.seqCst) == 0 { c.usleep(1000); }
+        down := time.monoNs();
+        androidRenderThreadTest.pushTouch(ANDROID_MOTION_ACTION_DOWN);
+        c.pthread_mutex_lock(*androidRenderThreadTest.gAskMu);
+        androidRenderThreadTest.gAsk = .{ range = .{ min = 1.0, max = 1.0, preferred = 1.0 } };
+        c.pthread_mutex_unlock(*androidRenderThreadTest.gAskMu);
+        androidRenderThreadTest.gHold.store(0, .seqCst);
+        androidRenderThreadTest.awaitTouchRead(down);
+
+        androidRenderThreadTest.surfaceDestroyed(unread);
+        androidRenderThreadTest.finish(plat);
+
+        try g.expect("expected/android_frame_rate_unread_touch.txt");
+    }
+}
+
+@test("Android frame budget at a preferred rate near 0 is 10 s") {
+    plat := AndroidPlatform{ frameHz = 120.0, frameRate = .{ min = 0.000000000001, max = 0.000000000001, preferred = 0.000000000001 } };
+    try test.expectEqual(sxAndroidFrameBudgetNs(*plat), 10000000000);
 }

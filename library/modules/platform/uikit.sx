@@ -114,12 +114,21 @@ NSRunLoop :: @ObjcClass("NSRunLoop", extends = NSObject) @extern() {
 // ordinary mode the loop never runs.
 kCFRunLoopCommonModes : *NSString @extern();
 
+// The rates, in frames a second, a display link lets the display run at.
+CAFrameRateRange :: struct {
+    minimum: f32;
+    maximum: f32;
+    preferred: f32;
+}
+
 CADisplayLink :: @ObjcClass("CADisplayLink", extends = NSObject) @extern() {
     displayLinkWithTarget_selector :: (target: *void, sel: *void) -> *CADisplayLink;
     addToRunLoop_forMode :: (self: *Self, runloop: *NSRunLoop, mode: *NSString);
+    // The time the frame on the screen was shown at.
+    timestamp :: (self: *Self) -> f64;
     targetTimestamp :: (self: *Self) -> f64;
     duration :: (self: *Self) -> f64;
-    setPreferredFramesPerSecond :: (self: *Self, fps: i64);
+    setPreferredFrameRateRange :: (self: *Self, range: CAFrameRateRange);
     setPaused :: (self: *Self, paused: BOOL);
     // Takes the link off its run loop, which lets its target go.
     invalidate :: (self: *Self);
@@ -578,6 +587,13 @@ UIKitPlatform :: struct {
     deltaTime: f32 = 0.016;
     // Latest CADisplayLink.targetTimestamp captured each tick.
     lastTargetTs: f64 = 0.0;
+    // The rates the app asked for through `setFrameRate`, null for the
+    // screen's maximum; the screen's maximum rate, which the scene connect
+    // reads; and the range `displayLink` was last given, null until it
+    // takes one.
+    frameRate: ?FrameRateRange = null;
+    maxFps: f32 = 60.0;
+    appliedFrameRate: ?CAFrameRateRange = null;
 
     frameClosure: Closure() = ---;
     hasFrameClosure: bool = false;
@@ -892,6 +908,11 @@ impl Platform for UIKitPlatform {
         if gles := self.gles { gles.presentRenderbuffer(); }
     }
 
+    setFrameRate :: (self: *UIKitPlatform, range: ?FrameRateRange) {
+        self.frameRate = normalizeFrameRate(range);
+        self.syncFrameRate();
+    }
+
     safeInsets :: (self: *UIKitPlatform) -> EdgeInsets {
         bottom := self.safeBottom;
         if self.kb.height > bottom { bottom = self.kb.height; }
@@ -1081,6 +1102,7 @@ impl Platform for UIKitPlatform {
             insets.right += change.right * left;
             k += 1;
         }
+        self.syncFrameRate();
         self.takeSize(size);
         self.safeTop    = insets.top;
         self.safeLeft   = insets.left;
@@ -1105,6 +1127,28 @@ impl Platform for UIKitPlatform {
             or self.webShown;
         if (layer.presentsWithTransaction() != 0) == want { return; }
         layer.setPresentsWithTransaction(want as BOOL);
+    }
+
+    // The rates the display link is to run at: the screen's maximum while
+    // the keyboard's spring runs, while a pan holds or settles the keyboard,
+    // while a size transition runs, and while the app asks for no rates.
+    wantedFrameRate :: (self: *UIKitPlatform) -> CAFrameRateRange {
+        top := CAFrameRateRange{ minimum = self.maxFps, maximum = self.maxFps, preferred = self.maxFps };
+        if self.kbSpring.active or self.kb.grip != .free or self.sizeTransitions.len > 0 { return top; }
+        r := self.frameRate ?? return top;
+        CAFrameRateRange{ minimum = r.min, maximum = r.max, preferred = r.preferred }
+    }
+
+    // Gives the display link the rates `wantedFrameRate` answers, when they
+    // are not the rates it was last given.
+    syncFrameRate :: (self: *UIKitPlatform) {
+        link := self.displayLink ?? return;
+        want := self.wantedFrameRate();
+        if applied := self.appliedFrameRate {
+            if applied.minimum == want.minimum and applied.maximum == want.maximum and applied.preferred == want.preferred { return; }
+        }
+        link.setPreferredFrameRateRange(want);
+        self.appliedFrameRate = want;
     }
 
     // The viewport is `size`, and the pixel size `size` times the scale.
@@ -1224,6 +1268,7 @@ impl Platform for UIKitPlatform {
             }
             self.kbLayerOffset = y;
         }
+        self.syncFrameRate();
     }
 
     // UIKeyboardWillChangeFrame: the keyboard's end frame, and the duration
@@ -1251,7 +1296,11 @@ impl Platform for UIKitPlatform {
     keyboardWillMove :: (self: *UIKitPlatform, frame: CGRect, dur: f64, curve: i64) {
         view : *UIView = ---;
         if v := self.glView { view = v; } else { return; }
-        if curve != 7 or dur <= 0.001 { self.kbSpring.active = false; return; }
+        if curve != 7 or dur <= 0.001 {
+            self.kbSpring.active = false;
+            self.syncFrameRate();
+            return;
+        }
 
         end := frame;
         // The keyboard view's model frame is already parked at the end of
@@ -1306,6 +1355,7 @@ impl Platform for UIKitPlatform {
             insetTo = insetTo,
         };
         self.kbInset = insetFrom;
+        self.syncFrameRate();
 
         // A display this commit paints the first spring frame without
         // waiting for the next tick; a scene that is not active draws none.
@@ -1370,6 +1420,7 @@ impl Platform for UIKitPlatform {
         } else if state == UI_GESTURE_CANCELLED or state == UI_GESTURE_FAILED {
             self.kb.letGo(0.0);
         }
+        self.syncFrameRate();
     }
 
     // First scene-connect: builds the window, the GL layer and the display
@@ -1424,7 +1475,8 @@ impl Platform for UIKitPlatform {
         if fps < 60 { fps = 60; }
         // The IME keyboard's CAAnimation runs at the display's max Hz
         // (120 on ProMotion); the link has to match or the sample is coarse.
-        link.setPreferredFramesPerSecond(fps);
+        self.maxFps = fps as f32;
+        self.syncFrameRate();
         runloop := NSRunLoop.currentRunLoop();
         link.addToRunLoop_forMode(runloop, kCFRunLoopCommonModes);
 
@@ -1501,8 +1553,13 @@ impl Platform for UIKitPlatform {
     // active.
     glViewTick :: (self: *UIKitPlatform, link: *CADisplayLink) {
         if !self.active { return; }
-        self.deltaTime = link.duration() as f32;
-        self.lastTargetTs = link.targetTimestamp();
+        // A ProMotion link's duration is one refresh of the panel at any
+        // rate the link runs at.
+        target := link.targetTimestamp();
+        dt := target - link.timestamp();
+        if dt <= 0.0 { dt = link.duration(); }
+        self.deltaTime = dt as f32;
+        self.lastTargetTs = target;
 
         if self.pendingResponder != .none {
             flip := self.pendingResponder;
@@ -1517,6 +1574,7 @@ impl Platform for UIKitPlatform {
         }
 
         if self.kb.advance(self.deltaTime) { self.hideKeyboard(); }
+        self.syncFrameRate();
 
         if sheet := self.pendingShare {
             self.pendingShare = null;
@@ -1633,6 +1691,7 @@ impl Platform for UIKitPlatform {
                 size = .{ width = dw, height = dh },
                 from = from.insets,
             });
+            plat.syncFrameRate();
         });
         coordinator.animateAlongsideTransition_completion(along, null);
         blockRelease(along);
@@ -2125,6 +2184,7 @@ impl Platform for UIKitPlatform {
             link.invalidate();
             link.release();
             self.displayLink = null;
+            self.appliedFrameRate = null;
         }
         self.dropSizeTransitions();
         self.kbSpring = .{};
