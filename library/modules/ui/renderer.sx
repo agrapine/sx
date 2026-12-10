@@ -49,8 +49,11 @@ private BACKDROP_MODE :f32: -8.0;
 private MASK_MODE :f32: -9.0;
 
 // `params.x` of a quad that draws the texture at slot 0 read at `uv`,
-// times `color`.
+// times `color`. The clips cut the alpha of what it draws, and all four
+// channels when its `params.y` is PREMULTIPLIED_TEXELS: the texture then
+// holds premultiplied colour.
 private IMAGE_MODE :f32: -2.0;
+private PREMULTIPLIED_TEXELS :f32: 1.0;
 
 // A texture the renderer made of a bitmap, and the frame it was last drawn in.
 private BitmapTexture :: struct {
@@ -212,6 +215,16 @@ private drawsIn2d :: (type: RenderNodeType) -> bool {
     }
 }
 
+// What an image or quad node's texels are multiplied by: its opacity, on
+// each channel of a render target's premultiplied colour.
+private imageInk :: (node: RenderNode) -> Ink {
+    if node.target != null { return Ink{ r = node.opacity, g = node.opacity, b = node.opacity, a = node.opacity }; }
+    Ink{ r = 1.0, g = 1.0, b = 1.0, a = node.opacity }
+}
+
+// The `params.y` of an image or quad node's vertices.
+private imageTexels :: (node: RenderNode) -> f32 => if node.target != null then PREMULTIPLIED_TEXELS else 0.0;
+
 UIRenderer :: struct {
     // GL-side handles. Used when `gpu == null`.
     vao: u32;
@@ -274,6 +287,11 @@ UIRenderer :: struct {
     // pass stays bound until a node draws in 2D or `process` returns; the 2D
     // batch is empty while it is bound.
     pipeline: Pipeline = .ui;
+    // The mode the queued batch blends by.
+    blend: BlendMode = .alpha;
+    // Whether renderToTarget draws: into a target, which holds
+    // premultiplied colour and no frame to read.
+    baking: bool = false;
     // The projection of the 2D batches, bound with the UI pipeline.
     uiProj: math.Mat4 = .{};
 
@@ -511,10 +529,43 @@ UIRenderer :: struct {
     begin :: (self: *UIRenderer, width: f32, height: f32, fontTexture: u32) {
         self.frameIndex += 1;
         self.dropBitmaps();
+        self.start(width, height, fontTexture);
+    }
+
+    // Draws `tree` into the colour of the render target `rt`, cleared to
+    // `clear` first: a scene `w` × `h` points, `dpiScale` pixels a point,
+    // that fills the target. The target then holds premultiplied colour,
+    // which RenderContext.addRenderTargetImage draws upright. It draws
+    // outside the renderer's frame, before `begin` or after the frame's
+    // last `flush`, and counts no frame, so the bitmaps' textures stay. A
+    // mask in `tree` clips to its box without its paint, and a backdrop
+    // blur draws nothing: a target holds no frame for them to read. False
+    // without a GPU backend, when `rt` holds no colour, or when the GPU
+    // opens no pass on `rt`.
+    renderToTarget :: (self: *UIRenderer, rt: RenderTargetHandle, w: f32, h: f32, dpiScale: f32, tree: *RenderTree, clear: ClearColor = ClearColor.transparent()) -> bool {
+        if self.gpu == null { return false; }
+        if self.gpu.renderTargetColor(rt) == null { return false; }
+        if !self.gpu.beginPass(rt, clear) { return false; }
+        frameScale := self.dpiScale;
+        self.dpiScale = dpiScale;
+        self.baking = true;
+        self.start(w, h, self.whiteTexture);
+        self.process(tree);
+        if gFont != null { gFont.uploadAtlasToGpu(); }
+        self.flush();
+        self.gpu.endPass();
+        self.baking = false;
+        self.dpiScale = frameScale;
+        true
+    }
+
+    // Readies the batches of a scene `width` × `height` points, drawn into
+    // the frame or pass the GPU has open, `texture` bound.
+    start :: (self: *UIRenderer, width: f32, height: f32, texture: u32) {
         self.screenWidth = width;
         self.screenHeight = height;
         self.vertexCount = 0;
-        self.currentTexture = fontTexture;
+        self.currentTexture = texture;
         self.drawCalls = 0;
         self.gradientCount = 0;
         self.gradientStopCount = 0;
@@ -528,6 +579,7 @@ UIRenderer :: struct {
         proj := math.Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
         self.pipeline = .ui;
+        self.blend = self.drawBlend();
 
         if self.gpu != null {
             self.takeVertexBuffer();
@@ -535,20 +587,20 @@ UIRenderer :: struct {
             // before the UI leaves its own behind. `.disabled` neither tests
             // nor writes depth, so UI quads and the mesh nodes drawn after
             // them keep paint order.
-            self.gpu.setBlendMode(.alpha);
+            self.gpu.setBlendMode(self.blend);
             self.gpu.setCullMode(.none);
             self.gpu.setDepthMode(.disabled);
             self.gpu.setShader(self.mtlShader);
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *proj.data[0], 64);
-            self.gpu.setTexture(0, fontTexture);
+            self.gpu.setTexture(0, texture);
         } else {
             // GL: bind everything for the frame.
             glUseProgram(self.shader);
             glUniformMatrix4fv(self.projLoc, 1, 0, *proj.data[0]);
             glUniform1i(self.texLoc, 0);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, fontTexture);
+            glBindTexture(GL_TEXTURE_2D, texture);
             glBindVertexArray(self.vao);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
             glEnable(GL_BLEND);
@@ -563,6 +615,36 @@ UIRenderer :: struct {
             self.flush();
             self.currentTexture = tex;
         }
+    }
+
+    // The mode the renderer's own draws blend by: `.over` into a target,
+    // which keeps its colour premultiplied, and `.alpha` into a frame.
+    drawBlend :: (self: *UIRenderer) -> BlendMode => if self.baking then .over else .alpha;
+
+    // Makes the draws queued from here blend by `mode`, after drawing the
+    // batch queued in another. The GL path draws no target, so it blends
+    // by `.alpha` or `.premultiplied`.
+    blendBy :: (self: *UIRenderer, mode: BlendMode) {
+        if mode == self.blend { return; }
+        self.flush();
+        self.blend = mode;
+        if self.gpu != null {
+            self.gpu.setBlendMode(mode);
+        } else {
+            glBlendFunc(if mode == .premultiplied then GL_ONE else GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+    }
+
+    // The texture an image or quad node reads: a render target's colour,
+    // the texture made of its bitmap, or its own. Null for a target that
+    // holds no colour, and for any target without a GPU backend.
+    textureOf :: (self: *UIRenderer, node: RenderNode) -> ?u32 {
+        if rt := node.target {
+            if self.gpu == null { return null; }
+            return self.gpu.renderTargetColor(rt);
+        }
+        if b := node.bitmap { return self.bitmapTexture(b); }
+        node.textureId
     }
 
     // Emit a quad (2 triangles = 6 vertices)
@@ -613,6 +695,21 @@ UIRenderer :: struct {
         self.writeVertex(x1, y0, uMax, vMin, color, stroke, radius, borderW, w, h);
         self.writeVertex(x1, y1, uMax, vMax, color, stroke, radius, borderW, w, h);
         self.writeVertex(x0, y1, uMin, vMax, color, stroke, radius, borderW, w, h);
+    }
+
+    // The two triangles of `quad`, split along the line from its second
+    // corner to its fourth, reading the bound texture times `color`, the
+    // IMAGE_MODE `params.y` of its vertices `texels`.
+    pushTexturedQuad :: (self: *UIRenderer, quad: TexturedQuad, color: Ink, texels: f32) {
+        if self.vertexCount + 6 > MAX_UI_VERTICES {
+            self.flush();
+        }
+        corners : [6]i64 = .[0, 1, 3, 1, 2, 3];
+        for i in corners {
+            p := quad.corners[i];
+            uv := quad.uvs[i];
+            self.writeVertex(p.x, p.y, uv.x, uv.y, color, NO_INK, IMAGE_MODE, texels, 0.0, 0.0);
+        }
     }
 
     writeVertex :: (self: *UIRenderer, x: f32, y: f32, u: f32, v: f32, color: Ink, stroke: Ink, cr: f32, bw: f32, rw: f32, rh: f32) {
@@ -769,7 +866,10 @@ UIRenderer :: struct {
         i := 0;
         while i < tree.nodes.len {
             node := tree.nodes.items[i];
-            if drawsIn2d(node.type) { self.usePipeline(.ui); }
+            if drawsIn2d(node.type) {
+                self.usePipeline(.ui);
+                self.blendBy(if node.target != null then .premultiplied else self.drawBlend());
+            }
             match node.type {
                 case .rect: {
                     self.reserveGradients(tree, node.fill, node.stroke, node.frame);
@@ -788,10 +888,26 @@ UIRenderer :: struct {
                     }
                 }
                 case .image: {
-                    tex := node.textureId;
-                    if b := node.bitmap { tex = self.bitmapTexture(b); }
-                    self.bindTexture(tex);
-                    self.pushQuadUv(node.frame, Ink{ r = 1.0, g = 1.0, b = 1.0, a = node.opacity }, NO_INK, IMAGE_MODE, 0.0, node.uvMin, node.uvMax);
+                    if tex := self.textureOf(node) {
+                        self.bindTexture(tex);
+                        uvMin := node.uvMin;
+                        uvMax := node.uvMax;
+                        if node.target != null and self.rowsRunUp() {
+                            uvMin.y = 1.0 - uvMin.y;
+                            uvMax.y = 1.0 - uvMax.y;
+                        }
+                        self.pushQuadUv(node.frame, imageInk(node), NO_INK, IMAGE_MODE, imageTexels(node), uvMin, uvMax);
+                    }
+                }
+                case .quad: {
+                    if tex := self.textureOf(node) {
+                        self.bindTexture(tex);
+                        quad := tree.quads.items[node.quad];
+                        if node.target != null and self.rowsRunUp() {
+                            for k in 0..4 { quad.uvs[k].y = 1.0 - quad.uvs[k].y; }
+                        }
+                        self.pushTexturedQuad(quad, imageInk(node), imageTexels(node));
+                    }
                 }
                 case .mesh: {
                     self.drawMesh(node, .mesh);
@@ -900,7 +1016,7 @@ UIRenderer :: struct {
             if self.gpu != null {
                 self.gpu.setBlendMode(.premultiplied);
                 self.flush();
-                self.gpu.setBlendMode(.alpha);
+                self.gpu.setBlendMode(self.blend);
             } else {
                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 self.flush();
@@ -914,9 +1030,11 @@ UIRenderer :: struct {
     }
 
     // Draws the frame's pixels a scissor to `box` leaves into the target
-    // of the mask at `depth`. Null when the frame holds none of them, or
-    // the GPU makes no target or opens no pass on it.
+    // of the mask at `depth`. Null in a target, which holds no frame, when
+    // the frame holds none of the pixels, or when the GPU makes no target
+    // or opens no pass on it.
     keepFrame :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Kept {
+        if self.baking { return null; }
         fw := self.frameWidth();
         fh := self.frameHeight();
         cut := self.pixelsOf(box);
@@ -1150,6 +1268,7 @@ UIRenderer :: struct {
         // The pending 2D batch belongs under the mesh in paint order, and
         // would otherwise draw in the 3D pass.
         self.flush();
+        self.blendBy(self.drawBlend());
         self.sendClips();
         self.usePipeline(pipeline);
 
@@ -1284,8 +1403,10 @@ UIRenderer :: struct {
     // deviation is at most BLUR_MAX_SIGMA of them: passes shrink the frame
     // by up to SHRINK_STEP each, the last into `blurShrunk`. One more
     // blurs the squares along x into `blurAcross`, and the box draws that
-    // blurred along y. The box draws nothing when the GPU opens no pass.
+    // blurred along y. The box draws nothing in a target, which holds no
+    // frame to blur, or when the GPU opens no pass.
     drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
+        if self.baking { return; }
         seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
         if self.clipCount > 0 { seen = seen.intersection(self.clips[self.clipCount - 1].box); }
         if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
@@ -1434,7 +1555,7 @@ UIRenderer :: struct {
     // its clips; `glFrame` is what `boundFramebuffer` gave.
     resumeFrame :: (self: *UIRenderer, glFrame: u32) {
         if self.gpu != null {
-            self.gpu.setBlendMode(.alpha);
+            self.gpu.setBlendMode(self.blend);
             self.gpu.setShader(self.mtlShader);
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
@@ -1451,8 +1572,7 @@ UIRenderer :: struct {
     // it; on Metal it is the top row.
     rowsRunUp :: (self: *UIRenderer) -> bool {
         if self.gpu == null { return true; }
-        inline if @host.os == .android { return true; }
-        false
+        self.gpu.rowsRunUp()
     }
 
     // A target of at least w × h: `held`, or a new one in its place that
@@ -1868,7 +1988,14 @@ void main() {
         // Plain rect: its paint only (no texture sample)
         FragColor = paint(vColor);
     }
-    FragColor.a *= clipCover();
+    // An image of premultiplied colour (vParams.y 1.0) is cut on every
+    // channel.
+    float cover = clipCover();
+    if (mode < -1.5 && mode > -2.5 && border > 0.5) {
+        FragColor *= cover;
+    } else {
+        FragColor.a *= cover;
+    }
 }
 GLSL;
 
@@ -2136,7 +2263,14 @@ void main() {
         // Plain rect: its paint only
         FragColor = paint(vColor);
     }
-    FragColor.a *= clipCover();
+    // An image of premultiplied colour (vParams.y 1.0) is cut on every
+    // channel.
+    highp float cover = clipCover();
+    if (mode < -1.5 && mode > -2.5 && border > 0.5) {
+        FragColor *= cover;
+    } else {
+        FragColor.a *= cover;
+    }
 }
 GLSL;
 
@@ -2420,7 +2554,13 @@ fragment float4 fmain(VOut in [[stage_in]],
                       constant GradientTable& table [[buffer(0)]],
                       constant ClipTable& clips [[buffer(1)]]) {
     float4 color = shade(in, tex, table);
-    color.a *= clipCover(in.scene, clips);
+    // An image of premultiplied colour (params.y 1.0) is cut on every
+    // channel.
+    float cover = clipCover(in.scene, clips);
+    if (in.params.x < -1.5 && in.params.x > -2.5 && in.params.y > 0.5) {
+        return color * cover;
+    }
+    color.a *= cover;
     return color;
 }
 MSL;
