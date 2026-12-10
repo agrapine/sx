@@ -1,0 +1,258 @@
+@import "modules/std.sx";
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/math.sx";
+@import "modules/std/process.sx";
+@import "modules/std/test.sx";
+@import "modules/std/audio/ogg.sx";
+@import "modules/std/audio/opus.sx";
+libopus :: @import "vendors/opus/opus.sx";
+
+RATE :: 48000;
+PI :: 3.14159265358979;
+
+Signal :: enum { tones; sweep; transients; mix; speech; }
+
+Noise :: struct {
+    seed: u32 = 12345;
+
+    next :: (self: *Noise) -> f32 {
+        self.seed = 1664525 * self.seed + 1013904223;
+        return (self.seed >> 8) as f32 / 8388608.0 - 1.0;
+    }
+}
+
+// One second of `kind` at 48 kHz, interleaved by `channels`.
+makeSignal :: (kind: Signal, channels: i64) -> []f32 {
+    n := RATE;
+    x := mem.alloc(context.allocator, f32, n * channels);
+    noise := Noise{};
+    // Formant resonators of `speech`, per channel.
+    f1 : [2]f32 = .[0, 0];
+    f2 : [2]f32 = .[0, 0];
+    f3 : [2]f32 = .[0, 0];
+    f4 : [2]f32 = .[0, 0];
+    phase := 0.0;
+    for i in 0..n {
+        t := i as f64 / RATE as f64;
+        for c in 0..channels {
+            v := 0.0;
+            if kind == .tones {
+                v = 0.3 * math.sin(2.0 * PI * (440.0 + 220.0 * c as f64) * t);
+            } else if kind == .sweep {
+                // 50 Hz to 16 kHz, exponentially.
+                k := math.log(16000.0 / 50.0);
+                v = 0.3 * math.sin(2.0 * PI * 50.0 * (math.exp(k * t) - 1.0) / k + 0.5 * c as f64);
+            } else if kind == .transients {
+                // A decaying burst of noise every 125 ms over a low tone.
+                since := (i % 6000) as f64 / RATE as f64;
+                v = 0.6 * math.exp(-since * 120.0) * noise.next() as f64 + 0.05 * math.sin(2.0 * PI * 220.0 * t);
+            } else if kind == .mix {
+                // A chord with a different voicing per channel, a bass line
+                // and a little noise.
+                base := if c == 0 then 261.63 else 329.63;
+                v = 0.15 * math.sin(2.0 * PI * base * t) + 0.1 * math.sin(2.0 * PI * base * 1.5 * t + c as f64) + 0.08 * math.sin(2.0 * PI * base * 2.0 * t);
+                v += 0.12 * math.sin(2.0 * PI * (55.0 + 27.5 * math.floor(t * 4.0)) * t);
+                v += 0.01 * noise.next() as f64;
+            } else {
+                v = 0;
+            }
+            x[i * channels + c] = v as f32;
+        }
+        if kind == .speech {
+            // A glottal pulse train of 110 to 150 Hz through two formants
+            // that glide between vowels, and the same on both channels.
+            pitch := 130.0 + 20.0 * math.sin(2.0 * PI * 3.0 * t);
+            phase += pitch / RATE as f64;
+            pulse := 0.0;
+            if phase >= 1.0 {
+                phase -= 1.0;
+                pulse = 1.0;
+            }
+            vowel := 0.5 + 0.5 * math.sin(2.0 * PI * 1.5 * t);
+            v := 0.0;
+            for c in 0..channels {
+                v = resonate(f1[0..], f2[0..], c, pulse + 0.002 * noise.next() as f64, 300.0 + 500.0 * vowel, 0.97);
+                v = resonate(f3[0..], f4[0..], c, v, 1200.0 + 1000.0 * (1.0 - vowel), 0.95);
+                x[i * channels + c] = (0.25 * v) as f32;
+            }
+        }
+    }
+    return x;
+}
+
+// A two-pole resonator at `freq` with pole radius `r`, its state in
+// `a[c]` and `b[c]`.
+resonate :: (a: []f32, b: []f32, c: i64, input: f64, freq: f64, r: f64) -> f64 {
+    w := 2.0 * PI * freq / RATE as f64;
+    y := input * (1.0 - r) * 4.0 + 2.0 * r * math.cos(w) * a[c] as f64 - r * r * b[c] as f64;
+    b[c] = a[c];
+    a[c] = y as f32;
+    return y;
+}
+
+// The ratio in dB of the energy of `a` to that of `a - b`, over the
+// samples after the first 20 ms.
+snr :: (a: []f32, b: []f32, channels: i64) -> f64 {
+    s := 0.0;
+    e := 0.0;
+    for i in 960 * channels .. a.len {
+        d := (a[i] - b[i]) as f64;
+        s += (a[i] * a[i]) as f64;
+        e += d * d;
+    }
+    if e == 0 { return 1000.0; }
+    return 10.0 * math.log10(s / e);
+}
+
+RoundTrip :: struct {
+    frames: i64 = 0;
+    snr: f64 = 0;
+    bytes: i64 = 0;
+}
+
+// Encodes `x` into an Ogg Opus stream and decodes it with `opus.Stream`.
+roundTrip :: (x: []f32, options: opus.EncoderOptions) -> (RoundTrip, !opus.Error) {
+    ch : i64 = if options.stereo then 2 else 1;
+    data := try opus.encodeOgg(x, options);
+    defer mem.free(context.allocator, data);
+    s := try opus.Stream.open(data);
+    defer s.deinit();
+    y := mem.alloc(context.allocator, f32, x.len + 960 * ch);
+    defer mem.free(context.allocator, y);
+    for i in 0..y.len { y[i] = 0; }
+    n := try s.read(y);
+    return RoundTrip{ frames = s.frames, snr = snr(x, y[0 .. x.len], ch), bytes = data.len };
+}
+
+expectRoundTrip :: (kind: Signal, options: opus.EncoderOptions, minSnr: f64) -> !test.TestError {
+    ch : i64 = if options.stereo then 2 else 1;
+    x := makeSignal(kind, ch);
+    defer mem.free(context.allocator, x);
+    r := roundTrip(x, options) catch { try test.fail("round trip"); return; };
+    try test.expectEqual(r.frames, RATE);
+    if r.snr < minSnr { try test.fail("SNR below its floor"); }
+}
+
+Check :: struct {
+    packets: i64 = 0;
+    rangeMismatches: i64 = 0;
+    sizes: [2]i64 = .[100000, 0];
+}
+
+// Encodes `x` packet by packet and decodes each packet with libopus and
+// with `opus.Decoder`: each decoder ends a packet with the final range of
+// the encoder.
+checkWithLibopus :: (x: []f32, options: opus.EncoderOptions) -> (Check, !opus.Error) {
+    ch : i64 = if options.stereo then 2 else 1;
+    init := try opus.Encoder.init(options);
+    enc := mem.make(context.allocator, init);
+    defer mem.free(context.allocator, enc);
+    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { raise .Unsupported; };
+    defer libopus.opus.opus_decoder_destroy(ref);
+    dec := mem.make(context.allocator, opus.Decoder.init(stereo = ch == 2));
+    defer mem.free(context.allocator, dec);
+    pcm := mem.alloc(context.allocator, f32, 5760 * ch);
+    defer mem.free(context.allocator, pcm);
+    packet : [1276]u8 = ---;
+    result := Check{};
+    at : i64 = 0;
+    while at + opus.FRAME * ch <= x.len {
+        len := try enc.encode(x[at .. at + opus.FRAME * ch], packet[0..]);
+        n := libopus.opus.opus_decode_float(ref, packet[0..].ptr, len as i32, pcm.ptr, 5760, 0) as i64;
+        rng : u32 = 0;
+        libopus.opus.opus_decoder_ctl(ref, libopus.opus.OPUS_GET_FINAL_RANGE_REQUEST, *rng);
+        m := try dec.decode(packet[0 .. len], pcm);
+        if n != opus.FRAME or m != opus.FRAME or rng != enc.finalRange or dec.finalRange != enc.finalRange { result.rangeMismatches += 1; }
+        if len < result.sizes[0] { result.sizes[0] = len; }
+        if len > result.sizes[1] { result.sizes[1] = len; }
+        result.packets += 1;
+        at += opus.FRAME * ch;
+    }
+    return result;
+}
+
+expectLibopusDecodes :: (kind: Signal, options: opus.EncoderOptions) -> (Check, !test.TestError) {
+    ch : i64 = if options.stereo then 2 else 1;
+    x := makeSignal(kind, ch);
+    defer mem.free(context.allocator, x);
+    r := checkWithLibopus(x, options) catch { try test.fail("encode"); return Check{}; };
+    try test.expectEqual(r.packets, 50);
+    try test.expectEqual(r.rangeMismatches, 0);
+    return r;
+}
+
+@test("CELT packets decode in libopus and in opus.Decoder to the encoder's final range") {
+    kinds := .[Signal.tones, Signal.sweep, Signal.transients, Signal.mix];
+    for kind in kinds {
+        cbr := try expectLibopusDecodes(kind, .{ stereo = true, bitrate = 64000 });
+        try test.expect(cbr.sizes[0] == 160 and cbr.sizes[1] == 160);
+        try expectLibopusDecodes(kind, .{ stereo = true, bitrate = 96000, vbr = true });
+        try expectLibopusDecodes(kind, .{ stereo = false, bitrate = 64000 });
+    }
+    // A transient frame takes more bytes than the others in VBR.
+    vbr := try expectLibopusDecodes(.transients, .{ stereo = true, bitrate = 96000, vbr = true });
+    try test.expect(vbr.sizes[1] > vbr.sizes[0]);
+}
+
+@test("an Ogg Opus round trip of CELT keeps the sample count and the waveform") {
+    try expectRoundTrip(.tones, .{ stereo = true, bitrate = 96000 }, 15.0);
+    try expectRoundTrip(.sweep, .{ stereo = true, bitrate = 96000 }, 10.0);
+    try expectRoundTrip(.transients, .{ stereo = true, bitrate = 96000, vbr = true }, 2.0);
+    try expectRoundTrip(.mix, .{ stereo = true, bitrate = 64000 }, 12.0);
+    try expectRoundTrip(.mix, .{ stereo = false, bitrate = 64000 }, 18.0);
+}
+
+@test("an Ogg Opus stream of one packet ends at the input's last sample") {
+    x := mem.alloc(context.allocator, f32, 2 * 100);
+    defer mem.free(context.allocator, x);
+    for i in 0..200 { x[i] = 0.1; }
+    data := try opus.encodeOgg(x, .{});
+    defer mem.free(context.allocator, data);
+    s := try opus.Stream.open(data);
+    defer s.deinit();
+    try test.expectEqual(s.frames, 100);
+    try test.expectEqual(s.head.preSkip, 120);
+}
+
+// ffmpeg's decoder reads the streams with no error, and drops the pre-skip
+// and the samples after the final granule as `opus.Stream` does.
+@test("ffmpeg decodes the Ogg Opus streams of the encoder") {
+    which := process.run("command -v ffmpeg") catch { try test.skip("no shell"); return; };
+    mem.free(context.allocator, which.stdout);
+    if which.exitCode != 0 {
+        try test.skip("ffmpeg is not installed");
+        return;
+    }
+    dir := process.tempDir();
+    defer mem.free(context.allocator, dir);
+    path := concat(dir, "/sx_opus_encoder_test.opus");
+    defer mem.free(context.allocator, path);
+    cases := .[
+        opus.EncoderOptions{ stereo = true, bitrate = 96000 },
+        opus.EncoderOptions{ stereo = true, bitrate = 64000, vbr = true },
+    ];
+    for options in cases {
+        ch : i64 = if options.stereo then 2 else 1;
+        x := makeSignal(.mix, ch);
+        defer mem.free(context.allocator, x);
+        data := try opus.encodeOgg(x, options);
+        defer mem.free(context.allocator, data);
+        try fs.writeFile(path, data);
+        errors := concat("ffmpeg -nostdin -v error -i ", path, " -f f32le - 2>&1 >/dev/null | wc -c | tr -d ' '");
+        defer mem.free(context.allocator, errors);
+        r := try process.run(errors);
+        defer mem.free(context.allocator, r.stdout);
+        try test.expect(r.stdout == "0\n");
+        bytes := concat("ffmpeg -nostdin -v error -i ", path, " -f f32le - | wc -c | tr -d ' '");
+        defer mem.free(context.allocator, bytes);
+        r2 := try process.run(bytes);
+        defer mem.free(context.allocator, r2.stdout);
+        want := format("{}\n", RATE * ch * 4);
+        defer mem.free(context.allocator, want);
+        try test.expect(r2.stdout == want);
+    }
+    fs.deleteFile(path) catch {};
+}

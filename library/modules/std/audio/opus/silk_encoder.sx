@@ -1,0 +1,607 @@
+// The SILK encoder: 20 ms frames of unvoiced linear prediction at 8, 12 or
+// 16 kHz. Each channel keeps the state of a `silk.Channel` and reconstructs
+// each frame with the decoder's own code, so the excitation it quantises,
+// one sample at a time, is that of the decoder's synthesis filter.
+
+silkenc :: scope {
+    @import "modules/std/math.sx";
+    @import "modules/std/audio/opus/range.sx";
+    @import "modules/std/audio/opus/silk.sx";
+    @import "modules/std/audio/opus/silk_tables.sx";
+
+    MAX_ORDER :: 16;
+    // 5 ms of history at 16 kHz for the LPC analysis.
+    HISTORY :: 80;
+
+    // The coefficients a[1..order] of the predictor x[n] ≈ Σ a[k] x[n - k]
+    // of the windowed autocorrelation of `x`, in `a[0..order]`.
+    lpcAnalysis :: (x: []f32, order: i64, a: []f64) {
+        n := x.len;
+        r : [MAX_ORDER + 1]f64 = ---;
+        for k in 0..order + 1 {
+            s := 0.0;
+            for i in k..n {
+                w0 := 0.5 - 0.5 * math.cos(2.0 * 3.14159265358979 * (i as f64 + 0.5) / n as f64);
+                w1 := 0.5 - 0.5 * math.cos(2.0 * 3.14159265358979 * ((i - k) as f64 + 0.5) / n as f64);
+                s += w0 * x[i] as f64 * w1 * x[i - k] as f64;
+            }
+            r[k] = s;
+        }
+        r[0] = r[0] * 1.0001 + 1e-9;
+        // Lag windowing: a Gaussian of 60 Hz at 16 kHz.
+        for k in 1..order + 1 { r[k] *= math.exp(-0.5 * (0.0236 * k as f64) * (0.0236 * k as f64)); }
+        tmp : [MAX_ORDER]f64 = ---;
+        for i in 0..order { a[i] = 0; }
+        err := r[0];
+        for i in 0..order {
+            acc := r[i + 1];
+            for j in 0..i { acc -= a[j] * r[i - j]; }
+            k := if err > 0 then acc / err else 0;
+            for j in 0..i { tmp[j] = a[j] - k * a[i - 1 - j]; }
+            for j in 0..i { a[j] = tmp[j]; }
+            a[i] = k;
+            err *= 1.0 - k * k;
+        }
+        g := 0.995;
+        for i in 0..order {
+            a[i] *= g;
+            g *= 0.995;
+        }
+    }
+
+    // The line spectral frequencies of the predictor `a`, in (0, π), in
+    // `w`; false when the roots do not interlace (an unstable filter).
+    a2nlsf :: (a: []f64, order: i64, w: []f64) -> bool {
+        p : [MAX_ORDER + 2]f64 = ---;
+        q : [MAX_ORDER + 2]f64 = ---;
+        c : [MAX_ORDER + 2]f64 = ---;
+        c[0] = 1;
+        for k in 1..order + 1 { c[k] = -a[k - 1]; }
+        c[order + 1] = 0;
+        for k in 0..order + 2 {
+            p[k] = c[k] + c[order + 1 - k];
+            q[k] = c[k] - c[order + 1 - k];
+        }
+        grid : i64 = 1024;
+        found : i64 = 0;
+        prevP := polyEval(p[0..], order, 1e-6, true);
+        prevQ := polyEval(q[0..], order, 1e-6, false);
+        prevW := 1e-6;
+        for g in 1..grid + 1 {
+            x := 3.14159265358979 * g as f64 / grid as f64 - (if g == grid then 1e-6 else 0);
+            fp := polyEval(p[0..], order, x, true);
+            fq := polyEval(q[0..], order, x, false);
+            if (fp < 0) != (prevP < 0) and found < order {
+                w[found] = bisect(p[0..], order, prevW, x, true);
+                found += 1;
+            }
+            if (fq < 0) != (prevQ < 0) and found < order {
+                w[found] = bisect(q[0..], order, prevW, x, false);
+                found += 1;
+            }
+            prevP = fp;
+            prevQ = fq;
+            prevW = x;
+        }
+        if found != order { return false; }
+        // Sorts the roots of the two polynomials into one rising sequence.
+        for i in 1..order {
+            v := w[i];
+            j := i;
+            while j > 0 and w[j - 1] > v {
+                w[j] = w[j - 1];
+                j -= 1;
+            }
+            w[j] = v;
+        }
+        return true;
+    }
+
+    // The real function of ω whose zeros are those of the symmetric (`sym`)
+    // or antisymmetric polynomial `c` of degree order + 1 on the unit circle.
+    polyEval :: (c: []f64, order: i64, x: f64, sym: bool) -> f64 {
+        s := 0.0;
+        half := (order + 1) as f64 * 0.5;
+        for k in 0..order + 2 {
+            t := x * (k as f64 - half);
+            s += c[k] * (if sym then math.cos(t) else math.sin(t));
+        }
+        return s;
+    }
+
+    bisect :: (c: []f64, order: i64, lo0: f64, hi0: f64, sym: bool) -> f64 {
+        lo := lo0;
+        hi := hi0;
+        flo := polyEval(c, order, lo, sym);
+        for i in 0..30 {
+            mid := 0.5 * (lo + hi);
+            fm := polyEval(c, order, mid, sym);
+            if (fm < 0) == (flo < 0) {
+                lo = mid;
+                flo = fm;
+            } else {
+                hi = mid;
+            }
+        }
+        return 0.5 * (lo + hi);
+    }
+
+    // The bits a decoder spends on symbol `s` of the inverse CDF `icdf`.
+    icdfBits :: (icdf: []u8, s: i64) -> f64 {
+        hi : i64 = if s == 0 then 256 else icdf[s - 1] as i64;
+        p := hi - icdf[s] as i64;
+        return if p <= 0 then 64.0 else 8.0 - math.log2(p as f64);
+    }
+
+    // The gain index after `lastIndex` that a delta symbol `ind` gives
+    // (RFC 6716 §4.2.7.4).
+    deltaGain :: (lastIndex: i64, ind: i64) -> i64 {
+        tmp := ind - 4;
+        threshold := 2 * 36 - 64 + lastIndex;
+        last := if tmp > threshold then lastIndex + (tmp << 1) - threshold else lastIndex + tmp;
+        return silk.limit(last, 0, 63);
+    }
+
+    // One coded channel: the decoder's state, which the encoder updates
+    // with the decoder's code, and the input history.
+    Channel :: struct {
+        state: silk.Channel = .{};
+        history: [HISTORY]f32 = ---;
+        frames: i64 = 0;
+        pulseQ14: [silk.MAX_FRAME_LENGTH]i64 = ---;
+        xq: [silk.MAX_FRAME_LENGTH]i64 = ---;
+
+        reset :: (self: *Channel, fsKHz: i64) {
+            self.state.reset();
+            self.state.nFramesPerPacket = 1;
+            self.state.nbSubfr = 4;
+            self.state.setFs(fsKHz, 48000);
+            for i in 0..HISTORY { self.history[i] = 0; }
+            self.frames = 0;
+        }
+
+        // Chooses the indices and the pulses of the frame `x`, at the scale
+        // of 16-bit samples, and updates the decoder state as decoding them
+        // does. `scale` multiplies the quantisation step of every subframe.
+        analyse :: (self: *Channel, x: []f32, pulseRms: f32, scale: f32) {
+            st := *self.state;
+            order := st.lpcOrder;
+            l := st.frameLength;
+            sub := st.subfrLength;
+            hist := l / 4;
+            buf : [HISTORY + silk.MAX_FRAME_LENGTH]f32 = ---;
+            for i in 0..hist { buf[i] = self.history[HISTORY - hist + i]; }
+            for i in 0..l { buf[hist + i] = x[i]; }
+            for i in 0..HISTORY - l / 4 { self.history[i] = self.history[i + l / 4]; }
+            for i in 0..hist { self.history[HISTORY - hist + i] = x[l - hist + i]; }
+
+            ix := *st.indices;
+            ix.signalType = 1;
+            ix.quantOffsetType = 0;
+            ix.nlsfInterpCoefQ2 = 4;
+            ix.seed = self.frames & 3;
+            ix.perIndex = 0;
+            ix.ltpScaleIndex = 0;
+            ix.lagIndex = 0;
+            ix.contourIndex = 0;
+
+            a : [MAX_ORDER]f64 = ---;
+            w : [MAX_ORDER]f64 = ---;
+            lpcAnalysis(buf[0 .. hist + l], order, a[0..]);
+            while !a2nlsf(a[0..], order, w[0..]) {
+                g := 0.9;
+                for i in 0..order {
+                    a[i] *= g;
+                    g *= 0.9;
+                }
+            }
+            self.quantiseNlsf(w[0..]);
+
+            // The gain of each subframe: the residual of the predictor
+            // over the target pulse level.
+            rms : [4]f64 = ---;
+            for k in 0..4 {
+                e := 1.0;
+                for i in k * sub .. (k + 1) * sub {
+                    r := buf[hist + i] as f64;
+                    for j in 0..order { r -= a[j] * buf[hist + i - j - 1] as f64; }
+                    e += r * r;
+                }
+                rms[k] = math.sqrt(e / sub as f64);
+            }
+            last := st.lastGainIndex;
+            for k in 0..4 {
+                g := rms[k] * scale as f64 / pulseRms as f64;
+                if g < 1.0 { g = 1.0; }
+                // gain = 2^((index * 1907825 >> 16) + 2090) / 128) / 65536
+                want := math.floor((math.log2(g) + 16.0 - 2090.0 / 128.0) * 128.0 / (1907825.0 / 65536.0) + 0.5) as i64;
+                want = silk.limit(want, 0, 63);
+                if k == 0 {
+                    ix.gains[0] = want;
+                    last = silk.imax(want, last - 16);
+                } else {
+                    best : i64 = 0;
+                    bestD : i64 = 1000;
+                    for ind in 0..41 {
+                        d := silk.abs(deltaGain(last, ind) - want);
+                        if d < bestD {
+                            bestD = d;
+                            best = ind;
+                        }
+                    }
+                    ix.gains[k] = best;
+                    last = deltaGain(last, best);
+                }
+            }
+            st.decodeParameters(silk.CODE_INDEPENDENTLY);
+            self.quantise(x);
+            st.decodeCore(self.xq[0..]);
+            mv := st.ltpMemLength - l;
+            for i in 0..mv { st.outBuf[i] = st.outBuf[i + l]; }
+            for i in 0..l { st.outBuf[mv + i] = self.xq[i]; }
+            st.prevSignalType = ix.signalType;
+            st.firstFrameAfterReset = false;
+            st.lagPrev = 0;
+            st.ecPrevSignalType = ix.signalType;
+            self.frames += 1;
+        }
+
+        // Picks the codebook vector nearest `w`, then the residual indices
+        // from the last coefficient down, through the decoder's prediction.
+        quantiseNlsf :: (self: *Channel, w: []f64) {
+            st := *self.state;
+            order := st.lpcOrder;
+            wb := st.wideband;
+            target : [MAX_ORDER]f64 = ---;
+            for i in 0..order { target[i] = w[i] / 3.14159265358979 * 32768.0; }
+            cb := if wb then NLSF_CB1_WB_Q8[0..] else NLSF_CB1_NB_MB_Q8[0..];
+            wght := if wb then NLSF_CB1_WB_WGHT_Q9[0..] else NLSF_CB1_NB_MB_WGHT_Q9[0..];
+            best : i64 = 0;
+            bestE := 1e30;
+            for v in 0..32 {
+                e := 0.0;
+                for i in 0..order {
+                    d := target[i] - (cb[v * order + i] as f64) * 128.0;
+                    wi := wght[v * order + i] as f64;
+                    e += d * d * wi * wi;
+                }
+                if e < bestE {
+                    bestE = e;
+                    best = v;
+                }
+            }
+            ix := *st.indices;
+            ix.nlsf[0] = best;
+            ecIx : [MAX_ORDER]i64 = ---;
+            predQ8 : [MAX_ORDER]i64 = ---;
+            st.nlsfUnpack(ecIx[0..], predQ8[0..], best);
+            step : i64 = if wb then 9830 else 11796;
+            out : i64 = 0;
+            i := order - 1;
+            while i >= 0 {
+                predQ10 := (silk.smulbb(out, predQ8[i])) >> 8;
+                wi := wght[best * order + i] as f64;
+                want := (target[i] - (cb[best * order + i] as f64) * 128.0) * wi / 16384.0;
+                bestIx : i64 = 0;
+                bestOut : i64 = 0;
+                bestD := 1e30;
+                for q in -10..11 {
+                    o := q << 10;
+                    if o > 0 { o = silk.w16(o - 102); } else if o < 0 { o = silk.w16(o + 102); }
+                    o = silk.smlawb(predQ10, o, step);
+                    d := math.abs(silk.w16(o) as f64 - want);
+                    if d < bestD {
+                        bestD = d;
+                        bestIx = q;
+                        bestOut = o;
+                    }
+                }
+                ix.nlsf[i + 1] = bestIx;
+                out = bestOut;
+                i -= 1;
+            }
+        }
+
+        // Chooses the pulses of the frame: for each sample, the excitation
+        // that brings the synthesis filter's output nearest `x`.
+        quantise :: (self: *Channel, x: []f32) {
+            st := *self.state;
+            ctrl := *st.ctrl;
+            ix := *st.indices;
+            offsetQ10 := QUANTIZATION_OFFSETS_Q10[(ix.signalType >> 1) * 2 + ix.quantOffsetType] as i64;
+            order := st.lpcOrder;
+            sub := st.subfrLength;
+            lpc : [silk.MAX_FRAME_LENGTH + MAX_ORDER]i64 = ---;
+            for i in 0..MAX_ORDER { lpc[i] = st.sLPCQ14[i]; }
+            prevGain := st.prevGainQ16;
+            seed := ix.seed;
+            for k in 0..st.nbSubfr {
+                a := ctrl.predCoefQ12[(k >> 1) * MAX_ORDER ..];
+                gainQ10 := ctrl.gainsQ16[k] >> 6;
+                if ctrl.gainsQ16[k] != prevGain {
+                    adj := silk.div32VarQ(prevGain, ctrl.gainsQ16[k], 16);
+                    for i in 0..MAX_ORDER { lpc[k * sub + i] = silk.smulww(adj, lpc[k * sub + i]); }
+                }
+                prevGain = ctrl.gainsQ16[k];
+                for j in 0..sub {
+                    n := k * sub + j;
+                    seed = silk.w32(907633515 + seed * 196314165);
+                    pred := order >> 1;
+                    for t in 0..order { pred = silk.smlawb(pred, lpc[MAX_ORDER + n - t - 1], a[t]); }
+                    predQ14 := silk.lshiftSat32(pred, 4);
+                    // The state that gives `x[n]` at the output.
+                    wantQ14 := x[n] as f64 * 16777216.0 / gainQ10 as f64;
+                    res := wantQ14 - predQ14 as f64;
+                    if seed < 0 { res = -res; }
+                    p := math.floor((res - (offsetQ10 << 4) as f64) / 16384.0 + 0.5) as i64;
+                    bestP := p;
+                    bestD := 1e30;
+                    for c in p - 1 .. p + 2 {
+                        e := c << 14;
+                        if e > 0 { e -= 80 << 4; } else if e < 0 { e += 80 << 4; }
+                        e += offsetQ10 << 4;
+                        d := math.abs(e as f64 - res);
+                        if d < bestD {
+                            bestD = d;
+                            bestP = c;
+                        }
+                    }
+                    if bestP > 1023 { bestP = 1023; } else if bestP < -1023 { bestP = -1023; }
+                    e := bestP << 14;
+                    if e > 0 { e -= 80 << 4; } else if e < 0 { e += 80 << 4; }
+                    e += offsetQ10 << 4;
+                    if seed < 0 { e = -e; }
+                    st.pulses[n] = bestP;
+                    lpc[MAX_ORDER + n] = silk.sat32(e + predQ14);
+                    seed = silk.w32(seed + bestP);
+                }
+            }
+        }
+
+        // Writes the indices of the frame (RFC 6716 §4.2.7), as
+        // `silk.Channel.decodeIndices` reads them for an active frame.
+        encodeIndices :: (self: *Channel, enc: *range.Encoder) {
+            st := *self.state;
+            ix := *st.indices;
+            enc.icdf(ix.signalType * 2 + ix.quantOffsetType - 2, TYPE_OFFSET_VAD_ICDF[0..], 8);
+            enc.icdf(ix.gains[0] >> 3, GAIN_ICDF[ix.signalType * 8 ..], 8);
+            enc.icdf(ix.gains[0] & 7, UNIFORM8_ICDF[0..], 8);
+            for i in 1..st.nbSubfr { enc.icdf(ix.gains[i], DELTA_GAIN_ICDF[0..], 8); }
+            cb1 := if st.wideband then NLSF_CB1_ICDF_WB[0..] else NLSF_CB1_ICDF_NB_MB[0..];
+            enc.icdf(ix.nlsf[0], cb1[(ix.signalType >> 1) * 32 ..], 8);
+            ecIx : [MAX_ORDER]i64 = ---;
+            predQ8 : [MAX_ORDER]i64 = ---;
+            st.nlsfUnpack(ecIx[0..], predQ8[0..], ix.nlsf[0]);
+            cb2 := if st.wideband then NLSF_CB2_ICDF_WB[0..] else NLSF_CB2_ICDF_NB_MB[0..];
+            for i in 0..st.lpcOrder {
+                v := ix.nlsf[i + 1] + 4;
+                if v <= 0 {
+                    enc.icdf(0, cb2[ecIx[i] ..], 8);
+                    enc.icdf(-v, NLSF_EXT_ICDF[0..], 8);
+                } else if v >= 8 {
+                    enc.icdf(8, cb2[ecIx[i] ..], 8);
+                    enc.icdf(v - 8, NLSF_EXT_ICDF[0..], 8);
+                } else {
+                    enc.icdf(v, cb2[ecIx[i] ..], 8);
+                }
+            }
+            if st.nbSubfr == 4 { enc.icdf(ix.nlsfInterpCoefQ2, NLSF_INTERPOLATION_FACTOR_ICDF[0..], 8); }
+            enc.icdf(ix.seed, UNIFORM4_ICDF[0..], 8);
+        }
+
+        // Writes the pulses of the frame (RFC 6716 §4.2.7.8), as
+        // `silk.Channel.decodePulses` reads them.
+        encodePulses :: (self: *Channel, enc: *range.Encoder) {
+            st := *self.state;
+            l := st.frameLength;
+            blocks := l >> 4;
+            magnitude : [silk.MAX_FRAME_LENGTH]i64 = ---;
+            shifts : [20]i64 = ---;
+            sums : [20]i64 = ---;
+            for i in 0..l { magnitude[i] = silk.abs(st.pulses[i]); }
+            for b in 0..blocks {
+                shifts[b] = 0;
+                while true {
+                    s := magnitude[b * 16 ..];
+                    sh := shifts[b];
+                    over := false;
+                    for k in 0..8 { if (s[2 * k] >> sh) + (s[2 * k + 1] >> sh) > 8 { over = true; } }
+                    for k in 0..4 {
+                        t : i64 = 0;
+                        for j in 0..4 { t += s[4 * k + j] >> sh; }
+                        if t > 10 { over = true; }
+                    }
+                    for k in 0..2 {
+                        t : i64 = 0;
+                        for j in 0..8 { t += s[8 * k + j] >> sh; }
+                        if t > 12 { over = true; }
+                    }
+                    t : i64 = 0;
+                    for j in 0..16 { t += s[j] >> sh; }
+                    if t > 16 { over = true; }
+                    if !over {
+                        sums[b] = t;
+                        break;
+                    }
+                    shifts[b] += 1;
+                }
+            }
+            table := PULSES_PER_BLOCK_ICDF[0..];
+            signalType := st.indices.signalType;
+            levels := RATE_LEVELS_ICDF[(signalType >> 1) * 9 ..];
+            bestLevel : i64 = 0;
+            bestBits := 1e30;
+            for r in 0..9 {
+                bits := icdfBits(levels, r);
+                for b in 0..blocks {
+                    if shifts[b] == 0 {
+                        bits += icdfBits(table[r * 18 ..], sums[b]);
+                    } else {
+                        bits += icdfBits(table[r * 18 ..], 17) + icdfBits(table[9 * 18 ..], sums[b]);
+                    }
+                }
+                if bits < bestBits {
+                    bestBits = bits;
+                    bestLevel = r;
+                }
+            }
+            enc.icdf(bestLevel, levels, 8);
+            for b in 0..blocks {
+                if shifts[b] == 0 {
+                    enc.icdf(sums[b], table[bestLevel * 18 ..], 8);
+                } else {
+                    enc.icdf(17, table[bestLevel * 18 ..], 8);
+                    for k in 1..shifts[b] { enc.icdf(17, table[9 * 18 + (if k == 10 then 1 else 0) ..], 8); }
+                    enc.icdf(sums[b], table[9 * 18 + (if shifts[b] == 10 then 1 else 0) ..], 8);
+                }
+            }
+            for b in 0..blocks {
+                if sums[b] > 0 {
+                    q : [16]i64 = ---;
+                    for k in 0..16 { q[k] = magnitude[b * 16 + k] >> shifts[b]; }
+                    shellEncode(q[0..], enc);
+                }
+            }
+            for b in 0..blocks {
+                if shifts[b] > 0 {
+                    for k in 0..16 {
+                        m := magnitude[b * 16 + k];
+                        j := shifts[b] - 1;
+                        while j >= 0 {
+                            enc.icdf((m >> j) & 1, LSB_ICDF[0..], 8);
+                            j -= 1;
+                        }
+                    }
+                }
+            }
+            icdf : [2]u8 = .[0, 0];
+            base := 7 * (st.indices.quantOffsetType + (signalType << 1));
+            for b in 0..blocks {
+                p := sums[b] | shifts[b] << 5;
+                if p > 0 {
+                    icdf[0] = SIGN_ICDF[base + (if p & 0x1f < 6 then p & 0x1f else 6)];
+                    for j in 0..16 {
+                        v := st.pulses[b * 16 + j];
+                        if v != 0 { enc.icdf(if v > 0 then 1 else 0, icdf[0..], 8); }
+                    }
+                }
+            }
+        }
+    }
+
+    shellSplit :: (enc: *range.Encoder, left: i64, total: i64, table: []u8) {
+        if total > 0 { enc.icdf(left, table[SHELL_CODE_TABLE_OFFSETS[total] as i64 ..], 8); }
+    }
+
+    // Writes the 16 pulse magnitudes of `q` by halves, as
+    // `silk.shellDecoder` reads them.
+    shellEncode :: (q: []i64, enc: *range.Encoder) {
+        p1 : [8]i64 = ---;
+        p2 : [4]i64 = ---;
+        p3 : [2]i64 = ---;
+        for k in 0..8 { p1[k] = q[2 * k] + q[2 * k + 1]; }
+        for k in 0..4 { p2[k] = p1[2 * k] + p1[2 * k + 1]; }
+        for k in 0..2 { p3[k] = p2[2 * k] + p2[2 * k + 1]; }
+        t0 := SHELL_CODE_TABLE0[0..];
+        t1 := SHELL_CODE_TABLE1[0..];
+        t2 := SHELL_CODE_TABLE2[0..];
+        t3 := SHELL_CODE_TABLE3[0..];
+        shellSplit(enc, p3[0], p3[0] + p3[1], t3);
+        shellSplit(enc, p2[0], p3[0], t2);
+        shellSplit(enc, p1[0], p2[0], t1);
+        shellSplit(enc, q[0], p1[0], t0);
+        shellSplit(enc, q[2], p1[1], t0);
+        shellSplit(enc, p1[2], p2[1], t1);
+        shellSplit(enc, q[4], p1[2], t0);
+        shellSplit(enc, q[6], p1[3], t0);
+        shellSplit(enc, p2[2], p3[1], t2);
+        shellSplit(enc, p1[4], p2[2], t1);
+        shellSplit(enc, q[8], p1[4], t0);
+        shellSplit(enc, q[10], p1[5], t0);
+        shellSplit(enc, p1[6], p2[3], t1);
+        shellSplit(enc, q[12], p1[6], t0);
+        shellSplit(enc, q[14], p1[7], t0);
+    }
+
+    // Encodes 20 ms SILK frames of one or two channels at `fsKHz`. Two
+    // channels are coded as mid and side with no prediction between them,
+    // the side left out while it is silent.
+    Encoder :: struct {
+        fsKHz: i64 = 16;
+        channels: i64 = 1;
+        mid: Channel = .{};
+        side: Channel = .{};
+        prevOnlyMiddle: bool = false;
+        // The pulse level the gains aim at, which sets the bit rate.
+        pulseRms: f32 = 2.0;
+        midIn: [silk.MAX_FRAME_LENGTH]f32 = ---;
+        sideIn: [silk.MAX_FRAME_LENGTH]f32 = ---;
+
+        init :: (self: *Encoder, fsKHz: i64, channels: i64) {
+            self.fsKHz = fsKHz;
+            self.channels = channels;
+            self.mid.reset(fsKHz);
+            self.side.reset(fsKHz);
+            self.prevOnlyMiddle = false;
+        }
+
+        frameLength :: (self: *Encoder) -> i64 => 20 * self.fsKHz;
+
+        // Codes one frame of `pcm`, `frameLength` samples per channel at
+        // `fsKHz` interleaved by `channels` and in [-1, 1], into `enc`.
+        // `scale` multiplies the quantisation step.
+        encode :: (self: *Encoder, enc: *range.Encoder, pcm: []f32, scale: f32) {
+            l := self.frameLength();
+            c := self.channels;
+            sideEnergy := 0.0;
+            midEnergy := 1e-9;
+            for i in 0..l {
+                if c == 2 {
+                    m := 0.5 * (pcm[2 * i] + pcm[2 * i + 1]);
+                    s := 0.5 * (pcm[2 * i] - pcm[2 * i + 1]);
+                    self.midIn[i] = 32768.0 * m;
+                    self.sideIn[i] = 32768.0 * s;
+                    midEnergy += (m * m) as f64;
+                    sideEnergy += (s * s) as f64;
+                } else {
+                    self.midIn[i] = 32768.0 * pcm[i];
+                }
+            }
+            onlyMiddle := c == 2 and sideEnergy < 1e-6 * midEnergy + 1e-12;
+            for n in 0..c {
+                enc.bitLogp(n == 0 or !onlyMiddle, 1);
+                enc.bitLogp(false, 1);
+            }
+            if c == 2 {
+                // Prediction weights of zero: index 12 of the joint table,
+                // then 1 and 2 of each stage.
+                enc.icdf(12, STEREO_PRED_JOINT_ICDF[0..], 8);
+                for k in 0..2 {
+                    enc.icdf(1, UNIFORM3_ICDF[0..], 8);
+                    enc.icdf(2, UNIFORM5_ICDF[0..], 8);
+                }
+                if onlyMiddle { enc.icdf(1, STEREO_ONLY_CODE_MID_ICDF[0..], 8); }
+            }
+            self.mid.analyse(self.midIn[0..l], self.pulseRms, scale);
+            self.mid.encodeIndices(enc);
+            self.mid.encodePulses(enc);
+            if c == 2 {
+                if !onlyMiddle {
+                    if self.prevOnlyMiddle {
+                        st := *self.side.state;
+                        for i in 0..silk.OUT_BUF { st.outBuf[i] = 0; }
+                        for i in 0..silk.MAX_LPC_ORDER { st.sLPCQ14[i] = 0; }
+                        st.lagPrev = 100;
+                        st.lastGainIndex = 10;
+                        st.prevSignalType = 0;
+                        st.firstFrameAfterReset = true;
+                    }
+                    self.side.analyse(self.sideIn[0..l], self.pulseRms, scale);
+                    self.side.encodeIndices(enc);
+                    self.side.encodePulses(enc);
+                }
+                self.prevOnlyMiddle = onlyMiddle;
+            }
+        }
+    }
+}
