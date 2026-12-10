@@ -448,6 +448,9 @@ UIRenderer :: struct {
     glFrame: u32 = 0;
     // Whether a pass `beginPass` opened is open.
     passOpen: bool = false;
+    // Whether the last `resume` opened no pass on what the draws go into:
+    // the draws go nowhere until a `resume` opens one.
+    lost: bool = false;
     // The projection of the 2D batches, bound with the UI pipeline.
     uiProj: math.Mat4 = .{};
 
@@ -815,6 +818,7 @@ UIRenderer :: struct {
         self.clipsChanged = true;
         self.maskCount = 0;
         self.layer = null;
+        self.lost = false;
         self.glFrame = self.boundFramebuffer();
 
         proj := self.projection();
@@ -1294,7 +1298,8 @@ UIRenderer :: struct {
     // Ends the innermost mask. Its layer, which the clips in force have cut
     // already, draws once over what the draws go into around it, through
     // the alpha of the mask's paint, and the clips' corners do not cut it
-    // again.
+    // again. The layer draws nothing when the GPU opens no pass on what is
+    // around it.
     popMask :: (self: *UIRenderer, tree: *RenderTree) {
         self.flush();
         self.maskCount -= 1;
@@ -1302,34 +1307,35 @@ UIRenderer :: struct {
         if layer := mask.layer {
             self.leave();
             self.layer = self.innermostLayer();
-            _ = self.resume(false);
-            k := self.dpiScale;
-            clipCount := self.clipCount;
-            self.clipCount = 0;
-            self.clipsChanged = true;
-            prevTexture := self.currentTexture;
-            self.currentTexture = layer.target.texture;
-            uvMin := Point{ x = 0.0, y = 0.0 };
-            uvMax := Point{ x = layer.at.w as f32 / layer.target.w as f32, y = layer.at.h as f32 / layer.target.h as f32 };
-            if self.rowsRunUp() {
-                uvMin.y = 1.0;
-                uvMax.y = 1.0 - uvMax.y;
+            if self.resume(false) {
+                k := self.dpiScale;
+                clipCount := self.clipCount;
+                self.clipCount = 0;
+                self.clipsChanged = true;
+                prevTexture := self.currentTexture;
+                self.currentTexture = layer.target.texture;
+                uvMin := Point{ x = 0.0, y = 0.0 };
+                uvMax := Point{ x = layer.at.w as f32 / layer.target.w as f32, y = layer.at.h as f32 / layer.target.h as f32 };
+                if self.rowsRunUp() {
+                    uvMin.y = 1.0;
+                    uvMax.y = 1.0 - uvMax.y;
+                }
+                self.pushQuadUv(
+                    Frame.make(layer.at.x as f32 / k, layer.at.y as f32 / k, layer.at.w as f32 / k, layer.at.h as f32 / k),
+                    self.ink(tree, mask.fill, 1.0, null), NO_INK, MASK_MODE, 0.0, uvMin, uvMax);
+                if self.gpu != null {
+                    self.gpu.setBlendMode(.premultiplied);
+                    self.flush();
+                    self.gpu.setBlendMode(self.blend);
+                } else {
+                    glBlend(.premultiplied);
+                    self.flush();
+                    glBlend(self.blend);
+                }
+                self.currentTexture = prevTexture;
+                self.clipCount = clipCount;
+                self.clipsChanged = true;
             }
-            self.pushQuadUv(
-                Frame.make(layer.at.x as f32 / k, layer.at.y as f32 / k, layer.at.w as f32 / k, layer.at.h as f32 / k),
-                self.ink(tree, mask.fill, 1.0, null), NO_INK, MASK_MODE, 0.0, uvMin, uvMax);
-            if self.gpu != null {
-                self.gpu.setBlendMode(.premultiplied);
-                self.flush();
-                self.gpu.setBlendMode(self.blend);
-            } else {
-                glBlend(.premultiplied);
-                self.flush();
-                glBlend(self.blend);
-            }
-            self.currentTexture = prevTexture;
-            self.clipCount = clipCount;
-            self.clipsChanged = true;
         }
         self.popClip();
         self.applyClips();
@@ -1339,7 +1345,7 @@ UIRenderer :: struct {
     // the target of the mask at `depth`, the one the draws go into, clear.
     // Null when the frame holds none of the pixels, or when the GPU makes
     // no target or opens no pass on it: the draws go on into what they went
-    // into.
+    // into, or nowhere when the GPU opens no pass on that again.
     openLayer :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Layer {
         fw := self.frameWidth();
         fh := self.frameHeight();
@@ -1373,7 +1379,7 @@ UIRenderer :: struct {
     // layer's, or the target renderToTarget draws into. A pass suspends
     // the frame itself.
     leave :: (self: *UIRenderer) {
-        if self.gpu == null { return; }
+        if self.gpu == null or self.lost { return; }
         if self.layer != null or self.baked != null { self.gpu.endPass(); }
     }
 
@@ -1386,7 +1392,10 @@ UIRenderer :: struct {
             if self.gpu != null {
                 wipe : ?ClearColor = null;
                 if clear { wipe = ClearColor.transparent(); }
-                if !self.gpu.beginPass(l.target.target, wipe) { return false; }
+                if !self.gpu.beginPass(l.target.target, wipe) {
+                    self.lost = true;
+                    return false;
+                }
             } else {
                 glBindFramebuffer(GL_FRAMEBUFFER, l.target.target);
                 glViewport(0, 0, l.target.w, l.target.h);
@@ -1397,7 +1406,10 @@ UIRenderer :: struct {
                 }
             }
         } else if rt := self.baked {
-            if !self.gpu.beginPass(rt, null) { return false; }
+            if !self.gpu.beginPass(rt, null) {
+                self.lost = true;
+                return false;
+            }
         } else if self.gpu == null {
             glBindFramebuffer(GL_FRAMEBUFFER, self.glFrame);
             glViewport(0, 0, self.frameWidth(), self.frameHeight());
@@ -1417,6 +1429,7 @@ UIRenderer :: struct {
             glBlend(self.blend);
             glUniformMatrix4fv(prog.projLoc, 1, 0, *self.uiProj.data[0]);
         }
+        self.lost = false;
         self.applyClips();
         true
     }
@@ -1540,6 +1553,11 @@ UIRenderer :: struct {
 
     flush :: (self: *UIRenderer) {
         if self.vertexCount == 0 { return; }
+        if self.lost {
+            self.vertexCount = 0;
+            self.aimVertices();
+            return;
+        }
         // The batch may sample glyphs rasterized since the atlas took rows.
         if gFont != null { gFont.flush(); }
 
@@ -1666,7 +1684,7 @@ UIRenderer :: struct {
     // `pipeline`, `.mesh` or `.skinned`. Its fragment stage cuts the
     // rounded clips in force, and is the one with no cut while none is.
     drawMesh :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode, pipeline: Pipeline) {
-        if self.gpu == null { return; }
+        if self.gpu == null or self.lost { return; }
         shaders := (if pipeline == .mesh then self.meshShaders
             else if node.meshMaterials != null then self.skinMaterialShaders
             else self.skinShaders) ?? return;
@@ -1856,7 +1874,7 @@ UIRenderer :: struct {
     // blurred along y. The box draws nothing in a target, which holds no
     // frame to blur, or when the GPU opens no pass.
     drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
-        if self.baked != null { return; }
+        if self.baked != null or self.lost { return; }
         seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
         if self.clipCount > 0 { seen = seen.intersection(self.clips[self.clipCount - 1].box); }
         if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
@@ -1972,8 +1990,8 @@ UIRenderer :: struct {
         }
 
         self.clipCount = clipCount;
-        _ = self.resume(false);
-        if !opened {
+        resumed := self.resume(false);
+        if !resumed or !opened {
             self.currentTexture = prevTexture;
             return;
         }

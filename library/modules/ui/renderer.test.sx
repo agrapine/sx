@@ -337,7 +337,8 @@ rendererTest :: scope {
     // A GPU that draws nothing and counts the state it is given. It makes
     // no buffer for the next `bufferFailures` createBuffer calls. It makes
     // render targets and copies of the frame while `makesTargets`, and
-    // opens a pass on them while `opensPasses`. While `shares`, the bytes of
+    // opens a pass on them while `opensPasses`, but none from its beginPass
+    // call `refusesFrom` on, counted from 1. While `shares`, the bytes of
     // the buffers it makes are the CPU's to write, as bufferContents hands
     // them.
     RecordingGpu :: struct {
@@ -376,6 +377,11 @@ rendererTest :: scope {
         destroyedTextureDraws: i64 = 0;
         scissor: PixelBox = .{};
         opensPasses: bool = false;
+        refusesFrom: ?i64 = null;
+        // Whether setShader came since the last beginPass or endPass, which
+        // leave no shader bound, and the draws that came with none.
+        shaderSet: bool = false;
+        unboundDraws: i64 = 0;
         // The colour of each shrink quad's vertices, its bounds in uv.
         shrinkBounds: List([4]f32) = .{};
         // The x offset of the last bone of the palette held, and the
@@ -409,6 +415,7 @@ rendererTest :: scope {
         }
 
         sampled :: (self: *RecordingGpu) {
+            if !self.shaderSet { self.unboundDraws += 1; }
             if self.inPass { self.passDraws += 1; }
             for t in self.destroyed {
                 if t == self.texture { self.destroyedTextureDraws += 1; }
@@ -416,12 +423,20 @@ rendererTest :: scope {
         }
 
         meshDraw :: (self: *RecordingGpu) -> MeshDraw {
+            if !self.shaderSet { self.unboundDraws += 1; }
             MeshDraw{ boneShift = self.boneShift, triangleDraws = self.triangleDraws, shaderBinds = self.shaderBinds, shader = self.shader, cull = self.cullMode }
         }
     }
 
     PixelBox :: struct {
         x, y, w, h: i32;
+    }
+
+    // The beginPass call, counted from 1, from which on a RecordingGpu
+    // opens no pass, and what it then counts: the beginPass and endPass
+    // calls, the triangle draws, those in a pass, and the mesh draws.
+    RefusedPasses :: struct {
+        from, passes, ended, draws, passDraws, meshes: i64;
     }
 
     // A buffer of a RecordingGpu that shares its bytes.
@@ -504,12 +519,18 @@ rendererTest :: scope {
         beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ?ClearColor) -> bool {
             self.passes.append(rt);
             self.passClears.append(clear);
-            self.inPass = self.opensPasses;
-            self.opensPasses
+            opens := self.opensPasses;
+            if n := self.refusesFrom {
+                if self.passes.len >= n { opens = false; }
+            }
+            self.inPass = opens;
+            self.shaderSet = false;
+            opens
         }
         endPass :: (self: *RecordingGpu) {
             self.endedPasses += 1;
             self.inPass = false;
+            self.shaderSet = false;
         }
         frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
             self.frameReads += 1;
@@ -519,6 +540,7 @@ rendererTest :: scope {
         setShader :: (self: *RecordingGpu, sh: ShaderHandle) {
             self.shader = sh;
             self.shaderBinds += 1;
+            self.shaderSet = true;
         }
         setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {
             self.vertexBuffer = buf;
@@ -1585,6 +1607,53 @@ rendererTest :: scope {
         try test.expect(gpu.blends.items[2] == .premultiplied);
         try test.expect(gpu.blends.items[3] == .premultiplied);
         try test.expectEqual(gpu.texture, outer);
+    }
+}
+
+@test("ui renderer draws nothing into a mask's layer once the GPU opens no pass on it, until a pass opens on what is around the mask") {
+    // The GPU opens no pass from one of three on: the inner layer's, the
+    // outer layer's after the inner layer's, and the outer layer's after
+    // the backdrop blur's passes.
+    refused : [3]rendererTest.RefusedPasses = .[
+        .{ from = 2, passes = 3, ended = 1, draws = 2, passDraws = 1, meshes = 0 },
+        .{ from = 3, passes = 3, ended = 2, draws = 3, passDraws = 2, meshes = 0 },
+        .{ from = 7, passes = 7, ended = 6, draws = 9, passDraws = 8, meshes = 1 },
+    ];
+    for r in refused {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true, refusesFrom = r.from };
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try test.expect(renderer.makeGles3Shaders());
+            try rendererTest.holdMeshes(*renderer);
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+            ctx.pushMask(Frame.make(16.0, 16.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 0, a = 128 });
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GREEN);
+            ctx.popMask();
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.BLUE);
+            ctx.addMesh(0, 6, math.Mat4.identity(), rendererTest.YELLOW);
+            ctx.addBackdropBlur(Frame.make(16.0, 16.0, 16.0, 16.0), 0.0, 2.0);
+            ctx.popMask();
+
+            renderer.begin(64.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            try test.expectEqual(gpu.passes.len, r.passes);
+            try test.expectEqual(gpu.endedPasses, r.ended);
+            try test.expectEqual(gpu.triangleDraws, r.draws);
+            try test.expectEqual(gpu.passDraws, r.passDraws);
+            try test.expectEqual(gpu.meshes.len, r.meshes);
+            try test.expectEqual(gpu.unboundDraws, 0);
+            // The last draw is the outer layer over the frame.
+            try test.expectEqual(gpu.texture, gpu.passes.items[0]);
+            try test.expect(gpu.blends.items[gpu.blends.len - 1] == .premultiplied);
+        }
     }
 }
 
