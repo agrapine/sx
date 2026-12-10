@@ -23,6 +23,7 @@ RenderNodeType :: enum {
     fillPath;
     strokePath;
     bakedPath;
+    water;
     shadow;
     insetShadow;
     backdropBlur;
@@ -60,6 +61,62 @@ MESH_MATERIALS :: 16;
 MaterialRun :: struct {
     first: i64;
     count: i64;
+}
+
+// The most ripples a water node draws.
+WATER_RIPPLES :: 8;
+
+// A ring spreading on water from the scene point `center`: its middle lies
+// `radius` from the centre, and it is `width` across. At its middle it
+// moves what the water shows `amplitude` points away from the centre, less
+// toward its edges, and nothing past them. A ring of no width moves
+// nothing.
+WaterRipple :: struct {
+    center: Point;
+    radius: f32;
+    width: f32;
+    amplitude: f32;
+}
+
+// A wave that moves what water shows across, `amplitude` points at its
+// crests. The crests lie `wavelength` points apart down the frame and run
+// down it at `speed` points a second: at `time` seconds they ran
+// `speed * time` points. A flow of no wavelength moves nothing.
+WaterFlow :: struct {
+    amplitude: f32 = 0.0;
+    wavelength: f32 = 48.0;
+    speed: f32 = 0.0;
+    time: f32 = 0.0;
+}
+
+// How water moves what it shows: by its flow, then by its ripples.
+Water :: struct {
+    flow: WaterFlow = .{};
+    ripples: []WaterRipple = .[];
+}
+
+// The alpha of a reflection: `near` at the waterline, the top of its frame,
+// and `far` at the bottom of the frame, in proportion between them.
+WaterFade :: struct {
+    near: f32 = 1.0;
+    far: f32 = 0.0;
+}
+
+// What water shows: a texture, the texture the renderer makes of a bitmap,
+// or the colour of a render target.
+WaterSource :: enum {
+    texture: u32;
+    bitmap: *Bitmap;
+    target: RenderTargetHandle;
+}
+
+// A water node's look as its tree keeps it: its ripples are `rippleCount`
+// of the tree's from `firstRipple`, and a reflection fades by `reflection`.
+WaterLook :: struct {
+    flow: WaterFlow;
+    reflection: ?WaterFade;
+    firstRipple: i64;
+    rippleCount: i64;
 }
 
 // How far italic text set in an upright face leans: about 12 degrees.
@@ -134,6 +191,10 @@ RenderNode :: struct {
     // `fill`.
     baked: ?*BakedPath = null;
     pathOffset: Point;
+
+    // Water: an image's texture from `uvMin` to `uvMax`, over `frame`,
+    // moved by the tree's look `water`.
+    water: i64 = 0;
 
     // Shadow: `frame` and `cornerRadius` are the box that casts it and
     // `fill` its colour. The shape cast is the box grown by `shadowSpread`,
@@ -217,6 +278,9 @@ RenderTree :: struct {
     materialTints: List(Color) = .{};
     // What the quad nodes draw, in scene coordinates.
     quads: List(TexturedQuad) = .{};
+    // The looks of the water nodes, and their ripples.
+    waters: List(WaterLook) = .{};
+    ripples: List(WaterRipple) = .{};
 
     init :: () -> RenderTree {
         RenderTree{ generation = 0 }
@@ -232,6 +296,8 @@ RenderTree :: struct {
         self.bonePalettes.len = 0;
         self.materialTints.len = 0;
         self.quads.len = 0;
+        self.waters.len = 0;
+        self.ripples.len = 0;
         self.generation += 1;
     }
 
@@ -288,6 +354,7 @@ RenderTree :: struct {
     dashesOf :: (self: *RenderTree, r: PathRange) -> []f32 => self.pathDashes.items[r.firstDash..r.firstDash + r.dashCount];
     bonesOf :: (self: *RenderTree, first: i64, count: i64) -> []BoneMatrix => self.bonePalettes.items[first..first + count];
     tintsOf :: (self: *RenderTree, r: MaterialRun) -> []Color => self.materialTints.items[r.first..r.first + r.count];
+    ripplesOf :: (self: *RenderTree, look: WaterLook) -> []WaterRipple => self.ripples.items[look.firstRipple..look.firstRipple + look.rippleCount];
 
     // Drops the lists without freeing them, for storage an arena reclaims;
     // the next fill grows them from `next`.
@@ -301,6 +368,8 @@ RenderTree :: struct {
         self.bonePalettes = .{ allocator = next };
         self.materialTints = .{ allocator = next };
         self.quads = .{ allocator = next };
+        self.waters = .{ allocator = next };
+        self.ripples = .{ allocator = next };
     }
 
     deinit :: (self: *RenderTree) {
@@ -313,6 +382,8 @@ RenderTree :: struct {
         self.bonePalettes.deinit();
         self.materialTints.deinit();
         self.quads.deinit();
+        self.waters.deinit();
+        self.ripples.deinit();
     }
 }
 
@@ -1040,6 +1111,43 @@ RenderContext :: struct {
             opacity = self.opacity,
             depth = self.depth,
         });
+        self.depth += 1;
+    }
+
+    // The part of `source` from `uvMin` to `uvMax` over `frame`, moved by
+    // `water`, of whose ripples the first WATER_RIPPLES are copied into the
+    // tree. A bitmap lives until the frame after next commits.
+    addWaterSurface :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.addWater(frame, source, water, null, uvMin, uvMax);
+    }
+
+    // `addWaterSurface` of `source` upside down: the top of `frame`, the
+    // waterline, shows the bottom of the part from `uvMin` to `uvMax`, and
+    // the alpha fades down the frame as `fade` gives.
+    addWaterReflection :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, fade: WaterFade = .{}, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.addWater(frame, source, water, fade, uvMin, uvMax);
+    }
+
+    addWater :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, reflection: ?WaterFade, uvMin: Point, uvMax: Point) {
+        count := math.min(water.ripples.len, WATER_RIPPLES);
+        first := self.tree.ripples.len;
+        for r in water.ripples[0..count] { self.tree.ripples.append(r); }
+        self.tree.waters.append(.{ flow = water.flow, reflection = reflection, firstRipple = first, rippleCount = count });
+        node : RenderNode = .{
+            type = .water,
+            frame = frame,
+            uvMin = uvMin,
+            uvMax = uvMax,
+            water = self.tree.waters.len - 1,
+            opacity = self.opacity,
+            depth = self.depth,
+        };
+        match source {
+            case .texture: |id| { node.textureId = id; }
+            case .bitmap: |b| { node.bitmap = b; }
+            case .target: |rt| { node.target = rt; }
+        }
+        self.tree.add(node);
         self.depth += 1;
     }
 

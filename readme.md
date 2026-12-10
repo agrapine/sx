@@ -601,6 +601,17 @@ fluent.place(rows, fluent.Mod{ mask = FADE });
 
 Code that draws on a render context masks with `rc.pushMask(box, paint)`, which masks what is drawn until its `rc.popMask()`. What is drawn shows as one picture: where two things overlap, the one under shows no more than it would with no mask. A mask is also the clip to its `box`, for what is drawn and for the regions declared inside it.
 
+**Water** — code that draws on a render context shows a texture, a `Bitmap` or the colour of a render target as water. A `WaterFlow` moves what the water shows across, a sine down the frame whose crests run at `speed` points a second at its `time`. Each of up to `WATER_RIPPLES` (8) rings moves it away from the ring's `center`, `amplitude` points at the ring's `radius`; a ring that grows its radius from frame to frame spreads. A reflection shows its source upside down, its top the waterline, and its alpha fades from `near` there to `far` at the bottom:
+
+```sx
+rings : [1]WaterRipple = .[.{ center = tap, radius = 60.0 * age, width = 24.0, amplitude = 6.0 * (1.0 - age) }];
+flow := WaterFlow{ amplitude = 2.0, wavelength = 48.0, speed = 20.0, time = seconds };
+rc.addWaterSurface(pond, .bitmap(*ripplesOnSand), .{ flow = flow, ripples = rings[..] });
+rc.addWaterReflection(lake, .target(skyline), .{ flow = flow }, .{ near = 0.7, far = 0.0 });
+```
+
+Water is cut by the clips and the opacity around it.
+
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
 
 ```sx
