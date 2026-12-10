@@ -273,6 +273,8 @@ MTLDevice :: @ObjcClass("MTLDevice") @extern() {
 MetalShaderSlot :: struct {
     vfn: *MTLFunction = null;
     ffn: *MTLFunction = null;
+    // Whether the shader takes the sampler state bound at a slot.
+    slotSamplers: bool = false;
     pipelines: [3][5]?*MTLRenderPipelineState = .[
         .[null, null, null, null, null], .[null, null, null, null, null], .[null, null, null, null, null],
     ];
@@ -382,6 +384,13 @@ MetalGPU :: struct {
     currentShader: ShaderHandle = 0;
     blendMode: BlendMode = .alpha;
     cullMode: CullMode = .none;
+    // What the open encoder holds, so that a set to what it holds encodes
+    // nothing. `openPass` sets them.
+    encodedPipeline: *MTLRenderPipelineState = null;
+    encodedDepth: *MTLDepthStencilState = null;
+    encodedCull: u64 = 0;
+    encodedTextures: [GPU_TEXTURE_SLOTS]*MTLTexture = @default;
+    encodedSamplers: [GPU_TEXTURE_SLOTS]*MTLSamplerState = @default;
 
     // Sticky per-slot addressing, bound with the slot's texture. A sampler
     // state per TextureAddress, plain and comparing, built on first use.
@@ -521,8 +530,14 @@ MetalGPU :: struct {
     bindPipeline :: (self: *MetalGPU) {
         if self.encoder == null { return; }
         if state := self.pipeline(self.currentShader, self.blendMode) {
-            self.encoder.setRenderPipelineState(state);
+            self.encodePipeline(state);
         }
+    }
+
+    encodePipeline :: (self: *MetalGPU, state: *MTLRenderPipelineState) {
+        if state == self.encodedPipeline { return; }
+        self.encoder.setRenderPipelineState(state);
+        self.encodedPipeline = state;
     }
 
     depthState :: (self: *MetalGPU, mode: DepthMode) -> ?*MTLDepthStencilState {
@@ -569,10 +584,20 @@ MetalGPU :: struct {
         st
     }
 
+    // Binds the sampler state of `slot` for a shader that takes the one
+    // bound at a slot. A shader of `constexpr sampler`s takes none.
     bindSampler :: (self: *MetalGPU, slot: u32) {
+        if !self.takesSlotSamplers() { return; }
         if st := self.samplerState(self.textureAddress[slot], self.slotCompares[slot]) {
+            if st == self.encodedSamplers[slot] { return; }
             self.encoder.setFragmentSamplerState_atIndex(st, slot);
+            self.encodedSamplers[slot] = st;
         }
+    }
+
+    takesSlotSamplers :: (self: *MetalGPU) -> bool {
+        if self.currentShader == 0 or self.currentShader > self.shaders.len { return false; }
+        self.shaders.items[self.currentShader - 1].slotSamplers
     }
 
     newTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void, mipmapped: bool) -> ?TextureHandle {
@@ -655,10 +680,20 @@ MetalGPU :: struct {
         self.passFormat = format;
         self.passW = w;
         self.passH = h;
-        if st := self.depthState(self.depthMode) { self.encoder.setDepthStencilState(st); }
+        self.encodedDepth = null;
+        if st := self.depthState(self.depthMode) {
+            self.encoder.setDepthStencilState(st);
+            self.encodedDepth = st;
+        }
         self.encoder.setFrontFacingWinding(MTL_WINDING_COUNTER_CLOCKWISE);
-        self.encoder.setCullMode(metalCullMode(self.cullMode));
+        self.encodedCull = metalCullMode(self.cullMode);
+        self.encoder.setCullMode(self.encodedCull);
         self.currentShader = 0;
+        self.encodedPipeline = null;
+        for i in 0..GPU_TEXTURE_SLOTS {
+            self.encodedTextures[i] = null;
+            self.encodedSamplers[i] = null;
+        }
         self.bonesEncoded = false;
         true
     }
@@ -1008,7 +1043,7 @@ impl GPU for MetalGPU {
         if vfn == null { NSLog(nsstring("[metal] missing vmain in MSL\n")); return 0; }
         if ffn == null { NSLog(nsstring("[metal] missing fmain in MSL\n")); return 0; }
 
-        slot : MetalShaderSlot = .{ vfn = vfn, ffn = ffn };
+        slot : MetalShaderSlot = .{ vfn = vfn, ffn = ffn, slotSamplers = metalTakesSlotSamplers(vsrc) };
         alpha : i64 = BlendMode.alpha;
         frame := metalPassFormatIndex(self.targetFormat);
         slot.pipelines[frame][alpha] = self.newPipeline(vfn, ffn, .alpha, self.targetFormat);
@@ -1239,8 +1274,14 @@ impl GPU for MetalGPU {
     setShader :: (self: *MetalGPU, sh: ShaderHandle) {
         if !self.live() { return; }
         if state := self.pipeline(sh, self.blendMode) {
+            self.encodePipeline(state);
+            if self.currentShader == sh { return; }
             self.currentShader = sh;
-            self.encoder.setRenderPipelineState(state);
+            slot : u32 = 0;
+            while slot < GPU_TEXTURE_SLOTS {
+                if self.encodedTextures[slot] != null { self.bindSampler(slot); }
+                slot += 1;
+            }
         }
     }
 
@@ -1268,7 +1309,9 @@ impl GPU for MetalGPU {
         if tex > self.textures.len { return; }
         mtex := self.textures.items[tex - 1].tex;
         if mtex == null { return; }
+        if mtex == self.encodedTextures[slot] { return; }
         self.encoder.setFragmentTexture_atIndex(mtex, slot);
+        self.encodedTextures[slot] = mtex;
         self.slotCompares[slot] = self.textures.items[tex - 1].depth;
         self.bindSampler(slot);
     }
@@ -1315,10 +1358,15 @@ impl GPU for MetalGPU {
     setDepthMode :: (self: *MetalGPU, mode: DepthMode) {
         self.depthMode = mode;
         if self.encoder == null { return; }
-        if st := self.depthState(mode) { self.encoder.setDepthStencilState(st); }
+        if st := self.depthState(mode) {
+            if st == self.encodedDepth { return; }
+            self.encoder.setDepthStencilState(st);
+            self.encodedDepth = st;
+        }
     }
 
     setBlendMode :: (self: *MetalGPU, mode: BlendMode) {
+        if mode == self.blendMode { return; }
         self.blendMode = mode;
         self.bindPipeline();
     }
@@ -1326,7 +1374,10 @@ impl GPU for MetalGPU {
     setCullMode :: (self: *MetalGPU, mode: CullMode) {
         self.cullMode = mode;
         if self.encoder == null { return; }
-        self.encoder.setCullMode(metalCullMode(mode));
+        cull := metalCullMode(mode);
+        if cull == self.encodedCull { return; }
+        self.encoder.setCullMode(cull);
+        self.encodedCull = cull;
     }
 
     // The skinned shader takes the palette as
@@ -1409,6 +1460,21 @@ metalPassFormatIndex :: (format: u64) -> i64 {
     if format == MTL_PIXEL_FORMAT_BGRA8_UNORM { return 0; }
     if format == MTL_PIXEL_FORMAT_RGBA8_UNORM { return 1; }
     2
+}
+
+// Whether the MSL source `src` declares a sampler argument at a slot,
+// `[[sampler(n)]]`.
+metalTakesSlotSamplers :: (src: string) -> bool {
+    i : i64 = 0;
+    while i + 1 < src.len {
+        if src[i] == '[' and src[i + 1] == '[' {
+            j := i + 2;
+            while j < src.len and (src[j] == ' ' or src[j] == '\t') { j += 1; }
+            if j + 7 <= src.len and src[j..j + 7] == "sampler" { return true; }
+        }
+        i += 1;
+    }
+    false
 }
 
 metalCullMode :: (mode: CullMode) -> u64 {
