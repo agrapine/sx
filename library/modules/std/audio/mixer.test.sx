@@ -1,0 +1,722 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/c.sx";
+@import "modules/std/test.sx";
+@import "modules/std/audio/mixer.sx";
+@import "modules/std/audio/qoa.sx";
+
+// A stereo source at 48 kHz: frame k is `dc` plus a sine of `hz` at
+// `amplitude` on each channel that `left` and `right` select. `allowed`
+// holds the frames that it gives before a short read.
+Tone :: struct {
+    left: f32 = 0.0;
+    right: f32 = 0.0;
+    hz: f64 = 0.0;
+    amplitude: f64 = 0.0;
+    rate: i32 = 48000;
+    // Each frame is its index times `slope` when `slope` is not 0.
+    slope: f64 = 0.0;
+    allowed: i64 = 1000000000;
+    at: i64 = 0;
+    seeks: i64 = 0;
+    lastSeek: u64 = 0;
+}
+
+impl mixer.StreamSource for Tone {
+    readFrames :: (self: *Tone, out: []f32) -> (?@int(63, .signed), !mixer.SourceError) {
+        want := out.len / 2;
+        if self.allowed - self.at < want { want = self.allowed - self.at; }
+        for k in 0..want {
+            i := self.at + k;
+            v := i as f64 * self.slope;
+            if self.hz > 0.0 { v += self.amplitude * math.sin(2.0 * math.PI * self.hz * i as f64 / self.rate as f64); }
+            out[2 * k] = self.left + v as f32;
+            out[2 * k + 1] = self.right + v as f32;
+        }
+        self.at += want;
+        return want as @int(63, .signed);
+    }
+    seek :: (self: *Tone, frame: u64) -> !mixer.SourceError {
+        self.at = frame as i64;
+        self.seeks += 1;
+        self.lastSeek = frame;
+    }
+    sampleRate :: (self: *Tone) -> i32 => self.rate;
+    channels :: (self: *Tone) -> i32 => 2;
+}
+
+// A synth voice that adds `value` to `frames` frames, then ends.
+Pulse :: struct {
+    value: f32;
+    frames: i64;
+    rate: i32 = 0;
+}
+
+impl mixer.Synth for Pulse {
+    render :: (self: *Pulse, out: []f32, rate: i32) -> bool {
+        self.rate = rate;
+        n := out.len / 2;
+        if n > self.frames { n = self.frames; }
+        for i in 0..n {
+            out[2 * i] += self.value;
+            out[2 * i + 1] += self.value;
+        }
+        self.frames -= n;
+        return self.frames > 0;
+    }
+}
+
+near :: (a: f32, b: f32, eps: f32) -> bool => (if a > b then a - b else b - a) <= eps;
+
+// Renders `frames` frames in calls of `chunk`, and pumps before each call.
+renderPumped :: (m: *mixer.Mixer, out: []f32, frames: i64, chunk: i64) {
+    done := 0;
+    while done < frames {
+        n := if frames - done < chunk then frames - done else chunk;
+        m.pump() catch { @panic("a test source raised"); };
+        m.mixIntoF32(out[done * 2 .. (done + n) * 2], n, 2, 0);
+        done += n;
+    }
+}
+
+// The RMS of channel `c` of `out` from frame `from` up to frame `to`, less
+// the mean.
+acRms :: (out: []f32, c: i64, from: i64, to: i64) -> f64 {
+    sum := 0.0;
+    sq := 0.0;
+    for i in from..to {
+        v := out[2 * i + c] as f64;
+        sum += v;
+        sq += v * v;
+    }
+    n := (to - from) as f64;
+    mean := sum / n;
+    return math.sqrt(sq / n - mean * mean);
+}
+
+// ── The command ring ─────────────────────────────────────────────────────
+
+@test("the command ring gives its entries in order and refuses one past its capacity") {
+    r := mixer.Ring(u64).init(3);
+    defer r.deinit();
+    for i in 0..4 { try test.expect(r.push(i as u64)); }
+    try test.expect(!r.push(99));
+    try test.expectEqual(r.len(), 4);
+    for i in 0..4 { try test.expectEqual(r.pop() ?? 99, i as u64); }
+    try test.expect(r.pop() == null);
+}
+
+Producer :: struct {
+    ring: *mixer.Ring(u64);
+    count: u64;
+}
+
+produce :: (arg: *void) -> *void @abi(.c) {
+    p := arg as *Producer;
+    i : u64 = 0;
+    while i < p.count {
+        if p.ring.push(i) { i += 1; }
+    }
+    return null;
+}
+
+@test("a producer thread and a consumer thread pass each entry once and in order") {
+    r := mixer.Ring(u64).init(64);
+    defer r.deinit();
+    p := Producer{ ring = *r, count = 200000 };
+    t := try thread.Thread.spawn(produce, *p);
+    next : u64 = 0;
+    ok := true;
+    while next < p.count {
+        if v := r.pop() {
+            if v != next { ok = false; }
+            next += 1;
+        }
+    }
+    t.join();
+    try test.expect(ok);
+    try test.expect(r.pop() == null);
+}
+
+@test("control commands take effect at the start of the next render call") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    samples : [4]f32 = .[0.25, 0.25, 0.25, 0.25];
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 1, rate = 48000 };
+    _ = try m.playClip(*clip, .{ loop = true });
+    try m.setBusGain(mixer.sfx, 0.5, 0.0);
+    out := mem.alloc(context.allocator, f32, 512);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 256, 2, 0);
+    try test.expect(near(out[0], 0.125, 0.000001));
+    try test.expect(near(out[511], 0.125, 0.000001));
+    // A full ring refuses the command.
+    full := true;
+    for i in 0..300 {
+        m.setBusGain(mixer.sfx, 0.5, 0.0) catch |e| {
+            try test.expect(e == .Full);
+            full = false;
+            break;
+        };
+    }
+    try test.expect(!full);
+}
+
+// ── Buses ────────────────────────────────────────────────────────────────
+
+@test("a bus gain moves in a line over its ramp, and mute and enable ramp to silence and back") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    samples : [4]f32 = .[0.5, 0.5, 0.5, 0.5];
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 1, rate = 48000 };
+    _ = try m.playClip(*clip, .{ loop = true });
+    out := mem.alloc(context.allocator, f32, 2048);
+    defer mem.free(context.allocator, out);
+
+    // 10 ms is 480 frames at 48 kHz.
+    try m.setBusGain(mixer.sfx, 0.0, 10.0);
+    m.mixIntoF32(out, 1024, 2, 0);
+    for k in 0..480 { try test.expect(near(out[2 * k], 0.5 * (1.0 - (k + 1) as f32 / 480.0), 0.00001)); }
+    try test.expect(out[2 * 600] == 0.0);
+    try test.expectEqual(m.silentFrames(), 1024 - 479);
+
+    try m.setBusGain(mixer.sfx, 1.0, 0.0);
+    try m.setBusMuted(mixer.sfx, true, 5.0);
+    m.mixIntoF32(out, 1024, 2, 0);
+    try test.expect(near(out[2 * 119], 0.25, 0.00001));
+    try test.expect(out[2 * 240] == 0.0);
+    try m.setBusMuted(mixer.sfx, false, 0.0);
+    m.mixIntoF32(out, 16, 2, 0);
+    try test.expect(near(out[0], 0.5, 0.00001));
+    try test.expectEqual(m.silentFrames(), 0);
+
+    // A disabled bus holds its voice: the voice is still there after the
+    // bus is enabled again.
+    try m.setBusEnabled(mixer.sfx, false, 5.0);
+    m.mixIntoF32(out, 1024, 2, 0);
+    try test.expect(out[2 * 1000] == 0.0);
+    try test.expectEqual(m.voicesPlaying(), 1);
+    try m.setBusEnabled(mixer.sfx, true, 0.0);
+    m.mixIntoF32(out, 16, 2, 0);
+    try test.expect(near(out[0], 0.5, 0.00001));
+}
+
+@test("an equal-power pan keeps the squares of the two gains at 2") {
+    for i in 0..21 {
+        g := mixer.panGains(-1.0 + i as f32 * 0.1);
+        try test.expect(near(g.l * g.l + g.r * g.r, 2.0, 0.00001));
+    }
+    center := mixer.panGains(0.0);
+    try test.expect(near(center.l, 1.0, 0.000001) and near(center.r, 1.0, 0.000001));
+    left := mixer.panGains(-1.0);
+    try test.expect(near(left.l, 1.4142135, 0.00001) and near(left.r, 0.0, 0.000001));
+
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    samples : [4]f32 = .[0.25, 0.25, 0.25, 0.25];
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 1, rate = 48000 };
+    _ = try m.playClip(*clip, .{ loop = true });
+    try m.setBusPan(mixer.sfx, -1.0, 0.0);
+    out := mem.alloc(context.allocator, f32, 64);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 32, 2, 0);
+    try test.expect(near(out[0], 0.25 * 1.4142135, 0.00001));
+    try test.expect(near(out[1], 0.0, 0.000001));
+}
+
+@test("the master limiter passes levels up to its knee and keeps every level under 1") {
+    try test.expectEqual(mixer.softClip(0.5, 0.8), 0.5);
+    try test.expectEqual(mixer.softClip(-0.8, 0.8), -0.8);
+    try test.expectEqual(mixer.softClip(10.0, 0.8), 1.0);
+    y := mixer.softClip(1.2, 0.8);
+    try test.expect(y > 0.8 and y < 1.0);
+    zero : f32 = 0.0;
+    try test.expect(mixer.softClip(zero / zero, 0.8) == 0.0);
+    last : f32 = 0.0;
+    for i in 0..400 {
+        v := mixer.softClip(i as f32 * 0.01, 0.8);
+        try test.expect(v >= last and v <= 1.0);
+        last = v;
+    }
+
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    samples : [2]f32 = .[0.5, 0.5];
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 1, rate = 48000 };
+    for i in 0..2 { _ = try m.playClip(*clip, .{ loop = true }); }
+    out := mem.alloc(context.allocator, i16, 64);
+    defer mem.free(context.allocator, out);
+    m.mixIntoI16(out, 32, 2, 0);
+    try test.expect(out[0] > 26214 and out[0] < 32767);
+    for i in 0..4 { _ = try m.playClip(*clip, .{ loop = true }); }
+    m.mixIntoI16(out, 32, 2, 0);
+    try test.expectEqual(out[0], 32767);
+}
+
+@test("the silent-frame counter counts the silent frames at the end of the output") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    out := mem.alloc(context.allocator, f32, 2400);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 1000, 2, 0);
+    m.mixIntoF32(out, 200, 2, 0);
+    try test.expectEqual(m.silentFrames(), 1200);
+    samples : [100]f32 = ---;
+    for i in 0..100 { samples[i] = 0.3; }
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 1, rate = 48000 };
+    _ = try m.playClip(*clip);
+    m.mixIntoF32(out, 50, 2, 0);
+    try test.expectEqual(m.silentFrames(), 0);
+    m.mixIntoF32(out, 1000, 2, 0);
+    try test.expectEqual(m.silentFrames(), 950);
+}
+
+@test("mixIntoI16 writes 16-bit samples, the mean of left and right to one channel, and silence past two channels") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    samples : [4]f32 = .[0.5, 0.0, 0.5, 0.0];
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 2, rate = 48000 };
+    _ = try m.playClip(*clip, .{ loop = true });
+    out := mem.alloc(context.allocator, i16, 64);
+    defer mem.free(context.allocator, out);
+    m.mixIntoI16(out, 16, 4, 0);
+    try test.expectEqual(out[0], 16384);
+    try test.expectEqual(out[1], 0);
+    try test.expectEqual(out[2], 0);
+    try test.expectEqual(out[3], 0);
+    mono := mem.alloc(context.allocator, f32, 16);
+    defer mem.free(context.allocator, mono);
+    m.mixIntoF32(mono, 16, 1, 0);
+    try test.expectEqual(mono[5], 0.25);
+}
+
+// ── Stream slots ─────────────────────────────────────────────────────────
+
+@test("a stream slot reads ahead more than 250 ms and plays its source at the output rate") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    // Frame k of the source is k / 100000, at 24 kHz.
+    src := Tone{ rate = 24000, slope = 0.00001, left = 0.0, right = 0.0 };
+    try m.load(0, src, .{ id = 1 });
+    try test.expect(src.at * 1000 / 24000 >= 250);
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 4000);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 4000, 2, 0);
+    // Two output frames to each source frame: the second one is midway.
+    for j in 0..4000 {
+        want := (j as f64 / 2.0) * 0.00001;
+        try test.expect(near(out[2 * j], want as f32, 0.0000005));
+        try test.expect(near(out[2 * j + 1], want as f32, 0.0000005));
+    }
+    try test.expectEqual(m.underruns(0), 0);
+}
+
+@test("the worker thread refills a stream slot while the render callback plays it") {
+    m := try mixer.Mixer.init(.{ blockFrames = 480 });
+    defer m.deinit();
+    src := Tone{ slope = 0.000001 };
+    try m.load(0, src, .{ id = 1 });
+    try m.startWorker(2);
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 480);
+    defer mem.free(context.allocator, out);
+    // 1.5 s, which is more than the ring holds.
+    ok := true;
+    for b in 0..150 {
+        m.mixIntoF32(out, 480, 2, 0);
+        for j in 0..480 {
+            if !near(out[2 * j], ((b * 480 + j) as f64 * 0.000001) as f32, 0.000001) { ok = false; }
+        }
+        c.usleep(4000);
+    }
+    try test.expect(ok);
+    try test.expectEqual(m.underruns(0), 0);
+}
+
+@test("a ring that runs dry fades out over 5 ms, holds the song frame, and fades in once refilled") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    src := Tone{ left = 0.5, right = 0.5, allowed = 4800 };
+    try m.load(0, src, .{ id = 3 });
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 9600);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 9600, 2, 0);
+    try test.expectEqual(m.underruns(0), 1);
+    // The ring starts the fade at the block where it holds less than a
+    // block and 5 ms: block 17, frame 4352.
+    for j in 0..4352 { try test.expectEqual(out[2 * j], 0.5); }
+    for k in 0..240 { try test.expect(near(out[2 * (4352 + k)], 0.5 * (1.0 - (k + 1) as f32 / 240.0), 0.00001)); }
+    for j in 4592..9600 { try test.expectEqual(out[2 * j], 0.0); }
+    try test.expectEqual(m.resumeFrame(3) ?? 0, 4592);
+
+    src.allowed = 1000000;
+    try m.pump();
+    m.mixIntoF32(out, 4800, 2, 0);
+    for k in 0..240 { try test.expect(near(out[2 * k], 0.5 * (k + 1) as f32 / 240.0, 0.00001)); }
+    for j in 240..4800 { try test.expectEqual(out[2 * j], 0.5); }
+    try test.expectEqual(m.underruns(0), 1);
+}
+
+@test("a slot plays the samples of a QOA stream through its adapter") {
+    pcm := mem.alloc(context.allocator, i16, 2 * 6000);
+    defer mem.free(context.allocator, pcm);
+    for i in 0..6000 {
+        t := 2.0 * math.PI * i as f64 / 48000.0;
+        pcm[2 * i] = (0.4 * math.sin(t * 440.0) * 32767.0) as i16;
+        pcm[2 * i + 1] = (0.3 * math.sin(t * 660.0) * 32767.0) as i16;
+    }
+    bytes := try qoa.encode(pcm, 2, 48000);
+    defer mem.free(context.allocator, bytes);
+    want := try qoa.decode(f32, bytes);
+    defer want.deinit();
+    decoder := try qoa.Decoder.init(bytes);
+    defer decoder.deinit();
+    source := mixer.QoaSource{ decoder = *decoder };
+
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    try m.load(1, source, .{ id = 9 });
+    try m.play(1);
+    out := mem.alloc(context.allocator, f32, 2 * 6400);
+    defer mem.free(context.allocator, out);
+    renderPumped(m, out, 6400, 1024);
+    for i in 0..2 * 6000 { try test.expect(near(out[i], want.samples[i], 0.000001)); }
+    try test.expectEqual(m.underruns(1), 0);
+    try test.expectEqual(out[2 * 6100], 0.0);
+    try test.expect(m.isIdle(1));
+}
+
+// ── Crossfades ───────────────────────────────────────────────────────────
+
+@test("a crossfade on the next bar starts on the downbeat and keeps the power of the two slots") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    // 480 bpm: a beat of 6000 frames, a bar of 24000 frames.
+    a := Tone{ left = 0.5 };
+    b := Tone{ right = 0.5 };
+    try m.load(0, a, .{ id = 1, tempo = mixer.Tempo{ bpm = 480.0 } });
+    try m.load(1, b, .{ id = 2 });
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 40000);
+    defer mem.free(context.allocator, out);
+    renderPumped(m, out, 10000, 1000);
+    try m.crossfade(1, 100.0, .bar, null);
+    renderPumped(m, out, 30000, 1000);
+    // Mix frame 10000 + j is out frame j: the bar starts at out frame 14000.
+    for j in 0..14000 {
+        try test.expectEqual(out[2 * j], 0.5);
+        try test.expectEqual(out[2 * j + 1], 0.0);
+    }
+    for j in 14000..18800 {
+        l := out[2 * j] / 0.5;
+        r := out[2 * j + 1] / 0.5;
+        try test.expect(near(l * l + r * r, 1.0, 0.0001));
+    }
+    try test.expect(near(out[2 * 16400], 0.5 * 0.70710678, 0.001));
+    for j in 18800..30000 {
+        try test.expectEqual(out[2 * j], 0.0);
+        try test.expectEqual(out[2 * j + 1], 0.5);
+    }
+    try test.expect(m.isIdle(0));
+    try test.expectEqual(m.resumeFrame(1) ?? 0, 28800);
+    p := m.position() ?? { @panic("no lead track"); };
+    try test.expectEqual(p.track, 2);
+}
+
+// The AC RMS of the left channel over `from` up to `to` seconds of a 500 ms
+// crossfade from `a` to `b` that starts at 0.1 s.
+crossfadeRms :: (a: mixer.StreamSource, b: mixer.StreamSource, sweep: ?mixer.Sweep, from: f64, to: f64) -> f64 {
+    m := mixer.Mixer.init() catch { @panic("no mixer"); };
+    defer m.deinit();
+    m.load(0, a, .{ id = 1 }) catch { @panic("no load"); };
+    m.load(1, b, .{ id = 2 }) catch { @panic("no load"); };
+    m.play(0) catch { @panic("no play"); };
+    out := mem.alloc(context.allocator, f32, 2 * 48000);
+    defer mem.free(context.allocator, out);
+    renderPumped(m, out, 4800, 960);
+    m.crossfade(1, 500.0, .now, sweep) catch { @panic("no crossfade"); };
+    renderPumped(m, out, 43200, 960);
+    return acRms(out, 0, (from * 48000.0) as i64, (to * 48000.0) as i64);
+}
+
+@test("a crossfade sweeps a low-pass over the outgoing slot and a high-pass over the incoming slot") {
+    {
+        high := Tone{ hz = 10000.0, amplitude = 0.4 };
+        quiet := Tone{};
+        dry := crossfadeRms(high, quiet, null, 0.25, 0.35);
+        high2 := Tone{ hz = 10000.0, amplitude = 0.4 };
+        quiet2 := Tone{};
+        swept := crossfadeRms(high2, quiet2, mixer.Sweep{}, 0.25, 0.35);
+        try test.expect(dry > 0.1);
+        try test.expect(swept < 0.2 * dry);
+    }
+    {
+        quiet := Tone{};
+        low := Tone{ hz = 60.0, amplitude = 0.4 };
+        dry := crossfadeRms(quiet, low, null, 0.04, 0.15);
+        quiet2 := Tone{};
+        low2 := Tone{ hz = 60.0, amplitude = 0.4 };
+        swept := crossfadeRms(quiet2, low2, mixer.Sweep{}, 0.04, 0.15);
+        try test.expect(dry > 0.05);
+        try test.expect(swept < 0.2 * dry);
+        // Once the crossfade ends, the incoming slot plays unfiltered.
+        quiet3 := Tone{};
+        low3 := Tone{ hz = 60.0, amplitude = 0.4 };
+        after := crossfadeRms(quiet3, low3, mixer.Sweep{}, 0.6, 0.9);
+        try test.expect(near(after as f32, (0.4 / math.SQRT2) as f32, 0.006));
+    }
+}
+
+@test("a track loaded to resume seeks to its resume frame less the pre-roll") {
+    m := try mixer.Mixer.init(.{ preRollMs = 500.0 });
+    defer m.deinit();
+    a := Tone{ left = 0.25 };
+    b := Tone{ right = 0.25 };
+    try m.load(0, a, .{ id = 7 });
+    try m.load(1, b, .{ id = 8 });
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 40000);
+    defer mem.free(context.allocator, out);
+    renderPumped(m, out, 30000, 1000);
+    try m.crossfade(1, 10.0, .now, null);
+    renderPumped(m, out, 2000, 1000);
+    try test.expect(m.isIdle(0));
+    // The fade of 480 frames plays on from frame 30000.
+    try test.expectEqual(m.resumeFrame(7) ?? 0, 30480);
+
+    a2 := Tone{ left = 0.25 };
+    try m.load(0, a2, .{ id = 7 }, .resume);
+    try test.expectEqual(a2.lastSeek, 30480 - 24000);
+    try test.expectEqual(m.resumeFrame(8) ?? 0, 32000 - 30000);
+    try m.crossfade(0, 10.0, .now, null);
+    renderPumped(m, out, 1000, 1000);
+    p := m.position() ?? { @panic("no lead track"); };
+    try test.expectEqual(p.track, 7);
+    try test.expectEqual(p.songFrame, 6480);
+    renderPumped(m, out, 1000, 1000);
+    try test.expectEqual(m.resumeFrame(7) ?? 0, 8480);
+    try test.expect(m.isIdle(1));
+    // The departing track keeps its frame once its slot is loaded again.
+    c2 := Tone{};
+    try m.load(1, c2, .{ id = 9 });
+    try test.expectEqual(m.resumeFrame(8) ?? 0, 2480);
+    try test.expect(m.resumeFrame(10) == null);
+}
+
+// ── Ducking ──────────────────────────────────────────────────────────────
+
+// The AC RMS of the music bus before, while and after an instrument pulse
+// of 0.5 from 0.2 s to 0.7 s, with a music tone of `hz`.
+duckLevels :: (hz: f64) -> [3]f64 {
+    m := mixer.Mixer.init() catch { @panic("no mixer"); };
+    defer m.deinit();
+    music := Tone{ hz = hz, amplitude = 0.25 };
+    m.load(0, music, .{ id = 1 }) catch { @panic("no load"); };
+    m.play(0) catch { @panic("no play"); };
+    m.setDucking(mixer.Duck{ attackMs = 5.0, releaseMs = 50.0, threshold = 0.1, depthDb = -6.0, midCutDb = -12.0, midHz = 1500.0, midQ = 1.0 }) catch { @panic("no duck"); };
+    pulse := Pulse{ value = 0.5, frames = 24000 };
+    _ = m.playSynth(pulse, mixer.instrument, 1.0, 9600) catch { @panic("no synth"); };
+    out := mem.alloc(context.allocator, f32, 2 * 72000);
+    defer mem.free(context.allocator, out);
+    renderPumped(m, out, 24000, 960);
+    depth := m.duckDepth();
+    renderPumped(m, out[2 * 24000 ..], 48000, 960);
+    if depth < 0.999 or m.duckDepth() > 0.01 { @panic("the duck depth did not follow the pulse"); }
+    return .[acRms(out, 0, 0, 4800), acRms(out, 0, 19200, 28800), acRms(out, 0, 62400, 72000)];
+}
+
+@test("the sidechain envelope cuts the mid band and lowers the whole music bus, then lets go") {
+    mid := duckLevels(1500.0);
+    low := duckLevels(150.0);
+    // -6 dB broadband and -12 dB at 1500 Hz: -18 dB in the band, and about
+    // -6 dB a decade below it.
+    midRatio := mid[1] / mid[0];
+    lowRatio := low[1] / low[0];
+    try test.expect(midRatio > 0.11 and midRatio < 0.14);
+    try test.expect(lowRatio > 0.46 and lowRatio < 0.51);
+    try test.expect(mid[2] / mid[0] > 0.98);
+    try test.expect(low[2] / low[0] > 0.98);
+}
+
+// ── Voices ───────────────────────────────────────────────────────────────
+
+@test("a clip voice resamples its clip to the output rate with linear interpolation") {
+    samples : [200]i16 = ---;
+    for k in 0..200 { samples[k] = (k * 100) as i16; }
+    clip := mixer.Clip{ pcm = .int16{ samples[..] }, channels = 1, rate = 24000 };
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    _ = try m.playClip(*clip);
+    out := mem.alloc(context.allocator, f32, 2 * 512);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 512, 2, 0);
+    for j in 0..398 { try test.expect(near(out[2 * j], (j as f32 / 2.0) * 100.0 / 32768.0, 0.0000005)); }
+    try test.expect(near(out[2 * 399], 199.0 * 100.0 / 32768.0, 0.0000005));
+    try test.expectEqual(out[2 * 400], 0.0);
+    try test.expectEqual(m.voicesPlaying(), 0);
+
+    // At 96 kHz the voice takes two output frames for each frame of 48 kHz.
+    try m.setOutputRate(96000);
+    _ = try m.playClip(*clip, .{ pitch = 2.0 });
+    m.mixIntoF32(out, 512, 2, 0);
+    try test.expect(near(out[2 * 4], 2.0 * 100.0 / 32768.0, 0.0000005));
+    try test.expect(near(out[2 * 5], 2.5 * 100.0 / 32768.0, 0.0000005));
+    refused := false;
+    m.setOutputRate(1000) catch |e| { refused = e == .Rate; };
+    try test.expect(refused);
+}
+
+@test("a looping voice wraps to its start, and a stopped voice fades out and frees its slot") {
+    samples : [200]f32 = ---;
+    for k in 0..100 {
+        samples[2 * k] = k as f32 / 400.0;
+        samples[2 * k + 1] = -(k as f32) / 400.0;
+    }
+    clip := mixer.Clip{ pcm = .float{ samples[..] }, channels = 2, rate = 48000 };
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    id := try m.playClip(*clip, .{ loop = true });
+    out := mem.alloc(context.allocator, f32, 2 * 1024);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 250, 2, 0);
+    for j in 0..250 {
+        try test.expect(near(out[2 * j], (j % 100) as f32 / 400.0, 0.000001));
+        try test.expect(near(out[2 * j + 1], -((j % 100) as f32) / 400.0, 0.000001));
+    }
+    held : [4]f32 = .[0.5, 0.5, 0.5, 0.5];
+    dc := mixer.Clip{ pcm = .float{ held[..] }, channels = 1, rate = 48000 };
+    try m.stopVoice(id, 0.0);
+    other := try m.playClip(*dc, .{ loop = true });
+    m.mixIntoF32(out, 16, 2, 0);
+    try test.expectEqual(m.voicesPlaying(), 1);
+    try m.stopVoice(other, 10.0);
+    m.mixIntoF32(out, 1024, 2, 0);
+    for k in 0..480 { try test.expect(near(out[2 * k], 0.5 * (1.0 - (k + 1) as f32 / 480.0), 0.00001)); }
+    try test.expectEqual(out[2 * 500], 0.0);
+    try test.expectEqual(m.voicesPlaying(), 0);
+}
+
+@test("a voice past the limit of its clip takes the place of the oldest voice of the clip") {
+    held : [4]f32 = .[0.1, 0.1, 0.1, 0.1];
+    clip := mixer.Clip{ pcm = .float{ held[..] }, channels = 1, rate = 48000, maxVoices = 2 };
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    for i in 0..3 { _ = try m.playClip(*clip, .{ loop = true }); }
+    out := mem.alloc(context.allocator, f32, 2 * 1024);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 1024, 2, 0);
+    try test.expect(near(out[0], 0.3, 0.001));
+    try test.expectEqual(m.voicesPlaying(), 2);
+    try test.expect(near(out[2 * 1000], 0.2, 0.00001));
+}
+
+@test("a voice starts on the frame it is scheduled for inside a block") {
+    held : [4]f32 = .[0.25, 0.25, 0.25, 0.25];
+    clip := mixer.Clip{ pcm = .float{ held[..] }, channels = 1, rate = 48000 };
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    out := mem.alloc(context.allocator, f32, 2 * 2048);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 100, 2, 0);
+    _ = try m.playClip(*clip, .{ loop = true, pan = 1.0, at = 1137 });
+    m.mixIntoF32(out, 2048, 2, 0);
+    for j in 0..1037 { try test.expectEqual(out[2 * j + 1], 0.0); }
+    for j in 1037..2048 {
+        try test.expect(near(out[2 * j + 1], 0.25 * 1.4142135, 0.00001));
+        try test.expect(near(out[2 * j], 0.0, 0.000001));
+    }
+}
+
+@test("a synth voice renders into its bus from the frame it is scheduled for and ends when it says so") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    pulse := Pulse{ value = 0.125, frames = 500 };
+    _ = try m.playSynth(pulse, mixer.instrument, 2.0, 300);
+    out := mem.alloc(context.allocator, f32, 2 * 1024);
+    defer mem.free(context.allocator, out);
+    m.mixIntoF32(out, 1024, 2, 0);
+    try test.expectEqual(pulse.rate, 48000);
+    for j in 0..300 { try test.expectEqual(out[2 * j], 0.0); }
+    for j in 300..800 { try test.expectEqual(out[2 * j], 0.25); }
+    for j in 800..1024 { try test.expectEqual(out[2 * j], 0.0); }
+    try test.expectEqual(m.synthsPlaying(), 0);
+}
+
+// ── The clock ────────────────────────────────────────────────────────────
+
+@test("the clock gives the published position and a monotonic, latency-compensated song time") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    try test.expect(m.extrapolateSongTime(0) == null);
+    a := Tone{};
+    try m.load(0, a, .{ id = 5 });
+    try m.play(0);
+    out := mem.alloc(context.allocator, f32, 2 * 480);
+    defer mem.free(context.allocator, out);
+    base : u64 = 1000000000;
+    m.mixIntoF32(out, 480, 2, base);
+    m.mixIntoF32(out, 480, 2, base + 10000000);
+    p := m.position() ?? { @panic("no lead track"); };
+    try test.expectEqual(p.track, 5);
+    try test.expectEqual(p.songFrame, 480);
+    try test.expectEqual(p.mixFrame, 480);
+    try test.expectEqual(p.hostNs, base + 10000000);
+    try test.expect(p.running);
+
+    t := m.extrapolateSongTime(base + 15000000) ?? { @panic("no song time"); };
+    try test.expectEqual(t.frame, 720.0);
+    try test.expect(near(t.seconds as f32, 0.015, 0.0000001));
+    // 5 ms of output latency would put the song back at frame 480: the
+    // time holds instead.
+    m.setOutputLatency(5000000);
+    t = m.extrapolateSongTime(base + 15000000) ?? { @panic("no song time"); };
+    try test.expectEqual(t.frame, 720.0);
+    t = m.extrapolateSongTime(base + 25000000) ?? { @panic("no song time"); };
+    try test.expectEqual(t.frame, 960.0);
+}
+
+Reader :: struct {
+    m: *mixer.Mixer;
+    stop: atomic.Atomic(u32) = .{ value = 0 };
+    reads: i64 = 0;
+    torn: i64 = 0;
+}
+
+readClock :: (arg: *void) -> *void @abi(.c) {
+    r := arg as *Reader;
+    while r.stop.load(.acquire) == 0 {
+        if p := r.m.position() {
+            if p.songFrame != p.mixFrame or p.hostNs != p.mixFrame * 1000 { r.torn += 1; }
+            r.reads += 1;
+        }
+    }
+    return null;
+}
+
+@test("a reader thread never sees a torn position while the render callback publishes") {
+    m := try mixer.Mixer.init();
+    defer m.deinit();
+    a := Tone{};
+    try m.load(0, a, .{ id = 4 });
+    try m.play(0);
+    reader := Reader{ m = m };
+    t := try thread.Thread.spawn(readClock, *reader);
+    out := mem.alloc(context.allocator, f32, 2 * 64);
+    defer mem.free(context.allocator, out);
+    mix : u64 = 0;
+    for i in 0..20000 {
+        if i % 100 == 0 { try m.pump(); }
+        m.mixIntoF32(out, 64, 2, mix * 1000);
+        mix += 64;
+    }
+    reader.stop.store(1, .release);
+    t.join();
+    try test.expectEqual(reader.torn, 0);
+    try test.expect(reader.reads > 0);
+    try test.expectEqual(m.underruns(0), 0);
+}

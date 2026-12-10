@@ -1,0 +1,1593 @@
+// std.audio.mixer — a real-time software mixer in sx, with no C audio or
+// DSP library.
+//
+// One control thread drives a `Mixer` through its methods, and the audio
+// callback calls `mixIntoF32` or `mixIntoI16`. The control methods put
+// commands into a lock-free ring of one producer and one consumer, and the
+// render call takes them at the start of its block. Thus only one thread at
+// a time calls the control methods. The render calls take no lock, decode
+// nothing and allocate nothing: `init` takes every buffer from
+// `context.allocator`, and `deinit` gives each back.
+//
+// The graph: stream slots, clip voices and synth voices add into stereo
+// buses. Each bus has a smoothed gain, mute and enable ramps and an
+// equal-power pan. The ducker can lower one bus by the level of another.
+// The buses add into the master, which has a gain and a soft-clip limiter.
+//
+// A stream slot plays a `StreamSource` from a ring of stereo frames at the
+// rate of the source. The refill (`pump`, or the thread of `startWorker`)
+// decodes into the ring, and the audio thread only reads it.
+
+mixer :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/math.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/thread.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/audio/qoa.sx";
+    @import "modules/std/audio/opus.sx";
+
+    Error :: error {
+        Config;  // a count, a rate or a time of `Config` out of range
+        Rate;    // an output rate outside 8000 ..= 384000
+        Full;    // the command ring has no free entry
+        Slot;    // a stream slot index outside the slots of the mixer
+        Bus;     // a bus index outside the buses of the mixer
+        Clip;    // a clip with no frames, or with other than 1 or 2 channels
+        Busy;    // the stream slot plays: stop it first
+        Source;  // the stream source raised an error
+        Spawn;   // the worker thread did not start
+    }
+
+    // What a `StreamSource` raises.
+    SourceError :: error {
+        Read;
+        Seek;
+    }
+
+    // A decoder that a stream slot reads. The refill calls it, never the
+    // audio thread.
+    StreamSource :: interface {
+        // Fills `out`, which holds whole frames of `channels()` samples,
+        // with the next interleaved frames, and gives how many frames it
+        // wrote. Null when the source ended and wrote none.
+        readFrames :: (self: *Self, out: []f32) -> (?@int(63, .signed), !SourceError);
+        // Moves to frame `frame`, from the start of the source.
+        seek :: (self: *Self, frame: u64) -> !SourceError;
+        sampleRate :: (self: *Self) -> i32;
+        channels :: (self: *Self) -> i32;
+    }
+
+    // A voice that renders on the audio thread.
+    Synth :: interface {
+        // Adds `out.len / 2` stereo frames at `rate` Hz into `out`, which
+        // holds interleaved left and right samples. False when the voice
+        // ended: the mixer then frees its slot. It must not block, lock or
+        // allocate.
+        render :: (self: *Self, out: []f32, rate: i32) -> bool;
+    }
+
+    // The buses of the default configuration.
+    music :: 0;
+    sfx :: 1;
+    instrument :: 2;
+
+    maxBuses :: 8;
+    maxStreams :: 3;
+    // The source channels that a stream slot takes.
+    maxSourceChannels :: 8;
+
+    Config :: struct {
+        rate: i32 = 48000;
+        buses: i64 = 3;
+        streams: i64 = 2;
+        voices: i64 = 32;
+        synths: i64 = 8;
+        commands: i64 = 256;
+        // The frames that one render step mixes; a render call of more
+        // frames mixes them in steps of this size.
+        blockFrames: i64 = 256;
+        // The read-ahead of a stream slot, at `maxSourceRate`.
+        readAheadMs: i64 = 300;
+        maxSourceRate: i32 = 48000;
+        // How far back from its resume frame a track starts again.
+        preRollMs: f64 = 500.0;
+        // The level above which the master limiter bends the signal
+        // toward 1.
+        clipKnee: f32 = 0.8;
+        // A frame whose samples all have a magnitude below this is silent.
+        silence: f32 = 0.000001;
+    }
+
+    // A clip of PCM samples, interleaved when stereo. The mixer borrows
+    // the samples: they stay alive and unchanged while a voice plays the
+    // clip.
+    Pcm :: enum {
+        float: []f32;
+        int16: []i16;
+    }
+
+    Clip :: struct {
+        pcm: Pcm;
+        channels: i32;
+        rate: i32;
+        // The voices that play this clip at one time. A voice past the
+        // limit takes the place of the oldest voice of the clip, which
+        // fades out.
+        maxVoices: i64 = 4;
+
+        frames :: (self: *Clip) -> i64 {
+            match self.pcm {
+                case .float: |s| return s.len / self.channels as i64;
+                case .int16: |s| return s.len / self.channels as i64;
+            }
+        }
+    }
+
+    // How a clip voice plays.
+    Play :: struct {
+        bus: i64 = sfx;
+        gain: f32 = 1.0;
+        pan: f32 = 0.0;
+        loop: bool = false;
+        // The playback speed: 2 plays an octave higher.
+        pitch: f64 = 1.0;
+        // The mix frame of the first frame of the voice: a frame in a later
+        // block waits for it, a frame in the past starts at the next block.
+        at: ?u64 = null;
+    }
+
+    // The beat grid of a track, in frames of the source.
+    Tempo :: struct {
+        bpm: f64;
+        beatsPerBar: i64 = 4;
+        // The source frame of a downbeat.
+        downbeat: u64 = 0;
+    }
+
+    Track :: struct {
+        id: u64;
+        bus: i64 = music;
+        gain: f32 = 1.0;
+        tempo: ?Tempo = null;
+    }
+
+    // Where `load` starts a track.
+    Start :: enum {
+        begin;
+        frame: u64;
+        // The resume frame of the track less the pre-roll of `Config`, or
+        // the start when the track has no resume frame.
+        resume;
+    }
+
+    // When a slot starts to sound: at the start of the next block, or on
+    // the next beat or bar of the lead track.
+    Align :: enum { now; beat; bar; }
+
+    // The cutoffs of the filters of a crossfade. The low-pass of the
+    // outgoing slot and the high-pass of the incoming slot each move
+    // exponentially from their first cutoff to their last one.
+    Sweep :: struct {
+        lowFrom: f64 = 18000.0;
+        lowTo: f64 = 300.0;
+        highFrom: f64 = 800.0;
+        highTo: f64 = 20.0;
+    }
+
+    // Sidechain ducking: the level of bus `source` lowers bus `target`.
+    // The envelope of `source` rises with `attackMs` and falls with
+    // `releaseMs`, and at `threshold` and above the duck is at full depth.
+    // Below it the depth is in proportion to the envelope.
+    Duck :: struct {
+        source: i64 = instrument;
+        target: i64 = music;
+        attackMs: f64 = 10.0;
+        releaseMs: f64 = 250.0;
+        threshold: f32 = 0.1;
+        // The broadband gain at full depth, in dB.
+        depthDb: f32 = -6.0;
+        // The peaking cut at full depth, in dB, at `midHz` with `midQ`.
+        midCutDb: f32 = -9.0;
+        midHz: f64 = 1500.0;
+        midQ: f64 = 0.9;
+    }
+
+    // What the render callback last published: the mix frame `mixFrame`
+    // plays at `hostNs`, and then the lead track is at `songFrame`.
+    Position :: struct {
+        track: u64;
+        songFrame: u64;
+        mixFrame: u64;
+        hostNs: u64;
+        // The source rate of the track.
+        rate: i32;
+        // False while the track waits for its start or its ring.
+        running: bool;
+    }
+
+    SongTime :: struct {
+        track: u64;
+        frame: f64;
+        seconds: f64;
+    }
+
+    // ── Lock-free SPSC ring ──────────────────────────────────────────────
+
+    // A ring of one producer thread and one consumer thread.
+    Ring :: struct ($T: Type) {
+        items: []T;
+        mask: u64;
+        // Entries taken: the consumer writes it.
+        head: atomic.Atomic(u64) = .{ value = 0 };
+        // Entries put: the producer writes it.
+        tail: atomic.Atomic(u64) = .{ value = 0 };
+        alloc: Allocator;
+
+        // Room for `capacity` entries, rounded up to a power of two.
+        init :: (capacity: i64) -> Ring(T) {
+            n : i64 = 1;
+            while n < capacity { n *= 2; }
+            return .{ items = mem.alloc(context.allocator, T, n), mask = (n - 1) as u64, alloc = context.allocator };
+        }
+
+        deinit :: (self: *Ring(T)) { mem.free(self.alloc, self.items); }
+
+        // The producer's put; false when the ring is full.
+        push :: (self: *Ring(T), v: T) -> bool {
+            t := self.tail.load(.relaxed);
+            if t - self.head.load(.acquire) > self.mask { return false; }
+            self.items[(t & self.mask) as i64] = v;
+            self.tail.store(t + 1, .release);
+            return true;
+        }
+
+        // The consumer's take; null when the ring is empty.
+        pop :: (self: *Ring(T)) -> ?T {
+            h := self.head.load(.relaxed);
+            if h == self.tail.load(.acquire) { return null; }
+            v := self.items[(h & self.mask) as i64];
+            self.head.store(h + 1, .release);
+            return v;
+        }
+
+        len :: (self: *Ring(T)) -> i64 => (self.tail.load(.acquire) - self.head.load(.acquire)) as i64;
+    }
+
+    // ── DSP ──────────────────────────────────────────────────────────────
+
+    Frame :: struct { l: f32; r: f32; }
+
+    // A value that moves in a line to `target` over `left` frames.
+    Ramp :: struct {
+        value: f32 = 1.0;
+        target: f32 = 1.0;
+        step: f32 = 0.0;
+        left: i64 = 0;
+
+        init :: (v: f32) -> Ramp => .{ value = v, target = v };
+
+        set :: (self: *Ramp, target: f32, frames: i64) {
+            self.target = target;
+            if frames <= 0 {
+                self.value = target;
+                self.left = 0;
+                return;
+            }
+            self.left = frames;
+            self.step = (target - self.value) / frames as f32;
+        }
+
+        next :: (self: *Ramp) -> f32 {
+            if self.left > 0 {
+                self.left -= 1;
+                self.value = if self.left == 0 then self.target else self.value + self.step;
+            }
+            return self.value;
+        }
+
+        // The ramp stays at 0 from here on.
+        done :: (self: *Ramp) -> bool => self.left == 0 and self.value == 0.0;
+    }
+
+    // Equal-power pan of `pan` from -1 (left) to 1 (right): both gains are
+    // 1 at the center, and their squares add to 2 at each pan.
+    panGains :: (pan: f32) -> Frame {
+        p := if pan < -1.0 then -1.0 else if pan > 1.0 then 1.0 else pan;
+        theta := (p as f64 + 1.0) * math.PI / 4.0;
+        return Frame{ l = (math.cos(theta) * math.SQRT2) as f32, r = (math.sin(theta) * math.SQRT2) as f32 };
+    }
+
+    dbToGain :: (db: f64) -> f64 => math.pow(10.0, db / 20.0);
+
+    // The limiter's curve: the identity up to `knee`, and above it a curve
+    // that rises toward 1 and reaches it at 4 - 3 * `knee`. NaN gives 0.
+    softClip :: (x: f32, knee: f32) -> f32 {
+        if x != x { return 0.0; }
+        a := if x < 0.0 then -x else x;
+        if a <= knee { return x; }
+        z := (a - knee) / (1.0 - knee);
+        // A Padé approximation of tanh, which reaches 1 at 3.
+        t := if z >= 3.0 then 1.0 else z * (27.0 + z * z) / (27.0 + 9.0 * z * z);
+        y := knee + (1.0 - knee) * t;
+        return if x < 0.0 then -y else y;
+    }
+
+    // A stereo biquad filter (RBJ Audio EQ Cookbook), in transposed direct
+    // form II.
+    Biquad :: struct {
+        b0: f64 = 1.0;
+        b1: f64 = 0.0;
+        b2: f64 = 0.0;
+        a1: f64 = 0.0;
+        a2: f64 = 0.0;
+        l1: f64 = 0.0;
+        l2: f64 = 0.0;
+        r1: f64 = 0.0;
+        r2: f64 = 0.0;
+
+        reset :: (self: *Biquad) {
+            self.l1 = 0.0; self.l2 = 0.0; self.r1 = 0.0; self.r2 = 0.0;
+        }
+
+        lowPass :: (self: *Biquad, hz: f64, q: f64, rate: f64) {
+            w := 2.0 * math.PI * clampHz(hz, rate) / rate;
+            cw := math.cos(w);
+            alpha := math.sin(w) / (2.0 * q);
+            a0 := 1.0 + alpha;
+            self.b0 = (1.0 - cw) / 2.0 / a0;
+            self.b1 = (1.0 - cw) / a0;
+            self.b2 = self.b0;
+            self.a1 = -2.0 * cw / a0;
+            self.a2 = (1.0 - alpha) / a0;
+        }
+
+        highPass :: (self: *Biquad, hz: f64, q: f64, rate: f64) {
+            w := 2.0 * math.PI * clampHz(hz, rate) / rate;
+            cw := math.cos(w);
+            alpha := math.sin(w) / (2.0 * q);
+            a0 := 1.0 + alpha;
+            self.b0 = (1.0 + cw) / 2.0 / a0;
+            self.b1 = -(1.0 + cw) / a0;
+            self.b2 = self.b0;
+            self.a1 = -2.0 * cw / a0;
+            self.a2 = (1.0 - alpha) / a0;
+        }
+
+        // A peaking band of `db` at `hz`.
+        peaking :: (self: *Biquad, hz: f64, q: f64, db: f64, rate: f64) {
+            w := 2.0 * math.PI * clampHz(hz, rate) / rate;
+            cw := math.cos(w);
+            alpha := math.sin(w) / (2.0 * q);
+            a := math.pow(10.0, db / 40.0);
+            a0 := 1.0 + alpha / a;
+            self.b0 = (1.0 + alpha * a) / a0;
+            self.b1 = -2.0 * cw / a0;
+            self.b2 = (1.0 - alpha * a) / a0;
+            self.a1 = self.b1;
+            self.a2 = (1.0 - alpha / a) / a0;
+        }
+
+        process :: (self: *Biquad, x: Frame) -> Frame {
+            l := x.l as f64;
+            r := x.r as f64;
+            yl := self.b0 * l + self.l1;
+            self.l1 = self.b1 * l - self.a1 * yl + self.l2;
+            self.l2 = self.b2 * l - self.a2 * yl;
+            yr := self.b0 * r + self.r1;
+            self.r1 = self.b1 * r - self.a1 * yr + self.r2;
+            self.r2 = self.b2 * r - self.a2 * yr;
+            return Frame{ l = yl as f32, r = yr as f32 };
+        }
+    }
+
+    private clampHz :: (hz: f64, rate: f64) -> f64 {
+        if hz < 10.0 { return 10.0; }
+        if hz > rate * 0.45 { return rate * 0.45; }
+        return hz;
+    }
+
+    // The frames between two updates of a moving filter.
+    private filterStep :: 32;
+
+    // ── Adapters of the std decoders ─────────────────────────────────────
+
+    // A `qoa.Decoder` as a stream source.
+    QoaSource :: struct {
+        decoder: *qoa.Decoder;
+    }
+
+    impl StreamSource for QoaSource {
+        readFrames :: (self: *QoaSource, out: []f32) -> (?@int(63, .signed), !SourceError) {
+            return self.decoder.read(out) catch { raise .Read; };
+        }
+        seek :: (self: *QoaSource, frame: u64) -> !SourceError {
+            self.decoder.seek(frame) catch { raise .Seek; };
+        }
+        sampleRate :: (self: *QoaSource) -> i32 => self.decoder.rate;
+        channels :: (self: *QoaSource) -> i32 => self.decoder.channels;
+    }
+
+    // An Ogg Opus `opus.Stream` as a stream source, at 48 kHz.
+    OpusSource :: struct {
+        stream: *opus.Stream;
+    }
+
+    impl StreamSource for OpusSource {
+        readFrames :: (self: *OpusSource, out: []f32) -> (?@int(63, .signed), !SourceError) {
+            n := self.stream.read(out) catch { raise .Read; };
+            if n == 0 and out.len > 0 { return null; }
+            return n as @int(63, .signed);
+        }
+        seek :: (self: *OpusSource, frame: u64) -> !SourceError {
+            self.stream.seek(frame) catch { raise .Seek; };
+        }
+        sampleRate :: (self: *OpusSource) -> i32 => 48000;
+        channels :: (self: *OpusSource) -> i32 => self.stream.channels() as i32;
+    }
+
+    // ── Commands ─────────────────────────────────────────────────────────
+
+    private Level :: struct { index: i64; value: f32; ms: f64; }
+    private Flag :: struct { index: i64; on: bool; ms: f64; }
+    private SlotStart :: struct { slot: i64; fadeMs: f64; align: Align; }
+    private Crossfade :: struct { slot: i64; ms: f64; align: Align; sweep: ?Sweep; }
+    private VoiceStart :: struct { id: u64; clip: *Clip; play: Play; }
+    private SynthStart :: struct { id: u64; synth: Synth; bus: i64; gain: f32; at: ?u64; }
+    private Stop :: struct { id: u64; ms: f64; }
+    private VoiceLevel :: struct { id: u64; value: f32; ms: f64; }
+
+    private Command :: enum {
+        rate: i32;
+        busGain: Level;
+        busPan: Level;
+        busMute: Flag;
+        busEnable: Flag;
+        masterGain: Level;
+        slotGain: Level;
+        play: SlotStart;
+        crossfade: Crossfade;
+        stop: Stop;
+        voice: VoiceStart;
+        voiceStop: Stop;
+        voiceGain: VoiceLevel;
+        voicePan: VoiceLevel;
+        synth: SynthStart;
+        synthStop: Stop;
+        duck: Duck;
+        noDuck;
+    }
+
+    // ── Render state ─────────────────────────────────────────────────────
+
+    private Bus :: struct {
+        gain: Ramp = .{};
+        mute: Ramp = .{};
+        enable: Ramp = .{};
+        panL: Ramp = .{};
+        panR: Ramp = .{};
+        enabled: bool = true;
+
+        // A disabled bus whose ramp ended renders none of its sources.
+        paused :: (self: *Bus) -> bool => !self.enabled and self.enable.done();
+    }
+
+    private idle :: 0;    // no track, or a track that ended: control owns the slot
+    private loaded :: 1;  // a track in the ring that does not play yet
+    private playing :: 2; // the audio thread reads the ring
+
+    private FadeKind :: enum { none; fadeIn; fadeOut; }
+
+    private Slot :: struct {
+        // Stereo frames at the source rate.
+        ring: []f32;
+        mask: u64;
+        written: atomic.Atomic(u64) = .{ value = 0 };
+        taken: atomic.Atomic(u64) = .{ value = 0 };
+        ended: atomic.Atomic(u32) = .{ value = 0 };
+        phase: atomic.Atomic(u32) = .{ value = 0 };
+        failed: atomic.Atomic(u32) = .{ value = 0 };
+        // The song frame that the audio thread reached.
+        song: atomic.Atomic(u64) = .{ value = 0 };
+        underruns: atomic.Atomic(u64) = .{ value = 0 };
+
+        // The control thread writes these before the slot is loaded.
+        source: ?StreamSource = null;
+        sourceChannels: i64 = 2;
+        track: Track = .{ id = 0 };
+        // A track was ever loaded.
+        holds: bool = false;
+        rate: i32 = 48000;
+        // The song frame of ring frame 0.
+        first: u64 = 0;
+
+        // The audio thread's state.
+        frac: f64 = 0.0;
+        step: f64 = 1.0;
+        startMix: u64 = 0;
+        gain: Ramp = .{};
+        fade: FadeKind = .none;
+        equalPower: bool = false;
+        fadeStart: u64 = 0;
+        fadeFrames: i64 = 0;
+        // A filter that moves from `fromHz` to `toHz` over the fade.
+        sweeping: bool = false;
+        highPass: bool = false;
+        fromHz: f64 = 0.0;
+        toHz: f64 = 0.0;
+        filter: Biquad = .{};
+        starving: bool = false;
+        starve: Ramp = .{};
+        last: Frame = .{ l = 0.0, r = 0.0 };
+    }
+
+    private Voice :: struct {
+        id: u64 = 0;
+        active: bool = false;
+        clip: *Clip = null;
+        pcm: Pcm = .float{ .[] };
+        channels: i64 = 1;
+        frames: i64 = 0;
+        pos: f64 = 0.0;
+        pitch: f64 = 1.0;
+        step: f64 = 1.0;
+        loop: bool = false;
+        bus: i64 = 0;
+        startMix: u64 = 0;
+        gain: Ramp = .{};
+        panL: Ramp = .{};
+        panR: Ramp = .{};
+        fade: Ramp = .{};
+        stopping: bool = false;
+    }
+
+    private SynthVoice :: struct {
+        id: u64 = 0;
+        active: bool = false;
+        synth: Synth = ---;
+        bus: i64 = 0;
+        startMix: u64 = 0;
+        gain: Ramp = .{};
+        fade: Ramp = .{};
+        stopping: bool = false;
+    }
+
+    private Resume :: struct { track: u64; frame: u64; }
+
+    // The seqlocked clock: `seq` is odd while the render callback writes.
+    private Clock :: struct {
+        seq: atomic.Atomic(u64) = .{ value = 0 };
+        track: atomic.Atomic(u64) = .{ value = 0 };
+        has: atomic.Atomic(u32) = .{ value = 0 };
+        running: atomic.Atomic(u32) = .{ value = 0 };
+        song: atomic.Atomic(u64) = .{ value = 0 };
+        mix: atomic.Atomic(u64) = .{ value = 0 };
+        host: atomic.Atomic(u64) = .{ value = 0 };
+        rate: atomic.Atomic(u32) = .{ value = 0 };
+    }
+
+    // ── Mixer ────────────────────────────────────────────────────────────
+
+    Mixer :: struct {
+        alloc: Allocator;
+        config: Config;
+        commands: Ring(Command);
+        lock: thread.Mutex = .{};
+
+        // The render callback's state.
+        rate: i32;
+        mixFrame: u64 = 0;
+        buses: []Bus;
+        slots: []Slot;
+        voices: []Voice;
+        synths: []SynthVoice;
+        // `buses * blockFrames` stereo frames, then the frames of a synth.
+        scratch: []f32;
+        synthBuf: []f32;
+        master: Ramp = .{};
+        lead: ?i64 = null;
+        duck: ?Duck = null;
+        envelope: f32 = 0.0;
+        duckFilter: Biquad = .{};
+        silent: atomic.Atomic(u64) = .{ value = 0 };
+        voiceCount: atomic.Atomic(u64) = .{ value = 0 };
+        synthCount: atomic.Atomic(u64) = .{ value = 0 };
+        dropped: atomic.Atomic(u64) = .{ value = 0 };
+        duckLevel: atomic.Atomic(u32) = .{ value = 0 };
+        clock: Clock = .{};
+
+        // The control thread's state.
+        nextId: u64 = 1;
+        resumes: [16]Resume = ---;
+        resumeCount: i64 = 0;
+        latencyNs: u64 = 0;
+        floorTrack: ?u64 = null;
+        floorFrame: f64 = 0.0;
+        pumpBuf: []f32;
+        worker: ?thread.Thread = null;
+        stopWorker: atomic.Atomic(u32) = .{ value = 0 };
+        workerSleepUs: u32 = 10000;
+
+        init :: (config: Config = .{}) -> (*Mixer, !Error) {
+            if config.buses < 1 or config.buses > maxBuses { raise .Config; }
+            if config.streams < 1 or config.streams > maxStreams { raise .Config; }
+            if config.voices < 1 or config.synths < 1 or config.commands < 1 or config.blockFrames < 16 { raise .Config; }
+            if config.readAheadMs < 250 or config.maxSourceRate < 8000 or config.preRollMs < 0.0 { raise .Config; }
+            if config.clipKnee <= 0.0 or config.clipKnee >= 1.0 { raise .Config; }
+            if config.rate < 8000 or config.rate > 384000 { raise .Rate; }
+            alloc := context.allocator;
+            ringFrames : i64 = 1;
+            while ringFrames < config.readAheadMs * config.maxSourceRate as i64 / 1000 { ringFrames *= 2; }
+            m := mem.make(alloc, Mixer{
+                alloc = alloc,
+                config = config,
+                commands = Ring(Command).init(config.commands),
+                rate = config.rate,
+                buses = mem.alloc(alloc, Bus, config.buses),
+                slots = mem.alloc(alloc, Slot, config.streams),
+                voices = mem.alloc(alloc, Voice, config.voices),
+                synths = mem.alloc(alloc, SynthVoice, config.synths),
+                scratch = mem.alloc(alloc, f32, (config.buses + 1) * config.blockFrames * 2),
+                synthBuf = mem.alloc(alloc, f32, config.blockFrames * 2),
+                pumpBuf = mem.alloc(alloc, f32, pumpFrames * maxSourceChannels),
+            });
+            for i in 0..config.buses { m.buses[i] = Bus{}; }
+            for i in 0..config.streams {
+                m.slots[i] = Slot{ ring = mem.alloc(alloc, f32, ringFrames * 2), mask = (ringFrames - 1) as u64 };
+            }
+            for i in 0..config.voices { m.voices[i] = Voice{}; }
+            for i in 0..config.synths { m.synths[i] = SynthVoice{}; }
+            m.lock.setup() catch {
+                m.free();
+                raise .Config;
+            };
+            return m;
+        }
+
+        // Stops the worker, and gives each buffer back to the allocator of
+        // `init`. No render call may run from here on.
+        deinit :: (self: *Mixer) {
+            self.endWorker();
+            self.lock.deinit();
+            self.free();
+        }
+
+        free :: (self: *Mixer) {
+            alloc := self.alloc;
+            for i in 0..self.slots.len { mem.free(alloc, self.slots[i].ring); }
+            mem.free(alloc, self.slots);
+            mem.free(alloc, self.buses);
+            mem.free(alloc, self.voices);
+            mem.free(alloc, self.synths);
+            mem.free(alloc, self.scratch);
+            mem.free(alloc, self.synthBuf);
+            mem.free(alloc, self.pumpBuf);
+            self.commands.deinit();
+            mem.free(alloc, self);
+        }
+
+        // ── Control ──────────────────────────────────────────────────────
+
+        send :: (self: *Mixer, cmd: Command) -> !Error {
+            if !self.commands.push(cmd) { raise .Full; }
+        }
+
+        checkBus :: (self: *Mixer, bus: i64) -> !Error {
+            if bus < 0 or bus >= self.buses.len { raise .Bus; }
+        }
+
+        checkSlot :: (self: *Mixer, slot: i64) -> !Error {
+            if slot < 0 or slot >= self.slots.len { raise .Slot; }
+        }
+
+        // The rate of the frames that the next render call mixes.
+        setOutputRate :: (self: *Mixer, rate: i32) -> !Error {
+            if rate < 8000 or rate > 384000 { raise .Rate; }
+            try self.send(.rate{ rate });
+        }
+
+        setBusGain :: (self: *Mixer, bus: i64, gain: f32, rampMs: f64 = 20.0) -> !Error {
+            try self.checkBus(bus);
+            try self.send(.busGain{ index = bus, value = gain, ms = rampMs });
+        }
+
+        setBusPan :: (self: *Mixer, bus: i64, pan: f32, rampMs: f64 = 20.0) -> !Error {
+            try self.checkBus(bus);
+            try self.send(.busPan{ index = bus, value = pan, ms = rampMs });
+        }
+
+        // A muted bus is silent, and its sources play on.
+        setBusMuted :: (self: *Mixer, bus: i64, muted: bool, rampMs: f64 = 10.0) -> !Error {
+            try self.checkBus(bus);
+            try self.send(.busMute{ index = bus, on = muted, ms = rampMs });
+        }
+
+        // A disabled bus fades out, and then its sources hold where they are
+        // until the bus is enabled again.
+        setBusEnabled :: (self: *Mixer, bus: i64, enabled: bool, rampMs: f64 = 10.0) -> !Error {
+            try self.checkBus(bus);
+            try self.send(.busEnable{ index = bus, on = enabled, ms = rampMs });
+        }
+
+        setMasterGain :: (self: *Mixer, gain: f32, rampMs: f64 = 20.0) -> !Error {
+            try self.send(.masterGain{ index = 0, value = gain, ms = rampMs });
+        }
+
+        setDucking :: (self: *Mixer, duck: ?Duck) -> !Error {
+            if d := duck {
+                try self.checkBus(d.source);
+                try self.checkBus(d.target);
+                if d.attackMs <= 0.0 or d.releaseMs <= 0.0 or d.threshold <= 0.0 or d.midQ <= 0.0 { raise .Config; }
+                try self.send(.duck{ ..d });
+            } else {
+                try self.send(.noDuck);
+            }
+        }
+
+        // The output delay after the host time of a render call, which
+        // `extrapolateSongTime` takes off.
+        setOutputLatency :: (self: *Mixer, ns: u64) { self.latencyNs = ns; }
+
+        // Puts `track` of `source` into an idle slot and fills its ring.
+        // The mixer borrows `source` until the slot is loaded again or the
+        // mixer ends. The slot does not sound until `play` or `crossfade`.
+        load :: (self: *Mixer, slot: i64, source: StreamSource, track: Track, start: Start = .begin) -> !Error {
+            try self.checkSlot(slot);
+            try self.checkBus(track.bus);
+            s := (*self.slots[slot]) as *Slot;
+            if s.phase.load(.acquire) != idle { raise .Busy; }
+            channels := source.channels() as i64;
+            rate := source.sampleRate();
+            if channels < 1 or channels > maxSourceChannels or rate < 1 { raise .Source; }
+            from : u64 = 0;
+            match start {
+                case .begin: {}
+                case .frame: |f| from = f;
+                case .resume: {
+                    if r := self.resumeFrame(track.id) {
+                        preRoll := (self.config.preRollMs * rate as f64 / 1000.0) as u64;
+                        from = if r > preRoll then r - preRoll else 0;
+                    }
+                }
+            }
+            self.lock.lock();
+            defer self.lock.unlock();
+            if s.holds { self.remember(s.track.id, s.song.load(.acquire)); }
+            source.seek(from) catch {
+                s.source = null;
+                raise .Source;
+            };
+            s.source = source;
+            s.sourceChannels = channels;
+            s.rate = rate;
+            s.track = track;
+            s.holds = true;
+            s.first = from;
+            s.written.store(0, .relaxed);
+            s.taken.store(0, .relaxed);
+            s.ended.store(0, .relaxed);
+            s.failed.store(0, .relaxed);
+            s.song.store(from, .relaxed);
+            s.phase.store(loaded, .release);
+            self.fill(s);
+            if s.failed.load(.relaxed) != 0 { raise .Source; }
+        }
+
+        // Starts a loaded slot over `fadeMs`, on top of the slots that
+        // play. It becomes the lead track of the clock.
+        play :: (self: *Mixer, slot: i64, fadeMs: f64 = 0.0, align: Align = .now) -> !Error {
+            try self.checkSlot(slot);
+            try self.send(.play{ slot = slot, fadeMs = fadeMs, align = align });
+        }
+
+        // Fades the lead slot out and the loaded `slot` in over `ms`, with
+        // equal power. `sweep` adds the filter sweeps.
+        crossfade :: (self: *Mixer, slot: i64, ms: f64, align: Align = .now, sweep: ?Sweep = Sweep{}) -> !Error {
+            try self.checkSlot(slot);
+            try self.send(.crossfade{ slot = slot, ms = ms, align = align, sweep = sweep });
+        }
+
+        // Fades `slot` out over `fadeMs`; then it is idle.
+        stop :: (self: *Mixer, slot: i64, fadeMs: f64 = 5.0) -> !Error {
+            try self.checkSlot(slot);
+            try self.send(.stop{ id = slot as u64, ms = fadeMs });
+        }
+
+        setSlotGain :: (self: *Mixer, slot: i64, gain: f32, rampMs: f64 = 20.0) -> !Error {
+            try self.checkSlot(slot);
+            try self.send(.slotGain{ index = slot, value = gain, ms = rampMs });
+        }
+
+        // True when `slot` neither holds a track to play nor plays one.
+        isIdle :: (self: *Mixer, slot: i64) -> bool => self.slots[slot].phase.load(.acquire) == idle;
+
+        // The times the ring of `slot` ran dry while it played.
+        underruns :: (self: *Mixer, slot: i64) -> u64 => self.slots[slot].underruns.load(.relaxed);
+
+        // The song frame that `track` played last, while it plays and after
+        // it stopped; null for a track that never played.
+        resumeFrame :: (self: *Mixer, track: u64) -> ?u64 {
+            for i in 0..self.slots.len {
+                s := (*self.slots[i]) as *Slot;
+                if s.holds and s.track.id == track { return s.song.load(.acquire); }
+            }
+            for i in 0..self.resumeCount {
+                if self.resumes[i].track == track { return self.resumes[i].frame; }
+            }
+            return null;
+        }
+
+        remember :: (self: *Mixer, track: u64, frame: u64) {
+            at := self.resumeCount;
+            for i in 0..self.resumeCount {
+                if self.resumes[i].track == track { at = i; }
+            }
+            if at == self.resumes.len {
+                for i in 1..self.resumes.len { self.resumes[i - 1] = self.resumes[i]; }
+                at = self.resumes.len - 1;
+            }
+            if at == self.resumeCount { self.resumeCount += 1; }
+            self.resumes[at] = Resume{ track = track, frame = frame };
+        }
+
+        // Starts a voice of `clip`, which stays alive and unchanged while
+        // the voice plays. Gives the id that stops and changes the voice.
+        playClip :: (self: *Mixer, clip: *Clip, play: Play = .{}) -> (u64, !Error) {
+            try self.checkBus(play.bus);
+            if clip.channels < 1 or clip.channels > 2 or clip.rate < 1 or clip.frames() < 1 or clip.maxVoices < 1 { raise .Clip; }
+            id := self.nextId;
+            self.nextId += 1;
+            try self.send(.voice{ id = id, clip = clip, play = play });
+            return id;
+        }
+
+        stopVoice :: (self: *Mixer, id: u64, fadeMs: f64 = 10.0) -> !Error {
+            try self.send(.voiceStop{ id = id, ms = fadeMs });
+        }
+
+        setVoiceGain :: (self: *Mixer, id: u64, gain: f32, rampMs: f64 = 10.0) -> !Error {
+            try self.send(.voiceGain{ id = id, value = gain, ms = rampMs });
+        }
+
+        setVoicePan :: (self: *Mixer, id: u64, pan: f32, rampMs: f64 = 10.0) -> !Error {
+            try self.send(.voicePan{ id = id, value = pan, ms = rampMs });
+        }
+
+        // Starts `synth` on `bus` from mix frame `at`, or from the next
+        // block. The mixer borrows `synth` until its `render` gives false
+        // or the voice stops.
+        playSynth :: (self: *Mixer, synth: Synth, bus: i64 = instrument, gain: f32 = 1.0, at: ?u64 = null) -> (u64, !Error) {
+            try self.checkBus(bus);
+            id := self.nextId;
+            self.nextId += 1;
+            try self.send(.synth{ id = id, synth = synth, bus = bus, gain = gain, at = at });
+            return id;
+        }
+
+        stopSynth :: (self: *Mixer, id: u64, fadeMs: f64 = 10.0) -> !Error {
+            try self.send(.synthStop{ id = id, ms = fadeMs });
+        }
+
+        // The clip voices and the synth voices that play, as of the last
+        // render call.
+        voicesPlaying :: (self: *Mixer) -> u64 => self.voiceCount.load(.relaxed);
+        synthsPlaying :: (self: *Mixer) -> u64 => self.synthCount.load(.relaxed);
+        // The clip voices that found no free voice.
+        voicesDropped :: (self: *Mixer) -> u64 => self.dropped.load(.relaxed);
+
+        // The silent frames at the end of the output so far: a host can
+        // pause the device once they pass its threshold.
+        silentFrames :: (self: *Mixer) -> u64 => self.silent.load(.relaxed);
+
+        // The depth of the sidechain duck from 0 to 1, as of the last
+        // render call.
+        duckDepth :: (self: *Mixer) -> f32 => self.duckLevel.load(.relaxed) as f32 / 1000000.0;
+
+        // ── Refill ───────────────────────────────────────────────────────
+
+        // Decodes into the ring of each slot that holds a track until the
+        // ring is full, the source gives a short read or the source ends. Raises `.Source` when a source
+        // raised: that slot then ends where its ring ends.
+        pump :: (self: *Mixer) -> !Error {
+            self.lock.lock();
+            failed := false;
+            for i in 0..self.slots.len {
+                s := (*self.slots[i]) as *Slot;
+                if s.phase.load(.acquire) == idle { continue; }
+                self.fill(s);
+                if s.failed.load(.relaxed) != 0 { failed = true; }
+            }
+            self.lock.unlock();
+            if failed { raise .Source; }
+        }
+
+        // Under `lock`.
+        fill :: (self: *Mixer, s: *Slot) {
+            src := s.source ?? return;
+            if s.ended.load(.relaxed) != 0 { return; }
+            ch := s.sourceChannels;
+            capacity := s.mask + 1;
+            while true {
+                w := s.written.load(.relaxed);
+                room := (capacity - (w - s.taken.load(.acquire))) as i64;
+                if room <= 0 { return; }
+                want := if room < pumpFrames then room else pumpFrames;
+                got := src.readFrames(self.pumpBuf[0 .. want * ch]) catch {
+                    s.failed.store(1, .relaxed);
+                    s.ended.store(1, .release);
+                    return;
+                };
+                n := got ?? {
+                    s.ended.store(1, .release);
+                    return;
+                };
+                for k in 0..n {
+                    at := (((w + k as u64) & s.mask) * 2) as i64;
+                    l := self.pumpBuf[k * ch];
+                    s.ring[at] = l;
+                    s.ring[at + 1] = if ch == 1 then l else self.pumpBuf[k * ch + 1];
+                }
+                s.written.store(w + n as u64, .release);
+                // A source with no more frames for now gives a short read.
+                if n < want { return; }
+            }
+        }
+
+        // Starts a thread that pumps every `periodMs`, until `deinit`.
+        startWorker :: (self: *Mixer, periodMs: i64 = 10) -> !Error {
+            if self.worker != null { return; }
+            self.workerSleepUs = (periodMs * 1000) as u32;
+            self.stopWorker.store(0, .relaxed);
+            self.worker = thread.Thread.spawn(workerMain, self) catch { raise .Spawn; };
+        }
+
+        endWorker :: (self: *Mixer) {
+            if t := self.worker {
+                running := t;
+                self.stopWorker.store(1, .release);
+                running.join();
+                self.worker = null;
+            }
+        }
+
+        // ── Clock ────────────────────────────────────────────────────────
+
+        // The last published position, read under the seqlock; null while
+        // no track leads.
+        position :: (self: *Mixer) -> ?Position {
+            k := *self.clock;
+            while true {
+                before := k.seq.load(.acquire);
+                if before & 1 != 0 { continue; }
+                has := k.has.load(.relaxed);
+                p := Position{
+                    track = k.track.load(.relaxed),
+                    songFrame = k.song.load(.relaxed),
+                    mixFrame = k.mix.load(.relaxed),
+                    hostNs = k.host.load(.relaxed),
+                    rate = k.rate.load(.relaxed) as i32,
+                    running = k.running.load(.relaxed) != 0,
+                };
+                atomic.fence(.acquire);
+                if k.seq.load(.relaxed) != before { continue; }
+                if has == 0 { return null; }
+                return p;
+            }
+            return null;
+        }
+
+        // The song time of the lead track that plays at host time `now_ns`,
+        // after the output latency. Within one track the time never goes
+        // back from one query to the next. Null while no track leads.
+        extrapolateSongTime :: (self: *Mixer, now_ns: u64) -> ?SongTime {
+            p := self.position() ?? return null;
+            frame := p.songFrame as f64;
+            if p.running {
+                heard := now_ns as f64 - self.latencyNs as f64;
+                elapsed := heard - p.hostNs as f64;
+                // A render callback that stopped stops the clock a quarter
+                // second later.
+                if elapsed > 250000000.0 { elapsed = 250000000.0; }
+                frame += elapsed * p.rate as f64 / 1000000000.0;
+            }
+            if frame < 0.0 { frame = 0.0; }
+            if self.floorTrack == p.track and frame < self.floorFrame { frame = self.floorFrame; }
+            self.floorTrack = p.track;
+            self.floorFrame = frame;
+            return SongTime{ track = p.track, frame = frame, seconds = frame / p.rate as f64 };
+        }
+
+        // ── Render ───────────────────────────────────────────────────────
+
+        // Mixes `frames` frames of `channels` interleaved samples into
+        // `out`. `host_time_ns` is the host time at which the first frame
+        // plays. One channel gets the mean of left and right, and channels
+        // past two get silence.
+        mixIntoF32 :: (self: *Mixer, out: []f32, frames: i64, channels: i64, host_time_ns: u64) {
+            self.render(f32, out, frames, channels, host_time_ns);
+        }
+
+        mixIntoI16 :: (self: *Mixer, out: []i16, frames: i64, channels: i64, host_time_ns: u64) {
+            self.render(i16, out, frames, channels, host_time_ns);
+        }
+
+        render :: (self: *Mixer, $S: Type, out: []S, frames: i64, channels: i64, host: u64) {
+            self.runCommands();
+            self.publish(host);
+            done : i64 = 0;
+            block := self.config.blockFrames;
+            while done < frames {
+                n := if frames - done < block then frames - done else block;
+                self.renderBlock(n);
+                mix := self.scratch[self.buses.len * block * 2 ..];
+                silent := self.silent.load(.relaxed);
+                quiet := self.config.silence;
+                for i in 0..n {
+                    l := mix[2 * i];
+                    r := mix[2 * i + 1];
+                    al := if l < 0.0 then -l else l;
+                    ar := if r < 0.0 then -r else r;
+                    silent = if al < quiet and ar < quiet then silent + 1 else 0;
+                    o := (done + i) * channels;
+                    if channels == 1 {
+                        out[o] = toSample(S, (l + r) * 0.5);
+                    } else {
+                        out[o] = toSample(S, l);
+                        out[o + 1] = toSample(S, r);
+                        for c in 2..channels { out[o + c] = toSample(S, 0.0); }
+                    }
+                }
+                self.silent.store(silent, .relaxed);
+                self.mixFrame += n as u64;
+                done += n;
+            }
+            for i in 0..self.slots.len {
+                s := (*self.slots[i]) as *Slot;
+                if s.phase.load(.relaxed) == playing { s.song.store(songFrame(s) as u64, .release); }
+            }
+            voices : u64 = 0;
+            for i in 0..self.voices.len { if self.voices[i].active { voices += 1; } }
+            synths : u64 = 0;
+            for i in 0..self.synths.len { if self.synths[i].active { synths += 1; } }
+            self.voiceCount.store(voices, .relaxed);
+            self.synthCount.store(synths, .relaxed);
+        }
+
+        msFrames :: (self: *Mixer, ms: f64) -> i64 => (ms * self.rate as f64 / 1000.0 + 0.5) as i64;
+
+        runCommands :: (self: *Mixer) {
+            while true {
+                cmd := self.commands.pop() ?? return;
+                match cmd {
+                    case .rate: |r| self.changeRate(r);
+                    case .busGain: |g| self.buses[g.index].gain.set(g.value, self.msFrames(g.ms));
+                    case .busPan: |g| {
+                        gains := panGains(g.value);
+                        self.buses[g.index].panL.set(gains.l, self.msFrames(g.ms));
+                        self.buses[g.index].panR.set(gains.r, self.msFrames(g.ms));
+                    }
+                    case .busMute: |f| self.buses[f.index].mute.set(if f.on then 0.0 else 1.0, self.msFrames(f.ms));
+                    case .busEnable: |f| {
+                        self.buses[f.index].enabled = f.on;
+                        self.buses[f.index].enable.set(if f.on then 1.0 else 0.0, self.msFrames(f.ms));
+                    }
+                    case .masterGain: |g| self.master.set(g.value, self.msFrames(g.ms));
+                    case .slotGain: |g| self.slots[g.index].gain.set(g.value, self.msFrames(g.ms));
+                    case .play: |p| self.startSlot(p);
+                    case .crossfade: |x| self.startCrossfade(x);
+                    case .stop: |p| {
+                        s := (*self.slots[p.id as i64]) as *Slot;
+                        if s.phase.load(.relaxed) == playing and s.fade != .fadeOut {
+                            self.fadeOut(s, self.mixFrame, self.msFrames(p.ms), false, null);
+                        } else if s.phase.load(.relaxed) == loaded {
+                            s.phase.store(idle, .release);
+                        }
+                    }
+                    case .voice: |v| self.startVoice(v);
+                    case .voiceStop: |p| {
+                        for i in 0..self.voices.len {
+                            v := (*self.voices[i]) as *Voice;
+                            if v.active and v.id == p.id {
+                                v.stopping = true;
+                                v.fade.set(0.0, self.msFrames(p.ms));
+                            }
+                        }
+                    }
+                    case .voiceGain: |g| {
+                        for i in 0..self.voices.len {
+                            if self.voices[i].active and self.voices[i].id == g.id { self.voices[i].gain.set(g.value, self.msFrames(g.ms)); }
+                        }
+                    }
+                    case .voicePan: |g| {
+                        gains := panGains(g.value);
+                        for i in 0..self.voices.len {
+                            v := (*self.voices[i]) as *Voice;
+                            if v.active and v.id == g.id {
+                                v.panL.set(gains.l, self.msFrames(g.ms));
+                                v.panR.set(gains.r, self.msFrames(g.ms));
+                            }
+                        }
+                    }
+                    case .synth: |p| self.startSynth(p);
+                    case .synthStop: |p| {
+                        for i in 0..self.synths.len {
+                            v := (*self.synths[i]) as *SynthVoice;
+                            if v.active and v.id == p.id {
+                                v.stopping = true;
+                                v.fade.set(0.0, self.msFrames(p.ms));
+                            }
+                        }
+                    }
+                    case .duck: |d| {
+                        if self.duck == null {
+                            self.envelope = 0.0;
+                            self.duckFilter = Biquad{};
+                        }
+                        self.duck = d;
+                    }
+                    case .noDuck: {
+                        self.duck = null;
+                        self.duckLevel.store(0, .relaxed);
+                    }
+                }
+            }
+        }
+
+        changeRate :: (self: *Mixer, rate: i32) {
+            self.rate = rate;
+            for i in 0..self.slots.len { self.slots[i].step = self.slots[i].rate as f64 / rate as f64; }
+            for i in 0..self.voices.len {
+                v := (*self.voices[i]) as *Voice;
+                if v.active { v.step = v.clip.rate as f64 * v.pitch / rate as f64; }
+            }
+        }
+
+        publish :: (self: *Mixer, host: u64) {
+            k := *self.clock;
+            seq := k.seq.load(.relaxed);
+            k.seq.store(seq + 1, .relaxed);
+            atomic.fence(.release);
+            if i := self.lead {
+                s := (*self.slots[i]) as *Slot;
+                k.has.store(1, .relaxed);
+                k.track.store(s.track.id, .relaxed);
+                k.song.store(songFrame(s) as u64, .relaxed);
+                k.rate.store(s.rate as u32, .relaxed);
+                k.running.store(if s.startMix <= self.mixFrame and !s.starving then 1 else 0, .relaxed);
+            } else {
+                k.has.store(0, .relaxed);
+            }
+            k.mix.store(self.mixFrame, .relaxed);
+            k.host.store(host, .relaxed);
+            k.seq.store(seq + 2, .release);
+        }
+
+        // The mix frame of the next beat or bar of the lead track at or
+        // after this block; this block when the lead has no grid.
+        alignedStart :: (self: *Mixer, align: Align) -> u64 {
+            if align == .now { return self.mixFrame; }
+            i := self.lead ?? return self.mixFrame;
+            s := (*self.slots[i]) as *Slot;
+            if s.phase.load(.relaxed) != playing { return self.mixFrame; }
+            tempo := s.track.tempo ?? return self.mixFrame;
+            period := s.rate as f64 * 60.0 / tempo.bpm;
+            if align == .bar { period *= tempo.beatsPerBar as f64; }
+            // The song frame of the lead at the start of this block, or at
+            // its own start when it waits.
+            from := self.mixFrame;
+            if s.startMix > from { from = s.startMix; }
+            song := songFrame(s);
+            beats := math.ceil((song - tempo.downbeat as f64) / period);
+            boundary := tempo.downbeat as f64 + beats * period;
+            return from + ((boundary - song) / s.step + 0.5) as u64;
+        }
+
+        startSlot :: (self: *Mixer, p: SlotStart) {
+            s := (*self.slots[p.slot]) as *Slot;
+            if s.phase.load(.acquire) != loaded { return; }
+            start := self.alignedStart(p.align);
+            self.begin(s, start);
+            if p.fadeMs > 0.0 {
+                s.fade = .fadeIn;
+                s.equalPower = false;
+                s.fadeStart = start;
+                s.fadeFrames = self.msFrames(p.fadeMs);
+            }
+            self.lead = p.slot;
+        }
+
+        begin :: (self: *Mixer, s: *Slot, start: u64) {
+            s.frac = 0.0;
+            s.step = s.rate as f64 / self.rate as f64;
+            s.startMix = start;
+            s.gain = Ramp.init(s.track.gain);
+            s.fade = .none;
+            s.sweeping = false;
+            s.filter = Biquad{};
+            s.starving = false;
+            s.starve = Ramp.init(1.0);
+            s.last = Frame{ l = 0.0, r = 0.0 };
+            s.phase.store(playing, .release);
+        }
+
+        fadeOut :: (self: *Mixer, s: *Slot, start: u64, frames: i64, equalPower: bool, sweep: ?Sweep) {
+            s.fade = .fadeOut;
+            s.equalPower = equalPower;
+            s.fadeStart = start;
+            s.fadeFrames = if frames < 1 then 1 else frames;
+            if w := sweep {
+                s.sweeping = true;
+                s.highPass = false;
+                s.fromHz = w.lowFrom;
+                s.toHz = w.lowTo;
+                s.filter = Biquad{};
+            }
+        }
+
+        startCrossfade :: (self: *Mixer, x: Crossfade) {
+            incoming := (*self.slots[x.slot]) as *Slot;
+            if incoming.phase.load(.acquire) != loaded { return; }
+            start := self.alignedStart(x.align);
+            frames := self.msFrames(x.ms);
+            if frames < 1 { frames = 1; }
+            if i := self.lead {
+                outgoing := (*self.slots[i]) as *Slot;
+                if i != x.slot and outgoing.phase.load(.relaxed) == playing {
+                    self.fadeOut(outgoing, start, frames, true, x.sweep);
+                }
+            }
+            self.begin(incoming, start);
+            incoming.fade = .fadeIn;
+            incoming.equalPower = true;
+            incoming.fadeStart = start;
+            incoming.fadeFrames = frames;
+            if w := x.sweep {
+                incoming.sweeping = true;
+                incoming.highPass = true;
+                incoming.fromHz = w.highFrom;
+                incoming.toHz = w.highTo;
+            }
+            self.lead = x.slot;
+        }
+
+        startVoice :: (self: *Mixer, p: VoiceStart) {
+            // A voice past the clip's limit takes the place of the oldest
+            // voice of the clip, which fades out over 5 ms.
+            count : i64 = 0;
+            oldest : ?i64 = null;
+            for i in 0..self.voices.len {
+                v := (*self.voices[i]) as *Voice;
+                if v.active and v.clip == p.clip and !v.stopping {
+                    count += 1;
+                    if o := oldest {
+                        if v.id < self.voices[o].id { oldest = i; }
+                    } else {
+                        oldest = i;
+                    }
+                }
+            }
+            if count >= p.clip.maxVoices {
+                if o := oldest {
+                    self.voices[o].stopping = true;
+                    self.voices[o].fade.set(0.0, self.msFrames(5.0));
+                }
+            }
+            for i in 0..self.voices.len {
+                v := (*self.voices[i]) as *Voice;
+                if v.active { continue; }
+                gains := panGains(p.play.pan);
+                v.* = Voice{
+                    id = p.id, active = true, clip = p.clip, pcm = p.clip.pcm,
+                    channels = p.clip.channels as i64, frames = p.clip.frames(),
+                    pitch = p.play.pitch, step = p.clip.rate as f64 * p.play.pitch / self.rate as f64,
+                    loop = p.play.loop, bus = p.play.bus,
+                    startMix = self.startAt(p.play.at),
+                    gain = Ramp.init(p.play.gain), panL = Ramp.init(gains.l), panR = Ramp.init(gains.r),
+                };
+                return;
+            }
+            self.dropped.fetchAdd(1, .relaxed);
+        }
+
+        startAt :: (self: *Mixer, at: ?u64) -> u64 {
+            t := at ?? return self.mixFrame;
+            return if t > self.mixFrame then t else self.mixFrame;
+        }
+
+        startSynth :: (self: *Mixer, p: SynthStart) {
+            for i in 0..self.synths.len {
+                v := (*self.synths[i]) as *SynthVoice;
+                if v.active { continue; }
+                v.* = SynthVoice{
+                    id = p.id, active = true, synth = p.synth, bus = p.bus,
+                    startMix = self.startAt(p.at),
+                    gain = Ramp.init(p.gain),
+                };
+                return;
+            }
+            self.dropped.fetchAdd(1, .relaxed);
+        }
+
+        // Mixes `n` frames from `mixFrame` into the master part of
+        // `scratch`.
+        renderBlock :: (self: *Mixer, n: i64) {
+            block := self.config.blockFrames;
+            for i in 0..(self.buses.len + 1) * block * 2 { self.scratch[i] = 0.0; }
+            for i in 0..self.slots.len {
+                s := (*self.slots[i]) as *Slot;
+                if s.phase.load(.relaxed) != playing or self.buses[s.track.bus].paused() { continue; }
+                self.renderSlot(i, s, self.busBuf(s.track.bus), n);
+            }
+            for i in 0..self.voices.len {
+                v := (*self.voices[i]) as *Voice;
+                if !v.active or self.buses[v.bus].paused() { continue; }
+                match v.pcm {
+                    case .float: |samples| self.renderVoice(f32, v, samples, self.busBuf(v.bus), n);
+                    case .int16: |samples| self.renderVoice(i16, v, samples, self.busBuf(v.bus), n);
+                }
+            }
+            for i in 0..self.synths.len {
+                v := (*self.synths[i]) as *SynthVoice;
+                if !v.active or self.buses[v.bus].paused() { continue; }
+                self.renderSynth(v, self.busBuf(v.bus), n);
+            }
+            for b in 0..self.buses.len {
+                bus := (*self.buses[b]) as *Bus;
+                buf := self.busBuf(b);
+                for i in 0..n {
+                    g := bus.gain.next() * bus.mute.next() * bus.enable.next();
+                    buf[2 * i] *= g * bus.panL.next();
+                    buf[2 * i + 1] *= g * bus.panR.next();
+                }
+            }
+            if d := self.duck { self.applyDuck(d, n); }
+            mix := self.scratch[self.buses.len * block * 2 ..];
+            knee := self.config.clipKnee;
+            for i in 0..n {
+                l : f32 = 0.0;
+                r : f32 = 0.0;
+                for b in 0..self.buses.len {
+                    l += self.scratch[(b * block + i) * 2];
+                    r += self.scratch[(b * block + i) * 2 + 1];
+                }
+                g := self.master.next();
+                mix[2 * i] = softClip(l * g, knee);
+                mix[2 * i + 1] = softClip(r * g, knee);
+            }
+        }
+
+        busBuf :: (self: *Mixer, bus: i64) -> []f32 {
+            block := self.config.blockFrames;
+            return self.scratch[bus * block * 2 .. (bus + 1) * block * 2];
+        }
+
+        renderSlot :: (self: *Mixer, index: i64, s: *Slot, out: []f32, n: i64) {
+            blockStart := self.mixFrame;
+            from : i64 = 0;
+            if s.startMix > blockStart {
+                if s.startMix - blockStart >= n as u64 { return; }
+                from = (s.startMix - blockStart) as i64;
+            }
+            written := s.written.load(.acquire);
+            taken := s.taken.load(.relaxed);
+            ended := s.ended.load(.acquire) != 0;
+            // The 5 ms of frames that the ring keeps for a fade when it runs low.
+            reserve := (s.rate as i64 * 5 + 999) / 1000;
+            need := ((n - from) as f64 * s.step) as i64 + 2;
+            avail := (written - taken) as i64;
+            fadeLen := self.msFrames(5.0);
+            if !ended {
+                if !s.starving and avail < need + reserve {
+                    s.starving = true;
+                    s.starve.set(0.0, fadeLen);
+                    s.underruns.fetchAdd(1, .relaxed);
+                } else if s.starving and avail >= need + reserve * 4 {
+                    s.starving = false;
+                    s.starve.set(1.0, fadeLen);
+                }
+            } else if s.starving {
+                s.starving = false;
+                s.starve.set(1.0, fadeLen);
+            }
+            rate := self.rate as f64;
+            finished := false;
+            for i in from..n {
+                mix := blockStart + i as u64;
+                if s.sweeping and (i - from) % filterStep == 0 { self.moveFilter(s, mix, rate); }
+                held := s.starving and s.starve.done();
+                x := s.last;
+                if !held {
+                    avail = (written - taken) as i64;
+                    if avail >= 2 {
+                        a := (taken & s.mask) as i64 * 2;
+                        b := ((taken + 1) & s.mask) as i64 * 2;
+                        t := s.frac as f32;
+                        x = Frame{ l = s.ring[a] + (s.ring[b] - s.ring[a]) * t, r = s.ring[a + 1] + (s.ring[b + 1] - s.ring[a + 1]) * t };
+                        s.last = x;
+                        s.frac += s.step;
+                        while s.frac >= 1.0 and (written - taken) as i64 >= 2 {
+                            s.frac -= 1.0;
+                            taken += 1;
+                        }
+                    } else if avail == 1 and ended {
+                        a := (taken & s.mask) as i64 * 2;
+                        x = Frame{ l = s.ring[a], r = s.ring[a + 1] };
+                        s.last = x;
+                        s.frac += s.step;
+                        if s.frac >= 1.0 {
+                            taken += 1;
+                            s.frac = 0.0;
+                        }
+                    } else if ended {
+                        finished = true;
+                        break;
+                    }
+                }
+                if s.sweeping { x = s.filter.process(x); }
+                g := s.gain.next() * s.starve.next() * fadeGain(s, mix);
+                out[2 * i] += x.l * g;
+                out[2 * i + 1] += x.r * g;
+                if s.fade == .fadeOut and mix + 1 >= s.fadeStart + s.fadeFrames as u64 {
+                    finished = true;
+                    break;
+                }
+                if s.fade == .fadeIn and mix + 1 >= s.fadeStart + s.fadeFrames as u64 {
+                    s.fade = .none;
+                    s.sweeping = false;
+                }
+            }
+            s.taken.store(taken, .release);
+            if finished {
+                s.song.store(songFrame(s) as u64, .release);
+                s.fade = .none;
+                s.sweeping = false;
+                s.phase.store(idle, .release);
+                if self.lead == index { self.lead = null; }
+            }
+        }
+
+        moveFilter :: (self: *Mixer, s: *Slot, mix: u64, rate: f64) {
+            t := 0.0;
+            if mix > s.fadeStart { t = (mix - s.fadeStart) as f64 / s.fadeFrames as f64; }
+            if t > 1.0 { t = 1.0; }
+            hz := s.fromHz * math.pow(s.toHz / s.fromHz, t);
+            if s.highPass { s.filter.highPass(hz, 0.7071, rate); } else { s.filter.lowPass(hz, 0.7071, rate); }
+        }
+
+        renderVoice :: (self: *Mixer, $S: Type, v: *Voice, samples: []S, out: []f32, n: i64) {
+            blockStart := self.mixFrame;
+            from : i64 = 0;
+            if v.startMix > blockStart {
+                if v.startMix - blockStart >= n as u64 { return; }
+                from = (v.startMix - blockStart) as i64;
+            }
+            ch := v.channels;
+            for i in from..n {
+                at := v.pos as i64;
+                if at >= v.frames {
+                    if !v.loop {
+                        v.active = false;
+                        return;
+                    }
+                    v.pos -= v.frames as f64;
+                    at = v.pos as i64;
+                }
+                next := at + 1;
+                if next >= v.frames { next = if v.loop then 0 else at; }
+                t := (v.pos - at as f64) as f32;
+                l0 := fromSample(samples[at * ch]);
+                l1 := fromSample(samples[next * ch]);
+                l := l0 + (l1 - l0) * t;
+                r := l;
+                if ch == 2 {
+                    r0 := fromSample(samples[at * ch + 1]);
+                    r1 := fromSample(samples[next * ch + 1]);
+                    r = r0 + (r1 - r0) * t;
+                }
+                g := v.gain.next() * v.fade.next();
+                out[2 * i] += l * g * v.panL.next();
+                out[2 * i + 1] += r * g * v.panR.next();
+                v.pos += v.step;
+                if v.stopping and v.fade.done() {
+                    v.active = false;
+                    return;
+                }
+            }
+        }
+
+        renderSynth :: (self: *Mixer, v: *SynthVoice, out: []f32, n: i64) {
+            blockStart := self.mixFrame;
+            from : i64 = 0;
+            if v.startMix > blockStart {
+                if v.startMix - blockStart >= n as u64 { return; }
+                from = (v.startMix - blockStart) as i64;
+            }
+            tmp := self.synthBuf[0 .. (n - from) * 2];
+            for i in 0..tmp.len { tmp[i] = 0.0; }
+            more := v.synth.render(tmp, self.rate);
+            for i in from..n {
+                g := v.gain.next() * v.fade.next();
+                out[2 * i] += tmp[2 * (i - from)] * g;
+                out[2 * i + 1] += tmp[2 * (i - from) + 1] * g;
+            }
+            if !more or (v.stopping and v.fade.done()) { v.active = false; }
+        }
+
+        applyDuck :: (self: *Mixer, d: Duck, n: i64) {
+            src := self.busBuf(d.source);
+            dst := self.busBuf(d.target);
+            rate := self.rate as f64;
+            attack := math.exp(-1000.0 / (d.attackMs * rate)) as f32;
+            release := math.exp(-1000.0 / (d.releaseMs * rate)) as f32;
+            env := self.envelope;
+            depth : f32 = 0.0;
+            for i in 0..n {
+                al := src[2 * i];
+                ar := src[2 * i + 1];
+                if al < 0.0 { al = -al; }
+                if ar < 0.0 { ar = -ar; }
+                x := if al > ar then al else ar;
+                c := if x > env then attack else release;
+                env = c * env + (1.0 - c) * x;
+                depth = env / d.threshold;
+                if depth > 1.0 { depth = 1.0; }
+                if i % filterStep == 0 { self.duckFilter.peaking(d.midHz, d.midQ, (d.midCutDb * depth) as f64, rate); }
+                y := self.duckFilter.process(Frame{ l = dst[2 * i], r = dst[2 * i + 1] });
+                g := dbToGain((d.depthDb * depth) as f64) as f32;
+                dst[2 * i] = y.l * g;
+                dst[2 * i + 1] = y.r * g;
+            }
+            self.envelope = env;
+            self.duckLevel.store((depth * 1000000.0) as u32, .relaxed);
+        }
+    }
+
+    // The frames that one refill read asks for.
+    private pumpFrames :: 1024;
+
+    private workerMain :: (arg: *void) -> *void @abi(.c) {
+        m := arg as *Mixer;
+        while m.stopWorker.load(.acquire) == 0 {
+            m.pump() catch {};
+            c.usleep(m.workerSleepUs);
+        }
+        return null;
+    }
+
+    // The song frame of slot `s`, from its first frame and the ring.
+    private songFrame :: (s: *Slot) -> f64 => s.first as f64 + s.taken.load(.relaxed) as f64 + s.frac;
+
+    // The gain of the fade of `s` at mix frame `mix`.
+    private fadeGain :: (s: *Slot, mix: u64) -> f32 {
+        if s.fade == .none { return 1.0; }
+        t := 0.0;
+        if mix >= s.fadeStart { t = ((mix - s.fadeStart) as f64 + 1.0) / s.fadeFrames as f64; }
+        if t > 1.0 { t = 1.0; }
+        if s.fade == .fadeIn {
+            return if s.equalPower then math.sin(t * math.PI / 2.0) as f32 else t as f32;
+        }
+        return if s.equalPower then math.cos(t * math.PI / 2.0) as f32 else (1.0 - t) as f32;
+    }
+
+    private toSample :: ($S: Type, x: f32) -> S {
+        inline match S {
+            case f32: return x;
+            case i16: {
+                v := x * 32767.0;
+                if v >= 32767.0 { return 32767; }
+                if v <= -32767.0 { return -32767; }
+                return (if v < 0.0 then v - 0.5 else v + 0.5) as i16;
+            }
+            else: @error("the mixer writes f32 or i16 samples");
+        }
+    }
+
+    private fromSample :: (x: $S) -> f32 {
+        inline match S {
+            case f32: return x;
+            case i16: return x as f32 * (1.0 / 32768.0);
+            else: @error("a clip holds f32 or i16 samples");
+        }
+    }
+}
