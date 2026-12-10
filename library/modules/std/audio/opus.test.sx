@@ -1,4 +1,5 @@
 @import "modules/std.sx";
+@import "modules/std/core.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/fs.sx";
 @import "modules/std/math.sx";
@@ -13,10 +14,10 @@ libopus :: @import "vendors/opus/opus.sx";
 // frames at each switch, and whose larger packets span pages.
 DIR :: "library/modules/std/testdata/audio/opus/";
 
-read :: (name: string) -> string {
+read :: (name: string) -> (string, !OpErr) {
     path := concat(DIR, name);
     defer mem.free(context.allocator, path);
-    return fs.readFile(path) catch { "" };
+    return try fs.readFile(path);
 }
 
 // The ratio in dB of the energy of `a` to that of `a - b`.
@@ -41,17 +42,14 @@ Comparison :: struct {
 
 // Decodes every packet of `name` with `opus.Decoder` and with libopus, and
 // compares the final range coder state and the samples of each.
-compare :: (name: string) -> Comparison {
-    data := read(name);
-    defer mem.free(context.allocator, data);
+compare :: (data: string) -> (Comparison, !opus.Error) {
     result := Comparison{};
-    first := (ogg.findStream(data, "OpusHead") catch { null }) ?? { return result; };
-    reader := ogg.Reader{ data = data, serial = first.serial, at = first.offset };
+    s := try opus.Stream.open(data);
+    defer s.deinit();
+    reader := ogg.Reader{ data = data, serial = s.serial, at = s.audioStart };
     defer reader.deinit();
-    head := ogg.parseOpusHead(((reader.next() catch { null }) ?? { return result; }).bytes) catch { return result; };
-    reader.next() catch { return result; };
-    ch := head.channels;
-    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { return result; };
+    ch := s.channels();
+    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { raise .Unsupported; };
     defer libopus.opus.opus_decoder_destroy(ref);
     dec := mem.make(context.allocator, opus.Decoder.init(ch));
     defer mem.free(context.allocator, dec);
@@ -62,11 +60,11 @@ compare :: (name: string) -> Comparison {
     signal := 0.0;
     noise := 0.0;
     while true {
-        p := (reader.next() catch { null }) ?? { break; };
+        p := (reader.next() catch { raise .Stream; }) ?? { break; };
         n := libopus.opus.opus_decode_float(ref, p.bytes.ptr, p.bytes.len as i32, want.ptr, 5760, 0) as i64;
         rng : u32 = 0;
         libopus.opus.opus_decoder_ctl(ref, libopus.opus.OPUS_GET_FINAL_RANGE_REQUEST, *rng);
-        m := dec.decode(p.bytes, got) catch { -1 };
+        m := try dec.decode(p.bytes, got);
         if m != n or rng != dec.finalRange { result.rangeMismatches += 1; }
         if m == n {
             for i in 0..n * ch {
@@ -84,7 +82,9 @@ compare :: (name: string) -> Comparison {
 }
 
 expectSameAsLibopus :: (name: string, mode: i64) -> !test.TestError {
-    r := compare(name);
+    data := read(name) catch { try test.fail(name); return; };
+    defer mem.free(context.allocator, data);
+    r := compare(data) catch { try test.fail(name); return; };
     try test.expect(r.packets > 20, name);
     try test.expectEqual(r.rangeMismatches, 0);
     try test.expect(r.snr >= 55.0, name);
@@ -110,7 +110,9 @@ expectSameAsLibopus :: (name: string, mode: i64) -> !test.TestError {
 }
 
 @test("mode switches with redundant CELT frames decode as libopus decodes them") {
-    r := compare("mode_switch_stereo.opus");
+    data := try read("mode_switch_stereo.opus");
+    defer mem.free(context.allocator, data);
+    r := try compare(data);
     try test.expectEqual(r.rangeMismatches, 0);
     try test.expect(r.snr >= 55.0);
     try test.expect(r.modes[0] > 0 and r.modes[1] > 0 and r.modes[2] > 0);
@@ -121,7 +123,7 @@ expectSameAsLibopus :: (name: string, mode: i64) -> !test.TestError {
 @test("16-bit output matches libopus opus_decode") {
     names := .["celt_stereo_20ms.opus", "hybrid_swb_stereo.opus", "silk_nb_20ms.opus"];
     for name in names {
-        data := read(name);
+        data := try read(name);
         defer mem.free(context.allocator, data);
         s := try opus.Stream.open(data);
         defer s.deinit();
@@ -153,35 +155,35 @@ expectSameAsLibopus :: (name: string, mode: i64) -> !test.TestError {
 
 // Every sample of the stream, as libopus decodes it from the first audio
 // packet, less the pre-skip and cut at the end granule.
-referenceStream :: (data: string, s: *opus.Stream) -> []f32 {
+referenceStream :: (data: string, s: *opus.Stream) -> ([]f32, !opus.Error) {
     ch := s.channels();
-    all := mem.alloc(context.allocator, f32, (s.frames + s.head.preSkip + 5760) * ch);
-    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { return all; };
+    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { raise .Unsupported; };
     defer libopus.opus.opus_decoder_destroy(ref);
+    all := mem.alloc(context.allocator, f32, (s.frames + s.head.preSkip + 5760) * ch);
+    defer mem.free(context.allocator, all);
     reader := ogg.Reader{ data = data, serial = s.serial, at = s.audioStart };
     defer reader.deinit();
     at := 0;
     while at < s.frames + s.head.preSkip {
-        p := (reader.next() catch { null }) ?? { break; };
+        p := (reader.next() catch { raise .Stream; }) ?? { break; };
         n := libopus.opus.opus_decode_float(ref, p.bytes.ptr, p.bytes.len as i32, *all[at * ch], 5760, 0) as i64;
-        if n < 0 { break; }
+        if n < 0 { raise .Packet; }
         at += n;
     }
     out := mem.alloc(context.allocator, f32, s.frames * ch);
     for i in 0..s.frames * ch { out[i] = all[s.head.preSkip * ch + i]; }
-    mem.free(context.allocator, all);
     return out;
 }
 
 @test("a Stream reads the samples between the pre-skip and the end granule") {
     names := .["mode_switch_stereo.opus", "silk_wb_60ms_stereo.opus", "celt_mono_2_5ms.opus"];
     for name in names {
-        data := read(name);
+        data := try read(name);
         defer mem.free(context.allocator, data);
         s := try opus.Stream.open(data);
         defer s.deinit();
         ch := s.channels();
-        want := referenceStream(data, *s);
+        want := try referenceStream(data, *s);
         defer mem.free(context.allocator, want);
         got := mem.alloc(context.allocator, f32, s.frames * ch);
         defer mem.free(context.allocator, got);
@@ -207,12 +209,12 @@ referenceStream :: (data: string, s: *opus.Stream) -> []f32 {
 @test("seek and extract are sample-exact at page, packet and other boundaries") {
     names := .["mode_switch_stereo.opus", "celt_stereo_20ms.opus", "silk_wb_60ms_stereo.opus"];
     for name in names {
-        data := read(name);
+        data := try read(name);
         defer mem.free(context.allocator, data);
         s := try opus.Stream.open(data);
         defer s.deinit();
         ch := s.channels();
-        full := referenceStream(data, *s);
+        full := try referenceStream(data, *s);
         defer mem.free(context.allocator, full);
         base := s.baseGranule + s.head.preSkip as u64;
 
@@ -251,7 +253,7 @@ referenceStream :: (data: string, s: *opus.Stream) -> []f32 {
             try test.expectEqual(try s.read(again), n);
             for i in 0..n * ch { try test.expectEqual(again[i], out[i]); }
 
-            want := freshDecode(data, *s, start as u64, n);
+            want := try freshDecode(data, *s, start as u64, n);
             defer mem.free(context.allocator, want);
             try test.expect(snr(want, out) >= 55.0, name);
 
@@ -270,18 +272,19 @@ referenceStream :: (data: string, s: *opus.Stream) -> []f32 {
 
 // What a fresh libopus decoder gives for frames `start ..< start + n` when
 // it is fed from the packet where `Stream.seek` restarts.
-freshDecode :: (data: string, s: *opus.Stream, start: u64, n: i64) -> []f32 {
+freshDecode :: (data: string, s: *opus.Stream, start: u64, n: i64) -> ([]f32, !opus.Error) {
     ch := s.channels();
-    out := mem.alloc(context.allocator, f32, n * ch);
-    for i in 0..n * ch { out[i] = 0; }
     g := s.baseGranule + s.head.preSkip as u64 + start;
     restart := s.baseGranule;
     if g >= s.baseGranule + opus.PREROLL as u64 {
-        if page := ogg.seekGranule(data, s.serial, s.audioStart, g - opus.PREROLL as u64) catch { null } {
-            restart = page.granule ?? 0;
+        found := ogg.seekGranule(data, s.serial, s.audioStart, g - opus.PREROLL as u64) catch { raise .Stream; };
+        if page := found {
+            if pg := page.granule { restart = pg; }
         }
     }
-    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { return out; };
+    ref := libopus.opus.opus_decoder_create(48000, ch as i32, null) ?? { raise .Unsupported; };
+    out := mem.alloc(context.allocator, f32, n * ch);
+    for i in 0..n * ch { out[i] = 0; }
     defer libopus.opus.opus_decoder_destroy(ref);
     pcm := mem.alloc(context.allocator, f32, 5760 * ch);
     defer mem.free(context.allocator, pcm);
@@ -290,8 +293,8 @@ freshDecode :: (data: string, s: *opus.Stream, start: u64, n: i64) -> []f32 {
     pos := s.baseGranule;
     filled := 0;
     while filled < n {
-        p := (reader.next() catch { null }) ?? { break; };
-        frames := opus.packetSamples(p.bytes) catch { 0 };
+        p := (reader.next() catch { raise .Stream; }) ?? { break; };
+        frames := try opus.packetSamples(p.bytes);
         if pos < restart {
             pos += frames as u64;
             continue;
@@ -309,7 +312,7 @@ freshDecode :: (data: string, s: *opus.Stream, start: u64, n: i64) -> []f32 {
 }
 
 @test("the Ogg reader checks page CRCs and parses the Opus headers") {
-    data := read("mode_switch_stereo.opus");
+    data := try read("mode_switch_stereo.opus");
     defer mem.free(context.allocator, data);
     first := (try ogg.findStream(data, "OpusHead")) ?? { try test.fail("no OpusHead"); return; };
     reader := ogg.Reader{ data = data, serial = first.serial, at = first.offset };
