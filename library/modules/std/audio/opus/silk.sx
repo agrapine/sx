@@ -1,0 +1,1116 @@
+// The SILK layer of RFC 6716 (§4.2), decoded in fixed point as the
+// reference decoder does, and resampled from 8, 12 or 16 kHz to 48 kHz.
+
+silk :: scope {
+    @import "modules/std/bits.sx";
+    @import "modules/std/audio/opus/range.sx";
+    @import "modules/std/audio/opus/silk_tables.sx";
+
+    MAX_FRAME_LENGTH :: 320;
+    MAX_LPC_ORDER :: 16;
+    LTP_ORDER :: 5;
+    TYPE_VOICED :: 2;
+    CODE_INDEPENDENTLY :: 0;
+    CODE_INDEPENDENTLY_NO_LTP_SCALING :: 1;
+    CODE_CONDITIONALLY :: 2;
+    OUT_BUF :: MAX_FRAME_LENGTH + 2 * 80;
+
+    // ── Fixed-point helpers of the reference (SigProc_FIX.h) ─────────
+
+    w32 :: (x: i64) -> i64 => x as i32 as i64;
+    w16 :: (x: i64) -> i64 => x as i16 as i64;
+    smulbb :: (a: i64, b: i64) -> i64 => w16(a) * w16(b);
+    smlabb :: (a: i64, b: i64, c: i64) -> i64 => w32(a + smulbb(b, c));
+    smulwb :: (a: i64, b: i64) -> i64 => w32((w32(a) * w16(b)) >> 16);
+    smlawb :: (a: i64, b: i64, c: i64) -> i64 => w32(a + smulwb(b, c));
+    smulww :: (a: i64, b: i64) -> i64 => w32((w32(a) * w32(b)) >> 16);
+    smlaww :: (a: i64, b: i64, c: i64) -> i64 => w32(a + smulww(b, c));
+    smmul :: (a: i64, b: i64) -> i64 => w32((w32(a) * w32(b)) >> 32);
+    rshiftRound :: (a: i64, s: i64) -> i64 => if s == 1 then (a >> 1) + (a & 1) else ((a >> (s - 1)) + 1) >> 1;
+    sat16 :: (a: i64) -> i64 => if a > 32767 then 32767 else if a < -32768 then -32768 else a;
+    sat32 :: (a: i64) -> i64 => if a > 2147483647 then 2147483647 else if a < -2147483648 then -2147483648 else a;
+    limit :: (a: i64, lo: i64, hi: i64) -> i64 => if lo > hi then (if a > lo then lo else if a < hi then hi else a) else (if a > hi then hi else if a < lo then lo else a);
+    lshiftSat32 :: (a: i64, s: i64) -> i64 {
+        lo := -2147483648 >> s;
+        hi := 2147483647 >> s;
+        return (if a < lo then lo else if a > hi then hi else a) << s;
+    }
+    clz32 :: (x: i64) -> i64 => if w32(x) == 0 then 32 else bits.leadingZeros(x as u32);
+    abs :: (x: i64) -> i64 => if x < 0 then -x else x;
+
+    inverse32VarQ :: (b32: i64, qres: i64) -> i64 {
+        bHeadrm := clz32(abs(b32)) - 1;
+        b32Nrm := w32(b32 << bHeadrm);
+        b32Inv := (2147483647 >> 2) / (b32Nrm >> 16);
+        result := w32(b32Inv << 16);
+        errQ32 := w32(((1 << 29) - smulwb(b32Nrm, b32Inv)) << 3);
+        result = smlaww(result, errQ32, b32Inv);
+        lshift := 61 - bHeadrm - qres;
+        if lshift <= 0 { return lshiftSat32(result, -lshift); }
+        if lshift < 32 { return result >> lshift; }
+        return 0;
+    }
+
+    div32VarQ :: (a32: i64, b32: i64, qres: i64) -> i64 {
+        aHeadrm := clz32(abs(a32)) - 1;
+        a32Nrm := w32(a32 << aHeadrm);
+        bHeadrm := clz32(abs(b32)) - 1;
+        b32Nrm := w32(b32 << bHeadrm);
+        b32Inv := (2147483647 >> 2) / (b32Nrm >> 16);
+        result := smulwb(a32Nrm, b32Inv);
+        a32Nrm = w32(a32Nrm - w32(smmul(b32Nrm, result) << 3));
+        result = smlawb(result, a32Nrm, b32Inv);
+        lshift := 29 + aHeadrm - bHeadrm - qres;
+        if lshift < 0 { return lshiftSat32(result, -lshift); }
+        if lshift < 32 { return result >> lshift; }
+        return 0;
+    }
+
+    log2lin :: (inLog: i64) -> i64 {
+        if inLog < 0 { return 0; }
+        if inLog >= 3967 { return 2147483647; }
+        out := w32(1 << (inLog >> 7));
+        frac := inLog & 0x7f;
+        if inLog < 2048 {
+            return w32(out + ((out * smlawb(frac, smulbb(frac, 128 - frac), -174)) >> 7));
+        }
+        return w32(out + (out >> 7) * smlawb(frac, smulbb(frac, 128 - frac), -174));
+    }
+
+    // ── Resampler to 48 kHz (resampler_private_IIR_FIR.c) ────────────
+
+    rateId :: (r: i64) -> i64 => (((r >> 12) - (if r > 16000 then 1 else 0)) >> (if r > 24000 then 1 else 0)) - 1;
+
+    Resampler :: struct {
+        iir: [6]i64 = .[0, 0, 0, 0, 0, 0];
+        fir: [8]i64 = .[0, 0, 0, 0, 0, 0, 0, 0];
+        delay: [96]i64 = ---;
+        fsIn: i64 = 0;
+        fsOut: i64 = 0;
+        batch: i64 = 0;
+        invRatio: i64 = 0;
+        inputDelay: i64 = 0;
+        buf: [2 * 160 + 8]i64 = ---;
+
+        init :: (self: *Resampler, fsIn: i64, fsOut: i64) {
+            for i in 0..6 { self.iir[i] = 0; }
+            for i in 0..8 { self.fir[i] = 0; }
+            for i in 0..96 { self.delay[i] = 0; }
+            self.inputDelay = RESAMPLER_DELAY_DEC[rateId(fsIn) * 5 + rateId(fsOut)] as i64;
+            self.fsIn = fsIn / 1000;
+            self.fsOut = fsOut / 1000;
+            self.batch = self.fsIn * 10;
+            self.invRatio = ((fsIn << 15) / fsOut) << 2;
+            while smulww(self.invRatio, fsOut) < fsIn << 1 { self.invRatio += 1; }
+        }
+
+        up2HQ :: (self: *Resampler, out: []i64, input: []i64, len: i64) {
+            s := self.iir[0..];
+            for k in 0..len {
+                in32 := input[k] << 10;
+                y := w32(in32 - s[0]);
+                x := smulwb(y, RESAMPLER_UP2_HQ_0[0]);
+                out1 := w32(s[0] + x);
+                s[0] = w32(in32 + x);
+                y = w32(out1 - s[1]);
+                x = smulwb(y, RESAMPLER_UP2_HQ_0[1]);
+                out2 := w32(s[1] + x);
+                s[1] = w32(out1 + x);
+                y = w32(out2 - s[2]);
+                x = smlawb(y, y, RESAMPLER_UP2_HQ_0[2]);
+                out1 = w32(s[2] + x);
+                s[2] = w32(out2 + x);
+                out[2 * k] = sat16(rshiftRound(out1, 10));
+                y = w32(in32 - s[3]);
+                x = smulwb(y, RESAMPLER_UP2_HQ_1[0]);
+                out1 = w32(s[3] + x);
+                s[3] = w32(in32 + x);
+                y = w32(out1 - s[4]);
+                x = smulwb(y, RESAMPLER_UP2_HQ_1[1]);
+                out2 = w32(s[4] + x);
+                s[4] = w32(out1 + x);
+                y = w32(out2 - s[5]);
+                x = smlawb(y, y, RESAMPLER_UP2_HQ_1[2]);
+                out1 = w32(s[5] + x);
+                s[5] = w32(out2 + x);
+                out[2 * k + 1] = sat16(rshiftRound(out1, 10));
+            }
+        }
+
+        iirFir :: (self: *Resampler, out: []i64, input0: []i64, inLen0: i64) -> i64 {
+            buf := self.buf[0..];
+            for i in 0..8 { buf[i] = self.fir[i]; }
+            input := input0;
+            inLen := inLen0;
+            o : i64 = 0;
+            n : i64 = 0;
+            while true {
+                n = if inLen < self.batch then inLen else self.batch;
+                self.up2HQ(buf[8..], input, n);
+                maxIndex := n << 17;
+                index : i64 = 0;
+                while index < maxIndex {
+                    t := smulwb(index & 0xffff, 12);
+                    at := index >> 16;
+                    res := smulbb(buf[at], RESAMPLER_FRAC_FIR_12[t * 4]);
+                    res = smlabb(res, buf[at + 1], RESAMPLER_FRAC_FIR_12[t * 4 + 1]);
+                    res = smlabb(res, buf[at + 2], RESAMPLER_FRAC_FIR_12[t * 4 + 2]);
+                    res = smlabb(res, buf[at + 3], RESAMPLER_FRAC_FIR_12[t * 4 + 3]);
+                    res = smlabb(res, buf[at + 4], RESAMPLER_FRAC_FIR_12[(11 - t) * 4 + 3]);
+                    res = smlabb(res, buf[at + 5], RESAMPLER_FRAC_FIR_12[(11 - t) * 4 + 2]);
+                    res = smlabb(res, buf[at + 6], RESAMPLER_FRAC_FIR_12[(11 - t) * 4 + 1]);
+                    res = smlabb(res, buf[at + 7], RESAMPLER_FRAC_FIR_12[(11 - t) * 4]);
+                    out[o] = sat16(rshiftRound(res, 15));
+                    o += 1;
+                    index += self.invRatio;
+                }
+                input = input[n..];
+                inLen -= n;
+                if inLen > 0 {
+                    for i in 0..8 { buf[i] = buf[(n << 1) + i]; }
+                } else {
+                    break;
+                }
+            }
+            for i in 0..8 { self.fir[i] = buf[(n << 1) + i]; }
+            return o;
+        }
+
+        run :: (self: *Resampler, out: []i64, input: []i64, inLen: i64) {
+            n := self.fsIn - self.inputDelay;
+            for i in 0..n { self.delay[self.inputDelay + i] = input[i]; }
+            self.iirFir(out, self.delay[0..], self.fsIn);
+            self.iirFir(out[self.fsOut..], input[n..], inLen - self.fsIn);
+            for i in 0..self.inputDelay { self.delay[i] = input[inLen - self.inputDelay + i]; }
+        }
+    }
+
+    // ── One channel (silk_decoder_state) ─────────────────────────────
+
+    Indices :: struct {
+        gains: [4]i64 = .[0, 0, 0, 0];
+        ltp: [4]i64 = .[0, 0, 0, 0];
+        nlsf: [17]i64 = ---;
+        lagIndex: i64 = 0;
+        contourIndex: i64 = 0;
+        signalType: i64 = 0;
+        quantOffsetType: i64 = 0;
+        nlsfInterpCoefQ2: i64 = 0;
+        perIndex: i64 = 0;
+        ltpScaleIndex: i64 = 0;
+        seed: i64 = 0;
+    }
+
+    Control :: struct {
+        pitchL: [4]i64 = .[0, 0, 0, 0];
+        gainsQ16: [4]i64 = .[0, 0, 0, 0];
+        predCoefQ12: [2 * MAX_LPC_ORDER]i64 = ---;
+        ltpCoefQ14: [LTP_ORDER * 4]i64 = ---;
+        ltpScaleQ14: i64 = 0;
+    }
+
+    Channel :: struct {
+        prevGainQ16: i64 = 65536;
+        excQ14: [MAX_FRAME_LENGTH]i64 = ---;
+        sLPCQ14: [MAX_LPC_ORDER]i64 = ---;
+        outBuf: [OUT_BUF]i64 = ---;
+        lagPrev: i64 = 0;
+        lastGainIndex: i64 = 0;
+        fsKHz: i64 = 0;
+        fsAPI: i64 = 0;
+        nbSubfr: i64 = 0;
+        frameLength: i64 = 0;
+        subfrLength: i64 = 0;
+        ltpMemLength: i64 = 0;
+        lpcOrder: i64 = 0;
+        prevNLSFQ15: [MAX_LPC_ORDER]i64 = ---;
+        firstFrameAfterReset: bool = true;
+        wideband: bool = false;
+        nFramesDecoded: i64 = 0;
+        nFramesPerPacket: i64 = 0;
+        ecPrevSignalType: i64 = 0;
+        ecPrevLagIndex: i64 = 0;
+        vadFlags: [3]i64 = .[0, 0, 0];
+        lbrrFlag: i64 = 0;
+        lbrrFlags: [3]i64 = .[0, 0, 0];
+        resampler: Resampler = .{};
+        indices: Indices = .{};
+        prevSignalType: i64 = 0;
+        // Scratch for one frame.
+        pulses: [MAX_FRAME_LENGTH]i64 = ---;
+        ctrl: Control = .{};
+        sLTP: [MAX_FRAME_LENGTH]i64 = ---;
+        sLTPQ15: [2 * MAX_FRAME_LENGTH]i64 = ---;
+        resQ14: [80]i64 = ---;
+        lpcQ14: [80 + MAX_LPC_ORDER]i64 = ---;
+
+        reset :: (self: *Channel) {
+            self.prevGainQ16 = 65536;
+            for i in 0..MAX_FRAME_LENGTH { self.excQ14[i] = 0; }
+            for i in 0..MAX_LPC_ORDER {
+                self.sLPCQ14[i] = 0;
+                self.prevNLSFQ15[i] = 0;
+            }
+            for i in 0..OUT_BUF { self.outBuf[i] = 0; }
+            self.lagPrev = 0;
+            self.lastGainIndex = 0;
+            self.fsKHz = 0;
+            self.fsAPI = 0;
+            self.nbSubfr = 0;
+            self.frameLength = 0;
+            self.subfrLength = 0;
+            self.ltpMemLength = 0;
+            self.lpcOrder = 0;
+            self.firstFrameAfterReset = true;
+            self.nFramesDecoded = 0;
+            self.nFramesPerPacket = 0;
+            self.ecPrevSignalType = 0;
+            self.ecPrevLagIndex = 0;
+            self.lbrrFlag = 0;
+            for i in 0..3 {
+                self.vadFlags[i] = 0;
+                self.lbrrFlags[i] = 0;
+            }
+            self.resampler = .{};
+            self.indices = .{};
+            self.prevSignalType = 0;
+        }
+
+        setFs :: (self: *Channel, fsKHz: i64, fsAPI: i64) {
+            self.subfrLength = 5 * fsKHz;
+            frameLength := self.nbSubfr * self.subfrLength;
+            if self.fsKHz != fsKHz or self.fsAPI != fsAPI {
+                self.resampler.init(fsKHz * 1000, fsAPI);
+                self.fsAPI = fsAPI;
+            }
+            if self.fsKHz != fsKHz or frameLength != self.frameLength {
+                if self.fsKHz != fsKHz {
+                    self.ltpMemLength = 20 * fsKHz;
+                    self.lpcOrder = if fsKHz == 16 then 16 else 10;
+                    self.wideband = fsKHz == 16;
+                    self.firstFrameAfterReset = true;
+                    self.lagPrev = 100;
+                    self.lastGainIndex = 10;
+                    self.prevSignalType = 0;
+                    for i in 0..OUT_BUF { self.outBuf[i] = 0; }
+                    for i in 0..MAX_LPC_ORDER { self.sLPCQ14[i] = 0; }
+                }
+                self.fsKHz = fsKHz;
+                self.frameLength = frameLength;
+            }
+        }
+
+        pitchContourICDF :: (self: *Channel) -> []u8 {
+            if self.fsKHz == 8 {
+                if self.nbSubfr == 4 { return PITCH_CONTOUR_NB_ICDF[0..]; }
+                return PITCH_CONTOUR_10MS_NB_ICDF[0..];
+            }
+            if self.nbSubfr == 4 { return PITCH_CONTOUR_ICDF[0..]; }
+            return PITCH_CONTOUR_10MS_ICDF[0..];
+        }
+
+        pitchLowBitsICDF :: (self: *Channel) -> []u8 {
+            if self.fsKHz == 16 { return UNIFORM8_ICDF[0..]; }
+            if self.fsKHz == 12 { return UNIFORM6_ICDF[0..]; }
+            return UNIFORM4_ICDF[0..];
+        }
+
+        decodeIndices :: (self: *Channel, dec: *range.Decoder, frameIndex: i64, lbrr: bool, condCoding: i64) {
+            ix := *self.indices;
+            t : i64 = 0;
+            if lbrr or self.vadFlags[frameIndex] != 0 {
+                t = dec.icdf(TYPE_OFFSET_VAD_ICDF[0..], 8) + 2;
+            } else {
+                t = dec.icdf(TYPE_OFFSET_NO_VAD_ICDF[0..], 8);
+            }
+            ix.signalType = t >> 1;
+            ix.quantOffsetType = t & 1;
+            if condCoding == CODE_CONDITIONALLY {
+                ix.gains[0] = dec.icdf(DELTA_GAIN_ICDF[0..], 8);
+            } else {
+                ix.gains[0] = dec.icdf(GAIN_ICDF[ix.signalType * 8 ..], 8) << 3;
+                ix.gains[0] += dec.icdf(UNIFORM8_ICDF[0..], 8);
+            }
+            for i in 1..self.nbSubfr { ix.gains[i] = dec.icdf(DELTA_GAIN_ICDF[0..], 8); }
+            cb1 := if self.wideband then NLSF_CB1_ICDF_WB[0..] else NLSF_CB1_ICDF_NB_MB[0..];
+            ix.nlsf[0] = dec.icdf(cb1[(ix.signalType >> 1) * 32 ..], 8);
+            ecIx : [MAX_LPC_ORDER]i64 = ---;
+            predQ8 : [MAX_LPC_ORDER]i64 = ---;
+            self.nlsfUnpack(ecIx[0..], predQ8[0..], ix.nlsf[0]);
+            cb2 := if self.wideband then NLSF_CB2_ICDF_WB[0..] else NLSF_CB2_ICDF_NB_MB[0..];
+            for i in 0..self.lpcOrder {
+                v := dec.icdf(cb2[ecIx[i] ..], 8);
+                if v == 0 {
+                    v -= dec.icdf(NLSF_EXT_ICDF[0..], 8);
+                } else if v == 8 {
+                    v += dec.icdf(NLSF_EXT_ICDF[0..], 8);
+                }
+                ix.nlsf[i + 1] = v - 4;
+            }
+            if self.nbSubfr == 4 {
+                ix.nlsfInterpCoefQ2 = dec.icdf(NLSF_INTERPOLATION_FACTOR_ICDF[0..], 8);
+            } else {
+                ix.nlsfInterpCoefQ2 = 4;
+            }
+            if ix.signalType == TYPE_VOICED {
+                absolute := true;
+                if condCoding == CODE_CONDITIONALLY and self.ecPrevSignalType == TYPE_VOICED {
+                    delta := dec.icdf(PITCH_DELTA_ICDF[0..], 8);
+                    if delta > 0 {
+                        ix.lagIndex = w16(self.ecPrevLagIndex + delta - 9);
+                        absolute = false;
+                    }
+                }
+                if absolute {
+                    ix.lagIndex = dec.icdf(PITCH_LAG_ICDF[0..], 8) * (self.fsKHz >> 1);
+                    ix.lagIndex += dec.icdf(self.pitchLowBitsICDF(), 8);
+                }
+                self.ecPrevLagIndex = ix.lagIndex;
+                ix.contourIndex = dec.icdf(self.pitchContourICDF(), 8);
+                ix.perIndex = dec.icdf(LTP_PER_INDEX_ICDF[0..], 8);
+                gainICDF := if ix.perIndex == 0 then LTP_GAIN_ICDF_0[0..] else if ix.perIndex == 1 then LTP_GAIN_ICDF_1[0..] else LTP_GAIN_ICDF_2[0..];
+                for k in 0..self.nbSubfr { ix.ltp[k] = dec.icdf(gainICDF, 8); }
+                if condCoding == CODE_INDEPENDENTLY {
+                    ix.ltpScaleIndex = dec.icdf(LTP_SCALE_ICDF[0..], 8);
+                } else {
+                    ix.ltpScaleIndex = 0;
+                }
+            }
+            self.ecPrevSignalType = ix.signalType;
+            ix.seed = dec.icdf(UNIFORM4_ICDF[0..], 8);
+        }
+
+        nlsfUnpack :: (self: *Channel, ecIx: []i64, predQ8: []i64, cb1Index: i64) {
+            order := self.lpcOrder;
+            sel := if self.wideband then NLSF_CB2_SELECT_WB[0..] else NLSF_CB2_SELECT_NB_MB[0..];
+            pred := if self.wideband then NLSF_PRED_WB_Q8[0..] else NLSF_PRED_NB_MB_Q8[0..];
+            at := cb1Index * order / 2;
+            i : i64 = 0;
+            while i < order {
+                entry := sel[at] as i64;
+                at += 1;
+                ecIx[i] = smulbb((entry >> 1) & 7, 9);
+                predQ8[i] = pred[i + (entry & 1) * (order - 1)] as i64;
+                ecIx[i + 1] = smulbb((entry >> 5) & 7, 9);
+                predQ8[i + 1] = pred[i + ((entry >> 4) & 1) * (order - 1) + 1] as i64;
+                i += 2;
+            }
+        }
+
+        nlsfDecode :: (self: *Channel, nlsfQ15: []i64) {
+            order := self.lpcOrder;
+            ecIx : [MAX_LPC_ORDER]i64 = ---;
+            predQ8 : [MAX_LPC_ORDER]i64 = ---;
+            resQ10 : [MAX_LPC_ORDER]i64 = ---;
+            ix := self.indices.nlsf[0..];
+            self.nlsfUnpack(ecIx[0..], predQ8[0..], ix[0]);
+            step : i64 = if self.wideband then 9830 else 11796;
+            out : i64 = 0;
+            i := order - 1;
+            while i >= 0 {
+                predQ10 := (smulbb(out, predQ8[i])) >> 8;
+                out = ix[i + 1] << 10;
+                if out > 0 { out = w16(out - 102); } else if out < 0 { out = w16(out + 102); }
+                out = smlawb(predQ10, out, step);
+                resQ10[i] = w16(out);
+                i -= 1;
+            }
+            cb := if self.wideband then NLSF_CB1_WB_Q8[0..] else NLSF_CB1_NB_MB_Q8[0..];
+            wght := if self.wideband then NLSF_CB1_WB_WGHT_Q9[0..] else NLSF_CB1_NB_MB_WGHT_Q9[0..];
+            for k in 0..order {
+                v := ((resQ10[k] << 14) / wght[ix[0] * order + k] as i64) + ((cb[ix[0] * order + k] as i64) << 7);
+                nlsfQ15[k] = limit(v, 0, 32767);
+            }
+            deltaMin := if self.wideband then NLSF_DELTA_MIN_WB_Q15[0..] else NLSF_DELTA_MIN_NB_MB_Q15[0..];
+            nlsfStabilize(nlsfQ15, deltaMin, order);
+        }
+
+        decodePulses :: (self: *Channel, dec: *range.Decoder) {
+            pulses := self.pulses[0..];
+            signalType := self.indices.signalType;
+            rateLevel := dec.icdf(RATE_LEVELS_ICDF[(signalType >> 1) * 9 ..], 8);
+            iter := self.frameLength >> 4;
+            if iter * 16 < self.frameLength { iter += 1; }
+            sumPulses : [20]i64 = ---;
+            nLshifts : [20]i64 = ---;
+            for i in 0..iter {
+                nLshifts[i] = 0;
+                sumPulses[i] = dec.icdf(PULSES_PER_BLOCK_ICDF[rateLevel * 18 ..], 8);
+                while sumPulses[i] == 17 {
+                    nLshifts[i] += 1;
+                    sumPulses[i] = dec.icdf(PULSES_PER_BLOCK_ICDF[9 * 18 + (if nLshifts[i] == 10 then 1 else 0) ..], 8);
+                }
+            }
+            for i in 0..iter {
+                if sumPulses[i] > 0 {
+                    shellDecoder(pulses[i * 16 .. i * 16 + 16], dec, sumPulses[i]);
+                } else {
+                    for k in 0..16 { pulses[i * 16 + k] = 0; }
+                }
+            }
+            for i in 0..iter {
+                if nLshifts[i] > 0 {
+                    for k in 0..16 {
+                        q := pulses[i * 16 + k];
+                        for j in 0..nLshifts[i] {
+                            q = (q << 1) + dec.icdf(LSB_ICDF[0..], 8);
+                        }
+                        pulses[i * 16 + k] = q;
+                    }
+                    sumPulses[i] |= nLshifts[i] << 5;
+                }
+            }
+            // Signs (code_signs.c).
+            icdf : [2]u8 = .[0, 0];
+            base := 7 * (self.indices.quantOffsetType + (signalType << 1));
+            length := (self.frameLength + 8) >> 4;
+            for i in 0..length {
+                p := sumPulses[i];
+                if p > 0 {
+                    icdf[0] = SIGN_ICDF[base + (if p & 0x1f < 6 then p & 0x1f else 6)];
+                    for j in 0..16 {
+                        if pulses[i * 16 + j] > 0 {
+                            pulses[i * 16 + j] *= (dec.icdf(icdf[0..], 8) << 1) - 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        decodeParameters :: (self: *Channel, condCoding: i64) {
+            ctrl := *self.ctrl;
+            order := self.lpcOrder;
+            // Gains (gain_quant.c).
+            for k in 0..self.nbSubfr {
+                if k == 0 and condCoding != CODE_CONDITIONALLY {
+                    self.lastGainIndex = imax(self.indices.gains[k], self.lastGainIndex - 16);
+                } else {
+                    tmp := self.indices.gains[k] - 4;
+                    threshold := 2 * 36 - 64 + self.lastGainIndex;
+                    if tmp > threshold {
+                        self.lastGainIndex += (tmp << 1) - threshold;
+                    } else {
+                        self.lastGainIndex += tmp;
+                    }
+                }
+                self.lastGainIndex = limit(self.lastGainIndex, 0, 63);
+                ctrl.gainsQ16[k] = log2lin(imin(smulwb(1907825, self.lastGainIndex) + 2090, 3967));
+            }
+            nlsf : [MAX_LPC_ORDER]i64 = ---;
+            nlsf0 : [MAX_LPC_ORDER]i64 = ---;
+            self.nlsfDecode(nlsf[0..]);
+            nlsf2a(ctrl.predCoefQ12[MAX_LPC_ORDER..], nlsf[0..], order);
+            if self.firstFrameAfterReset { self.indices.nlsfInterpCoefQ2 = 4; }
+            if self.indices.nlsfInterpCoefQ2 < 4 {
+                for i in 0..order {
+                    nlsf0[i] = self.prevNLSFQ15[i] + ((self.indices.nlsfInterpCoefQ2 * (nlsf[i] - self.prevNLSFQ15[i])) >> 2);
+                }
+                nlsf2a(ctrl.predCoefQ12[0..], nlsf0[0..], order);
+            } else {
+                for i in 0..order { ctrl.predCoefQ12[i] = ctrl.predCoefQ12[MAX_LPC_ORDER + i]; }
+            }
+            for i in 0..order { self.prevNLSFQ15[i] = nlsf[i]; }
+            if self.indices.signalType == TYPE_VOICED {
+                self.decodePitch();
+                vq := if self.indices.perIndex == 0 then LTP_GAIN_VQ_0[0..] else if self.indices.perIndex == 1 then LTP_GAIN_VQ_1[0..] else LTP_GAIN_VQ_2[0..];
+                for k in 0..self.nbSubfr {
+                    v := self.indices.ltp[k];
+                    for i in 0..LTP_ORDER { ctrl.ltpCoefQ14[k * LTP_ORDER + i] = (vq[v * LTP_ORDER + i] as i64) << 7; }
+                }
+                ctrl.ltpScaleQ14 = LTP_SCALES_Q14[self.indices.ltpScaleIndex] as i64;
+            } else {
+                for k in 0..self.nbSubfr { ctrl.pitchL[k] = 0; }
+                for k in 0..LTP_ORDER * self.nbSubfr { ctrl.ltpCoefQ14[k] = 0; }
+                self.indices.perIndex = 0;
+                ctrl.ltpScaleQ14 = 0;
+            }
+        }
+
+        decodePitch :: (self: *Channel) {
+            fs := self.fsKHz;
+            cb : []i8 = ---;
+            size : i64 = 0;
+            if fs == 8 {
+                if self.nbSubfr == 4 {
+                    cb = CB_LAGS_STAGE2[0..];
+                    size = 11;
+                } else {
+                    cb = CB_LAGS_STAGE2_10MS[0..];
+                    size = 3;
+                }
+            } else {
+                if self.nbSubfr == 4 {
+                    cb = CB_LAGS_STAGE3[0..];
+                    size = 34;
+                } else {
+                    cb = CB_LAGS_STAGE3_10MS[0..];
+                    size = 12;
+                }
+            }
+            minLag := 2 * fs;
+            maxLag := 18 * fs;
+            lag := minLag + self.indices.lagIndex;
+            for k in 0..self.nbSubfr {
+                self.ctrl.pitchL[k] = limit(lag + cb[k * size + self.indices.contourIndex] as i64, minLag, maxLag);
+            }
+        }
+
+        decodeCore :: (self: *Channel, xq: []i64) {
+            ctrl := *self.ctrl;
+            ix := *self.indices;
+            offsetQ10 := QUANTIZATION_OFFSETS_Q10[(ix.signalType >> 1) * 2 + ix.quantOffsetType] as i64;
+            interpolation := ix.nlsfInterpCoefQ2 < 4;
+            seed := ix.seed;
+            for i in 0..self.frameLength {
+                seed = w32(907633515 + seed * 196314165);
+                e := self.pulses[i] << 14;
+                if e > 0 { e -= 80 << 4; } else if e < 0 { e += 80 << 4; }
+                e += offsetQ10 << 4;
+                if seed < 0 { e = -e; }
+                self.excQ14[i] = e;
+                seed = w32(seed + self.pulses[i]);
+            }
+            lpc := self.lpcQ14[0..];
+            for i in 0..MAX_LPC_ORDER { lpc[i] = self.sLPCQ14[i]; }
+            excAt : i64 = 0;
+            xqAt : i64 = 0;
+            ltpIdx := self.ltpMemLength;
+            lag : i64 = 0;
+            for k in 0..self.nbSubfr {
+                aAt := (k >> 1) * MAX_LPC_ORDER;
+                a : [MAX_LPC_ORDER]i64 = ---;
+                for i in 0..self.lpcOrder { a[i] = ctrl.predCoefQ12[aAt + i]; }
+                bAt := k * LTP_ORDER;
+                signalType := ix.signalType;
+                gainQ10 := ctrl.gainsQ16[k] >> 6;
+                invGainQ31 := inverse32VarQ(ctrl.gainsQ16[k], 47);
+                gainAdjQ16 : i64 = 1 << 16;
+                if ctrl.gainsQ16[k] != self.prevGainQ16 {
+                    gainAdjQ16 = div32VarQ(self.prevGainQ16, ctrl.gainsQ16[k], 16);
+                    for i in 0..MAX_LPC_ORDER { lpc[i] = smulww(gainAdjQ16, lpc[i]); }
+                }
+                self.prevGainQ16 = ctrl.gainsQ16[k];
+                if signalType == TYPE_VOICED {
+                    lag = ctrl.pitchL[k];
+                    if k == 0 or (k == 2 and interpolation) {
+                        start := self.ltpMemLength - lag - self.lpcOrder - LTP_ORDER / 2;
+                        if k == 2 {
+                            for i in 0..2 * self.subfrLength { self.outBuf[self.ltpMemLength + i] = xq[i]; }
+                        }
+                        lpcAnalysisFilter(self.sLTP[0..], start, self.outBuf[0..], start + k * self.subfrLength, ctrl.predCoefQ12[aAt..], self.ltpMemLength - start, self.lpcOrder);
+                        if k == 0 { invGainQ31 = w32(smulwb(invGainQ31, ctrl.ltpScaleQ14) << 2); }
+                        for i in 0..lag + LTP_ORDER / 2 {
+                            self.sLTPQ15[ltpIdx - i - 1] = smulwb(invGainQ31, self.sLTP[self.ltpMemLength - i - 1]);
+                        }
+                    } else if gainAdjQ16 != 1 << 16 {
+                        for i in 0..lag + LTP_ORDER / 2 {
+                            self.sLTPQ15[ltpIdx - i - 1] = smulww(gainAdjQ16, self.sLTPQ15[ltpIdx - i - 1]);
+                        }
+                    }
+                }
+                res := self.resQ14[0..];
+                if signalType == TYPE_VOICED {
+                    p := ltpIdx - lag + LTP_ORDER / 2;
+                    for i in 0..self.subfrLength {
+                        pred : i64 = 2;
+                        pred = smlawb(pred, self.sLTPQ15[p], ctrl.ltpCoefQ14[bAt]);
+                        pred = smlawb(pred, self.sLTPQ15[p - 1], ctrl.ltpCoefQ14[bAt + 1]);
+                        pred = smlawb(pred, self.sLTPQ15[p - 2], ctrl.ltpCoefQ14[bAt + 2]);
+                        pred = smlawb(pred, self.sLTPQ15[p - 3], ctrl.ltpCoefQ14[bAt + 3]);
+                        pred = smlawb(pred, self.sLTPQ15[p - 4], ctrl.ltpCoefQ14[bAt + 4]);
+                        p += 1;
+                        res[i] = w32(self.excQ14[excAt + i] + (pred << 1));
+                        self.sLTPQ15[ltpIdx] = w32(res[i] << 1);
+                        ltpIdx += 1;
+                    }
+                } else {
+                    for i in 0..self.subfrLength { res[i] = self.excQ14[excAt + i]; }
+                }
+                for i in 0..self.subfrLength {
+                    pred := self.lpcOrder >> 1;
+                    for j in 0..self.lpcOrder {
+                        pred = smlawb(pred, lpc[MAX_LPC_ORDER + i - j - 1], a[j]);
+                    }
+                    lpc[MAX_LPC_ORDER + i] = sat32(res[i] + lshiftSat32(pred, 4));
+                    xq[xqAt + i] = sat16(rshiftRound(smulww(lpc[MAX_LPC_ORDER + i], gainQ10), 8));
+                }
+                for i in 0..MAX_LPC_ORDER { lpc[i] = lpc[self.subfrLength + i]; }
+                excAt += self.subfrLength;
+                xqAt += self.subfrLength;
+            }
+            for i in 0..MAX_LPC_ORDER { self.sLPCQ14[i] = lpc[i]; }
+        }
+
+        // Decodes one 10 or 20 ms frame into `out`.
+        decodeFrame :: (self: *Channel, dec: *range.Decoder, out: []i64, condCoding: i64) {
+            l := self.frameLength;
+            self.ctrl.ltpScaleQ14 = 0;
+            self.decodeIndices(dec, self.nFramesDecoded, false, condCoding);
+            self.decodePulses(dec);
+            self.decodeParameters(condCoding);
+            self.decodeCore(out);
+            mv := self.ltpMemLength - l;
+            for i in 0..mv { self.outBuf[i] = self.outBuf[i + l]; }
+            for i in 0..l { self.outBuf[mv + i] = out[i]; }
+            self.prevSignalType = self.indices.signalType;
+            self.firstFrameAfterReset = false;
+            self.lagPrev = self.ctrl.pitchL[self.nbSubfr - 1];
+        }
+
+        // Reads and drops the indices and pulses of an LBRR frame.
+        skipLBRR :: (self: *Channel, dec: *range.Decoder, i: i64, condCoding: i64) {
+            self.decodeIndices(dec, i, true, condCoding);
+            self.decodePulses(dec);
+        }
+    }
+
+    imin :: (a: i64, b: i64) -> i64 => if a < b then a else b;
+    imax :: (a: i64, b: i64) -> i64 => if a > b then a else b;
+
+    shellSplit :: (dec: *range.Decoder, p: i64, table: []u8) -> i64 {
+        if p <= 0 { return 0; }
+        return dec.icdf(table[SHELL_CODE_TABLE_OFFSETS[p] as i64 ..], 8);
+    }
+
+    shellDecoder :: (out: []i64, dec: *range.Decoder, pulses4: i64) {
+        p3 : [2]i64 = ---;
+        p2 : [4]i64 = ---;
+        p1 : [8]i64 = ---;
+        p3[0] = shellSplit(dec, pulses4, SHELL_CODE_TABLE3[0..]);
+        p3[1] = pulses4 - p3[0];
+        p2[0] = shellSplit(dec, p3[0], SHELL_CODE_TABLE2[0..]);
+        p2[1] = p3[0] - p2[0];
+        p1[0] = shellSplit(dec, p2[0], SHELL_CODE_TABLE1[0..]);
+        p1[1] = p2[0] - p1[0];
+        out[0] = shellSplit(dec, p1[0], SHELL_CODE_TABLE0[0..]);
+        out[1] = p1[0] - out[0];
+        out[2] = shellSplit(dec, p1[1], SHELL_CODE_TABLE0[0..]);
+        out[3] = p1[1] - out[2];
+        p1[2] = shellSplit(dec, p2[1], SHELL_CODE_TABLE1[0..]);
+        p1[3] = p2[1] - p1[2];
+        out[4] = shellSplit(dec, p1[2], SHELL_CODE_TABLE0[0..]);
+        out[5] = p1[2] - out[4];
+        out[6] = shellSplit(dec, p1[3], SHELL_CODE_TABLE0[0..]);
+        out[7] = p1[3] - out[6];
+        p2[2] = shellSplit(dec, p3[1], SHELL_CODE_TABLE2[0..]);
+        p2[3] = p3[1] - p2[2];
+        p1[4] = shellSplit(dec, p2[2], SHELL_CODE_TABLE1[0..]);
+        p1[5] = p2[2] - p1[4];
+        out[8] = shellSplit(dec, p1[4], SHELL_CODE_TABLE0[0..]);
+        out[9] = p1[4] - out[8];
+        out[10] = shellSplit(dec, p1[5], SHELL_CODE_TABLE0[0..]);
+        out[11] = p1[5] - out[10];
+        p1[6] = shellSplit(dec, p2[3], SHELL_CODE_TABLE1[0..]);
+        p1[7] = p2[3] - p1[6];
+        out[12] = shellSplit(dec, p1[6], SHELL_CODE_TABLE0[0..]);
+        out[13] = p1[6] - out[12];
+        out[14] = shellSplit(dec, p1[7], SHELL_CODE_TABLE0[0..]);
+        out[15] = p1[7] - out[14];
+    }
+
+    nlsfStabilize :: (nlsf: []i64, deltaMin: []i16, l: i64) {
+        loops : i64 = 0;
+        while loops < 20 {
+            minDiff := nlsf[0] - deltaMin[0] as i64;
+            idx : i64 = 0;
+            for i in 1..l {
+                diff := nlsf[i] - (nlsf[i - 1] + deltaMin[i] as i64);
+                if diff < minDiff {
+                    minDiff = diff;
+                    idx = i;
+                }
+            }
+            diff := (1 << 15) - (nlsf[l - 1] + deltaMin[l] as i64);
+            if diff < minDiff {
+                minDiff = diff;
+                idx = l;
+            }
+            if minDiff >= 0 { return; }
+            if idx == 0 {
+                nlsf[0] = deltaMin[0] as i64;
+            } else if idx == l {
+                nlsf[l - 1] = (1 << 15) - deltaMin[l] as i64;
+            } else {
+                minCenter : i64 = 0;
+                for k in 0..idx { minCenter += deltaMin[k] as i64; }
+                minCenter += deltaMin[idx] as i64 >> 1;
+                maxCenter : i64 = 1 << 15;
+                k := l;
+                while k > idx {
+                    maxCenter -= deltaMin[k] as i64;
+                    k -= 1;
+                }
+                maxCenter -= deltaMin[idx] as i64 >> 1;
+                center := w16(limit(rshiftRound(nlsf[idx - 1] + nlsf[idx], 1), minCenter, maxCenter));
+                nlsf[idx - 1] = center - (deltaMin[idx] as i64 >> 1);
+                nlsf[idx] = nlsf[idx - 1] + deltaMin[idx] as i64;
+            }
+            loops += 1;
+        }
+        // Insertion sort, then the spacing forced from both ends.
+        for i in 1..l {
+            v := nlsf[i];
+            j := i - 1;
+            while j >= 0 and v < nlsf[j] {
+                nlsf[j + 1] = nlsf[j];
+                j -= 1;
+            }
+            nlsf[j + 1] = v;
+        }
+        nlsf[0] = imax(nlsf[0], deltaMin[0] as i64);
+        for i in 1..l { nlsf[i] = imax(nlsf[i], sat16(nlsf[i - 1] + deltaMin[i] as i64)); }
+        nlsf[l - 1] = imin(nlsf[l - 1], (1 << 15) - deltaMin[l] as i64);
+        i := l - 2;
+        while i >= 0 {
+            nlsf[i] = imin(nlsf[i], nlsf[i + 1] - deltaMin[i + 1] as i64);
+            i -= 1;
+        }
+    }
+
+    findPoly :: (out: []i64, c: []i64, at: i64, dd: i64) {
+        out[0] = 1 << 16;
+        out[1] = -c[at];
+        for k in 1..dd {
+            ftmp := c[at + 2 * k];
+            out[k + 1] = w32((out[k - 1] << 1) - rshiftRound(ftmp * out[k], 16));
+            n := k;
+            while n > 1 {
+                out[n] = w32(out[n] + out[n - 2] - rshiftRound(ftmp * out[n - 1], 16));
+                n -= 1;
+            }
+            out[1] = w32(out[1] - ftmp);
+        }
+    }
+
+    bwexpander32 :: (ar: []i64, d: i64, chirp0: i64) {
+        chirp := chirp0;
+        minusOne := chirp - 65536;
+        for i in 0..d - 1 {
+            ar[i] = smulww(chirp, ar[i]);
+            chirp += rshiftRound(w32(chirp * minusOne), 16);
+        }
+        ar[d - 1] = smulww(chirp, ar[d - 1]);
+    }
+
+    nlsf2a :: (aQ12: []i64, nlsf: []i64, d: i64) {
+        ordering16 : [16]i64 : .[0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
+        ordering10 : [10]i64 : .[0, 9, 6, 3, 4, 5, 8, 1, 2, 7];
+        cosLSF : [16]i64 = ---;
+        for k in 0..d {
+            fInt := nlsf[k] >> 8;
+            fFrac := nlsf[k] - (fInt << 8);
+            cosVal := LSF_COS_TAB_Q12[fInt] as i64;
+            delta := LSF_COS_TAB_Q12[fInt + 1] as i64 - cosVal;
+            o := if d == 16 then ordering16[k] else ordering10[k];
+            cosLSF[o] = rshiftRound((cosVal << 8) + delta * fFrac, 4);
+        }
+        dd := d >> 1;
+        p : [9]i64 = ---;
+        q : [9]i64 = ---;
+        findPoly(p[0..], cosLSF[0..], 0, dd);
+        findPoly(q[0..], cosLSF[0..], 1, dd);
+        a32 : [16]i64 = ---;
+        for k in 0..dd {
+            ptmp := p[k + 1] + p[k];
+            qtmp := q[k + 1] - q[k];
+            a32[k] = -qtmp - ptmp;
+            a32[d - k - 1] = qtmp - ptmp;
+        }
+        lpcFit(aQ12, a32[0..], 12, 17, d);
+        i : i64 = 0;
+        while lpcInversePredGain(aQ12, d) == 0 and i < 16 {
+            bwexpander32(a32[0..], d, 65536 - (2 << i));
+            for k in 0..d { aQ12[k] = w16(rshiftRound(a32[k], 5)); }
+            i += 1;
+        }
+    }
+
+    lpcFit :: (aOut: []i64, aIn: []i64, qOut: i64, qIn: i64, d: i64) {
+        idx : i64 = 0;
+        i : i64 = 0;
+        while i < 10 {
+            maxabs : i64 = 0;
+            for k in 0..d {
+                v := abs(aIn[k]);
+                if v > maxabs {
+                    maxabs = v;
+                    idx = k;
+                }
+            }
+            maxabs = rshiftRound(maxabs, qIn - qOut);
+            if maxabs > 32767 {
+                maxabs = imin(maxabs, 163838);
+                chirp := 65470 - ((maxabs - 32767) << 14) / ((maxabs * (idx + 1)) >> 2);
+                bwexpander32(aIn, d, chirp);
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if i == 10 {
+            for k in 0..d {
+                aOut[k] = sat16(rshiftRound(aIn[k], qIn - qOut));
+                aIn[k] = aOut[k] << (qIn - qOut);
+            }
+        } else {
+            for k in 0..d { aOut[k] = w16(rshiftRound(aIn[k], qIn - qOut)); }
+        }
+    }
+
+    lpcInversePredGain :: (aQ12: []i64, order: i64) -> i64 {
+        a : [16]i64 = ---;
+        dc : i64 = 0;
+        for k in 0..order {
+            dc += aQ12[k];
+            a[k] = aQ12[k] << 12;
+        }
+        if dc >= 4096 { return 0; }
+        limitQA : i64 = 16773022;
+        invGain : i64 = 1 << 30;
+        k := order - 1;
+        while k > 0 {
+            if a[k] > limitQA or a[k] < -limitQA { return 0; }
+            rc := w32(-(a[k] << 7));
+            rcMult1 := w32((1 << 30) - smmul(rc, rc));
+            invGain = w32(smmul(invGain, rcMult1) << 2);
+            if invGain < 107374 { return 0; }
+            mult2Q := 32 - clz32(abs(rcMult1));
+            rcMult2 := inverse32VarQ(rcMult1, mult2Q + 30);
+            for n in 0..(k + 1) >> 1 {
+                t1 := a[n];
+                t2 := a[k - n - 1];
+                v := rshiftRound(sat32(t1 - w32(rshiftRound(t2 * rc, 31))) * rcMult2, mult2Q);
+                if v > 2147483647 or v < -2147483648 { return 0; }
+                a[n] = v;
+                v = rshiftRound(sat32(t2 - w32(rshiftRound(t1 * rc, 31))) * rcMult2, mult2Q);
+                if v > 2147483647 or v < -2147483648 { return 0; }
+                a[k - n - 1] = v;
+            }
+            k -= 1;
+        }
+        if a[0] > limitQA or a[0] < -limitQA { return 0; }
+        rc := w32(-(a[0] << 7));
+        rcMult1 := w32((1 << 30) - smmul(rc, rc));
+        invGain = w32(smmul(invGain, rcMult1) << 2);
+        if invGain < 107374 { return 0; }
+        return invGain;
+    }
+
+    lpcAnalysisFilter :: (out: []i64, outAt: i64, input: []i64, inAt: i64, b: []i64, len: i64, d: i64) {
+        for ix in d..len {
+            p := inAt + ix - 1;
+            acc := smulbb(input[p], b[0]);
+            for j in 1..d { acc = w32(acc + smulbb(input[p - j], b[j])); }
+            acc = w32((input[p + 1] << 12) - acc);
+            out[outAt + ix] = sat16(rshiftRound(acc, 12));
+        }
+        for i in 0..d { out[outAt + i] = 0; }
+    }
+
+    // ── The SILK decoder of one stream (dec_API.c) ───────────────────
+
+    Decoder :: struct {
+        channels: [2]Channel = .[.{}, .{}];
+        nChannelsAPI: i64 = 0;
+        nChannelsInternal: i64 = 0;
+        predPrevQ13: [2]i64 = .[0, 0];
+        sMid: [2]i64 = .[0, 0];
+        sSide: [2]i64 = .[0, 0];
+        prevDecodeOnlyMiddle: bool = false;
+        // Scratch: each channel's frame with two samples of history, and
+        // the resampled output.
+        tmp: [2 * (MAX_FRAME_LENGTH + 2)]i64 = ---;
+        resampled: [960]i64 = ---;
+
+        reset :: (self: *Decoder) {
+            self.channels[0].reset();
+            self.channels[1].reset();
+            self.predPrevQ13 = .[0, 0];
+            self.sMid = .[0, 0];
+            self.sSide = .[0, 0];
+            self.prevDecodeOnlyMiddle = false;
+        }
+
+        // Decodes one SILK frame of a packet into `out`, interleaved by
+        // `channelsAPI` at 48 kHz, as `i16` values; returns the samples per
+        // channel. `payloadMs` is the duration of the Opus frame.
+        decode :: (self: *Decoder, dec: *range.Decoder, out: []i64, channelsAPI: i64, channelsInternal: i64, internalRate: i64, payloadMs: i64, newPacket: bool) -> i64 {
+            ch := self.channels[0..];
+            if newPacket {
+                for n in 0..channelsInternal { ch[n].nFramesDecoded = 0; }
+            }
+            if channelsInternal > self.nChannelsInternal { ch[1].reset(); }
+            stereoToMono := channelsInternal == 1 and self.nChannelsInternal == 2 and internalRate == 1000 * ch[0].fsKHz;
+            if ch[0].nFramesDecoded == 0 {
+                for n in 0..channelsInternal {
+                    if payloadMs == 10 {
+                        ch[n].nFramesPerPacket = 1;
+                        ch[n].nbSubfr = 2;
+                    } else {
+                        ch[n].nFramesPerPacket = payloadMs / 20;
+                        ch[n].nbSubfr = 4;
+                    }
+                    fsKHz := (internalRate >> 10) + 1;
+                    ch[n].setFs(fsKHz, 48000);
+                }
+            }
+            if channelsAPI == 2 and channelsInternal == 2 and (self.nChannelsAPI == 1 or self.nChannelsInternal == 1) {
+                self.predPrevQ13 = .[0, 0];
+                self.sSide = .[0, 0];
+                ch[1].resampler = ch[0].resampler;
+            }
+            self.nChannelsAPI = channelsAPI;
+            self.nChannelsInternal = channelsInternal;
+            msPredQ13 : [2]i64 = .[0, 0];
+            decodeOnlyMiddle := false;
+            if ch[0].nFramesDecoded == 0 {
+                for n in 0..channelsInternal {
+                    for i in 0..ch[n].nFramesPerPacket { ch[n].vadFlags[i] = dec.bit(1); }
+                    ch[n].lbrrFlag = dec.bit(1);
+                }
+                for n in 0..channelsInternal {
+                    for i in 0..3 { ch[n].lbrrFlags[i] = 0; }
+                    if ch[n].lbrrFlag != 0 {
+                        if ch[n].nFramesPerPacket == 1 {
+                            ch[n].lbrrFlags[0] = 1;
+                        } else {
+                            table := if ch[n].nFramesPerPacket == 2 then LBRR_FLAGS_2_ICDF[0..] else LBRR_FLAGS_3_ICDF[0..];
+                            sym := dec.icdf(table, 8) + 1;
+                            for i in 0..ch[n].nFramesPerPacket { ch[n].lbrrFlags[i] = (sym >> i) & 1; }
+                        }
+                    }
+                }
+                for i in 0..ch[0].nFramesPerPacket {
+                    for n in 0..channelsInternal {
+                        if ch[n].lbrrFlags[i] != 0 {
+                            if channelsInternal == 2 and n == 0 {
+                                stereoDecodePred(dec, msPredQ13[0..]);
+                                if ch[1].lbrrFlags[i] == 0 { decodeOnlyMiddle = dec.icdf(STEREO_ONLY_CODE_MID_ICDF[0..], 8) != 0; }
+                            }
+                            cond := if i > 0 and ch[n].lbrrFlags[i - 1] != 0 then CODE_CONDITIONALLY else CODE_INDEPENDENTLY;
+                            ch[n].skipLBRR(dec, i, cond);
+                        }
+                    }
+                }
+            }
+            if channelsInternal == 2 {
+                stereoDecodePred(dec, msPredQ13[0..]);
+                if ch[1].vadFlags[ch[0].nFramesDecoded] == 0 {
+                    decodeOnlyMiddle = dec.icdf(STEREO_ONLY_CODE_MID_ICDF[0..], 8) != 0;
+                } else {
+                    decodeOnlyMiddle = false;
+                }
+            }
+            if channelsInternal == 2 and !decodeOnlyMiddle and self.prevDecodeOnlyMiddle {
+                for i in 0..OUT_BUF { ch[1].outBuf[i] = 0; }
+                for i in 0..MAX_LPC_ORDER { ch[1].sLPCQ14[i] = 0; }
+                ch[1].lagPrev = 100;
+                ch[1].lastGainIndex = 10;
+                ch[1].prevSignalType = 0;
+                ch[1].firstFrameAfterReset = true;
+            }
+            stride := ch[0].frameLength + 2;
+            x1 := self.tmp[0 .. stride];
+            x2 := self.tmp[stride .. 2 * stride];
+            hasSide := !decodeOnlyMiddle;
+            nOut := ch[0].frameLength;
+            for n in 0..channelsInternal {
+                buf := if n == 0 then x1 else x2;
+                if n == 0 or hasSide {
+                    frameIndex := ch[0].nFramesDecoded - n;
+                    cond := CODE_CONDITIONALLY;
+                    if frameIndex <= 0 {
+                        cond = CODE_INDEPENDENTLY;
+                    } else if n > 0 and self.prevDecodeOnlyMiddle {
+                        cond = CODE_INDEPENDENTLY_NO_LTP_SCALING;
+                    }
+                    ch[n].decodeFrame(dec, buf[2..], cond);
+                } else {
+                    for i in 0..nOut { buf[2 + i] = 0; }
+                }
+                ch[n].nFramesDecoded += 1;
+            }
+            if channelsAPI == 2 and channelsInternal == 2 {
+                self.msToLR(x1, x2, msPredQ13[0..], ch[0].fsKHz, nOut);
+            } else {
+                x1[0] = self.sMid[0];
+                x1[1] = self.sMid[1];
+                self.sMid[0] = x1[nOut];
+                self.sMid[1] = x1[nOut + 1];
+            }
+            nSamplesOut := nOut * 48 / ch[0].fsKHz;
+            rs := self.resampled[0..];
+            for n in 0..imin(channelsAPI, channelsInternal) {
+                src := if n == 0 then x1 else x2;
+                ch[n].resampler.run(rs, src[1..], nOut);
+                for i in 0..nSamplesOut { out[n + channelsAPI * i] = rs[i]; }
+            }
+            if channelsAPI == 2 and channelsInternal == 1 {
+                if stereoToMono {
+                    ch[1].resampler.run(rs, x1[1..], nOut);
+                    for i in 0..nSamplesOut { out[1 + 2 * i] = rs[i]; }
+                } else {
+                    for i in 0..nSamplesOut { out[1 + 2 * i] = out[2 * i]; }
+                }
+            }
+            self.prevDecodeOnlyMiddle = decodeOnlyMiddle;
+            return nSamplesOut;
+        }
+
+        msToLR :: (self: *Decoder, x1: []i64, x2: []i64, predQ13: []i64, fsKHz: i64, n: i64) {
+            x1[0] = self.sMid[0];
+            x1[1] = self.sMid[1];
+            x2[0] = self.sSide[0];
+            x2[1] = self.sSide[1];
+            self.sMid[0] = x1[n];
+            self.sMid[1] = x1[n + 1];
+            self.sSide[0] = x2[n];
+            self.sSide[1] = x2[n + 1];
+            pred0 := self.predPrevQ13[0];
+            pred1 := self.predPrevQ13[1];
+            denomQ16 := (1 << 16) / (8 * fsKHz);
+            delta0 := rshiftRound(smulbb(predQ13[0] - self.predPrevQ13[0], denomQ16), 16);
+            delta1 := rshiftRound(smulbb(predQ13[1] - self.predPrevQ13[1], denomQ16), 16);
+            for k in 0..n {
+                if k == 8 * fsKHz {
+                    pred0 = predQ13[0];
+                    pred1 = predQ13[1];
+                }
+                if k < 8 * fsKHz {
+                    pred0 += delta0;
+                    pred1 += delta1;
+                }
+                sum := w32((x1[k] + x1[k + 2] + (x1[k + 1] << 1)) << 9);
+                sum = smlawb(x2[k + 1] << 8, sum, pred0);
+                sum = smlawb(sum, x1[k + 1] << 11, pred1);
+                x2[k + 1] = sat16(rshiftRound(sum, 8));
+            }
+            self.predPrevQ13[0] = predQ13[0];
+            self.predPrevQ13[1] = predQ13[1];
+            for k in 0..n {
+                sum := x1[k + 1] + x2[k + 1];
+                diff := x1[k + 1] - x2[k + 1];
+                x1[k + 1] = sat16(sum);
+                x2[k + 1] = sat16(diff);
+            }
+        }
+    }
+
+    stereoDecodePred :: (dec: *range.Decoder, predQ13: []i64) {
+        n := dec.icdf(STEREO_PRED_JOINT_ICDF[0..], 8);
+        ix : [6]i64 = ---;
+        ix[2] = n / 5;
+        ix[5] = n - 5 * ix[2];
+        for k in 0..2 {
+            ix[k * 3] = dec.icdf(UNIFORM3_ICDF[0..], 8);
+            ix[k * 3 + 1] = dec.icdf(UNIFORM5_ICDF[0..], 8);
+        }
+        for k in 0..2 {
+            ix[k * 3] += 3 * ix[k * 3 + 2];
+            low := STEREO_PRED_QUANT_Q13[ix[k * 3]] as i64;
+            step := smulwb(STEREO_PRED_QUANT_Q13[ix[k * 3] + 1] as i64 - low, 6554);
+            predQ13[k] = smlabb(low, step, 2 * ix[k * 3 + 1] + 1);
+        }
+        predQ13[0] -= predQ13[1];
+    }
+}

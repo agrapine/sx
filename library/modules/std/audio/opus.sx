@@ -14,6 +14,7 @@ opus :: scope {
     @import "modules/std/audio/ogg.sx";
     @import "modules/std/audio/opus/range.sx";
     @import "modules/std/audio/opus/celt.sx";
+    @import "modules/std/audio/opus/silk.sx";
 
     Error :: error {
         Packet;       // the packet breaks the framing rules of RFC 6716 §3
@@ -158,6 +159,10 @@ opus :: scope {
         channels: i64;
         celt: celt.Decoder;
         prevMode: ?Mode = null;
+        prevRedundancy: bool = false;
+        silk: silk.Decoder = .{};
+        silkOut: [2 * 2880]i64 = ---;
+        redundant: [2 * 240]f32 = ---;
         // The range coder state after the last packet, which the encoder's
         // state matches on a correct decode (RFC 6716 §4.1.6).
         finalRange: u32 = 0;
@@ -171,7 +176,9 @@ opus :: scope {
 
         reset :: (self: *Decoder) {
             self.celt.reset();
+            self.silk.reset();
             self.prevMode = null;
+            self.prevRedundancy = false;
             self.finalRange = 0;
         }
 
@@ -211,17 +218,103 @@ opus :: scope {
             return total;
         }
 
+        // Decodes one frame of `toc.frameSize` samples per channel
+        // (RFC 6716 §4: SILK, then CELT on the same range coder, then the
+        // redundant CELT frame of a mode switch).
         decodeFrame :: (self: *Decoder, toc: Toc, frame: string, out: []f32) -> !Error {
-            if toc.mode != .celt { raise .Unsupported; }
+            ch := self.channels;
+            n := toc.frameSize;
+            mode := toc.mode;
+            f20 : i64 = 960;
+            f5 : i64 = 240;
+            f25 : i64 = 120;
+            streamChannels : i64 = if toc.stereo then 2 else 1;
             dec := range.Decoder.init(frame);
-            if self.prevMode != null and self.prevMode != .celt { self.celt.reset(); }
-            self.celt.streamChannels = if toc.stereo then 2 else 1;
-            self.celt.start = 0;
+            if mode != .celt {
+                if self.prevMode == .celt { self.silk.reset(); }
+                rate : i64 = 16000;
+                if mode == .silk {
+                    if toc.bandwidth == .narrow { rate = 8000; } else if toc.bandwidth == .medium { rate = 12000; }
+                }
+                payloadMs := if n * 1000 / 48000 < 10 then 10 else n * 1000 / 48000;
+                done : i64 = 0;
+                while done < n {
+                    got := self.silk.decode(*dec, self.silkOut[done * ch ..], ch, streamChannels, rate, payloadMs, done == 0);
+                    done += got;
+                }
+            }
+            redundancy := false;
+            celtToSilk := false;
+            redundancyBytes : i64 = 0;
+            len := frame.len;
+            if mode != .celt and dec.tell() + 17 + (if mode == .hybrid then 20 else 0) <= 8 * len {
+                redundancy = if mode == .hybrid then dec.bitLogp(12) else true;
+                if redundancy {
+                    celtToSilk = dec.bitLogp(1);
+                    redundancyBytes = if mode == .hybrid then dec.uint(256) as i64 + 2 else len - ((dec.tell() + 7) >> 3);
+                    len -= redundancyBytes;
+                    if len * 8 < dec.tell() {
+                        len = 0;
+                        redundancyBytes = 0;
+                        redundancy = false;
+                    }
+                    dec.buf = dec.buf[0 .. dec.buf.len - redundancyBytes];
+                }
+            }
+            startBand : i64 = if mode != .celt then 17 else 0;
             self.celt.end = if toc.bandwidth == .narrow then 13 else if toc.bandwidth == .medium or toc.bandwidth == .wide then 17 else if toc.bandwidth == .superwide then 19 else 21;
-            if !self.celt.decode(*dec, frame.len, out, toc.frameSize, false) { raise .Packet; }
-            self.finalRange = if frame.len <= 1 then 0 else dec.rng;
-            self.prevMode = toc.mode;
+            self.celt.streamChannels = streamChannels;
+            redundantRng : u32 = 0;
+            redundant := self.redundant[0 .. f5 * ch];
+            if redundancy and celtToSilk {
+                self.celt.start = 0;
+                rdec := range.Decoder.init(frame[len .. len + redundancyBytes]);
+                self.celt.decode(*rdec, redundancyBytes, redundant, f5, false);
+                redundantRng = rdec.rng;
+            }
+            self.celt.start = startBand;
+            if mode != .silk {
+                if self.prevMode != null and mode != self.prevMode and !self.prevRedundancy { self.celt.reset(); }
+                if !self.celt.decode(*dec, len, out, if n < f20 then n else f20, false) { raise .Packet; }
+            } else {
+                for i in 0..n * ch { out[i] = 0; }
+                if self.prevMode == .hybrid and !(redundancy and celtToSilk and self.prevRedundancy) {
+                    self.celt.start = 0;
+                    silence : [2]u8 = .[0xff, 0xff];
+                    sdec := range.Decoder.init(silence[0..]);
+                    self.celt.decode(*sdec, 2, out, f25, false);
+                }
+            }
+            if mode != .celt {
+                for i in 0..n * ch { out[i] += (1.0 / 32768.0) * self.silkOut[i] as f32; }
+            }
+            if redundancy and !celtToSilk {
+                self.celt.reset();
+                self.celt.start = 0;
+                rdec := range.Decoder.init(frame[len .. len + redundancyBytes]);
+                self.celt.decode(*rdec, redundancyBytes, redundant, f5, false);
+                redundantRng = rdec.rng;
+                smoothFade(out[ch * (n - f25) ..], redundant[ch * f25 ..], out[ch * (n - f25) ..], f25, ch);
+            }
+            if redundancy and celtToSilk and (self.prevMode != .silk or self.prevRedundancy) {
+                for i in 0..f25 * ch { out[i] = redundant[i]; }
+                smoothFade(redundant[ch * f25 ..], out[ch * f25 ..], out[ch * f25 ..], f25, ch);
+            }
+            self.finalRange = if len <= 1 then 0 else dec.rng ^ redundantRng;
+            self.prevMode = mode;
+            self.prevRedundancy = redundancy and !celtToSilk;
             return;
+        }
+    }
+
+    // Cross-fades from `in1` to `in2` over `overlap` samples with the
+    // square of the CELT window.
+    smoothFade :: (in1: []f32, in2: []f32, out: []f32, overlap: i64, channels: i64) {
+        for c in 0..channels {
+            for i in 0..overlap {
+                w := celt.window(i) * celt.window(i);
+                out[i * channels + c] = w * in2[i * channels + c] + (1.0 - w) * in1[i * channels + c];
+            }
         }
     }
 
