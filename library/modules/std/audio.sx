@@ -20,12 +20,12 @@
 
 audio :: scope {
     @import "modules/std/core.sx";
-    @import "modules/std/endian.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/fs.sx";
     @import "modules/std/list.sx";
     @import "modules/std/c.sx";
     @import "modules/std/thread.sx";
+    @import "modules/std/audio/ogg.sx";
     libopus :: @import "vendors/opus/opus.sx";
 
     Error :: error {
@@ -431,56 +431,38 @@ audio :: scope {
         // Decodes the first Opus stream in `data`; other logical streams
         // of the file are skipped.
         decode :: (data: string) -> (Clip, !Error) {
-            reader := OggReader{ data = data };
-            reader.crcTable();
-            defer reader.packet.deinit();
+            first := (ogg.findStream(data, "OpusHead") catch { raise .Format; }) ?? { raise .Format; };
+            reader := ogg.Reader{ data = data, serial = first.serial, at = first.offset };
+            defer reader.deinit();
+            headPacket := (reader.next() catch { raise .Format; }) ?? { raise .Format; };
+            head := ogg.parseOpusHead(headPacket.bytes) catch { raise .Format; };
+            channels := head.channels;
 
-            first := try reader.next();
-            if first == null { raise .Format; }
-            head : string = first;
-            if head.len < 19 or !hasPrefix(head, "OpusHead") or head[8] & 0xf0 != 0 { raise .Format; }
-            channels := head[9] as i64;
-            preSkip := endian.read(u16, head[10..], .little) as i64;
-            gain := endian.read(u16, head[16..], .little) as i64;
-            if gain >= 0x8000 { gain -= 0x10000; }
-            streams : i64 = 1;
-            coupled := channels - 1;
-            mapping : [255]u8 = ---;
-            mapping[0] = 0;
-            mapping[1] = 1;
-            if head[18] == 0 {
-                if channels > 2 { raise .Format; }
-            } else {
-                if head.len < 21 + channels { raise .Format; }
-                streams = head[19] as i64;
-                coupled = head[20] as i64;
-                for i in 0..channels { mapping[i] = head[21 + i]; }
-            }
-            if channels < 1 or streams < 1 or coupled > streams { raise .Format; }
-
-            size := libopus.opus.opus_multistream_decoder_get_size(streams as i32, coupled as i32);
+            size := libopus.opus.opus_multistream_decoder_get_size(head.streams as i32, head.coupled as i32);
             if size <= 0 { raise .Format; }
             decoder := context.allocator.allocBytes(size as i64, 16);
             defer context.allocator.deallocBytes(decoder);
-            if libopus.opus.opus_multistream_decoder_init(decoder, 48000, channels as i32, streams as i32, coupled as i32, mapping) != libopus.opus.OPUS_OK { raise .Format; }
-            if gain != 0 { libopus.opus.opus_multistream_decoder_ctl(decoder, libopus.opus.OPUS_SET_GAIN_REQUEST, gain as i32); }
+            if libopus.opus.opus_multistream_decoder_init(decoder, 48000, channels as i32, head.streams as i32, head.coupled as i32, head.mapping) != libopus.opus.OPUS_OK { raise .Format; }
+            if head.gain != 0 { libopus.opus.opus_multistream_decoder_ctl(decoder, libopus.opus.OPUS_SET_GAIN_REQUEST, head.gain as i32); }
 
-            if (try reader.next()) == null { raise .Format; }  // OpusTags
+            tags := (reader.next() catch { raise .Format; }) ?? { raise .Format; };
+            if !ogg.hasPrefix(tags.bytes, "OpusTags") { raise .Format; }
 
             // 120 ms at 48 kHz, the longest an Opus packet decodes to.
             maxFrames :: 5760;
             pcm := mem.alloc(context.allocator, f32, maxFrames * channels);
             defer mem.free(context.allocator, pcm);
             out : List(f32) = .{};
-            skip := preSkip;
+            skip := head.preSkip;
+            // The granule of the last page on which a packet ends.
+            granule : ?u64 = null;
             while true {
-                next := reader.next() catch |e| {
+                packet := (reader.next() catch {
                     out.deinit();
-                    raise e;
-                };
-                if next == null { break; }
-                packet : string = next;
-                n := libopus.opus.opus_multistream_decode_float(decoder, packet.ptr, packet.len as i32, pcm.ptr, maxFrames, 0) as i64;
+                    raise .Format;
+                }) ?? { break; };
+                if g := packet.granule { granule = g; }
+                n := libopus.opus.opus_multistream_decode_float(decoder, packet.bytes.ptr, packet.bytes.len as i32, pcm.ptr, maxFrames, 0) as i64;
                 if n < 0 { out.deinit(); raise .Decode; }
                 start := if skip < n then skip else n;
                 skip -= start;
@@ -492,127 +474,15 @@ audio :: scope {
             }
 
             frames := out.items.len / channels;
-            if reader.granule >= preSkip and reader.granule - preSkip < frames { frames = reader.granule - preSkip; }
+            if g := granule {
+                if g >= head.preSkip as u64 and g - head.preSkip as u64 < frames as u64 { frames = (g - head.preSkip as u64) as i64; }
+            }
             if frames == 0 {
                 out.deinit();
                 return Clip{ samples = .[], frames = 0, channels = channels as i32, rate = 48000, alloc = context.allocator };
             }
             out.items.len = frames * channels;
             return Clip{ samples = out.items, frames = frames, channels = channels as i32, rate = 48000, alloc = context.allocator };
-        }
-
-        // Walks the pages of `data` and hands out the packets of the
-        // first Opus stream (RFC 3533). A packet is a view into `packet`,
-        // valid until the next call.
-        OggReader :: struct {
-            data: string;
-            at: i64 = 0;
-            serial: ?u32 = null;
-            // The page being read: its body's offset, its lacing values,
-            // and the next lacing value to read.
-            body: i64 = 0;
-            lacing: i64 = 0;
-            segments: i64 = 0;
-            segment: i64 = 0;
-            granule: i64 = 0;
-            lastPage: bool = false;
-            packet: List(u8) = .{};
-            table: [256]u32 = ---;
-
-            crcTable :: (self: *OggReader) {
-                for i in 0..256 {
-                    r := (i << 24) as u32;
-                    for k in 0..8 {
-                        r = if r & 0x80000000 != 0 then (r << 1) ^ 0x04c11db7 else r << 1;
-                    }
-                    self.table[i] = r;
-                }
-            }
-
-            // The stream's next packet, borrowed from `self.packet` until
-            // the next call. Null once the stream's packets are out, at its
-            // last page or at the end of `data`.
-            next :: (self: *OggReader) -> (?string, !Error) {
-                self.packet.items.len = 0;
-                while true {
-                    while self.segment < self.segments {
-                        size := self.data[self.lacing + self.segment] as i64;
-                        self.segment += 1;
-                        self.packet.ensureCapacity(self.packet.items.len + size);
-                        base := self.packet.items.len;
-                        self.packet.items.len = base + size;
-                        for i in 0..size { self.packet.items[base + i] = self.data[self.body + i]; }
-                        self.body += size;
-                        if size < 255 {
-                            p : string = ---;
-                            p.ptr = self.packet.items.ptr;
-                            p.len = self.packet.items.len;
-                            return p;
-                        }
-                    }
-                    if self.lastPage or !(try self.page()) { return null; }
-                }
-                return null;
-            }
-
-            // Moves to the next page of the stream, skipping other streams';
-            // false at the end of `data`.
-            page :: (self: *OggReader) -> (bool, !Error) {
-                d := self.data;
-                while self.at < d.len {
-                    o := self.at;
-                    if o + 27 > d.len or d[o] != 0x4f or d[o + 1] != 0x67 or d[o + 2] != 0x67 or d[o + 3] != 0x53 or d[o + 4] != 0 { raise .Format; }
-                    segments := d[o + 26] as i64;
-                    if o + 27 + segments > d.len { raise .Format; }
-                    length := 27 + segments;
-                    for i in 0..segments { length += d[o + 27 + i] as i64; }
-                    if o + length > d.len { raise .Format; }
-                    crc : u32 = 0;
-                    for i in 0..length {
-                        b := if i >= 22 and i < 26 then 0 else d[o + i] as u32;
-                        crc = (crc << 8) ^ self.table[(((crc >> 24) ^ b) & 0xff) as i64];
-                    }
-                    if crc != endian.read(u32, d[o + 22..], .little) { raise .Format; }
-                    self.at = o + length;
-
-                    flags := d[o + 5];
-                    serial := endian.read(u32, d[o + 14..], .little);
-                    if chosen := self.serial {
-                        if serial != chosen { continue; }
-                    } else {
-                        isHead := flags & 2 != 0 and length - 27 - segments >= 8 and hasPrefix(d[o + 27 + segments .. o + length], "OpusHead");
-                        if !isHead { continue; }
-                        self.serial = serial;
-                    }
-                    // A granule of all ones marks a page on which no packet ends.
-                    lo := endian.read(u32, d[o + 6..], .little);
-                    hi := endian.read(u32, d[o + 10..], .little);
-                    if lo != 0xffffffff or hi != 0xffffffff { self.granule = (hi as i64 << 32) | lo as i64; }
-                    self.lastPage = flags & 4 != 0;
-                    self.lacing = o + 27;
-                    self.segments = segments;
-                    self.segment = 0;
-                    self.body = o + 27 + segments;
-                    // A continued packet with no start on an earlier page
-                    // of this stream is dropped.
-                    if flags & 1 != 0 and self.packet.items.len == 0 {
-                        while self.segment < segments {
-                            size := d[self.lacing + self.segment] as i64;
-                            self.segment += 1;
-                            self.body += size;
-                            if size < 255 { break; }
-                        }
-                    }
-                    return true;
-                }
-                return false;
-            }
-        }
-
-        hasPrefix :: (s: string, prefix: string) -> bool {
-            if s.len < prefix.len { return false; }
-            for i in 0..prefix.len { if s[i] != prefix[i] { return false; } }
-            return true;
         }
     }
 }
