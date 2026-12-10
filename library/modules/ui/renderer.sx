@@ -291,6 +291,46 @@ private Pipeline :: enum {
     skinned;
 }
 
+// The language the GPU takes shaders in.
+private ShaderLanguage :: enum {
+    glsl;
+    msl;
+}
+
+// The shaders of a 3D pass: its fragment stage with the cut of the
+// rounded clips in force, and without it. The one without discards no
+// pixel, so a GPU keeps its early depth test for it.
+MeshShaders :: struct {
+    clipped: ShaderHandle = 0;
+    open: ShaderHandle = 0;
+
+    of :: (self: MeshShaders, clipped: bool) -> ShaderHandle => if clipped then self.clipped else self.open;
+
+    // Whether the GPU made both.
+    made :: (self: MeshShaders) -> bool => self.clipped != 0 and self.open != 0;
+}
+
+// The sources of a 3D pass's shaders: the GLSL ES vertex and fragment
+// stages, and the MSL of both.
+private MeshSources :: struct {
+    vert: string;
+    frag: string;
+    msl: string;
+}
+
+// The fragment-constant slot of the skinned pass's material table, which
+// its shaders declare as MESH_MATERIALS colours of four floats, with
+// straight alpha.
+private MATERIAL_SLOT :u32: 3;
+private MATERIAL_TABLE_BYTES :i64: MESH_MATERIALS * 16;
+
+// `src` with `lines` after its first line, which in GLSL has to stay the
+// version line. Owned, from context.allocator.
+private withLines :: (src: string, lines: string) -> string {
+    at := slice.indexOf(src, '\n' as u8)?! as i64 + 1;
+    fmt.concat(src[..at], lines, src[at..])
+}
+
 // Whether a node of `type` draws in the UI pipeline. A mesh node binds its
 // own, and clips, opacity markers and bone palettes draw nothing.
 private drawsIn2d :: (type: RenderNodeType) -> bool {
@@ -365,9 +405,13 @@ UIRenderer :: struct {
     // that were in flight at once.
     vertexBuffers: List(VertexBuffer) = .{};
 
+    // The language makeGles3Shaders or makeMetalShaders made the stages'
+    // shaders in, which the 3D passes' shaders are made in.
+    language: ?ShaderLanguage = null;
+
     // 3D mesh pass. One mesh is resident at a time (setMesh); render nodes
     // address triangle ranges of it. Requires `gpu`.
-    meshShader: ShaderHandle = 0;
+    meshShaders: MeshShaders = .{};
     meshVbuf:   BufferHandle = 0;
     meshIbuf:   IndexHandle = 0;
     meshIndexCount: i32 = 0;
@@ -375,8 +419,10 @@ UIRenderer :: struct {
     // Skinned 3D pass. Held apart from the rigid mesh because SkinnedVertex
     // is a 64-byte stride against MeshVertex's 32, so one buffer pair cannot
     // serve both. One skinned mesh is resident at a time (setSkinnedMesh);
-    // `.skinnedMesh` render nodes address triangle ranges of it.
-    skinShader: ShaderHandle = 0;
+    // `.skinnedMesh` render nodes address triangle ranges of it. The nodes
+    // that tint by material draw with `skinMaterialShaders`.
+    skinShaders: MeshShaders = .{};
+    skinMaterialShaders: MeshShaders = .{};
     skinVbuf:   BufferHandle = 0;
     skinIbuf:   IndexHandle = 0;
     skinIndexCount: i32 = 0;
@@ -385,6 +431,11 @@ UIRenderer :: struct {
     // pass stays bound until a node draws in 2D or `process` returns; the 2D
     // batch is empty while it is bound.
     pipeline: Pipeline = .ui;
+    // The 3D shader bound since the 3D pass was, the cull mode the GPU
+    // holds, and the material table the frame or pass holds.
+    meshShader: ?ShaderHandle = null;
+    cull: CullMode = .none;
+    materials: ?[MESH_MATERIALS]Color = null;
     // The mode the queued batch blends by.
     blend: BlendMode = .alpha;
     // The stage the queued batch draws in.
@@ -512,6 +563,7 @@ UIRenderer :: struct {
     // Makes the shaders of the stages from the GLSL ES sources, as GLES3
     // takes them. False when the GPU does not make one of them.
     makeGles3Shaders :: (self: *UIRenderer) -> bool {
+        self.language = .glsl;
         self.shaders = .{
             core = self.gpu.createShader(UI_VERT_SRC_ES, UI_CORE_FRAG_SRC_ES),
             shadow = self.gpu.createShader(UI_VERT_SRC_ES, UI_SHADOW_FRAG_SRC_ES),
@@ -523,6 +575,7 @@ UIRenderer :: struct {
     // Makes the shaders of the stages from the MSL sources. False when the
     // GPU does not make one of them.
     makeMetalShaders :: (self: *UIRenderer) -> bool {
+        self.language = .msl;
         self.shaders = .{
             core = self.gpu.createShader(UI_CORE_MSL_SRC, ""),
             shadow = self.gpu.createShader(UI_SHADOW_MSL_SRC, ""),
@@ -565,14 +618,9 @@ UIRenderer :: struct {
         if self.gpu == null { return false; }
         if vertices.len == 0 or indices.len == 0 { return false; }
 
-        if self.meshShader == 0 {
-            inline if @host.os == .android {
-                self.meshShader = self.gpu.createShader(MESH_VERT_SRC_ES, MESH_FRAG_SRC_ES);
-            }
-            inline if @host.os == .ios or @host.os == .macos {
-                self.meshShader = self.gpu.createShader(MESH_MSL_SRC, "");
-            }
-            if self.meshShader == 0 { return false; }
+        if !self.meshShaders.made() {
+            self.meshShaders = self.makeMeshShaders(MESH_SOURCES, "");
+            if !self.meshShaders.made() { return false; }
         }
 
         self.gpu.destroyBuffer(self.meshVbuf);
@@ -599,14 +647,13 @@ UIRenderer :: struct {
         if self.gpu == null { return false; }
         if vertices.len == 0 or indices.len == 0 { return false; }
 
-        if self.skinShader == 0 {
-            inline if @host.os == .android {
-                self.skinShader = self.gpu.createShader(SKINNED_VERT_SRC_ES, SKINNED_FRAG_SRC_ES);
-            }
-            inline if @host.os == .ios or @host.os == .macos {
-                self.skinShader = self.gpu.createShader(SKINNED_MSL_SRC, "");
-            }
-            if self.skinShader == 0 { return false; }
+        if !self.skinShaders.made() {
+            self.skinShaders = self.makeMeshShaders(SKINNED_SOURCES, "");
+            if !self.skinShaders.made() { return false; }
+        }
+        if !self.skinMaterialShaders.made() {
+            self.skinMaterialShaders = self.makeMeshShaders(SKINNED_SOURCES, "#define MATERIALS\n");
+            if !self.skinMaterialShaders.made() { return false; }
         }
 
         self.gpu.destroyBuffer(self.skinVbuf);
@@ -623,6 +670,43 @@ UIRenderer :: struct {
         self.gpu.updateIndexBuffer(self.skinIbuf, *indices[0], ibytes);
         self.skinIndexCount = indices.len as i32;
         true
+    }
+
+    // The clipped and open shaders of `sources`, each with the lines
+    // `defines`, in the stages' language. Neither of them when the GPU
+    // makes only one.
+    makeMeshShaders :: (self: *UIRenderer, sources: MeshSources, defines: string) -> MeshShaders {
+        clippedLines := fmt.concat(defines, "#define CLIPPED\n");
+        defer context.allocator.free(clippedLines);
+        shaders := MeshShaders{
+            clipped = self.makeMeshShader(sources, clippedLines),
+            open = self.makeMeshShader(sources, defines),
+        };
+        if shaders.made() { return shaders; }
+        self.gpu.destroyShader(shaders.clipped);
+        self.gpu.destroyShader(shaders.open);
+        .{}
+    }
+
+    // The shader of `sources` with `lines` after the first line of each
+    // stage, in the stages' language. 0 with no language, or when the GPU
+    // does not make it.
+    makeMeshShader :: (self: *UIRenderer, sources: MeshSources, lines: string) -> ShaderHandle {
+        language := self.language ?? return 0;
+        match language {
+            case .glsl: {
+                vert := withLines(sources.vert, lines);
+                defer context.allocator.free(vert);
+                frag := withLines(sources.frag, lines);
+                defer context.allocator.free(frag);
+                self.gpu.createShader(vert, frag)
+            }
+            case .msl: {
+                msl := withLines(sources.msl, lines);
+                defer context.allocator.free(msl);
+                self.gpu.createShader(msl, "")
+            }
+        }
     }
 
     // The palette every later `.skinnedMesh` range skins against. Sticky in
@@ -728,6 +812,9 @@ UIRenderer :: struct {
         proj := math.Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
         self.pipeline = .ui;
+        self.meshShader = null;
+        self.cull = .none;
+        self.materials = null;
         self.blend = self.drawBlend();
         self.stage = .core;
 
@@ -1107,10 +1194,10 @@ UIRenderer :: struct {
                     }
                 }
                 case .mesh: {
-                    self.drawMesh(node, .mesh);
+                    self.drawMesh(tree, node, .mesh);
                 }
                 case .skinnedMesh: {
-                    self.drawMesh(node, .skinned);
+                    self.drawMesh(tree, node, .skinned);
                 }
                 case .bonePalette: {
                     self.setBonePalette(tree.bonesOf(node.boneFirst, node.boneCount));
@@ -1482,13 +1569,18 @@ UIRenderer :: struct {
         self.gpu.setVertexBuffer(self.mtlVbuf);
     }
 
-    // Draws the triangle range of a mesh node in the 3D pass of `pipeline`,
-    // `.mesh` or `.skinned`.
-    drawMesh :: (self: *UIRenderer, node: RenderNode, pipeline: Pipeline) {
+    // Draws the triangle range of a mesh node of `tree` in the 3D pass of
+    // `pipeline`, `.mesh` or `.skinned`. Its fragment stage cuts the
+    // rounded clips in force, and is the one with no cut while none is.
+    drawMesh :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode, pipeline: Pipeline) {
         if self.gpu == null { return; }
-        shader := if pipeline == .mesh then self.meshShader else self.skinShader;
-        held := if pipeline == .mesh then self.meshIndexCount else self.skinIndexCount;
-        if shader == 0 { return; }
+        shaders := self.meshShaders;
+        held := self.meshIndexCount;
+        if pipeline == .skinned {
+            shaders = if node.meshMaterials != null then self.skinMaterialShaders else self.skinShaders;
+            held = self.skinIndexCount;
+        }
+        if !shaders.made() { return; }
         if node.meshIndexCount <= 0 { return; }
         if node.meshIndexFirst < 0 { return; }
         if node.meshIndexFirst + node.meshIndexCount > held { return; }
@@ -1497,8 +1589,16 @@ UIRenderer :: struct {
         // would otherwise draw in the 3D pass.
         self.flush();
         self.blendBy(self.drawBlend());
-        self.sendClips();
         self.usePipeline(pipeline);
+        clipped := self.roundedClips();
+        if clipped { self.sendClips(); }
+        shader := shaders.of(clipped);
+        if self.meshShader != shader {
+            self.gpu.setShader(shader);
+            self.meshShader = shader;
+        }
+        self.cullBy(node.meshCull);
+        if run := node.meshMaterials { self.sendMaterials(tree.tintsOf(run)); }
 
         col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
@@ -1514,30 +1614,65 @@ UIRenderer :: struct {
     }
 
     // Makes the GPU draw in `pipeline`, binding its state only when the GPU
-    // draws in another. Both 3D passes test depth by `.less`.
+    // draws in another. Both 3D passes test depth by `.less`, and a mesh
+    // node binds its shader. The 2D batches draw with no face culled.
     usePipeline :: (self: *UIRenderer, pipeline: Pipeline) {
         if self.pipeline == pipeline { return; }
         match pipeline {
             case .ui: {
                 self.gpu.setDepthMode(.disabled);
+                self.cullBy(.none);
                 self.gpu.setShader(self.shaders.of(self.stage));
                 self.gpu.setVertexBuffer(self.mtlVbuf);
                 self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
             }
             case .mesh: {
                 if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
-                self.gpu.setShader(self.meshShader);
                 self.gpu.setVertexBuffer(self.meshVbuf);
                 self.gpu.setIndexBuffer(self.meshIbuf);
             }
             case .skinned: {
                 if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
-                self.gpu.setShader(self.skinShader);
                 self.gpu.setVertexBuffer(self.skinVbuf);
                 self.gpu.setIndexBuffer(self.skinIbuf);
             }
         }
         self.pipeline = pipeline;
+        self.meshShader = null;
+    }
+
+    // Whether a clip in force rounds its corners.
+    roundedClips :: (self: *UIRenderer) -> bool {
+        for i in 0..self.clipCount {
+            if self.clips[i].radius > 0.0 { return true; }
+        }
+        false
+    }
+
+    // Makes the GPU cull the faces `mode` names, when it culls others.
+    cullBy :: (self: *UIRenderer, mode: CullMode) {
+        if mode == self.cull { return; }
+        self.gpu.setCullMode(mode);
+        self.cull = mode;
+    }
+
+    // Hands the skinned pass's fragment stage `tints` as its material
+    // table, white past them, when the frame or pass holds another.
+    sendMaterials :: (self: *UIRenderer, tints: []Color) {
+        table : [MESH_MATERIALS]Color = ---;
+        for i in 0..MESH_MATERIALS {
+            table[i] = if i < tints.len then tints[i] else COLOR_WHITE;
+        }
+        if self.materials == table { return; }
+        t : [MESH_MATERIALS * 4]f32 = ---;
+        for c, i in table, 0.. {
+            t[i * 4 + 0] = c.rf();
+            t[i * 4 + 1] = c.gf();
+            t[i * 4 + 2] = c.bf();
+            t[i * 4 + 3] = c.af();
+        }
+        self.gpu.setFragmentConstants(MATERIAL_SLOT, *t[0], MATERIAL_TABLE_BYTES);
+        self.materials = table;
     }
 
     // The triangles `paths` holds, batched with the rest of the 2D pass.
@@ -1803,6 +1938,7 @@ UIRenderer :: struct {
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
             self.gradientsChanged = true;
+            self.materials = null;
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, glFrame);
             glViewport(0, 0, self.frameWidth(), self.frameHeight());
@@ -1893,6 +2029,7 @@ UIRenderer :: struct {
             self.gpu.setVertexConstants(1, *proj.data[0], 64);
             self.gradientsChanged = true;
             self.clipsChanged = true;
+            self.materials = null;
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, target.target);
             glViewport(0, 0, target.w, target.h);
@@ -2848,7 +2985,11 @@ MSL;
 // Vertex data is MeshVertex (position / normal / uv, 32 bytes). Slot 1 is
 // the model-to-clip matrix and slot 2 the tint, matching the constant slots
 // both GPU backends route. Lighting is a fixed two-lamp studio rig in mesh
-// space, so the tint alone distinguishes parts.
+// space, so the tint alone distinguishes parts. A shader made with CLIPPED
+// defined cuts its pixels by the rounded clips the fragment stage reads at
+// slot 1; one made without it discards no pixel.
+
+MESH_SOURCES :: MeshSources{ vert = MESH_VERT_SRC_ES, frag = MESH_FRAG_SRC_ES, msl = MESH_MSL_SRC };
 
 MESH_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -2876,12 +3017,13 @@ precision mediump float;
 in highp vec3 vNormal;
 in vec4 vColor;
 
+out vec4 FragColor;
+
+#ifdef CLIPPED
 layout(std140) uniform uFrag1 {
     highp vec4 uClip;
     highp vec4 uClips[32];
 };
-
-out vec4 FragColor;
 
 highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
     highp vec2 q = abs(center) - half_size + vec2(radius);
@@ -2901,6 +3043,7 @@ highp float clipCover() {
     }
     return cover;
 }
+#endif
 
 void main() {
     // A zero normal takes the ambient light alone.
@@ -2909,9 +3052,12 @@ void main() {
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    highp float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    highp float cover = clipCover();
+    cover = clipCover();
     if (cover <= 0.0) { discard; }
+#endif
     FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
 }
 GLSL;
@@ -2932,6 +3078,7 @@ struct VOut {
     float4 color;
 };
 
+#ifdef CLIPPED
 struct ClipTable {
     float4 head;
     float4 clips[32];
@@ -2955,6 +3102,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     }
     return cover;
 }
+#endif
 
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const MeshVertex* verts [[buffer(0)]],
@@ -2967,17 +3115,23 @@ vertex VOut vmain(uint vid [[vertex_id]],
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      constant ClipTable& clips [[buffer(1)]]) {
+fragment float4 fmain(VOut in [[stage_in]]
+#ifdef CLIPPED
+                      , constant ClipTable& clips [[buffer(1)]]
+#endif
+                      ) {
     // A zero normal takes the ambient light alone.
     float len = length(in.normal);
     float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    float cover = clipCover(in.position.xy, clips);
+    cover = clipCover(in.position.xy, clips);
     if (cover <= 0.0) { discard_fragment(); }
+#endif
     return float4(in.color.rgb * lum, in.color.a * cover);
 }
 MSL;
@@ -2986,14 +3140,19 @@ MSL;
 //
 // Vertex data is SkinnedVertex (position / normal / uv / joints / weights,
 // 64 bytes); slots 1 and 2 carry the same matrix and tint the rigid mesh
-// pass uses. Bone `i` of the palette is the three rows `i*3+0..2` of a
-// row-major affine transform. A vertex takes the rows of its bones blended
-// by its weights: its position dots each blended row against
-// `vec4(position, 1.0)`. Its normal takes the inverse transpose of the
-// blend's 3 × 3 part, so the translation does not reach it and a bone that
-// scales unevenly keeps it perpendicular to the surface. That is the
-// blend's cofactors, negated where the blend mirrors: the fragment stage
-// normalizes it.
+// pass uses, and CLIPPED cuts the pixels as it does there. Bone `i` of the
+// palette is the three rows `i*3+0..2` of a row-major affine transform. A
+// vertex takes the rows of its bones blended by its weights: its position
+// dots each blended row against `vec4(position, 1.0)`. Its normal takes
+// the inverse transpose of the blend's 3 × 3 part, so the translation does
+// not reach it and a bone that scales unevenly keeps it perpendicular to
+// the surface. That is the blend's cofactors, negated where the blend
+// mirrors: the fragment stage normalizes it. A shader made with MATERIALS
+// defined multiplies the tint by the colour of the vertex's material: its
+// `uv.x` rounded into the table of MESH_MATERIALS colours the fragment
+// stage reads at MATERIAL_SLOT.
+
+SKINNED_SOURCES :: MeshSources{ vert = SKINNED_VERT_SRC_ES, frag = SKINNED_FRAG_SRC_ES, msl = SKINNED_MSL_SRC };
 
 SKINNED_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -3010,6 +3169,9 @@ uniform vec4 uBones[240];
 
 out highp vec3 vNormal;
 out vec4 vColor;
+#ifdef MATERIALS
+flat out highp int vMaterial;
+#endif
 
 void main() {
     vec4 p = vec4(aPos, 1.0);
@@ -3031,6 +3193,9 @@ void main() {
     gl_Position = uProj * vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
     vNormal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     vColor = uTint;
+#ifdef MATERIALS
+    vMaterial = clamp(int(aUV.x + 0.5), 0, 15);
+#endif
 }
 GLSL;
 
@@ -3040,12 +3205,21 @@ precision mediump float;
 in highp vec3 vNormal;
 in vec4 vColor;
 
+out vec4 FragColor;
+
+#ifdef MATERIALS
+flat in highp int vMaterial;
+
+layout(std140) uniform uFrag3 {
+    vec4 uMaterials[16];
+};
+#endif
+
+#ifdef CLIPPED
 layout(std140) uniform uFrag1 {
     highp vec4 uClip;
     highp vec4 uClips[32];
 };
-
-out vec4 FragColor;
 
 highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
     highp vec2 q = abs(center) - half_size + vec2(radius);
@@ -3065,6 +3239,7 @@ highp float clipCover() {
     }
     return cover;
 }
+#endif
 
 void main() {
     // A zero normal takes the ambient light alone.
@@ -3073,10 +3248,17 @@ void main() {
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    vec4 color = vColor;
+#ifdef MATERIALS
+    color *= uMaterials[vMaterial];
+#endif
+    highp float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    highp float cover = clipCover();
+    cover = clipCover();
     if (cover <= 0.0) { discard; }
-    FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
+#endif
+    FragColor = vec4(color.rgb * lum, color.a * cover);
 }
 GLSL;
 
@@ -3096,8 +3278,18 @@ struct VOut {
     float4 position [[position]];
     float3 normal;
     float4 color;
+#ifdef MATERIALS
+    uint material [[flat]];
+#endif
 };
 
+#ifdef MATERIALS
+struct MaterialTable {
+    float4 tints[16];
+};
+#endif
+
+#ifdef CLIPPED
 struct ClipTable {
     float4 head;
     float4 clips[32];
@@ -3121,6 +3313,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     }
     return cover;
 }
+#endif
 
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const SkinnedVertex* verts [[buffer(0)]],
@@ -3151,20 +3344,36 @@ vertex VOut vmain(uint vid [[vertex_id]],
     o.position = mvp * float4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
     o.normal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     o.color = tint;
+#ifdef MATERIALS
+    o.material = uint(clamp(int(float2(verts[vid].uv).x + 0.5), 0, 15));
+#endif
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      constant ClipTable& clips [[buffer(1)]]) {
+fragment float4 fmain(VOut in [[stage_in]]
+#ifdef CLIPPED
+                      , constant ClipTable& clips [[buffer(1)]]
+#endif
+#ifdef MATERIALS
+                      , constant MaterialTable& materials [[buffer(3)]]
+#endif
+                      ) {
     // A zero normal takes the ambient light alone.
     float len = length(in.normal);
     float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    float4 color = in.color;
+#ifdef MATERIALS
+    color *= materials.tints[in.material];
+#endif
+    float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    float cover = clipCover(in.position.xy, clips);
+    cover = clipCover(in.position.xy, clips);
     if (cover <= 0.0) { discard_fragment(); }
-    return float4(in.color.rgb * lum, in.color.a * cover);
+#endif
+    return float4(color.rgb * lum, color.a * cover);
 }
 MSL;
