@@ -392,6 +392,35 @@ mixer :: scope {
     // The frames between two updates of a moving filter.
     private filterStep :: 32;
 
+    // The time over which a sweep filter blends into or out of the signal.
+    private blendMs :: 20.0;
+
+    // A filter whose cutoff moves over a fade. `wet` blends it with the dry
+    // signal, so that it starts and stops with no step.
+    private Sweeper :: struct {
+        on: bool = false;
+        highPass: bool = false;
+        fromHz: f64 = 0.0;
+        toHz: f64 = 0.0;
+        biquad: Biquad = .{};
+        wet: Ramp = .{};
+
+        // Sets the cutoff at `t` of the way from `fromHz` to `toHz`.
+        move :: (self: *Sweeper, t: f64, rate: f64) {
+            hz := self.fromHz * math.pow(self.toHz / self.fromHz, t);
+            if self.highPass { self.biquad.highPass(hz, 0.7071, rate); } else { self.biquad.lowPass(hz, 0.7071, rate); }
+        }
+
+        process :: (self: *Sweeper, x: Frame) -> Frame {
+            if !self.on { return x; }
+            y := self.biquad.process(x);
+            w := self.wet.next();
+            if self.wet.done() { self.on = false; }
+            if w == 1.0 { return y; }
+            return Frame{ l = x.l + (y.l - x.l) * w, r = x.r + (y.r - x.r) * w };
+        }
+    }
+
     // ── Adapters of the std decoders ─────────────────────────────────────
 
     // A `qoa.Decoder` as a stream source.
@@ -478,7 +507,12 @@ mixer :: scope {
     private loaded :: 1;  // a track in the ring that does not play yet
     private playing :: 2; // the audio thread reads the ring
 
-    private FadeKind :: enum { none; fadeIn; fadeOut; }
+    // A fade of a slot over `frames` frames from mix frame `start`.
+    private Fade :: struct {
+        start: u64;
+        frames: i64;
+        equalPower: bool;
+    }
 
     private Slot :: struct {
         // Stereo frames at the source rate.
@@ -508,16 +542,12 @@ mixer :: scope {
         step: f64 = 1.0;
         startMix: u64 = 0;
         gain: Ramp = .{};
-        fade: FadeKind = .none;
-        equalPower: bool = false;
-        fadeStart: u64 = 0;
-        fadeFrames: i64 = 0;
-        // A filter that moves from `fromHz` to `toHz` over the fade.
-        sweeping: bool = false;
-        highPass: bool = false;
-        fromHz: f64 = 0.0;
-        toHz: f64 = 0.0;
-        filter: Biquad = .{};
+        fadeIn: ?Fade = null;
+        fadeOut: ?Fade = null;
+        // The high-pass sweep over `fadeIn` of a crossfade, and the
+        // low-pass sweep over `fadeOut`.
+        high: Sweeper = .{};
+        low: Sweeper = .{};
         starving: bool = false;
         starve: Ramp = .{};
         last: Frame = .{ l = 0.0, r = 0.0 };
@@ -789,8 +819,9 @@ mixer :: scope {
             try self.send(.crossfade{ slot = slot, ms = ms, align = align, sweep = sweep });
         }
 
-        // Fades `slot` out over `fadeMs`; then it is idle.
-        stop :: (self: *Mixer, slot: i64, fadeMs: f64 = 5.0) -> !Error {
+        // Fades `slot` out over `fadeMs`, from the gain of its fade-in when
+        // it fades in; then it is idle. A slot that fades out keeps its fade.
+        stop ::(self: *Mixer, slot: i64, fadeMs: f64 = 5.0) -> !Error {
             try self.checkSlot(slot);
             try self.send(.stop{ id = slot as u64, ms = fadeMs });
         }
@@ -1079,7 +1110,7 @@ mixer :: scope {
                     case .crossfade: |x| self.startCrossfade(x);
                     case .stop: |p| {
                         s := (*self.slots[p.id as i64]) as *Slot;
-                        if s.phase.load(.relaxed) == playing and s.fade != .fadeOut {
+                        if s.phase.load(.relaxed) == playing {
                             self.fadeOut(s, self.mixFrame, self.msFrames(p.ms), false, null);
                         } else if s.phase.load(.relaxed) == loaded {
                             s.phase.store(idle, .release);
@@ -1190,10 +1221,8 @@ mixer :: scope {
             start := self.alignedStart(p.align);
             self.begin(s, start);
             if p.fadeMs > 0.0 {
-                s.fade = .fadeIn;
-                s.equalPower = false;
-                s.fadeStart = start;
-                s.fadeFrames = self.msFrames(p.fadeMs);
+                frames := self.msFrames(p.fadeMs);
+                s.fadeIn = Fade{ start = start, frames = if frames < 1 then 1 else frames, equalPower = false };
             }
             self.lead = p.slot;
         }
@@ -1203,26 +1232,25 @@ mixer :: scope {
             s.step = s.rate as f64 / self.rate as f64;
             s.startMix = start;
             s.gain = Ramp.init(s.track.gain);
-            s.fade = .none;
-            s.sweeping = false;
-            s.filter = Biquad{};
+            s.fadeIn = null;
+            s.fadeOut = null;
+            s.high = Sweeper{};
+            s.low = Sweeper{};
             s.starving = false;
             s.starve = Ramp.init(1.0);
             s.last = Frame{ l = 0.0, r = 0.0 };
             s.phase.store(playing, .release);
         }
 
+        // A fade-in that this fade-out interrupts holds its gain and its
+        // high-pass from `start` on. A slot that already fades out keeps
+        // its fade.
         fadeOut :: (self: *Mixer, s: *Slot, start: u64, frames: i64, equalPower: bool, sweep: ?Sweep) {
-            s.fade = .fadeOut;
-            s.equalPower = equalPower;
-            s.fadeStart = start;
-            s.fadeFrames = if frames < 1 then 1 else frames;
+            if s.fadeOut != null { return; }
+            s.fadeOut = Fade{ start = start, frames = if frames < 1 then 1 else frames, equalPower = equalPower };
             if w := sweep {
-                s.sweeping = true;
-                s.highPass = false;
-                s.fromHz = w.lowFrom;
-                s.toHz = w.lowTo;
-                s.filter = Biquad{};
+                s.low = Sweeper{ on = true, fromHz = w.lowFrom, toHz = w.lowTo, wet = Ramp.init(0.0) };
+                s.low.wet.set(1.0, self.msFrames(blendMs));
             }
         }
 
@@ -1239,15 +1267,9 @@ mixer :: scope {
                 }
             }
             self.begin(incoming, start);
-            incoming.fade = .fadeIn;
-            incoming.equalPower = true;
-            incoming.fadeStart = start;
-            incoming.fadeFrames = frames;
+            incoming.fadeIn = Fade{ start = start, frames = frames, equalPower = true };
             if w := x.sweep {
-                incoming.sweeping = true;
-                incoming.highPass = true;
-                incoming.fromHz = w.highFrom;
-                incoming.toHz = w.highTo;
+                incoming.high = Sweeper{ on = true, highPass = true, fromHz = w.highFrom, toHz = w.highTo, wet = Ramp.init(1.0) };
             }
             self.lead = x.slot;
         }
@@ -1395,7 +1417,7 @@ mixer :: scope {
             finished := false;
             for i in from..n {
                 mix := blockStart + i as u64;
-                if s.sweeping and (i - from) % filterStep == 0 { self.moveFilter(s, mix, rate); }
+                if (s.high.on or s.low.on) and (i - from) % filterStep == 0 { moveFilters(s, mix, rate); }
                 held := s.starving and s.starve.done();
                 x := s.last;
                 if !held {
@@ -1425,35 +1447,36 @@ mixer :: scope {
                         break;
                     }
                 }
-                if s.sweeping { x = s.filter.process(x); }
+                x = s.low.process(s.high.process(x));
                 g := s.gain.next() * s.starve.next() * fadeGain(s, mix);
                 out[2 * i] += x.l * g;
                 out[2 * i + 1] += x.r * g;
-                if s.fade == .fadeOut and mix + 1 >= s.fadeStart + s.fadeFrames as u64 {
-                    finished = true;
-                    break;
+                if o := s.fadeOut {
+                    if mix + 1 >= o.start + o.frames as u64 {
+                        finished = true;
+                        break;
+                    }
                 }
-                if s.fade == .fadeIn and mix + 1 >= s.fadeStart + s.fadeFrames as u64 {
-                    s.fade = .none;
-                    s.sweeping = false;
+                if f := s.fadeIn {
+                    end := f.start + f.frames as u64;
+                    interrupted := false;
+                    if o := s.fadeOut { interrupted = o.start < end; }
+                    if mix + 1 >= end and !interrupted {
+                        s.fadeIn = null;
+                        if s.high.on { s.high.wet.set(0.0, self.msFrames(blendMs)); }
+                    }
                 }
             }
             s.taken.store(taken, .release);
             if finished {
                 s.song.store(songFrame(s) as u64, .release);
-                s.fade = .none;
-                s.sweeping = false;
+                s.fadeIn = null;
+                s.fadeOut = null;
+                s.high.on = false;
+                s.low.on = false;
                 s.phase.store(idle, .release);
                 if self.lead == index { self.lead = null; }
             }
-        }
-
-        moveFilter :: (self: *Mixer, s: *Slot, mix: u64, rate: f64) {
-            t := 0.0;
-            if mix > s.fadeStart { t = (mix - s.fadeStart) as f64 / s.fadeFrames as f64; }
-            if t > 1.0 { t = 1.0; }
-            hz := s.fromHz * math.pow(s.toHz / s.fromHz, t);
-            if s.highPass { s.filter.highPass(hz, 0.7071, rate); } else { s.filter.lowPass(hz, 0.7071, rate); }
         }
 
         renderVoice :: (self: *Mixer, $S: Type, v: *Voice, samples: []S, out: []f32, n: i64) {
@@ -1559,16 +1582,41 @@ mixer :: scope {
     // The song frame of slot `s`, from its first frame and the ring.
     private songFrame :: (s: *Slot) -> f64 => s.first as f64 + s.taken.load(.relaxed) as f64 + s.frac;
 
-    // The gain of the fade of `s` at mix frame `mix`.
+    // The share of fade `f` that the frames before mix frame `end` play.
+    private fadeDone :: (f: Fade, end: u64) -> f64 {
+        if end <= f.start { return 0.0; }
+        t := (end - f.start) as f64 / f.frames as f64;
+        return if t > 1.0 then 1.0 else t;
+    }
+
+    // The fade gain of `s` at mix frame `mix`: the gain of its fade-out
+    // times the gain of its fade-in, which holds from the start of the
+    // fade-out.
     private fadeGain :: (s: *Slot, mix: u64) -> f32 {
-        if s.fade == .none { return 1.0; }
-        t := 0.0;
-        if mix >= s.fadeStart { t = ((mix - s.fadeStart) as f64 + 1.0) / s.fadeFrames as f64; }
-        if t > 1.0 { t = 1.0; }
-        if s.fade == .fadeIn {
-            return if s.equalPower then math.sin(t * math.PI / 2.0) as f32 else t as f32;
+        g := 1.0;
+        end := mix + 1;
+        if o := s.fadeOut {
+            t := fadeDone(o, end);
+            g = if o.equalPower then math.cos(t * math.PI / 2.0) else 1.0 - t;
+            if o.start < end { end = o.start; }
         }
-        return if s.equalPower then math.cos(t * math.PI / 2.0) as f32 else (1.0 - t) as f32;
+        if f := s.fadeIn {
+            t := fadeDone(f, end);
+            g *= if f.equalPower then math.sin(t * math.PI / 2.0) else t;
+        }
+        return g as f32;
+    }
+
+    // Sets the cutoff of each sweep of `s` for mix frame `mix`.
+    private moveFilters :: (s: *Slot, mix: u64, rate: f64) {
+        end := mix;
+        if o := s.fadeOut {
+            if s.low.on { s.low.move(fadeDone(o, mix), rate); }
+            if o.start < end { end = o.start; }
+        }
+        if f := s.fadeIn {
+            if s.high.on { s.high.move(fadeDone(f, end), rate); }
+        }
     }
 
     private toSample :: ($S: Type, x: f32) -> S {

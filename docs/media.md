@@ -177,7 +177,10 @@ out := try audio.openOutput(48000, 2, *fill);
 - Crossfades: `crossfade` fades the lead slot out and a loaded slot in with
   equal power, now or on the next beat or bar of the lead track. A low-pass
   sweeps down over the outgoing slot, and a high-pass sweeps down over the
-  incoming slot. The mixer keeps the last song frame of each track, and
+  incoming slot. Each filter blends into and out of the signal over 20 ms.
+  A fade-out that interrupts a fade-in, from `stop` or from a second
+  crossfade, starts at the gain of the fade-in, and the high-pass of the
+  slot holds. The mixer keeps the last song frame of each track, and
   `load` with `.resume` seeks to it less the pre-roll of `Config`.
 - Ducking: `setDucking` lets the envelope of one bus, with attack and
   release times, lower another bus with a peaking cut in the mid band and a
