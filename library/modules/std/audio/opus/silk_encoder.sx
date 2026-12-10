@@ -148,8 +148,10 @@ silkenc :: scope {
         state: silk.Channel = .{};
         history: [HISTORY]f32 = ---;
         frames: i64 = 0;
-        pulseQ14: [silk.MAX_FRAME_LENGTH]i64 = ---;
         xq: [silk.MAX_FRAME_LENGTH]i64 = ---;
+        // The last errors of the synthesis filter's state, in Q14, which
+        // the quantiser shapes.
+        error: [MAX_ORDER]f64 = ---;
 
         reset :: (self: *Channel, fsKHz: i64) {
             self.state.reset();
@@ -157,6 +159,7 @@ silkenc :: scope {
             self.state.nbSubfr = 4;
             self.state.setFs(fsKHz, 48000);
             for i in 0..HISTORY { self.history[i] = 0; }
+            for i in 0..MAX_ORDER { self.error[i] = 0; }
             self.frames = 0;
         }
 
@@ -303,7 +306,9 @@ silkenc :: scope {
         }
 
         // Chooses the pulses of the frame: for each sample, the excitation
-        // that brings the synthesis filter's output nearest `x`.
+        // that brings the synthesis filter's output nearest `x` plus an
+        // error shaped by 1 / A(z / γ), which follows the spectral envelope
+        // and keeps the pulses at the level the gains set.
         quantise :: (self: *Channel, x: []f32) {
             st := *self.state;
             ctrl := *st.ctrl;
@@ -311,16 +316,30 @@ silkenc :: scope {
             offsetQ10 := QUANTIZATION_OFFSETS_Q10[(ix.signalType >> 1) * 2 + ix.quantOffsetType] as i64;
             order := st.lpcOrder;
             sub := st.subfrLength;
+            l := st.frameLength;
             lpc : [silk.MAX_FRAME_LENGTH + MAX_ORDER]i64 = ---;
-            for i in 0..MAX_ORDER { lpc[i] = st.sLPCQ14[i]; }
+            err : [silk.MAX_FRAME_LENGTH + MAX_ORDER]f64 = ---;
+            for i in 0..MAX_ORDER {
+                lpc[i] = st.sLPCQ14[i];
+                err[i] = self.error[i];
+            }
             prevGain := st.prevGainQ16;
             seed := ix.seed;
             for k in 0..st.nbSubfr {
                 a := ctrl.predCoefQ12[(k >> 1) * MAX_ORDER ..];
+                shaping : [MAX_ORDER]f64 = ---;
+                g := 1.0;
+                for t in 0..order {
+                    g *= 0.9;
+                    shaping[t] = a[t] as f64 / 4096.0 * g;
+                }
                 gainQ10 := ctrl.gainsQ16[k] >> 6;
                 if ctrl.gainsQ16[k] != prevGain {
                     adj := silk.div32VarQ(prevGain, ctrl.gainsQ16[k], 16);
-                    for i in 0..MAX_ORDER { lpc[k * sub + i] = silk.smulww(adj, lpc[k * sub + i]); }
+                    for i in 0..MAX_ORDER {
+                        lpc[k * sub + i] = silk.smulww(adj, lpc[k * sub + i]);
+                        err[k * sub + i] *= adj as f64 / 65536.0;
+                    }
                 }
                 prevGain = ctrl.gainsQ16[k];
                 for j in 0..sub {
@@ -331,7 +350,9 @@ silkenc :: scope {
                     predQ14 := silk.lshiftSat32(pred, 4);
                     // The state that gives `x[n]` at the output.
                     wantQ14 := x[n] as f64 * 16777216.0 / gainQ10 as f64;
-                    res := wantQ14 - predQ14 as f64;
+                    shaped := 0.0;
+                    for t in 0..order { shaped += shaping[t] * err[MAX_ORDER + n - t - 1]; }
+                    res := wantQ14 - predQ14 as f64 + shaped;
                     if seed < 0 { res = -res; }
                     p := math.floor((res - (offsetQ10 << 4) as f64) / 16384.0 + 0.5) as i64;
                     bestP := p;
@@ -353,9 +374,11 @@ silkenc :: scope {
                     if seed < 0 { e = -e; }
                     st.pulses[n] = bestP;
                     lpc[MAX_ORDER + n] = silk.sat32(e + predQ14);
+                    err[MAX_ORDER + n] = lpc[MAX_ORDER + n] as f64 - wantQ14;
                     seed = silk.w32(seed + bestP);
                 }
             }
+            for i in 0..MAX_ORDER { self.error[i] = err[l + i]; }
         }
 
         // Writes the indices of the frame (RFC 6716 §4.2.7), as
