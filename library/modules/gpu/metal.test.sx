@@ -91,6 +91,46 @@ inline if @host.os == .macos {
             setCullMode :: (self: *Self, mode: u64) {}
         }
     }
+
+    // A command queue whose render command encoders keep the bytes bound
+    // at each fragment buffer slot, and keep what the slots hold at each
+    // draw.
+    metalFragmentTest :: scope {
+        held : [GPU_FRAGMENT_CONSTANT_SLOTS]u64 = @default;
+        drawn : [4][GPU_FRAGMENT_CONSTANT_SLOTS]u64 = @default;
+        draws : i64 = 0;
+
+        SxStandInFragmentQueue :: @ObjcClass("SxStandInFragmentQueue", extends = NSObject) @export() {
+            commandBuffer :: (self: *Self) -> *void { SxStandInFragmentCommandBuffer.alloc().init() }
+        }
+
+        SxStandInFragmentCommandBuffer :: @ObjcClass("SxStandInFragmentCommandBuffer", extends = NSObject) @export() {
+            renderCommandEncoderWithDescriptor :: (self: *Self, pass: *void) -> *void {
+                held = @default;
+                SxStandInFragmentEncoder.alloc().init()
+            }
+            commit :: (self: *Self) {}
+            status :: (self: *Self) -> u64 { MTL_COMMAND_BUFFER_STATUS_COMPLETED }
+            waitUntilCompleted :: (self: *Self) {}
+        }
+
+        SxStandInFragmentEncoder :: @ObjcClass("SxStandInFragmentEncoder", extends = NSObject) @export() {
+            setFragmentBytes_length_atIndex :: (self: *Self, bytes: *void, length: u64, index: u64) { held[index] = length; }
+            setFragmentBuffer_offset_atIndex :: (self: *Self, buf: *void, offset: u64, index: u64) {
+                held[index] = (buf as *MTLBuffer).length() - offset;
+            }
+            drawPrimitives_vertexStart_vertexCount :: (self: *Self, prim: u64, start: u64, count: u64) {
+                drawn[draws] = held;
+                draws += 1;
+            }
+            setRenderPipelineState :: (self: *Self, state: *void) {}
+            setDepthStencilState :: (self: *Self, state: *void) {}
+            setFrontFacingWinding :: (self: *Self, winding: u64) {}
+            setCullMode :: (self: *Self, mode: u64) {}
+            setDepthStoreAction :: (self: *Self, action: u64) {}
+            endEncoding :: (self: *Self) {}
+        }
+    }
 }
 
 metalTest :: scope {
@@ -99,6 +139,40 @@ metalTest :: scope {
 using namespace metal;
 vertex float4 vmain(uint vid [[vertex_id]]) { return float4(0.0); }
 fragment float4 fmain() { return float4(1.0); }
+MSL;
+
+    // Fragment functions that read a light of 32 bytes at buffer 0; a table
+    // of 3456 bytes at buffer 0 and clips of 528 bytes at buffer 1, as the
+    // UI core stage does; and the clips at buffer 1 and taps of 96 bytes at
+    // buffer 2, as the UI blur stage does.
+    MSL_LIGHT :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Light { float4 direction; float4 color; };
+vertex float4 vmain(uint vid [[vertex_id]]) { return float4(0.0); }
+fragment float4 fmain(constant Light& light [[buffer(0)]]) { return light.color; }
+MSL;
+
+    MSL_TABLES :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Table { float4 cells[216]; };
+struct Clips { float4 head; float4 clips[32]; };
+vertex float4 vmain(uint vid [[vertex_id]]) { return float4(0.0); }
+fragment float4 fmain(constant Table& table [[buffer(0)]], constant Clips& clips [[buffer(1)]]) {
+    return table.cells[int(clips.head.x)] + clips.clips[int(clips.head.y)];
+}
+MSL;
+
+    MSL_TAPS :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Clips { float4 head; float4 clips[32]; };
+struct Taps { float4 taps[6]; };
+vertex float4 vmain(uint vid [[vertex_id]]) { return float4(0.0); }
+fragment float4 fmain(constant Clips& clips [[buffer(1)]], constant Taps& blur [[buffer(2)]]) {
+    return clips.clips[int(clips.head.x)] + blur.taps[int(blur.taps[0].y)];
+}
 MSL;
 
     MSL_MESH :: @string MSL
@@ -593,6 +667,65 @@ MSL;
             gpu.destroyRenderTarget(hidden);
             gpu.destroyRenderTarget(sampled);
             try g.expect("expected/metal_encoder_depth_store.txt");
+        }
+    } else {
+        try test.skip("Metal GPU tests run on macOS");
+    }
+}
+
+@test("an MSL source takes the sampler state of a slot where it declares a sampler argument at one, and none through a constexpr sampler") {
+    inline if @host.os == .macos {
+        try test.expect(metalTakesSlotSamplers("fragment float4 fmain(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { }"));
+        try test.expect(metalTakesSlotSamplers("sampler s [[ sampler(1) ]]"));
+        try test.expect(!metalTakesSlotSamplers("constexpr sampler s(coord::normalized, filter::linear); float4 c [[buffer(0)]];"));
+    } else {
+        try test.skip("Metal GPU tests run on macOS");
+    }
+}
+
+@test("MetalGPU draws with as many bytes at each fragment buffer slot as the shader reads there: a slot that holds fewer, or none, takes a zeroed buffer") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 64));
+            lit := gpu.createShader(metalTest.MSL_LIGHT, "");
+            tables := gpu.createShader(metalTest.MSL_TABLES, "");
+            taps := gpu.createShader(metalTest.MSL_TAPS, "");
+            try test.expect(lit != 0 and tables != 0 and taps != 0);
+            rt := try test.expectNonNull(gpu.createRenderTarget(8, 8, .rgba8, .none));
+            gpu.queue = metalFragmentTest.SxStandInFragmentQueue.alloc().init() as *void as *MTLCommandQueue;
+            metalFragmentTest.draws = 0;
+
+            light : [8]f32 = @default;
+            clips : [132]f32 = @default;
+            weights : [24]f32 = @default;
+            try test.expect(gpu.beginFrame(ClearColor.black()));
+            gpu.setShader(lit);
+            gpu.setFragmentConstants(0, *light[0], 32);
+            gpu.drawTriangles(0, 3);
+            gpu.setShader(tables);
+            gpu.setFragmentConstants(1, *clips[0], 528);
+            gpu.drawTriangles(0, 3);
+            try test.expect(gpu.beginPass(rt, ClearColor.black()));
+            gpu.setShader(taps);
+            gpu.setFragmentConstants(2, *weights[0], 96);
+            gpu.drawTriangles(0, 3);
+            gpu.endPass();
+            gpu.endFrame(0.0);
+
+            try test.expectEqual(metalFragmentTest.draws, 3);
+            try test.expectEqual(metalFragmentTest.drawn[0][0], 32);
+            try test.expect(metalFragmentTest.drawn[1][0] >= 3456);
+            try test.expectEqual(metalFragmentTest.drawn[1][1], 528);
+            try test.expect(metalFragmentTest.drawn[2][1] >= 528);
+            try test.expectEqual(metalFragmentTest.drawn[2][2], 96);
+
+            gpu.destroyRenderTarget(rt);
+            gpu.destroyShader(taps);
+            gpu.destroyShader(tables);
+            gpu.destroyShader(lit);
         }
     } else {
         try test.skip("Metal GPU tests run on macOS");

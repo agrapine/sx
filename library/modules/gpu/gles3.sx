@@ -10,8 +10,8 @@
 // Conventions:
 //   - One shared VAO with the renderer's fixed 16-float layout
 //     (pos2 / uv2 / color4 / params4 / stroke4 = 64 bytes, attribute
-//     locations 0-4).
-//     `setVertexBuffer` rebinds the VBO against this VAO each time.
+//     locations 0-4), and one VAO for each mesh layout. A VAO's attributes
+//     are pointed at a buffer only when the buffer it reads changes.
 //   - `setVertexConstants(slot=1, data, 64)` is treated as the 4x4
 //     projection matrix and uploaded via `glUniformMatrix4fv(uProj)`,
 //     matching the renderer.sx shader contract. Other slots are no-ops.
@@ -94,6 +94,22 @@ Gles3BufferSlot :: struct {
     readBefore: i64 = 0;
 }
 
+// The buffers a vertex array's attributes read and its element buffer, 0
+// for none. A VAO holds what was bound when its attributes were pointed, so
+// a buffer deleted and a later one of the same name are told apart by
+// clearing its name here when it is deleted.
+Gles3VaoBuffers :: struct {
+    vertices: u32 = 0;
+    instances: u32 = 0;
+    indices: u32 = 0;
+
+    forget :: (self: *Gles3VaoBuffers, name: u32) {
+        if self.vertices == name { self.vertices = 0; }
+        if self.instances == name { self.instances = 0; }
+        if self.indices == name { self.indices = 0; }
+    }
+}
+
 Gles3ShaderSlot :: struct {
     program: u32 = 0;
     projLoc: i32 = 0 - 1;
@@ -112,6 +128,10 @@ GLES3_TEXTURE_UNIFORMS : [GPU_TEXTURE_SLOTS][*:0]u8 : .[
 // The texture unit uploads bind on. No slot samples from it, so creating
 // or updating a texture leaves every slot's texture in place.
 GLES3_UPLOAD_UNIT :u32: GPU_TEXTURE_SLOTS;
+
+// The bytes the store of a fragment-constant slot holds at the least: the
+// most the GPU protocol hands over.
+GLES3_FRAGMENT_BLOCK_BYTES :i64: 4096;
 
 // The uniform block of each fragment-constant slot.
 GLES3_FRAGMENT_BLOCKS : [GPU_FRAGMENT_CONSTANT_SLOTS][*:0]u8 : .[
@@ -134,6 +154,11 @@ Gles3Gpu :: struct {
     // MeshVertex plus MeshInstance layout for drawIndexedInstanced, a
     // fourth attribute configuration kept apart like the other three.
     instanceVao: u32 = 0;
+    // What each of the four reads.
+    vaoReads: Gles3VaoBuffers = .{};
+    meshVaoReads: Gles3VaoBuffers = .{};
+    skinVaoReads: Gles3VaoBuffers = .{};
+    instanceVaoReads: Gles3VaoBuffers = .{};
 
     currentShader: u32 = 0;
     // The buffer the draws read vertices from, and the one
@@ -446,6 +471,10 @@ impl GPU for Gles3Gpu {
         glGenVertexArrays(1, *self.meshVao);
         glGenVertexArrays(1, *self.skinVao);
         glGenVertexArrays(1, *self.instanceVao);
+        self.vaoReads = .{};
+        self.meshVaoReads = .{};
+        self.skinVaoReads = .{};
+        self.instanceVaoReads = .{};
 
         glGenSamplers(4, *self.samplers[0]);
         gles3ConfigureSampler(self.samplers[0], GL_CLAMP_TO_EDGE, false);
@@ -459,6 +488,15 @@ impl GPU for Gles3Gpu {
         }
 
         glGenBuffers(GPU_FRAGMENT_CONSTANT_SLOTS, *self.fragmentUbos[0]);
+        // A draw reads each uniform block its program declares, including
+        // one whose slot setFragmentConstants has not filled.
+        slot : u32 = 0;
+        while slot < GPU_FRAGMENT_CONSTANT_SLOTS {
+            glBindBuffer(GL_UNIFORM_BUFFER, self.fragmentUbos[slot]);
+            glBufferData(GL_UNIFORM_BUFFER, GLES3_FRAGMENT_BLOCK_BYTES, null, GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, slot, self.fragmentUbos[slot]);
+            slot += 1;
+        }
 
         gles3ApplyBlendMode(self);
         gles3ApplyCullMode(self);
@@ -610,8 +648,10 @@ impl GPU for Gles3Gpu {
         // element-buffer touch to meshVao so `vao` keeps its own.
         glBindVertexArray(self.meshVao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
+        self.meshVaoReads.indices = b;
         if !gles3Store(GL_ELEMENT_ARRAY_BUFFER, sizeBytes) {
             glDeleteBuffers(1, *b);
+            self.meshVaoReads.indices = 0;
             return 0;
         }
         self.indices.append(b);
@@ -625,6 +665,7 @@ impl GPU for Gles3Gpu {
         if sizeBytes <= 0 { return; }
         glBindVertexArray(self.meshVao);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf);
+        self.meshVaoReads.indices = buf;
         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeBytes, data);
     }
 
@@ -656,6 +697,9 @@ impl GPU for Gles3Gpu {
         }
         glBufferSubData(GL_ARRAY_BUFFER, byteOffset, sizeBytes, data);
     }
+
+    // GLES3 maps a buffer for no longer than one write.
+    bufferContents :: (self: *Gles3Gpu, handle: BufferHandle) -> ?[]u8 => null;
 
     bufferInFlight :: (self: *Gles3Gpu, handle: BufferHandle) -> bool {
         slot := gles3LookupBuffer(self, handle) ?? { return false; };
@@ -747,6 +791,7 @@ impl GPU for Gles3Gpu {
         slot := gles3LookupBuffer(self, handle) ?? { return; };
         if self.vertices == handle { self.vertices = null; }
         if self.instances == handle { self.instances = null; }
+        gles3Forget(self, slot.name);
         glDeleteBuffers(1, *slot.name);
         self.buffers.items[handle - 1] = null;
     }
@@ -755,6 +800,7 @@ impl GPU for Gles3Gpu {
         buf := gles3LookupIndex(self, handle);
         if buf == 0 { return; }
         if self.currentIbo == buf { self.currentIbo = 0; }
+        gles3Forget(self, buf);
         glDeleteBuffers(1, *buf);
         self.indices.items[handle - 1] = 0;
     }
@@ -793,12 +839,12 @@ impl GPU for Gles3Gpu {
     setVertexBuffer :: (self: *Gles3Gpu, handle: BufferHandle) {
         slot := gles3LookupBuffer(self, handle) ?? { return; };
         self.vertices = handle;
+        if self.vaoReads.vertices == slot.name { return; }
         glBindVertexArray(self.vao);
         glBindBuffer(GL_ARRAY_BUFFER, slot.name);
         // glVertexAttribPointer captures the currently-bound
-        // GL_ARRAY_BUFFER into the VAO state. Reconfigure each frame
-        // so the VAO knows about the live buffer; otherwise drawing
-        // sources attribs from the zero-buffer (invisible geometry).
+        // GL_ARRAY_BUFFER into the VAO state.
+        self.vaoReads.vertices = slot.name;
         glVertexAttribPointer(0, 2, GL_FLOAT, 0, 64, null);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(1, 2, GL_FLOAT, 0, 64, glOffset(8));
@@ -861,7 +907,10 @@ impl GPU for Gles3Gpu {
         if sizeBytes <= 0 { return; }
         ubo := self.fragmentUbos[slot];
         glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-        glBufferData(GL_UNIFORM_BUFFER, sizeBytes, data, GL_DYNAMIC_DRAW);
+        // A draw reads the whole block its program declares at the slot,
+        // also after a smaller block filled it.
+        glBufferData(GL_UNIFORM_BUFFER, math.max(sizeBytes, GLES3_FRAGMENT_BLOCK_BYTES), null, GL_DYNAMIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeBytes, data);
         glBindBufferBase(GL_UNIFORM_BUFFER, slot, ubo);
     }
 
@@ -920,15 +969,21 @@ impl GPU for Gles3Gpu {
         self.markRead(vbo);
 
         glBindVertexArray(self.meshVao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
-        // MeshVertex: position at 0, normal at 12, uv at 24, stride 32.
-        glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(1, 3, GL_FLOAT, 0, 32, glOffset(12));
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(2, 2, GL_FLOAT, 0, 32, glOffset(24));
-        glEnableVertexAttribArray(2);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+        if self.meshVaoReads.vertices != vbo.name {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
+            // MeshVertex: position at 0, normal at 12, uv at 24, stride 32.
+            glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 3, GL_FLOAT, 0, 32, glOffset(12));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(2, 2, GL_FLOAT, 0, 32, glOffset(24));
+            glEnableVertexAttribArray(2);
+            self.meshVaoReads.vertices = vbo.name;
+        }
+        if self.meshVaoReads.indices != self.currentIbo {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+            self.meshVaoReads.indices = self.currentIbo;
+        }
 
         glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, glOffset((indexOffset * 4) as usize));
     }
@@ -944,25 +999,33 @@ impl GPU for Gles3Gpu {
         self.markRead(instances);
 
         glBindVertexArray(self.instanceVao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
-        glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(1, 3, GL_FLOAT, 0, 32, glOffset(12));
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(2, 2, GL_FLOAT, 0, 32, glOffset(24));
-        glEnableVertexAttribArray(2);
-
-        // MeshInstance: transform columns at 0, 16, 32, 48, colour at 64,
-        // stride 80.
-        glBindBuffer(GL_ARRAY_BUFFER, instances.name);
-        loc : u32 = 3;
-        while loc < 8 {
-            glVertexAttribPointer(loc, 4, GL_FLOAT, 0, 80, glOffset(((loc - 3) * 16) as usize));
-            glEnableVertexAttribArray(loc);
-            glVertexAttribDivisor(loc, 1);
-            loc += 1;
+        if self.instanceVaoReads.vertices != vbo.name {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
+            glVertexAttribPointer(0, 3, GL_FLOAT, 0, 32, null);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 3, GL_FLOAT, 0, 32, glOffset(12));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(2, 2, GL_FLOAT, 0, 32, glOffset(24));
+            glEnableVertexAttribArray(2);
+            self.instanceVaoReads.vertices = vbo.name;
         }
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+        if self.instanceVaoReads.instances != instances.name {
+            // MeshInstance: transform columns at 0, 16, 32, 48, colour at
+            // 64, stride 80.
+            glBindBuffer(GL_ARRAY_BUFFER, instances.name);
+            loc : u32 = 3;
+            while loc < 8 {
+                glVertexAttribPointer(loc, 4, GL_FLOAT, 0, 80, glOffset(((loc - 3) * 16) as usize));
+                glEnableVertexAttribArray(loc);
+                glVertexAttribDivisor(loc, 1);
+                loc += 1;
+            }
+            self.instanceVaoReads.instances = instances.name;
+        }
+        if self.instanceVaoReads.indices != self.currentIbo {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+            self.instanceVaoReads.indices = self.currentIbo;
+        }
 
         glDrawElementsInstanced(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, glOffset((indexOffset * 4) as usize), instanceCount);
     }
@@ -976,20 +1039,26 @@ impl GPU for Gles3Gpu {
         self.markRead(vbo);
 
         glBindVertexArray(self.skinVao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
-        // SkinnedVertex: position at 0, normal at 12, uv at 24, joints at
-        // 32, weights at 48, stride 64.
-        glVertexAttribPointer(0, 3, GL_FLOAT, 0, 64, null);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(1, 3, GL_FLOAT, 0, 64, glOffset(12));
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(2, 2, GL_FLOAT, 0, 64, glOffset(24));
-        glEnableVertexAttribArray(2);
-        glVertexAttribPointer(3, 4, GL_FLOAT, 0, 64, glOffset(32));
-        glEnableVertexAttribArray(3);
-        glVertexAttribPointer(4, 4, GL_FLOAT, 0, 64, glOffset(48));
-        glEnableVertexAttribArray(4);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+        if self.skinVaoReads.vertices != vbo.name {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo.name);
+            // SkinnedVertex: position at 0, normal at 12, uv at 24, joints
+            // at 32, weights at 48, stride 64.
+            glVertexAttribPointer(0, 3, GL_FLOAT, 0, 64, null);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 3, GL_FLOAT, 0, 64, glOffset(12));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(2, 2, GL_FLOAT, 0, 64, glOffset(24));
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(3, 4, GL_FLOAT, 0, 64, glOffset(32));
+            glEnableVertexAttribArray(3);
+            glVertexAttribPointer(4, 4, GL_FLOAT, 0, 64, glOffset(48));
+            glEnableVertexAttribArray(4);
+            self.skinVaoReads.vertices = vbo.name;
+        }
+        if self.skinVaoReads.indices != self.currentIbo {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.currentIbo);
+            self.skinVaoReads.indices = self.currentIbo;
+        }
 
         if shader := gles3ShaderInUse(self) {
             if shader.bonesLoc >= 0 and shader.paletteSerial != self.paletteSerial {
@@ -1106,6 +1175,15 @@ gles3ShaderInUse :: (self: *Gles3Gpu) -> ?*Gles3ShaderSlot {
     if self.currentShader == 0 { return null; }
     if self.currentShader > self.shaders.len { return null; }
     *self.shaders.items[self.currentShader - 1]
+}
+
+// Clears the buffer `name`, which is being deleted, from what the vertex
+// arrays read.
+gles3Forget :: (self: *Gles3Gpu, name: u32) {
+    self.vaoReads.forget(name);
+    self.meshVaoReads.forget(name);
+    self.skinVaoReads.forget(name);
+    self.instanceVaoReads.forget(name);
 }
 
 // The entry of buffer `handle`; null for 0, a handle past the table or a
