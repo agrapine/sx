@@ -1,4 +1,4 @@
-// The range decoder of RFC 6716 §4.1, which CELT and SILK share.
+// The range decoder and encoder of RFC 6716 §4.1, which CELT and SILK share.
 
 range :: scope {
     ilog :: (x: u32) -> i64 {
@@ -185,6 +185,244 @@ range :: scope {
             hi := fl + fs;
             self.update(fl, if hi < 32768 then hi else 32768, 32768);
             return val;
+        }
+    }
+
+    // Writes the symbols that `Decoder` reads into `buf`: the range coded
+    // bytes from the front, the raw bits of `bits` from the back.
+    Encoder :: struct {
+        buf: []u8;
+        offs: i64 = 0;
+        endOffs: i64 = 0;
+        endWindow: u32 = 0;
+        nendBits: i64 = 0;
+        nbitsTotal: i64 = 33;
+        rng: u32 = 0x80000000;
+        val: u32 = 0;
+        rem: i64 = -1;
+        ext: i64 = 0;
+        // Set when the symbols do not fit in `buf`.
+        overflow: bool = false;
+
+        init :: (buf: []u8) -> Encoder => Encoder{ buf = buf };
+
+        storage :: (self: *Encoder) -> i64 => self.buf.len;
+
+        writeByte :: (self: *Encoder, v: i64) {
+            if self.offs + self.endOffs >= self.buf.len {
+                self.overflow = true;
+                return;
+            }
+            self.buf[self.offs] = (v & 255) as u8;
+            self.offs += 1;
+        }
+
+        writeByteAtEnd :: (self: *Encoder, v: u32) {
+            if self.offs + self.endOffs >= self.buf.len {
+                self.overflow = true;
+                return;
+            }
+            self.endOffs += 1;
+            self.buf[self.buf.len - self.endOffs] = (v & 255) as u8;
+        }
+
+        carryOut :: (self: *Encoder, c: i64) {
+            if c != 255 {
+                carry := c >> 8;
+                if self.rem >= 0 { self.writeByte(self.rem + carry); }
+                if self.ext > 0 {
+                    sym := (255 + carry) & 255;
+                    while self.ext > 0 {
+                        self.writeByte(sym);
+                        self.ext -= 1;
+                    }
+                }
+                self.rem = c & 255;
+            } else {
+                self.ext += 1;
+            }
+        }
+
+        normalize :: (self: *Encoder) {
+            while self.rng <= 0x800000 {
+                self.carryOut((self.val >> 23) as i64);
+                self.val = (self.val << 8) & 0x7fffffff;
+                self.rng = self.rng << 8;
+                self.nbitsTotal += 8;
+            }
+        }
+
+        // Codes the symbol of cumulative frequencies [fl, fh) out of `ft`.
+        encode :: (self: *Encoder, fl: u32, fh: u32, ft: u32) {
+            r := self.rng / ft;
+            if fl > 0 {
+                self.val += self.rng - r * (ft - fl);
+                self.rng = r * (fh - fl);
+            } else {
+                self.rng -= r * (ft - fh);
+            }
+            self.normalize();
+        }
+
+        encodeBin :: (self: *Encoder, fl: u32, fh: u32, bits: i64) {
+            r := self.rng >> bits as u32;
+            ft : u32 = 1 << bits as u32;
+            if fl > 0 {
+                self.val += self.rng - r * (ft - fl);
+                self.rng = r * (fh - fl);
+            } else {
+                self.rng -= r * (ft - fh);
+            }
+            self.normalize();
+        }
+
+        bitLogp :: (self: *Encoder, v: bool, logp: i64) {
+            r := self.rng;
+            s := r >> logp as u32;
+            r -= s;
+            if v { self.val += r; }
+            self.rng = if v then s else r;
+            self.normalize();
+        }
+
+        icdf :: (self: *Encoder, sym: i64, table: []u8, ftb: i64) {
+            r := self.rng >> ftb as u32;
+            if sym > 0 {
+                self.val += self.rng - r * table[sym - 1] as u32;
+                self.rng = r * (table[sym - 1] as u32 - table[sym] as u32);
+            } else {
+                self.rng -= r * table[sym] as u32;
+            }
+            self.normalize();
+        }
+
+        uint :: (self: *Encoder, fl: u32, total: u32) {
+            ft := total - 1;
+            ftb := ilog(ft);
+            if ftb > 8 {
+                ftb -= 8;
+                ft1 := (ft >> ftb as u32) + 1;
+                f := fl >> ftb as u32;
+                self.encode(f, f + 1, ft1);
+                self.bits(fl & ((1 << ftb as u32) - 1), ftb);
+            } else {
+                self.encode(fl, fl + 1, ft + 1);
+            }
+        }
+
+        bits :: (self: *Encoder, fl: u32, n: i64) {
+            window := self.endWindow;
+            used := self.nendBits;
+            if used + n > 32 {
+                while true {
+                    self.writeByteAtEnd(window & 255);
+                    window = window >> 8;
+                    used -= 8;
+                    if used < 8 { break; }
+                }
+            }
+            window |= fl << used as u32;
+            used += n;
+            self.endWindow = window;
+            self.nendBits = used;
+            self.nbitsTotal += n;
+        }
+
+        tell :: (self: *Encoder) -> i64 => self.nbitsTotal - ilog(self.rng);
+
+        tellFrac :: (self: *Encoder) -> i64 {
+            correction : [8]u32 : .[35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+            nbits := self.nbitsTotal << 3;
+            l := ilog(self.rng);
+            r := self.rng >> (l - 16) as u32;
+            b := ((r >> 12) - 8) as i64;
+            if r > correction[b] { b += 1; }
+            return nbits - ((l << 3) + b);
+        }
+
+        // Codes `value` with the Laplace distribution that `Decoder.laplace`
+        // reads, and returns the value coded, which is clamped where the
+        // distribution ends.
+        laplace :: (self: *Encoder, value: i64, fs0: u32, decay: u32) -> i64 {
+            fl : u32 = 0;
+            fs := fs0;
+            val := value;
+            if val != 0 {
+                s : i64 = if val < 0 then -1 else 0;
+                val = (val + s) ^ s;
+                fl = fs;
+                fs = (32768 - 32 - fs) * (16384 - decay) >> 15;
+                i : i64 = 1;
+                while fs > 0 and i < val {
+                    fs *= 2;
+                    fl += fs + 2;
+                    fs = (fs * decay) >> 15;
+                    i += 1;
+                }
+                if fs == 0 {
+                    ndiMax := (32768 - fl as i64 - s) >> 1;
+                    di := if val - i < ndiMax - 1 then val - i else ndiMax - 1;
+                    fl += (2 * di + 1 + s) as u32;
+                    fs = if 32768 - fl < 1 then 32768 - fl else 1;
+                    val = (i + di + s) ^ s;
+                } else {
+                    fs += 1;
+                    if s == 0 { fl += fs; }
+                    val = value;
+                }
+                self.encodeBin(fl, fl + fs, 15);
+                return val;
+            }
+            self.encodeBin(fl, fl + fs, 15);
+            return 0;
+        }
+
+        // Moves the raw bits at the back of the buffer so that the coded
+        // frame takes `size` bytes.
+        shrink :: (self: *Encoder, size: i64) {
+            for i in 0..self.endOffs { self.buf[size - self.endOffs + i] = self.buf[self.buf.len - self.endOffs + i]; }
+            self.buf = self.buf[0..size];
+        }
+
+        // Flushes the coder: the frame then takes all of `buf`, with the
+        // unused bytes between the two ends set to zero.
+        done :: (self: *Encoder) {
+            l := 32 - ilog(self.rng);
+            msk : u32 = 0x7fffffff >> l as u32;
+            end := (self.val + msk) & ~msk;
+            if (end | msk) >= self.val + self.rng {
+                l += 1;
+                msk = msk >> 1;
+                end = (self.val + msk) & ~msk;
+            }
+            while l > 0 {
+                self.carryOut((end >> 23) as i64);
+                end = (end << 8) & 0x7fffffff;
+                l -= 8;
+            }
+            if self.rem >= 0 or self.ext > 0 { self.carryOut(0); }
+            window := self.endWindow;
+            used := self.nendBits;
+            while used >= 8 {
+                self.writeByteAtEnd(window & 255);
+                window = window >> 8;
+                used -= 8;
+            }
+            if !self.overflow {
+                for i in self.offs .. self.buf.len - self.endOffs { self.buf[i] = 0; }
+                if used > 0 {
+                    if self.endOffs >= self.buf.len {
+                        self.overflow = true;
+                    } else {
+                        l = -l;
+                        if self.offs + self.endOffs >= self.buf.len and l < used {
+                            window &= ((1 << l as u32) - 1);
+                            self.overflow = true;
+                        }
+                        self.buf[self.buf.len - self.endOffs - 1] |= (window & 255) as u8;
+                    }
+                }
+            }
         }
     }
 }

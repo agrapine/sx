@@ -14,6 +14,7 @@ opus :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/math.sx";
+    @import "modules/std/list.sx";
     @import "modules/std/audio/ogg.sx";
     @import "modules/std/audio/opus/range.sx";
     @import "modules/std/audio/opus/celt.sx";
@@ -608,5 +609,173 @@ opus :: scope {
             for i in n * self.head.channels .. count * self.head.channels { out[i] = 0; }
             return out;
         }
+    }
+
+    // ── Encoding ─────────────────────────────────────────────────────
+
+    // Samples per channel of the frames `Encoder` codes: 20 ms at 48 kHz.
+    FRAME :: 960;
+
+    EncoderOptions :: struct {
+        stereo: bool = true;
+        // Bits per second of the packets: of each packet with `vbr` off,
+        // of their mean with it on.
+        bitrate: i64 = 96000;
+        mode: Mode = .celt;
+        // CELT: narrow, wide, superwide or full; SILK: narrow, medium or
+        // wide; Hybrid: superwide or full.
+        bandwidth: Bandwidth = .full;
+        vbr: bool = false;
+    }
+
+    // Encodes 20 ms frames of 48 kHz samples into Opus packets of one mode,
+    // and allocates nothing per frame.
+    Encoder :: struct {
+        options: EncoderOptions;
+        channels: i64;
+        celt: celt.Encoder;
+        // The range coder state after the last packet, which a decoder
+        // matches on a correct decode.
+        finalRange: u32 = 0;
+
+        init :: (options: EncoderOptions) -> (Encoder, !Error) {
+            mode := options.mode;
+            bw := options.bandwidth;
+            if mode == .celt and bw == .medium { raise .Unsupported; }
+            if mode == .silk and bw != .narrow and bw != .medium and bw != .wide { raise .Unsupported; }
+            if mode == .hybrid and bw != .superwide and bw != .full { raise .Unsupported; }
+            if options.bitrate < 6000 or options.bitrate > 510000 { raise .Unsupported; }
+            channels : i64 = if options.stereo then 2 else 1;
+            e := Encoder{ options = options, channels = channels, celt = celt.Encoder.init(channels) };
+            e.celt.end = celtEnd(bw);
+            e.celt.start = if mode == .hybrid then 17 else 0;
+            return e;
+        }
+
+        reset :: (self: *Encoder) {
+            self.celt.reset();
+            self.finalRange = 0;
+        }
+
+        // The samples per channel at 48 kHz by which the decoded audio lags
+        // the input: the pre-skip of an Ogg Opus stream.
+        lookahead :: (self: *Encoder) -> i64 => celt.OVERLAP;
+
+        // The table of contents byte of the packets.
+        toc :: (self: *Encoder) -> u8 {
+            bw := self.options.bandwidth;
+            config : i64 = 0;
+            if self.options.mode == .silk {
+                config = 4 * (if bw == .narrow then 0 else if bw == .medium then 1 else 2) + 1;
+            } else if self.options.mode == .hybrid {
+                config = if bw == .full then 15 else 13;
+            } else {
+                config = 16 + 4 * (if bw == .narrow then 0 else if bw == .wide then 1 else if bw == .superwide then 2 else 3) + 3;
+            }
+            return (config << 3 | (if self.channels == 2 then 4 else 0)) as u8;
+        }
+
+        // Encodes `FRAME` samples per channel of `pcm`, interleaved and in
+        // [-1, 1], into `out` and returns the packet's length. An `out` of
+        // fewer than 1276 bytes raises `.Buffer`.
+        encode :: (self: *Encoder, pcm: []f32, out: []u8) -> (i64, !Error) {
+            if out.len < 1276 { raise .Buffer; }
+            if pcm.len < FRAME * self.channels { raise .Buffer; }
+            self.celt.analyse(pcm, FRAME);
+            bytes := self.frameBytes();
+            out[0] = self.toc();
+            enc := range.Encoder.init(out[1 .. 1 + bytes]);
+            self.celt.code(*enc, bytes);
+            enc.done();
+            self.finalRange = enc.rng;
+            return 1 + bytes;
+        }
+
+        // The bytes of the next frame after the TOC byte.
+        frameBytes :: (self: *Encoder) -> i64 {
+            bytes := self.options.bitrate / 400;
+            if self.options.vbr and self.options.mode == .celt {
+                if self.celt.transient { bytes = bytes * 5 / 4; }
+            }
+            bytes -= 1;
+            return if bytes < 2 then 2 else if bytes > 1275 then 1275 else bytes;
+        }
+    }
+
+    celtEnd :: (bw: Bandwidth) -> i64 => if bw == .narrow then 13 else if bw == .medium or bw == .wide then 17 else if bw == .superwide then 19 else 21;
+
+    // The packets of `encodeSamples`, one after another in `bytes`.
+    Packets :: struct {
+        bytes: List(u8) = .{};
+        ends: List(i64) = .{};
+        // Samples per channel at 48 kHz to drop from the decoded start.
+        preSkip: i64 = 0;
+        // Samples per channel of the input.
+        samples: i64 = 0;
+
+        deinit :: (self: *Packets) {
+            self.bytes.deinit();
+            self.ends.deinit();
+        }
+
+        count :: (self: *Packets) -> i64 => self.ends.len;
+
+        packet :: (self: *Packets, i: i64) -> string {
+            start := if i == 0 then 0 else self.ends.items[i - 1];
+            return self.bytes.items[start .. self.ends.items[i]];
+        }
+    }
+
+    // Encodes `samples`, interleaved by the channel count of `options`,
+    // into packets of 20 ms. The last packets hold the lookahead and the
+    // padding of the last frame, which a decoder drops by `samples`.
+    encodeSamples :: (samples: []f32, options: EncoderOptions) -> (Packets, !Error) {
+        init := try Encoder.init(options);
+        enc := mem.make(context.allocator, init);
+        defer mem.free(context.allocator, enc);
+        ch := enc.channels;
+        n := samples.len / ch;
+        result := Packets{ preSkip = enc.lookahead(), samples = n };
+        frame : [2 * FRAME]f32 = ---;
+        packet : [1276]u8 = ---;
+        at : i64 = 0;
+        while at < n + result.preSkip {
+            for i in 0..FRAME * ch {
+                k := at * ch + i;
+                frame[i] = if k < n * ch then samples[k] else 0;
+            }
+            len := enc.encode(frame[0 .. FRAME * ch], packet[0..]) catch |e| {
+                result.deinit();
+                raise e;
+            };
+            for i in 0..len { result.bytes.append(packet[i]); }
+            result.ends.append(result.bytes.len);
+            at += FRAME;
+        }
+        return result;
+    }
+
+    // Encodes `samples` into an Ogg Opus stream of serial number `serial`
+    // in a new buffer from `context.allocator`. Its final granule position
+    // gives the decoder the exact sample count of `samples`.
+    encodeOgg :: (samples: []f32, options: EncoderOptions, serial: u32 = 0x5358) -> ([]u8, !Error) {
+        packets := try encodeSamples(samples, options);
+        defer packets.deinit();
+        w := ogg.Writer{ serial = serial };
+        defer w.deinit();
+        ch : i64 = if options.stereo then 2 else 1;
+        head := ogg.opusHeadPacket(ch, packets.preSkip, 48000, 0);
+        w.packet(head[0..], 0, flush = true);
+        tags := ogg.opusTagsPacket("sx std.audio.opus");
+        defer mem.free(context.allocator, tags);
+        w.packet(tags, 0, flush = true);
+        granule : u64 = 0;
+        end := (packets.preSkip + packets.samples) as u64;
+        for i in 0..packets.count() {
+            granule += FRAME as u64;
+            last := i == packets.count() - 1;
+            w.packet(packets.packet(i), if last then end else granule, last = last);
+        }
+        return w.take();
     }
 }

@@ -616,6 +616,15 @@ celt :: scope {
 
     // ── Allocation (§4.3.3) ──────────────────────────────────────────
 
+    // Where an allocation reads the decisions the encoder signals: from
+    // `dec`, or the encoder's own choices, written to `enc`.
+    AllocCoder :: struct {
+        dec: ?*range.Decoder = null;
+        enc: ?*range.Encoder = null;
+        intensity: i64 = 0;
+        dualStereo: bool = false;
+    }
+
     Allocation :: struct {
         codedBands: i64;
         intensity: i64;
@@ -623,7 +632,7 @@ celt :: scope {
         balance: i64;
     }
 
-    computeAllocation :: (start: i64, end: i64, offsets: []i64, cap: []i64, trim: i64, total0: i64, pulses: []i64, ebits: []i64, finePriority: []i64, c: i64, lm: i64, dec: *range.Decoder) -> Allocation {
+    computeAllocation :: (start: i64, end: i64, offsets: []i64, cap: []i64, trim: i64, total0: i64, pulses: []i64, ebits: []i64, finePriority: []i64, c: i64, lm: i64, coder: AllocCoder) -> Allocation {
         total := imax(total0, 0);
         len : i64 = NB_EBANDS;
         skipStart := start;
@@ -688,10 +697,10 @@ celt :: scope {
             bits1[j] = b1;
             bits2[j] = b2;
         }
-        return interpBits2Pulses(start, end, skipStart, bits1[0..], bits2[0..], thresh[0..], cap, total, skipRsv, intensityRsv, dualRsv, pulses, ebits, finePriority, c, lm, dec);
+        return interpBits2Pulses(start, end, skipStart, bits1[0..], bits2[0..], thresh[0..], cap, total, skipRsv, intensityRsv, dualRsv, pulses, ebits, finePriority, c, lm, coder);
     }
 
-    interpBits2Pulses :: (start: i64, end: i64, skipStart: i64, bits1: []i64, bits2: []i64, thresh: []i64, cap: []i64, total0: i64, skipRsv: i64, intensityRsv0: i64, dualRsv0: i64, bits: []i64, ebits: []i64, finePriority: []i64, c: i64, lm: i64, dec: *range.Decoder) -> Allocation {
+    interpBits2Pulses :: (start: i64, end: i64, skipStart: i64, bits1: []i64, bits2: []i64, thresh: []i64, cap: []i64, total0: i64, skipRsv: i64, intensityRsv0: i64, dualRsv0: i64, bits: []i64, ebits: []i64, finePriority: []i64, c: i64, lm: i64, coder: AllocCoder) -> Allocation {
         total := total0;
         intensityRsv := intensityRsv0;
         dualRsv := dualRsv0;
@@ -747,7 +756,14 @@ celt :: scope {
             bandWidth := (EBANDS[codedBands] - EBANDS[j]) as i64;
             bandBits := bits[j] + percoeff * bandWidth + rem;
             if bandBits >= imax(thresh[j], allocFloor + 8) {
-                if dec.bitLogp(1) { break; }
+                keep := false;
+                if e := coder.enc {
+                    keep = true;
+                    e.bitLogp(true, 1);
+                } else if d := coder.dec {
+                    keep = d.bitLogp(1);
+                }
+                if keep { break; }
                 psum += 8;
                 bandBits -= 8;
             }
@@ -764,14 +780,26 @@ celt :: scope {
         }
         intensity : i64 = 0;
         if intensityRsv > 0 {
-            intensity = start + dec.uint((codedBands + 1 - start) as u32) as i64;
+            if e := coder.enc {
+                intensity = imax(start, imin(coder.intensity, codedBands));
+                e.uint((intensity - start) as u32, (codedBands + 1 - start) as u32);
+            } else if d := coder.dec {
+                intensity = start + d.uint((codedBands + 1 - start) as u32) as i64;
+            }
         }
         if intensity <= start {
             total += dualRsv;
             dualRsv = 0;
         }
         dualStereo := false;
-        if dualRsv > 0 { dualStereo = dec.bitLogp(1); }
+        if dualRsv > 0 {
+            if e := coder.enc {
+                dualStereo = coder.dualStereo;
+                e.bitLogp(dualStereo, 1);
+            } else if d := coder.dec {
+                dualStereo = d.bitLogp(1);
+            }
+        }
         left := total - psum;
         span := (EBANDS[codedBands] - EBANDS[start]) as i64;
         percoeff := left / span;
@@ -984,7 +1012,7 @@ celt :: scope {
                 fineQuant[i] = 0;
                 finePriority[i] = 0;
             }
-            alloc := computeAllocation(start, end, offsets[0..], cap[0..], trim, bits, pulses[0..], fineQuant[0..], finePriority[0..], c, lm, dec);
+            alloc := computeAllocation(start, end, offsets[0..], cap[0..], trim, bits, pulses[0..], fineQuant[0..], finePriority[0..], c, lm, AllocCoder{ dec = dec });
             self.unquantFine(start, end, fineQuant[0..], dec, c);
 
             for ch in 0..cc {
@@ -1520,5 +1548,786 @@ celt :: scope {
                 out[2 * (o + q * m + k) + 1] = si;
             }
         }
+    }
+
+    // ── Encoder ──────────────────────────────────────────────────────
+
+    // The index of the pulse vector `iy` of `n` dimensions and `k` pulses,
+    // coded as `cwrsi` reads it; `u` holds k + 2 entries of scratch.
+    encodePulses :: (iy: []i64, n: i64, k: i64, u: []u32, enc: *range.Encoder) {
+        u[0] = 0;
+        for j in 1..k + 2 { u[j] = ((j << 1) - 1) as u32; }
+        i : u32 = if iy[n - 1] < 0 then 1 else 0;
+        kk := if iy[n - 1] < 0 then -iy[n - 1] else iy[n - 1];
+        j := n - 2;
+        i += u[kk];
+        kk += if iy[j] < 0 then -iy[j] else iy[j];
+        if iy[j] < 0 { i += u[kk + 1]; }
+        while j > 0 {
+            j -= 1;
+            // Steps the row forward to U(n - j, ·).
+            ui0 : u32 = 0;
+            for jj in 1..k + 2 {
+                ui1 := u[jj] + u[jj - 1] + ui0;
+                u[jj - 1] = ui0;
+                ui0 = ui1;
+            }
+            u[k + 1] = ui0;
+            i += u[kk];
+            kk += if iy[j] < 0 then -iy[j] else iy[j];
+            if iy[j] < 0 { i += u[kk + 1]; }
+        }
+        enc.uint(i, u[kk] + u[kk + 1]);
+    }
+
+    // The angle of (mid, side), in units of π/32768: of the sum and the
+    // difference of `x` and `y` for `stereo`, else of `x` and `y`.
+    stereoItheta :: (x: []f32, y: []f32, stereo: bool, n: i64) -> i64 {
+        emid : f32 = 1e-15;
+        eside : f32 = 1e-15;
+        for i in 0..n {
+            if stereo {
+                m := x[i] + y[i];
+                s := x[i] - y[i];
+                emid += m * m;
+                eside += s * s;
+            } else {
+                emid += x[i] * x[i];
+                eside += y[i] * y[i];
+            }
+        }
+        a := math.atan2(math.sqrt(eside), math.sqrt(emid));
+        return math.floor(0.5 + 16384.0 * 0.63662 * a) as i64;
+    }
+
+    // The coding of the normalised bands of one frame, as `Bands` reads them.
+    EncBands :: struct {
+        enc: *range.Encoder;
+        // Band amplitudes of both channels, for intensity stereo.
+        bandE: []f32;
+        i: i64 = 0;
+        intensity: i64 = 0;
+        spread: i64 = 0;
+        tfChange: i64 = 0;
+        remainingBits: i64 = 0;
+        avoidSplitNoise: bool = false;
+        disableInv: bool = false;
+        iy: [176]i64 = ---;
+        u: [260]u32 = ---;
+        y: [176]f32 = ---;
+        tmp: [176]f32 = ---;
+
+        // Codes `x` as the pulse vector of `k` pulses nearest its direction.
+        algQuant :: (self: *EncBands, x: []f32, n: i64, k: i64, spread: i64, b: i64) {
+            expRotation(x, n, 1, b, k, spread);
+            iy := self.iy[0..];
+            y := self.y[0..];
+            neg : [176]bool = ---;
+            for j in 0..n {
+                neg[j] = x[j] < 0;
+                x[j] = math.abs(x[j]);
+                iy[j] = 0;
+                y[j] = 0;
+            }
+            xy : f32 = 0;
+            yy : f32 = 0;
+            left := k;
+            if k > n >> 1 {
+                sum : f32 = 0;
+                for j in 0..n { sum += x[j]; }
+                if !(sum > 1e-15 and sum < 64) {
+                    x[0] = 1;
+                    for j in 1..n { x[j] = 0; }
+                    sum = 1;
+                }
+                rcp := (k as f32 + 0.8) / sum;
+                for j in 0..n {
+                    iy[j] = math.floor(rcp * x[j]) as i64;
+                    y[j] = iy[j] as f32;
+                    yy += y[j] * y[j];
+                    xy += x[j] * y[j];
+                    y[j] *= 2;
+                    left -= iy[j];
+                }
+            }
+            if left > n + 3 {
+                t := left as f32;
+                yy += t * t + t * y[0];
+                iy[0] += left;
+                left = 0;
+            }
+            for p in 0..left {
+                best : i64 = 0;
+                yy += 1;
+                rxy := xy + x[0];
+                bestDen := yy + y[0];
+                bestNum := rxy * rxy;
+                for j in 1..n {
+                    r := xy + x[j];
+                    ryy := yy + y[j];
+                    r = r * r;
+                    if bestDen * r > ryy * bestNum {
+                        bestDen = ryy;
+                        bestNum = r;
+                        best = j;
+                    }
+                }
+                xy += x[best];
+                yy += y[best];
+                y[best] += 2;
+                iy[best] += 1;
+            }
+            for j in 0..n { if neg[j] { iy[j] = -iy[j]; } }
+            encodePulses(iy, n, k, self.u[0..], self.enc);
+        }
+
+        computeTheta :: (self: *EncBands, x: []f32, y: []f32, n: i64, b: *i64, b0: i64, lm: i64, stereo: bool) -> Split {
+            enc := self.enc;
+            pulseCap := LOG_N[self.i] as i64 + lm * 8;
+            offset := (pulseCap >> 1) - (if stereo and n == 2 then QTHETA_OFFSET_TWOPHASE else QTHETA_OFFSET);
+            qn := computeQn(n, b.*, offset, pulseCap, stereo);
+            if stereo and self.i >= self.intensity { qn = 1; }
+            itheta := stereoItheta(x, y, stereo, n);
+            tell := enc.tellFrac();
+            inv := false;
+            if qn != 1 {
+                itheta = (itheta * qn + 8192) >> 14;
+                if !stereo and self.avoidSplitNoise and itheta > 0 and itheta < qn {
+                    unq := itheta * 16384 / qn;
+                    delta := fracMul16((n - 1) << 7, bitexactLog2tan(bitexactCos(16384 - unq), bitexactCos(unq)));
+                    if delta > b.* { itheta = qn; } else if delta < -b.* { itheta = 0; }
+                }
+                if stereo and n > 2 {
+                    p0 : i64 = 3;
+                    x0 := qn / 2;
+                    ft := p0 * (x0 + 1) + x0;
+                    fl := if itheta <= x0 then p0 * itheta else (itheta - 1 - x0) + (x0 + 1) * p0;
+                    fh := if itheta <= x0 then p0 * (itheta + 1) else (itheta - x0) + (x0 + 1) * p0;
+                    enc.encode(fl as u32, fh as u32, ft as u32);
+                } else if b0 > 1 or stereo {
+                    enc.uint(itheta as u32, (qn + 1) as u32);
+                } else {
+                    half := qn >> 1;
+                    ft := (half + 1) * (half + 1);
+                    fs := if itheta <= half then itheta + 1 else qn + 1 - itheta;
+                    fl := if itheta <= half then itheta * (itheta + 1) >> 1 else ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1);
+                    enc.encode(fl as u32, (fl + fs) as u32, ft as u32);
+                }
+                itheta = itheta * 16384 / qn;
+                if stereo {
+                    if itheta == 0 { self.intensityStereo(x, y, n); } else { stereoSplit(x, y, n); }
+                }
+            } else if stereo {
+                inv = itheta > 8192 and !self.disableInv;
+                if inv {
+                    for j in 0..n { y[j] = -y[j]; }
+                }
+                self.intensityStereo(x, y, n);
+                if b.* > 2 << 3 and self.remainingBits > 2 << 3 {
+                    enc.bitLogp(inv, 2);
+                } else {
+                    inv = false;
+                }
+                itheta = 0;
+            }
+            qalloc := enc.tellFrac() - tell;
+            b.* -= qalloc;
+            imid : i64 = 0;
+            iside : i64 = 0;
+            delta : i64 = 0;
+            if itheta == 0 {
+                imid = 32767;
+                delta = -16384;
+            } else if itheta == 16384 {
+                iside = 32767;
+                delta = 16384;
+            } else {
+                imid = bitexactCos(itheta);
+                iside = bitexactCos(16384 - itheta);
+                delta = fracMul16((n - 1) << 7, bitexactLog2tan(iside, imid));
+            }
+            return Split{ inv = inv, imid = imid, iside = iside, delta = delta, itheta = itheta, qalloc = qalloc };
+        }
+
+        intensityStereo :: (self: *EncBands, x: []f32, y: []f32, n: i64) {
+            left := self.bandE[self.i];
+            right := self.bandE[self.i + NB_EBANDS];
+            norm := 1e-15 + math.sqrt(1e-15 + left * left + right * right);
+            a1 := left / norm;
+            a2 := right / norm;
+            for j in 0..n { x[j] = a1 * x[j] + a2 * y[j]; }
+        }
+
+        bandN1 :: (self: *EncBands, x: []f32, y: ?[]f32) {
+            if self.remainingBits >= 8 {
+                self.enc.bits(if x[0] < 0 then 1 else 0, 1);
+                self.remainingBits -= 8;
+            }
+            if yy := y {
+                if self.remainingBits >= 8 {
+                    self.enc.bits(if yy[0] < 0 then 1 else 0, 1);
+                    self.remainingBits -= 8;
+                }
+            }
+        }
+
+        partition :: (self: *EncBands, x: []f32, n0: i64, b0: i64, bb0: i64, lm0: i64) {
+            n := n0;
+            b := b0;
+            bb := bb0;
+            lm := lm0;
+            cache := cacheAt(self.i, lm);
+            if lm != -1 and b > CACHE_BITS[cache + CACHE_BITS[cache] as i64] as i64 + 12 and n > 2 {
+                n >>= 1;
+                y := x[n .. 2 * n];
+                lm -= 1;
+                bb = (bb + 1) >> 1;
+                sp := self.computeTheta(x[0..n], y, n, *b, bb0, lm, false);
+                delta := sp.delta;
+                if bb0 > 1 and sp.itheta & 0x3fff != 0 {
+                    if sp.itheta > 8192 {
+                        delta -= delta >> (4 - lm);
+                    } else {
+                        delta = imin(0, delta + (n << 3 >> (5 - lm)));
+                    }
+                }
+                mbits := imax(0, imin(b, (b - delta) / 2));
+                sbits := b - mbits;
+                self.remainingBits -= sp.qalloc;
+                rebalance := self.remainingBits;
+                if mbits >= sbits {
+                    self.partition(x, n, mbits, bb, lm);
+                    rebalance = mbits - (rebalance - self.remainingBits);
+                    if rebalance > 3 << 3 and sp.itheta != 0 { sbits += rebalance - (3 << 3); }
+                    self.partition(y, n, sbits, bb, lm);
+                } else {
+                    self.partition(y, n, sbits, bb, lm);
+                    rebalance = sbits - (rebalance - self.remainingBits);
+                    if rebalance > 3 << 3 and sp.itheta != 16384 { mbits += rebalance - (3 << 3); }
+                    self.partition(x, n, mbits, bb, lm);
+                }
+                return;
+            }
+            q := bits2pulses(self.i, lm, b);
+            currBits := pulses2bits(self.i, lm, q);
+            self.remainingBits -= currBits;
+            while self.remainingBits < 0 and q > 0 {
+                self.remainingBits += currBits;
+                q -= 1;
+                currBits = pulses2bits(self.i, lm, q);
+                self.remainingBits -= currBits;
+            }
+            if q != 0 { self.algQuant(x, n, getPulses(q), self.spread, bb); }
+        }
+
+        band :: (self: *EncBands, x: []f32, n: i64, b: i64, bb0: i64, lm: i64) {
+            if n == 1 {
+                self.bandN1(x, null);
+                return;
+            }
+            nb := n / bb0;
+            bb := bb0;
+            longBlocks := bb0 == 1;
+            tfChange := self.tfChange;
+            recombine : i64 = 0;
+            if tfChange > 0 { recombine = tfChange; }
+            for k in 0..recombine { haar1(x, n >> k, 1 << k); }
+            bb >>= recombine;
+            nb <<= recombine;
+            while nb & 1 == 0 and tfChange < 0 {
+                haar1(x, nb, bb);
+                bb <<= 1;
+                nb >>= 1;
+                tfChange += 1;
+            }
+            if bb > 1 { self.deinterleaveHadamard(x, nb >> recombine, bb << recombine, longBlocks); }
+            self.partition(x, n, b, bb, lm);
+        }
+
+        bandStereo :: (self: *EncBands, x: []f32, y: []f32, n: i64, b0: i64, bb: i64, lm: i64) {
+            if n == 1 {
+                self.bandN1(x, y);
+                return;
+            }
+            b := b0;
+            sp := self.computeTheta(x, y, n, *b, bb, lm, true);
+            if n == 2 {
+                mbits := b;
+                sbits : i64 = 0;
+                if sp.itheta != 0 and sp.itheta != 16384 { sbits = 8; }
+                mbits -= sbits;
+                c := sp.itheta > 8192;
+                self.remainingBits -= sp.qalloc + sbits;
+                x2 := if c then y else x;
+                y2 := if c then x else y;
+                if sbits != 0 { self.enc.bits(if x2[0] * y2[1] - x2[1] * y2[0] < 0 then 1 else 0, 1); }
+                self.band(x2, n, mbits, bb, lm);
+                return;
+            }
+            mbits := imax(0, imin(b, (b - sp.delta) / 2));
+            sbits := b - mbits;
+            self.remainingBits -= sp.qalloc;
+            rebalance := self.remainingBits;
+            if mbits >= sbits {
+                self.band(x, n, mbits, bb, lm);
+                rebalance = mbits - (rebalance - self.remainingBits);
+                if rebalance > 3 << 3 and sp.itheta != 0 { sbits += rebalance - (3 << 3); }
+                self.band(y, n, sbits, bb, lm);
+            } else {
+                self.band(y, n, sbits, bb, lm);
+                rebalance = sbits - (rebalance - self.remainingBits);
+                if rebalance > 3 << 3 and sp.itheta != 16384 { mbits += rebalance - (3 << 3); }
+                self.band(x, n, mbits, bb, lm);
+            }
+        }
+
+        deinterleaveHadamard :: (self: *EncBands, x: []f32, n0: i64, stride: i64, hadamard: bool) {
+            n := n0 * stride;
+            for i in 0..stride {
+                row := if hadamard then ORDERY_TABLE[stride - 2 + i] else i;
+                for j in 0..n0 { self.tmp[row * n0 + j] = x[j * stride + i]; }
+            }
+            for j in 0..n { x[j] = self.tmp[j]; }
+        }
+    }
+
+    stereoSplit :: (x: []f32, y: []f32, n: i64) {
+        for j in 0..n {
+            l := 0.70710678 * x[j];
+            r := 0.70710678 * y[j];
+            x[j] = l + r;
+            y[j] = r - l;
+        }
+    }
+
+    // The forward MDCT of `nn` = 1920 >> `shift` samples of `input`, the
+    // first and last `OVERLAP` of them windowed, into `out[first + k *
+    // stride]` for k in 0..nn / 2.
+    mdctForward :: (input: []f32, out: []f32, first: i64, stride: i64, shift: i64, f: []f32, tmp: []f32) {
+        nn : i64 = 1920;
+        trig : i64 = 0;
+        for i in 0..shift {
+            nn >>= 1;
+            trig += nn;
+        }
+        n2 := nn >> 1;
+        n4 := nn >> 2;
+        xp1 := OVERLAP >> 1;
+        xp2 := n2 - 1 + (OVERLAP >> 1);
+        wp1 := OVERLAP >> 1;
+        wp2 := (OVERLAP >> 1) - 1;
+        yp : i64 = 0;
+        edge := (OVERLAP + 3) >> 2;
+        for i in 0..edge {
+            f[yp] = WINDOW[wp2] * input[xp1 + n2] + WINDOW[wp1] * input[xp2];
+            f[yp + 1] = WINDOW[wp1] * input[xp1] - WINDOW[wp2] * input[xp2 - n2];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 -= 2;
+        }
+        wp1 = 0;
+        wp2 = OVERLAP - 1;
+        for i in edge .. n4 - edge {
+            f[yp] = input[xp2];
+            f[yp + 1] = input[xp1];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+        }
+        for i in n4 - edge .. n4 {
+            f[yp] = WINDOW[wp2] * input[xp2] - WINDOW[wp1] * input[xp1 - n2];
+            f[yp + 1] = WINDOW[wp2] * input[xp1] + WINDOW[wp1] * input[xp2 + n2];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 -= 2;
+        }
+        scale := 1.0 / n4 as f32;
+        for i in 0..n4 {
+            t0 := MDCT_TRIG[trig + i];
+            t1 := MDCT_TRIG[trig + n4 + i];
+            re := f[2 * i];
+            im := f[2 * i + 1];
+            f[2 * i] = (re * t0 - im * t1) * scale;
+            f[2 * i + 1] = (im * t0 + re * t1) * scale;
+        }
+        fftForward(f[0 .. 2 * n4], tmp[0 .. 2 * n4], n4);
+        for i in 0..n4 {
+            t0 := MDCT_TRIG[trig + i];
+            t1 := MDCT_TRIG[trig + n4 + i];
+            fr := f[2 * i];
+            fi := f[2 * i + 1];
+            out[first + 2 * i * stride] = fi * t1 - fr * t0;
+            out[first + stride * (n2 - 1 - 2 * i)] = fr * t1 + fi * t0;
+        }
+    }
+
+    // Encodes CELT frames of 120 << LM samples per channel at 48 kHz.
+    // `analyse` reads a frame of input; `code` then writes it into a range
+    // encoder, after any SILK layer, in the bytes the caller gives it.
+    Encoder :: struct {
+        channels: i64;
+        start: i64 = 0;
+        end: i64 = NB_EBANDS;
+        disableInv: bool = false;
+        rng: u32 = 0;
+        // Frames coded since `reset`: the first codes its energies intra.
+        frames: i64 = 0;
+        preemphMem: [2]f32 = .[0, 0];
+        // Per channel: the last OVERLAP samples of the previous frame,
+        // then the samples of this one, pre-emphasised.
+        input: [2 * (960 + OVERLAP)]f32 = ---;
+        oldBandE: [2 * NB_EBANDS]f32 = ---;
+        // Scratch for one frame.
+        n: i64 = 0;
+        lm: i64 = 0;
+        transient: bool = false;
+        freq: [2 * 960]f32 = ---;
+        bandE: [2 * NB_EBANDS]f32 = ---;
+        bandLogE: [2 * NB_EBANDS]f32 = ---;
+        error: [2 * NB_EBANDS]f32 = ---;
+        fft: [2 * 480]f32 = ---;
+        fftTmp: [2 * 480]f32 = ---;
+        bands: EncBands = ---;
+
+        init :: (channels: i64) -> Encoder {
+            e := Encoder{ channels = channels };
+            e.reset();
+            return e;
+        }
+
+        reset :: (self: *Encoder) {
+            for i in 0..2 * (960 + OVERLAP) { self.input[i] = 0; }
+            for i in 0..2 * NB_EBANDS { self.oldBandE[i] = 0; }
+            self.preemphMem[0] = 0;
+            self.preemphMem[1] = 0;
+            self.frames = 0;
+            self.rng = 0;
+        }
+
+        // Reads `n` samples per channel of `pcm`, interleaved by `channels`,
+        // at the 1/32768 scale of the float API: pre-emphasis, transient
+        // detection, the MDCT and the band energies.
+        analyse :: (self: *Encoder, pcm: []f32, n: i64) {
+            c := self.channels;
+            lm : i64 = 0;
+            while SHORT_MDCT << lm != n { lm += 1; }
+            self.n = n;
+            self.lm = lm;
+            stride := n + OVERLAP;
+            for ch in 0..c {
+                base := ch * stride;
+                for i in 0..OVERLAP { self.input[base + i] = self.input[base + n + i]; }
+                m := self.preemphMem[ch];
+                for i in 0..n {
+                    x := 32768.0 * pcm[i * c + ch];
+                    self.input[base + OVERLAP + i] = x - m;
+                    m = PREEMPH * x;
+                }
+                self.preemphMem[ch] = m;
+            }
+            self.transient = lm > 0 and self.detectTransient(n, c);
+            self.transform();
+        }
+
+        // The MDCT of the frame, one long block or the short blocks of a
+        // transient frame, split into band energies and unit-norm bands.
+        transform :: (self: *Encoder) {
+            c := self.channels;
+            n := self.n;
+            lm := self.lm;
+            stride := n + OVERLAP;
+            bb : i64 = 1;
+            nb := n;
+            shift := 3 - lm;
+            if self.transient {
+                bb = 1 << lm;
+                nb = SHORT_MDCT;
+                shift = 3;
+            }
+            m := 1 << lm;
+            for ch in 0..c {
+                base := ch * stride;
+                for b in 0..bb {
+                    at := base + b * nb;
+                    mdctForward(self.input[at .. at + nb + OVERLAP], self.freq[ch * n ..], b, bb, shift, self.fft[0..], self.fftTmp[0..]);
+                }
+                for i in 0..NB_EBANDS {
+                    k := ch * NB_EBANDS + i;
+                    lo := ch * n + m * EBANDS[i] as i64;
+                    hi := ch * n + m * EBANDS[i + 1] as i64;
+                    if i >= self.end {
+                        for j in lo..hi { self.freq[j] = 0; }
+                    }
+                    sum : f32 = 1e-27;
+                    for j in lo..hi { sum += self.freq[j] * self.freq[j]; }
+                    e := math.sqrt(sum);
+                    self.bandE[k] = e;
+                    self.bandLogE[k] = math.log2(e) - E_MEANS[i];
+                    g := 1.0 / (1e-27 + e);
+                    for j in lo..hi { self.freq[j] *= g; }
+                }
+                for j in ch * n + m * EBANDS[NB_EBANDS] as i64 .. ch * n + n { self.freq[j] = 0; }
+            }
+        }
+
+        // A frame is transient when the energy of a sixteenth of it, high
+        // passed, exceeds ten times the mean energy before it.
+        detectTransient :: (self: *Encoder, n: i64, c: i64) -> bool {
+            stride := n + OVERLAP;
+            blocks : i64 = 16;
+            len := stride / blocks;
+            for ch in 0..c {
+                base := ch * stride;
+                e : [16]f32 = ---;
+                for b in 0..blocks {
+                    s : f32 = 0;
+                    for i in b * len .. (b + 1) * len {
+                        prev := if i > 0 then self.input[base + i - 1] else 0;
+                        d := self.input[base + i] - prev;
+                        s += d * d;
+                    }
+                    e[b] = s / len as f32;
+                }
+                mean := e[0];
+                for b in 1..blocks {
+                    if e[b] > 10.0 * mean + 1e4 { return true; }
+                    mean = (mean * b as f32 + e[b]) / (b + 1) as f32;
+                }
+            }
+            return false;
+        }
+
+        // Codes the frame `analyse` read into the first `bytes` bytes of
+        // `enc`, which may hold a SILK layer already. Bands below `start`
+        // and from `end` on are not coded.
+        code :: (self: *Encoder, enc: *range.Encoder, bytes: i64) {
+            c := self.channels;
+            n := self.n;
+            lm := self.lm;
+            m := 1 << lm;
+            start := self.start;
+            end := self.end;
+            totalBits := bytes * 8;
+            tell := enc.tell();
+            if tell == 1 {
+                enc.bitLogp(false, 15);
+                tell = enc.tell();
+            }
+            if start == 0 and tell + 16 <= totalBits {
+                enc.bitLogp(false, 1);
+                tell = enc.tell();
+            }
+            isTransient := false;
+            if lm > 0 and tell + 3 <= totalBits {
+                isTransient = self.transient;
+                enc.bitLogp(isTransient, 3);
+                tell = enc.tell();
+            }
+            if self.transient and !isTransient {
+                // The flag did not fit: the frame is coded as one long block.
+                self.transient = false;
+                self.transform();
+            }
+            shortBlocks := if isTransient then m else 0;
+            intra := false;
+            if tell + 3 <= totalBits {
+                intra = self.frames == 0;
+                enc.bitLogp(intra, 3);
+            }
+            self.quantCoarse(start, end, intra, enc, c, lm, bytes);
+
+            tfRes : [NB_EBANDS]i64 = ---;
+            tfEncode(start, end, isTransient, tfRes[0..], lm, enc);
+            tell = enc.tell();
+            spread : i64 = 2;
+            if tell + 4 <= totalBits { enc.icdf(spread, SPREAD_ICDF[0..], 5); }
+            cap : [NB_EBANDS]i64 = ---;
+            for i in 0..NB_EBANDS {
+                w := (EBANDS[i + 1] - EBANDS[i]) as i64 << lm;
+                cap[i] = (CACHE_CAPS[NB_EBANDS * (2 * lm + c - 1) + i] as i64 + 64) * c * w >> 2;
+            }
+            offsets : [NB_EBANDS]i64 = ---;
+            for i in 0..NB_EBANDS { offsets[i] = 0; }
+            dynallocLogp : i64 = 6;
+            totalFrac := totalBits << 3;
+            tell = enc.tellFrac();
+            for i in start..end {
+                if tell + (dynallocLogp << 3) < totalFrac and cap[i] > 0 {
+                    enc.bitLogp(false, dynallocLogp);
+                    tell = enc.tellFrac();
+                }
+            }
+            trim : i64 = 5;
+            if tell + (6 << 3) <= totalFrac { enc.icdf(trim, TRIM_ICDF[0..], 7); }
+            bits := (totalBits << 3) - enc.tellFrac() - 1;
+            antiCollapseRsv : i64 = if isTransient and lm >= 2 and bits >= (lm + 2) << 3 then 8 else 0;
+            bits -= antiCollapseRsv;
+            pulses : [NB_EBANDS]i64 = ---;
+            fineQuant : [NB_EBANDS]i64 = ---;
+            finePriority : [NB_EBANDS]i64 = ---;
+            for i in 0..NB_EBANDS {
+                pulses[i] = 0;
+                fineQuant[i] = 0;
+                finePriority[i] = 0;
+            }
+            alloc := computeAllocation(start, end, offsets[0..], cap[0..], trim, bits, pulses[0..], fineQuant[0..], finePriority[0..], c, lm, AllocCoder{ enc = enc, intensity = end });
+            self.quantFine(start, end, fineQuant[0..], enc, c);
+
+            ctx := *self.bands;
+            ctx.enc = enc;
+            ctx.bandE = self.bandE[0..];
+            ctx.intensity = alloc.intensity;
+            ctx.spread = spread;
+            ctx.disableInv = self.disableInv;
+            bb := if shortBlocks != 0 then m else 1;
+            ctx.avoidSplitNoise = bb > 1;
+            balance := alloc.balance;
+            bandBits := totalBits * 8 - antiCollapseRsv;
+            for i in start..end {
+                ctx.i = i;
+                lo := m * EBANDS[i] as i64;
+                bn := m * EBANDS[i + 1] as i64 - lo;
+                tell = enc.tellFrac();
+                if i != start { balance -= tell; }
+                remaining := bandBits - tell - 1;
+                ctx.remainingBits = remaining;
+                b : i64 = 0;
+                if i <= alloc.codedBands - 1 {
+                    currBalance := balance / imin(3, alloc.codedBands - i);
+                    b = imax(0, imin(16383, imin(remaining + 1, pulses[i] + currBalance)));
+                }
+                ctx.tfChange = tfRes[i];
+                x := self.freq[lo .. lo + bn];
+                if c == 2 {
+                    ctx.bandStereo(x, self.freq[n + lo .. n + lo + bn], bn, b, bb, lm);
+                } else {
+                    ctx.band(x, bn, b, bb, lm);
+                }
+                balance += pulses[i] + tell;
+                ctx.avoidSplitNoise = false;
+            }
+            if antiCollapseRsv > 0 { enc.bits(0, 1); }
+            self.quantFinalise(start, end, fineQuant[0..], finePriority[0..], totalBits - enc.tell(), enc, c);
+            for ch in 0..2 {
+                for i in 0..start { self.oldBandE[ch * NB_EBANDS + i] = 0; }
+                for i in end..NB_EBANDS { self.oldBandE[ch * NB_EBANDS + i] = 0; }
+            }
+            self.frames += 1;
+        }
+
+        quantCoarse :: (self: *Encoder, start: i64, end: i64, intra: bool, enc: *range.Encoder, c: i64, lm: i64, bytes: i64) {
+            model := (lm * 2 + (if intra then 1 else 0)) * 42;
+            prev : [2]f32 = .[0, 0];
+            coef : f32 = if intra then 0 else PRED_COEF[lm];
+            beta : f32 = if intra then BETA_INTRA else BETA_COEF[lm];
+            budget := enc.storage() * 8;
+            maxDecay := fmin(16.0, 0.125 * bytes as f32);
+            for i in start..end {
+                for ch in 0..c {
+                    k := i + ch * NB_EBANDS;
+                    x := self.bandLogE[k];
+                    old := fmax(-9.0, self.oldBandE[k]);
+                    f := x - coef * old - prev[ch];
+                    qi := math.floor(f + 0.5) as i64;
+                    decayBound := fmax(-28.0, self.oldBandE[k] - maxDecay);
+                    if qi < 0 and x < decayBound {
+                        qi += (decayBound - x) as i64;
+                        if qi > 0 { qi = 0; }
+                    }
+                    tell := enc.tell();
+                    left := budget - tell - 3 * c * (end - i);
+                    if i != start and left < 30 {
+                        if left < 24 { qi = imin(1, qi); }
+                        if left < 16 { qi = imax(-1, qi); }
+                    }
+                    if budget - tell >= 15 {
+                        pi := 2 * imin(i, 20);
+                        qi = enc.laplace(qi, (E_PROB_MODEL[model + pi] as u32) << 7, (E_PROB_MODEL[model + pi + 1] as u32) << 6);
+                    } else if budget - tell >= 2 {
+                        qi = imax(-1, imin(qi, 1));
+                        enc.icdf((2 * qi) ^ (if qi < 0 then -1 else 0), SMALL_ENERGY_ICDF[0..], 2);
+                    } else if budget - tell >= 1 {
+                        qi = imin(0, qi);
+                        enc.bitLogp(qi != 0, 1);
+                    } else {
+                        qi = -1;
+                    }
+                    q := qi as f32;
+                    self.error[k] = f - q;
+                    self.oldBandE[k] = coef * old + prev[ch] + q;
+                    prev[ch] = prev[ch] + q - beta * q;
+                }
+            }
+        }
+
+        quantFine :: (self: *Encoder, start: i64, end: i64, fineQuant: []i64, enc: *range.Encoder, c: i64) {
+            for i in start..end {
+                if fineQuant[i] <= 0 { continue; }
+                frac := 1 << fineQuant[i];
+                for ch in 0..c {
+                    k := i + ch * NB_EBANDS;
+                    q2 := math.floor((self.error[k] + 0.5) * frac as f32) as i64;
+                    q2 = imax(0, imin(frac - 1, q2));
+                    enc.bits(q2 as u32, fineQuant[i]);
+                    offset := (q2 as f32 + 0.5) * (1 << (14 - fineQuant[i])) as f32 * (1.0 / 16384.0) - 0.5;
+                    self.oldBandE[k] += offset;
+                    self.error[k] -= offset;
+                }
+            }
+        }
+
+        quantFinalise :: (self: *Encoder, start: i64, end: i64, fineQuant: []i64, finePriority: []i64, bitsLeft0: i64, enc: *range.Encoder, c: i64) {
+            bitsLeft := bitsLeft0;
+            for prio in 0..2 {
+                i := start;
+                while i < end and bitsLeft >= c {
+                    if fineQuant[i] < MAX_FINE_BITS and finePriority[i] == prio {
+                        for ch in 0..c {
+                            k := i + ch * NB_EBANDS;
+                            q2 : i64 = if self.error[k] < 0 then 0 else 1;
+                            enc.bits(q2 as u32, 1);
+                            offset := (q2 as f32 - 0.5) * (1 << (14 - fineQuant[i] - 1)) as f32 * (1.0 / 16384.0);
+                            self.oldBandE[k] += offset;
+                            self.error[k] -= offset;
+                            bitsLeft -= 1;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    // Codes the time-frequency resolution of each band, as `tfDecode`
+    // reads it: the resolution of the MDCT, one long block or the short
+    // blocks of a transient frame.
+    tfEncode :: (start: i64, end: i64, isTransient: bool, tfRes: []i64, lm: i64, enc: *range.Encoder) {
+        budget := enc.storage() * 8;
+        tell := enc.tell();
+        t : i64 = if isTransient then 1 else 0;
+        logp : i64 = if isTransient then 2 else 4;
+        selectRsv : i64 = if lm > 0 and tell + logp + 1 <= budget then 1 else 0;
+        budget -= selectRsv;
+        want := t;
+        curr : i64 = 0;
+        changed : i64 = 0;
+        for i in start..end {
+            if tell + logp <= budget {
+                enc.bitLogp(want ^ curr != 0, logp);
+                tell = enc.tell();
+                curr = want;
+                changed |= curr;
+            }
+            tfRes[i] = curr;
+            logp = if isTransient then 4 else 5;
+        }
+        if selectRsv != 0 and TF_SELECT_TABLE[lm * 8 + 4 * t + changed] != TF_SELECT_TABLE[lm * 8 + 4 * t + 2 + changed] {
+            enc.bitLogp(false, 1);
+        }
+        for i in start..end { tfRes[i] = TF_SELECT_TABLE[lm * 8 + 4 * t + tfRes[i]] as i64; }
     }
 }

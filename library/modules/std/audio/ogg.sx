@@ -5,6 +5,9 @@
 // `next` gives is a view into the reader's buffer, valid until the next call.
 // `seekGranule` finds, by binary search over the pages, the last page of the
 // stream whose granule position is at or before a target.
+//
+// `Writer` builds one logical stream in memory: each page it writes carries
+// its CRC-32 and the granule position of the last packet that ends on it.
 
 ogg :: scope {
     @import "modules/std/core.sx";
@@ -351,5 +354,132 @@ ogg :: scope {
             at += len;
         }
         return tags;
+    }
+
+    // ── Writing ──────────────────────────────────────────────────────
+
+    // Writes the pages of one logical stream into `bytes`, which the writer
+    // owns until `deinit` or `take`.
+    Writer :: struct {
+        serial: u32;
+        sequence: u32 = 0;
+        bytes: List(u8) = .{};
+        // The page being filled: its lacing values and body.
+        lacing: [255]u8 = ---;
+        segments: i64 = 0;
+        body: List(u8) = .{};
+        // The granule of the last packet that ends on the open page.
+        granule: ?u64 = null;
+        // The open page starts with the rest of a packet.
+        continued: bool = false;
+        started: bool = false;
+
+        deinit :: (self: *Writer) {
+            self.bytes.deinit();
+            self.body.deinit();
+        }
+
+        // Moves the written stream out; the caller frees it with the
+        // writer's allocator, `context.allocator`.
+        take :: (self: *Writer) -> []u8 {
+            out := self.bytes.items;
+            self.bytes.detach();
+            return out;
+        }
+
+        // Adds `packet`, whose last sample has granule position `granule`.
+        // A packet that does not fit the open page continues on the next.
+        // `flush` puts the packet alone at the end of its page, as the
+        // OpusHead and OpusTags packets must be; `last` marks the end of
+        // the stream.
+        packet :: (self: *Writer, packet: string, granule: u64, flush: bool = false, last: bool = false) {
+            at : i64 = 0;
+            while true {
+                if self.segments == 255 {
+                    self.page(false);
+                    self.continued = at > 0;
+                }
+                n := packet.len - at;
+                if n >= 255 {
+                    self.lacing[self.segments] = 255;
+                    self.segments += 1;
+                    for i in at .. at + 255 { self.body.append(packet[i]); }
+                    at += 255;
+                    continue;
+                }
+                self.lacing[self.segments] = n as u8;
+                self.segments += 1;
+                for i in at .. packet.len { self.body.append(packet[i]); }
+                break;
+            }
+            self.granule = granule;
+            if flush or last or self.body.len >= 4096 { self.page(last); }
+        }
+
+        // Writes the open page, if it holds any segment, or an empty last
+        // page when `last` and it holds none.
+        page :: (self: *Writer, last: bool) {
+            if self.segments == 0 and !last { return; }
+            start := self.bytes.len;
+            capture := "OggS";
+            for i in 0..4 { self.bytes.append(capture[i]); }
+            self.bytes.append(0);
+            flags : u8 = 0;
+            if self.continued { flags |= 1; }
+            if !self.started { flags |= 2; }
+            if last { flags |= 4; }
+            self.bytes.append(flags);
+            g : u64 = ~(0 as u64);
+            if v := self.granule { g = v; }
+            self.putLe(g, 8);
+            self.putLe(self.serial as u64, 4);
+            self.putLe(self.sequence as u64, 4);
+            self.putLe(0, 4);
+            self.bytes.append(self.segments as u8);
+            for i in 0..self.segments { self.bytes.append(self.lacing[i]); }
+            for b in self.body.items { self.bytes.append(b); }
+            crc := crc32(self.bytes.items[start ..], 22);
+            for i in 0..4 { self.bytes.items[start + 22 + i] = ((crc >> (8 * i) as u32) & 0xff) as u8; }
+            self.sequence += 1;
+            self.started = true;
+            self.continued = false;
+            self.segments = 0;
+            self.granule = null;
+            self.body.clear();
+        }
+
+        putLe :: (self: *Writer, v: u64, n: i64) {
+            for i in 0..n { self.bytes.append(((v >> (8 * i) as u64) & 0xff) as u8); }
+        }
+    }
+
+    // The OpusHead packet of a channel mapping family 0 stream.
+    opusHeadPacket :: (channels: i64, preSkip: i64, inputRate: u32, gain: i16) -> [19]u8 {
+        p : [19]u8 = ---;
+        magic := "OpusHead";
+        for i in 0..8 { p[i] = magic[i]; }
+        p[8] = 1;
+        p[9] = channels as u8;
+        p[10] = (preSkip & 0xff) as u8;
+        p[11] = ((preSkip >> 8) & 0xff) as u8;
+        for i in 0..4 { p[12 + i] = ((inputRate >> (8 * i) as u32) & 0xff) as u8; }
+        g := gain as u16;
+        p[16] = (g & 0xff) as u8;
+        p[17] = (g >> 8) as u8;
+        p[18] = 0;
+        return p;
+    }
+
+    // An OpusTags packet with `vendor` and no comments, in a new buffer
+    // from `context.allocator`.
+    opusTagsPacket :: (vendor: string) -> []u8 {
+        p := mem.alloc(context.allocator, u8, 16 + vendor.len);
+        magic := "OpusTags";
+        for i in 0..8 { p[i] = magic[i]; }
+        n := vendor.len;
+        for i in 0..4 { p[8 + i] = ((n >> (8 * i)) & 0xff) as u8; }
+        for i in 0..n { p[12 + i] = vendor[i]; }
+        for i in 0..4 { p[12 + n + i] = 0; }
+        return p;
     }
 }
