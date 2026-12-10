@@ -1,0 +1,612 @@
+// std.audio.opus — a decoder of Opus packets (RFC 6716) and of Ogg Opus
+// streams (RFC 7845) in sx, with no libopus.
+//
+// `Decoder` decodes one packet at a time into a caller buffer of 48 kHz
+// samples, interleaved by its channel count, and allocates nothing per
+// packet. A frame of 0 or 1 bytes (DTX, or a frame the sender dropped)
+// decodes to silence: the decoder conceals no loss.
+//
+// `Stream` reads an Ogg Opus stream held in memory: `read` gives its
+// samples in order with the pre-skip removed, `seek` moves to any sample
+// frame, and `extract` copies a range of frames out.
+
+opus :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/math.sx";
+    @import "modules/std/audio/ogg.sx";
+    @import "modules/std/audio/opus/range.sx";
+    @import "modules/std/audio/opus/celt.sx";
+    @import "modules/std/audio/opus/silk.sx";
+
+    Error :: error {
+        Packet;       // the packet breaks the framing rules of RFC 6716 §3
+        Unsupported;  // the stream's channel mapping is not family 0
+        Buffer;       // the output buffer holds fewer samples than the packet
+        Stream;       // the Ogg data is not an Ogg Opus stream
+    }
+
+    Mode :: enum { silk; hybrid; celt; }
+
+    // The audio bandwidth a packet codes, by its highest frequency.
+    Bandwidth :: enum { narrow; medium; wide; superwide; full; }
+
+    // The table of contents byte of a packet (RFC 6716 §3.1).
+    Toc :: struct {
+        mode: Mode;
+        bandwidth: Bandwidth;
+        // Samples per channel of one frame at 48 kHz.
+        frameSize: i64;
+        stereo: bool;
+        code: i64;
+    }
+
+    parseToc :: (b: u8) -> Toc {
+        config := (b >> 3) as i64;
+        toc := Toc{ mode = .celt, bandwidth = .full, frameSize = 960, stereo = b & 4 != 0, code = (b & 3) as i64 };
+        if config < 12 {
+            toc.mode = .silk;
+            toc.bandwidth = if config < 4 then .narrow else if config < 8 then .medium else .wide;
+            sizes : [4]i64 : .[480, 960, 1920, 2880];
+            toc.frameSize = sizes[config & 3];
+        } else if config < 16 {
+            toc.mode = .hybrid;
+            toc.bandwidth = if config < 14 then .superwide else .full;
+            toc.frameSize = if config & 1 != 0 then 960 else 480;
+        } else {
+            toc.mode = .celt;
+            bw := (config - 16) >> 2;
+            toc.bandwidth = if bw == 0 then .narrow else if bw == 1 then .wide else if bw == 2 then .superwide else .full;
+            toc.frameSize = 120 << (config & 3);
+        }
+        return toc;
+    }
+
+    // The frames of one packet: the byte range of each in the packet.
+    Frames :: struct {
+        toc: Toc;
+        count: i64;
+        offsets: [48]i64;
+        sizes: [48]i64;
+    }
+
+    frameLength :: (data: string, at: *i64, end: i64) -> (i64, !Error) {
+        if at.* >= end { raise .Packet; }
+        b0 := data[at.*] as i64;
+        if b0 < 252 {
+            at.* += 1;
+            return b0;
+        }
+        if at.* + 1 >= end { raise .Packet; }
+        n := data[at.* + 1] as i64 * 4 + b0;
+        at.* += 2;
+        return n;
+    }
+
+    // Splits a packet into its frames (RFC 6716 §3.2).
+    parseFrames :: (data: string) -> (Frames, !Error) {
+        if data.len < 1 { raise .Packet; }
+        f := Frames{ toc = parseToc(data[0]), count = 0, offsets = ---, sizes = ---, };
+        at : i64 = 1;
+        end := data.len;
+        if f.toc.code == 0 {
+            f.count = 1;
+            f.offsets[0] = at;
+            f.sizes[0] = end - at;
+        } else if f.toc.code == 1 {
+            if (end - at) & 1 != 0 { raise .Packet; }
+            half := (end - at) / 2;
+            f.count = 2;
+            f.offsets[0] = at;
+            f.sizes[0] = half;
+            f.offsets[1] = at + half;
+            f.sizes[1] = half;
+        } else if f.toc.code == 2 {
+            n := try frameLength(data, *at, end);
+            if at + n > end { raise .Packet; }
+            f.count = 2;
+            f.offsets[0] = at;
+            f.sizes[0] = n;
+            f.offsets[1] = at + n;
+            f.sizes[1] = end - at - n;
+        } else {
+            if at >= end { raise .Packet; }
+            ch := data[at] as i64;
+            at += 1;
+            count := ch & 63;
+            if count == 0 or count * f.toc.frameSize > 5760 { raise .Packet; }
+            if ch & 64 != 0 {
+                padding : i64 = 0;
+                while true {
+                    if at >= end { raise .Packet; }
+                    p := data[at] as i64;
+                    at += 1;
+                    padding += if p == 255 then 254 else p;
+                    if p != 255 { break; }
+                }
+                end -= padding;
+                if end < at { raise .Packet; }
+            }
+            f.count = count;
+            if ch & 128 != 0 {
+                total : i64 = 0;
+                for i in 0..count - 1 {
+                    f.sizes[i] = try frameLength(data, *at, end);
+                    total += f.sizes[i];
+                }
+                if at + total > end { raise .Packet; }
+                f.sizes[count - 1] = end - at - total;
+            } else {
+                if (end - at) % count != 0 { raise .Packet; }
+                for i in 0..count { f.sizes[i] = (end - at) / count; }
+            }
+            for i in 0..count {
+                f.offsets[i] = at;
+                at += f.sizes[i];
+            }
+        }
+        for i in 0..f.count {
+            if f.sizes[i] > 1275 or f.offsets[i] + f.sizes[i] > data.len { raise .Packet; }
+        }
+        return f;
+    }
+
+    // The samples per channel that a packet decodes to at 48 kHz.
+    packetSamples :: (data: string) -> (i64, !Error) {
+        f := try parseFrames(data);
+        return f.count * f.toc.frameSize;
+    }
+
+    // Decodes packets of one stream, mono or stereo, at 48 kHz.
+    Decoder :: struct {
+        channels: i64;
+        celt: celt.Decoder;
+        prevMode: ?Mode = null;
+        prevRedundancy: bool = false;
+        silk: silk.Decoder = .{};
+        silkOut: [2 * 2880]i64 = ---;
+        redundant: [2 * 240]f32 = ---;
+        // The range coder state after the last packet, which the encoder's
+        // state matches on a correct decode (RFC 6716 §4.1.6).
+        finalRange: u32 = 0;
+        // Q8 dB applied to the output (RFC 7845 output gain).
+        gain: i64 = 0;
+        // The samples of one packet of up to 120 ms, for `decodeI16`.
+        pcm: [2 * 5760]f32 = ---;
+        softclipMem: [2]f32 = .[0, 0];
+
+        // Output of two channels when `stereo`, else of one, whatever the
+        // packets code.
+        init :: (stereo: bool) -> Decoder {
+            channels : i64 = if stereo then 2 else 1;
+            return Decoder{ channels = channels, celt = celt.Decoder.init(channels) };
+        }
+
+        reset :: (self: *Decoder) {
+            self.celt.reset();
+            self.silk.reset();
+            self.prevMode = null;
+            self.prevRedundancy = false;
+            self.softclipMem[0] = 0;
+            self.softclipMem[1] = 0;
+            self.finalRange = 0;
+        }
+
+        // Decodes `packet` into `out` as interleaved `f32` samples and
+        // returns the samples per channel. A packet that `out` cannot hold
+        // raises `.Buffer` and leaves the decoder as it was.
+        decode :: (self: *Decoder, packet: string, out: []f32) -> (i64, !Error) {
+            f := try parseFrames(packet);
+            total := f.count * f.toc.frameSize;
+            if out.len < total * self.channels { raise .Buffer; }
+            for i in 0..f.count {
+                frame := packet[f.offsets[i] .. f.offsets[i] + f.sizes[i]];
+                at := i * f.toc.frameSize * self.channels;
+                try self.decodeFrame(f.toc, frame, out[at .. at + f.toc.frameSize * self.channels]);
+            }
+            if self.gain != 0 {
+                g := math.exp2(6.48814081e-4 * self.gain as f32);
+                for i in 0..total * self.channels { out[i] *= g; }
+            }
+            return total;
+        }
+
+        // As `decode`, to 16-bit samples: the packet's samples are soft
+        // clipped to [-1, 1], scaled by 32768 and rounded to the nearest
+        // integer, ties to even.
+        decodeI16 :: (self: *Decoder, packet: string, out: []i16) -> (i64, !Error) {
+            if out.len < (try packetSamples(packet)) * self.channels { raise .Buffer; }
+            total := try self.decode(packet, self.pcm[0..]);
+            softClip(self.pcm[0 .. total * self.channels], total, self.channels, self.softclipMem[0..]);
+            for k in 0..total * self.channels {
+                v := self.pcm[k] * 32768.0;
+                v = if v > 32767.0 then 32767.0 else if v < -32768.0 then -32768.0 else v;
+                out[k] = roundEven(v) as i16;
+            }
+            return total;
+        }
+
+        // Decodes one frame of `toc.frameSize` samples per channel
+        // (RFC 6716 §4: SILK, then CELT on the same range coder, then the
+        // redundant CELT frame of a mode switch).
+        decodeFrame :: (self: *Decoder, toc: Toc, frame: string, out: []f32) -> !Error {
+            ch := self.channels;
+            n := toc.frameSize;
+            mode := toc.mode;
+            f20 : i64 = 960;
+            f5 : i64 = 240;
+            f25 : i64 = 120;
+            streamChannels : i64 = if toc.stereo then 2 else 1;
+            // A frame of 0 or 1 bytes codes no audio (DTX or a lost frame).
+            if frame.len <= 1 {
+                for i in 0..n * ch { out[i] = 0; }
+                self.finalRange = 0;
+                return;
+            }
+            dec := range.Decoder.init(frame);
+            if mode != .celt {
+                if self.prevMode == .celt { self.silk.reset(); }
+                rate : i64 = 16000;
+                if mode == .silk {
+                    if toc.bandwidth == .narrow { rate = 8000; } else if toc.bandwidth == .medium { rate = 12000; }
+                }
+                payloadMs := if n * 1000 / 48000 < 10 then 10 else n * 1000 / 48000;
+                done : i64 = 0;
+                while done < n {
+                    got := self.silk.decode(*dec, self.silkOut[done * ch ..], ch, streamChannels, rate, payloadMs, done == 0);
+                    done += got;
+                }
+            }
+            redundancy := false;
+            celtToSilk := false;
+            redundancyBytes : i64 = 0;
+            len := frame.len;
+            if mode != .celt and dec.tell() + 17 + (if mode == .hybrid then 20 else 0) <= 8 * len {
+                redundancy = if mode == .hybrid then dec.bitLogp(12) else true;
+                if redundancy {
+                    celtToSilk = dec.bitLogp(1);
+                    redundancyBytes = if mode == .hybrid then dec.uint(256) as i64 + 2 else len - ((dec.tell() + 7) >> 3);
+                    len -= redundancyBytes;
+                    if len * 8 < dec.tell() {
+                        len = 0;
+                        redundancyBytes = 0;
+                        redundancy = false;
+                    }
+                    dec.buf = dec.buf[0 .. dec.buf.len - redundancyBytes];
+                }
+            }
+            startBand : i64 = if mode != .celt then 17 else 0;
+            self.celt.end = if toc.bandwidth == .narrow then 13 else if toc.bandwidth == .medium or toc.bandwidth == .wide then 17 else if toc.bandwidth == .superwide then 19 else 21;
+            self.celt.streamChannels = streamChannels;
+            redundantRng : u32 = 0;
+            redundant := self.redundant[0 .. f5 * ch];
+            if redundancy and celtToSilk {
+                self.celt.start = 0;
+                rdec := range.Decoder.init(frame[len .. len + redundancyBytes]);
+                self.celt.decode(*rdec, redundancyBytes, redundant, f5, false);
+                redundantRng = rdec.rng;
+            }
+            self.celt.start = startBand;
+            if mode != .silk {
+                if self.prevMode != null and mode != self.prevMode and !self.prevRedundancy { self.celt.reset(); }
+                if !self.celt.decode(*dec, len, out, if n < f20 then n else f20, false) { raise .Packet; }
+            } else {
+                for i in 0..n * ch { out[i] = 0; }
+                if self.prevMode == .hybrid and !(redundancy and celtToSilk and self.prevRedundancy) {
+                    self.celt.start = 0;
+                    silence : [2]u8 = .[0xff, 0xff];
+                    sdec := range.Decoder.init(silence[0..]);
+                    self.celt.decode(*sdec, 2, out, f25, false);
+                }
+            }
+            if mode != .celt {
+                for i in 0..n * ch { out[i] += (1.0 / 32768.0) * self.silkOut[i] as f32; }
+            }
+            if redundancy and !celtToSilk {
+                self.celt.reset();
+                self.celt.start = 0;
+                rdec := range.Decoder.init(frame[len .. len + redundancyBytes]);
+                self.celt.decode(*rdec, redundancyBytes, redundant, f5, false);
+                redundantRng = rdec.rng;
+                smoothFade(out[ch * (n - f25) ..], redundant[ch * f25 ..], out[ch * (n - f25) ..], f25, ch);
+            }
+            if redundancy and celtToSilk and (self.prevMode != .silk or self.prevRedundancy) {
+                for i in 0..f25 * ch { out[i] = redundant[i]; }
+                smoothFade(redundant[ch * f25 ..], out[ch * f25 ..], out[ch * f25 ..], f25, ch);
+            }
+            self.finalRange = if len <= 1 then 0 else dec.rng ^ redundantRng;
+            self.prevMode = mode;
+            self.prevRedundancy = redundancy and !celtToSilk;
+            return;
+        }
+    }
+
+    roundEven :: (x: f32) -> f32 {
+        f := math.floor(x);
+        d := x - f;
+        if d > 0.5 { return f + 1; }
+        if d < 0.5 { return f; }
+        return if math.floor(f * 0.5) * 2 == f then f else f + 1;
+    }
+
+    // Bends the samples beyond [-1, 1] back into it with a smooth curve
+    // per span of one sign, carrying the curve of the last span into the
+    // next packet through `mem`.
+    softClip :: (x: []f32, n: i64, c: i64, mem: []f32) {
+        for i in 0..n * c { x[i] = if x[i] > 2.0 then 2.0 else if x[i] < -2.0 then -2.0 else x[i]; }
+        for ch in 0..c {
+            a := mem[ch];
+            for i in 0..n {
+                if x[i * c + ch] * a >= 0 { break; }
+                x[i * c + ch] = x[i * c + ch] + a * x[i * c + ch] * x[i * c + ch];
+            }
+            curr : i64 = 0;
+            x0 := x[ch];
+            while true {
+                i := curr;
+                while i < n {
+                    if x[i * c + ch] > 1 or x[i * c + ch] < -1 { break; }
+                    i += 1;
+                }
+                if i == n {
+                    a = 0;
+                    break;
+                }
+                peak := i;
+                start := i;
+                end := i;
+                maxval := math.abs(x[i * c + ch]);
+                while start > 0 and x[i * c + ch] * x[(start - 1) * c + ch] >= 0 { start -= 1; }
+                while end < n and x[i * c + ch] * x[end * c + ch] >= 0 {
+                    if math.abs(x[end * c + ch]) > maxval {
+                        maxval = math.abs(x[end * c + ch]);
+                        peak = end;
+                    }
+                    end += 1;
+                }
+                special := start == 0 and x[i * c + ch] * x[ch] >= 0;
+                a = (maxval - 1) / (maxval * maxval);
+                a += a * 2.4e-7;
+                if x[i * c + ch] > 0 { a = -a; }
+                for k in start..end { x[k * c + ch] = x[k * c + ch] + a * x[k * c + ch] * x[k * c + ch]; }
+                if special and peak >= 2 {
+                    offset := x0 - x[ch];
+                    delta := offset / peak as f32;
+                    for k in curr..peak {
+                        offset -= delta;
+                        x[k * c + ch] += offset;
+                        x[k * c + ch] = if x[k * c + ch] > 1.0 then 1.0 else if x[k * c + ch] < -1.0 then -1.0 else x[k * c + ch];
+                    }
+                }
+                curr = end;
+                if curr == n { break; }
+            }
+            mem[ch] = a;
+        }
+    }
+
+    // Cross-fades from `in1` to `in2` over `overlap` samples with the
+    // square of the CELT window.
+    smoothFade :: (in1: []f32, in2: []f32, out: []f32, overlap: i64, channels: i64) {
+        for c in 0..channels {
+            for i in 0..overlap {
+                w := celt.window(i) * celt.window(i);
+                out[i * channels + c] = w * in2[i * channels + c] + (1.0 - w) * in1[i * channels + c];
+            }
+        }
+    }
+
+    // ── Ogg Opus streams ─────────────────────────────────────────────
+
+    // 80 ms at 48 kHz: the decoder state converges within this much audio
+    // after a seek (RFC 7845 §4.6).
+    PREROLL :: 3840;
+    MAX_PACKET :: 5760;
+
+    Stream :: struct {
+        data: string;
+        head: ogg.OpusHead;
+        serial: u32;
+        reader: ogg.Reader;
+        decoder: *Decoder;
+        // The offset of the first page after the headers.
+        audioStart: i64;
+        // The granule of the stream's first sample, before pre-skip.
+        baseGranule: u64;
+        // Sample frames after pre-skip and end trimming.
+        frames: i64;
+        // The next frame that `read` gives.
+        position: i64 = 0;
+        // Decoded frames not yet given out: `pcm[pendingAt ..]`.
+        pcm: []f32;
+        pendingAt: i64 = 0;
+        pendingEnd: i64 = 0;
+        // The granule at the start of the next packet to decode.
+        granule: u64 = 0;
+        alloc: Allocator;
+
+        deinit :: (self: *Stream) {
+            self.reader.deinit();
+            mem.free(self.alloc, self.pcm);
+            mem.free(self.alloc, self.decoder);
+        }
+
+        channels :: (self: *Stream) -> i64 => self.head.channels;
+
+        // Reads `data`, which the stream borrows until `deinit`.
+        open :: (data: string) -> (Stream, !Error) {
+            first := (ogg.findStream(data, "OpusHead") catch { raise .Stream; }) ?? { raise .Stream; };
+            reader := ogg.Reader{ data = data, serial = first.serial, at = first.offset };
+            headPacket := (reader.next() catch { reader.deinit(); raise .Stream; }) ?? { reader.deinit(); raise .Stream; };
+            head := ogg.parseOpusHead(headPacket.bytes) catch { reader.deinit(); raise .Stream; };
+            if head.mappingFamily != 0 { reader.deinit(); raise .Unsupported; }
+            tags := (reader.next() catch { reader.deinit(); raise .Stream; }) ?? { reader.deinit(); raise .Stream; };
+            if !ogg.hasPrefix(tags.bytes, "OpusTags") { reader.deinit(); raise .Stream; }
+            audioStart := reader.at;
+            // The granule before the first audio packet: the first page's
+            // granule less the samples of the packets that end on it.
+            base : u64 = 0;
+            firstEnd : ?u64 = null;
+            sum : i64 = 0;
+            while true {
+                p := (reader.next() catch { reader.deinit(); raise .Stream; }) ?? { break; };
+                sum += packetSamples(p.bytes) catch { reader.deinit(); raise .Stream; };
+                if g := p.granule {
+                    firstEnd = g;
+                    break;
+                }
+            }
+            if g := firstEnd {
+                if g > sum as u64 { base = g - sum as u64; }
+            }
+            // The last granule of the stream gives its length.
+            last : u64 = 0;
+            at := audioStart;
+            while true {
+                page := (ogg.readPage(data, at) catch { break; }) ?? { break; };
+                at = page.offset + page.length;
+                if page.serial == first.serial {
+                    if g := page.granule { last = g; }
+                }
+            }
+            frames : i64 = 0;
+            if last > base + head.preSkip as u64 { frames = (last - base - head.preSkip as u64) as i64; }
+            decoder := mem.make(context.allocator, Decoder.init(stereo = head.channels == 2));
+            decoder.gain = head.gain as i64;
+            s := Stream{
+                data = data,
+                head = head,
+                serial = first.serial,
+                reader = reader,
+                decoder = decoder,
+                audioStart = audioStart,
+                baseGranule = base,
+                frames = frames,
+                pcm = mem.alloc(context.allocator, f32, MAX_PACKET * head.channels),
+                alloc = context.allocator,
+            };
+            s.rewind() catch |e| {
+                s.deinit();
+                raise e;
+            };
+            return s;
+        }
+
+        rewind :: (self: *Stream) -> !Error {
+            self.reader.moveTo(self.audioStart);
+            self.reader.skipContinued = false;
+            self.decoder.reset();
+            self.granule = self.baseGranule;
+            self.position = 0;
+            self.pendingAt = 0;
+            self.pendingEnd = 0;
+            try self.discardUntil(self.baseGranule + self.head.preSkip as u64);
+            return;
+        }
+
+        // Decodes the next packet into `pcm`; false at the end of the stream.
+        decodeNext :: (self: *Stream) -> (bool, !Error) {
+            p := (self.reader.next() catch { raise .Stream; }) ?? { return false; };
+            n := try self.decoder.decode(p.bytes, self.pcm);
+            self.pendingAt = 0;
+            self.pendingEnd = n;
+            self.granule += n as u64;
+            return true;
+        }
+
+        // The granule of the first pending frame.
+        pendingGranule :: (self: *Stream) -> u64 => self.granule - (self.pendingEnd - self.pendingAt) as u64;
+
+        // Drops decoded frames before granule `g`.
+        discardUntil :: (self: *Stream, g: u64) -> !Error {
+            while true {
+                if self.pendingAt < self.pendingEnd {
+                    pg := self.pendingGranule();
+                    if pg >= g { return; }
+                    drop := (g - pg) as i64;
+                    if drop < self.pendingEnd - self.pendingAt {
+                        self.pendingAt += drop;
+                        return;
+                    }
+                    self.pendingAt = self.pendingEnd;
+                }
+                if !(try self.decodeNext()) { return; }
+            }
+            return;
+        }
+
+        // Fills `out` with the next frames, interleaved, and returns how
+        // many frames it wrote: fewer than `out` holds only at the end.
+        read :: (self: *Stream, out: []f32) -> (i64, !Error) {
+            ch := self.head.channels;
+            want := out.len / ch;
+            if self.frames - self.position < want { want = self.frames - self.position; }
+            done : i64 = 0;
+            while done < want {
+                if self.pendingAt == self.pendingEnd {
+                    if !(try self.decodeNext()) { break; }
+                    continue;
+                }
+                n := self.pendingEnd - self.pendingAt;
+                if n > want - done { n = want - done; }
+                for i in 0..n * ch { out[done * ch + i] = self.pcm[self.pendingAt * ch + i]; }
+                self.pendingAt += n;
+                done += n;
+            }
+            self.position += done;
+            return done;
+        }
+
+        // Moves to sample frame `frame`, counted after pre-skip: decoding
+        // restarts 80 ms before it, from the page boundary at or before
+        // that point.
+        seek :: (self: *Stream, frame: u64) -> !Error {
+            target := if frame > self.frames as u64 then self.frames as u64 else frame;
+            g := self.baseGranule + self.head.preSkip as u64 + target;
+            if g < self.baseGranule + PREROLL as u64 {
+                try self.rewind();
+            } else {
+                from := g - PREROLL as u64;
+                page := (ogg.seekGranule(self.data, self.serial, self.audioStart, from) catch { raise .Stream; }) ?? {
+                    try self.rewind();
+                    try self.discardUntil(g);
+                    self.position = target as i64;
+                    return;
+                };
+                self.reader.moveTo(page.offset);
+                self.decoder.reset();
+                self.pendingAt = 0;
+                self.pendingEnd = 0;
+                // Packets that end on `page` are before its granule; the
+                // first one to read starts on it or after it.
+                while true {
+                    p := (self.reader.next() catch { raise .Stream; }) ?? { break; };
+                    if p.pageOffset != page.offset {
+                        self.granule = (page.granule ?? 0);
+                        n := try self.decoder.decode(p.bytes, self.pcm);
+                        self.granule += n as u64;
+                        self.pendingAt = 0;
+                        self.pendingEnd = n;
+                        break;
+                    }
+                }
+            }
+            try self.discardUntil(g);
+            self.position = target as i64;
+            return;
+        }
+
+        // Copies `count` frames from frame `start` into a new buffer of
+        // interleaved samples, which the caller frees with `context.allocator`.
+        extract :: (self: *Stream, start: u64, count: i64) -> ([]f32, !Error) {
+            try self.seek(start);
+            out := mem.alloc(context.allocator, f32, count * self.head.channels);
+            n := self.read(out) catch |e| {
+                mem.free(context.allocator, out);
+                raise e;
+            };
+            for i in n * self.head.channels .. count * self.head.channels { out[i] = 0; }
+            return out;
+        }
+    }
+}

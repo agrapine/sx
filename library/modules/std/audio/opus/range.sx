@@ -1,0 +1,190 @@
+// The range decoder of RFC 6716 §4.1, which CELT and SILK share.
+
+range :: scope {
+    ilog :: (x: u32) -> i64 {
+        if x == 0 { return 0; }
+        return 32 - @bitLeadingZeros(x);
+    }
+
+    Decoder :: struct {
+        buf: string;
+        offs: i64 = 0;
+        endOffs: i64 = 0;
+        endWindow: u32 = 0;
+        nendBits: i64 = 0;
+        nbitsTotal: i64 = 9;
+        rng: u32 = 128;
+        val: u32 = 0;
+        rem: i64 = 0;
+
+        init :: (buf: string) -> Decoder {
+            d := Decoder{ buf = buf };
+            d.rem = d.readByte();
+            d.val = d.rng - 1 - (d.rem >> 1) as u32;
+            d.normalize();
+            return d;
+        }
+
+        storage :: (self: *Decoder) -> i64 => self.buf.len;
+
+        readByte :: (self: *Decoder) -> i64 {
+            if self.offs < self.buf.len {
+                b := self.buf[self.offs] as i64;
+                self.offs += 1;
+                return b;
+            }
+            return 0;
+        }
+
+        readByteFromEnd :: (self: *Decoder) -> u32 {
+            if self.endOffs < self.buf.len {
+                self.endOffs += 1;
+                return self.buf[self.buf.len - self.endOffs] as u32;
+            }
+            return 0;
+        }
+
+        normalize :: (self: *Decoder) {
+            while self.rng <= 0x800000 {
+                self.nbitsTotal += 8;
+                self.rng = self.rng << 8;
+                sym := self.rem;
+                self.rem = self.readByte();
+                sym = ((sym << 8) | self.rem) >> 1;
+                self.val = ((self.val << 8) + (255 & ~sym) as u32) & 0x7fffffff;
+            }
+        }
+
+        // The cumulative frequency of the next symbol, out of `ft`. The
+        // caller follows with `update`.
+        decode :: (self: *Decoder, ft: u32) -> u32 {
+            ext := self.rng / ft;
+            s := self.val / ext;
+            return ft - (if s + 1 < ft then s + 1 else ft);
+        }
+
+        decodeBin :: (self: *Decoder, bits: i64) -> u32 {
+            ext := self.rng >> bits as u32;
+            s := self.val / ext;
+            ft : u32 = 1 << bits as u32;
+            return ft - (if s + 1 < ft then s + 1 else ft);
+        }
+
+        update :: (self: *Decoder, fl: u32, fh: u32, ft: u32) {
+            ext := self.rng / ft;
+            s := ext * (ft - fh);
+            self.val -= s;
+            self.rng = if fl > 0 then ext * (fh - fl) else self.rng - s;
+            self.normalize();
+        }
+
+        bitLogp :: (self: *Decoder, logp: i64) -> bool {
+            r := self.rng;
+            d := self.val;
+            s := r >> logp as u32;
+            ret := d < s;
+            if !ret { self.val = d - s; }
+            self.rng = if ret then s else r - s;
+            self.normalize();
+            return ret;
+        }
+
+        bit :: (self: *Decoder, logp: i64) -> i64 => if self.bitLogp(logp) then 1 else 0;
+
+        icdf :: (self: *Decoder, table: []u8, ftb: i64) -> i64 {
+            s := self.rng;
+            d := self.val;
+            r := s >> ftb as u32;
+            ret : i64 = -1;
+            t : u32 = 0;
+            while true {
+                t = s;
+                ret += 1;
+                s = r * table[ret] as u32;
+                if d >= s { break; }
+            }
+            self.val = d - s;
+            self.rng = t - s;
+            self.normalize();
+            return ret;
+        }
+
+        uint :: (self: *Decoder, total: u32) -> u32 {
+            ft := total - 1;
+            ftb := ilog(ft);
+            if ftb > 8 {
+                ftb -= 8;
+                ft1 := (ft >> ftb as u32) + 1;
+                s := self.decode(ft1);
+                self.update(s, s + 1, ft1);
+                t := (s << ftb as u32) | self.bits(ftb);
+                return if t <= ft then t else ft;
+            }
+            ft += 1;
+            s := self.decode(ft);
+            self.update(s, s + 1, ft);
+            return s;
+        }
+
+        bits :: (self: *Decoder, n: i64) -> u32 {
+            window := self.endWindow;
+            available := self.nendBits;
+            if available < n {
+                while true {
+                    window |= self.readByteFromEnd() << available as u32;
+                    available += 8;
+                    if available > 24 { break; }
+                }
+            }
+            ret := window & ((1 << n as u32) - 1);
+            window = window >> n as u32;
+            available -= n;
+            self.endWindow = window;
+            self.nendBits = available;
+            self.nbitsTotal += n;
+            return ret;
+        }
+
+        tell :: (self: *Decoder) -> i64 => self.nbitsTotal - ilog(self.rng);
+
+        // The bits read so far, in 1/8 bits.
+        tellFrac :: (self: *Decoder) -> i64 {
+            correction : [8]u32 : .[35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+            nbits := self.nbitsTotal << 3;
+            l := ilog(self.rng);
+            r := self.rng >> (l - 16) as u32;
+            b := ((r >> 12) - 8) as i64;
+            if r > correction[b] { b += 1; }
+            return nbits - ((l << 3) + b);
+        }
+
+        // RFC 6716 §4.3.2.1: a symbol of a Laplace distribution.
+        laplace :: (self: *Decoder, fs0: u32, decay: u32) -> i64 {
+            val : i64 = 0;
+            fs := fs0;
+            fm := self.decodeBin(15);
+            fl : u32 = 0;
+            if fm >= fs {
+                val += 1;
+                fl = fs;
+                fs = ((32768 - 32 - fs) * (16384 - decay) >> 15) + 1;
+                while fs > 1 and fm >= fl + 2 * fs {
+                    fs *= 2;
+                    fl += fs;
+                    fs = ((fs - 2) * decay) >> 15;
+                    fs += 1;
+                    val += 1;
+                }
+                if fs <= 1 {
+                    di := (fm - fl) >> 1;
+                    val += di as i64;
+                    fl += 2 * di;
+                }
+                if fm < fl + fs { val = -val; } else { fl += fs; }
+            }
+            hi := fl + fs;
+            self.update(fl, if hi < 32768 then hi else 32768, 32768);
+            return val;
+        }
+    }
+}

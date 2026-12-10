@@ -1,0 +1,355 @@
+// std.audio.ogg — Ogg pages (RFC 3533) and the Ogg Opus headers (RFC 7845).
+//
+// `Reader` walks the pages of one logical stream held in memory, checks the
+// CRC-32 of each page, and joins the packets that span pages. A packet that
+// `next` gives is a view into the reader's buffer, valid until the next call.
+// `seekGranule` finds, by binary search over the pages, the last page of the
+// stream whose granule position is at or before a target.
+
+ogg :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/endian.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+
+    Error :: error {
+        Format;    // the bytes are not an Ogg page
+        Checksum;  // the CRC-32 of a page does not match its bytes
+        Header;    // the OpusHead or OpusTags packet is malformed
+    }
+
+    CRC_TABLE : [256]u32 : @run crcTable();
+
+    crcTable :: () -> [256]u32 {
+        t : [256]u32 = ---;
+        for i in 0..256 {
+            r := (i << 24) as u32;
+            for k in 0..8 {
+                r = if r & 0x80000000 != 0 then (r << 1) ^ 0x04c11db7 else r << 1;
+            }
+            t[i] = r;
+        }
+        return t;
+    }
+
+    // The Ogg CRC-32 (polynomial 0x04c11db7, no reflection, no final xor)
+    // of `bytes`, with the four bytes at `skip` read as zero.
+    crc32 :: (bytes: string, skip: i64) -> u32 {
+        crc : u32 = 0;
+        for i in 0..bytes.len {
+            b := if i >= skip and i < skip + 4 then 0 else bytes[i] as u32;
+            crc = (crc << 8) ^ CRC_TABLE[(((crc >> 24) ^ b) & 0xff) as i64];
+        }
+        return crc;
+    }
+
+    Page :: struct {
+        offset: i64;       // of the capture pattern in the data
+        length: i64;       // header, lacing values and body
+        flags: u8;         // 1 continued, 2 first page, 4 last page
+        // Null on a page where no packet ends (all ones in the header).
+        granule: ?u64;
+        serial: u32;
+        sequence: u32;
+        segments: i64;
+        body: i64;         // offset of the body in the data
+
+        continued :: (self: *Page) -> bool => self.flags & 1 != 0;
+        first :: (self: *Page) -> bool => self.flags & 2 != 0;
+        last :: (self: *Page) -> bool => self.flags & 4 != 0;
+    }
+
+    // The page at `at` in `data`, with its CRC checked. Null at the end of
+    // `data`.
+    readPage :: (data: string, at: i64) -> (?Page, !Error) {
+        if at >= data.len { return null; }
+        o := at;
+        if o + 27 > data.len or data[o] != 0x4f or data[o + 1] != 0x67 or data[o + 2] != 0x67 or data[o + 3] != 0x53 or data[o + 4] != 0 { raise .Format; }
+        segments := data[o + 26] as i64;
+        if o + 27 + segments > data.len { raise .Format; }
+        length := 27 + segments;
+        for i in 0..segments { length += data[o + 27 + i] as i64; }
+        if o + length > data.len { raise .Format; }
+        if crc32(data[o .. o + length], 22) != endian.read(u32, data[o + 22..], .little) { raise .Checksum; }
+        g := endian.read(u64, data[o + 6..], .little);
+        page := Page{
+            offset = o,
+            length = length,
+            flags = data[o + 5],
+            granule = null,
+            serial = endian.read(u32, data[o + 14..], .little),
+            sequence = endian.read(u32, data[o + 18..], .little),
+            segments = segments,
+            body = o + 27 + segments,
+        };
+        if g != 0xffffffffffffffff { page.granule = g; }
+        return page;
+    }
+
+    // The offset of the next capture pattern at or after `at` whose page
+    // reads with a good CRC. Null when no page follows.
+    syncPage :: (data: string, at: i64) -> ?i64 {
+        o := at;
+        while o + 27 <= data.len {
+            if data[o] == 0x4f and data[o + 1] == 0x67 and data[o + 2] == 0x67 and data[o + 3] == 0x53 {
+                if p := readPage(data, o) catch { null } {
+                    return p.offset;
+                }
+            }
+            o += 1;
+        }
+        return null;
+    }
+
+    Packet :: struct {
+        bytes: string;
+        // The granule of the page on which the packet ends, when it is the
+        // last packet to end on that page.
+        granule: ?u64;
+        // The page on which the packet ends is the last of the stream.
+        last: bool;
+        // The offset of the page on which the packet ends.
+        pageOffset: i64;
+    }
+
+    // Reads the packets of one logical stream from Ogg data in memory.
+    Reader :: struct {
+        data: string;
+        serial: u32;
+        at: i64 = 0;
+        page: ?Page = null;
+        segment: i64 = 0;
+        body: i64 = 0;
+        // The packet read so far, which can span pages.
+        packet: List(u8) = .{};
+        // The part of a packet that continues from the page before `page`
+        // is dropped.
+        skipContinued: bool = false;
+
+        deinit :: (self: *Reader) {
+            self.packet.deinit();
+        }
+
+        // Moves to the page at `offset`, which starts a seek: a packet that
+        // continues from an earlier page is dropped.
+        moveTo :: (self: *Reader, offset: i64) {
+            self.at = offset;
+            self.page = null;
+            self.packet.items.len = 0;
+            self.skipContinued = true;
+        }
+
+        // The next page of the stream, skipping the pages of other streams.
+        nextPage :: (self: *Reader) -> (?Page, !Error) {
+            while true {
+                p := (try readPage(self.data, self.at)) ?? { return null; };
+                self.at = p.offset + p.length;
+                if p.serial == self.serial { return p; }
+            }
+            return null;
+        }
+
+        // The stream's next packet, borrowed from the reader until the next
+        // call. Null after the last packet of the stream.
+        next :: (self: *Reader) -> (?Packet, !Error) {
+            self.packet.items.len = 0;
+            while true {
+                if pg := self.page {
+                    page := pg;
+                    while self.segment < page.segments {
+                        size := self.data[page.offset + 27 + self.segment] as i64;
+                        self.segment += 1;
+                        if self.skipContinued {
+                            self.body += size;
+                            if size < 255 { self.skipContinued = false; }
+                            continue;
+                        }
+                        base := self.packet.items.len;
+                        self.packet.ensureCapacity(base + size);
+                        self.packet.items.len = base + size;
+                        for i in 0..size { self.packet.items[base + i] = self.data[self.body + i]; }
+                        self.body += size;
+                        if size < 255 {
+                            endsLast := true;
+                            for k in self.segment..page.segments {
+                                if self.data[page.offset + 27 + k] < 255 { endsLast = false; }
+                            }
+                            bytes : string = ---;
+                            bytes.ptr = self.packet.items.ptr;
+                            bytes.len = self.packet.items.len;
+                            return Packet{
+                                bytes = bytes,
+                                granule = if endsLast then page.granule else null,
+                                last = endsLast and page.last(),
+                                pageOffset = page.offset,
+                            };
+                        }
+                    }
+                    if page.last() {
+                        self.page = null;
+                        self.at = self.data.len;
+                        return null;
+                    }
+                }
+                np := (try self.nextPage()) ?? { return null; };
+                if !np.continued() {
+                    self.packet.items.len = 0;
+                    self.skipContinued = false;
+                }
+                self.page = np;
+                self.segment = 0;
+                self.body = np.body;
+            }
+            return null;
+        }
+    }
+
+    // The first page of the first stream in `data` whose first packet
+    // starts with `magic`. Null when no stream does.
+    findStream :: (data: string, magic: string) -> (?Page, !Error) {
+        at : i64 = 0;
+        while true {
+            p := (try readPage(data, at)) ?? { return null; };
+            at = p.offset + p.length;
+            if p.first() and p.length - 27 - p.segments >= magic.len {
+                same := true;
+                for i in 0..magic.len { if data[p.body + i] != magic[i] { same = false; } }
+                if same { return p; }
+            }
+        }
+        return null;
+    }
+
+    // The last page of stream `serial` at or after `from` on which a packet
+    // ends with a granule at or before `target`, found by binary search
+    // over byte offsets. Null when no such page lies after `from`.
+    seekGranule :: (data: string, serial: u32, from: i64, target: u64) -> (?Page, !Error) {
+        lo := from;
+        hi := data.len;
+        best : ?Page = null;
+        // Narrows [lo, hi) while a page with a granule starts in it.
+        while hi - lo > 8192 {
+            mid := lo + (hi - lo) / 2;
+            at := syncPage(data, mid) ?? hi;
+            found : ?Page = null;
+            while at < hi {
+                p := (try readPage(data, at)) ?? { break; };
+                at = p.offset + p.length;
+                if p.serial == serial and p.granule != null {
+                    found = p;
+                    break;
+                }
+            }
+            if f := found {
+                g := f.granule ?? 0;
+                if g <= target {
+                    best = f;
+                    lo = f.offset + f.length;
+                } else {
+                    hi = mid;
+                }
+            } else {
+                hi = mid;
+            }
+        }
+        at := syncPage(data, lo) ?? data.len;
+        while at < hi {
+            p := (try readPage(data, at)) ?? { break; };
+            at = p.offset + p.length;
+            if p.serial != serial { continue; }
+            if g := p.granule {
+                if g > target { break; }
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    // ── Ogg Opus headers (RFC 7845 §5) ───────────────────────────────
+
+    OpusHead :: struct {
+        version: u8;
+        channels: i64;
+        preSkip: i64;
+        inputRate: u32;
+        // Q7.8 dB applied to the output.
+        gain: i16;
+        mappingFamily: u8;
+        streams: i64;
+        coupled: i64;
+        mapping: [255]u8;
+    }
+
+    hasPrefix :: (s: string, prefix: string) -> bool {
+        if s.len < prefix.len { return false; }
+        for i in 0..prefix.len { if s[i] != prefix[i] { return false; } }
+        return true;
+    }
+
+    parseOpusHead :: (p: string) -> (OpusHead, !Error) {
+        if p.len < 19 or !hasPrefix(p, "OpusHead") or p[8] & 0xf0 != 0 { raise .Header; }
+        head := OpusHead{
+            version = p[8],
+            channels = p[9] as i64,
+            preSkip = endian.read(u16, p[10..], .little) as i64,
+            inputRate = endian.read(u32, p[12..], .little),
+            gain = endian.read(u16, p[16..], .little) as i16,
+            mappingFamily = p[18],
+            streams = 1,
+            coupled = 0,
+            mapping = ---,
+        };
+        if head.channels < 1 { raise .Header; }
+        if head.mappingFamily == 0 {
+            if head.channels > 2 { raise .Header; }
+            head.coupled = head.channels - 1;
+            for i in 0..head.channels { head.mapping[i] = i as u8; }
+        } else {
+            if p.len < 21 + head.channels { raise .Header; }
+            head.streams = p[19] as i64;
+            head.coupled = p[20] as i64;
+            if head.streams < 1 or head.coupled > head.streams { raise .Header; }
+            for i in 0..head.channels { head.mapping[i] = p[21 + i]; }
+        }
+        return head;
+    }
+
+    // The vendor string and the user comments, copied out of the packet.
+    OpusTags :: struct {
+        vendor: string;
+        comments: List(string) = .{};
+        alloc: Allocator;
+
+        deinit :: (self: *OpusTags) {
+            if self.vendor.len > 0 { mem.free(self.alloc, self.vendor); }
+            for c in self.comments.items { if c.len > 0 { mem.free(self.alloc, c); } }
+            self.comments.deinit();
+        }
+    }
+
+    copyBytes :: (s: string) -> string {
+        if s.len == 0 { return ""; }
+        out := mem.alloc(context.allocator, u8, s.len);
+        for i in 0..s.len { out[i] = s[i]; }
+        return out;
+    }
+
+    parseOpusTags :: (p: string) -> (OpusTags, !Error) {
+        if p.len < 16 or !hasPrefix(p, "OpusTags") { raise .Header; }
+        n := endian.read(u32, p[8..], .little) as i64;
+        if 12 + n + 4 > p.len { raise .Header; }
+        tags := OpusTags{ vendor = copyBytes(p[12 .. 12 + n]), alloc = context.allocator };
+        at := 12 + n;
+        count := endian.read(u32, p[at..], .little) as i64;
+        at += 4;
+        for i in 0..count {
+            if at + 4 > p.len { tags.deinit(); raise .Header; }
+            len := endian.read(u32, p[at..], .little) as i64;
+            at += 4;
+            if at + len > p.len { tags.deinit(); raise .Header; }
+            tags.comments.append(copyBytes(p[at .. at + len]));
+            at += len;
+        }
+        return tags;
+    }
+}
