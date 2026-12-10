@@ -216,6 +216,24 @@ private TableGradient :: struct {
     stopCount: i64 = 0;
 }
 
+// A node's paint as the table holds it, which `UIRenderer.lookUp` gave: a
+// colour, or a gradient as the node's vertices read it with its stops, where
+// the table holds it and where it holds a run of those stops, each null
+// where the table holds none.
+private Lookup :: struct {
+    gradient: bool = false;
+    want: TableGradient = .{};
+    stops: []GradientStop = .[];
+    held: ?@int(63, .signed) = null;
+    stopsAt: ?@int(63, .signed) = null;
+}
+
+// What the vertices of a node painted in a fill and a stroke carry.
+private NodeInks :: struct {
+    fill: Ink;
+    stroke: Ink;
+}
+
 // The most that the ramp parameters of two gradients sharing a place of the
 // table differ by, at any point either is read at.
 private GRADIENT_MATCH :f32: 0.0001;
@@ -367,6 +385,8 @@ UIRenderer :: struct {
     // Whether renderToTarget draws: into a target, which holds
     // premultiplied colour and no frame to read.
     baking: bool = false;
+    // Whether a pass `beginPass` opened is open.
+    passOpen: bool = false;
     // The projection of the 2D batches, bound with the UI pipeline.
     uiProj: math.Mat4 = .{};
 
@@ -442,6 +462,14 @@ UIRenderer :: struct {
             glGenBuffers(1, *self.gradientUbo);
             glGenBuffers(1, *self.clipUbo);
             glGenBuffers(1, *self.tapsUbo);
+            // A draw reads its stage's blocks whether or not a table was
+            // handed over, and a frame with no gradient hands over none.
+            glBindBuffer(GL_UNIFORM_BUFFER, self.gradientUbo);
+            glBufferData(GL_UNIFORM_BUFFER, GRADIENT_TABLE_BYTES, self.gradientTable.ptr, GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 0, self.gradientUbo);
+            glBindBuffer(GL_UNIFORM_BUFFER, self.clipUbo);
+            glBufferData(GL_UNIFORM_BUFFER, CLIP_TABLE_BYTES, null, GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 1, self.clipUbo);
 
             // Create VAO/VBO
             glGenVertexArrays(1, *self.vao);
@@ -876,46 +904,68 @@ UIRenderer :: struct {
         self.vertexCount += 1;
     }
 
-    // Room in the table for the gradients among `fill` and `stroke`, which
-    // the paints of one node are, on the quad over `box` or, at a null box,
-    // on anything else; a table too full for them starts over after the
-    // batch that reads it.
-    reserveGradients :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint, box: ?Frame) {
+    // What the vertices of a node painted in `fill` and `stroke` carry,
+    // `alpha` scaling each paint's own, on the quad over `box` or, at a null
+    // box, on anything else. A gradient takes the table's gradient that
+    // reads as it does, or the table's next place. A table too full for the
+    // node's gradients starts over after the batch that reads it, so the
+    // node's vertices read both from one table.
+    inks :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint, alpha: f32, box: ?Frame) -> NodeInks {
+        f := self.lookUp(tree, fill, box);
+        s := self.lookUp(tree, stroke, box);
         gradients := 0;
         stops := 0;
-        if fill == .gradient {
-            g := tree.gradients.items[fill.gradient];
-            if self.findGradient(tableGradient(g, box), tree.stopsOf(g)) == null {
-                gradients += 1;
-                if self.findStops(tree.stopsOf(g)) == null { stops += g.stopCount; }
-            }
+        if f.gradient and f.held == null {
+            gradients += 1;
+            if f.stopsAt == null { stops += f.stops.len; }
         }
-        if stroke == .gradient {
-            g := tree.gradients.items[stroke.gradient];
-            if self.findGradient(tableGradient(g, box), tree.stopsOf(g)) == null {
-                gradients += 1;
-                if self.findStops(tree.stopsOf(g)) == null { stops += g.stopCount; }
-            }
+        if s.gradient and s.held == null {
+            gradients += 1;
+            if s.stopsAt == null { stops += s.stops.len; }
         }
-        if self.gradientCount + gradients <= BATCH_GRADIENTS and self.gradientStopCount + stops <= BATCH_STOPS { return; }
-        self.flush();
-        self.gradientCount = 0;
-        self.gradientStopCount = 0;
+        if self.gradientCount + gradients > BATCH_GRADIENTS or self.gradientStopCount + stops > BATCH_STOPS {
+            self.flush();
+            self.gradientCount = 0;
+            self.gradientStopCount = 0;
+            f.held = null;
+            f.stopsAt = null;
+            s.held = null;
+            s.stopsAt = null;
+        }
+        fillInk := self.place(f, fill, alpha);
+        // The place the fill took may read as the stroke does.
+        if f.gradient and f.held == null and s.gradient and s.held == null { s = self.lookUp(tree, stroke, box); }
+        NodeInks{ fill = fillInk, stroke = self.place(s, stroke, alpha) }
     }
 
-    // What a vertex painted in `paint` carries, `alpha` scaling the paint's
-    // own, on the quad over `box` or, at a null box, on anything else. A
-    // gradient takes the table's gradient that reads as it does, or the
-    // table's next place, which `reserveGradients` made room for.
-    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32, box: ?Frame) -> Ink {
+    // What a vertex painted in `paint` alone carries, as `inks` gives it.
+    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32, box: ?Frame) -> Ink =>
+        self.inks(tree, paint, .color(COLOR_TRANSPARENT), alpha, box).fill;
+
+    // `paint` as the table holds it for the quad over `box` or, at a null
+    // box, for anything else.
+    lookUp :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, box: ?Frame) -> Lookup {
+        match paint {
+            case .color: Lookup{};
+            case .gradient: |index| {
+                g := tree.gradients.items[index];
+                l := Lookup{ gradient = true, want = tableGradient(g, box), stops = tree.stopsOf(g) };
+                l.held = self.findGradient(l.want, l.stops);
+                if l.held == null { l.stopsAt = self.findStops(l.stops); }
+                l
+            }
+        }
+    }
+
+    // What a vertex painted in `paint`, which `l` looked up, carries, `alpha`
+    // scaling the paint's own. A gradient the table does not hold takes its
+    // next place.
+    place :: (self: *UIRenderer, l: Lookup, paint: NodePaint, alpha: f32) -> Ink {
         match paint {
             case .color: |col| Ink{ r = col.rf(), g = col.gf(), b = col.bf(), a = col.af() * alpha };
             case .gradient: |index| {
-                g := tree.gradients.items[index];
-                want := tableGradient(g, box);
-                stops := tree.stopsOf(g);
                 slot : i64 = 0;
-                if held := self.findGradient(want, stops) { slot = held; } else { slot = self.addGradient(want, stops); }
+                if held := l.held { slot = held; } else { slot = self.addGradient(l.want, l.stops, l.stopsAt); }
                 Ink{ r = GRADIENT_PAINT + slot as f32, g = 0.0, b = 0.0, a = alpha }
             }
         }
@@ -960,11 +1010,12 @@ UIRenderer :: struct {
         true
     }
 
-    // Puts `want` in the table's next place, with `stops` as a run the
-    // table holds or in its next places for stops.
-    addGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop) -> i64 {
+    // Puts `want` in the table's next place, with `stops` as the run the
+    // table holds at `stopsAt`, or at a null `stopsAt` in its next places
+    // for stops.
+    addGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop, stopsAt: ?@int(63, .signed)) -> i64 {
         g := want;
-        if held := self.findStops(stops) { g.firstStop = held; } else { g.firstStop = self.addStops(stops); }
+        if held := stopsAt { g.firstStop = held; } else { g.firstStop = self.addStops(stops); }
         kind : f32 = 0.0;
         if g.shape == .radial { kind += 1.0; }
         if g.onBox { kind += 2.0; }
@@ -1022,18 +1073,14 @@ UIRenderer :: struct {
             }
             match node.type {
                 case .rect: {
-                    self.reserveGradients(tree, node.fill, node.stroke, node.frame);
                     self.pushQuad(node.frame, self.ink(tree, node.fill, node.opacity, node.frame), NO_INK, 0.0, 0.0);
                 }
                 case .roundedRect: {
-                    self.reserveGradients(tree, node.fill, node.stroke, node.frame);
-                    fill := self.ink(tree, node.fill, node.opacity, node.frame);
-                    stroke := self.ink(tree, node.stroke, node.opacity, node.frame);
-                    self.pushQuad(node.frame, fill, stroke, node.cornerRadius, node.strokeWidth);
+                    paints := self.inks(tree, node.fill, node.stroke, node.opacity, node.frame);
+                    self.pushQuad(node.frame, paints.fill, paints.stroke, node.cornerRadius, node.strokeWidth);
                 }
                 case .text: {
                     if face := node.face {
-                        self.reserveGradients(tree, node.fill, node.stroke, null);
                         self.renderText(node, face, self.ink(tree, node.fill, node.opacity, null));
                     }
                 }
@@ -1070,7 +1117,6 @@ UIRenderer :: struct {
                 }
                 case .fillPath: {
                     self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke, null);
                     self.drawPath(self.ink(tree, node.fill, node.opacity * self.paths.alpha, null));
                 }
                 case .strokePath: {
@@ -1082,7 +1128,6 @@ UIRenderer :: struct {
                         dash = tree.dashesOf(node.path),
                         dashPhase = node.dashPhase,
                     }, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke, null);
                     self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha, null));
                 }
                 case .shadow: {
@@ -1101,7 +1146,7 @@ UIRenderer :: struct {
                 }
                 case .clipPop: {
                     self.flush();
-                    self.clipCount -= 1;
+                    self.popClip();
                     self.applyClips();
                 }
                 case .maskPush: {
@@ -1127,7 +1172,15 @@ UIRenderer :: struct {
             frame = frame,
             radius = math.min(radius, math.min(frame.size.width, frame.size.height) * 0.5),
         };
+        if self.clips[self.clipCount].radius > 0.0 { self.clipsChanged = true; }
         self.clipCount += 1;
+    }
+
+    // Ends the innermost clip. The fragment stage reads the clips with a
+    // radius alone, so ending one without leaves what it reads as it is.
+    popClip :: (self: *UIRenderer) {
+        self.clipCount -= 1;
+        if self.clips[self.clipCount].radius > 0.0 { self.clipsChanged = true; }
     }
 
     // Puts a mask node in force: a clip to its box, and the frame's pixels
@@ -1157,7 +1210,6 @@ UIRenderer :: struct {
             self.clipsChanged = true;
             prevTexture := self.currentTexture;
             self.currentTexture = kept.target.texture;
-            self.reserveGradients(tree, mask.fill, .color(COLOR_TRANSPARENT), null);
             self.pushQuadUv(
                 Frame.make(kept.at.x as f32 / k, kept.at.y as f32 / k, kept.at.w as f32 / k, kept.at.h as f32 / k),
                 self.ink(tree, mask.fill, 1.0, null), NO_INK, MASK_MODE, 0.0,
@@ -1174,8 +1226,9 @@ UIRenderer :: struct {
             }
             self.currentTexture = prevTexture;
             self.clipCount = clipCount;
+            self.clipsChanged = true;
         }
-        self.clipCount -= 1;
+        self.popClip();
         self.applyClips();
     }
 
@@ -1228,8 +1281,9 @@ UIRenderer :: struct {
         Kept{ at = at, target = target }
     }
 
-    // Cuts the draws that follow to the clips in force: the scissor to the
-    // innermost box, and the fragment stage to each clip with a radius.
+    // Cuts the draws that follow to the innermost box of the clips in force
+    // by the scissor. The fragment stage cuts them to each clip with a
+    // radius once `sendClips` hands it the clips.
     applyClips :: (self: *UIRenderer) {
         if self.clipCount > 0 {
             self.scissor(self.clips[self.clipCount - 1].box);
@@ -1238,7 +1292,6 @@ UIRenderer :: struct {
         } else {
             glDisable(GL_SCISSOR_TEST);
         }
-        self.clipsChanged = true;
     }
 
     // Hands the fragment stage the clips in force once they have changed.
@@ -1312,7 +1365,9 @@ UIRenderer :: struct {
 
         uploadSize : i64 = self.vertexCount * UI_VERTEX_BYTES;
 
-        if self.gradientsChanged {
+        // The core stage alone reads the gradient table, at a vertex painted
+        // in a gradient, which no vertex of the renderer's own passes is.
+        if self.gradientsChanged and self.gradientCount > 0 and self.stage == .core and !self.passOpen {
             if self.gpu != null {
                 self.gpu.setFragmentConstants(0, self.gradientTable.ptr, GRADIENT_TABLE_BYTES);
             } else {
@@ -1322,7 +1377,8 @@ UIRenderer :: struct {
             }
             self.gradientsChanged = false;
         }
-        self.sendClips();
+        // The shrink and blur passes of a backdrop blur read no clip.
+        if !(self.passOpen and self.stage == .blur) { self.sendClips(); }
 
         if self.gpu != null {
             // Mirror the GL path: bind current texture before drawing.
@@ -1722,6 +1778,7 @@ UIRenderer :: struct {
     // Takes the frame up again after passes, as `begin` left it but for
     // its clips; `glFrame` is what `boundFramebuffer` gave.
     resumeFrame :: (self: *UIRenderer, glFrame: u32) {
+        self.clipsChanged = true;
         if self.gpu != null {
             self.gpu.setBlendMode(self.blend);
             self.gpu.setShader(self.shaders.of(self.stage));
@@ -1824,11 +1881,13 @@ UIRenderer :: struct {
             glDisable(GL_BLEND);
             glUniformMatrix4fv(self.glProgramOf(self.stage).projLoc, 1, 0, *proj.data[0]);
         }
+        self.passOpen = true;
         true
     }
 
     endPass :: (self: *UIRenderer) {
         if self.gpu != null { self.gpu.endPass(); }
+        self.passOpen = false;
     }
 
     renderText :: (self: *UIRenderer, node: RenderNode, face: *Face, tc: Ink) {
@@ -1862,11 +1921,9 @@ UIRenderer :: struct {
             vMax := cached.uvY + cached.uvH;
 
             self.bindTexture(font.textureOf(cached.color));
-            // bindTexture drew any batch on an atlas texture the glyph grew past.
-            font.releaseRetired();
             if self.vertexCount + 6 > MAX_UI_VERTICES {
-                self.flush();
-            }
+            self.flush();
+        }
 
             // cornerRadius = -1.0 signals "text mode" to the fragment shader
             ink := if cached.color then tint else tc;
@@ -1878,6 +1935,8 @@ UIRenderer :: struct {
             self.writeVertex(gx1 + lean1, gy1, uMax, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
             self.writeVertex(gx0 + lean1, gy1, uMin, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
         }
+        // bindTexture drew each batch on an atlas texture a glyph grew past.
+        font.releaseRetired();
     }
 }
 
@@ -2256,7 +2315,8 @@ highp float pixelSpan(highp vec2 center, highp vec2 half_size, highp float radiu
 }
 
 // How much of the pixel at vPos the clips in force leave, as the core
-// stage reads them.
+// stage reads them. The backdrop mode alone reads them: the shrink and blur
+// passes draw with none handed over.
 float clipCover() {
     float cover = 1.0;
     int n = int(uClip.x + 0.5);
@@ -2294,7 +2354,7 @@ void main() {
         vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), bounds);
         highp float aa = pixelSpan(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x) / uClip.y;
         highp float dist = roundedBoxSDF(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x);
-        color = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
+        color = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)) * clipCover());
     } else if (mode < -6.5) {
         // Blur mode (mode == -7.0): uTex blurred across inside its first
         // vParams.zw texels.
@@ -2315,7 +2375,6 @@ void main() {
         }
         color = sum / float(n * n);
     }
-    color.a *= clipCover();
     FragColor = color;
 }
 GLSL;
@@ -2698,7 +2757,8 @@ static float pixelSpan(float2 center, float2 half_size, float radius) {
 }
 
 // How much of the pixel at the scene point `p` the clips in force leave, as
-// the core stage reads them.
+// the core stage reads them. The backdrop mode alone reads them: the shrink
+// and blur passes draw with none handed over.
 static half clipCover(float2 p, constant ClipTable& table) {
     float cover = 1.0;
     int n = int(table.head.x + 0.5);
@@ -2741,7 +2801,7 @@ fragment half4 fmain(VOut in [[stage_in]],
         half4 under = blurredAlong(tex, s, in.uv, float2(0.0, texel.y), bounds, blur);
         float aa = pixelSpan(in.scene - in.stroke.yz, in.params.zw * 0.5, in.stroke.x) / clips.head.y;
         float dist = roundedBoxSDF(in.scene - in.stroke.yz, in.params.zw * 0.5, in.stroke.x);
-        color = half4(under.rgb, half(in.stroke.w * (1.0 - smoothstep(-aa, aa, dist))));
+        color = half4(under.rgb, half(in.stroke.w * (1.0 - smoothstep(-aa, aa, dist))) * clipCover(in.scene, clips));
     } else if (mode < -6.5) {
         // Blur mode (mode == -7.0): tex blurred across inside its first
         // params.zw texels.
@@ -2763,7 +2823,6 @@ fragment half4 fmain(VOut in [[stage_in]],
         }
         color = sum / half(n * n);
     }
-    color.a *= clipCover(in.scene, clips);
     return color;
 }
 MSL;
