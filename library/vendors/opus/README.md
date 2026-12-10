@@ -31,8 +31,10 @@ each other's headers.
 The decoder: `opus_decoder_*` and `opus_multistream_decoder_*`
 (`get_size` and `init` over caller storage, or `create` and `destroy`,
 `decode_float`, and `ctl`, which is variadic), `opus_decode`,
-`opus_packet_get_nb_samples` and `opus_strerror`. The encoder, repacketizer and projection API are
-compiled, as upstream links them, but not bound.
+`opus_packet_get_nb_samples` and `opus_strerror`. The single-stream
+encoder: `opus_encoder_create`, `encode_float`, `ctl` and `destroy`. The
+multistream encoder, repacketizer and projection API are compiled, as
+upstream links them, but not bound.
 
 `modules/std/audio.sx` decodes Ogg Opus files with the multistream decoder
 of this binding (`audio.opus.decode`), after `modules/std/audio/ogg.sx`
