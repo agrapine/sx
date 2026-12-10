@@ -430,6 +430,12 @@ rendererTest :: scope {
         frameReads: i64 = 0;
         // The targets made with no colour.
         colorless: List(RenderTargetHandle) = .{};
+        // Each table handed over at WATER_SLOT, and the depth mode, vertex
+        // buffer and texture of each triangle draw.
+        waters: List([WATER_TABLE_FLOATS]f32) = .{};
+        depths: List(DepthMode) = .{};
+        drawnBuffers: List(BufferHandle) = .{};
+        drawnTextures: List(TextureHandle) = .{};
 
         nextHandle :: (self: *RecordingGpu) -> u32 {
             self.handles += 1;
@@ -446,7 +452,7 @@ rendererTest :: scope {
 
         meshDraw :: (self: *RecordingGpu) -> MeshDraw {
             if !self.shaderSet { self.unboundDraws += 1; }
-            MeshDraw{ boneShift = self.boneShift, triangleDraws = self.triangleDraws, shaderBinds = self.shaderBinds, shader = self.shader, cull = self.cullMode }
+            MeshDraw{ boneShift = self.boneShift, triangleDraws = self.triangleDraws, shaderBinds = self.shaderBinds, shader = self.shader, cull = self.cullMode, depth = self.depthMode }
         }
     }
 
@@ -468,13 +474,15 @@ rendererTest :: scope {
     }
 
     // A mesh draw: the bone shift it skins against, the triangle draws and
-    // shader binds before it, and the shader and cull mode it draws with.
+    // shader binds before it, and the shader, cull mode and depth mode it
+    // draws with.
     MeshDraw :: struct {
         boneShift: f32;
         triangleDraws: i64;
         shaderBinds: i64;
         shader: ShaderHandle;
         cull: CullMode;
+        depth: DepthMode;
     }
 
     impl GPU for RecordingGpu {
@@ -581,6 +589,12 @@ rendererTest :: scope {
                 return;
             }
             v := data as [*]f32;
+            if slot == WATER_SLOT {
+                table : [WATER_TABLE_FLOATS]f32 = @default;
+                for i in 0..sizeBytes / 4 { table[i] = v[i]; }
+                self.waters.append(table);
+                return;
+            }
             if slot == 3 {
                 self.materialSends += 1;
                 for i in 0..sizeBytes / 4 { self.materials[i] = v[i]; }
@@ -616,6 +630,9 @@ rendererTest :: scope {
             }
             self.blends.append(self.blendMode);
             self.culls.append(self.cullMode);
+            self.depths.append(self.depthMode);
+            self.drawnBuffers.append(self.vertexBuffer);
+            self.drawnTextures.append(self.texture);
             self.drawnShaders.append(self.shader);
             self.sampled();
         }
@@ -819,6 +836,138 @@ rendererTest :: scope {
             }
             case .hidpi: {
                 try expectRgb(px, 200, 50, 49, 86, 86, 86, 2);
+            }
+        }
+    }
+
+    // A 64 × 64 bitmap whose texel at column i and row j is red 4i + 2 and
+    // green 4j + 2: a pixel's red and green tell the texel it shows.
+    rampBitmap :: () -> Bitmap {
+        px := mem.alloc(context.allocator, u8, 64 * 64 * 4);
+        for j in 0..64 {
+            for i in 0..64 {
+                o := (j * 64 + i) * 4;
+                px[o] = (4 * i + 2) as u8;
+                px[o + 1] = (4 * j + 2) as u8;
+                px[o + 2] = 0;
+                px[o + 3] = 255;
+            }
+        }
+        Bitmap{ id = nextBitmapId(), width = 64, height = 64, pixels = string{ ptr = *px[0], len = px.len } }
+    }
+
+    // The scenes of water over the ramp bitmap, each 192 × 64 points: a
+    // left, a middle and a right part, each 64 points wide.
+    WaterScene :: enum {
+        // Over the left part from 7.5 points down, a flow of amplitude 4
+        // and wavelength 32 that runs 8 points a second, at 1 second; over
+        // the middle part, the same at 3 seconds.
+        flow;
+        // Rings of width 8 and amplitude 3: of radius 12 about the point
+        // 40.5, 32.5 of the left part, and of radius 20 about 104.5, 32.5
+        // of the middle. Over the right part, rings of radii 10 and 22
+        // about 168.5, 32.5, of width 6 and amplitude 2.
+        ripples;
+        // Over the left part, a reflection that fades from 1 to 0. Over a
+        // blue middle part, a surface inside a clip with corners rounded by
+        // 16 points. Over the right part, a surface at half opacity.
+        cut;
+        // A red left part, a surface over the middle, the first skinned
+        // triangle of holdMeshes over the red, a surface over the right,
+        // and a green rect over the top right corner of that surface.
+        state;
+    }
+
+    WATER_SCENES : [4]WaterScene : .[.flow, .ripples, .cut, .state];
+
+    // Puts `scene` in `tree`, its water showing `ramp`.
+    addWaterScene :: (tree: *RenderTree, scene: WaterScene, ramp: *Bitmap) {
+        ctx := RenderContext.init(tree);
+        source : WaterSource = .bitmap(ramp);
+        left := Frame.make(0.0, 0.0, 64.0, 64.0);
+        middle := Frame.make(64.0, 0.0, 64.0, 64.0);
+        right := Frame.make(128.0, 0.0, 64.0, 64.0);
+        match scene {
+            case .flow: {
+                flow := WaterFlow{ amplitude = 4.0, wavelength = 32.0, speed = 8.0, time = 1.0 };
+                ctx.addWaterSurface(Frame.make(0.0, 7.5, 64.0, 64.0), source, .{ flow = flow });
+                flow.time = 3.0;
+                ctx.addWaterSurface(Frame.make(64.0, 7.5, 64.0, 64.0), source, .{ flow = flow });
+            }
+            case .ripples: {
+                one : [1]WaterRipple = .[.{ center = .{ x = 40.5, y = 32.5 }, radius = 12.0, width = 8.0, amplitude = 3.0 }];
+                ctx.addWaterSurface(left, source, .{ ripples = one[..] });
+                wider : [1]WaterRipple = .[.{ center = .{ x = 104.5, y = 32.5 }, radius = 20.0, width = 8.0, amplitude = 3.0 }];
+                ctx.addWaterSurface(middle, source, .{ ripples = wider[..] });
+                two : [2]WaterRipple = .[
+                    .{ center = .{ x = 168.5, y = 32.5 }, radius = 10.0, width = 6.0, amplitude = 2.0 },
+                    .{ center = .{ x = 168.5, y = 32.5 }, radius = 22.0, width = 6.0, amplitude = 2.0 },
+                ];
+                ctx.addWaterSurface(right, source, .{ ripples = two[..] });
+            }
+            case .cut: {
+                ctx.addWaterReflection(left, source, .{}, .{ near = 1.0, far = 0.0 });
+                ctx.addRect(middle, BLUE);
+                ctx.pushClip(middle, 16.0);
+                ctx.addWaterSurface(middle, source, .{});
+                ctx.popClip();
+                ctx.pushOpacity(0.5);
+                ctx.addWaterSurface(right, source, .{});
+                ctx.popOpacity(1.0);
+            }
+            case .state: {
+                ctx.addRect(left, RED);
+                ctx.addWaterSurface(middle, source, .{});
+                ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE);
+                ctx.addWaterSurface(right, source, .{});
+                ctx.addRect(Frame.make(176.0, 0.0, 16.0, 16.0), GREEN);
+            }
+        }
+    }
+
+    // What `scene` draws over a black frame.
+    expectWaterScene :: (px: []u8, scene: WaterScene) -> ! {
+        match scene {
+            case .flow: {
+                // At 1 second the crest 16 points down the frame moves the
+                // texture 4 points right, and the trough 32 points down 4
+                // points left; at 3 seconds, the other way.
+                try expectRgb(px, 192, 20, 23, 66, 64, 0, 2);
+                try expectRgb(px, 192, 20, 31, 82, 96, 0, 2);
+                try expectRgb(px, 192, 20, 39, 98, 128, 0, 2);
+                try expectRgb(px, 192, 84, 23, 98, 64, 0, 2);
+                try expectRgb(px, 192, 84, 39, 66, 128, 0, 2);
+            }
+            case .ripples: {
+                // Each ring moves the texture 3 points away from its centre
+                // at its middle, and nothing inside or outside it.
+                try expectRgb(px, 192, 52, 32, 198, 130, 0, 2);
+                try expectRgb(px, 192, 28, 32, 126, 130, 0, 2);
+                try expectRgb(px, 192, 40, 20, 162, 94, 0, 2);
+                try expectRgb(px, 192, 44, 32, 178, 130, 0, 2);
+                try expectRgb(px, 192, 60, 32, 242, 130, 0, 2);
+                try expectRgb(px, 192, 124, 32, 230, 130, 0, 2);
+                try expectRgb(px, 192, 116, 32, 210, 130, 0, 2);
+                try expectRgb(px, 192, 178, 32, 194, 130, 0, 2);
+                try expectRgb(px, 192, 190, 32, 242, 130, 0, 2);
+                try expectRgb(px, 192, 184, 32, 226, 130, 0, 2);
+            }
+            case .cut: {
+                // The reflection's top row shows the texture's bottom row,
+                // and its middle row the row above the texture's middle at
+                // 32.5 / 64 less alpha.
+                try expectRgb(px, 192, 10, 0, 42, 252, 0, 2);
+                try expectRgb(px, 192, 10, 32, 21, 62, 0, 2);
+                try expectRgb(px, 192, 65, 1, 0, 0, 255, 2);
+                try expectRgb(px, 192, 96, 32, 130, 130, 0, 2);
+                try expectRgb(px, 192, 138, 32, 21, 65, 0, 2);
+            }
+            case .state: {
+                try expectRgb(px, 192, 4, 60, 255, 0, 0);
+                try expectRgb(px, 192, 28, 32, 214, 214, 214, 1);
+                try expectRgb(px, 192, 74, 20, 42, 82, 0, 2);
+                try expectRgb(px, 192, 168, 50, 162, 202, 0, 2);
+                try expectRgb(px, 192, 180, 4, 0, 255, 0);
             }
         }
     }
@@ -3498,5 +3647,238 @@ rendererTest :: scope {
         // The rect, then the box of the blur over the frame with its clip.
         try test.expectEqual(gpu.fragmentSends[0], 1);
         try test.expectEqual(gpu.fragmentSends[1], 2);
+    }
+}
+
+@test("ui renderer on GLES3 draws water moved by its flow at its time and by its ripples, a reflection fading down its frame, water cut by a rounded clip and its opacity, and the 2D and skinned draws around water") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 192, 64) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        ramp := rendererTest.rampBitmap();
+        for scene in rendererTest.WATER_SCENES {
+            tree := RenderTree.init();
+            rendererTest.addWaterScene(*tree, scene, *ramp);
+            try test.expect(host.gpu.beginFrame(ClearColor.black()));
+            renderer.begin(192.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            host.gpu.endFrame(0.0);
+            px := host.gpu.readOffscreen() ?? {
+                try test.fail("GLES3 reads no frame");
+                return;
+            };
+            try rendererTest.expectWaterScene(px, scene);
+        }
+    }
+}
+
+@test("ui renderer on Metal draws water moved by its flow at its time and by its ripples, a reflection fading down its frame, water cut by a rounded clip and its opacity, and the 2D and skinned draws around water") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(192, 64));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try test.expect(renderer.shaders.made());
+            try rendererTest.holdMeshes(*renderer);
+            ramp := rendererTest.rampBitmap();
+            px := mem.alloc(context.allocator, u8, 192 * 64 * 4);
+            for scene in rendererTest.WATER_SCENES {
+                tree := RenderTree.init();
+                rendererTest.addWaterScene(*tree, scene, *ramp);
+                try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 192.0, 64.0, px));
+                try rendererTest.expectWaterScene(px, scene);
+            }
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer draws each water node in a batch of its own with its look, a reflection upside down, and copies the first WATER_RIPPLES ripples into the tree") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        ripples : [10]WaterRipple = @default;
+        for i in 0..10 {
+            ripples[i] = .{ center = .{ x = i as f32, y = 1.0 }, radius = 2.0 + i as f32, width = 4.0, amplitude = 0.5 * i as f32 };
+        }
+        ripples[1].width = 0.0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addWaterSurface(Frame.make(10.0, 20.0, 40.0, 30.0), .texture(77),
+            .{ flow = .{ amplitude = 3.0, wavelength = 20.0, speed = 10.0, time = 3.0 }, ripples = ripples[..] },
+            .{ x = 0.25, y = 0.5 }, .{ x = 0.75, y = 1.0 });
+        ctx.addWaterReflection(Frame.make(10.0, 60.0, 40.0, 20.0), .texture(78), .{}, .{ near = 0.8, far = 0.2 });
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        try test.expectEqual(tree.ripples.len, WATER_RIPPLES);
+
+        renderer.begin(96.0, 96.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        core := renderer.shaders.core;
+        water := renderer.shaders.water;
+        want : [4]ShaderHandle = .[core, water, water, core];
+        try test.expectEqual(gpu.drawnShaders.len, 4);
+        for i in 0..4 { try test.expectEqual(gpu.drawnShaders.items[i], want[i]); }
+        try test.expectEqual(gpu.drawnTextures.items[1], 77);
+        try test.expectEqual(gpu.drawnTextures.items[2], 78);
+
+        // The surface's flow has run 1.5 wavelengths: half a turn. Its
+        // ripple of no width is left out.
+        try test.expectEqual(gpu.waters.len, 2);
+        surface := gpu.waters.items[0];
+        try test.expectEqual(surface[0], 3.0);
+        try test.expect(math.abs(surface[1] - math.TAU / 20.0) < 0.00001);
+        try test.expect(math.abs(surface[2] - math.PI) < 0.00001);
+        try test.expectEqual(surface[3], 7.0);
+        try test.expectEqual(surface[4], 1.0);
+        try test.expectEqual(surface[5], 1.0);
+        try test.expectEqual(surface[8], 0.0);
+        try test.expectEqual(surface[12], 2.0);
+        try test.expectEqual(surface[14], 4.0);
+        try test.expectEqual(surface[15], 4.0);
+        try test.expectEqual(surface[8 + 6 * 4], 7.0);
+        try test.expectEqual(surface[40], 0.0);
+        try test.expectEqual(surface[41], 1.0);
+        try test.expectEqual(surface[46], 3.5);
+        reflection := gpu.waters.items[1];
+        try test.expectEqual(reflection[0], 0.0);
+        try test.expectEqual(reflection[3], 0.0);
+        try test.expectEqual(reflection[4], 0.8);
+        try test.expectEqual(reflection[5], 0.2);
+
+        // Each vertex carries the frame, and the uv a point moves by. The
+        // reflection's top reads the bottom of its texture.
+        top := rendererTest.vertexAt(*gpu, 6);
+        try test.expectEqual(top[0], 10.0);
+        try test.expectEqual(top[1], 20.0);
+        try test.expectEqual(top[2], 0.25);
+        try test.expectEqual(top[3], 0.5);
+        try test.expectEqual(top[8], 0.0);
+        try test.expectEqual(top[10], 0.5 / 40.0);
+        try test.expectEqual(top[11], 0.5 / 30.0);
+        try test.expectEqual(top[12], 10.0);
+        try test.expectEqual(top[13], 20.0);
+        try test.expectEqual(top[14], 40.0);
+        try test.expectEqual(top[15], 30.0);
+        flipped := rendererTest.vertexAt(*gpu, 12);
+        try test.expectEqual(flipped[1], 60.0);
+        try test.expectEqual(flipped[3], 1.0);
+        try test.expectEqual(flipped[11], -1.0 / 20.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 14)[3], 0.0);
+    }
+}
+
+@test("ui renderer draws water in the stage that cuts the rounded clips only while a clip with a radius is in force, and a render target's colour premultiplied") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, rowsUp = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        rt := gpu.createRenderTarget(8, 8, .rgba8, .none) ?? {
+            try test.fail("the recording GPU makes no render target");
+            return;
+        };
+        box := Frame.make(0.0, 0.0, 32.0, 32.0);
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.pushClip(box);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.pushClip(box, 6.0);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.popClip();
+        ctx.popClip();
+        ctx.pushOpacity(0.5);
+        ctx.addWaterReflection(box, .target(rt), .{});
+        ctx.popOpacity(1.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        water := renderer.shaders.water;
+        want : [4]ShaderHandle = .[water, water, renderer.shaders.clippedWater, water];
+        try test.expectEqual(gpu.drawnShaders.len, 4);
+        for i in 0..4 { try test.expectEqual(gpu.drawnShaders.items[i], want[i]); }
+        try test.expect(renderer.shaders.clippedWater != water);
+
+        // The target's rows run up, and the reflection reads them upside
+        // down: its top reads v 0.
+        try test.expect(gpu.blends.items[3] == .premultiplied);
+        try test.expectEqual(gpu.drawnTextures.items[3], rt);
+        reflection := rendererTest.vertexAt(*gpu, 18);
+        try test.expectEqual(reflection[3], 0.0);
+        try test.expectEqual(reflection[4], 0.5);
+        try test.expectEqual(reflection[7], 0.5);
+        try test.expectEqual(reflection[8], 1.0);
+    }
+}
+
+@test("ui renderer draws water in the 2D pipeline between skinned mesh draws, 2D draws keeping their stage before and after it") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addWaterSurface(Frame.make(0.0, 0.0, 32.0, 32.0), .texture(77), .{});
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE, cull = .front);
+        ctx.addWaterSurface(Frame.make(0.0, 0.0, 32.0, 32.0), .texture(78), .{});
+        ctx.addShadow(Frame.make(8.0, 8.0, 16.0, 16.0), 4.0, .{ blur = 4.0, color = COLOR_BLACK });
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        core := renderer.shaders.core;
+        water := renderer.shaders.water;
+        want : [5]ShaderHandle = .[core, water, water, renderer.shaders.shadow, core];
+        try test.expectEqual(gpu.drawnShaders.len, 5);
+        for i in 0..5 {
+            try test.expectEqual(gpu.drawnShaders.items[i], want[i]);
+            try test.expect(gpu.depths.items[i] == .disabled);
+            try test.expect(gpu.culls.items[i] == .none);
+            try test.expectEqual(gpu.drawnBuffers.items[i], renderer.mtlVbuf);
+        }
+        try test.expectEqual(gpu.waters.len, 2);
+        try test.expectEqual(gpu.skinned.len, 1);
+        skin := gpu.skinned.items[0];
+        try test.expectEqual(skin.triangleDraws, 2);
+        try test.expectEqual(skin.shader, renderer.skinShaders?!.open);
+        try test.expect(skin.cull == .front);
+        try test.expect(skin.depth == .less);
     }
 }

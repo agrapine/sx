@@ -106,6 +106,14 @@ blurTaps :: (sigma: f32) -> [BLUR_TAPS * 4]f32 {
     t
 }
 
+// The fragment-constant slot of a water node's look, which the water
+// stages declare as WATER_TABLE_FLOATS floats as `sendWater` lays them out.
+WATER_SLOT :u32: 4;
+private WATER_RIPPLES_AT :i64: 8;
+private WATER_AMPLITUDES_AT :i64: WATER_RIPPLES_AT + WATER_RIPPLES * 4;
+WATER_TABLE_FLOATS :i64: WATER_AMPLITUDES_AT + WATER_RIPPLES;
+private WATER_TABLE_BYTES :i64: WATER_TABLE_FLOATS * 4;
+
 // The fragment stage a 2D batch draws in, each a shader of its own.
 UiStage :: enum {
     // Rects, images, text, paths and the mask's pop.
@@ -114,6 +122,10 @@ UiStage :: enum {
     shadow;
     // The shrink, blur and backdrop quads of a backdrop blur.
     blur;
+    // A water node while no clip in force rounds a corner, which cuts no
+    // pixel, and while one does.
+    water;
+    clippedWater;
 }
 
 // The GPU's shader of each stage.
@@ -121,17 +133,22 @@ UiShaders :: struct {
     core: ShaderHandle = 0;
     shadow: ShaderHandle = 0;
     blur: ShaderHandle = 0;
+    water: ShaderHandle = 0;
+    clippedWater: ShaderHandle = 0;
 
     of :: (self: UiShaders, stage: UiStage) -> ShaderHandle {
         match stage {
             case .core: self.core;
             case .shadow: self.shadow;
             case .blur: self.blur;
+            case .water: self.water;
+            case .clippedWater: self.clippedWater;
         }
     }
 
     // Whether the GPU made each of them.
-    made :: (self: UiShaders) -> bool => self.core != 0 and self.shadow != 0 and self.blur != 0;
+    made :: (self: UiShaders) -> bool =>
+        self.core != 0 and self.shadow != 0 and self.blur != 0 and self.water != 0 and self.clippedWater != 0;
 }
 
 // A GL program of a stage, and where its projection goes.
@@ -331,6 +348,9 @@ private withLines :: (src: string, lines: string) -> string {
     fmt.concat(src[..at], lines, src[at..])
 }
 
+// The line that makes a shader the one that cuts the rounded clips in force.
+private CLIPPED_LINE :: "#define CLIPPED\n";
+
 // Whether a node of `type` draws in the UI pipeline. A mesh node binds its
 // own, and clips, opacity markers and bone palettes draw nothing.
 private drawsIn2d :: (type: RenderNodeType) -> bool {
@@ -363,6 +383,8 @@ UIRenderer :: struct {
     glCore: GlProgram = .{};
     glShadow: GlProgram = .{};
     glBlur: GlProgram = .{};
+    glWater: GlProgram = .{};
+    glClippedWater: GlProgram = .{};
 
     // The textures made of the bitmaps image nodes draw, and the frame each
     // was last drawn in. One not drawn for a frame goes.
@@ -477,8 +499,10 @@ UIRenderer :: struct {
     clipsChanged: bool = false;
     // GL side: the buffer behind the fragment stage's `uFrag1`.
     clipUbo: u32 = 0;
-    // GL side: the buffer behind the blur stage's `uFrag2`.
+    // GL side: the buffer behind the blur stage's `uFrag2`, and the one
+    // behind the water stages' `uFrag4`.
     tapsUbo: u32 = 0;
+    waterUbo: u32 = 0;
 
     // The masks in force, innermost last. `maskTargets[i]` is what the
     // layer of mask `i` draws into, and grows to the largest drawn.
@@ -531,9 +555,14 @@ UIRenderer :: struct {
             self.glCore = glProgram(UI_CORE_FRAG_SRC_ES);
             self.glShadow = glProgram(UI_SHADOW_FRAG_SRC_ES);
             self.glBlur = glProgram(UI_BLUR_FRAG_SRC_ES);
+            self.glWater = glProgram(UI_WATER_FRAG_SRC_ES);
+            clippedWater := withLines(UI_WATER_FRAG_SRC_ES, CLIPPED_LINE);
+            self.glClippedWater = glProgram(clippedWater);
+            context.allocator.free(clippedWater);
             glGenBuffers(1, *self.gradientUbo);
             glGenBuffers(1, *self.clipUbo);
             glGenBuffers(1, *self.tapsUbo);
+            glGenBuffers(1, *self.waterUbo);
             // A draw reads its stage's blocks whether or not a table was
             // handed over, and a frame with no gradient hands over none.
             glBindBuffer(GL_UNIFORM_BUFFER, self.gradientUbo);
@@ -577,10 +606,14 @@ UIRenderer :: struct {
     // takes them. False when the GPU does not make one of them.
     makeGles3Shaders :: (self: *UIRenderer) -> bool {
         self.language = .glsl;
+        clippedWater := withLines(UI_WATER_FRAG_SRC_ES, CLIPPED_LINE);
+        defer context.allocator.free(clippedWater);
         self.shaders = .{
             core = self.gpu.createShader(UI_VERT_SRC_ES, UI_CORE_FRAG_SRC_ES),
             shadow = self.gpu.createShader(UI_VERT_SRC_ES, UI_SHADOW_FRAG_SRC_ES),
             blur = self.gpu.createShader(UI_VERT_SRC_ES, UI_BLUR_FRAG_SRC_ES),
+            water = self.gpu.createShader(UI_VERT_SRC_ES, UI_WATER_FRAG_SRC_ES),
+            clippedWater = self.gpu.createShader(UI_VERT_SRC_ES, clippedWater),
         };
         self.shaders.made()
     }
@@ -589,10 +622,14 @@ UIRenderer :: struct {
     // GPU does not make one of them.
     makeMetalShaders :: (self: *UIRenderer) -> bool {
         self.language = .msl;
+        clippedWater := withLines(UI_WATER_MSL_SRC, CLIPPED_LINE);
+        defer context.allocator.free(clippedWater);
         self.shaders = .{
             core = self.gpu.createShader(UI_CORE_MSL_SRC, ""),
             shadow = self.gpu.createShader(UI_SHADOW_MSL_SRC, ""),
             blur = self.gpu.createShader(UI_BLUR_MSL_SRC, ""),
+            water = self.gpu.createShader(UI_WATER_MSL_SRC, ""),
+            clippedWater = self.gpu.createShader(clippedWater, ""),
         };
         self.shaders.made()
     }
@@ -603,6 +640,8 @@ UIRenderer :: struct {
             case .core: self.glCore;
             case .shadow: self.glShadow;
             case .blur: self.glBlur;
+            case .water: self.glWater;
+            case .clippedWater: self.glClippedWater;
         }
     }
 
@@ -686,7 +725,7 @@ UIRenderer :: struct {
     // `defines`, in the stages' language. Null when the GPU does not make
     // both.
     makeMeshShaders :: (self: *UIRenderer, sources: MeshSources, defines: string) -> ?MeshShaders {
-        clippedLines := fmt.concat(defines, "#define CLIPPED\n");
+        clippedLines := fmt.concat(defines, CLIPPED_LINE);
         defer context.allocator.free(clippedLines);
         clipped := self.makeMeshShader(sources, clippedLines) ?? return null;
         if open := self.makeMeshShader(sources, defines) {
@@ -1165,8 +1204,10 @@ UIRenderer :: struct {
                 match node.type {
                     case .shadow: self.useStage(.shadow);
                     case .insetShadow: self.useStage(.shadow);
-                    // drawBackdropBlur takes the blur stage once it draws.
+                    // drawBackdropBlur takes the blur stage once it draws,
+                    // and drawWater a water stage.
                     case .backdropBlur: {}
+                    case .water: {}
                     else: self.useStage(.core);
                 }
                 self.blendBy(self.nodeBlend(node));
@@ -1233,6 +1274,9 @@ UIRenderer :: struct {
                 case .bakedPath: {
                     baked := node.baked?!;
                     self.drawPath(baked.triangles, baked.reach, math.max(self.dpiScale, baked.scale), node.pathOffset, self.ink(tree, node.fill, node.opacity * baked.alpha, null));
+                }
+                case .water: {
+                    self.drawWater(tree, node);
                 }
                 case .shadow: {
                     self.pushShadow(tree, node);
@@ -1820,6 +1864,92 @@ UIRenderer :: struct {
         }
     }
 
+    // Draws a water node of `tree` in a batch of its own, which reads its
+    // look, in the water stage the clips in force select. A frame of no
+    // area draws nothing. Each vertex carries the frame as its stroke, and
+    // in its params whether the texture holds premultiplied colour, then the
+    // uv a point across and a point down the frame moves by.
+    drawWater :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode) {
+        if self.lost { return; }
+        w := node.frame.size.width;
+        h := node.frame.size.height;
+        if w <= 0.0 or h <= 0.0 { return; }
+        tex := self.textureOf(node) ?? return;
+        look := tree.waters.items[node.water];
+        self.useStage(if self.roundedClips() then .clippedWater else .water);
+        self.bindTexture(tex);
+        self.flush();
+        self.sendWater(tree, look);
+
+        uvMin := node.uvMin;
+        uvMax := node.uvMax;
+        if node.target != null and self.rowsRunUp() {
+            uvMin.y = 1.0 - uvMin.y;
+            uvMax.y = 1.0 - uvMax.y;
+        }
+        top := uvMin.y;
+        bottom := uvMax.y;
+        if look.reflection != null {
+            top = uvMax.y;
+            bottom = uvMin.y;
+        }
+        x0 := node.frame.origin.x;
+        y0 := node.frame.origin.y;
+        x1 := node.frame.maxX();
+        y1 := node.frame.maxY();
+        ink := imageInk(node);
+        box := Ink{ r = x0, g = y0, b = w, a = h };
+        texels := imageTexels(node);
+        across := (uvMax.x - uvMin.x) / w;
+        down := (bottom - top) / h;
+        self.roomFor(6);
+        self.writeVertex(x0, y0, uvMin.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y0, uvMax.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x0, y1, uvMin.x, bottom, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y0, uvMax.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y1, uvMax.x, bottom, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x0, y1, uvMin.x, bottom, ink, box, texels, 0.0, across, down);
+        self.flush();
+    }
+
+    // Hands the water stages `look`, a look of `tree`, at WATER_SLOT: its
+    // flow's amplitude, wavenumber and phase, then the count of ripples;
+    // the alpha at the top and at the bottom of the frame, 1 for a surface;
+    // a vector a ripple, of its centre, radius and width; and the ripples'
+    // amplitudes. A ripple of no width is left out.
+    sendWater :: (self: *UIRenderer, tree: *RenderTree, look: WaterLook) {
+        t : [WATER_TABLE_FLOATS]f32 = @default;
+        flow := look.flow;
+        if flow.wavelength > 0.0 {
+            cycles := flow.speed * flow.time / flow.wavelength;
+            t[0] = flow.amplitude;
+            t[1] = math.TAU / flow.wavelength;
+            t[2] = (cycles - math.floor(cycles)) * math.TAU;
+        }
+        fade := look.reflection ?? WaterFade{ near = 1.0, far = 1.0 };
+        t[4] = fade.near;
+        t[5] = fade.far;
+        count := 0;
+        for r in tree.ripplesOf(look) {
+            if r.width <= 0.0 { continue; }
+            at := WATER_RIPPLES_AT + count * 4;
+            t[at + 0] = r.center.x;
+            t[at + 1] = r.center.y;
+            t[at + 2] = r.radius;
+            t[at + 3] = r.width;
+            t[WATER_AMPLITUDES_AT + count] = r.amplitude;
+            count += 1;
+        }
+        t[3] = count as f32;
+        if self.gpu != null {
+            self.gpu.setFragmentConstants(WATER_SLOT, *t[0], WATER_TABLE_BYTES);
+        } else {
+            glBindBuffer(GL_UNIFORM_BUFFER, self.waterUbo);
+            glBufferData(GL_UNIFORM_BUFFER, WATER_TABLE_BYTES, *t[0], GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, WATER_SLOT, self.waterUbo);
+        }
+    }
+
     // The quad a shadow node covers: its box for an inset one, and for an
     // outer one as far as the blur of its shape reaches. A blur is drawn no
     // narrower than a pixel, so a shape with none has a smooth edge.
@@ -2275,8 +2405,8 @@ private glProgram :: (frag: string) -> GlProgram {
     }
     glUseProgram(prog);
     glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
-    blocks : [3][*:0]u8 = .["uFrag0", "uFrag1", "uFrag2"];
-    for i in 0..3 {
+    blocks : [5][*:0]u8 = .["uFrag0", "uFrag1", "uFrag2", "uFrag3", "uFrag4"];
+    for i in 0..5 {
         block := glGetUniformBlockIndex(prog, blocks[i]);
         if block != GL_INVALID_INDEX { glUniformBlockBinding(prog, block, i as u32); }
     }
@@ -2296,16 +2426,17 @@ createWhiteTexture :: () -> u32 {
 
 // --- UI Shaders ---
 //
-// The 2D batches draw in three fragment stages, each a shader of its own:
+// The 2D batches draw in five fragment stages, each a shader of its own:
 // the core stage (rects, images, text, paths and the mask's pop), the
-// shadow stage and the blur stage. Every stage reads the clips at
-// fragment-constant slot 1. The antialiased edge of a box reaches either
-// side of the edge as far as a pixel, 1 / uClip.y units a side, spans
-// across the edge (`pixelSpan`). Colour and alpha math is mediump (half
-// on Metal); positions and distances stay highp. A vertex's colour,
-// params and stroke are the same at each vertex of a triangle and go to
-// the fragment stage flat, but for a path's cap distance, which goes
-// interpolated as vEdge.
+// shadow stage, the blur stage, and the water stages of one source made
+// with CLIPPED defined and without it. Every stage but the water one
+// without CLIPPED reads the clips at fragment-constant slot 1. The
+// antialiased edge of a box reaches either side of the edge as far as a
+// pixel, 1 / uClip.y units a side, spans across the edge (`pixelSpan`).
+// Colour and alpha math is mediump (half on Metal); positions and
+// distances stay highp. A vertex's colour, params and stroke are the same
+// at each vertex of a triangle and go to the fragment stage flat, but for
+// a path's cap distance, which goes interpolated as vEdge.
 //
 // GLES3, WebGL2 and desktop GL take the GLSL ES sources; desktop GL takes
 // them as GLSL 3.30 core, its version line swapped (`desktopGlsl`), which
@@ -2687,6 +2818,88 @@ void main() {
 }
 GLSL;
 
+// A water quad: vStroke is its frame, and its uv moves by vParams.zw a
+// point across and a point down the frame. The flow moves what a pixel
+// shows across, and each ripple away from its centre; the pixel reads no
+// texel past the frame's uv. Its alpha is uFade.x at the top of the frame
+// and uFade.y at the bottom. A texture of premultiplied colour (vParams.x
+// 1.0) is faded and cut on every channel.
+UI_WATER_FRAG_SRC_ES :: @string GLSL
+#version 300 es
+precision mediump float;
+in highp vec2 vUV;
+in highp vec2 vPos;
+flat in vec4 vColor;
+flat in highp vec4 vParams;
+flat in highp vec4 vStroke;
+
+uniform sampler2D uTex;
+
+// The look of the node, as `sendWater` lays it out.
+layout(std140) uniform uFrag4 {
+    highp vec4 uFlow;
+    highp vec4 uFade;
+    highp vec4 uRipples[8];
+    highp vec4 uAmplitudes[2];
+};
+
+#ifdef CLIPPED
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at vPos the clips in force leave, as the core
+// stage reads them.
+float clipCover() {
+    float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
+#endif
+
+out vec4 FragColor;
+
+void main() {
+    highp vec2 local = vPos - vStroke.xy;
+    highp vec2 shift = vec2(uFlow.x * sin(local.y * uFlow.y - uFlow.z), 0.0);
+    int n = int(uFlow.w + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 ring = uRipples[i];
+        highp vec2 away = vPos - ring.xy;
+        highp float r = length(away);
+        highp float across = 2.0 * (r - ring.z) / ring.w;
+        if (r > 0.0 && abs(across) < 1.0) {
+            shift += away / r * uAmplitudes[i / 4][i % 4] * (0.5 + 0.5 * cos(3.14159265 * across));
+        }
+    }
+    highp vec2 start = vUV - local * vParams.zw;
+    highp vec2 end = start + vStroke.zw * vParams.zw;
+    highp vec2 uv = clamp(vUV - shift * vParams.zw, min(start, end), max(start, end));
+    vec4 color = texture(uTex, uv) * vColor;
+    float keep = mix(uFade.x, uFade.y, clamp(local.y / vStroke.w, 0.0, 1.0));
+#ifdef CLIPPED
+    keep *= clipCover();
+#endif
+    if (vParams.x > 0.5) {
+        color *= keep;
+    } else {
+        color.a *= keep;
+    }
+    FragColor = color;
+}
+GLSL;
+
 // --- Metal (MSL): one library a stage, each with vmain/fmain entry points ---
 //
 // `packed_float2 / packed_float4` keep the 16-float interleaved vertex
@@ -2699,8 +2912,7 @@ GLSL;
 // receives the projection via `setVertexBytes:length:atIndex:1` (slot 0
 // is the vertex buffer). Texture binding goes through
 // `setFragmentTexture:atIndex:0`, and the fragment constants GL reads as
-// the blocks `uFrag0` to `uFrag2` through `setFragmentBytes:length:atIndex:`
-// 0 to 2.
+// the block `uFrag<k>` through `setFragmentBytes:length:atIndex:` k.
 
 UI_CORE_MSL_SRC :: @string MSL
 #include <metal_stdlib>
@@ -3131,6 +3343,111 @@ fragment half4 fmain(VOut in [[stage_in]],
         }
         color = sum / half(n * n);
     }
+    return color;
+}
+MSL;
+
+// A water quad, as the GLSL ES water stage draws it.
+UI_WATER_MSL_SRC :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct UIVertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 scene;
+    half4 color [[flat]];
+    float4 params [[flat]];
+    float4 stroke [[flat]];
+};
+
+// The look of the node, as `sendWater` lays it out.
+struct WaterTable {
+    float4 flow;
+    float4 fade;
+    float4 ripples[8];
+    float4 amplitudes[2];
+};
+
+#ifdef CLIPPED
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at the scene point `p` the clips in force leave, as
+// the core stage reads them.
+static half clipCover(float2 p, constant ClipTable& table) {
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return half(cover);
+}
+#endif
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  constant UIVertex* verts [[buffer(0)]],
+                  constant float4x4& proj [[buffer(1)]]) {
+    UIVertex v = verts[vid];
+    VOut o;
+    o.position = proj * float4(v.pos, 0.0, 1.0);
+    o.uv = float2(v.uv);
+    o.scene = float2(v.pos);
+    o.color = half4(float4(v.color));
+    o.params = float4(v.params);
+    o.stroke = float4(v.stroke);
+    return o;
+}
+
+fragment half4 fmain(VOut in [[stage_in]],
+                     texture2d<half> tex [[texture(0)]],
+                     constant WaterTable& water [[buffer(4)]]
+#ifdef CLIPPED
+                     , constant ClipTable& clips [[buffer(1)]]
+#endif
+                     ) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 local = in.scene - in.stroke.xy;
+    float2 shift = float2(water.flow.x * sin(local.y * water.flow.y - water.flow.z), 0.0);
+    int n = int(water.flow.w + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 ring = water.ripples[i];
+        float2 away = in.scene - ring.xy;
+        float r = length(away);
+        float across = 2.0 * (r - ring.z) / ring.w;
+        if (r > 0.0 && abs(across) < 1.0) {
+            shift += away / r * water.amplitudes[i / 4][i % 4] * (0.5 + 0.5 * cos(M_PI_F * across));
+        }
+    }
+    float2 start = in.uv - local * in.params.zw;
+    float2 end = start + in.stroke.zw * in.params.zw;
+    float2 uv = clamp(in.uv - shift * in.params.zw, min(start, end), max(start, end));
+    half4 color = tex.sample(s, uv) * in.color;
+    half keep = half(mix(water.fade.x, water.fade.y, clamp(local.y / in.stroke.w, 0.0, 1.0)));
+#ifdef CLIPPED
+    keep *= clipCover(in.scene, clips);
+#endif
+    if (in.params.x > 0.5) {
+        return color * keep;
+    }
+    color.a *= keep;
     return color;
 }
 MSL;
