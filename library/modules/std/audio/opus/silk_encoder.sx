@@ -1,5 +1,5 @@
-// The SILK encoder: 20 ms frames of unvoiced linear prediction at 8, 12 or
-// 16 kHz. Each channel keeps the state of a `silk.Channel` and reconstructs
+// The SILK encoder: 20 ms frames of linear prediction at 8, 12 or 16 kHz,
+// with a long-term (pitch) predictor on voiced frames. Each channel keeps the state of a `silk.Channel` and reconstructs
 // each frame with the decoder's own code, so the excitation it quantises,
 // one sample at a time, is that of the decoder's synthesis filter.
 
@@ -10,8 +10,7 @@ silkenc :: scope {
     @import "modules/std/audio/opus/silk_tables.sx";
 
     MAX_ORDER :: 16;
-    // 5 ms of history at 16 kHz for the LPC analysis.
-    HISTORY :: 80;
+    LTP_TAPS :: 5;
 
     // The coefficients a[1..order] of the predictor x[n] ≈ Σ a[k] x[n - k]
     // of the windowed autocorrelation of `x`, in `a[0..order]`.
@@ -142,23 +141,28 @@ silkenc :: scope {
         return silk.limit(last, 0, 63);
     }
 
+    ltpCodebook :: (per: i64) -> []i8 => if per == 0 then LTP_GAIN_VQ_0[0..] else if per == 1 then LTP_GAIN_VQ_1[0..] else LTP_GAIN_VQ_2[0..];
+
     // One coded channel: the decoder's state, which the encoder updates
     // with the decoder's code, and the input history.
     Channel :: struct {
         state: silk.Channel = .{};
-        history: [HISTORY]f32 = ---;
+        // The input of the previous frame.
+        past: [silk.MAX_FRAME_LENGTH]f32 = ---;
         frames: i64 = 0;
         xq: [silk.MAX_FRAME_LENGTH]i64 = ---;
         // The last errors of the synthesis filter's state, in Q14, which
         // the quantiser shapes.
         error: [MAX_ORDER]f64 = ---;
+        // The pitch lag of each subframe of a voiced frame, in samples.
+        lags: [4]i64 = .[0, 0, 0, 0];
 
         reset :: (self: *Channel, fsKHz: i64) {
             self.state.reset();
             self.state.nFramesPerPacket = 1;
             self.state.nbSubfr = 4;
             self.state.setFs(fsKHz, 48000);
-            for i in 0..HISTORY { self.history[i] = 0; }
+            for i in 0..silk.MAX_FRAME_LENGTH { self.past[i] = 0; }
             for i in 0..MAX_ORDER { self.error[i] = 0; }
             self.frames = 0;
         }
@@ -172,12 +176,14 @@ silkenc :: scope {
             order := st.lpcOrder;
             l := st.frameLength;
             sub := st.subfrLength;
+            // The previous frame, then this one.
+            buf : [2 * silk.MAX_FRAME_LENGTH]f32 = ---;
+            for i in 0..l {
+                buf[i] = self.past[i];
+                buf[l + i] = x[i];
+                self.past[i] = x[i];
+            }
             hist := l / 4;
-            buf : [HISTORY + silk.MAX_FRAME_LENGTH]f32 = ---;
-            for i in 0..hist { buf[i] = self.history[HISTORY - hist + i]; }
-            for i in 0..l { buf[hist + i] = x[i]; }
-            for i in 0..HISTORY - l / 4 { self.history[i] = self.history[i + l / 4]; }
-            for i in 0..hist { self.history[HISTORY - hist + i] = x[l - hist + i]; }
 
             ix := *st.indices;
             ix.signalType = 1;
@@ -191,7 +197,7 @@ silkenc :: scope {
 
             a : [MAX_ORDER]f64 = ---;
             w : [MAX_ORDER]f64 = ---;
-            lpcAnalysis(buf[0 .. hist + l], order, a[0..]);
+            lpcAnalysis(buf[l - hist .. 2 * l], order, a[0..]);
             while !a2nlsf(a[0..], order, w[0..]) {
                 g := 0.9;
                 for i in 0..order {
@@ -201,15 +207,28 @@ silkenc :: scope {
             }
             self.quantiseNlsf(w[0..], quiet);
 
-            // The gain of each subframe: the residual of the predictor
+            // The residual of the predictor over both frames.
+            r : [2 * silk.MAX_FRAME_LENGTH]f64 = ---;
+            for i in 0..2 * l {
+                v := buf[i] as f64;
+                for j in 0..order { if i - j - 1 >= 0 { v -= a[j] * buf[i - j - 1] as f64; } }
+                r[i] = v;
+            }
+            voiced := !quiet and self.choosePitch(r[0..], l);
+            ix.signalType = if voiced then 2 else 1;
+            // The gain of each subframe: the residual of both predictors
             // over the target pulse level.
             rms : [4]f64 = ---;
             for k in 0..4 {
                 e := 1.0;
                 for i in k * sub .. (k + 1) * sub {
-                    r := buf[hist + i] as f64;
-                    for j in 0..order { r -= a[j] * buf[hist + i - j - 1] as f64; }
-                    e += r * r;
+                    v := r[l + i];
+                    if voiced {
+                        lag := self.lags[k];
+                        vq := ltpCodebook(ix.perIndex);
+                        for t in 0..LTP_TAPS { v -= (vq[ix.ltp[k] * LTP_TAPS + t] as f64 / 128.0) * r[l + i - lag + 2 - t]; }
+                    }
+                    e += v * v;
                 }
                 rms[k] = math.sqrt(e / sub as f64);
             }
@@ -245,9 +264,115 @@ silkenc :: scope {
             for i in 0..l { st.outBuf[mv + i] = self.xq[i]; }
             st.prevSignalType = ix.signalType;
             st.firstFrameAfterReset = false;
-            st.lagPrev = 0;
+            st.lagPrev = st.ctrl.pitchL[st.nbSubfr - 1];
             st.ecPrevSignalType = ix.signalType;
+            if voiced { st.ecPrevLagIndex = ix.lagIndex; }
             self.frames += 1;
+        }
+
+        // Finds the pitch lag of the residual `r` of this frame, which
+        // follows the previous one in `r`, and the long-term filter of each
+        // subframe; false when the frame is not periodic enough to be voiced.
+        choosePitch :: (self: *Channel, r: []f64, l: i64) -> bool {
+            st := *self.state;
+            fs := st.fsKHz;
+            sub := st.subfrLength;
+            minLag := 2 * fs;
+            maxLag := 18 * fs;
+            lags := maxLag - minLag + 1;
+            // The correlation of each subframe with the residual one lag
+            // before it, and the energy there.
+            corr : [4 * 289]f64 = ---;
+            energy : [4 * 289]f64 = ---;
+            e0 : [4]f64 = .[1e-9, 1e-9, 1e-9, 1e-9];
+            for k in 0..4 {
+                for n in l + k * sub .. l + (k + 1) * sub { e0[k] += r[n] * r[n]; }
+                for d in 0..lags {
+                    lag := minLag + d;
+                    c := 0.0;
+                    e := 1e-9;
+                    for n in l + k * sub .. l + (k + 1) * sub {
+                        c += r[n] * r[n - lag];
+                        e += r[n - lag] * r[n - lag];
+                    }
+                    corr[k * 289 + d] = c;
+                    energy[k * 289 + d] = e;
+                }
+            }
+            cb := if fs == 8 then CB_LAGS_STAGE2[0..] else CB_LAGS_STAGE3[0..];
+            size : i64 = if fs == 8 then 11 else 34;
+            best := 0.0;
+            bestLag := minLag;
+            bestContour : i64 = 0;
+            for d in 0..lags {
+                for c in 0..size {
+                    num := 0.0;
+                    den := 0.0;
+                    for k in 0..4 {
+                        lk := silk.limit(minLag + d + cb[k * size + c] as i64, minLag, maxLag) - minLag;
+                        num += corr[k * 289 + lk];
+                        den += math.sqrt(e0[k] * energy[k * 289 + lk]);
+                    }
+                    v := num / den;
+                    if v > best {
+                        best = v;
+                        bestLag = minLag + d;
+                        bestContour = c;
+                    }
+                }
+            }
+            total := e0[0] + e0[1] + e0[2] + e0[3];
+            if best < 0.5 or total < 1e3 * l as f64 { return false; }
+            for k in 0..4 { self.lags[k] = silk.limit(bestLag + cb[k * size + bestContour] as i64, minLag, maxLag); }
+            ix := *st.indices;
+            ix.lagIndex = bestLag - minLag;
+            ix.contourIndex = bestContour;
+            ix.ltpScaleIndex = 0;
+            // The codebook of the three whose vectors leave the least error.
+            sub := st.subfrLength;
+            bestTotal := 1e300;
+            for per in 0..3 {
+                vq := ltpCodebook(per);
+                size := vq.len / LTP_TAPS;
+                total := 0.0;
+                choice : [4]i64 = ---;
+                for k in 0..4 {
+                    rr : [LTP_TAPS * LTP_TAPS]f64 = ---;
+                    q : [LTP_TAPS]f64 = ---;
+                    for i in 0..LTP_TAPS {
+                        q[i] = 0;
+                        for j in 0..LTP_TAPS { rr[i * LTP_TAPS + j] = 0; }
+                    }
+                    lag := self.lags[k];
+                    for n in l + k * sub .. l + (k + 1) * sub {
+                        for i in 0..LTP_TAPS {
+                            bi := r[n - lag + 2 - i];
+                            q[i] += r[n] * bi;
+                            for j in 0..LTP_TAPS { rr[i * LTP_TAPS + j] += bi * r[n - lag + 2 - j]; }
+                        }
+                    }
+                    bestE := 1e300;
+                    for v in 0..size {
+                        e := 0.0;
+                        for i in 0..LTP_TAPS {
+                            ci := vq[v * LTP_TAPS + i] as f64 / 128.0;
+                            e -= 2.0 * ci * q[i];
+                            for j in 0..LTP_TAPS { e += ci * (vq[v * LTP_TAPS + j] as f64 / 128.0) * rr[i * LTP_TAPS + j]; }
+                        }
+                        if e < bestE {
+                            bestE = e;
+                            choice[k] = v;
+                        }
+                    }
+                    total += bestE;
+                }
+                if total < bestTotal {
+                    bestTotal = total;
+                    ix.perIndex = per;
+                    for k in 0..4 { ix.ltp[k] = choice[k]; }
+                }
+            }
+            return true;
         }
 
         // Picks the codebook vector nearest `w`, then the residual indices
@@ -317,19 +442,27 @@ silkenc :: scope {
             ctrl := *st.ctrl;
             ix := *st.indices;
             offsetQ10 := QUANTIZATION_OFFSETS_Q10[(ix.signalType >> 1) * 2 + ix.quantOffsetType] as i64;
+            voiced := ix.signalType == silk.TYPE_VOICED;
             order := st.lpcOrder;
             sub := st.subfrLength;
             l := st.frameLength;
+            ltpMem := st.ltpMemLength;
             lpc : [silk.MAX_FRAME_LENGTH + MAX_ORDER]i64 = ---;
             err : [silk.MAX_FRAME_LENGTH + MAX_ORDER]f64 = ---;
+            sLTP : [silk.MAX_FRAME_LENGTH]i64 = ---;
+            sLTPQ15 : [2 * silk.MAX_FRAME_LENGTH]i64 = ---;
             for i in 0..MAX_ORDER {
                 lpc[i] = st.sLPCQ14[i];
                 err[i] = self.error[i];
             }
             prevGain := st.prevGainQ16;
             seed := ix.seed;
+            ltpIdx := ltpMem;
+            lag : i64 = 0;
             for k in 0..st.nbSubfr {
-                a := ctrl.predCoefQ12[(k >> 1) * MAX_ORDER ..];
+                aAt := (k >> 1) * MAX_ORDER;
+                a := ctrl.predCoefQ12[aAt ..];
+                b := ctrl.ltpCoefQ14[k * LTP_TAPS ..];
                 shaping : [MAX_ORDER]f64 = ---;
                 g := 1.0;
                 for t in 0..order {
@@ -337,17 +470,39 @@ silkenc :: scope {
                     shaping[t] = a[t] as f64 / 4096.0 * g;
                 }
                 gainQ10 := ctrl.gainsQ16[k] >> 6;
+                invGainQ31 := silk.inverse32VarQ(ctrl.gainsQ16[k], 47);
+                gainAdjQ16 : i64 = 1 << 16;
                 if ctrl.gainsQ16[k] != prevGain {
-                    adj := silk.div32VarQ(prevGain, ctrl.gainsQ16[k], 16);
+                    gainAdjQ16 = silk.div32VarQ(prevGain, ctrl.gainsQ16[k], 16);
                     for i in 0..MAX_ORDER {
-                        lpc[k * sub + i] = silk.smulww(adj, lpc[k * sub + i]);
-                        err[k * sub + i] *= adj as f64 / 65536.0;
+                        lpc[k * sub + i] = silk.smulww(gainAdjQ16, lpc[k * sub + i]);
+                        err[k * sub + i] *= gainAdjQ16 as f64 / 65536.0;
                     }
                 }
                 prevGain = ctrl.gainsQ16[k];
+                if voiced {
+                    // The past excitation the long-term predictor reads, as
+                    // `silk.Channel.decodeCore` builds it.
+                    lag = ctrl.pitchL[k];
+                    if k == 0 {
+                        start := ltpMem - lag - order - LTP_TAPS / 2;
+                        silk.lpcAnalysisFilter(sLTP[0..], start, st.outBuf[0..], start, a, ltpMem - start, order);
+                        invGainQ31 = silk.w32(silk.smulwb(invGainQ31, ctrl.ltpScaleQ14) << 2);
+                        for i in 0..lag + LTP_TAPS / 2 { sLTPQ15[ltpIdx - i - 1] = silk.smulwb(invGainQ31, sLTP[ltpMem - i - 1]); }
+                    } else if gainAdjQ16 != 1 << 16 {
+                        for i in 0..lag + LTP_TAPS / 2 { sLTPQ15[ltpIdx - i - 1] = silk.smulww(gainAdjQ16, sLTPQ15[ltpIdx - i - 1]); }
+                    }
+                }
                 for j in 0..sub {
                     n := k * sub + j;
                     seed = silk.w32(907633515 + seed * 196314165);
+                    ltpQ14 : i64 = 0;
+                    if voiced {
+                        p := ltpIdx - lag + LTP_TAPS / 2;
+                        pr : i64 = 2;
+                        for t in 0..LTP_TAPS { pr = silk.smlawb(pr, sLTPQ15[p - t], b[t]); }
+                        ltpQ14 = pr << 1;
+                    }
                     pred := order >> 1;
                     for t in 0..order { pred = silk.smlawb(pred, lpc[MAX_ORDER + n - t - 1], a[t]); }
                     predQ14 := silk.lshiftSat32(pred, 4);
@@ -355,12 +510,12 @@ silkenc :: scope {
                     wantQ14 := x[n] as f64 * 16777216.0 / gainQ10 as f64;
                     shaped := 0.0;
                     for t in 0..order { shaped += shaping[t] * err[MAX_ORDER + n - t - 1]; }
-                    res := wantQ14 - predQ14 as f64 + shaped;
+                    res := wantQ14 - predQ14 as f64 - ltpQ14 as f64 + shaped;
                     if seed < 0 { res = -res; }
-                    p := math.floor((res - (offsetQ10 << 4) as f64) / 16384.0 + 0.5) as i64;
-                    bestP := p;
+                    q := math.floor((res - (offsetQ10 << 4) as f64) / 16384.0 + 0.5) as i64;
+                    bestP := q;
                     bestD := 1e30;
-                    for c in p - 1 .. p + 2 {
+                    for c in q - 1 .. q + 2 {
                         e := c << 14;
                         if e > 0 { e -= 80 << 4; } else if e < 0 { e += 80 << 4; }
                         e += offsetQ10 << 4;
@@ -377,7 +532,12 @@ silkenc :: scope {
                     e += offsetQ10 << 4;
                     if seed < 0 { e = -e; }
                     st.pulses[n] = bestP;
-                    lpc[MAX_ORDER + n] = silk.sat32(e + predQ14);
+                    r := silk.w32(e + ltpQ14);
+                    if voiced {
+                        sLTPQ15[ltpIdx] = silk.w32(r << 1);
+                        ltpIdx += 1;
+                    }
+                    lpc[MAX_ORDER + n] = silk.sat32(r + predQ14);
                     err[MAX_ORDER + n] = lpc[MAX_ORDER + n] as f64 - wantQ14;
                     seed = silk.w32(seed + bestP);
                 }
@@ -413,6 +573,16 @@ silkenc :: scope {
                 }
             }
             if st.nbSubfr == 4 { enc.icdf(ix.nlsfInterpCoefQ2, NLSF_INTERPOLATION_FACTOR_ICDF[0..], 8); }
+            if ix.signalType == silk.TYPE_VOICED {
+                half := st.fsKHz >> 1;
+                enc.icdf(ix.lagIndex / half, PITCH_LAG_ICDF[0..], 8);
+                enc.icdf(ix.lagIndex % half, st.pitchLowBitsICDF(), 8);
+                enc.icdf(ix.contourIndex, st.pitchContourICDF(), 8);
+                enc.icdf(ix.perIndex, LTP_PER_INDEX_ICDF[0..], 8);
+                gainICDF := if ix.perIndex == 0 then LTP_GAIN_ICDF_0[0..] else if ix.perIndex == 1 then LTP_GAIN_ICDF_1[0..] else LTP_GAIN_ICDF_2[0..];
+                for k in 0..st.nbSubfr { enc.icdf(ix.ltp[k], gainICDF, 8); }
+                enc.icdf(ix.ltpScaleIndex, LTP_SCALE_ICDF[0..], 8);
+            }
             enc.icdf(ix.seed, UNIFORM4_ICDF[0..], 8);
         }
 
