@@ -168,7 +168,9 @@ opus :: scope {
         finalRange: u32 = 0;
         // Q8 dB applied to the output (RFC 7845 output gain).
         gain: i64 = 0;
-        frame: [2 * 2880]f32 = ---;
+        // The samples of one packet of up to 120 ms, for `decodeI16`.
+        pcm: [2 * 5760]f32 = ---;
+        softclipMem: [2]f32 = .[0, 0];
 
         init :: (channels: i64) -> Decoder {
             return Decoder{ channels = channels, celt = celt.Decoder.init(channels) };
@@ -179,6 +181,8 @@ opus :: scope {
             self.silk.reset();
             self.prevMode = null;
             self.prevRedundancy = false;
+            self.softclipMem[0] = 0;
+            self.softclipMem[1] = 0;
             self.finalRange = 0;
         }
 
@@ -200,20 +204,17 @@ opus :: scope {
             return total;
         }
 
-        // As `decode`, to 16-bit samples.
+        // As `decode`, to 16-bit samples: the packet's samples are soft
+        // clipped to [-1, 1] and rounded to the nearest integer, ties to
+        // even, as libopus's `opus_decode` gives them.
         decodeI16 :: (self: *Decoder, packet: string, out: []i16) -> (i64, !Error) {
-            f := try parseFrames(packet);
-            total := f.count * f.toc.frameSize;
+            total := try self.decode(packet, self.pcm[0..]);
             if out.len < total * self.channels { raise .Buffer; }
-            n := f.toc.frameSize * self.channels;
-            for i in 0..f.count {
-                frame := packet[f.offsets[i] .. f.offsets[i] + f.sizes[i]];
-                buf := self.frame[0 .. n];
-                try self.decodeFrame(f.toc, frame, buf);
-                for k in 0..n {
-                    v := math.floor(buf[k] * 32768.0 + 0.5);
-                    out[i * n + k] = if v > 32767 then 32767 else if v < -32768 then -32768 else v as i16;
-                }
+            softClip(self.pcm[0 .. total * self.channels], total, self.channels, self.softclipMem[0..]);
+            for k in 0..total * self.channels {
+                v := self.pcm[k] * 32768.0;
+                v = if v > 32767.0 then 32767.0 else if v < -32768.0 then -32768.0 else v;
+                out[k] = roundEven(v) as i16;
             }
             return total;
         }
@@ -304,6 +305,70 @@ opus :: scope {
             self.prevMode = mode;
             self.prevRedundancy = redundancy and !celtToSilk;
             return;
+        }
+    }
+
+    roundEven :: (x: f32) -> f32 {
+        f := math.floor(x);
+        d := x - f;
+        if d > 0.5 { return f + 1; }
+        if d < 0.5 { return f; }
+        return if math.floor(f * 0.5) * 2 == f then f else f + 1;
+    }
+
+    // Bends the samples beyond [-1, 1] back into it with a smooth curve
+    // per span of one sign, carrying the curve of the last span into the
+    // next packet through `mem` (libopus's `opus_pcm_soft_clip`).
+    softClip :: (x: []f32, n: i64, c: i64, mem: []f32) {
+        for i in 0..n * c { x[i] = if x[i] > 2.0 then 2.0 else if x[i] < -2.0 then -2.0 else x[i]; }
+        for ch in 0..c {
+            a := mem[ch];
+            for i in 0..n {
+                if x[i * c + ch] * a >= 0 { break; }
+                x[i * c + ch] = x[i * c + ch] + a * x[i * c + ch] * x[i * c + ch];
+            }
+            curr : i64 = 0;
+            x0 := x[ch];
+            while true {
+                i := curr;
+                while i < n {
+                    if x[i * c + ch] > 1 or x[i * c + ch] < -1 { break; }
+                    i += 1;
+                }
+                if i == n {
+                    a = 0;
+                    break;
+                }
+                peak := i;
+                start := i;
+                end := i;
+                maxval := math.abs(x[i * c + ch]);
+                while start > 0 and x[i * c + ch] * x[(start - 1) * c + ch] >= 0 { start -= 1; }
+                while end < n and x[i * c + ch] * x[end * c + ch] >= 0 {
+                    if math.abs(x[end * c + ch]) > maxval {
+                        maxval = math.abs(x[end * c + ch]);
+                        peak = end;
+                    }
+                    end += 1;
+                }
+                special := start == 0 and x[i * c + ch] * x[ch] >= 0;
+                a = (maxval - 1) / (maxval * maxval);
+                a += a * 2.4e-7;
+                if x[i * c + ch] > 0 { a = -a; }
+                for k in start..end { x[k * c + ch] = x[k * c + ch] + a * x[k * c + ch] * x[k * c + ch]; }
+                if special and peak >= 2 {
+                    offset := x0 - x[ch];
+                    delta := offset / peak as f32;
+                    for k in curr..peak {
+                        offset -= delta;
+                        x[k * c + ch] += offset;
+                        x[k * c + ch] = if x[k * c + ch] > 1.0 then 1.0 else if x[k * c + ch] < -1.0 then -1.0 else x[k * c + ch];
+                    }
+                }
+                curr = end;
+                if curr == n { break; }
+            }
+            mem[ch] = a;
         }
     }
 
