@@ -1,0 +1,572 @@
+// QOA, the "Quite OK Audio" format (https://qoaformat.org): lossy 16-bit
+// PCM at 3.2 bits a sample, for 1 to 8 channels at a rate of 1 to
+// 16777215 Hz.
+//
+// A stream is an 8-byte file header and frames. Each frame holds up to
+// 5120 sample frames, and each frame except the last holds 5120. A frame
+// opens with the predictor state of each channel, so it decodes without
+// the frames before it: `Decoder.seek` finds a frame from its index and
+// decodes that frame alone.
+//
+// Samples are interleaved `i16`, or `f32` from -1 up to 1, an `i16` over
+// 32768. The decoder reads a stream from bytes in memory, and the encoder
+// writes a stream to a `Writer`. Each takes its buffers from
+// `context.allocator` at `init` and allocates nothing more until `deinit`.
+
+qoa :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/endian.sx";
+    @import "modules/std/writer.sx";
+
+    Error :: error {
+        Format;     // not a QOA stream, or a frame that disagrees with the stream
+        Truncated;  // the bytes end inside a frame, or before the total of the header
+        Channels;   // a channel count outside 1 ..= 8
+        Rate;       // a rate outside 1 ..= 16777215
+        Range;      // a sample frame past the end of the stream
+        Count;      // samples that are not whole sample frames, or that differ from the total of the header
+    }
+
+    sliceLen :: 20;
+    // The sample frames of a full frame: 256 slices.
+    frameLen :: 5120;
+    maxChannels :: 8;
+    maxRate :: 16777215;
+
+    private magic : u64 : 0x716f6166;  // 'qoaf'
+
+    // The size in bytes of a frame of `slices` slices a channel.
+    private frameSize :: (channels: i64, slices: i64) -> i64 => 8 + 16 * channels + 8 * slices * channels;
+
+    // The size in bytes of a stream of `frames` sample frames.
+    encodedSize :: (frames: i64, channels: i64) -> i64 {
+        full := frames / frameLen;
+        rest := frames - full * frameLen;
+        size := 8 + full * frameSize(channels, frameLen / sliceLen);
+        if rest > 0 { size += frameSize(channels, (rest + sliceLen - 1) / sliceLen); }
+        size
+    }
+
+    // The sign-sign LMS predictor of one channel; the last sample of
+    // `history` is the newest.
+    private Lms :: struct {
+        history: [4]i32;
+        weights: [4]i32;
+    }
+
+    private QUANT : [17]i32 : .[7, 7, 7, 5, 5, 3, 3, 1, 0, 0, 2, 2, 4, 4, 6, 6, 6];
+
+    // 65536 over each scalefactor, rounded up.
+    private RECIPROCAL : [16]i32 : .[65536, 9363, 3121, 1457, 781, 475, 311, 216, 156, 117, 90, 71, 57, 47, 39, 32];
+
+    // Each scalefactor round((s + 1) ^ 2.75) times 0.75, -0.75, 2.5,
+    // -2.5, 4.5, -4.5, 7 and -7, rounded half away from zero.
+    private DEQUANT : [16][8]i32 : .[
+        .[   1,    -1,    3,    -3,    5,    -5,     7,     -7],
+        .[   5,    -5,   18,   -18,   32,   -32,    49,    -49],
+        .[  16,   -16,   53,   -53,   95,   -95,   147,   -147],
+        .[  34,   -34,  113,  -113,  203,  -203,   315,   -315],
+        .[  63,   -63,  210,  -210,  378,  -378,   588,   -588],
+        .[ 104,  -104,  345,  -345,  621,  -621,   966,   -966],
+        .[ 158,  -158,  528,  -528,  950,  -950,  1477,  -1477],
+        .[ 228,  -228,  760,  -760, 1368, -1368,  2128,  -2128],
+        .[ 316,  -316, 1053, -1053, 1895, -1895,  2947,  -2947],
+        .[ 422,  -422, 1405, -1405, 2529, -2529,  3934,  -3934],
+        .[ 548,  -548, 1828, -1828, 3290, -3290,  5117,  -5117],
+        .[ 696,  -696, 2320, -2320, 4176, -4176,  6496,  -6496],
+        .[ 868,  -868, 2893, -2893, 5207, -5207,  8099,  -8099],
+        .[1064, -1064, 3548, -3548, 6386, -6386,  9933,  -9933],
+        .[1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005],
+        .[1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336],
+    ];
+
+    private clampS16 :: (v: i32) -> i32 {
+        if v < -32768 { return -32768; }
+        if v > 32767 { return 32767; }
+        v
+    }
+
+    private toSample :: ($S: Type, v: i32) -> S {
+        inline match S {
+            case i16: return v as i16;
+            case f32: return v as f32 * (1.0 / 32768.0);
+            else: @error("qoa samples are i16 or f32");
+        }
+    }
+
+    // Rounds half away from zero and saturates. NaN is silence.
+    private fromFloat :: (x: f32) -> i16 {
+        v := x * 32768.0;
+        if v >= 32767.0 { return 32767; }
+        if v <= -32768.0 { return -32768; }
+        if v < 0.0 { return (v - 0.5) as i16; }
+        if v >= 0.0 { return (v + 0.5) as i16; }
+        0
+    }
+
+    // Interleaved PCM: `frames` sample frames of `channels` samples each.
+    Pcm :: struct ($S: Type) {
+        samples: []S;
+        frames: i64;
+        channels: i32;
+        rate: i32;
+        alloc: Allocator;
+
+        deinit :: (self: *Pcm(S)) { mem.free(self.alloc, self.samples); }
+    }
+
+    // The whole stream in `data`, as `i16` or `f32` samples.
+    decode :: ($S: Type = i16, data: string) -> (Pcm(S), !Error) {
+        dec := try Decoder.init(data);
+        defer dec.deinit();
+        frames := (try dec.length()) as i64;
+        out := mem.alloc(context.allocator, S, frames * dec.channels as i64);
+        dec.read(out) catch |e| {
+            mem.free(context.allocator, out);
+            raise e;
+        };
+        return Pcm(S){ samples = out, frames = frames, channels = dec.channels, rate = dec.rate, alloc = context.allocator };
+    }
+
+    // A stream of `samples`, interleaved `i16` or `f32`, owned, from
+    // `context.allocator`.
+    encode :: (samples: []$S, channels: i32, rate: i32) -> (string, !Error) {
+        if channels < 1 or channels > maxChannels { raise .Channels; }
+        ch := channels as i64;
+        if samples.len % ch != 0 { raise .Count; }
+        frames := samples.len / ch;
+        bytes := mem.alloc(context.allocator, u8, encodedSize(frames, ch));
+        sink := FixedWriter.init(bytes);
+        enc := Encoder.init(*sink, channels, rate, frames as u64) catch |e| {
+            mem.free(context.allocator, bytes);
+            raise e;
+        };
+        defer enc.deinit();
+        enc.write(samples) catch |e| {
+            mem.free(context.allocator, bytes);
+            raise e;
+        };
+        enc.finish() catch |e| {
+            mem.free(context.allocator, bytes);
+            raise e;
+        };
+        return bytes;
+    }
+
+    // Reads a stream from `data`, which stays alive and unchanged while the
+    // decoder lives. `position` is the sample frame that the next read
+    // gives.
+    Decoder :: struct {
+        data: string;
+        channels: i32;
+        rate: i32;
+        // The sample frames of the file header; null for a streaming file,
+        // whose header gives no total.
+        total: ?u64;
+        position: u64 = 0;
+        // The sample frames of the stream, once known.
+        end: ?u64;
+        // The samples of frame `held`, `heldLen` sample frames.
+        pcm: []i16;
+        held: ?u64 = null;
+        heldLen: i64 = 0;
+        alloc: Allocator;
+
+        // A static file gives the channels and rate of its first frame to
+        // each frame. A streaming file can change them from frame to frame,
+        // and the decoder refuses a frame that changes them.
+        init :: (data: string) -> (Decoder, !Error) {
+            if data.len < 8 or endian.read(u32, data, .big) as u64 != magic { raise .Format; }
+            if data.len < 16 { raise .Truncated; }
+            samples := endian.read(u32, data[4..], .big) as u64;
+            first := endian.read(u64, data[8..], .big);
+            channels := (first >> 56) as i32;
+            rate := ((first >> 32) & 0xffffff) as i32;
+            if channels == 0 or rate == 0 { raise .Format; }
+            if channels > maxChannels { raise .Channels; }
+            total : ?u64 = if samples == 0 then null else samples;
+            if t := total { if data.len < encodedSize(t as i64, channels as i64) { raise .Truncated; } }
+            return Decoder{
+                data = data, channels = channels, rate = rate, total = total, end = total,
+                pcm = mem.alloc(context.allocator, i16, frameLen * channels as i64), alloc = context.allocator,
+            };
+        }
+
+        deinit :: (self: *Decoder) { mem.free(self.alloc, self.pcm); }
+
+        // The sample frames of the stream. A streaming file gives them
+        // through the header of its last frame.
+        length :: (self: *Decoder) -> (u64, !Error) {
+            if e := self.end { return e; }
+            full := frameSize(self.channels as i64, frameLen / sliceLen);
+            // The frame after the frames of full byte size: a short one, or none.
+            try self.header(((self.data.len - 8) / full) as u64);
+            return self.end?!;
+        }
+
+        // The samples from `position` to the end of its frame, borrowed
+        // until the next call; null at the end of the stream.
+        nextFrame :: (self: *Decoder) -> (?[]i16, !Error) {
+            if e := self.end { if self.position == e { return null; } }
+            k := self.position / frameLen;
+            if self.held != k {
+                if !(try self.load(k)) { return null; }
+            }
+            ch := self.channels as i64;
+            within := (self.position - k * frameLen) as i64;
+            self.position += (self.heldLen - within) as u64;
+            return self.pcm[within * ch .. self.heldLen * ch];
+        }
+
+        // Fills `out`, which holds whole sample frames, with the interleaved
+        // samples from `position`, and gives how many sample frames it
+        // wrote: fewer than `out` holds only where the stream ends. Null
+        // when it wrote none because the stream ended.
+        read :: (self: *Decoder, out: []$S) -> (?@int(63, .signed), !Error) {
+            ch := self.channels as i64;
+            if out.len % ch != 0 { raise .Count; }
+            want := out.len / ch;
+            done := 0;
+            while done < want {
+                if e := self.end { if self.position == e { break; } }
+                k := self.position / frameLen;
+                within := (self.position - k * frameLen) as i64;
+                if self.held != k {
+                    // A whole frame that fits goes straight to `out`.
+                    if within == 0 {
+                        n := (try self.header(k)) ?? break;
+                        if n <= want - done {
+                            decodeFrame(self.data, self.offset(k), ch, n, out[done * ch .. (done + n) * ch]);
+                            self.position += n as u64;
+                            done += n;
+                            continue;
+                        }
+                    }
+                    if !(try self.load(k)) { break; }
+                }
+                n := self.heldLen - within;
+                if n > want - done { n = want - done; }
+                src := self.pcm[within * ch .. (within + n) * ch];
+                dst := out[done * ch .. (done + n) * ch];
+                for i in 0..src.len { dst[i] = toSample(S, src[i] as i32); }
+                self.position += n as u64;
+                done += n;
+            }
+            if done == 0 and want > 0 { return null; }
+            return done as @int(63, .signed);
+        }
+
+        // Moves `position` to `frame`, which may be the end of the stream,
+        // and decodes the frame that holds it.
+        seek :: (self: *Decoder, frame: u64) -> !Error {
+            if e := self.end {
+                if frame > e { raise .Range; }
+                if frame == e {
+                    self.position = frame;
+                    return;
+                }
+            }
+            k := frame / frameLen;
+            if self.held != k {
+                if !(try self.load(k)) {
+                    if self.end != frame { raise .Range; }
+                }
+            }
+            if self.held == k and (frame - k * frameLen) as i64 > self.heldLen { raise .Range; }
+            self.position = frame;
+        }
+
+        // The `count` sample frames from `start`, owned, from
+        // `context.allocator`. `position` moves past them.
+        extract :: (self: *Decoder, $S: Type = i16, start: u64, count: i64) -> ([]S, !Error) {
+            end := try self.length();
+            if count < 0 or start > end or count as u64 > end - start { raise .Range; }
+            try self.seek(start);
+            out := mem.alloc(context.allocator, S, count * self.channels as i64);
+            got := self.read(out) catch |e| {
+                mem.free(context.allocator, out);
+                raise e;
+            };
+            if n := got { if n == count { return out; } }
+            mem.free(context.allocator, out);
+            raise .Range;
+        }
+
+        // Where frame `k` starts in `data`: each frame before it is full.
+        offset :: (self: *Decoder, k: u64) -> i64 =>
+            8 + k as i64 * frameSize(self.channels as i64, frameLen / sliceLen);
+
+        // Decodes frame `k` into `pcm`; false when the stream ends before it.
+        load :: (self: *Decoder, k: u64) -> (bool, !Error) {
+            n := (try self.header(k)) ?? return false;
+            decodeFrame(self.data, self.offset(k), self.channels as i64, n, self.pcm);
+            self.held = k;
+            self.heldLen = n;
+            return true;
+        }
+
+        // The sample frames of frame `k`, from its header; null when a
+        // streaming file ends before it. Sets `end` once the frame shows it.
+        header :: (self: *Decoder, k: u64) -> (?i64, !Error) {
+            d := self.data;
+            // `offset(k)` overflows for a large `k`. Only a streaming file
+            // is asked for a frame past its bytes: the bytes of a static
+            // file hold its total.
+            if self.total == null and k > ((d.len - 8) / frameSize(self.channels as i64, frameLen / sliceLen)) as u64 { return null; }
+            at := self.offset(k);
+            if self.total == null and at == d.len {
+                // Frame `k - 1` has the bytes of a full frame, and its
+                // header sets `end` when it holds fewer sample frames.
+                if (try self.header(k - 1))?! == frameLen { self.end = k * frameLen; }
+                return null;
+            }
+            if at + 8 > d.len { raise .Truncated; }
+            h := endian.read(u64, d[at..], .big);
+            n := ((h >> 16) & 0xffff) as i64;
+            size := (h & 0xffff) as i64;
+            ch := self.channels as i64;
+            if (h >> 56) as i32 != self.channels or ((h >> 32) & 0xffffff) as i32 != self.rate { raise .Format; }
+            if n == 0 or n > frameLen or size != frameSize(ch, (n + sliceLen - 1) / sliceLen) { raise .Format; }
+            if t := self.total {
+                left := (t - k * frameLen) as i64;
+                if n != (if left < frameLen then left else frameLen) { raise .Format; }
+            }
+            if at + size > d.len { raise .Truncated; }
+            if self.total == null and n < frameLen and at + size != d.len { raise .Format; }
+            if n < frameLen { self.end = k * frameLen + n as u64; }
+            return n;
+        }
+    }
+
+    // Decodes the frame at `at` in `d`, whose header gave `n` sample frames
+    // of `ch` channels, into `out`.
+    private decodeFrame :: (d: string, at: i64, ch: i64, n: i64, out: []$S) {
+        p := at + 8;
+        lms : [maxChannels]Lms = ---;
+        for c in 0..ch {
+            history := endian.read(u64, d[p..], .big);
+            weights := endian.read(u64, d[p + 8..], .big);
+            p += 16;
+            for i in 0..4 {
+                shift := 48 - 16 * i;
+                lms[c].history[i] = (history >> shift) as i16 as i32;
+                lms[c].weights[i] = (weights >> shift) as i16 as i32;
+            }
+        }
+        start := 0;
+        while start < n {
+            len := if n - start < sliceLen then n - start else sliceLen;
+            for c in 0..ch {
+                slice := endian.read(u64, d[p..], .big);
+                p += 8;
+                scale := (slice >> 60) as i64;
+                h0 := lms[c].history[0]; h1 := lms[c].history[1]; h2 := lms[c].history[2]; h3 := lms[c].history[3];
+                w0 := lms[c].weights[0]; w1 := lms[c].weights[1]; w2 := lms[c].weights[2]; w3 := lms[c].weights[3];
+                o := start * ch + c;
+                bits := slice << 4;
+                for j in 0..len {
+                    predicted := (w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3) >> 13;
+                    dq := DEQUANT[scale][(bits >> 61) as i64];
+                    bits <<= 3;
+                    r := clampS16(predicted + dq);
+                    out[o] = toSample(S, r);
+                    o += ch;
+                    delta := dq >> 4;
+                    w0 += if h0 < 0 then -delta else delta;
+                    w1 += if h1 < 0 then -delta else delta;
+                    w2 += if h2 < 0 then -delta else delta;
+                    w3 += if h3 < 0 then -delta else delta;
+                    h0 = h1; h1 = h2; h2 = h3; h3 = r;
+                }
+                lms[c] = Lms{ history = .[h0, h1, h2, h3], weights = .[w0, w1, w2, w3] };
+            }
+            start += sliceLen;
+        }
+    }
+
+    // Writes a stream to `out`: the file header at `init`, and each frame
+    // once its sample frames are in.
+    Encoder :: struct {
+        out: Writer;
+        channels: i32;
+        rate: i32;
+        // The sample frames of the file header; null for a streaming file.
+        total: ?u64;
+        written: u64 = 0;
+        lms: [maxChannels]Lms;
+        // `have` sample frames that wait for a full frame.
+        pending: []i16;
+        have: i64 = 0;
+        // One encoded frame.
+        bytes: []u8;
+        alloc: Allocator;
+
+        // With a `total`, the stream holds exactly that many sample
+        // frames; without one, it is a streaming file.
+        init :: (out: Writer, channels: i32, rate: i32, total: ?u64 = null) -> (Encoder, !Error) {
+            if channels < 1 or channels > maxChannels { raise .Channels; }
+            if rate < 1 or rate > maxRate { raise .Rate; }
+            if t := total { if t == 0 or t > u32.max { raise .Count; } }
+            ch := channels as i64;
+            enc := Encoder{
+                out = out, channels = channels, rate = rate, total = total, lms = ---,
+                pending = mem.alloc(context.allocator, i16, frameLen * ch),
+                bytes = mem.alloc(context.allocator, u8, frameSize(ch, frameLen / sliceLen)),
+                alloc = context.allocator,
+            };
+            // Weights of 0, 0, -1 and 2, in units of 1/8192, extrapolate a
+            // sample from the two before it.
+            for c in 0..ch { enc.lms[c] = Lms{ history = .[0, 0, 0, 0], weights = .[0, 0, -(1 << 13), 1 << 14] }; }
+            header : [8]u8 = ---;
+            endian.write(header[..], (magic << 32) | (total ?? 0), .big);
+            out.write(header[..]);
+            return enc;
+        }
+
+        deinit :: (self: *Encoder) {
+            mem.free(self.alloc, self.pending);
+            mem.free(self.alloc, self.bytes);
+        }
+
+        // Takes interleaved `i16` or `f32` samples, whole sample frames.
+        write :: (self: *Encoder, samples: []$S) -> !Error {
+            ch := self.channels as i64;
+            if samples.len % ch != 0 { raise .Count; }
+            frames := samples.len / ch;
+            if t := self.total { if self.written + frames as u64 > t { raise .Count; } }
+            self.written += frames as u64;
+            at := 0;
+            while at < frames {
+                inline if S == i16 {
+                    if self.have == 0 and frames - at >= frameLen {
+                        self.encodeFrame(samples[at * ch .. (at + frameLen) * ch], frameLen);
+                        at += frameLen;
+                        continue;
+                    }
+                }
+                n := frameLen - self.have;
+                if n > frames - at { n = frames - at; }
+                src := samples[at * ch .. (at + n) * ch];
+                dst := self.pending[self.have * ch .. (self.have + n) * ch];
+                inline match S {
+                    case i16: for i in 0..src.len { dst[i] = src[i]; }
+                    case f32: for i in 0..src.len { dst[i] = fromFloat(src[i]); }
+                    else: @error("qoa samples are i16 or f32");
+                }
+                self.have += n;
+                at += n;
+                if self.have == frameLen {
+                    self.encodeFrame(self.pending, frameLen);
+                    self.have = 0;
+                }
+            }
+        }
+
+        // Writes the sample frames that wait as the last frame, and flushes
+        // the writer. The stream ends here.
+        finish :: (self: *Encoder) -> !Error {
+            if self.written == 0 { raise .Count; }
+            if t := self.total { if self.written != t { raise .Count; } }
+            if self.have > 0 {
+                self.encodeFrame(self.pending, self.have);
+                self.have = 0;
+            }
+            self.out.flush();
+        }
+
+        // Encodes the `n` sample frames of `samples` as one frame. Each
+        // slice takes the scalefactor of least error, searched from the
+        // one of the slice before.
+        encodeFrame :: (self: *Encoder, samples: []i16, n: i64) {
+            ch := self.channels as i64;
+            slices := (n + sliceLen - 1) / sliceLen;
+            size := frameSize(ch, slices);
+            b := self.bytes;
+            endian.write(b, (ch as u64 << 56) | (self.rate as u64 << 32) | (n as u64 << 16) | size as u64, .big);
+            p := 8;
+            for c in 0..ch {
+                history : u64 = 0;
+                weights : u64 = 0;
+                for i in 0..4 {
+                    history = (history << 16) | (self.lms[c].history[i] as u64 & 0xffff);
+                    weights = (weights << 16) | (self.lms[c].weights[i] as u64 & 0xffff);
+                    // The decoder starts the frame from the weights as the
+                    // header stores them, in 16 bits.
+                    self.lms[c].weights[i] = self.lms[c].weights[i] as i16 as i32;
+                }
+                endian.write(b[p..], history, .big);
+                endian.write(b[p + 8..], weights, .big);
+                p += 16;
+            }
+            previous : [maxChannels]i32 = .[0, 0, 0, 0, 0, 0, 0, 0];
+            start := 0;
+            while start < n {
+                len := if n - start < sliceLen then n - start else sliceLen;
+                for c in 0..ch {
+                    bestRank := u64.max;
+                    bestSlice : u64 = 0;
+                    bestLms := self.lms[c];
+                    bestScale : i32 = 0;
+                    for s in 0..16 {
+                        scale := (s as i32 + previous[c]) & 15;
+                        reciprocal := RECIPROCAL[scale as i64];
+                        h0 := self.lms[c].history[0]; h1 := self.lms[c].history[1]; h2 := self.lms[c].history[2]; h3 := self.lms[c].history[3];
+                        w0 := self.lms[c].weights[0]; w1 := self.lms[c].weights[1]; w2 := self.lms[c].weights[2]; w3 := self.lms[c].weights[3];
+                        slice := scale as u64;
+                        rank : u64 = 0;
+                        si := start * ch + c;
+                        for j in 0..len {
+                            sample := samples[si] as i32;
+                            si += ch;
+                            predicted := (w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3) >> 13;
+                            residual := sample - predicted;
+                            // A division by the scalefactor that rounds away
+                            // from zero, so that only 0 gives 0.
+                            scaled := (residual * reciprocal + (1 << 15)) >> 16;
+                            scaled += sign(residual) - sign(scaled);
+                            if scaled < -8 { scaled = -8; }
+                            if scaled > 8 { scaled = 8; }
+                            q := QUANT[(scaled + 8) as i64];
+                            dq := DEQUANT[scale as i64][q as i64];
+                            r := clampS16(predicted + dq);
+                            // Large weights make the predictor click, so they
+                            // add to the error.
+                            penalty := ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) >> 18) - 0x8ff;
+                            if penalty < 0 { penalty = 0; }
+                            e := (sample - r) as i64;
+                            rank += (e * e) as u64 + (penalty * penalty) as u64;
+                            if rank > bestRank { break; }
+                            delta := dq >> 4;
+                            w0 += if h0 < 0 then -delta else delta;
+                            w1 += if h1 < 0 then -delta else delta;
+                            w2 += if h2 < 0 then -delta else delta;
+                            w3 += if h3 < 0 then -delta else delta;
+                            h0 = h1; h1 = h2; h2 = h3; h3 = r;
+                            slice = (slice << 3) | q as u64;
+                        }
+                        if rank < bestRank {
+                            bestRank = rank;
+                            bestSlice = slice;
+                            bestLms = Lms{ history = .[h0, h1, h2, h3], weights = .[w0, w1, w2, w3] };
+                            bestScale = scale;
+                        }
+                    }
+                    previous[c] = bestScale;
+                    self.lms[c] = bestLms;
+                    // A short slice keeps its residuals in the high bits.
+                    endian.write(b[p..], bestSlice << ((sliceLen - len) * 3) as u64, .big);
+                    p += 8;
+                }
+                start += sliceLen;
+            }
+            self.out.write(b[0..size]);
+        }
+    }
+
+    private sign :: (v: i32) -> i32 {
+        if v > 0 { return 1; }
+        if v < 0 { return -1; }
+        0
+    }
+}

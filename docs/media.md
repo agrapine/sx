@@ -107,6 +107,35 @@ disconnects the stream, as when the user removes headphones, a thread of the
 output opens a stream again on the device that plays now. Before API 26,
 `openOutput` gives `Unsupported`.
 
+## QOA
+
+`std/audio/qoa.sx` encodes and decodes QOA, the "Quite OK Audio" format, in
+sx. QOA stores 16-bit PCM at 3.2 bits a sample, for 1 to 8 channels. Each
+frame of a QOA stream holds 5120 sample frames and the predictor state that
+starts them, so a frame decodes without the frames before it.
+
+```sx
+@import "modules/std/audio/qoa.sx";
+
+clip := try qoa.decode(f32, bytes);  // interleaved f32 samples
+defer clip.deinit();
+encoded := try qoa.encode(clip.samples, clip.channels, clip.rate);
+```
+
+`qoa.Decoder` reads a stream from bytes in memory. `read` fills a slice of
+whole sample frames of `i16` or `f32` samples, and `nextFrame` gives the
+samples to the end of the current frame. `seek` finds the frame of a sample
+frame from the frame size, and decodes only that frame. `extract` gives a
+span of sample frames as a new slice. `qoa.Encoder` takes samples in chunks
+of any size and writes each full frame to a `Writer`. `finish` writes the
+last frame. Without a total at `init`, the encoder writes a streaming file,
+whose header gives no total. The decoder and the encoder take their buffers
+at `init`, and allocate nothing more until `deinit`, so an audio callback can
+read a decoder.
+
+The encoder writes the bytes of the reference encoder (`qoa.h`), and the
+decoder gives the samples of the reference decoder.
+
 ## The views
 
 | View | What it shows |
