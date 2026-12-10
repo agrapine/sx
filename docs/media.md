@@ -123,14 +123,15 @@ encoded := try qoa.encode(clip.samples, clip.channels, clip.rate);
 ```
 
 `qoa.Decoder` reads a stream from bytes in memory. `read` fills a slice of
-`i16` or `f32` samples, and `nextFrame` gives the samples to the end of the
-current frame. `seek` finds the frame of a sample frame from the frame size,
-and decodes only that frame. `extract` gives a span of sample frames as a new
-slice. `qoa.Encoder` takes samples in chunks of any size and writes each full
-frame to a `Writer`. `finish` writes the last frame. Without a total at
-`init`, the encoder writes a streaming file, whose header gives no total.
-The decoder and the encoder take their buffers at `init`, and allocate
-nothing more until `deinit`, so an audio callback can read a decoder.
+whole sample frames of `i16` or `f32` samples, and `nextFrame` gives the
+samples to the end of the current frame. `seek` finds the frame of a sample
+frame from the frame size, and decodes only that frame. `extract` gives a
+span of sample frames as a new slice. `qoa.Encoder` takes samples in chunks
+of any size and writes each full frame to a `Writer`. `finish` writes the
+last frame. Without a total at `init`, the encoder writes a streaming file,
+whose header gives no total. The decoder and the encoder take their buffers
+at `init`, and allocate nothing more until `deinit`, so an audio callback can
+read a decoder.
 
 The encoder writes the bytes of the reference encoder (`qoa.h`), and the
 decoder gives the samples of the reference decoder.
