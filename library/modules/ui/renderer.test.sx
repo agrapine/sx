@@ -7,6 +7,7 @@
 @import "modules/gpu/offscreen_gles3.sx";
 inline if @host.os == .macos {
     @import "modules/ffi/objc.sx";
+    @import "modules/ffi/quartzcore.sx";
     @import "modules/gpu/metal.sx";
 }
 @import "modules/ui/types.sx";
@@ -336,7 +337,8 @@ rendererTest :: scope {
     // A GPU that draws nothing and counts the state it is given. It makes
     // no buffer for the next `bufferFailures` createBuffer calls. It makes
     // render targets and copies of the frame while `makesTargets`, and
-    // opens a pass on them while `opensPasses`. While `shares`, the bytes of
+    // opens a pass on them while `opensPasses`, but none from its beginPass
+    // call `refusesFrom` on, counted from 1. While `shares`, the bytes of
     // the buffers it makes are the CPU's to write, as bufferContents hands
     // them.
     RecordingGpu :: struct {
@@ -375,6 +377,11 @@ rendererTest :: scope {
         destroyedTextureDraws: i64 = 0;
         scissor: PixelBox = .{};
         opensPasses: bool = false;
+        refusesFrom: ?i64 = null;
+        // Whether setShader came since the last beginPass or endPass, which
+        // leave no shader bound, and the draws that came with none.
+        shaderSet: bool = false;
+        unboundDraws: i64 = 0;
         // The colour of each shrink quad's vertices, its bounds in uv.
         shrinkBounds: List([4]f32) = .{};
         // The x offset of the last bone of the palette held, and the
@@ -393,10 +400,10 @@ rendererTest :: scope {
         uploaded: List(f32) = .{};
         blends: List(BlendMode) = .{};
         culls: List(CullMode) = .{};
-        // The target of each beginPass and the clear of the last, the
-        // endPass calls, and the frameColor calls.
+        // The target of each beginPass and its clear, the endPass calls, and
+        // the frameColor calls.
         passes: List(RenderTargetHandle) = .{};
-        passClear: ClearColor = .{ r = 0.0, g = 0.0, b = 0.0, a = 0.0 };
+        passClears: List(?ClearColor) = .{};
         endedPasses: i64 = 0;
         frameReads: i64 = 0;
         // The targets made with no colour.
@@ -408,6 +415,7 @@ rendererTest :: scope {
         }
 
         sampled :: (self: *RecordingGpu) {
+            if !self.shaderSet { self.unboundDraws += 1; }
             if self.inPass { self.passDraws += 1; }
             for t in self.destroyed {
                 if t == self.texture { self.destroyedTextureDraws += 1; }
@@ -415,12 +423,20 @@ rendererTest :: scope {
         }
 
         meshDraw :: (self: *RecordingGpu) -> MeshDraw {
+            if !self.shaderSet { self.unboundDraws += 1; }
             MeshDraw{ boneShift = self.boneShift, triangleDraws = self.triangleDraws, shaderBinds = self.shaderBinds, shader = self.shader, cull = self.cullMode }
         }
     }
 
     PixelBox :: struct {
         x, y, w, h: i32;
+    }
+
+    // The beginPass call, counted from 1, from which on a RecordingGpu
+    // opens no pass, and what it then counts: the beginPass and endPass
+    // calls, the triangle draws, those in a pass, and the mesh draws.
+    RefusedPasses :: struct {
+        from, passes, ended, draws, passDraws, meshes: i64;
     }
 
     // A buffer of a RecordingGpu that shares its bytes.
@@ -500,15 +516,21 @@ rendererTest :: scope {
             self.destroyed.append(tex);
         }
         destroyRenderTarget :: (self: *RecordingGpu, rt: RenderTargetHandle) {}
-        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ClearColor) -> bool {
+        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ?ClearColor) -> bool {
             self.passes.append(rt);
-            self.passClear = clear;
-            self.inPass = self.opensPasses;
-            self.opensPasses
+            self.passClears.append(clear);
+            opens := self.opensPasses;
+            if n := self.refusesFrom {
+                if self.passes.len >= n { opens = false; }
+            }
+            self.inPass = opens;
+            self.shaderSet = false;
+            opens
         }
         endPass :: (self: *RecordingGpu) {
             self.endedPasses += 1;
             self.inPass = false;
+            self.shaderSet = false;
         }
         frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
             self.frameReads += 1;
@@ -518,6 +540,7 @@ rendererTest :: scope {
         setShader :: (self: *RecordingGpu, sh: ShaderHandle) {
             self.shader = sh;
             self.shaderBinds += 1;
+            self.shaderSet = true;
         }
         setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {
             self.vertexBuffer = buf;
@@ -638,6 +661,144 @@ rendererTest :: scope {
         ctx.pushClip(Frame.make(32.0, 0.0, 32.0, 32.0), 12.0);
         ctx.addRect(Frame.make(32.0, 0.0, 32.0, 32.0), RED);
         ctx.popClip();
+    }
+
+    // The scenes of masks, each 200 × 200 pixels.
+    MaskScene :: enum {
+        // Green over red inside a mask that fades down its box, on blue,
+        // then white at half alpha after the pop.
+        fade;
+        // Inside a mask that fades down the frame, red, and white inside a
+        // mask at half alpha over the right half.
+        nested;
+        // White inside a clear mask inside a clip with rounded corners, on
+        // blue.
+        clipped;
+        // On blue, at half a group's opacity inside a mask that fades down
+        // the middle half across, red over the left and green over the
+        // right, the green over the red where they overlap.
+        opacity;
+        // Red over the left half and blue over the right; inside a mask at
+        // half alpha over the middle half across, green over its top left,
+        // then a backdrop blur over the middle.
+        blur;
+        // Inside a mask at half alpha over all but the left quarter, a
+        // green mesh over the frame inside a clip to the frame with
+        // corners rounded by 40 points.
+        mesh;
+        // At 2 pixels a point, white inside a mask that fades down a box
+        // past the frame's top left.
+        hidpi;
+    }
+
+    // The blur last, the one that reads the frame.
+    MASK_SCENES : [7]MaskScene : .[.fade, .nested, .clipped, .opacity, .mesh, .hidpi, .blur];
+
+    // The pixels a point of `scene`.
+    maskSceneScale :: (scene: MaskScene) -> f32 => if scene == .hidpi then 2.0 else 1.0;
+
+    // Puts `scene` in `tree`. The mesh scene draws the quad of holdMeshes.
+    addMaskScene :: (tree: *RenderTree, scene: MaskScene) {
+        all := Frame.make(0.0, 0.0, 200.0, 200.0);
+        half := Color{ r = 0, g = 0, b = 0, a = 128 };
+        ctx := RenderContext.init(tree);
+        match scene {
+            case .fade: {
+                ctx.addRect(all, BLUE);
+                ctx.pushMask(Frame.make(50.0, 50.0, 100.0, 100.0), FADE_MASK);
+                ctx.addRect(all, RED);
+                ctx.addRect(all, GREEN);
+                ctx.popMask();
+                ctx.addRect(Frame.make(0.0, 0.0, 20.0, 20.0), Color{ r = 255, g = 255, b = 255, a = 128 });
+            }
+            case .nested: {
+                ctx.pushMask(all, FADE_MASK);
+                ctx.addRect(all, RED);
+                ctx.pushMask(Frame.make(100.0, 0.0, 100.0, 200.0), half);
+                ctx.addRect(all, COLOR_WHITE);
+                ctx.popMask();
+                ctx.popMask();
+            }
+            case .clipped: {
+                ctx.addRect(all, BLUE);
+                ctx.pushClip(Frame.make(20.0, 20.0, 100.0, 100.0), 40.0);
+                ctx.pushMask(Frame.make(20.0, 20.0, 100.0, 100.0), COLOR_TRANSPARENT);
+                ctx.addRect(all, COLOR_WHITE);
+                ctx.popMask();
+                ctx.popClip();
+            }
+            case .opacity: {
+                ctx.addRect(all, BLUE);
+                ctx.pushOpacity(0.5);
+                ctx.pushMask(Frame.make(50.0, 0.0, 100.0, 200.0), FADE_MASK);
+                ctx.addRect(Frame.make(0.0, 0.0, 125.0, 200.0), RED);
+                ctx.addRect(Frame.make(75.0, 0.0, 125.0, 200.0), GREEN);
+                ctx.popMask();
+                ctx.popOpacity(1.0);
+            }
+            case .blur: {
+                ctx.addRect(Frame.make(0.0, 0.0, 100.0, 200.0), RED);
+                ctx.addRect(Frame.make(100.0, 0.0, 100.0, 200.0), BLUE);
+                ctx.pushMask(Frame.make(50.0, 0.0, 100.0, 200.0), half);
+                ctx.addRect(Frame.make(50.0, 0.0, 50.0, 50.0), GREEN);
+                ctx.addBackdropBlur(Frame.make(50.0, 25.0, 100.0, 100.0), 0.0, 4.0);
+                ctx.popMask();
+            }
+            case .mesh: {
+                ctx.pushMask(Frame.make(50.0, 0.0, 150.0, 200.0), half);
+                ctx.pushClip(all, 40.0);
+                ctx.addMesh(0, 6, math.Mat4.identity(), GREEN);
+                ctx.popClip();
+                ctx.popMask();
+            }
+            case .hidpi: {
+                ctx.pushMask(Frame.make(-25.0, -25.0, 75.0, 75.0), FADE_MASK);
+                ctx.addRect(Frame.make(0.0, 0.0, 100.0, 100.0), COLOR_WHITE);
+                ctx.popMask();
+            }
+        }
+    }
+
+    // What `scene` draws over a black frame.
+    expectMaskScene :: (px: []u8, scene: MaskScene) -> ! {
+        match scene {
+            case .fade: {
+                try expectRgb(px, 200, 100, 100, 0, 126, 129, 2);
+                try expectRgb(px, 200, 160, 100, 0, 0, 255);
+                try expectRgb(px, 200, 10, 10, 128, 128, 255, 2);
+            }
+            case .nested: {
+                try expectRgb(px, 200, 150, 100, 127, 64, 64, 2);
+                try expectRgb(px, 200, 50, 100, 127, 0, 0, 2);
+            }
+            case .clipped: {
+                // The clip's top right corner is an arc of 40 about 80, 60,
+                // which covers 39% of the pixel at 103, 27.
+                try expectRgb(px, 200, 103, 27, 0, 0, 255);
+            }
+            case .opacity: {
+                try expectRgb(px, 200, 60, 100, 64, 0, 192, 2);
+                try expectRgb(px, 200, 100, 100, 32, 64, 160, 2);
+                try expectRgb(px, 200, 25, 100, 0, 0, 255);
+                try expectRgb(px, 200, 175, 100, 0, 0, 255);
+            }
+            case .blur: {
+                try expectRgb(px, 200, 99, 75, 198, 0, 57, 2);
+                try expectRgb(px, 200, 100, 75, 57, 0, 198, 2);
+                try expectRgb(px, 200, 60, 48, 178, 77, 0, 2);
+                try expectRgb(px, 200, 75, 10, 127, 128, 0, 2);
+                try expectRgb(px, 200, 120, 150, 0, 0, 255);
+            }
+            case .mesh: {
+                try expectRgb(px, 200, 198, 2, 0, 0, 0);
+                try expectRgb(px, 200, 160, 4, 0, 107, 0, 1);
+                try expectRgb(px, 200, 100, 100, 0, 107, 0, 1);
+                try expectRgb(px, 200, 25, 100, 0, 0, 0);
+            }
+            case .hidpi: {
+                try expectRgb(px, 200, 50, 49, 86, 86, 86, 2);
+            }
+        }
     }
 
     // A target of opaque red in addClippedBake shows as the red rect does,
@@ -1340,7 +1501,7 @@ rendererTest :: scope {
     }
 }
 
-@test("ui renderer composites masked subtrees, nested masks, clipped masks, and negative-origin HiDPI masks") {
+@test("ui renderer on Metal draws what is inside a mask through its paint: nested masks, a mask in a rounded clip, a group's opacity, a backdrop blur and a mesh inside a mask, and a HiDPI mask past the frame's edge") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(4 * 1024 * 1024);
         defer arena.deinit();
@@ -1350,53 +1511,182 @@ rendererTest :: scope {
             renderer : UIRenderer = .{};
             renderer.gpu = gpu as GPU;
             renderer.init();
+            try rendererTest.holdMeshes(*renderer);
             px := mem.alloc(context.allocator, u8, 200 * 200 * 4);
-            all := Frame.make(0.0, 0.0, 200.0, 200.0);
+            tree := RenderTree.init();
+            for scene in rendererTest.MASK_SCENES {
+                tree.clear();
+                rendererTest.addMaskScene(*tree, scene);
+                k := rendererTest.maskSceneScale(scene);
+                renderer.dpiScale = k;
+                try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0 / k, 200.0 / k, px));
+                try rendererTest.expectMaskScene(px, scene);
+            }
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
 
+@test("ui renderer on GLES3 draws what is inside a mask through its paint: nested masks, a mask in a rounded clip, a group's opacity, a backdrop blur and a mesh inside a mask, and a HiDPI mask past the frame's edge") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 200, 200) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        tree := RenderTree.init();
+        for scene in rendererTest.MASK_SCENES {
+            tree.clear();
+            rendererTest.addMaskScene(*tree, scene);
+            k := rendererTest.maskSceneScale(scene);
+            renderer.dpiScale = k;
+            try test.expect(host.gpu.beginFrame(ClearColor.black()));
+            renderer.begin(200.0 / k, 200.0 / k, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            host.gpu.endFrame(0.0);
+            px := host.gpu.readOffscreen() ?? {
+                try test.fail("GLES3 reads no frame");
+                return;
+            };
+            try rendererTest.expectMaskScene(px, scene);
+            // No scene before the backdrop blur copies the frame.
+            if scene != .blur { try test.expect(host.gpu.frameCopy == null); }
+        }
+    }
+}
+
+@test("ui renderer draws a mask into a layer of its box cleared to transparent and the layer over the frame, a nested mask into a layer of its own drawn over the outer one kept, and reads no frame") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+        ctx.pushMask(Frame.make(16.0, 16.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 0, a = 128 });
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GREEN);
+        ctx.popMask();
+        ctx.popMask();
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.frameReads, 0);
+        try test.expectEqual(gpu.passes.len, 3);
+        outer := gpu.passes.items[0];
+        try test.expectEqual(gpu.passClears.items[0]?!.a, 0.0);
+        try test.expect(gpu.passes.items[1] != outer);
+        try test.expectEqual(gpu.passClears.items[1]?!.a, 0.0);
+        try test.expectEqual(gpu.passes.items[2], outer);
+        try test.expect(gpu.passClears.items[2] == null);
+        try test.expectEqual(gpu.endedPasses, 3);
+        // The red and green rects draw into the layers, each layer by
+        // `.premultiplied` over what is around it, the outer one over the
+        // frame.
+        try test.expectEqual(gpu.triangleDraws, 4);
+        try test.expectEqual(gpu.passDraws, 3);
+        try test.expect(gpu.blends.items[0] == .opaque);
+        try test.expect(gpu.blends.items[1] == .opaque);
+        try test.expect(gpu.blends.items[2] == .premultiplied);
+        try test.expect(gpu.blends.items[3] == .premultiplied);
+        try test.expectEqual(gpu.texture, outer);
+    }
+}
+
+@test("ui renderer draws nothing into a mask's layer once the GPU opens no pass on it, until a pass opens on what is around the mask") {
+    // The GPU opens no pass from one of three on: the inner layer's, the
+    // outer layer's after the inner layer's, and the outer layer's after
+    // the backdrop blur's passes.
+    refused : [3]rendererTest.RefusedPasses = .[
+        .{ from = 2, passes = 3, ended = 1, draws = 2, passDraws = 1, meshes = 0 },
+        .{ from = 3, passes = 3, ended = 2, draws = 3, passDraws = 2, meshes = 0 },
+        .{ from = 7, passes = 7, ended = 6, draws = 9, passDraws = 8, meshes = 1 },
+    ];
+    for r in refused {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true, refusesFrom = r.from };
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try test.expect(renderer.makeGles3Shaders());
+            try rendererTest.holdMeshes(*renderer);
             tree := RenderTree.init();
             ctx := RenderContext.init(*tree);
-            ctx.addRect(all, rendererTest.BLUE);
-            ctx.pushMask(Frame.make(50.0, 50.0, 100.0, 100.0), rendererTest.FADE_MASK);
-            ctx.addRect(all, rendererTest.RED);
-            ctx.addRect(all, rendererTest.GREEN);
+            ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+            ctx.pushMask(Frame.make(16.0, 16.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 0, a = 128 });
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GREEN);
             ctx.popMask();
-            ctx.addRect(Frame.make(0.0, 0.0, 20.0, 20.0), Color{ r = 255, g = 255, b = 255, a = 128 });
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 100, 100, 0, 126, 129, 2);
-            try rendererTest.expectRgb(px, 200, 160, 100, 0, 0, 255);
-            try rendererTest.expectRgb(px, 200, 10, 10, 128, 128, 255, 2);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.BLUE);
+            ctx.addMesh(0, 6, math.Mat4.identity(), rendererTest.YELLOW);
+            ctx.addBackdropBlur(Frame.make(16.0, 16.0, 16.0, 16.0), 0.0, 2.0);
+            ctx.popMask();
 
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.pushMask(all, rendererTest.FADE_MASK);
-            ctx.addRect(all, rendererTest.RED);
-            ctx.pushMask(Frame.make(100.0, 0.0, 100.0, 200.0), Color{ r = 0, g = 0, b = 0, a = 128 });
-            ctx.addRect(all, COLOR_WHITE);
-            ctx.popMask();
-            ctx.popMask();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 150, 100, 127, 64, 64, 2);
-            try rendererTest.expectRgb(px, 200, 50, 100, 127, 0, 0, 2);
+            renderer.begin(64.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            try test.expectEqual(gpu.passes.len, r.passes);
+            try test.expectEqual(gpu.endedPasses, r.ended);
+            try test.expectEqual(gpu.triangleDraws, r.draws);
+            try test.expectEqual(gpu.passDraws, r.passDraws);
+            try test.expectEqual(gpu.meshes.len, r.meshes);
+            try test.expectEqual(gpu.unboundDraws, 0);
+            // The last draw is the outer layer over the frame.
+            try test.expectEqual(gpu.texture, gpu.passes.items[0]);
+            try test.expect(gpu.blends.items[gpu.blends.len - 1] == .premultiplied);
+        }
+    }
+}
 
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.addRect(all, rendererTest.BLUE);
-            ctx.pushClip(Frame.make(20.0, 20.0, 100.0, 100.0), 40.0);
-            ctx.pushMask(Frame.make(20.0, 20.0, 100.0, 100.0), COLOR_TRANSPARENT);
-            ctx.addRect(all, COLOR_WHITE);
+@test("ui renderer on a Metal layer draws a mask with the layer's drawables left framebuffer-only") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            layer := CAMetalLayer.alloc().init();
+            defer layer.release();
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.init(layer, 64, 64));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.BLUE);
+            ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
             ctx.popMask();
-            ctx.popClip();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 103, 27, 0, 0, 255);
-
-            renderer.dpiScale = 2.0;
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.pushMask(Frame.make(-25.0, -25.0, 75.0, 75.0), rendererTest.FADE_MASK);
-            ctx.addRect(Frame.make(0.0, 0.0, 100.0, 100.0), COLOR_WHITE);
-            ctx.popMask();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 100.0, 100.0, px));
-            try rendererTest.expectRgb(px, 200, 50, 49, 86, 86, 86, 2);
+            for 0..2 {
+                pool := objc_autoreleasePoolPush();
+                try test.expect(gpu.beginFrame(ClearColor.black()));
+                renderer.begin(64.0, 64.0, 0);
+                renderer.process(*tree);
+                renderer.flush();
+                gpu.endFrame(0.0);
+                objc_autoreleasePoolPop(pool);
+            }
+            try test.expect(gpu.framebufferOnly);
+            try test.expectEqual(layer.framebufferOnly(), 1);
+            try test.expect(gpu.frameColorSlot == null);
         }
     } else {
         try test.skip("Metal UI renderer tests run on macOS");
@@ -1788,7 +2078,7 @@ rendererTest :: scope {
     }
 }
 
-@test("ui renderer hands a skinned mesh node's material table to its fragment stage again after a pass suspends the frame") {
+@test("ui renderer hands a skinned mesh node's material table to its fragment stage again in a mask's layer, and in the frame after the layer's pass") {
     arena := mem.Arena.init(4 * 1024 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
@@ -1812,7 +2102,7 @@ rendererTest :: scope {
         renderer.process(*tree);
         try test.expectEqual(gpu.passes.len, 1);
         try test.expectEqual(gpu.skinned.len, 3);
-        try test.expectEqual(gpu.materialSends, 2);
+        try test.expectEqual(gpu.materialSends, 3);
     }
 }
 
@@ -2350,7 +2640,7 @@ rendererTest :: scope {
     }
 }
 
-@test("ui renderer keeps no frame under a mask and blurs no backdrop when the GPU opens no pass") {
+@test("ui renderer draws what is inside a mask into the frame, cut to its box, and blurs no backdrop when the GPU opens no pass") {
     arena := mem.Arena.init(4 * 1024 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
@@ -2616,17 +2906,23 @@ rendererTest :: scope {
         bctx.popClip();
         draws := gpu.triangleDraws;
         try test.expect(renderer.renderToTarget(rt, 16.0, 16.0, 2.0, *baked));
-        // The mask and the blur read no frame and open no pass of their own.
-        try test.expectEqual(gpu.passes.len, 1);
+        // The mask draws into a layer cleared to transparent, then over the
+        // target, kept. The blur reads no frame and opens no pass.
+        try test.expectEqual(gpu.passes.len, 3);
         try test.expectEqual(gpu.passes.items[0], rt);
-        try test.expectEqual(gpu.passClear.a, 0.0);
-        try test.expectEqual(gpu.endedPasses, 1);
+        try test.expectEqual(gpu.passClears.items[0]?!.a, 0.0);
+        try test.expect(gpu.passes.items[1] != rt);
+        try test.expectEqual(gpu.passClears.items[1]?!.a, 0.0);
+        try test.expectEqual(gpu.passes.items[2], rt);
+        try test.expect(gpu.passClears.items[2] == null);
+        try test.expectEqual(gpu.endedPasses, 3);
         try test.expectEqual(gpu.frameReads, 0);
-        // The opaque green rect draws by `.opaque`, the translucent red one
-        // by `.over`.
-        try test.expectEqual(gpu.triangleDraws, draws + 2);
+        // The opaque green rect draws by `.opaque`, the layer by
+        // `.premultiplied`, the translucent red rect by `.over`.
+        try test.expectEqual(gpu.triangleDraws, draws + 3);
         try test.expect(gpu.blends.items[draws] == .opaque);
-        try test.expect(gpu.blends.items[draws + 1] == .over);
+        try test.expect(gpu.blends.items[draws + 1] == .premultiplied);
+        try test.expect(gpu.blends.items[draws + 2] == .over);
         // The clip cuts at 2 pixels a point.
         try test.expectEqual(gpu.scissor.x, 2);
         try test.expectEqual(gpu.scissor.w, 8);
