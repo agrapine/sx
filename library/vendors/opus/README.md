@@ -40,7 +40,8 @@ upstream links them, but not bound.
 of this binding (`audio.opus.decode`), after `modules/std/audio/ogg.sx`
 reads their pages and headers. `modules/std/audio.test.sx` pins a decode in
 the stdlib tests. `modules/std/audio/opus.test.sx` checks the pure-sx
-decoder of `modules/std/audio/opus.sx` against this binding.
+decoder of `modules/std/audio/opus.sx` against this binding, and
+`modules/std/audio/opus_encoder.test.sx` its encoder.
 
 To upgrade: replace the files under `c/` from a newer release tarball
 (the same source lists), update this file and the `@source` lines in
