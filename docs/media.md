@@ -107,6 +107,94 @@ disconnects the stream, as when the user removes headphones, a thread of the
 output opens a stream again on the device that plays now. Before API 26,
 `openOutput` gives `Unsupported`.
 
+## QOA
+
+`std/audio/qoa.sx` encodes and decodes QOA, the "Quite OK Audio" format, in
+sx. QOA stores 16-bit PCM at 3.2 bits a sample, for 1 to 8 channels. Each
+frame of a QOA stream holds 5120 sample frames and the predictor state that
+starts them, so a frame decodes without the frames before it.
+
+```sx
+@import "modules/std/audio/qoa.sx";
+
+clip := try qoa.decode(f32, bytes);  // interleaved f32 samples
+defer clip.deinit();
+encoded := try qoa.encode(clip.samples, clip.channels, clip.rate);
+```
+
+`qoa.Decoder` reads a stream from bytes in memory. `read` fills a slice of
+whole sample frames of `i16` or `f32` samples, and `nextFrame` gives the
+samples to the end of the current frame. `seek` finds the frame of a sample
+frame from the frame size, and decodes only that frame. `extract` gives a
+span of sample frames as a new slice. `qoa.Encoder` takes samples in chunks
+of any size and writes each full frame to a `Writer`. `finish` writes the
+last frame. Without a total at `init`, the encoder writes a streaming file,
+whose header gives no total. The decoder and the encoder take their buffers
+at `init`, and allocate nothing more until `deinit`, so an audio callback can
+read a decoder.
+
+The encoder writes the bytes of the reference encoder (`qoa.h`), and the
+decoder gives the samples of the reference decoder.
+
+## Mixer
+
+`std/audio/mixer.sx` is a real-time software mixer in sx, and `std/audio.sx`
+gives it as `audio.mixer`. One control thread calls the methods of a
+`mixer.Mixer`, and the audio callback calls `mixIntoF32` or `mixIntoI16`.
+The control methods put commands into a lock-free ring of one producer and
+one consumer, and the render call takes them at the start of its block. The
+render calls take no lock, decode nothing and allocate nothing. `init`
+takes every buffer from `context.allocator`, and `deinit` gives each back.
+
+```sx
+@import "modules/std/audio.sx";
+
+m := try audio.mixer.Mixer.init(.{ rate = 48000 });
+defer m.deinit();
+source := audio.mixer.QoaSource{ decoder = *decoder };
+try m.load(0, source, .{ id = 1, tempo = audio.mixer.Tempo{ bpm = 120.0 } });
+try m.startWorker();
+try m.play(0);
+fill := |samples: []f32, channels: i32|_{ m } {
+    m.mixIntoF32(samples, samples.len / channels as i64, channels as i64, time.monoNs() as u64);
+};
+out := try audio.openOutput(48000, 2, *fill);
+```
+
+- Buses: each bus (`mixer.music`, `mixer.sfx` and `mixer.instrument` by
+  default) has a smoothed gain, a mute ramp, an enable ramp and an
+  equal-power pan. A muted bus is silent and its sources play on. A
+  disabled bus fades out, and then its sources hold. The master has a gain
+  and a soft-clip limiter. `silentFrames` counts the silent frames at the
+  end of the output, so that a host can pause an idle device.
+- Stream slots: `load` puts a `StreamSource` (`readFrames`, `seek`,
+  `sampleRate`, `channels`) into one of up to three slots and fills its
+  ring of stereo frames, 300 ms by default. `QoaSource` and `OpusSource`
+  adapt `qoa.Decoder` and `opus.Stream`. `pump`, or the thread of
+  `startWorker`, refills the rings. The audio thread reads a ring with
+  linear resampling, and a ring that runs dry fades out over 5 ms and fades
+  in again once it holds frames.
+- Crossfades: `crossfade` fades the lead slot out and a loaded slot in with
+  equal power, now or on the next beat or bar of the lead track. A low-pass
+  sweeps down over the outgoing slot, and a high-pass sweeps down over the
+  incoming slot. Each filter blends into and out of the signal over 20 ms.
+  A fade-out that interrupts a fade-in, from `stop` or from a second
+  crossfade, starts at the gain of the fade-in, and the high-pass of the
+  slot holds. The mixer keeps the last song frame of each track, and
+  `load` with `.resume` seeks to it less the pre-roll of `Config`.
+- Ducking: `setDucking` lets the envelope of one bus, with attack and
+  release times, lower another bus with a peaking cut in the mid band and a
+  broadband gain.
+- Voices: `playClip` plays a clip of `f32` or `i16` samples, mono or
+  stereo, with linear resampling to the output rate, a loop, a gain, a pan
+  and a voice limit for each clip. `stopVoice` fades a voice out.
+  `playSynth` renders a `Synth` into a bus on the audio thread. A voice and
+  a synth can start on any frame of a block (`at`).
+- Clock: each render call publishes the lead track, its song frame, the mix
+  frame and the host time under a seqlock. `position` reads them, and
+  `extrapolateSongTime(now_ns)` gives the song time that plays at `now_ns`
+  after `setOutputLatency`. Within one track it never goes back.
+
 ## The views
 
 | View | What it shows |
