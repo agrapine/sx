@@ -329,9 +329,15 @@ UIRenderer :: struct {
     bitmaps: List(BitmapTexture) = .{};
     frameIndex: i64 = 0;
 
-    // CPU-side vertex scratch buffer — same for both backends.
+    // Where the queued batch's vertices go, `vertexCount` of them so far
+    // and room for `vertexRoom`: the slice of `mtlVbuf` past
+    // `mtlBufOffset` where the CPU writes the vertex buffer in place, and
+    // `scratch` otherwise.
     vertices: [*]f32;
     vertexCount: i64;
+    vertexRoom: i64 = MAX_UI_VERTICES;
+    // The vertices of a batch that `flush` uploads.
+    scratch: [*]f32;
     screenWidth: f32;
     screenHeight: f32;
     dpiScale: f32;
@@ -346,12 +352,13 @@ UIRenderer :: struct {
     shaders: UiShaders = .{};
     // The vertex buffer the frame's batches go in, which `begin` takes.
     mtlVbuf:   BufferHandle = 0;
-    // Per-frame byte offset into the Metal vertex buffer. Each flush writes
-    // to a fresh slice so concurrent in-flight draws don't trample each
-    // other's data — Metal's shared-storage buffer is read at GPU execution
-    // time, not at draw-call submission, so re-using offset 0 across flushes
-    // would let the last writer win and earlier batches would render as
-    // whatever was uploaded last. Reset to 0 in `begin()`.
+    // The bytes of `mtlVbuf`, where the CPU writes them in place. Null
+    // where each batch is uploaded.
+    mapped: ?[]u8 = null;
+    // Where the next batch starts in `mtlVbuf`. Each batch takes a fresh
+    // slice: the GPU reads a buffer when it runs the draw, not when the draw
+    // is issued, so a batch written over an earlier one's slice would draw
+    // in its place. `start` sets it to 0.
     mtlBufOffset: i64 = 0;
     mtlBufCapacity: i64 = 0;
     // The vertex buffers `begin` takes from: one more than the most frames
@@ -430,11 +437,12 @@ UIRenderer :: struct {
     frameCopy: ?PassTarget = null;
 
     init :: (self: *UIRenderer) {
-        // Allocate vertex scratch (CPU side) — same for both backends.
         bufSize := MAX_UI_VERTICES * UI_VERTEX_BYTES;
-        self.vertices = context.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
-        @memset(self.vertices, 0, bufSize);
+        self.scratch = context.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
+        @memset(self.scratch, 0, bufSize);
+        self.vertices = self.scratch;
         self.vertexCount = 0;
+        self.vertexRoom = MAX_UI_VERTICES;
         self.dpiScale = 1.0;
         self.paths = Tessellator.init();
         self.gradientTable = context.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
@@ -752,6 +760,7 @@ UIRenderer :: struct {
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
         }
+        self.aimVertices();
     }
 
     bindTexture :: (self: *UIRenderer, tex: u32) {
@@ -820,9 +829,7 @@ UIRenderer :: struct {
 
     // Emit a quad (2 triangles = 6 vertices)
     pushQuad :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32) {
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
         x0 := frame.origin.x;
         y0 := frame.origin.y;
@@ -843,9 +850,7 @@ UIRenderer :: struct {
 
     // Emit a quad with custom UV coordinates (for sprite sheet sub-textures)
     pushQuadUv :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32, uvMin: Point, uvMax: Point) {
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
         x0 := frame.origin.x;
         y0 := frame.origin.y;
@@ -872,9 +877,7 @@ UIRenderer :: struct {
     // corner to its fourth, reading the bound texture times `color`, the
     // IMAGE_MODE `params.y` of its vertices `texels`.
     pushTexturedQuad :: (self: *UIRenderer, quad: TexturedQuad, color: Ink, texels: f32) {
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
         corners : [6]i64 = .[0, 1, 3, 1, 2, 3];
         for i in corners {
             p := quad.corners[i];
@@ -1385,24 +1388,15 @@ UIRenderer :: struct {
             // currentTexture may have changed since the last flush.
             self.gpu.setTexture(0, self.currentTexture);
 
-            // Write this batch to a fresh slice of the GPU buffer and draw
-            // it from there. Re-using offset 0 would race against earlier
-            // still-in-flight draws (see `mtlBufOffset` comment in the
-            // struct).
-            if self.mtlVbuf != 0 and self.mtlBufOffset + uploadSize > self.mtlBufCapacity {
+            if self.mtlVbuf != 0 and self.mapped == null and self.mtlBufOffset + uploadSize > self.mtlBufCapacity {
                 self.growVertexBuffer(self.mtlBufOffset + uploadSize);
             }
             if self.mtlVbuf != 0 {
                 byteOff := self.mtlBufOffset;
-                self.gpu.updateBufferAt(self.mtlVbuf, self.vertices, uploadSize, byteOff);
+                if self.mapped == null { self.gpu.updateBufferAt(self.mtlVbuf, self.vertices, uploadSize, byteOff); }
+                // A slice is whole vertices, so each batch starts on one.
                 vertexOff : i32 = (byteOff / UI_VERTEX_BYTES) as i32;
                 self.gpu.drawTriangles(vertexOff, self.vertexCount as i32);
-                // Each batch starts on a vertex boundary so `vertexOff =
-                // byteOff / UI_VERTEX_BYTES` lands on a whole vertex (otherwise
-                // the shader reads partway through the previous vertex and the
-                // text quads end up reading garbled UVs/colors). uploadSize is
-                // already vertexCount × UI_VERTEX_BYTES so the running offset
-                // stays vertex-aligned without an extra `% UI_VERTEX_BYTES` pad.
                 self.mtlBufOffset = byteOff + uploadSize;
             }
         } else {
@@ -1416,6 +1410,31 @@ UIRenderer :: struct {
 
         self.vertexCount = 0;
         self.drawCalls += 1;
+        self.aimVertices();
+    }
+
+    // Makes room in the batch for `n` more vertices: draws the queued batch
+    // when they do not fit, and moves to a larger vertex buffer when the
+    // rest of the one the CPU writes in place still holds fewer.
+    roomFor :: (self: *UIRenderer, n: i64) {
+        if self.vertexCount + n <= self.vertexRoom { return; }
+        self.flush();
+        if n <= self.vertexRoom { return; }
+        self.growVertexBuffer(self.mtlBufOffset + n * UI_VERTEX_BYTES);
+        self.aimVertices();
+    }
+
+    // Points `vertices` at where the next batch goes: past the batches in
+    // the vertex buffer where the CPU writes it in place, and at `scratch`
+    // otherwise.
+    aimVertices :: (self: *UIRenderer) {
+        if bytes := self.mapped {
+            self.vertices = (bytes[self.mtlBufOffset..].ptr as *void) as [*]f32;
+            self.vertexRoom = (bytes.len - self.mtlBufOffset) / UI_VERTEX_BYTES;
+            return;
+        }
+        self.vertices = self.scratch;
+        self.vertexRoom = MAX_UI_VERTICES;
     }
 
     // Makes `mtlVbuf` a buffer no frame in flight draws from, so that the
@@ -1425,17 +1444,21 @@ UIRenderer :: struct {
     // the frame draws no batch.
     takeVertexBuffer :: (self: *UIRenderer) {
         self.mtlBufOffset = 0;
+        self.mtlVbuf = 0;
         for b in self.vertexBuffers.items {
             if !self.gpu.bufferInFlight(b.handle) {
                 self.mtlVbuf = b.handle;
                 self.mtlBufCapacity = b.capacity;
-                return;
+                break;
             }
         }
-        self.mtlVbuf = self.gpu.createBuffer(self.mtlBufCapacity);
-        if self.mtlVbuf != 0 {
-            self.vertexBuffers.append(.{ handle = self.mtlVbuf, capacity = self.mtlBufCapacity });
+        if self.mtlVbuf == 0 {
+            self.mtlVbuf = self.gpu.createBuffer(self.mtlBufCapacity);
+            if self.mtlVbuf != 0 {
+                self.vertexBuffers.append(.{ handle = self.mtlVbuf, capacity = self.mtlBufCapacity });
+            }
         }
+        self.mapped = self.gpu.bufferContents(self.mtlVbuf);
     }
 
     // Moves the rest of the frame to a buffer doubled until it holds `needed`,
@@ -1450,6 +1473,7 @@ UIRenderer :: struct {
         while self.vertexBuffers.items[at].handle != self.mtlVbuf { at += 1; }
         self.gpu.destroyBuffer(self.mtlVbuf);
         self.mtlVbuf = self.gpu.createBuffer(capacity);
+        self.mapped = null;
         if self.mtlVbuf == 0 {
             self.vertexBuffers.remove(at);
             return;
@@ -1457,6 +1481,7 @@ UIRenderer :: struct {
         self.mtlBufCapacity = capacity;
         self.mtlBufOffset = 0;
         self.vertexBuffers.items[at] = .{ handle = self.mtlVbuf, capacity = capacity };
+        self.mapped = self.gpu.bufferContents(self.mtlVbuf);
         self.gpu.setVertexBuffer(self.mtlVbuf);
     }
 
@@ -1525,9 +1550,7 @@ UIRenderer :: struct {
         tri := self.paths.triangles.items;
         i : i64 = 0;
         while i < tri.len {
-            if self.vertexCount + 3 > MAX_UI_VERTICES {
-                self.flush();
-            }
+            self.roomFor(3);
             for j in i..i + 3 {
                 v := tri[j];
                 off := self.vertexCount * UI_VERTEX_FLOATS;
@@ -1567,9 +1590,7 @@ UIRenderer :: struct {
             mode = SHADOW_MODE;
             quad = cast.expand(SHADOW_REACH * sigma);
         }
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
         ink := self.ink(tree, node.fill, node.opacity, null);
         cx := node.frame.midX();
@@ -1921,9 +1942,7 @@ UIRenderer :: struct {
             vMax := cached.uvY + cached.uvH;
 
             self.bindTexture(font.textureOf(cached.color));
-            if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+            self.roomFor(6);
 
             // cornerRadius = -1.0 signals "text mode" to the fragment shader
             ink := if cached.color then tint else tc;

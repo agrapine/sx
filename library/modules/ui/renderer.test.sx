@@ -265,10 +265,19 @@ rendererTest :: scope {
     // A GPU that draws nothing and counts the state it is given. It makes
     // no buffer for the next `bufferFailures` createBuffer calls. It makes
     // render targets and copies of the frame while `makesTargets`, and
-    // opens a pass on them while `opensPasses`.
+    // opens a pass on them while `opensPasses`. While `shares`, the bytes of
+    // the buffers it makes are the CPU's to write, as bufferContents hands
+    // them.
     RecordingGpu :: struct {
         handles: u32 = 0;
         bufferFailures: i64 = 0;
+        shares: bool = false;
+        shared: List(SharedBuffer) = .{};
+        // The vertex buffer bound, the updateBufferAt calls, and the first
+        // vertex of each triangle draw.
+        vertexBuffer: BufferHandle = 0;
+        uploads: i64 = 0;
+        drawnFrom: List(i32) = .{};
         // The setFragmentConstants calls at slots 0 and 1, and those of them
         // in a pass.
         fragmentSends: [2]i64 = .[0, 0];
@@ -330,6 +339,11 @@ rendererTest :: scope {
         x, y, w, h: i32;
     }
 
+    // A buffer of a RecordingGpu that shares its bytes.
+    SharedBuffer :: struct {
+        handle: BufferHandle;
+        bytes: []u8;
+    }
 
     // A skinned draw: the bone shift it skins against, and the triangle
     // draws and shader binds before it.
@@ -351,18 +365,27 @@ rendererTest :: scope {
                 self.bufferFailures -= 1;
                 return 0;
             }
-            self.nextHandle()
+            handle := self.nextHandle();
+            if self.shares { self.shared.append(.{ handle = handle, bytes = mem.alloc(context.allocator, u8, sizeBytes) }); }
+            handle
         }
         createIndexBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> IndexHandle => self.nextHandle();
         updateIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle, data: *void, sizeBytes: i64) {}
         updateBuffer :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64) {}
         updateBufferAt :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
+            self.uploads += 1;
             v := data as [*]f32;
             for i in 0..sizeBytes / UI_VERTEX_BYTES {
                 at := i * UI_VERTEX_FLOATS;
                 if v[at + 8] == -6.0 { self.shrinkBounds.append(.[v[at + 4], v[at + 5], v[at + 6], v[at + 7]]); }
             }
             for i in 0..sizeBytes / 4 { self.uploaded.append(v[i]); }
+        }
+        bufferContents :: (self: *RecordingGpu, buf: BufferHandle) -> ?[]u8 {
+            for b in self.shared.items {
+                if b.handle == buf { return b.bytes; }
+            }
+            null
         }
         bufferInFlight :: (self: *RecordingGpu, buf: BufferHandle) -> bool => false;
         createTexture :: (self: *RecordingGpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle => self.nextHandle();
@@ -410,7 +433,9 @@ rendererTest :: scope {
             self.shader = sh;
             self.shaderBinds += 1;
         }
-        setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
+        setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {
+            self.vertexBuffer = buf;
+        }
         setIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle) {}
         setInstanceBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
         setTexture :: (self: *RecordingGpu, slot: u32, tex: TextureHandle) {
@@ -445,6 +470,11 @@ rendererTest :: scope {
         }
         drawTriangles :: (self: *RecordingGpu, vertexOffset: i32, vertexCount: i32) {
             self.triangleDraws += 1;
+            self.drawnFrom.append(vertexOffset);
+            if bytes := self.bufferContents(self.vertexBuffer) {
+                v := (bytes[vertexOffset as i64 * UI_VERTEX_BYTES..].ptr as *void) as [*]f32;
+                for i in 0..vertexCount as i64 * UI_VERTEX_FLOATS { self.uploaded.append(v[i]); }
+            }
             self.blends.append(self.blendMode);
             self.drawnShaders.append(self.shader);
             self.sampled();
@@ -2652,6 +2682,51 @@ rendererTest :: scope {
         };
         try test.expectGoldenPng(px, 160, 120,
             "expected/pixels/rounded-edges-on-gles3-antialias-as-wide-as-a-pixel-spans-across-them.png");
+    }
+}
+
+@test("ui renderer writes each batch into its own slice of a vertex buffer the CPU and the GPU share, and uploads none") {
+    arena := mem.Arena.init(16 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ shares = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(2.0, 4.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addImage(Frame.make(20.0, 4.0, 8.0, 8.0), 77);
+        ctx.addRect(Frame.make(40.0, 4.0, 8.0, 8.0), rendererTest.GREEN);
+
+        renderer.begin(64.0, 16.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        // The opaque rect, then the image and the rect that joins its batch.
+        try test.expectEqual(gpu.uploads, 0);
+        try test.expectEqual(gpu.triangleDraws, 2);
+        try test.expectEqual(gpu.drawnFrom.items[0], 0);
+        try test.expectEqual(gpu.drawnFrom.items[1], 6);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 0)[0], 2.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 6)[0], 20.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 12)[0], 40.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 13)[0], 48.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 12)[5], 1.0);
+
+        // A frame past the room the buffer holds moves to a larger one, and
+        // the batches before keep their slices.
+        many := RenderTree.init();
+        more := RenderContext.init(*many);
+        for i in 0..12000 { more.addRect(Frame.make((i % 60) as f32, (i / 60) as f32, 1.0, 1.0), if i % 2 == 0 then rendererTest.RED else rendererTest.BLUE); }
+        gpu.uploaded.len = 0;
+        gpu.drawnFrom.len = 0;
+        renderer.begin(64.0, 256.0, 0);
+        renderer.process(*many);
+        renderer.flush();
+        try test.expectEqual(gpu.uploads, 0);
+        try test.expectEqual(gpu.uploaded.len, 12000 * 6 * UI_VERTEX_FLOATS);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 11999 * 6)[0], (11999 % 60) as f32);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 11999 * 6)[1], (11999 / 60) as f32);
     }
 }
 
