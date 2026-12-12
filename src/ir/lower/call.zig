@@ -5086,8 +5086,9 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
 
 /// `@inner(v)` — the payload of a boxed optional as a `?any`. The row names
 /// the probe: a flag byte or the storage word's high byte at the row's offset,
-/// or the leading pointer word. The payload sits at the front of the boxed
-/// storage in every shape.
+/// the leading pointer word, or a slice's pointer word and the bit of the
+/// row's byte that is the high bit of its length. The payload sits at the
+/// front of the boxed storage in every shape.
 fn lowerInnerIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     const b = &self.builder;
     const opt_any = self.module.types.optionalOf(.any);
@@ -5103,7 +5104,7 @@ fn lowerInnerIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     const row_args = self.alloc.dupe(Ref, &.{recv}) catch return b.constNull(opt_any);
     const row = b.callBuiltin(.rt_optional_probe, row_args, .i64);
     const shape = b.emit(.{ .bit_and = .{ .lhs = row, .rhs = b.constInt(0xFF, .i64) } }, .i64);
-    const offset = b.emit(.{ .shr = .{ .lhs = row, .rhs = b.constInt(8, .i64) } }, .i64);
+    const offset = b.emit(.{ .bit_and = .{ .lhs = b.emit(.{ .shr = .{ .lhs = row, .rhs = b.constInt(8, .i64) } }, .i64), .rhs = b.constInt(0xFF_FFFF, .i64) } }, .i64);
     const bytes = b.anyData(recv, self.module.types.manyPtrTo(.u8));
     const at = b.emit(.{ .index_gep = .{ .lhs = bytes, .rhs = offset } }, self.module.types.ptrTo(.u8));
     // Non-zero exactly when the optional is present.
@@ -5111,10 +5112,12 @@ fn lowerInnerIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     const flag_bb = self.freshBlock("inner.flag");
     const word_bb = self.freshBlock("inner.word");
     const high_bb = self.freshBlock("inner.high");
+    const slice_bb = self.freshBlock("inner.slice");
     const probed_bb = self.freshBlock("inner.probed");
     b.switchBr(shape, &.{
         .{ .value = @intFromEnum(types.OptionalShape.pointer_word), .target = word_bb, .args = &.{} },
         .{ .value = @intFromEnum(types.OptionalShape.high_bit), .target = high_bb, .args = &.{} },
+        .{ .value = @intFromEnum(types.OptionalShape.slice), .target = slice_bb, .args = &.{} },
     }, flag_bb, &.{});
 
     b.switchToBlock(flag_bb);
@@ -5128,6 +5131,14 @@ fn lowerInnerIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     b.switchToBlock(high_bb);
     const high = b.emit(.{ .bit_and = .{ .lhs = zextLoadI64(self, at, 1), .rhs = b.constInt(0x80, .i64) } }, .i64);
     b.store(probe, b.emit(.{ .bit_xor = .{ .lhs = high, .rhs = b.constInt(0x80, .i64) } }, .i64));
+    b.br(probed_bb, &.{});
+
+    b.switchToBlock(slice_bb);
+    const bit = b.emit(.{ .shr = .{ .lhs = row, .rhs = b.constInt(32, .i64) } }, .i64);
+    const mask = b.emit(.{ .shl = .{ .lhs = b.constInt(1, .i64), .rhs = bit } }, .i64);
+    const len_high = b.emit(.{ .bit_and = .{ .lhs = zextLoadI64(self, at, 1), .rhs = mask } }, .i64);
+    const len_clear = b.emit(.{ .bit_xor = .{ .lhs = len_high, .rhs = mask } }, .i64);
+    b.store(probe, b.emit(.{ .bit_or = .{ .lhs = zextLoadI64(self, bytes, self.module.types.pointer_size), .rhs = len_clear } }, .i64));
     b.br(probed_bb, &.{});
 
     b.switchToBlock(probed_bb);

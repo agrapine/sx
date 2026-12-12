@@ -3624,7 +3624,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
     return switch (v.data) {
         .undef_literal => .zeroinit,
         .default_value => self.constDefault(var_ty, v.span, null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .null_literal => if (var_ty == .any) self.nullAnyConstant() else .null_val,
+        .null_literal => if (var_ty == .any) self.nullAnyConstant() else if (!var_ty.isBuiltin() and self.module.types.get(var_ty) == .optional) self.nullConstant(var_ty) else .null_val,
         .float_literal => self.constExprValue(v, var_ty),
         .unary_op => blk: {
             const u = v.data.unary_op;
