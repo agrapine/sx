@@ -524,16 +524,22 @@ UIRenderer :: struct {
     // GL side: the copy of the frame a pass reads, the frame's size.
     frameCopy: ?PassTarget = null;
 
+    // The allocator current at init, which the renderer's memory comes from
+    // and goes back to.
+    allocator: Allocator = ---;
+
     init :: (self: *UIRenderer) {
+        self.allocator = context.allocator;
+        self.bitmaps = .{ allocator = self.allocator };
         bufSize := MAX_UI_VERTICES * UI_VERTEX_BYTES;
-        self.scratch = context.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
+        self.scratch = self.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
         @memset(self.scratch, 0, bufSize);
         self.vertices = self.scratch;
         self.vertexCount = 0;
         self.vertexRoom = MAX_UI_VERTICES;
         self.dpiScale = 1.0;
         self.paths = Tessellator.init();
-        self.gradientTable = context.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
+        self.gradientTable = self.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
         @memset(self.gradientTable.ptr, 0, GRADIENT_TABLE_BYTES);
 
         if self.gpu != null {
@@ -541,7 +547,7 @@ UIRenderer :: struct {
             // A frame's vertex buffer has room for several batches, each
             // in its own slice; `flush` grows it for a frame that needs more.
             self.mtlBufCapacity = bufSize * 4;
-            self.vertexBuffers = .{};
+            self.vertexBuffers = .{ allocator = self.allocator };
             inline if @host.os == .android {
                 self.makeGles3Shaders();
             }
@@ -600,6 +606,75 @@ UIRenderer :: struct {
             // 1x1 white texture for solid rects
             self.whiteTexture = createWhiteTexture();
         }
+    }
+
+    // Releases what init and the frames made: the vertex memory, the
+    // gradient table and the tessellator, and through `gpu` or GL the
+    // shaders, the buffers, the textures and the targets. The target
+    // renderToTarget draws into, and the glyph cache's atlases, are the
+    // caller's. Call it while the GPU, or the GL context, still holds what
+    // it releases. The renderer is then as a new one on the same `gpu`.
+    deinit :: (self: *UIRenderer) {
+        for t in self.bitmaps.items { self.releaseTexture(t.texture); }
+        self.releaseTexture(self.whiteTexture);
+        for t in self.maskTargets { if held := t { self.releasePassTarget(held); } }
+        for t in .[self.blurShrunk, self.blurAcross, self.blurBackdrop, self.frameCopy] {
+            if held := t { self.releasePassTarget(held); }
+        }
+        if self.gpu != null {
+            for b in self.vertexBuffers.items { self.gpu.destroyBuffer(b.handle); }
+            for stage in .[UiStage.core, .shadow, .blur, .water, .clippedWater] {
+                self.gpu.destroyShader(self.shaders.of(stage));
+            }
+            for set in .[self.meshShaders, self.skinShaders, self.skinMaterialShaders] {
+                if shaders := set {
+                    self.gpu.destroyShader(shaders.clipped);
+                    self.gpu.destroyShader(shaders.open);
+                }
+            }
+            self.gpu.destroyBuffer(self.meshVbuf);
+            self.gpu.destroyIndexBuffer(self.meshIbuf);
+            self.gpu.destroyBuffer(self.skinVbuf);
+            self.gpu.destroyIndexBuffer(self.skinIbuf);
+        } else {
+            for stage in .[UiStage.core, .shadow, .blur, .water, .clippedWater] {
+                glDeleteProgram(self.glProgramOf(stage).program);
+            }
+            glDeleteVertexArrays(1, *self.vao);
+            glDeleteBuffers(1, *self.vbo);
+            glDeleteBuffers(1, *self.gradientUbo);
+            glDeleteBuffers(1, *self.clipUbo);
+            glDeleteBuffers(1, *self.tapsUbo);
+            glDeleteBuffers(1, *self.waterUbo);
+        }
+        self.bitmaps.deinit();
+        self.vertexBuffers.deinit();
+        self.paths.deinit();
+        self.allocator.free(self.gradientTable);
+        self.allocator.deallocBytes(self.scratch);
+        gpu := self.gpu;
+        self.* = .{ gpu = gpu };
+    }
+
+    // Releases a texture the renderer made.
+    releaseTexture :: (self: *UIRenderer, tex: u32) {
+        if self.gpu != null {
+            self.gpu.destroyTexture(tex);
+        } else {
+            name := tex;
+            glDeleteTextures(1, *name);
+        }
+    }
+
+    // Releases a target `passTarget` made.
+    releasePassTarget :: (self: *UIRenderer, t: PassTarget) {
+        if self.gpu != null {
+            self.gpu.destroyRenderTarget(t.target);
+            return;
+        }
+        held := t;
+        glDeleteFramebuffers(1, *held.target);
+        glDeleteTextures(1, *held.texture);
     }
 
     // Makes the shaders of the stages from the GLSL ES sources, as GLES3
@@ -798,11 +873,7 @@ UIRenderer :: struct {
         while i < self.bitmaps.len {
             t := self.bitmaps.items[i];
             if t.frame < self.frameIndex - 1 {
-                if self.gpu != null {
-                    self.gpu.destroyTexture(t.texture);
-                } else {
-                    glDeleteTextures(1, *t.texture);
-                }
+                self.releaseTexture(t.texture);
                 self.bitmaps.items[i] = self.bitmaps.items[self.bitmaps.len - 1];
                 self.bitmaps.items.len -= 1;
                 continue;
@@ -2244,7 +2315,7 @@ UIRenderer :: struct {
             if t.w >= w and t.h >= h { return t; }
             tw = math.max(w, t.w);
             th = math.max(h, t.h);
-            self.gpu.destroyRenderTarget(t.target);
+            self.releasePassTarget(t);
         }
         if rt := self.gpu.createRenderTarget(tw, th, .rgba8, .none) {
             if color := self.gpu.renderTargetColor(rt) {
@@ -2262,9 +2333,7 @@ UIRenderer :: struct {
             if old.w >= w and old.h >= h { return old; }
             t.w = math.max(w, old.w);
             t.h = math.max(h, old.h);
-            stale := old;
-            glDeleteFramebuffers(1, *stale.target);
-            glDeleteTextures(1, *stale.texture);
+            self.releasePassTarget(old);
         }
         glGenTextures(1, *t.texture);
         glBindTexture(GL_TEXTURE_2D, t.texture);
@@ -2284,9 +2353,7 @@ UIRenderer :: struct {
     glFrameCopy :: (self: *UIRenderer, w: i32, h: i32) -> PassTarget {
         if held := self.frameCopy {
             if held.w == w and held.h == h { return held; }
-            stale := held;
-            glDeleteFramebuffers(1, *stale.target);
-            glDeleteTextures(1, *stale.texture);
+            self.releasePassTarget(held);
         }
         copy := self.glTarget(null, w, h);
         self.frameCopy = copy;
