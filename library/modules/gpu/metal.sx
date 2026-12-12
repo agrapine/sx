@@ -28,8 +28,8 @@
 @framework "Metal";
 
 // MTLCreateSystemDefaultDevice lives in the Metal framework as a plain C
-// function. Returns id<MTLDevice> retained +1; it is intentionally leaked —
-// the device lives for the whole process.
+// function. Returns id<MTLDevice> retained +1, which MetalGPU.shutdown
+// releases.
 MTLCreateSystemDefaultDevice :: () -> *MTLDevice @extern();
 
 // Pixel formats.
@@ -288,7 +288,7 @@ MTLCommandBuffer :: @ObjcClass("MTLCommandBuffer", extends = NSObject) @extern()
     waitUntilCompleted :: (self: *Self);
 }
 
-MTLCommandQueue :: @ObjcClass("MTLCommandQueue") @extern() {
+MTLCommandQueue :: @ObjcClass("MTLCommandQueue", extends = NSObject) @extern() {
     commandBuffer :: (self: *Self) -> *MTLCommandBuffer;
 }
 
@@ -296,7 +296,7 @@ MTLCommandQueue :: @ObjcClass("MTLCommandQueue") @extern() {
 // platform host — one decl per runtime class). Its Metal-typed ends
 // are untyped there; this module casts at the boundary.
 
-MTLDevice :: @ObjcClass("MTLDevice") @extern() {
+MTLDevice :: @ObjcClass("MTLDevice", extends = NSObject) @extern() {
     newCommandQueue :: (self: *Self) -> *MTLCommandQueue;
     newBufferWithLength_options :: (self: *Self, length: u64, options: u64) -> *MTLBuffer;
     newTextureWithDescriptor :: (self: *Self, desc: *MTLTextureDescriptor) -> *MTLTexture;
@@ -458,30 +458,30 @@ MetalGPU :: struct {
     // Whether the open encoder holds `bonePalette` at vertex buffer 8.
     bonesEncoded: bool = false;
 
-    // Resource tables. Handles are 1-based indices (0 = invalid).
-    shaders:  List(MetalShaderSlot)         = .{};
-    buffers:  List(MetalBufferSlot)         = .{};
-    indices:  List(*MTLBuffer)              = .{};
-    textures: List(TextureSlot)             = .{};
-    targets:  List(?MetalRenderTarget)      = .{};
+    // Resource tables. Each slot holds the only strong reference to its
+    // Metal objects.
+    shaders:  GpuSlots(MetalShaderSlot)    = .{};
+    buffers:  GpuSlots(MetalBufferSlot)    = .{};
+    indices:  GpuSlots(*MTLBuffer)         = .{};
+    textures: GpuSlots(TextureSlot)        = .{};
+    targets:  GpuSlots(MetalRenderTarget)  = .{};
 
     // The resource tables grow through the allocator current at init(),
     // which a MetalGPU made from zeroed memory has none of before it.
     keepAllocator :: (self: *MetalGPU) {
         a := context.allocator;
-        self.shaders.allocator = a;
-        self.buffers.allocator = a;
-        self.indices.allocator = a;
-        self.textures.allocator = a;
-        self.targets.allocator = a;
+        self.shaders.keepAllocator(a);
+        self.buffers.keepAllocator(a);
+        self.indices.keepAllocator(a);
+        self.textures.keepAllocator(a);
+        self.targets.keepAllocator(a);
         self.inFlight.allocator = a;
     }
 
     // Handle → retained object lookups shared by the buffer/shader paths.
     lookupBuffer :: (self: *MetalGPU, handle: u32) -> *MTLBuffer {
-        if handle == 0 { return null; }
-        if handle > self.buffers.len { return null; }
-        self.buffers.items[handle - 1].buf
+        if b := self.buffers.get(handle) { return b.buf; }
+        null
     }
 
     // Commits the open command buffer, which the GPU draws some time
@@ -503,24 +503,19 @@ MetalGPU :: struct {
     }
 
     lookupIndex :: (self: *MetalGPU, handle: u32) -> *MTLBuffer {
-        if handle == 0 { return null; }
-        if handle > self.indices.len { return null; }
-        self.indices.items[handle - 1]
+        if b := self.indices.get(handle) { return b.*; }
+        null
     }
 
     lookupTarget :: (self: *MetalGPU, handle: RenderTargetHandle) -> ?MetalRenderTarget {
-        if handle == 0 { return null; }
-        if handle > self.targets.len { return null; }
-        self.targets.items[handle - 1]
+        if t := self.targets.get(handle) { return t.*; }
+        null
     }
 
     // The pipeline of shader `handle` blending by `mode` into the open
     // pass's colour format, built on first use.
     pipeline :: (self: *MetalGPU, handle: ShaderHandle, mode: BlendMode) -> ?*MTLRenderPipelineState {
-        if handle == 0 { return null; }
-        if handle > self.shaders.len { return null; }
-        slot : *MetalShaderSlot = *self.shaders.items[handle - 1];
-        if slot.vfn == null { return null; }
+        slot := self.shaders.get(handle) ?? return null;
         f := metalPassFormatIndex(self.passFormat);
         i : i64 = mode;
         if slot.pipelines[f][i] == null {
@@ -663,8 +658,8 @@ MetalGPU :: struct {
     }
 
     takesSlotSamplers :: (self: *MetalGPU) -> bool {
-        if self.currentShader == 0 or self.currentShader > self.shaders.len { return false; }
-        self.shaders.items[self.currentShader - 1].slotSamplers
+        if s := self.shaders.get(self.currentShader) { return s.slotSamplers; }
+        false
     }
 
     newTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void, mipmapped: bool) -> ?TextureHandle {
@@ -695,8 +690,10 @@ MetalGPU :: struct {
         if tex == null { return null; }
 
         slot : TextureSlot = .{ tex = tex, bytesPerPixel = bytesPerPixel, mipmapped = mipmapped };
-        self.textures.append(slot);
-        handle : u32 = self.textures.len as u32;
+        handle := self.textures.add(slot) ?? {
+            tex.release();
+            return null;
+        };
 
         if pixels != null {
             self.updateTextureRegion(handle, 0, 0, w, h, pixels);
@@ -779,8 +776,8 @@ MetalGPU :: struct {
     holdFragmentReads :: (self: *MetalGPU) {
         if self.fragmentHeld { return; }
         self.fragmentHeld = true;
-        if self.currentShader == 0 or self.currentShader > self.shaders.len { return; }
-        reads := *self.shaders.items[self.currentShader - 1].fragmentReads;
+        shader := self.shaders.get(self.currentShader) ?? return;
+        reads := *shader.fragmentReads;
         for i in 0..GPU_FRAGMENT_CONSTANT_SLOTS {
             if reads[i] > self.fragmentBytes[i] {
                 self.encoder.setFragmentBuffer_offset_atIndex(self.fragmentZeros, 0, i as u64);
@@ -804,17 +801,34 @@ MetalGPU :: struct {
         tex
     }
 
-    addTargetTexture :: (self: *MetalGPU, tex: *MTLTexture, depth: bool) -> TextureHandle {
-        slot : TextureSlot = .{ tex = tex, target = true, depth = depth };
-        self.textures.append(slot);
-        self.textures.len as u32
+    // The handle of `tex` as a render target's texture; null when the table
+    // is full.
+    addTargetTexture :: (self: *MetalGPU, tex: *MTLTexture, depth: bool) -> ?TextureHandle {
+        self.textures.add(.{ tex = tex, target = true, depth = depth })
     }
 
     releaseTargetTexture :: (self: *MetalGPU, handle: ?TextureHandle) {
         if h := handle {
-            self.textures.items[h - 1].tex.release();
-            self.textures.items[h - 1] = .{};
+            if t := self.textures.remove(h) { t.tex.release(); }
         }
+    }
+
+    // A private texture of `format` a pass renders into and shaders sample,
+    // as an entry of `textures`; null when the device makes none or the
+    // table is full.
+    sampledTargetTexture :: (self: *MetalGPU, format: u64, w: i32, h: i32, depth: bool) -> ?TextureHandle {
+        tex := self.newTargetTexture(format, w, h, true, MTL_STORAGE_MODE_PRIVATE) ?? return null;
+        self.addTargetTexture(tex, depth) ?? {
+            tex.release();
+            return null;
+        }
+    }
+
+    // Releases the textures of `t`.
+    releaseTarget :: (self: *MetalGPU, t: MetalRenderTarget) {
+        self.releaseTargetTexture(t.color);
+        self.releaseTargetTexture(t.depth);
+        if t.hiddenDepth != null { t.hiddenDepth.release(); }
     }
 
     ensureDepthTexture :: (self: *MetalGPU) -> *MTLTexture {
@@ -964,9 +978,50 @@ impl GPU for MetalGPU {
         true
     }
 
+    // Waits until the GPU has run the committed command buffers, then
+    // releases each Metal object the backend made, the users before what
+    // they use: the render targets, the textures, the buffers, the shaders,
+    // the states, the frame's textures, the queue and the device. An open
+    // frame or pass ends with no commit. The backend is then as a new one,
+    // which init brings up again. The layer is the platform's.
     shutdown :: (self: *MetalGPU) {
-        // Metal objects clean up at process exit on iOS. A real shutdown
-        // would send `release` to queue + device.
+        if self.encoder != null { self.encoder.endEncoding(); }
+        if self.inFlight.len > 0 { self.inFlight.items[self.inFlight.len - 1].waitUntilCompleted(); }
+        for cmd in self.inFlight.items { cmd.release(); }
+        self.inFlight.deinit();
+
+        for *slot in self.targets.slots.items {
+            if t := slot.value { self.releaseTarget(t); }
+        }
+        // The frame's texture is the drawable's or `offscreenTex`.
+        if slot := self.frameColorSlot { self.textures.remove(slot); }
+        for *slot in self.textures.slots.items {
+            if t := slot.value { t.tex.release(); }
+        }
+        for *slot in self.buffers.slots.items {
+            if b := slot.value { b.buf.release(); }
+        }
+        for *slot in self.indices.slots.items {
+            if b := slot.value { b.release(); }
+        }
+        for *slot in self.shaders.slots.items {
+            if shader := slot.value { metalReleaseShader(shader); }
+        }
+        self.targets.deinit();
+        self.textures.deinit();
+        self.buffers.deinit();
+        self.indices.deinit();
+        self.shaders.deinit();
+
+        if self.fragmentZeros != null { self.fragmentZeros.release(); }
+        for st in self.depthStates { if d := st { d.release(); } }
+        for st in self.samplerStates { if d := st { d.release(); } }
+        if self.depthTex != null { self.depthTex.release(); }
+        if self.offscreenTex != null { self.offscreenTex.release(); }
+        if self.readbackTex != null { self.readbackTex.release(); }
+        if self.queue != null { self.queue.release(); }
+        if self.device != null { self.device.release(); }
+        self.* = .{};
     }
 
     resize :: (self: *MetalGPU, pixelW: i32, pixelH: i32) {
@@ -1044,7 +1099,7 @@ impl GPU for MetalGPU {
         format := MTL_PIXEL_FORMAT_INVALID;
         if color := t.color {
             color0 := pass.colorAttachments().objectAtIndexedSubscript(0);
-            color0.setTexture(self.textures.items[color - 1].tex);
+            color0.setTexture(self.textures.get(color)?!.tex);
             color0.setStoreAction(MTL_STORE_ACTION_STORE);
             if c := clear {
                 color0.setLoadAction(MTL_LOAD_ACTION_CLEAR);
@@ -1060,7 +1115,7 @@ impl GPU for MetalGPU {
         depthLoad := MTL_LOAD_ACTION_CLEAR;
         depthStore := MTL_STORE_ACTION_DONT_CARE;
         if d := t.depth {
-            depth = self.textures.items[d - 1].tex;
+            depth = self.textures.get(d)?!.tex;
             depthStore = MTL_STORE_ACTION_STORE;
             if clear == null { depthLoad = MTL_LOAD_ACTION_LOAD; }
         }
@@ -1077,10 +1132,10 @@ impl GPU for MetalGPU {
             return null;
         }
         if slot := self.frameColorSlot {
-            self.textures.items[slot - 1].tex = self.frameTexture;
+            self.textures.get(slot)?!.tex = self.frameTexture;
             return slot;
         }
-        slot := self.addTargetTexture(self.frameTexture, false);
+        slot := self.addTargetTexture(self.frameTexture, false) ?? return null;
         self.frameColorSlot = slot;
         slot
     }
@@ -1117,11 +1172,11 @@ impl GPU for MetalGPU {
         self.cmdBuffer = null;
         self.drawable   = null;
         self.frameTexture = null;
-        if slot := self.frameColorSlot { self.textures.items[slot - 1].tex = null; }
+        if slot := self.frameColorSlot { self.textures.get(slot)?!.tex = null; }
     }
 
     // ── Resources ────────────────────────────────────────────────────────
-    // Handle = 1-based index into the backing List (0 = invalid).
+    // A handle is one of a GpuSlots table (0 = invalid).
 
     // Compile the MSL source, look up the conventional entry points `vmain`
     // (vertex) and `fmain` (fragment), and build the `.alpha` pipeline,
@@ -1138,18 +1193,22 @@ impl GPU for MetalGPU {
             return 0;
         }
 
+        // The functions keep what they need of the library.
         vfn := library.newFunctionWithName(nsstring("vmain"));
         ffn := library.newFunctionWithName(nsstring("fmain"));
-        if vfn == null { NSLog(nsstring("[metal] missing vmain in MSL\n")); return 0; }
-        if ffn == null { NSLog(nsstring("[metal] missing fmain in MSL\n")); return 0; }
-
+        library.release();
         slot : MetalShaderSlot = .{ vfn = vfn, ffn = ffn, slotSamplers = metalTakesSlotSamplers(vsrc) };
+        if vfn == null or ffn == null {
+            NSLog(nsstring("[metal] missing vmain or fmain in MSL\n"));
+            metalReleaseShader(slot);
+            return 0;
+        }
+
         alpha : i64 = BlendMode.alpha;
         frame := metalPassFormatIndex(self.targetFormat);
         slot.pipelines[frame][alpha] = self.newPipeline(vfn, ffn, .alpha, self.targetFormat, *slot.fragmentReads);
         if slot.pipelines[frame][alpha] == null {
-            vfn.release();
-            ffn.release();
+            metalReleaseShader(slot);
             return 0;
         }
         // Metal clears a new buffer to zeros.
@@ -1157,8 +1216,10 @@ impl GPU for MetalGPU {
             self.fragmentZeros = self.device.newBufferWithLength_options(METAL_FRAGMENT_BLOCK_BYTES as u64, 0);
         }
 
-        self.shaders.append(slot);
-        self.shaders.len as u32
+        self.shaders.add(slot) ?? {
+            metalReleaseShader(slot);
+            return 0;
+        }
     }
 
     // Shared-memory MTLBuffer (CPU + GPU visible on UMA hardware), whose
@@ -1171,8 +1232,10 @@ impl GPU for MetalGPU {
         buf := self.device.newBufferWithLength_options(sizeBytes as u64, 0);
         if buf == null { return 0; }
 
-        self.buffers.append(.{ buf = buf, sizeBytes = sizeBytes });
-        self.buffers.len as u32
+        self.buffers.add(.{ buf = buf, sizeBytes = sizeBytes }) ?? {
+            buf.release();
+            return 0;
+        }
     }
 
     createIndexBuffer :: (self: *MetalGPU, sizeBytes: i64) -> IndexHandle {
@@ -1182,8 +1245,10 @@ impl GPU for MetalGPU {
         buf := self.device.newBufferWithLength_options(sizeBytes as u64, 0);
         if buf == null { return 0; }
 
-        self.indices.append(buf);
-        self.indices.len as u32
+        self.indices.add(buf) ?? {
+            buf.release();
+            return 0;
+        }
     }
 
     updateIndexBuffer :: (self: *MetalGPU, buf: IndexHandle, data: *void, sizeBytes: i64) {
@@ -1229,14 +1294,13 @@ impl GPU for MetalGPU {
         if mbuf == null { return null; }
         base := mbuf.contents();
         if base == null { return null; }
-        (base as [*]u8)[0..self.buffers.items[buf - 1].sizeBytes]
+        (base as [*]u8)[0..self.buffers.get(buf)?!.sizeBytes]
     }
 
     bufferInFlight :: (self: *MetalGPU, buf: BufferHandle) -> bool {
-        if buf == 0 { return false; }
-        if buf > self.buffers.len { return false; }
+        slot := self.buffers.get(buf) ?? return false;
         self.settle();
-        self.buffers.items[buf - 1].boundIn > self.drawn
+        slot.boundIn > self.drawn
     }
 
     createTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
@@ -1254,30 +1318,24 @@ impl GPU for MetalGPU {
 
         t : MetalRenderTarget = .{ w = w, h = h, color = null, depth = null };
         if color == .rgba8 {
-            if tex := self.newTargetTexture(MTL_PIXEL_FORMAT_RGBA8_UNORM, w, h, true, MTL_STORAGE_MODE_PRIVATE) {
-                t.color = self.addTargetTexture(tex, false);
-            } else {
-                return null;
-            }
+            t.color = self.sampledTargetTexture(MTL_PIXEL_FORMAT_RGBA8_UNORM, w, h, false) ?? return null;
         }
         if depth == .depth32f {
-            if tex := self.newTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, true, MTL_STORAGE_MODE_PRIVATE) {
-                t.depth = self.addTargetTexture(tex, true);
-            } else {
-                self.releaseTargetTexture(t.color);
+            t.depth = self.sampledTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, true) ?? {
+                self.releaseTarget(t);
                 return null;
-            }
+            };
         } else {
-            if hidden := self.newTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, false, HIDDEN_DEPTH_STORAGE) {
-                t.hiddenDepth = hidden;
-            } else {
-                self.releaseTargetTexture(t.color);
+            t.hiddenDepth = self.newTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, false, HIDDEN_DEPTH_STORAGE) ?? {
+                self.releaseTarget(t);
                 return null;
-            }
+            };
         }
 
-        self.targets.append(t);
-        self.targets.len as u32
+        self.targets.add(t) ?? {
+            self.releaseTarget(t);
+            return null;
+        }
     }
 
     renderTargetColor :: (self: *MetalGPU, rt: RenderTargetHandle) -> ?TextureHandle {
@@ -1295,10 +1353,7 @@ impl GPU for MetalGPU {
     updatesInDrawOrder :: (self: *MetalGPU) -> bool => false;
 
     updateTextureRegion :: (self: *MetalGPU, tex: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
-        if tex == 0 { return; }
-        if tex > self.textures.len { return; }
-        slot := self.textures.items[tex - 1];
-        if slot.tex == null { return; }
+        slot := self.textures.get(tex) ?? return;
         if slot.target { return; }
         if pixels == null { return; }
         if w <= 0 { return; }
@@ -1314,68 +1369,39 @@ impl GPU for MetalGPU {
     }
 
     // ── Destroy ──────────────────────────────────────────────────────────
-    // `release` on a Metal object whose retain count reaches zero deallocates
-    // it. Our resource Lists hold the only strong reference (Metal returns
-    // retained-+1 objects from `new*` and our `append` doesn't retain), so a
-    // single `release` is correct. Slots are null'd so a subsequent lookup
-    // short-circuits; the List length doesn't shrink (would break later
-    // handle->index mapping).
+    // A slot holds the only strong reference to its Metal objects (Metal
+    // returns retained-+1 objects from `new*`), so one `release` frees
+    // them. The slot then holds nothing, and a later resource can take it
+    // at a handle of a new generation.
 
     destroyShader :: (self: *MetalGPU, sh: ShaderHandle) {
-        if sh == 0 { return; }
-        if sh > self.shaders.len { return; }
-        slot : *MetalShaderSlot = *self.shaders.items[sh - 1];
-        if slot.vfn == null { return; }
-        for row in slot.pipelines {
-            for p in row {
-                if state := p { state.release(); }
-            }
-        }
-        slot.vfn.release();
-        slot.ffn.release();
-        self.shaders.items[sh - 1] = .{};
+        slot := self.shaders.remove(sh) ?? return;
+        metalReleaseShader(slot);
         if self.currentShader == sh { self.currentShader = 0; }
     }
 
     destroyBuffer :: (self: *MetalGPU, buf: BufferHandle) {
-        if buf == 0 { return; }
-        if buf > self.buffers.len { return; }
-        obj := self.buffers.items[buf - 1].buf;
-        if obj == null { return; }
+        slot := self.buffers.remove(buf) ?? return;
         if self.boundInstance == buf { self.boundInstance = null; }
-        obj.release();
-        self.buffers.items[buf - 1] = .{};
+        slot.buf.release();
     }
 
     destroyIndexBuffer :: (self: *MetalGPU, buf: IndexHandle) {
-        if buf == 0 { return; }
-        if buf > self.indices.len { return; }
-        obj := self.indices.items[buf - 1];
-        if obj == null { return; }
+        obj := self.indices.remove(buf) ?? return;
         if self.boundIndex == obj { self.boundIndex = null; }
         obj.release();
-        self.indices.items[buf - 1] = null;
     }
 
     destroyTexture :: (self: *MetalGPU, tex: TextureHandle) {
-        if tex == 0 { return; }
-        if tex > self.textures.len { return; }
-        obj := self.textures.items[tex - 1].tex;
-        if obj == null { return; }
-        if self.textures.items[tex - 1].target { return; }
-        obj.release();
-        self.textures.items[tex - 1].tex = null;
-        self.textures.items[tex - 1].bytesPerPixel = 0;
-        self.textures.items[tex - 1].mipmapped = false;
+        slot := self.textures.get(tex) ?? return;
+        if slot.target { return; }
+        slot.tex.release();
+        self.textures.remove(tex);
     }
 
     destroyRenderTarget :: (self: *MetalGPU, rt: RenderTargetHandle) {
-        t := self.lookupTarget(rt);
-        if t == null { return; }
-        self.releaseTargetTexture(t.color);
-        self.releaseTargetTexture(t.depth);
-        if t.hiddenDepth != null { t.hiddenDepth.release(); }
-        self.targets.items[rt - 1] = null;
+        t := self.targets.remove(rt) ?? return;
+        self.releaseTarget(t);
     }
 
     // ── Per-draw state ───────────────────────────────────────────────────
@@ -1400,10 +1426,9 @@ impl GPU for MetalGPU {
 
     setVertexBuffer :: (self: *MetalGPU, buf: BufferHandle) {
         if !self.live() { return; }
-        mbuf := self.lookupBuffer(buf);
-        if mbuf == null { return; }
-        self.encoder.setVertexBuffer_offset_atIndex(mbuf, 0, 0);
-        self.buffers.items[buf - 1].boundIn = self.committed + 1;
+        slot := self.buffers.get(buf) ?? return;
+        self.encoder.setVertexBuffer_offset_atIndex(slot.buf, 0, 0);
+        slot.boundIn = self.committed + 1;
     }
 
     setIndexBuffer :: (self: *MetalGPU, buf: IndexHandle) {
@@ -1418,14 +1443,13 @@ impl GPU for MetalGPU {
     setTexture :: (self: *MetalGPU, slot: u32, tex: TextureHandle) {
         if !self.live() { return; }
         if slot >= GPU_TEXTURE_SLOTS { return; }
-        if tex == 0 { return; }
-        if tex > self.textures.len { return; }
-        mtex := self.textures.items[tex - 1].tex;
+        held := self.textures.get(tex) ?? return;
+        mtex := held.tex;
         if mtex == null { return; }
         if mtex == self.encodedTextures[slot] { return; }
         self.encoder.setFragmentTexture_atIndex(mtex, slot);
         self.encodedTextures[slot] = mtex;
-        self.slotCompares[slot] = self.textures.items[tex - 1].depth;
+        self.slotCompares[slot] = held.depth;
         self.bindSampler(slot);
     }
 
@@ -1539,7 +1563,7 @@ impl GPU for MetalGPU {
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if instanceCount <= 0 { return; }
-        instances : *MetalBufferSlot = *self.buffers.items[self.boundInstance?! - 1];
+        instances := self.buffers.get(self.boundInstance?!)?!;
         self.encoder.setVertexBuffer_offset_atIndex(instances.buf, 0, MTL_INSTANCE_BUFFER_INDEX);
         instances.boundIn = self.committed + 1;
         self.readyDraw();
@@ -1570,6 +1594,17 @@ impl GPU for MetalGPU {
             MTL_PRIMITIVE_TYPE_TRIANGLE, indexCount as u64, MTL_INDEX_TYPE_UINT32,
             self.boundIndex, byteOffset);
     }
+}
+
+// Releases the pipelines and the functions of `slot`.
+metalReleaseShader :: (slot: MetalShaderSlot) {
+    for row in slot.pipelines {
+        for p in row {
+            if state := p { state.release(); }
+        }
+    }
+    if slot.vfn != null { slot.vfn.release(); }
+    if slot.ffn != null { slot.ffn.release(); }
 }
 
 // The colour formats a pass renders: the drawable's, RGBA8 (an offscreen

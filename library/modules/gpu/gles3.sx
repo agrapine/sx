@@ -221,21 +221,21 @@ Gles3Gpu :: struct {
     drawn: i64 = 0;
     fences: List(*void) = .{};
 
-    shaders:  List(Gles3ShaderSlot)  = .{};
-    buffers:  List(?Gles3BufferSlot) = .{};
-    indices:  List(u32)              = .{};
-    textures: List(Gles3TextureSlot) = .{};
-    targets:  List(?Gles3RenderTarget) = .{};
+    shaders:  GpuSlots(Gles3ShaderSlot)  = .{};
+    buffers:  GpuSlots(Gles3BufferSlot)  = .{};
+    indices:  GpuSlots(u32)              = .{};
+    textures: GpuSlots(Gles3TextureSlot) = .{};
+    targets:  GpuSlots(Gles3RenderTarget) = .{};
 
     // The resource tables grow through the allocator current at init(),
     // which a Gles3Gpu made from zeroed memory has none of before it.
     keepAllocator :: (self: *Gles3Gpu) {
         a := context.allocator;
-        self.shaders.allocator = a;
-        self.buffers.allocator = a;
-        self.indices.allocator = a;
-        self.textures.allocator = a;
-        self.targets.allocator = a;
+        self.shaders.keepAllocator(a);
+        self.buffers.keepAllocator(a);
+        self.indices.keepAllocator(a);
+        self.textures.keepAllocator(a);
+        self.targets.keepAllocator(a);
         self.fences.allocator = a;
     }
 
@@ -364,19 +364,20 @@ Gles3Gpu :: struct {
         }
 
         slot : Gles3TextureSlot = .{ tex = t, bytesPerPixel = bpp, mipmapped = mipmapped };
-        self.textures.append(slot);
-        self.textures.len as u32
+        self.textures.add(slot) ?? {
+            glDeleteTextures(1, *t);
+            return null;
+        }
     }
 
     lookupTarget :: (self: *Gles3Gpu, handle: RenderTargetHandle) -> ?Gles3RenderTarget {
-        if handle == 0 { return null; }
-        if handle > self.targets.len { return null; }
-        self.targets.items[handle - 1]
+        if t := self.targets.get(handle) { return t.*; }
+        null
     }
 
     // A texture of `internalFmt` attached to the bound framebuffer at
-    // `attachment`.
-    addTargetTexture :: (self: *Gles3Gpu, w: i32, h: i32, internalFmt: u32, extFmt: u32, pixelType: u32, attachment: u32) -> TextureHandle {
+    // `attachment`; null when the table is full.
+    addTargetTexture :: (self: *Gles3Gpu, w: i32, h: i32, internalFmt: u32, extFmt: u32, pixelType: u32, attachment: u32) -> ?TextureHandle {
         t : u32 = 0;
         glGenTextures(1, *t);
         glActiveTexture(GL_TEXTURE0 + GLES3_UPLOAD_UNIT);
@@ -386,15 +387,29 @@ Gles3Gpu :: struct {
         glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, t, 0);
 
         slot : Gles3TextureSlot = .{ tex = t, target = true, depth = attachment == GL_DEPTH_ATTACHMENT };
-        self.textures.append(slot);
-        self.textures.len as u32
+        self.textures.add(slot) ?? {
+            glDeleteTextures(1, *t);
+            return null;
+        }
     }
 
     releaseTargetTexture :: (self: *Gles3Gpu, handle: ?TextureHandle) {
         if h := handle {
-            glDeleteTextures(1, *self.textures.items[h - 1].tex);
-            self.textures.items[h - 1] = .{};
+            if t := self.textures.remove(h) {
+                name := t.tex;
+                glDeleteTextures(1, *name);
+            }
         }
+    }
+
+    // Deletes the textures, the depth renderbuffer and the framebuffer of
+    // `t`.
+    releaseTarget :: (self: *Gles3Gpu, t: Gles3RenderTarget) {
+        self.releaseTargetTexture(t.color);
+        self.releaseTargetTexture(t.depth);
+        held := t;
+        glDeleteRenderbuffers(1, *held.hiddenDepth);
+        glDeleteFramebuffers(1, *held.fbo);
     }
 
     // The texture frameColor copies into, the frame's size: the one held,
@@ -406,8 +421,9 @@ Gles3Gpu :: struct {
         if self.pixelW <= 0 or self.pixelH <= 0 { return null; }
         if held := self.frameCopy {
             if self.frameCopyW == self.pixelW and self.frameCopyH == self.pixelH { return held; }
-            glDeleteTextures(1, *self.textures.items[held - 1].tex);
-            self.textures.items[held - 1] = .{ target = true };
+            entry := self.textures.get(held)?!;
+            glDeleteTextures(1, *entry.tex);
+            entry.* = .{ target = true };
             self.frameCopyW = 0;
             self.frameCopyH = 0;
         }
@@ -432,11 +448,13 @@ Gles3Gpu :: struct {
         self.frameCopyW = self.pixelW;
         self.frameCopyH = self.pixelH;
         if held := self.frameCopy {
-            self.textures.items[held - 1] = slot;
+            self.textures.get(held)?!.* = slot;
             return held;
         }
-        self.textures.append(slot);
-        handle : TextureHandle = self.textures.len as u32;
+        handle := self.textures.add(slot) ?? {
+            glDeleteTextures(1, *t);
+            return null;
+        };
         self.frameCopy = handle;
         handle
     }
@@ -504,9 +522,56 @@ impl GPU for Gles3Gpu {
         true
     }
 
+    // Deletes each GL object the backend made, the users before what they
+    // use: the render targets, the textures, the buffers, the programs, the
+    // vertex arrays, the samplers, the fragment-constant buffers, the
+    // offscreen framebuffer and the fences. The GLES3 context is current,
+    // as for any other call, and stays the platform's. The backend is then
+    // as a new one, which init brings up again.
     shutdown :: (self: *Gles3Gpu) {
-        // GLES objects clean up when the EGL context is destroyed (which
-        // happens when the NativeActivity tears down).
+        for *slot in self.targets.slots.items {
+            if t := slot.value { self.releaseTarget(t); }
+        }
+        for *slot in self.textures.slots.items {
+            if t := slot.value {
+                name := t.tex;
+                glDeleteTextures(1, *name);
+            }
+        }
+        for *slot in self.buffers.slots.items {
+            if b := slot.value {
+                name := b.name;
+                glDeleteBuffers(1, *name);
+            }
+        }
+        for *slot in self.indices.slots.items {
+            if b := slot.value {
+                name := b;
+                glDeleteBuffers(1, *name);
+            }
+        }
+        for *slot in self.shaders.slots.items {
+            if shader := slot.value { glDeleteProgram(shader.program); }
+        }
+        self.targets.deinit();
+        self.textures.deinit();
+        self.buffers.deinit();
+        self.indices.deinit();
+        self.shaders.deinit();
+
+        glDeleteVertexArrays(1, *self.vao);
+        glDeleteVertexArrays(1, *self.meshVao);
+        glDeleteVertexArrays(1, *self.skinVao);
+        glDeleteVertexArrays(1, *self.instanceVao);
+        glDeleteSamplers(4, *self.samplers[0]);
+        glDeleteBuffers(GPU_FRAGMENT_CONSTANT_SLOTS, *self.fragmentUbos[0]);
+        glDeleteFramebuffers(1, *self.frameCopyFbo);
+        glDeleteFramebuffers(1, *self.offscreenFbo);
+        glDeleteRenderbuffers(1, *self.offscreenColor);
+        glDeleteRenderbuffers(1, *self.offscreenDepth);
+        for f in self.fences.items { glDeleteSync(f); }
+        self.fences.deinit();
+        self.* = .{};
     }
 
     resize :: (self: *Gles3Gpu, pixelW: i32, pixelH: i32) {
@@ -617,7 +682,7 @@ impl GPU for Gles3Gpu {
             k += 1;
         }
         inUse : u32 = 0;
-        if self.currentShader != 0 { inUse = self.shaders.items[self.currentShader - 1].program; }
+        if shader := gles3ShaderInUse(self) { inUse = shader.program; }
         glUseProgram(inUse);
 
         k = 0;
@@ -627,8 +692,10 @@ impl GPU for Gles3Gpu {
             k += 1;
         }
 
-        self.shaders.append(slot);
-        self.shaders.len as u32
+        self.shaders.add(slot) ?? {
+            glDeleteProgram(prog);
+            return 0;
+        }
     }
 
     createBuffer :: (self: *Gles3Gpu, sizeBytes: i64) -> BufferHandle {
@@ -640,8 +707,10 @@ impl GPU for Gles3Gpu {
             glDeleteBuffers(1, *b);
             return 0;
         }
-        self.buffers.append(.{ name = b });
-        self.buffers.len as u32
+        self.buffers.add(.{ name = b }) ?? {
+            glDeleteBuffers(1, *b);
+            return 0;
+        }
     }
 
     createIndexBuffer :: (self: *Gles3Gpu, sizeBytes: i64) -> IndexHandle {
@@ -658,8 +727,11 @@ impl GPU for Gles3Gpu {
             self.meshVaoReads.indices = 0;
             return 0;
         }
-        self.indices.append(b);
-        self.indices.len as u32
+        self.indices.add(b) ?? {
+            gles3Forget(self, b);
+            glDeleteBuffers(1, *b);
+            return 0;
+        }
     }
 
     updateIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle, data: *void, sizeBytes: i64) {
@@ -727,27 +799,30 @@ impl GPU for Gles3Gpu {
         t : Gles3RenderTarget = .{ w = w, h = h, fbo = 0, color = null, depth = null };
         glGenFramebuffers(1, *t.fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        complete := true;
         if color == .rgba8 {
             t.color = self.addTargetTexture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0);
+            complete = t.color != null;
         }
         if depth == .depth32f {
             t.depth = self.addTargetTexture(w, h, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, GL_DEPTH_ATTACHMENT);
+            complete = complete and t.depth != null;
         } else {
             glGenRenderbuffers(1, *t.hiddenDepth);
             glBindRenderbuffer(GL_RENDERBUFFER, t.hiddenDepth);
             glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.hiddenDepth);
         }
-        complete := glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        complete = complete and glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         glBindFramebuffer(GL_FRAMEBUFFER, self.passFbo);
-
-        self.targets.append(t);
-        handle : RenderTargetHandle = self.targets.len as u32;
         if !complete {
-            self.destroyRenderTarget(handle);
+            self.releaseTarget(t);
             return null;
         }
-        handle
+        self.targets.add(t) ?? {
+            self.releaseTarget(t);
+            return null;
+        }
     }
 
     renderTargetColor :: (self: *Gles3Gpu, rt: RenderTargetHandle) -> ?TextureHandle {
@@ -765,10 +840,7 @@ impl GPU for Gles3Gpu {
     updatesInDrawOrder :: (self: *Gles3Gpu) -> bool => true;
 
     updateTextureRegion :: (self: *Gles3Gpu, handle: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
-        if handle == 0 { return; }
-        if handle > self.textures.len { return; }
-        slot := self.textures.items[handle - 1];
-        if slot.tex == 0 { return; }
+        slot := self.textures.get(handle) ?? return;
         if slot.target { return; }
         if pixels == null { return; }
         if w <= 0 { return; }
@@ -782,61 +854,43 @@ impl GPU for Gles3Gpu {
     }
 
     destroyShader  :: (self: *Gles3Gpu, sh:  ShaderHandle) {
-        if sh == 0 { return; }
-        if sh > self.shaders.len { return; }
-        slot: *Gles3ShaderSlot = *self.shaders.items[sh - 1];
-        if slot.program == 0 { return; }
+        slot := self.shaders.remove(sh) ?? return;
         glDeleteProgram(slot.program);
-        slot.program = 0;
         if self.currentShader == sh { self.currentShader = 0; }
     }
 
     destroyBuffer  :: (self: *Gles3Gpu, handle: BufferHandle) {
-        slot := gles3LookupBuffer(self, handle) ?? { return; };
+        slot := self.buffers.remove(handle) ?? return;
         if self.vertices == handle { self.vertices = null; }
         if self.instances == handle { self.instances = null; }
         gles3Forget(self, slot.name);
         glDeleteBuffers(1, *slot.name);
-        self.buffers.items[handle - 1] = null;
     }
 
     destroyIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle) {
-        buf := gles3LookupIndex(self, handle);
-        if buf == 0 { return; }
+        buf := self.indices.remove(handle) ?? return;
         if self.currentIbo == buf { self.currentIbo = 0; }
         gles3Forget(self, buf);
         glDeleteBuffers(1, *buf);
-        self.indices.items[handle - 1] = 0;
     }
 
     destroyTexture :: (self: *Gles3Gpu, tex: TextureHandle) {
-        if tex == 0 { return; }
-        if tex > self.textures.len { return; }
-        t := self.textures.items[tex - 1].tex;
-        if t == 0 { return; }
-        if self.textures.items[tex - 1].target { return; }
-        glDeleteTextures(1, *t);
-        self.textures.items[tex - 1].tex = 0;
+        slot := self.textures.get(tex) ?? return;
+        if slot.target { return; }
+        glDeleteTextures(1, *slot.tex);
+        self.textures.remove(tex);
     }
 
     destroyRenderTarget :: (self: *Gles3Gpu, rt: RenderTargetHandle) {
-        t := self.lookupTarget(rt);
-        if t == null { return; }
-        self.releaseTargetTexture(t.color);
-        self.releaseTargetTexture(t.depth);
-        glDeleteRenderbuffers(1, *t.hiddenDepth);
-        glDeleteFramebuffers(1, *t.fbo);
-        self.targets.items[rt - 1] = null;
+        t := self.targets.remove(rt) ?? return;
+        self.releaseTarget(t);
     }
 
     // ── Per-draw state ───────────────────────────────────────────────────
 
     setShader :: (self: *Gles3Gpu, handle: ShaderHandle) {
-        if handle == 0 { return; }
-        if handle > self.shaders.len { return; }
-        prog := self.shaders.items[handle - 1].program;
-        if prog == 0 { return; }
-        glUseProgram(prog);
+        slot := self.shaders.get(handle) ?? return;
+        glUseProgram(slot.program);
         self.currentShader = handle;
     }
 
@@ -872,13 +926,11 @@ impl GPU for Gles3Gpu {
 
     setTexture :: (self: *Gles3Gpu, slot: u32, handle: TextureHandle) {
         if slot >= GPU_TEXTURE_SLOTS { return; }
-        if handle == 0 { return; }
-        if handle > self.textures.len { return; }
-        t := self.textures.items[handle - 1].tex;
-        if t == 0 { return; }
+        held := self.textures.get(handle) ?? return;
+        if held.tex == 0 { return; }
         glActiveTexture(GL_TEXTURE0 + slot);
-        glBindTexture(GL_TEXTURE_2D, t);
-        self.slotCompares[slot] = self.textures.items[handle - 1].depth;
+        glBindTexture(GL_TEXTURE_2D, held.tex);
+        self.slotCompares[slot] = held.depth;
         glBindSampler(slot, gles3Sampler(self, slot));
     }
 
@@ -892,9 +944,7 @@ impl GPU for Gles3Gpu {
     // uProj`; slot 2 + 16 bytes is the mesh tint into `uniform vec4 uTint`.
     // Look up via the current shader's cached uniform locations.
     setVertexConstants :: (self: *Gles3Gpu, slot: u32, data: *void, sizeBytes: i64) {
-        if self.currentShader == 0 { return; }
-        if self.currentShader > self.shaders.len { return; }
-        shader: *Gles3ShaderSlot = *self.shaders.items[self.currentShader - 1];
+        shader := gles3ShaderInUse(self) ?? return;
 
         if slot == 1 and sizeBytes == 64 {
             if shader.projLoc < 0 { return; }
@@ -1192,11 +1242,7 @@ gles3Sampler :: (self: *Gles3Gpu, slot: u32) -> u32 {
 }
 
 // The entry of the shader in use; null before setShader.
-gles3ShaderInUse :: (self: *Gles3Gpu) -> ?*Gles3ShaderSlot {
-    if self.currentShader == 0 { return null; }
-    if self.currentShader > self.shaders.len { return null; }
-    *self.shaders.items[self.currentShader - 1]
-}
+gles3ShaderInUse :: (self: *Gles3Gpu) -> ?*Gles3ShaderSlot => self.shaders.get(self.currentShader);
 
 // Clears the buffer `name`, which is being deleted, from what the vertex
 // arrays read.
@@ -1207,23 +1253,17 @@ gles3Forget :: (self: *Gles3Gpu, name: u32) {
     self.instanceVaoReads.forget(name);
 }
 
-// The entry of buffer `handle`; null for 0, a handle past the table or a
-// destroyed buffer.
-gles3LookupBuffer :: (self: *Gles3Gpu, handle: BufferHandle) -> ?*Gles3BufferSlot {
-    if handle == 0 { return null; }
-    if handle > self.buffers.len { return null; }
-    if self.buffers.items[handle - 1] == null { return null; }
-    *self.buffers.items[handle - 1]?!
-}
+// The entry of buffer `handle`; null for 0 or a destroyed buffer.
+gles3LookupBuffer :: (self: *Gles3Gpu, handle: BufferHandle) -> ?*Gles3BufferSlot => self.buffers.get(handle);
 
 // The entry of `vertices` or `instances`, which destroyBuffer clears.
 gles3BoundBuffer :: (self: *Gles3Gpu, handle: ?BufferHandle) -> ?*Gles3BufferSlot {
     h := handle ?? { return null; };
-    *self.buffers.items[h - 1]?!
+    self.buffers.get(h)
 }
 
+// The GL name of index buffer `handle`; 0 for 0 or a destroyed buffer.
 gles3LookupIndex :: (self: *Gles3Gpu, handle: u32) -> u32 {
-    if handle == 0 { return 0; }
-    if handle > self.indices.len { return 0; }
-    self.indices.items[handle - 1]
+    if name := self.indices.get(handle) { return name.*; }
+    0
 }
