@@ -363,6 +363,10 @@ Face :: struct {
     shapeFont: *void = null;
     unitsPerEm: u16 = 0;
 
+    // Whether the face owns `family` and `fontData`, as a face `addFace`
+    // loads does. Those of another face are static or the cache's.
+    ownsFile: bool = false;
+
     // A fontSize is the height from the face's ascent to its descent.
     scaleForSize :: (self: *Face, fontSize: f32) -> f32 {
         fontSize / (self.ascent - self.descent)
@@ -763,6 +767,10 @@ GlyphCache :: struct {
     // still sample.
     retired: List(u32) = .{};
 
+    // The fonts.xml text of the Android system, which the names of the
+    // fonts of `chain` and `androidFiles` are slices of.
+    fontsXml: ?string = null;
+
     // What `faceFor` picked last.
     lastPick: ?FacePick = null;
 
@@ -776,6 +784,77 @@ GlyphCache :: struct {
         self.invDpi = 1.0;
         self.hashSlots = self.emptySlots(256);
         self.openAtlas(*self.glyphs);
+    }
+
+    // Releases what the cache holds: its faces with their fonts, shapers
+    // and files, the fallback chain, the glyphs, and the atlases with their
+    // textures. Call it while the GPU, or the GL context, still holds the
+    // textures. The cache is then as a new one on the same `gpu`, which
+    // `init` opens again.
+    deinit :: (self: *GlyphCache) {
+        a := self.parentAllocator;
+        for list in .[self.faces, self.fallbacks] {
+            for face in list { self.releaseFace(face); }
+        }
+        self.faces.deinit();
+        self.fallbacks.deinit();
+        for *family in self.chain.items {
+            for *f in family.fonts.items {
+                f.font.axes.deinit();
+                if cmap := f.cmap { a.free(cmap); }
+            }
+            family.fonts.deinit();
+        }
+        self.chain.deinit();
+        for file in self.androidFiles { a.free(file.data); }
+        self.androidFiles.deinit();
+        if xml := self.fontsXml { a.free(xml); }
+        self.closeAtlas(*self.glyphs);
+        self.closeAtlas(*self.colors);
+        self.releaseRetired();
+        self.retired.deinit();
+        self.entries.deinit();
+        a.free(self.hashSlots);
+        self.cpStarts.deinit();
+        gpu := self.gpu;
+        self.* = .{ gpu = gpu };
+    }
+
+    // Releases `face` and what it holds.
+    releaseFace :: (self: *GlyphCache, face: *Face) {
+        a := self.parentAllocator;
+        if face.fontInfo != null { a.deallocBytes(face.fontInfo); }
+        if instance := face.instance {
+            a.free(instance.coords);
+            // `instanceOf` makes the region scalars of a font with HVAR.
+            if instance.hvar != null { a.free(instance.regions); }
+        }
+        if face.shapeCtx != null { kb_text_shape.kbts_DestroyShapeContext(face.shapeCtx); }
+        inline if @host.os == .macos or @host.os == .ios {
+            if font := face.system { coretext.release(font); }
+        }
+        if face.ownsFile {
+            a.free(face.family);
+            a.free(face.fontData);
+        }
+        a.free(face);
+    }
+
+    // Releases the pixels and the texture of `atlas`, which is then closed.
+    closeAtlas :: (self: *GlyphCache, atlas: *Atlas) {
+        if !atlas.isOpen() { return; }
+        self.parentAllocator.deallocBytes(atlas.bitmap);
+        self.releaseTexture(atlas.textureId);
+        atlas.* = .{ format = atlas.format };
+    }
+
+    releaseTexture :: (self: *GlyphCache, tex: u32) {
+        if self.gpu != null {
+            self.gpu.destroyTexture(tex);
+        } else {
+            name := tex;
+            glDeleteTextures(1, *name);
+        }
     }
 
     // The texture a glyph samples: the colour atlas's for a colour glyph.
@@ -841,7 +920,9 @@ GlyphCache :: struct {
             print("Failed to load font: {}\n", path);
             return false;
         };
-        self.faces.append(self.fileFace(fontData, index, self.parentAllocator.clone(family), weight, axes));
+        face := self.fileFace(fontData, index, self.parentAllocator.clone(family), weight, axes);
+        face.ownsFile = true;
+        self.faces.append(face);
         true
     }
 
@@ -924,6 +1005,7 @@ GlyphCache :: struct {
         push .{ allocator = self.parentAllocator } {
             xml = self.android.read(ANDROID_FONTS_XML) ?? return false;
         }
+        self.fontsXml = xml;
         families := List(AndroidFamily){};
         push .{ allocator = self.parentAllocator } { families = parseFontsXml(xml); }
         for *family in families.items {
@@ -1537,14 +1619,7 @@ GlyphCache :: struct {
     // Destroys the textures `grow` replaced. The renderer calls it once no
     // batch it holds samples them.
     releaseRetired :: (self: *GlyphCache) {
-        for tex in self.retired {
-            if self.gpu != null {
-                self.gpu.destroyTexture(tex);
-            } else {
-                name := tex;
-                glDeleteTextures(1, *name);
-            }
-        }
+        for tex in self.retired { self.releaseTexture(tex); }
         self.retired.clear();
     }
 
