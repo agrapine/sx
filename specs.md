@@ -5124,6 +5124,9 @@ call) takes no part in the meet. An `if` or a `match` whose every path leaves
 is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
 value that no arm names, unless its arms name both values of a `bool` or an
 optional, every variant of an enum, or every member of a closed error channel.
+A statement `match` does nothing on that path. A `match` that must give a
+value has no value on that path, so it is a compile error, which names the
+variants or members that no arm covers.
 
 `then` is an optional delimiter between the condition and the result. It is
 **required** where the result's first token can continue the condition — `(`,

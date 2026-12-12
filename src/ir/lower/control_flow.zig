@@ -2188,6 +2188,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     defer arm_verdicts.deinit(self.alloc);
     for (me.arms) |_| arm_verdicts.append(self.alloc, null) catch unreachable;
 
+    // An arm whose pattern is refused names no value, so the coverage of the
+    // arms is not known.
+    const pattern_errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
     // The arm naming the enum's `else` member: it is the default arm, and its
     // capture binds the subject word in the backing integer.
     var else_arm: ?usize = null;
@@ -2478,6 +2481,8 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             }
         }
     }
+
+    const patterns_refused = if (self.diagnostics) |d| d.errorCount() > pattern_errors_before else false;
 
     // A set is OPEN: a member declared anywhere in the program — or in a module
     // this one has not seen — carries a tag no arm here names, so the arms are
@@ -2790,6 +2795,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             };
             if (is_exhaustive) {
                 self.builder.emitUnreachable();
+            } else if (is_value and result_type != .void and !patterns_refused and !restDiagnosed(self, subject_ty, set_subject_ty)) {
+                rejectValuelessRest(self, me, subject_ty, &claimed, is_type_match, is_optional_match, is_error_set_match);
+                self.builder.emitUnreachable();
             } else {
                 if (has_value_merge) {
                     self.builder.br(merge_bb, &.{self.builder.constUndef(result_type)});
@@ -2870,6 +2878,64 @@ pub fn currentBlockHasTerminator(self: *Lowering) bool {
 pub fn ensureTerminator(self: *Lowering, ret_ty: TypeId) void {
     if (self.currentBlockHasTerminator()) return;
     self.emitBodyExit(null, ret_ty, .fallthrough);
+}
+
+/// Whether a match with no `else:` arm was already refused for its subject: an
+/// open set, or an enum with an else member.
+fn restDiagnosed(self: *Lowering, subject_ty: TypeId, set_subject_ty: ?TypeId) bool {
+    if (set_subject_ty != null) return true;
+    if (subject_ty.isBuiltin()) return false;
+    const info = self.module.types.get(subject_ty);
+    return info == .@"enum" and info.@"enum".else_member != null;
+}
+
+/// Refuse a value `match` whose subject can hold a value that no arm names:
+/// that path reaches the merge with no value. The values no arm names are
+/// listed when the subject's values are a closed set.
+fn rejectValuelessRest(
+    self: *Lowering,
+    me: *const ast.MatchExpr,
+    subject_ty: TypeId,
+    claimed: *const std.AutoHashMap(u64, ast.Span),
+    is_type_match: bool,
+    is_optional_match: bool,
+    is_error_set_match: bool,
+) void {
+    const d = self.diagnostics orelse return;
+    var missing = std.ArrayList(u8).empty;
+    defer missing.deinit(self.alloc);
+    if (!is_type_match) {
+        if (subject_ty == .bool or is_optional_match) {
+            const names: [2][]const u8 = if (is_optional_match) .{ ".none", ".some" } else .{ "false", "true" };
+            for (names, 0..) |name, value| {
+                if (claimed.contains(value)) continue;
+                if (missing.items.len > 0) missing.appendSlice(self.alloc, ", ") catch unreachable;
+                missing.appendSlice(self.alloc, name) catch unreachable;
+            }
+        } else if (is_error_set_match) {
+            if (lower_error.uncoveredChannelMembers(self, subject_ty, claimed)) |list| {
+                defer self.alloc.free(list);
+                missing.appendSlice(self.alloc, list) catch unreachable;
+            }
+        } else if (!subject_ty.isBuiltin() and self.module.types.get(subject_ty) == .@"enum") {
+            const e = self.module.types.get(subject_ty).@"enum";
+            for (e.variants, 0..) |v, vi| {
+                const value: u64 = if (e.values) |vals| (if (vi < vals.len) @bitCast(vals[vi]) else vi) else vi;
+                if (claimed.contains(value)) continue;
+                if (missing.items.len > 0) missing.appendSlice(self.alloc, ", ") catch unreachable;
+                missing.append(self.alloc, '.') catch unreachable;
+                missing.appendSlice(self.alloc, self.module.types.strings.get(v.name)) catch unreachable;
+            }
+        }
+    }
+    const ty_name = self.formatTypeName(subject_ty);
+    if (missing.items.len > 0) {
+        const id = d.addFmtId(.err, me.subject.span, "this `match` must give a value, but no arm covers {s} of '{s}'", .{ missing.items, ty_name });
+        d.addHelpFmt(id, null, null, "add an arm for each value that is not covered, or add an 'else:' arm", .{});
+    } else {
+        const id = d.addFmtId(.err, me.subject.span, "this `match` must give a value, but its arms do not cover each value of '{s}'", .{ty_name});
+        d.addHelpFmt(id, null, null, "add an 'else:' arm", .{});
+    }
 }
 
 /// The else member an arm names — `.rest` or `E.rest` over an else-member
