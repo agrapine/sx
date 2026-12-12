@@ -2921,7 +2921,6 @@ pub const LLVMEmitter = struct {
         return g;
     }
 
-    /// `value`, a constant of type `ty`, as the value an IR ref of `ty` maps to.
     /// The null of `ty` as a constant: the null of an optional, the zeroed
     /// storage of any other type.
     pub fn nullConstOf(self: *LLVMEmitter, ty: TypeId) c.LLVMValueRef {
@@ -2943,6 +2942,7 @@ pub const LLVMEmitter = struct {
         };
     }
 
+    /// `value`, a constant of type `ty`, as the value an IR ref of `ty` maps to.
     pub fn constantOf(self: *LLVMEmitter, ty: TypeId, value: c.LLVMValueRef) c.LLVMValueRef {
         if (self.isMemoryResident(ty)) return self.residentConstant(ty, value);
         // A packed constant of `ty`'s layout is read back at `ty`.
