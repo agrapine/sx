@@ -6978,6 +6978,11 @@ allocator, and its first growth is undefined. A `List(string)` the compiler
 instantiates (a list of `@BuildOptions`, the result of a build query) holds
 the field's default as a static initializer reads it.
 
+`HashMap(K, V)` and `IndexMap(K, V)` hash a key to agree with `==`, so two
+equal keys have one hash. A slice or array key hashes its elements, a struct
+its fields, an optional its presence and payload, and an enum its tag and the
+payload of its live variant. A float hashes `-0.0` as `0.0`.
+
 `json` reads and writes JSON, either through the `json.Value` tree or
 straight between text and a typed value:
 
