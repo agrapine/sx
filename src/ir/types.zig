@@ -140,6 +140,10 @@ pub const OptionalShape = enum(u8) {
     /// An integer narrower than its storage word: a present word holds the
     /// payload's bits with every spare bit clear, and null sets its high bit.
     high_bit,
+    /// A slice: the slice's own bytes, null when the pointer is null and the
+    /// length has its high bit set. A slice with no storage has length 0, so
+    /// no slice holds that state.
+    slice,
 };
 
 /// The reserved integer spellings and the layout each names.
@@ -1771,7 +1775,8 @@ pub const TypeTable = struct {
     pub fn optionalShape(self: *const TypeTable, child: TypeId) OptionalShape {
         if (child.index() >= self.infos.items.len) return .flag;
         return switch (self.get(child)) {
-            .pointer, .many_pointer, .function, .closure, .slice => .pointer_word,
+            .pointer, .many_pointer, .function, .closure => .pointer_word,
+            .slice => .slice,
             .@"struct" => |s| if (s.is_protocol) .pointer_word else .flag,
             .signed, .unsigned => |w| if (w < intAbiBytes(w) * 8) .high_bit else .flag,
             else => .flag,
@@ -1784,23 +1789,34 @@ pub const TypeTable = struct {
         return @as(u64, 1) << @intCast(self.typeSizeBytes(child) * 8 - 1);
     }
 
+    /// The length word of a null `.slice` optional over `child`: the high bit
+    /// of the length alone.
+    pub fn optionalNullLen(self: *const TypeTable, child: TypeId) u64 {
+        return @as(u64, 1) << @intCast(self.lenWordOf(child).?.bits - 1);
+    }
+
     /// How `@inner` reads presence out of a boxed `id`, packed into one row:
     /// bits 0..7 the `OptionalShape` code, bits 8..31 the byte offset of the
-    /// byte it reads — the has_value flag, or the storage word's high byte.
-    /// Null for a non-optional kind. Feeds the `__sx_optional_probes` runtime
-    /// table.
+    /// byte it reads — the has_value flag, the storage word's high byte, or
+    /// the byte that holds the high bit of a slice's length — and, for a
+    /// slice, bits 32..39 the index of that bit in its byte. Null for a
+    /// non-optional kind. Feeds the `__sx_optional_probes` runtime table.
     pub fn optionalProbe(self: *const TypeTable, id: TypeId) ?i64 {
         if (id.index() >= self.infos.items.len) return null;
         const info = self.get(id);
         if (info != .optional) return null;
         const child = info.optional.child;
         const shape = self.optionalShape(child);
-        const offset: usize = switch (shape) {
-            .flag => self.typeSizeBytes(child),
-            .pointer_word => 0,
-            .high_bit => self.typeSizeBytes(child) - 1,
+        const offset: usize, const bit: u32 = switch (shape) {
+            .flag => .{ self.typeSizeBytes(child), 0 },
+            .pointer_word => .{ 0, 0 },
+            .high_bit => .{ self.typeSizeBytes(child) - 1, 0 },
+            .slice => blk: {
+                const lw = self.lenWordOf(child).?;
+                break :blk .{ lw.offset + (lw.bits - 1) / 8, (lw.bits - 1) % 8 };
+            },
         };
-        return @as(i64, @intFromEnum(shape)) | (@as(i64, @intCast(offset)) << 8);
+        return @as(i64, @intFromEnum(shape)) | (@as(i64, @intCast(offset)) << 8) | (@as(i64, bit) << 32);
     }
 
     pub fn arrayOf(self: *TypeTable, element: TypeId, length: u32) TypeId {
@@ -2142,8 +2158,9 @@ pub const TypeTable = struct {
 
     /// Whether a default value of `id` holds a non-zero byte: the `void` an
     /// `any` or a `Type` names, the terminator of a `[N:X]T` with a non-zero
-    /// X, or the null of a `.high_bit` optional, directly or under an element
-    /// or a field. Zeroed storage IS the default value of every other type.
+    /// X, or the null of a `.high_bit` or `.slice` optional, directly or under
+    /// an element or a field. Zeroed storage IS the default value of every
+    /// other type.
     pub fn defaultIsNonZero(self: *const TypeTable, id: TypeId) bool {
         if (id == .any or id == .type_value) return true;
         if (id.isBuiltin()) return false;
@@ -2152,7 +2169,10 @@ pub const TypeTable = struct {
             .@"struct" => |st| for (st.fields) |f| {
                 if (self.defaultIsNonZero(f.ty)) break true;
             } else false,
-            .optional => |o| self.optionalShape(o.child) == .high_bit,
+            .optional => |o| switch (self.optionalShape(o.child)) {
+                .high_bit, .slice => true,
+                .flag, .pointer_word => false,
+            },
             else => false,
         };
     }
@@ -2172,7 +2192,7 @@ pub const TypeTable = struct {
             .optional => |opt| switch (self.optionalShape(opt.child)) {
                 // Discriminated form: payload + has_value flag (8-aligned).
                 .flag => self.sizeOf(opt.child) + 8,
-                .pointer_word, .high_bit => self.sizeOf(opt.child),
+                .pointer_word, .high_bit, .slice => self.sizeOf(opt.child),
             },
             .slice => 16, // {ptr, len} — both words round up to 8 in this model
             .array => |arr| arr.storageLen() * self.sizeOf(arr.element),

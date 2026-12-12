@@ -139,12 +139,8 @@ pub const Ops = struct {
     }
 
     pub fn emitConstNull(self: Ops, instruction: *const Inst) void {
-        const ty = if (instruction.ty == .void) self.e.cached_ptr else self.e.toLLVMType(instruction.ty);
-        if (self.optionalShape(instruction.ty) == .high_bit) {
-            const child = self.e.ir_mod.types.get(instruction.ty).optional.child;
-            return self.e.mapRef(c.LLVMConstInt(ty, self.e.ir_mod.types.optionalNullWord(child), 0));
-        }
-        self.e.mapRef(self.e.constantOf(instruction.ty, c.LLVMConstNull(ty)));
+        if (instruction.ty == .void) return self.e.mapRef(c.LLVMConstNull(self.e.cached_ptr));
+        self.e.mapRef(self.e.constantOf(instruction.ty, self.e.nullConstOf(instruction.ty)));
     }
 
     pub fn emitConstUndef(self: Ops, instruction: *const Inst) void {
@@ -3360,6 +3356,16 @@ pub const Ops = struct {
         return c.LLVMBuildICmp(self.e.builder, c.LLVMIntNE, lead, c.LLVMConstNull(c.LLVMTypeOf(lead)), name);
     }
 
+    /// The presence test of a `.slice` optional: a non-null pointer, or a
+    /// length with its high bit clear.
+    fn slicePresent(self: Ops, val: c.LLVMValueRef, name: [*c]const u8) c.LLVMValueRef {
+        const ptr = c.LLVMBuildExtractValue(self.e.builder, val, 0, "os.ptr");
+        const len = c.LLVMBuildExtractValue(self.e.builder, val, 1, "os.len");
+        const has_ptr = c.LLVMBuildICmp(self.e.builder, c.LLVMIntNE, ptr, c.LLVMConstNull(c.LLVMTypeOf(ptr)), "os.nn");
+        const len_clear = c.LLVMBuildICmp(self.e.builder, c.LLVMIntSGE, len, c.LLVMConstNull(c.LLVMTypeOf(len)), "os.clear");
+        return c.LLVMBuildOr(self.e.builder, has_ptr, len_clear, name);
+    }
+
     fn highBitPresent(self: Ops, val: c.LLVMValueRef, name: [*c]const u8) c.LLVMValueRef {
         return c.LLVMBuildICmp(self.e.builder, c.LLVMIntSGE, val, c.LLVMConstNull(c.LLVMTypeOf(val)), name);
     }
@@ -3373,7 +3379,7 @@ pub const Ops = struct {
         const val = self.e.resolveRef(un.operand);
         const opt_ty = self.e.toLLVMType(instruction.ty);
         switch (self.optionalShape(instruction.ty)) {
-            .pointer_word => return self.e.mapRef(val),
+            .pointer_word, .slice => return self.e.mapRef(val),
             .high_bit => return self.e.mapRef(c.LLVMBuildZExt(self.e.builder, val, opt_ty, "ow.word")),
             .flag => {},
         }
@@ -3409,7 +3415,7 @@ pub const Ops = struct {
         const opt_ty = self.e.getRefIRType(un.operand);
         if (self.e.isMemoryResidentRef(un.operand)) return self.e.mapRef(self.residentOptional(val, opt_ty.?)[0]);
         self.e.mapRef(switch (self.optionalShape(opt_ty)) {
-            .pointer_word => val,
+            .pointer_word, .slice => val,
             .high_bit => self.highBitPayload(opt_ty.?, val),
             .flag => c.LLVMBuildExtractValue(self.e.builder, val, 0, "ou.val"),
         });
@@ -3421,6 +3427,7 @@ pub const Ops = struct {
         self.e.mapRef(switch (self.optionalShape(self.e.getRefIRType(un.operand))) {
             .pointer_word => self.sentinelPresent(val, "oh.nn"),
             .high_bit => self.highBitPresent(val, "oh.clear"),
+            .slice => self.slicePresent(val, "oh.slice"),
             .flag => c.LLVMBuildExtractValue(self.e.builder, val, 1, "oh.has"),
         });
     }
@@ -3436,6 +3443,7 @@ pub const Ops = struct {
         } else switch (self.optionalShape(opt_ty)) {
             .pointer_word => .{ self.sentinelPresent(a, "oc.nn"), a },
             .high_bit => .{ self.highBitPresent(a, "oc.clear"), self.highBitPayload(opt_ty.?, a) },
+            .slice => .{ self.slicePresent(a, "oc.slice"), a },
             .flag => .{
                 c.LLVMBuildExtractValue(self.e.builder, a, 1, "oc.has"),
                 c.LLVMBuildExtractValue(self.e.builder, a, 0, "oc.val"),

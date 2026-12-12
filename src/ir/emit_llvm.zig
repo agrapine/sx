@@ -1507,10 +1507,8 @@ pub const LLVMEmitter = struct {
                     .string => |sid| self.constStringAt(llvm_ty, self.ir_mod.types.getString(sid)),
                     .aggregate => |agg| self.emitConstAggregate(agg, llvm_ty, false),
                     .vtable => c.LLVMConstNull(llvm_ty), // placeholder — initialized in initVtableGlobals after function declarations
-                    // A top-level null-pointer global (`p : *i64 = null;`) and a
-                    // zero-initialized global both emit as the all-zero constant
-                    // of the global's type.
-                    .null_val, .zeroinit => c.LLVMConstNull(llvm_ty),
+                    .null_val => self.nullConstOf(global.ty),
+                    .zeroinit => c.LLVMConstNull(llvm_ty),
                     .undef => c.LLVMGetUndef(llvm_ty),
                     // func_map is empty in Pass 0 (functions are declared in
                     // Pass 1). Emit a placeholder and resolve in initVtableGlobals.
@@ -1706,7 +1704,7 @@ pub const LLVMEmitter = struct {
             .int => |v| c.LLVMConstInt(llvm_ty, @bitCast(v), 1),
             .float => |v| c.LLVMConstReal(llvm_ty, v),
             .boolean => |v| c.LLVMConstInt(llvm_ty, @intFromBool(v), 0),
-            .null_val => c.LLVMConstNull(llvm_ty),
+            .null_val => self.nullConstOf(ty),
             .void_val, .undef => c.LLVMGetUndef(llvm_ty),
             // A `Type` value is its TypeId in a word, the same handle runtime
             // code carries.
@@ -2921,6 +2919,27 @@ pub const LLVMEmitter = struct {
         const alignment: c_uint = @intCast(self.ir_mod.types.typeAlignBytes(ty));
         if (alignment > c.LLVMGetAlignment(g)) c.LLVMSetAlignment(g, alignment);
         return g;
+    }
+
+    /// The null of `ty` as a constant: the null of an optional, the zeroed
+    /// storage of any other type.
+    pub fn nullConstOf(self: *LLVMEmitter, ty: TypeId) c.LLVMValueRef {
+        const llvm_ty = self.toLLVMType(ty);
+        if (ty.isBuiltin()) return c.LLVMConstNull(llvm_ty);
+        const info = self.ir_mod.types.get(ty);
+        if (info != .optional) return c.LLVMConstNull(llvm_ty);
+        const child = info.optional.child;
+        return switch (self.ir_mod.types.optionalShape(child)) {
+            .high_bit => c.LLVMConstInt(llvm_ty, self.ir_mod.types.optionalNullWord(child), 0),
+            .slice => blk: {
+                var fields = [_]c.LLVMValueRef{
+                    c.LLVMConstNull(c.LLVMStructGetTypeAtIndex(llvm_ty, 0)),
+                    c.LLVMConstInt(c.LLVMStructGetTypeAtIndex(llvm_ty, 1), self.ir_mod.types.optionalNullLen(child), 0),
+                };
+                break :blk c.LLVMConstNamedStruct(llvm_ty, &fields, fields.len);
+            },
+            .flag, .pointer_word => c.LLVMConstNull(llvm_ty),
+        };
     }
 
     /// `value`, a constant of type `ty`, as the value an IR ref of `ty` maps to.

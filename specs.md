@@ -2296,8 +2296,8 @@ the chain leaves the checked zone.
 `[:0]u8` is the `{ptr, i64}` slice whose bytes end in a terminator. `.len`
 counts the bytes before it, indexing, iteration and content `==` are the
 slice's own (§Slice Types, §Array Types), and `?[:0]u8` is the slice's 16
-bytes with a null `ptr` meaning absent. A fixed buffer is `[N:0]u8`
-(§Array Types).
+bytes, as every optional slice is (§Optional Types). A fixed buffer is
+`[N:0]u8` (§Array Types).
 
 C's `char *` is `[*:0]u8`: ONE pointer to a null-terminated u8 buffer,
 carrying no length (`p[0..]` walks to the terminator, O(n)) and
@@ -2336,10 +2336,11 @@ y: ?i32 = null;      // optional i32, no value
 Any type `T` can be made optional: `?i32`, `?string`, `?Point`, `?*T`, `?[]T`.
 
 #### LLVM Representation
-An optional takes one of four shapes:
+An optional takes one of five shapes:
 - `{ T, i1 }` — payload plus a presence flag, for a `T` with no spare null state (`?i32`, `?Point`).
 - One pointer word, null when absent (`?*T`, `?[*:X]T`, `?((i64) -> i64)`).
-- The child's own bytes, whose LEADING pointer word is null when absent (`?[]T`, `?string`, `?[:X]T`, `?Closure`, `?I`). `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
+- The child's own bytes, whose LEADING pointer word is null when absent (`?Closure`, `?I`).
+- The slice's own bytes (`?[]T`, `?string`, `?[:X]T`, `?@Slice(T, Len)`). Absent is a null pointer with a length whose high bit alone is set, and presence tests the pointer and that bit. No slice holds that state, as a slice with no storage has length 0. So an empty slice with a null pointer is present, and zeroed storage reads as a present empty slice. `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
 - The storage word of an integer narrower than that word, signed or unsigned (`?u63` / `?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?u7)` is 1.
 
 #### Implicit Wrapping
@@ -5124,6 +5125,9 @@ call) takes no part in the meet. An `if` or a `match` whose every path leaves
 is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
 value that no arm names, unless its arms name both values of a `bool` or an
 optional, every variant of an enum, or every member of a closed error channel.
+A statement `match` does nothing on that path. A `match` that must give a
+value has no value on that path, so it is a compile error, which names the
+variants or members that no arm covers.
 
 `then` is an optional delimiter between the condition and the result. It is
 **required** where the result's first token can continue the condition — `(`,
@@ -6974,6 +6978,11 @@ container in storage no literal wrote (zeroed memory, a `---` field) has no
 allocator, and its first growth is undefined. A `List(string)` the compiler
 instantiates (a list of `@BuildOptions`, the result of a build query) holds
 the field's default as a static initializer reads it.
+
+`HashMap(K, V)` and `IndexMap(K, V)` hash a key to agree with `==`, so two
+equal keys have one hash. A slice or array key hashes its elements, a struct
+its fields, an optional its presence and payload, and an enum its tag and the
+payload of its live variant. A float hashes `-0.0` as `0.0`.
 
 `json` reads and writes JSON, either through the `json.Value` tree or
 straight between text and a typed value:

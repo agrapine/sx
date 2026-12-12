@@ -350,8 +350,8 @@ pub fn constExprValue(self: *Lowering, expr: *const Node, expected_ty: TypeId) ?
 /// The present `?child` constant holding `payload`.
 pub fn someConstant(self: *Lowering, child: TypeId, payload: inst_mod.ConstantValue) inst_mod.ConstantValue {
     switch (self.module.types.optionalShape(child)) {
-        // A pointer-word optional reuses the payload's own null representation.
-        .pointer_word => return payload,
+        // A pointer-word or slice optional is the payload's own bytes.
+        .pointer_word, .slice => return payload,
         .high_bit => return switch (payload) {
             .int => |v| .{ .int = @bitCast(self.module.types.integerLayout(child).?.storageWord(@bitCast(v))) },
             else => payload,
@@ -377,6 +377,12 @@ pub fn constantPayload(self: *Lowering, value: inst_mod.ConstantValue, opt_ty: T
                 .{ .int = @bitCast(self.module.types.integerLayout(child).?.normalize(@bitCast(word))) },
             else => .{ .int = 0 },
         },
+        .slice => switch (value) {
+            .null_val => null,
+            .aggregate => |fields| if (fields[0] == .null_val and fields[1] == .int and
+                @as(u64, @bitCast(fields[1].int)) == self.module.types.optionalNullLen(child)) null else value,
+            else => value,
+        },
         .flag => switch (value) {
             .aggregate => |fields| if (fields[1] == .boolean and fields[1].boolean) fields[0] else null,
             else => null,
@@ -385,12 +391,20 @@ pub fn constantPayload(self: *Lowering, value: inst_mod.ConstantValue, opt_ty: T
 }
 
 /// The null constant of `opt_ty`. A `.null_val` emits as zeroed storage, which
-/// a high-bit optional reads as a present 0.
+/// a high-bit optional reads as a present 0 and a slice optional as a present
+/// empty slice.
 pub fn nullConstant(self: *Lowering, opt_ty: TypeId) inst_mod.ConstantValue {
     const child = self.module.types.get(opt_ty).optional.child;
-    if (self.module.types.optionalShape(child) == .high_bit)
-        return .{ .int = @bitCast(self.module.types.optionalNullWord(child)) };
-    return .null_val;
+    switch (self.module.types.optionalShape(child)) {
+        .high_bit => return .{ .int = @bitCast(self.module.types.optionalNullWord(child)) },
+        .slice => {
+            const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+            fields[0] = .null_val;
+            fields[1] = .{ .int = @bitCast(self.module.types.optionalNullLen(child)) };
+            return .{ .aggregate = fields };
+        },
+        .flag, .pointer_word => return .null_val,
+    }
 }
 
 /// A string literal's constant at `dst`: the literal takes the shape `dst`
@@ -459,10 +473,10 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .float_literal => |fl| constFloatLeaf(self, fl.value, expected_ty, expr.span),
-        // A `null` in a pointer (or optional-pointer) field is a
-        // compile-time constant: the zero pointer. Without this arm the
-        // aggregate is wrongly rejected as non-constant.
-        .null_literal => if (expected_ty == .any) nullAnyConstant(self) else .null_val,
+        // A `null` in a pointer or optional field is a compile-time
+        // constant: the zero pointer, or the optional's null. Without this arm
+        // the aggregate is wrongly rejected as non-constant.
+        .null_literal => if (expected_ty == .any) nullAnyConstant(self) else if (isOptional(self, expected_ty)) nullConstant(self, expected_ty) else .null_val,
         .unary_op => |uo| switch (uo.op) {
             .negate => switch (uo.operand.data) {
                 .float_literal => |fl| constFloatLeaf(self, -fl.value, expected_ty, expr.span),

@@ -636,6 +636,19 @@ pub fn armsCoverChannel(self: *Lowering, chan: TypeId, claimed: *const std.AutoH
     return true;
 }
 
+/// The members of the closed channel `chan` that no arm claims, comma-joined
+/// and owned by the caller. Null for an open channel, whose members are not
+/// known.
+pub fn uncoveredChannelMembers(self: *Lowering, chan: TypeId, claimed: *const std.AutoHashMap(u64, ast.Span)) ?[]const u8 {
+    if (channelIsOpen(self, chan)) return null;
+    var rest = std.ArrayList(u32).empty;
+    defer rest.deinit(self.alloc);
+    for (channelMembers(self, chan)) |m| {
+        if (!claimed.contains(m)) rest.append(self.alloc, m) catch unreachable;
+    }
+    return memberList(self, rest.items);
+}
+
 /// The members `set` carries, empty when `set` is not an error channel.
 fn channelMembers(self: *Lowering, set: TypeId) []const u32 {
     if (set.isBuiltin()) return &.{};
