@@ -1155,6 +1155,7 @@ pub const Lowering = struct {
     /// A type-function instance's key, by the TypeId it mints under its instance
     /// name; an aliased or structural (`return T`) result is absent.
     type_function_mints: std.AutoHashMap(TypeId, instances.Key),
+    specializations: std.ArrayList(lower_generic.Specialization) = .empty,
     function_instances: instances.Cache(FuncId),
     pack_instances: instances.Cache(FuncId),
     protocol_instances: instances.Cache(TypeId),

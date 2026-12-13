@@ -2898,7 +2898,13 @@ sum :: (a: $T, b: T) -> T {
   `return n` makes `R` `i64`, and `x` is checked against it. When each value the body
   hands back reads `R` for its type, as in `x : R = n; return x;`, no value types `R`,
   and the function is an error.
-- Each unique set of concrete types produces a **separate specialized function** (monomorphization)
+- Each distinct set of concrete types produces a **separate specialized
+  function** (monomorphization). A recursive call can reuse an existing
+  specialization, even while the compiler checks its body.
+  The compiler permits up to 64 nested recursive specializations. A new
+  specialization counts when the same declaration already occurs on the
+  active chain. Mutually recursive functions share this limit. A call such
+  as `loop(*x)` that adds another pointer at each step eventually exceeds it.
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
   its position. It may carry a default, `$T: Type = D`. A call whose argument at that

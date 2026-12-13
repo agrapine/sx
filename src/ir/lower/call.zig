@@ -1919,7 +1919,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                     const final_args = self.prependCtxIfNeeded(func, value_args.items);
                                     self.coerceCallArgs(final_args, func.params);
                                     return self.builder.call(fid, final_args, ret_ty);
-                                }
+                                } else return self.poison(.unresolved);
                             }
                             if (self.ensureGenericInstanceMethodLowered(gm)) |fid| {
                                 const func = &self.module.functions.items[@intFromEnum(fid)];
@@ -1927,7 +1927,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 const final_args = self.prependCtxIfNeeded(func, args.items);
                                 self.coerceCallArgs(final_args, func.params);
                                 return self.builder.call(fid, final_args, func.ret);
-                            }
+                            } else return self.poison(.unresolved);
                         }
                     },
                     .not_generic => {},
@@ -2366,7 +2366,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const final_args = self.prependCtxIfNeeded(func, value_args.items);
                             self.coerceCallArgs(final_args, func.params);
                             return self.builder.call(fid, final_args, ret_ty);
-                        }
+                        } else return self.poison(.unresolved);
                     }
                     if (self.ensureGenericInstanceMethodLowered(gm)) |fid| {
                         const func = &self.module.functions.items[@intFromEnum(fid)];
@@ -2377,7 +2377,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const final_args = self.prependCtxIfNeeded(func, method_args.items);
                         self.coerceCallArgs(final_args, params);
                         return self.builder.call(fid, final_args, ret_ty);
-                    }
+                    } else return self.poison(.unresolved);
                 }
 
                 // Generic method on a non-template struct: `obj.method($T, ...)`
@@ -2411,7 +2411,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const final_args = self.prependCtxIfNeeded(gfunc, gvalue_args.items);
                             self.coerceCallArgs(final_args, gfunc.params);
                             return self.builder.call(gfid, final_args, gret_ty);
-                        }
+                        } else return self.poison(.unresolved);
                     }
                 }
 
@@ -2578,7 +2578,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             self.coerceCallArgs(final_args, gparams);
                             return self.builder.call(gfid, final_args, gret_ty);
                         }
-                        return self.emitError(eff_field, c.callee.span);
+                        return self.poison(.unresolved);
                     }
                 }
                 const ufcs_arity_fd: ?*const ast.FnDecl = if (sel_author) |sf| sf.decl else ufcs_fd;
@@ -3203,7 +3203,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
         return self.builder.call(fid, final_args, ret_ty);
     }
 
-    return self.emitError(base_name, call_node.callee.span);
+    return self.poison(.unresolved);
 }
 
 /// The arguments a monomorph of generic `fd` takes, from `lowered` parallel to
