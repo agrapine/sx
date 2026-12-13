@@ -590,6 +590,7 @@ pub const UnknownTypeChecker = struct {
             .cpu_has,
             .framework_decl,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -831,6 +832,9 @@ pub const UnknownTypeChecker = struct {
         for (params) |p| if (p.default_expr) |default| self.walkBodyTypes(default, declared, in_scope, type_vals);
         for (params) |p| self.local_values.append(self.alloc, p.name) catch {};
         if (return_type) |rt| self.checkTypeNodeForUnknown(rt, declared, in_scope.items, type_vals.items, false);
+        // A binder the return writes, in its bounds too (`-> $F/$R | () -> R`),
+        // names a type in the body.
+        if (return_type) |rt| _ = ast.eachBinder(rt, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
         self.walkBodyTypes(body, declared, in_scope, type_vals);
     }
 
@@ -939,11 +943,11 @@ pub const UnknownTypeChecker = struct {
                     }
                 }
                 for (me.arms) |arm| {
-                    // A binder a callable pattern writes (`case () -> $U:`)
-                    // names a type in that arm. No other pattern binds.
+                    // A binder a type pattern writes (`case []$E:`) names a
+                    // type in that arm.
                     const save_s = in_scope.items.len;
                     defer in_scope.shrinkRetainingCapacity(save_s);
-                    if (me.is_comptime) if (arm.pattern) |pat| if (pat.data == .function_type_expr) {
+                    if (me.is_comptime) if (arm.pattern) |pat| {
                         _ = ast.eachBinder(pat, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
                     };
                     self.walkBodyTypes(arm.body, declared, in_scope, type_vals);

@@ -9,6 +9,7 @@ const generics_mod = @import("../generics.zig");
 const lower_bound = @import("bound.zig");
 const lower_init_plan = @import("init_plan.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_template = @import("template.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -1025,14 +1026,16 @@ pub fn lowerPackFnCallNamed(
     var pack_refs = std.ArrayList(Ref).empty;
     defer pack_refs.deinit(self.alloc);
     for (call_node.args[pack_start..]) |a| {
-        const r = self.lowerExpr(a);
-        pack_refs.append(self.alloc, r) catch return self.builder.constInt(0, .void);
-        if (pack_is_comptime) {
-            const it = self.inferExprType(a);
-            pack_arg_types.append(self.alloc, if (it == .unresolved) self.builder.getRefType(r) else it) catch return self.builder.constInt(0, .void);
-        } else {
-            pack_arg_types.append(self.alloc, self.builder.getRefType(r)) catch return self.builder.constInt(0, .void);
+        var r = self.lowerExpr(a);
+        var ty = if (pack_is_comptime) self.inferExprType(a) else .unresolved;
+        if (ty == .unresolved) ty = self.builder.getRefType(r);
+        // The pack's elements are boxed as `any` in the body.
+        if (lower_template.refuseConversion(self, ty, .any, a.span)) {
+            r = self.nullAny();
+            ty = .any;
         }
+        pack_refs.append(self.alloc, r) catch return self.builder.constInt(0, .void);
+        pack_arg_types.append(self.alloc, ty) catch return self.builder.constInt(0, .void);
     }
     self.target_type = saved_pack_tt;
     self.force_block_value = saved_pack_fbv;

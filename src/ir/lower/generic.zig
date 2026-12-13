@@ -268,7 +268,8 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        lower_decl.installReturnBinder(self, fd, ret_ty);
+        var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
+        defer return_binders.exit();
         const saved_forming = self.forming_instance;
         defer self.forming_instance = saved_forming;
         self.forming_instance = lower_returns.formingInstance(self, fd);
@@ -579,6 +580,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
         if (inner == .unresolved) return .unresolved;
         return self.module.types.ptrTo(inner);
     }
+    if (self.inferring_decl != null and lower_returns.namesOpenBinder(self, node)) return .unresolved;
     // A bare-paren `(A, B)` is a MULTI-RETURN signature — valid only as a
     // function/closure return type, never as a generic type argument.
     if (self.rejectMultiReturnValueType(node, "generic type argument")) return .unresolved;
@@ -646,7 +648,10 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.module.types.findByName(name_id)) |t| return t;
             if (self.bareNameMissWaits(id.name)) return .unresolved;
             if (self.diagnostics) |diags| {
-                diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
+                if (unselectedReturnBinder(self, id.name)) |fd|
+                    diags.addFmt(.err, node.span, "'{s}' names no type here: the alternative the return of '{s}' selects does not bind it", .{ id.name, fd.name })
+                else
+                    diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
             }
             return .unresolved;
         },
@@ -1345,7 +1350,33 @@ pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
     return subject_ty;
 }
 
+/// The declaration whose return writes the binder `name` that the bindings in
+/// force leave unbound: an alternative the return's bound did not select.
+fn unselectedReturnBinder(self: *Lowering, name: []const u8) ?*const ast.FnDecl {
+    const fd = self.return_binder_decl orelse return null;
+    if (!lower_decl.returnWritesBinder(fd, name)) return null;
+    return fd;
+}
+
+fn selectedArmType(self: *Lowering, body: *const Node) TypeId {
+    if (body.data == .block) {
+        const stmts = body.data.block.stmts;
+        return if (stmts.len > 0) lower_returns.tailType(self, stmts) else .void;
+    }
+    return self.inferExprType(body);
+}
+
 pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    // A match that selects its arm at lower time is typed by that arm alone.
+    if (self.isStaticMatch(me)) if (self.selectInlineMatch(me)) |sel| switch (sel) {
+        .body => |arm_body| return selectedArmType(self, arm_body),
+        .bound => |arm| {
+            const bindings = arm.enter(self);
+            defer bindings.leave();
+            return selectedArmType(self, arm.body);
+        },
+        .none_matched => return .void,
+    };
     const subject_ty = matchSubjectType(self, me);
     // Unify the result type across ALL value-producing arms.
     // `null` arms contribute optionality (?T), diverging (`noreturn`) and

@@ -224,6 +224,9 @@ fn valueArgument(self: *Lowering, literal: *const Node) ?instances.Argument {
     if (literal.data == .string_literal)
         return .{ .string = self.alloc.dupe(u8, self.stringLiteralBytes(literal.data.string_literal)) catch @panic("out of memory") };
     if (instances.Argument.literal(literal)) |argument| return argument;
+    // A template keys as its alias, one per declaration.
+    if (literal.data == .identifier) if (self.template_aliases.contains(literal.data.identifier.name))
+        return .{ .tree = self.alloc.dupe(u8, literal.data.identifier.name) catch @panic("out of memory") };
     var text = std.ArrayList(u8).empty;
     if (!renderLiteral(self, literal, &text)) {
         text.deinit(self.alloc);
@@ -395,7 +398,7 @@ const Walk = struct {
             },
             .match_expr => |*me| {
                 w.visit(me.subject);
-                if (me.is_comptime) if (w.l.selectInlineMatch(me)) |sel| switch (sel) {
+                if (w.l.isStaticMatch(me)) if (w.l.selectInlineMatch(me)) |sel| switch (sel) {
                     .body => |arm_body| return w.visit(arm_body),
                     .bound => |arm| {
                         const bindings = arm.enter(w.l);
@@ -742,6 +745,14 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Answer {
 
 fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
+    const saved_decl = self.inferring_decl;
+    const saved_use = self.open_binder_use;
+    self.inferring_decl = if (openReturn(self, fd) != null) fd else null;
+    self.open_binder_use = null;
+    defer {
+        self.inferring_decl = saved_decl;
+        self.open_binder_use = saved_use;
+    }
     const saved_call = self.inline_call;
     self.inline_call = callReadBy(self, fd);
     defer self.inline_call = saved_call;
@@ -778,7 +789,45 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    return infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    const answer = infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    if (answer) |a| if (a == .untyped) if (self.open_binder_use) |use| refuseCircularBinder(self, fd, use);
+    return answer;
+}
+
+/// Whether the type position `node` names an open binder of the return being
+/// inferred. The binder takes its type from the values the body hands back,
+/// so a value typed through it types nothing while they are inferred; the
+/// first such position is kept for the report when no other value types the
+/// return.
+pub fn namesOpenBinder(self: *Lowering, node: *const Node) bool {
+    const fd = self.inferring_decl.?;
+    const name = switch (node.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        else => return false,
+    };
+    const rtn = openReturn(self, fd) orelse return false;
+    var binders = std.ArrayList(*const Node).empty;
+    defer binders.deinit(self.alloc);
+    _ = openBinder(self, fd, rtn, &binders);
+    for (binders.items) |b| {
+        if (!std.mem.eql(u8, b.data.type_expr.name, name)) continue;
+        if (b == node) return false;
+        if (self.open_binder_use == null) self.open_binder_use = node;
+        return true;
+    }
+    return false;
+}
+
+fn refuseCircularBinder(self: *Lowering, fd: *const ast.FnDecl, use: *const Node) void {
+    const d = self.diagnostics orelse return;
+    const name = switch (use.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        else => unreachable,
+    };
+    const id = d.addFmtId(.err, use.span, "'{s}' is the return type of '{s}', which takes its type from the values the body hands back, and each of them reads '{s}' for its type", .{ name, fd.name, name });
+    d.addHelpFmt(id, use.span, null, "hand back a value whose type does not name '{s}', or write the return type", .{name});
 }
 
 /// The inline call whose comptime parameters `fd`'s body reads: a call to
@@ -809,7 +858,8 @@ fn openBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node, all: ?*
         .type_expr => |te| {
             if (!te.is_generic) return null;
             for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
-            if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+            if (!lower_decl.bodyBindsReturnBinder(self, fd, te.name))
+                if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
             if (self.comptime_value_bindings) |values| if (values.contains(te.name)) return null;
             if (all) |list| list.append(self.alloc, node) catch @panic("out of memory");
             return node;

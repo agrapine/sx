@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("lower/template.zig");
 const ast = @import("../ast.zig");
 const contracts = @import("../contracts.zig");
 const types = @import("types.zig");
@@ -195,6 +196,12 @@ pub const CallResolver = struct {
                     break :blk if (self.l.scope) |scope| scope.lookupFn(target) orelse target else target;
                 }
                 break :blk scoped;
+            };
+            if (lower_template.named(self.l, bare_name)) |tmpl| return .{
+                .kind = .generic_fn,
+                .return_type = self.l.genericResolver().inferGenericReturnType(tmpl.decl, c),
+                .target = .{ .named = tmpl.name },
+                .expands_defaults = defaultsFor(tmpl.decl, c.args.len),
             };
             if (contracts.isTypeConstructor(bare_name)) {
                 return refl(bare_name, .type_value);

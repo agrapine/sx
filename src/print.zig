@@ -79,6 +79,7 @@ fn level(node: *const Node) u8 {
         .comptime_expr,
         .insert_expr,
         .function_type_expr,
+        .bound_alternatives,
         .closure_type_expr,
         .if_expr,
         .match_expr,
@@ -524,7 +525,12 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeByte(' ');
                 if (arm.pattern) |pat| {
                     try writer.writeAll("case ");
-                    try emit(pat, Level.postfix, writer);
+                    // A type pattern parses as a type where the arm starts.
+                    const at: u8 = switch (pat.data) {
+                        .pointer_type_expr, .many_pointer_type_expr, .slice_type_expr, .array_type_expr, .optional_type_expr => Level.open,
+                        else => Level.postfix,
+                    };
+                    try emit(pat, at, writer);
                     try writer.writeByte(':');
                 } else {
                     try writer.writeAll("else:");
@@ -802,6 +808,10 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll(") -> ");
             if (f.return_type) |rt| try emit(rt, Level.open, writer) else try writer.writeAll("void");
             try printAbi(f.abi, writer);
+        },
+        .bound_alternatives => |ba| for (ba.alternatives, 0..) |alt, i| {
+            if (i > 0) try writer.writeAll(" | ");
+            try emit(alt, Level.open, writer);
         },
         .closure_type_expr => |c| {
             try writer.writeAll("Closure");

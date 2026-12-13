@@ -34,6 +34,8 @@ const contracts = @import("../../contracts.zig");
 const types = @import("../types.zig");
 const lower_protocol = @import("protocol.zig");
 const lower_closure = @import("closure.zig");
+const lower_comptime = @import("comptime.zig");
+const lower_generic = @import("generic.zig");
 
 const Node = ast.Node;
 const TypeId = types.TypeId;
@@ -208,6 +210,14 @@ pub fn checkBinder(
 ) void {
     if (bound_ty == .unresolved) return;
     for (bounds) |bound| {
+        if (bound.data == .bound_alternatives) {
+            var selected = selectAlternative(self, bound.data.bound_alternatives, bound_ty) orelse {
+                reportNoAlternative(self, bound, param, bound_ty);
+                continue;
+            };
+            selected.deinit();
+            continue;
+        }
         switch (resolveHead(self, bound, source, in_scope)) {
             .formed => |name| checkFormed(self, bound, name, param, bound_ty),
             // The named parameter may be bound by this very
@@ -230,6 +240,71 @@ pub fn checkBinder(
             .protocol => |p| checkOne(self, bound, p, param, bound_ty),
         }
     }
+}
+
+/// How specific an alternative of a bound is: a concrete type before a
+/// structural capture, and a capture before a bare binder.
+const AlternativeRank = enum { concrete, structural, binder };
+
+fn alternativeRank(alt: *const Node, names: []const []const u8) AlternativeRank {
+    if (alt.data == .type_expr) for (names) |n| if (std.mem.eql(u8, alt.data.type_expr.name, n)) return .binder;
+    for (names) |n| if (lower_generic.matchTypeParamStatic(alt, n)) return .structural;
+    return .concrete;
+}
+
+/// The names a group of alternatives introduces: each `$` binder written in
+/// any of them.
+pub fn alternativeNames(self: *Lowering, alts: ast.BoundAlternatives) []const []const u8 {
+    var names = std.ArrayList([]const u8).empty;
+    for (alts.alternatives) |alt| {
+        for (lower_comptime.writtenBinders(self, alt)) |name| {
+            for (names.items) |n| {
+                if (std.mem.eql(u8, n, name)) break;
+            } else names.append(self.alloc, name) catch @panic("out of memory");
+        }
+    }
+    return names.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+/// The bindings the alternative of `alts` that `ty` satisfies selects with:
+/// the bindings in force, with each name of the group the alternative holds
+/// bound from `ty`. A concrete alternative is tried before a structural
+/// capture, and a capture before a bare binder; alternatives of one rank are
+/// tried in written order. Null when none matches. The bindings in force are
+/// left as they were.
+pub fn selectAlternative(self: *Lowering, alts: ast.BoundAlternatives, ty: TypeId) ?std.StringHashMap(TypeId) {
+    const names = alternativeNames(self, alts);
+    defer self.alloc.free(names);
+    inline for (.{ AlternativeRank.concrete, AlternativeRank.structural, AlternativeRank.binder }) |rank| {
+        for (alts.alternatives) |alt| {
+            if (alternativeRank(alt, names) != rank) continue;
+            switch (rank) {
+                .concrete => if (self.module.types.sameType(self.resolveTypeWithBindings(alt), ty)) return inForce(self),
+                .structural => {
+                    var held = std.ArrayList([]const u8).empty;
+                    defer held.deinit(self.alloc);
+                    for (names) |n| if (lower_generic.matchTypeParamStatic(alt, n)) held.append(self.alloc, n) catch @panic("out of memory");
+                    if (lower_comptime.bindPattern(self, alt, held.items, ty)) |bindings| return bindings;
+                },
+                .binder => {
+                    var bindings = inForce(self);
+                    bindings.put(alt.data.type_expr.name, ty) catch @panic("out of memory");
+                    return bindings;
+                },
+            }
+        }
+    }
+    return null;
+}
+
+fn inForce(self: *Lowering) std.StringHashMap(TypeId) {
+    return if (self.type_bindings) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+}
+
+fn reportNoAlternative(self: *Lowering, bound: *const Node, param: []const u8, ty: TypeId) void {
+    const d = self.diagnostics orelse return;
+    const id = d.addFmtId(.err, bound.span, "'{s}' matches no alternative of the bound on '${s}'", .{ self.formatTypeName(ty), param });
+    d.addHelpFmt(id, bound.span, null, "an alternative is a type, a shape that captures binders, or a bare binder", .{});
 }
 
 /// The head as it would be WRITTEN in an impl — `Into(i32)`, not `Into` — so the

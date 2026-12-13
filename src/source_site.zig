@@ -815,6 +815,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
             for (f.param_types) |p| try walk(b, p);
             if (f.return_type) |r| try walk(b, r);
         },
+        .bound_alternatives => |ba| for (ba.alternatives) |a| try walk(b, a),
         .closure_type_expr => |c| {
             for (c.param_types) |p| try walk(b, p);
             if (c.return_type) |r| try walk(b, r);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
 const contracts = @import("../../contracts.zig");
@@ -44,7 +45,7 @@ const hasComptimeParams = Lowering.hasComptimeParams;
 /// overload/local/synthesized declarations, and pointer text is nondeterministic.
 /// A synthesized zero-span declaration must have a DeclId; otherwise there is
 /// no stable identity to emit and compilation fails loudly.
-fn selectedDispatchName(self: *Lowering, sf: *const SelectedFunc) []const u8 {
+pub fn selectedDispatchName(self: *Lowering, sf: *const SelectedFunc) []const u8 {
     const decl_id = if (self.program_index.decl_table) |dt|
         dt.declIdForRef(.{ .fn_decl = sf.decl })
     else
@@ -1074,6 +1075,87 @@ fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDec
     return self.builder.constType(ty);
 }
 
+/// A call to the generic, comptime or pack function `fd` under the name it
+/// dispatches by, its arguments read from the call's AST. Null when `fd` is
+/// none of these, or a generic `fd` is `shadowed` by a local.
+fn lowerGenericDispatch(self: *Lowering, fd: *const ast.FnDecl, early_name: []const u8, c: *const ast.Call, written_order: ?[]const usize, shadowed: bool) ?Ref {
+    if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, c, written_order);
+    if (isPackFn(fd)) {
+        // Protocol packs (`..$xs/P`) and comptime type-packs
+        // (`..$args`) both monomorphize per call shape.
+        return self.lowerPackFnCall(fd, c, written_order);
+    }
+    if (hasComptimeParams(fd)) {
+        return self.lowerComptimeCall(fd, c, written_order);
+    }
+    // Early detection of generic function calls — skip arg lowering for type params
+    // because lowerGenericCall resolves type params from AST nodes, not lowered refs.
+    // Only if the name is NOT shadowed by a local variable (closure, fn ptr, etc.).
+    // A selected author is never generic (`isPlainFreeFn` excludes
+    // `type_params > 0`), so this branch fires only on the winner.
+    if (fd.type_params.len > 0 and !shadowed) {
+        if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
+        if (self.expandSpreadArgNodes(c.args)) |expanded| {
+            const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
+            return self.lowerCall(&syn_call);
+        }
+        // Monomorphization binds args by parameter position and drops
+        // the rest, so the count has to answer for itself here — the
+        // arity check the main dispatch runs is downstream of this arm.
+        if (self.checkCallArity(fd, c.callee.data.identifier.name, c.args.len, false, c.callee.span)) return self.poison(.unresolved);
+        const types_explicit = self.genericResolver().typesPassedExplicitly(fd, c.args);
+        // Resolve the DECLARED param demands up front — in the callee's
+        // source, with $T bindings inferred from the arg nodes — and
+        // align them to the ARG positions (inference calls omit the
+        // type-param slots). Each resolvable param supplies its arg's
+        // target exactly like the direct-call path: without it, an
+        // `xx local` arg to a protocol param lowers node-lessly and
+        // the later value-wise coercion copies the local into a frame
+        // temp and borrows THAT instead of the local. An
+        // unresolvable param slot keeps a null target (the ambient
+        // target must still not leak into the arg).
+        const arg_demands = astCalleeParamTypes(self, fd, c.args);
+        var lowered_args = std.ArrayList(Ref).empty;
+        defer lowered_args.deinit(self.alloc);
+        lowered_args.appendNTimes(self.alloc, Ref.none, c.args.len) catch unreachable;
+        for (0..c.args.len) |n| {
+            const ai = if (written_order) |order| order[n] else n;
+            const arg = c.args[ai];
+            // Skip type param args only when types are passed explicitly
+            if (types_explicit and ai < fd.params.len and isTypeParamDecl(&fd.params[ai], fd.type_params)) continue;
+            var dem = self.enterDemand(if (ai < arg_demands.len) arg_demands[ai] else .none);
+            defer dem.restore();
+            const tgt: ?TypeId = self.target_type;
+            lowered_args.items[ai] = blk: {
+                // A `$I/@Init(T)` param forms its recipe instead of
+                // evaluating the argument (same arm as the direct
+                // path below).
+                if (tgt) |ptv| {
+                    if (self.initTargetOf(ptv)) |target| break :blk self.formInitPlan(arg, target);
+                    // A `$B/@BuildBlock(P)` param forms its block from
+                    // the trailing body, or takes one already formed.
+                    if (self.blockProtocolOf(ptv)) |protocol| break :blk self.formBuildBlock(arg, protocol);
+                }
+                // Protocol param targets erase node-aware
+                // (same arm as the direct path).
+                if (tgt) |ptv| {
+                    if (protocolArgErasure(self, arg, ptv)) |ib| break :blk ib;
+                }
+                // A `@VaList` param is the C boundary: the argument
+                // names a live list and its PLACE crosses (same arm
+                // as the direct path) — a cursor has no value form
+                // for `lowerExpr` to read.
+                if (tgt) |ptv| {
+                    if (self.boundaryCursorArg(arg, ptv)) |place| break :blk place;
+                }
+                break :blk self.lowerExpr(arg);
+            };
+        }
+        return self.lowerGenericCall(fd, early_name, c, lowered_args.items);
+    }
+    return null;
+}
+
 pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     self.openCall(c_in);
     defer _ = self.open_calls.pop();
@@ -1261,6 +1343,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         }
     }
 
+    // A call through a template value specializes its declaration.
+    if (c.callee.data == .identifier) if (lower_template.named(self, c.callee.data.identifier.name)) |tmpl| {
+        if (lowerGenericDispatch(self, tmpl.decl, tmpl.name, c, written_order, false)) |ref| return ref;
+    };
     // Early detection of comptime-expanded calls (e.g. print) — skip arg evaluation
     // since lowerComptimeCall re-evaluates args from AST (avoiding double evaluation)
     if (c.callee.data == .identifier) {
@@ -1299,80 +1385,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (self.tryLowerSimdIntrinsic(fd.name, c)) |ref| return ref;
                 if (self.tryLowerMathIntrinsic(fd.name, c)) |ref| return ref;
             }
-            if (fd.llvm_intrinsic != null) return lower_cpu.lowerLlvmIntrinsicCall(self, fd, c, written_order);
-            if (isPackFn(fd)) {
-                // Protocol packs (`..$xs/P`) and comptime type-packs
-                // (`..$args`) both monomorphize per call shape.
-                return self.lowerPackFnCall(fd, c, written_order);
-            }
-            if (hasComptimeParams(fd)) {
-                return self.lowerComptimeCall(fd, c, written_order);
-            }
-            // Early detection of generic function calls — skip arg lowering for type params
-            // because lowerGenericCall resolves type params from AST nodes, not lowered refs.
-            // Only if the name is NOT shadowed by a local variable (closure, fn ptr, etc.).
-            // A selected author is never generic (`isPlainFreeFn` excludes
-            // `type_params > 0`), so this branch fires only on the winner.
-            if (fd.type_params.len > 0 and !shadowed) {
-                if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
-                if (self.expandSpreadArgNodes(c.args)) |expanded| {
-                    const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
-                    return self.lowerCall(&syn_call);
-                }
-                // Monomorphization binds args by parameter position and drops
-                // the rest, so the count has to answer for itself here — the
-                // arity check the main dispatch runs is downstream of this arm.
-                if (self.checkCallArity(fd, c.callee.data.identifier.name, c.args.len, false, c.callee.span)) return self.poison(.unresolved);
-                const types_explicit = self.genericResolver().typesPassedExplicitly(fd, c.args);
-                // Resolve the DECLARED param demands up front — in the callee's
-                // source, with $T bindings inferred from the arg nodes — and
-                // align them to the ARG positions (inference calls omit the
-                // type-param slots). Each resolvable param supplies its arg's
-                // target exactly like the direct-call path: without it, an
-                // `xx local` arg to a protocol param lowers node-lessly and
-                // the later value-wise coercion copies the local into a frame
-                // temp and borrows THAT instead of the local. An
-                // unresolvable param slot keeps a null target (the ambient
-                // target must still not leak into the arg).
-                const arg_demands = astCalleeParamTypes(self, fd, c.args);
-                var lowered_args = std.ArrayList(Ref).empty;
-                defer lowered_args.deinit(self.alloc);
-                lowered_args.appendNTimes(self.alloc, Ref.none, c.args.len) catch unreachable;
-                for (0..c.args.len) |n| {
-                    const ai = if (written_order) |order| order[n] else n;
-                    const arg = c.args[ai];
-                    // Skip type param args only when types are passed explicitly
-                    if (types_explicit and ai < fd.params.len and isTypeParamDecl(&fd.params[ai], fd.type_params)) continue;
-                    var dem = self.enterDemand(if (ai < arg_demands.len) arg_demands[ai] else .none);
-                    defer dem.restore();
-                    const tgt: ?TypeId = self.target_type;
-                    lowered_args.items[ai] = blk: {
-                        // A `$I/@Init(T)` param forms its recipe instead of
-                        // evaluating the argument (same arm as the direct
-                        // path below).
-                        if (tgt) |ptv| {
-                            if (self.initTargetOf(ptv)) |target| break :blk self.formInitPlan(arg, target);
-                            // A `$B/@BuildBlock(P)` param forms its block from
-                            // the trailing body, or takes one already formed.
-                            if (self.blockProtocolOf(ptv)) |protocol| break :blk self.formBuildBlock(arg, protocol);
-                        }
-                        // Protocol param targets erase node-aware
-                        // (same arm as the direct path).
-                        if (tgt) |ptv| {
-                            if (protocolArgErasure(self, arg, ptv)) |ib| break :blk ib;
-                        }
-                        // A `@VaList` param is the C boundary: the argument
-                        // names a live list and its PLACE crosses (same arm
-                        // as the direct path) — a cursor has no value form
-                        // for `lowerExpr` to read.
-                        if (tgt) |ptv| {
-                            if (self.boundaryCursorArg(arg, ptv)) |place| break :blk place;
-                        }
-                        break :blk self.lowerExpr(arg);
-                    };
-                }
-                return self.lowerGenericCall(fd, early_name, c, lowered_args.items);
-            }
+            if (lowerGenericDispatch(self, fd, early_name, c, written_order, shadowed)) |ref| return ref;
         }
     }
 
@@ -3242,6 +3255,7 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (integers) |values| if (values.contains(tp.name)) continue;
+        if (generics_mod.GenericResolver.introducedByAlternative(fd, tp.name)) continue;
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         }
