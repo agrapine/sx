@@ -5669,6 +5669,7 @@ pub const Lowering = struct {
     pub const selectComptimeArm = lower_comptime.selectComptimeArm;
     pub const compareComptimeValue = lower_comptime.compareComptimeValue;
     pub const evalStaticTypeMatch = lower_comptime.evalStaticTypeMatch;
+    pub const selectInlineMatch = lower_comptime.selectInlineMatch;
     pub const staticTypeMatchesCategory = lower_comptime.staticTypeMatchesCategory;
     pub const isErasedProtocolType = lower_comptime.isErasedProtocolType;
     pub const evalComptimeInt = lower_comptime.evalComptimeInt;

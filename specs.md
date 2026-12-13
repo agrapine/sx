@@ -5276,6 +5276,32 @@ A constraint matches no arm of either classifier. The selected arm lowers in
 statement position, so value-producing arms use explicit `return`. A
 NON-inline type match keeps its runtime tag-switch semantics.
 
+A function-type pattern that writes a binder is a **callable pattern**.
+`case () -> $U:` selects when `T` satisfies the callable bound
+`$F/() -> $U`: `T` is a named function, a lambda (capturing or not), a
+`Closure`, or a nominal with a function-type impl. It takes as many arguments
+as the pattern passes, each of the type the pattern passes. Each binder takes
+its type from `T` as it does from a call argument, so a failable result binds
+whole with its channel: `() -> (i64, !E)` binds `U` to `(i64, !E)`. A binder
+names a type only in the body of its arm. No other pattern binds: in
+`case []$E:`, `E` names no type. A callable of another arity or other
+parameter types does not match, and the next arm is tried. A function-type
+pattern that writes no binder (`case () -> i64:`) names one type.
+
+A function whose return is inferred (`-> $R`) takes it from the arm the match
+selects. A `return` in an arm that is not selected has no effect on the type:
+
+```sx
+resolve :: (x: $T) -> $R {
+    inline match T {
+        case () -> $U: return x();
+        else: return x;
+    }
+}
+resolve(42);       // 42
+resolve(|| "hi");  // "hi": R is string, not the lambda
+```
+
 ### While Loop
 ```sx
 while condition {

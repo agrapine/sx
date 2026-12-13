@@ -1125,8 +1125,46 @@ pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *co
 /// expressed statically).
 pub const InlineMatchSel = union(enum) {
     body: *const Node,
+    /// The arm of a callable pattern, which lowers with `bindings` in force.
+    bound: BoundArm,
     none_matched,
 };
+
+/// An arm whose pattern writes binders, and the type bindings it lowers under:
+/// the ones in force, with each binder the pattern writes. The selection owns
+/// `bindings`.
+pub const BoundArm = struct {
+    body: *const Node,
+    bindings: std.StringHashMap(TypeId),
+
+    /// Put `bindings` in force for one visit of `body`.
+    pub fn enter(arm: BoundArm, self: *Lowering) ArmBindings {
+        const outer = self.type_bindings;
+        self.type_bindings = arm.bindings;
+        return .{ .l = self, .outer = outer };
+    }
+};
+
+/// The bindings a `BoundArm` put in force, and the ones it put them over.
+pub const ArmBindings = struct {
+    l: *Lowering,
+    outer: ?std.StringHashMap(TypeId),
+
+    /// Free the arm's bindings and put back the ones they were put over.
+    pub fn leave(scope: ArmBindings) void {
+        scope.l.type_bindings.?.deinit();
+        scope.l.type_bindings = scope.outer;
+    }
+};
+
+/// The arm an `inline match` selects at lower time: by the folded value of its
+/// subject, else by the bound type its subject names. Null when neither folds,
+/// and the match is a runtime one. Lowering and return inference both select
+/// through here, so a body's inferred return is the selected arm's.
+pub fn selectInlineMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
+    if (evalComptimeMatch(self, me)) |arm_body| return .{ .body = arm_body };
+    return evalStaticTypeMatch(self, me);
+}
 
 /// Fold an `inline match T { case <category|Type>: … }` whose SUBJECT is a
 /// statically-BOUND generic type param: classify the bound type against
@@ -1151,6 +1189,10 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
         const pname: ?[]const u8 = switch (pat.data) {
             .identifier => |id| if (id.is_raw) null else id.name,
             .type_expr => |te| if (te.is_raw) null else te.name,
+            .function_type_expr => |fte| if (ast.writesBinder(pat)) {
+                const bindings = bindCallablePattern(self, fte, pat, subject_tid) orelse continue;
+                return .{ .bound = .{ .body = arm.body, .bindings = bindings } };
+            } else null,
             else => blk: {
                 // A composite type expression (`case ?i64:`, `case [:0]u8:`)
                 // names one type; any other pattern is a value pattern.
@@ -1167,6 +1209,38 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
     }
     return .none_matched;
 }
+
+/// The bindings a callable pattern (`case () -> $U:`) selects with when
+/// `subject` is callable at the signature it spells, by the rule of the
+/// callable bound `$F/() -> $U`: the bindings in force, with each binder the
+/// pattern writes bound from `subject`. Null when a binder takes no type from
+/// `subject` or `subject` is not callable at that signature.
+fn bindCallablePattern(self: *Lowering, fte: ast.FunctionTypeExpr, pat: *const Node, subject: TypeId) ?std.StringHashMap(TypeId) {
+    if (self.callableSigOf(subject) == null) return null;
+    const outer = self.type_bindings;
+    defer self.type_bindings = outer;
+    self.type_bindings = if (outer) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    const bindings = &self.type_bindings.?;
+    const binder = PatternBinder{ .l = self, .pattern = pat, .subject = subject, .bindings = bindings };
+    if (ast.eachBinder(pat, binder) and lower_bound.callableMismatch(self, fte, subject) == null) return bindings.*;
+    bindings.deinit();
+    return null;
+}
+
+/// Binds each binder a pattern writes to the type the pattern takes it from
+/// `subject`, and answers false at the first that takes none.
+const PatternBinder = struct {
+    l: *Lowering,
+    pattern: *const Node,
+    subject: TypeId,
+    bindings: *std.StringHashMap(TypeId),
+
+    pub fn binder(b: PatternBinder, name: []const u8) bool {
+        const ty = b.l.extractTypeParam(b.pattern, b.subject, name) orelse return false;
+        b.bindings.put(name, ty) catch @panic("out of memory");
+        return true;
+    }
+};
 
 /// The interface-kind membership answer: is `tid` a directly-reified interface
 /// type? A Type derived from an instance carries the concrete's tag and is not

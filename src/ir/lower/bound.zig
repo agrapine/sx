@@ -298,20 +298,24 @@ fn checkMember(
     }
 }
 
-/// A FUNCTION-TYPE bound: the binding must be CALLABLE at the signature the
-/// head spells. A unique lambda, a `Closure`, and a function pointer each carry
-/// their own signature; a nominal carries the signature its `impl (sig) for T`
-/// declares. Anything else is not a callable at all.
-pub fn checkCallable(
-    self: *Lowering,
-    bound: *const Node,
-    param: []const u8,
-    bound_ty: TypeId,
-) void {
-    const fte = bound.data.function_type_expr;
-    const spelled = self.formatTypeName(self.resolveTypeWithBindings(bound));
-    const sig = self.callableSigOf(bound_ty) orelse
-        return reportUncallable(self, bound, spelled, param, bound_ty, "a unique lambda, a 'Closure', a function pointer, or a nominal with a function-type impl answers this bound", .{});
+/// Why a type is not callable at a function-type signature.
+pub const CallableMismatch = union(enum) {
+    not_callable,
+    /// The callable takes `got` arguments, and the signature passes `want`.
+    arity: struct { got: usize, want: usize },
+    /// Argument `index` (from 1) is `got`, and the signature passes `want`.
+    param: struct { index: usize, got: TypeId, want: TypeId },
+    returns: struct { got: TypeId, want: TypeId },
+};
+
+/// Why `ty` is not CALLABLE at the signature `fte` spells, with the binders in
+/// force resolved; null when it is. A unique lambda, a `Closure`, and a
+/// function pointer each carry their own signature; a nominal carries the
+/// signature its `impl (sig) for T` declares. Anything else is not a callable
+/// at all.
+pub fn callableMismatch(self: *Lowering, fte: ast.FunctionTypeExpr, ty: TypeId) ?CallableMismatch {
+    const sig = self.callableSigOf(ty) orelse return .not_callable;
+    const arity: CallableMismatch = .{ .arity = .{ .got = sig.params.len, .want = fte.param_types.len } };
     var got_i: usize = 0;
     for (fte.param_types) |want_node| {
         if (want_node.data == .spread_expr) {
@@ -319,40 +323,48 @@ pub fn checkCallable(
             if (want != .unresolved and !want.isBuiltin() and self.module.types.get(want) == .pack) {
                 const rest = sig.params[got_i..];
                 const elems = self.module.types.get(want).pack.elements;
-                if (elems.len != rest.len) {
-                    return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-                        sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-                    });
-                }
+                if (elems.len != rest.len) return arity;
                 for (elems, rest, 0..) |w, g, j| {
                     if (w == .unresolved or w == g) continue;
-                    return reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ got_i + j + 1, self.formatTypeName(g), self.formatTypeName(w) });
+                    return .{ .param = .{ .index = got_i + j + 1, .got = g, .want = w } };
                 }
             }
             got_i = sig.params.len;
             continue;
         }
-        if (got_i >= sig.params.len) {
-            return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-                sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-            });
-        }
+        if (got_i >= sig.params.len) return arity;
         const want = self.resolveTypeWithBindings(want_node);
         const got = sig.params[got_i];
         got_i += 1;
         if (want == .unresolved or self.module.types.sameType(want, got)) continue;
-        return reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ got_i, self.formatTypeName(got), self.formatTypeName(want) });
+        return .{ .param = .{ .index = got_i, .got = got, .want = want } };
     }
-    if (got_i != sig.params.len) {
-        return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-            sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-        });
-    }
+    if (got_i != sig.params.len) return arity;
     const want_ret = if (fte.return_type) |rt| self.resolveTypeWithBindings(rt) else TypeId.void;
-    if (want_ret == .unresolved or self.module.types.sameType(want_ret, sig.ret)) return;
-    if (channelOpenMatch(self, want_ret, sig.ret)) return;
-    if (boundChannelIsBinder(fte.return_type) and convergedChannelMatch(self, want_ret, sig.params, sig.ret)) return;
-    reportUncallable(self, bound, spelled, param, bound_ty, "it returns '{s}', and the bound asks for '{s}'", .{ self.formatTypeName(sig.ret), self.formatTypeName(want_ret) });
+    if (want_ret == .unresolved or self.module.types.sameType(want_ret, sig.ret)) return null;
+    if (channelOpenMatch(self, want_ret, sig.ret)) return null;
+    if (boundChannelIsBinder(fte.return_type) and convergedChannelMatch(self, want_ret, sig.params, sig.ret)) return null;
+    return .{ .returns = .{ .got = sig.ret, .want = want_ret } };
+}
+
+/// A FUNCTION-TYPE bound: the binding must be CALLABLE at the signature the
+/// head spells (`callableMismatch`).
+pub fn checkCallable(
+    self: *Lowering,
+    bound: *const Node,
+    param: []const u8,
+    bound_ty: TypeId,
+) void {
+    const mismatch = callableMismatch(self, bound.data.function_type_expr, bound_ty) orelse return;
+    const spelled = self.formatTypeName(self.resolveTypeWithBindings(bound));
+    switch (mismatch) {
+        .not_callable => reportUncallable(self, bound, spelled, param, bound_ty, "a unique lambda, a 'Closure', a function pointer, or a nominal with a function-type impl answers this bound", .{}),
+        .arity => |a| reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
+            a.got, if (a.got == 1) "" else "s", a.want,
+        }),
+        .param => |p| reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ p.index, self.formatTypeName(p.got), self.formatTypeName(p.want) }),
+        .returns => |r| reportUncallable(self, bound, spelled, param, bound_ty, "it returns '{s}', and the bound asks for '{s}'", .{ self.formatTypeName(r.got), self.formatTypeName(r.want) }),
+    }
 }
 
 /// A bare-`!` channel on the bound's return is a callability question, not a
