@@ -4515,8 +4515,6 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     };
                     if (fd_any) |fd| break :blk functionTypeValue(self, fd);
                 }
-                // A generic function named as a value is its template.
-                if (lower_template.valueType(self, id.name)) |ty| break :blk self.builder.constUndef(ty);
                 // taking a bare same-name fn as a VALUE
                 // (func_ref, fn-ptr / closure coercion) must capture the
                 // RESOLVED author's FuncId for a genuine flat collision, not
@@ -4553,6 +4551,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk_fv self.resolveFuncByName(eff_fn_name);
                 };
                 if (value_fid) |fid| break :blk functionPointerValue(self, fid, eff_fn_name, node.span);
+                // A generic function named as a value is its template.
+                if (lower_template.valueType(self, id.name)) |ty| break :blk self.builder.constUndef(ty);
             }
             // Type-as-value: a name that resolves to a TypeId
             // (primitive, alias, registered struct/enum/union,
