@@ -2909,11 +2909,12 @@ sum :: (a: $T, b: T) -> T {
 
 A generic function named as a value, `f := id`, is its declaration and the
 environment it is declared in, at compile time. Its type is a type of its own,
-one per declaration in every scope and module that names it, and it takes no
-storage. A local `:=` binding, an alias (`same :: id;`), a comptime argument
-(`pass(id)` with `pass :: ($f) -> $R { return f; }`), a returned value and a
-forwarded one keep the declaration, and each call through them specializes it
-at the call's own types:
+and it takes no storage. A declaration at module level has one such type in
+every scope and module that names it. A local `:=` binding, an alias
+(`same :: id;`), a comptime argument (`pass(id)` with
+`pass :: ($f) -> $R { return f; }`), a returned value and a forwarded one keep
+the declaration, and each call through them specializes it at the call's own
+types:
 
 ```sx
 id    :: (x: $T) -> T { x }
@@ -2923,6 +2924,19 @@ apply :: ($f, x: $T) -> $R { return f(x); }
 f := id;
 g := pass(f);
 print("{} {} {}\n", f(42), g("hi"), apply(g, true));   // 42 hi true
+```
+
+A generic function declared in a function body has one such type for each
+specialization of that body. Its calls read the types and comptime values of
+that specialization, also after the body returns it:
+
+```sx
+nameOf :: (x: $S) -> $F {
+    name :: (v: $T) -> string { @typeName(S) }
+    return name;
+}
+
+print("{} {}\n", apply(nameOf(1), 0), apply(nameOf(true), 0));   // i64 bool
 ```
 
 A use that needs a runtime value of one is an error, at the value: a slot of

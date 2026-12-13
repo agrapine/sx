@@ -88,8 +88,10 @@ pub fn isTemplate(fd: *const ast.FnDecl) bool {
     return false;
 }
 
-/// The type of `fd` named as a value. One declaration has one template type,
-/// in every scope and module that names it.
+/// The type of `fd` named as a value. A declaration at module level has one
+/// template type in every scope and module that names it. A body-local
+/// declaration has one for each specialization of its body, which its
+/// mangled `name` identifies.
 pub fn typeOf(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) TypeId {
     const local = self.body_local_fns.contains(fd);
     if (local) {
