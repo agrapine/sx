@@ -525,7 +525,12 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeByte(' ');
                 if (arm.pattern) |pat| {
                     try writer.writeAll("case ");
-                    try emit(pat, Level.postfix, writer);
+                    // A type pattern parses as a type where the arm starts.
+                    const at: u8 = switch (pat.data) {
+                        .pointer_type_expr, .many_pointer_type_expr, .slice_type_expr, .array_type_expr, .optional_type_expr => Level.open,
+                        else => Level.postfix,
+                    };
+                    try emit(pat, at, writer);
                     try writer.writeByte(':');
                 } else {
                     try writer.writeAll("else:");
