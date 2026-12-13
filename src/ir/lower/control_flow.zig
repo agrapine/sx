@@ -6,6 +6,7 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const errors = @import("../../errors.zig");
 const contracts = @import("../../contracts.zig");
+const print = @import("../../print.zig");
 const type_bridge = @import("../type_bridge.zig");
 
 const TypeId = types.TypeId;
@@ -16,6 +17,7 @@ const lower = @import("../lower.zig");
 const lower_stmt = @import("stmt.zig");
 const lower_expr = @import("expr.zig");
 const lower_error = @import("error.zig");
+const lower_comptime = @import("comptime.zig");
 const lower_juxtaposition = @import("juxtaposition.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
@@ -1928,6 +1930,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         // The siblings of the selected arm are dropped whole: each kind arm
         // only type-checks for its own kind.
         if (self.selectInlineMatch(me)) |sel| {
+            // A value needs an arm for each alternative the subject's bound
+            // lists, also where this specialization selects a covered one.
+            const refused = !valueless and sel != .refused and refuseUncoveredAlternatives(self, me);
             switch (sel) {
                 .body => |arm_body| return lowerSelectedArm(self, arm_body, demand),
                 .bound => |arm| {
@@ -1935,9 +1940,14 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
                     defer bindings.leave();
                     return lowerSelectedArm(self, arm.body, demand);
                 },
-                // No arm matched, no `else:` — the runtime form's
-                // skip-to-merge, statically: nothing to lower.
-                .none_matched => return self.builder.constInt(0, .void),
+                // No arm matched, no `else:`: a statement lowers nothing, as
+                // the runtime form skips to its merge, and a value has none.
+                .none_matched => {
+                    if (valueless) return self.builder.constInt(0, .void);
+                    if (!refused) refuseUnmatchedSubject(self, me);
+                    return self.poison(.unresolved);
+                },
+                .refused => return if (valueless) self.builder.constInt(0, .void) else self.poison(.unresolved),
             }
         }
         // Couldn't evaluate — fall through to runtime
@@ -2949,6 +2959,34 @@ fn rejectValuelessRest(
         const id = d.addFmtId(.err, me.subject.span, "this `match` must give a value, but its arms do not cover each value of '{s}'", .{ty_name});
         d.addHelpFmt(id, null, null, "add an 'else:' arm", .{});
     }
+}
+
+/// Refuse a static `match` that must give a value when an alternative that the
+/// bound on its subject lists has no arm. True when it refused.
+fn refuseUncoveredAlternatives(self: *Lowering, me: *const ast.MatchExpr) bool {
+    const missing = lower_comptime.uncoveredReturnAlternatives(self, me) orelse return false;
+    defer self.alloc.free(missing);
+    if (missing.len == 0) return false;
+    const d = self.diagnostics orelse return true;
+    const id = d.addFmtId(.err, me.subject.span, "non-exhaustive match on '{s}'", .{lower_comptime.subjectName(me).?});
+    for (missing) |alt| {
+        var spelling = std.Io.Writer.Allocating.init(self.alloc);
+        defer spelling.deinit();
+        print.printNode(alt, &spelling.writer) catch @panic("out of memory");
+        d.addNoteFmt(id, alt.span, "missing alternative: {s}", .{spelling.written()});
+    }
+    d.addHelpFmt(id, null, null, "add an arm for each missing alternative, or add an 'else:' arm", .{});
+    return true;
+}
+
+/// Refuse a static `match` that must give a value when no arm selects for the
+/// type its subject is bound to.
+fn refuseUnmatchedSubject(self: *Lowering, me: *const ast.MatchExpr) void {
+    const d = self.diagnostics orelse return;
+    const name = lower_comptime.subjectName(me).?;
+    const id = d.addFmtId(.err, me.subject.span, "non-exhaustive match on '{s}'", .{name});
+    d.addNoteFmt(id, null, "missing alternative: {s}", .{self.formatTypeName(self.type_bindings.?.get(name).?)});
+    d.addHelpFmt(id, null, null, "add an arm for each missing alternative, or add an 'else:' arm", .{});
 }
 
 /// The else member an arm names — `.rest` or `E.rest` over an else-member

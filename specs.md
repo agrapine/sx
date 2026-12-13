@@ -3003,6 +3003,15 @@ shape(42);     // F = i64: `$R` binds R = i64, and `case R:` is selected
 shape(seven);  // F = () -> i64: `() -> R` binds R = i64
 ```
 
+Such a match that gives a value (an initializer, a returned value, an
+argument) has an arm for each alternative, also where the call selects another
+alternative. An arm covers an alternative when it selects each type of that
+alternative: `case R:` covers `$R` but not `void`, which binds no `R`, and the
+exact `case (bool, !Oops):` covers only that type, not `(R, !$E)`. An
+alternative that no arm covers is a compile error at the subject,
+`non-exhaustive match on 'F'`, which names each missing alternative. A
+statement match has no such error: where no arm matches, it does nothing.
+
 `|` after a bound opens an alternative except in a closure literal's
 parameter list, where it closes the list.
 
@@ -5347,8 +5356,10 @@ free :: ufcs (a: Allocator, x: $T) {
 
 Arms select in order (a specific type — a name or a composite type expression,
 `case ?i64:` — may precede its category);
-`else:` matches when nothing else does; with no match and no `else:` the
-match lowers to nothing (the runtime form's skip-to-merge, statically). A
+`else:` matches when nothing else does; with no match and no `else:` a
+statement match lowers to nothing (the runtime form's skip-to-merge,
+statically), and a match that gives a value is a compile error,
+`non-exhaustive match on 'T'`, which names the type no arm matches. A
 `@error(…)` arm fires only when SELECTED — the un-selected case is
 the target-match discipline. The static classifier mirrors the runtime tag
 switch arm for arm, and `case interface:` claims the interface types.

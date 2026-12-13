@@ -406,7 +406,7 @@ const Walk = struct {
                         defer bindings.leave();
                         return w.visit(arm.body);
                     },
-                    .none_matched => return,
+                    .none_matched, .refused => return,
                 };
                 const subject_ty = lower_generic.matchSubjectType(w.l, me);
                 for (me.arms) |arm| {
