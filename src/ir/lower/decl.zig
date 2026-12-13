@@ -34,6 +34,9 @@ const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
 const lower_returns = @import("returns.zig");
+const generics_mod = @import("../generics.zig");
+const lower_generic = @import("generic.zig");
+const lower_bound = @import("bound.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const SelectedConst = Lowering.SelectedConst;
@@ -5971,7 +5974,8 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    installReturnBinder(self, fd, ret_ty);
+    var return_binders = installReturnBinder(self, fd, ret_ty);
+    defer return_binders.exit();
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
@@ -6152,7 +6156,8 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    installReturnBinder(self, fd, ret_ty);
+    var return_binders = installReturnBinder(self, fd, ret_ty);
+    defer return_binders.exit();
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
@@ -6174,14 +6179,106 @@ pub fn callableReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node
 }
 
 /// Check `fd`'s return binder against `ret_ty`, the routine's answer, once,
-/// and install a callable binder for its body.
-pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+/// and install a callable binder for its body. The binders the return writes
+/// name types in the body until the returned scope exits.
+pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) ReturnBinders {
     lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
     const binder = callableReturnBinder(self, fd);
     if (binder) |b| if (ret_ty != .unresolved) self.checkCallableBound(Lowering.callableBound(b).?, b.data.type_expr.name, ret_ty);
     self.pending_callable_return = binder;
     self.fixed_callable_ret = if (binder != null and ret_ty != .unresolved) ret_ty else null;
+    return bindReturn(self, fd, ret_ty);
 }
+
+/// The bindings a body lowers under once its return is answered.
+pub const ReturnBinders = struct {
+    scope: ?generics_mod.TypeBindingScope = null,
+    saved_decl: ?*const ast.FnDecl = null,
+
+    pub fn exit(rb: *ReturnBinders) void {
+        var scope = rb.scope orelse return;
+        var bindings = scope.l.type_bindings.?;
+        scope.l.return_binder_decl = rb.saved_decl;
+        scope.exit();
+        bindings.deinit();
+    }
+};
+
+/// Each binder `fd`'s return writes bound from `ret_ty`, with the bindings in
+/// force: a bare `-> $R` is `ret_ty`, a nested one what matching the return
+/// against `ret_ty` binds it to, and the alternatives of a binder's bound add
+/// the captures of the one `ret_ty` selects. None when the return writes no
+/// binder or `ret_ty` has no type.
+fn bindReturn(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) ReturnBinders {
+    if (ret_ty == .unresolved) return .{};
+    const rtn = fd.return_type orelse return .{};
+    if (!ast.writesBinder(rtn)) return .{};
+    var bindings = if (self.type_bindings) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    var bound: usize = 0;
+    const binders = ReturnBinderWalk{ .l = self, .rtn = rtn, .ret_ty = ret_ty, .bindings = &bindings, .bound = &bound };
+    binders.visit(rtn);
+    if (bound == 0) {
+        bindings.deinit();
+        return .{};
+    }
+    const saved_decl = self.return_binder_decl;
+    self.return_binder_decl = fd;
+    return .{ .scope = generics_mod.installTypeBindings(self, bindings), .saved_decl = saved_decl };
+}
+
+/// Whether `name` is a binder `fd`'s return writes, in its bounds too.
+pub fn returnWritesBinder(fd: *const ast.FnDecl, name: []const u8) bool {
+    const rtn = fd.return_type orelse return false;
+    const Find = struct {
+        name: []const u8,
+        pub fn binder(f: @This(), n: []const u8) bool {
+            return !std.mem.eql(u8, f.name, n);
+        }
+    };
+    return !ast.eachBinder(rtn, Find{ .name = name });
+}
+
+const ReturnBinderWalk = struct {
+    l: *Lowering,
+    rtn: *const Node,
+    ret_ty: TypeId,
+    bindings: *std.StringHashMap(TypeId),
+    bound: *usize,
+
+    fn visit(w: ReturnBinderWalk, node: *const Node) void {
+        switch (node.data) {
+            .type_expr => |te| if (te.is_generic) {
+                const bound = w.bindings.get(te.name);
+                const ty = if (bound != null and bound.? != .unresolved)
+                    bound.?
+                else if (node == w.rtn)
+                    w.ret_ty
+                else
+                    lower_generic.extractReturnBinder(w.l, w.rtn, w.ret_ty, te.name) orelse return;
+                w.bindings.put(te.name, ty) catch @panic("out of memory");
+                w.bound.* += 1;
+                for (te.protocol_constraints) |c| if (c.data == .bound_alternatives) {
+                    const saved = w.l.type_bindings;
+                    w.l.type_bindings = w.bindings.*;
+                    defer w.l.type_bindings = saved;
+                    var selected = lower_bound.selectAlternative(w.l, c.data.bound_alternatives, ty) orelse continue;
+                    defer selected.deinit();
+                    var it = selected.iterator();
+                    while (it.next()) |e| w.bindings.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+                };
+            },
+            .pointer_type_expr => |p| w.visit(p.pointee_type),
+            .many_pointer_type_expr => |p| w.visit(p.element_type),
+            .slice_type_expr => |p| w.visit(p.element_type),
+            .array_type_expr => |p| w.visit(p.element_type),
+            .optional_type_expr => |p| w.visit(p.inner_type),
+            .parameterized_type_expr => |p| for (p.args) |a| w.visit(a),
+            .tuple_type_expr => |p| for (p.field_types) |f| w.visit(f),
+            .return_type_expr => |p| for (p.field_types) |f| w.visit(f),
+            else => {},
+        }
+    }
+};
 
 // ── Module-const emission ───────────────────────────────────────
 

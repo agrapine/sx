@@ -392,6 +392,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .optional_type_expr,
         .error_type_expr,
         .function_type_expr,
+            .bound_alternatives,
         .closure_type_expr,
         .tuple_type_expr,
         .return_type_expr,
@@ -755,6 +756,17 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
 
 /// One `inline if` / const-folded branch, selected at compile time: the whole
 /// construct collapses to it, so it inherits the demand the construct carried.
+/// The arm a static match selects, lowered as the match: a value position
+/// takes the value of its tail.
+fn lowerSelectedArm(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
+    if (demand != .value or node.data != .block) return lowerSelectedBranch(self, node, demand);
+    return switch (lower_stmt.lowerDemandedBody(self, node, .value)) {
+        .value => |v| v,
+        .terminated => .none,
+        else => if (self.currentBlockHasTerminator()) .none else self.builder.constInt(0, .void),
+    };
+}
+
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     if (!yieldsNothing(demand)) return self.lowerInlineBranch(node);
     lowerArmBody(self, node, demand);
@@ -1912,16 +1924,16 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     const me = &node.data.match_expr;
     const valueless = yieldsNothing(demand);
     // inline if match: evaluate at compile time, only lower the matching arm
-    if (me.is_comptime) {
+    if (self.isStaticMatch(me)) {
         // The siblings of the selected arm are dropped whole: each kind arm
         // only type-checks for its own kind.
         if (self.selectInlineMatch(me)) |sel| {
             switch (sel) {
-                .body => |arm_body| return lowerSelectedBranch(self, arm_body, demand),
+                .body => |arm_body| return lowerSelectedArm(self, arm_body, demand),
                 .bound => |arm| {
                     const bindings = arm.enter(self);
                     defer bindings.leave();
-                    return lowerSelectedBranch(self, arm.body, demand);
+                    return lowerSelectedArm(self, arm.body, demand);
                 },
                 // No arm matched, no `else:` — the runtime form's
                 // skip-to-merge, statically: nothing to lower.

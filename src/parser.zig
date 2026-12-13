@@ -103,6 +103,9 @@ pub const Parser = struct {
     /// False while parsing the target type of `as` / `as?`: there a `/` after
     /// a `$T` binder is division, not a bound list (`x as $T / 2`).
     allow_type_bounds: bool = true,
+    /// A `|` after a bound opens its next alternative; false where `|` closes
+    /// a closure literal's parameter list.
+    allow_bound_alternatives: bool = true,
 
     /// Lexes `source` and owns the resulting list from `allocator`.
     pub fn init(allocator: std.mem.Allocator, source: [:0]const u8) error{OutOfMemory}!Parser {
@@ -1223,9 +1226,32 @@ pub const Parser = struct {
         var bounds = std.ArrayList(*Node).empty;
         while (self.tokens.tag(self.tok) == .slash) {
             self.advance(); // skip '/'
-            try bounds.append(self.allocator, try self.parseBoundExpr());
+            try bounds.append(self.allocator, try self.parseBoundAlternatives());
         }
         return try bounds.toOwnedSlice(self.allocator);
+    }
+
+    /// One bound, or `Alt ('|' Alt)+`: alternatives the binder satisfies one
+    /// of. An alternative is a bound head or any type expression, so it may
+    /// introduce a binder (`$R`) or be a result list (`(R, !$E)`).
+    fn parseBoundAlternatives(self: *Parser) anyerror!*Node {
+        const start = self.tokens.start(self.tok);
+        if (!self.allow_bound_alternatives) return self.parseBoundExpr();
+        const tag = self.tokens.tag(self.tok);
+        const opens_type = tag == .dollar or tag == .l_bracket or tag == .question or tag == .star or
+            (tag == .l_paren and self.tagAfterParenGroup() == .pipe);
+        const first = if (opens_type) try self.parseTypeExpr() else try self.parseBoundExpr();
+        if (self.tokens.tag(self.tok) != .pipe) {
+            if (opens_type) return self.failAt(first.span, "a bound alternative is followed by '|' and another alternative");
+            return first;
+        }
+        var alternatives = std.ArrayList(*Node).empty;
+        try alternatives.append(self.allocator, first);
+        while (self.tokens.tag(self.tok) == .pipe) {
+            self.advance(); // skip '|'
+            try alternatives.append(self.allocator, try self.parseTypeExpr());
+        }
+        return try self.createNode(start, .{ .bound_alternatives = .{ .alternatives = try alternatives.toOwnedSlice(self.allocator) } });
     }
 
     /// One generic bound (specs: Generic bounds):
@@ -2815,6 +2841,9 @@ pub const Parser = struct {
     /// The parameter list itself, with its opener already consumed and `close`
     /// as its closer: `)` for a signature, `|` for a closure literal.
     fn parseParamsUntil(self: *Parser, close: Tag) anyerror!ParamList {
+        const saved_alternatives = self.allow_bound_alternatives;
+        defer self.allow_bound_alternatives = saved_alternatives;
+        if (close == .pipe) self.allow_bound_alternatives = false;
         var params = std.ArrayList(ast.Param).empty;
         var is_c_variadic = false;
         var tail_span: ast.Span = .{ .start = 0, .end = 0 };
@@ -3016,6 +3045,7 @@ pub const Parser = struct {
                 for (list.items) |n| if (std.mem.eql(u8, n, ete.operands[0])) return;
                 list.append(allocator, ete.operands[0]) catch {};
             },
+            .bound_alternatives => |ba| for (ba.alternatives) |alt| collectGenericNames(alt, list, allocator, variadic, false),
             else => {},
         }
     }
@@ -4626,6 +4656,13 @@ pub const Parser = struct {
             .kw_match => {
                 return self.parseMatchExpr(.local);
             },
+            .kw_inline => {
+                if (self.peekNext() != .kw_match) return self.fail("unexpected token in expression");
+                self.advance(); // skip 'inline'
+                const expr = try self.parseMatchExpr(.local);
+                expr.data.match_expr.is_comptime = true;
+                return expr;
+            },
             .kw_while => {
                 return self.parseWhileExpr();
             },
@@ -4970,6 +5007,10 @@ pub const Parser = struct {
                 // (`case Buffer(f32):`, nested `case Buffer(Buffer(f32)):`).
                 // A name followed by `(` can only be a parameterized type
                 // here — the arm value grammar has no call form.
+                try self.parseTypeExpr()
+            else if (self.tokens.tag(self.tok) == .dollar or (self.tokens.tag(self.tok) == .star and self.peekNext() == .dollar))
+                // A pattern that captures the subject (`case $S:`) or a
+                // pointer's pointee (`case *$P:`).
                 try self.parseTypeExpr()
             else
                 try self.parsePrimary(.bit_or); // .variant

@@ -395,7 +395,7 @@ const Walk = struct {
             },
             .match_expr => |*me| {
                 w.visit(me.subject);
-                if (me.is_comptime) if (w.l.selectInlineMatch(me)) |sel| switch (sel) {
+                if (w.l.isStaticMatch(me)) if (w.l.selectInlineMatch(me)) |sel| switch (sel) {
                     .body => |arm_body| return w.visit(arm_body),
                     .bound => |arm| {
                         const bindings = arm.enter(w.l);

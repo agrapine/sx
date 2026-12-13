@@ -341,6 +341,7 @@ fn walk(self: *Lowering, node: *const Node) void {
             for (ft.param_types) |p| walk(self, p);
             if (ft.return_type) |r| walk(self, r);
         },
+        .bound_alternatives => |ba| for (ba.alternatives) |a| walk(self, a),
         .closure_type_expr => |ct| {
             for (ct.param_types) |p| walk(self, p);
             if (ct.return_type) |r| walk(self, r);

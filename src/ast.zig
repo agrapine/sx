@@ -115,6 +115,8 @@ pub const Node = struct {
         library_decl: LibraryDecl,
         framework_decl: FrameworkDecl,
         function_type_expr: FunctionTypeExpr,
+        /// `A | B | C` in a bound: the binder satisfies one alternative.
+        bound_alternatives: BoundAlternatives,
         closure_type_expr: ClosureTypeExpr,
         tuple_type_expr: TupleTypeExpr,
         return_type_expr: ReturnTypeExpr,
@@ -1194,6 +1196,11 @@ pub const FunctionTypeExpr = struct {
     is_c_variadic: bool = false,
 };
 
+/// The alternatives of one bound (`$F/void | $R | () -> R`), in written order.
+pub const BoundAlternatives = struct {
+    alternatives: []const *Node,
+};
+
 pub const ClosureTypeExpr = struct {
     param_types: []const *Node,
     param_names: ?[]const ?[]const u8 = null, // optional documentation names
@@ -1449,7 +1456,11 @@ pub fn bareName(node: *const Node) ?[]const u8 {
 /// false. False when a call answered false.
 pub fn eachBinder(node: *const Node, visitor: anytype) bool {
     switch (node.data) {
-        .type_expr => |te| return !te.is_generic or visitor.binder(te.name),
+        .type_expr => |te| {
+            if (te.is_generic and !visitor.binder(te.name)) return false;
+            return eachBinderOf(te.protocol_constraints, visitor);
+        },
+        .bound_alternatives => |ba| return eachBinderOf(ba.alternatives, visitor),
         .error_type_expr => |ete| return !ete.binder or visitor.binder(ete.operands[0]),
         .function_type_expr => |ft| {
             for (ft.param_types) |p| if (!eachBinder(p, visitor)) return false;
