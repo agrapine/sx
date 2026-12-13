@@ -2922,8 +2922,9 @@ g := pass(f);
 print("{} {} {}\n", f(42), g("hi"), apply(g, true));   // 42 hi true
 ```
 
-A use that needs a runtime value of one is an error: a slot of another type,
-`any`, or a runtime choice between two of them (`if c then id else twice`).
+A use that needs a runtime value of one is an error, at the value: a slot of
+another type, `any`, a pack argument, an array element, an address (`*f`), or
+a runtime choice between two of them (`if c then id else twice`).
 A function that is not generic keeps its function-pointer value.
 
 #### Generic bounds

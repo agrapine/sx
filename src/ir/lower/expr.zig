@@ -3201,11 +3201,13 @@ pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ Not
 /// The type of a `.[…]` literal built at `span`, where a literal nothing
 /// types is diagnosed.
 pub fn builtArrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) ?TypeId {
-    return self.arrayLiteralType(al) catch |err| {
+    const ty = self.arrayLiteralType(al) catch |err| {
         if (err == error.NoElementType) if (self.diagnostics) |d|
             d.add(.err, "cannot infer the element type of this array literal — annotate it", span);
         return null;
     };
+    if (lower_template.refuseElement(self, ty, al, span)) return null;
+    return ty;
 }
 
 /// The array or vector a `.[…]` of `length` elements builds for the
@@ -4513,7 +4515,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             else => break :fd_blk null,
                         }
                     };
-                    if (fd_any) |fd| break :blk functionTypeValue(self, fd);
+                    if (fd_any) |fd| if (!lower_template.isTemplate(fd)) break :blk functionTypeValue(self, fd);
                 }
                 // taking a bare same-name fn as a VALUE
                 // (func_ref, fn-ptr / closure coercion) must capture the
@@ -4608,7 +4610,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 }
                 break :blk self.diagPackAsValue(pname, node.span, .generic);
             }
-            if (uop.op == .address_of) self.noteStorageWrite(uop.operand);
+            if (uop.op == .address_of) {
+                if (lower_template.refuseAddress(self, uop.operand)) break :blk self.poison(.unresolved);
+                self.noteStorageWrite(uop.operand);
+            }
             // address_of(index_expr) → emit index_gep (pointer to element) instead of index_get + addr_of
             if (uop.op == .address_of and uop.operand.data == .index_expr) {
                 const ie = &uop.operand.data.index_expr;

@@ -109,6 +109,40 @@ pub fn refuseConversion(self: *Lowering, from: TypeId, to: TypeId, span: ?ast.Sp
     return true;
 }
 
+/// Refuse the template `ty` where it would take runtime storage: `what` names
+/// the storage. True when it reported.
+pub fn refuseStorage(self: *Lowering, ty: TypeId, span: ast.Span, what: []const u8) bool {
+    const t = of(self, ty) orelse return false;
+    if (self.diagnostics) |d| {
+        const id = d.addFmtId(.err, span, "the generic function '{s}' has no runtime value, so it cannot be {s}", .{ t.decl.name, what });
+        d.addHelpFmt(id, span, null, "call it, bind it with ':=', or pass it where a compile-time value is taken", .{});
+    }
+    return true;
+}
+
+/// Refuse an element of the array literal `al` that is a template when the
+/// literal builds an array or a vector of templates. True when it reported.
+pub fn refuseElement(self: *Lowering, ty: TypeId, al: *const ast.ArrayLiteral, span: ast.Span) bool {
+    if (self.templates.count() == 0 or ty.isBuiltin()) return false;
+    const element = switch (self.module.types.get(ty)) {
+        .array => |a| a.element,
+        .vector => |v| v.element,
+        else => return false,
+    };
+    if (of(self, element) == null) return false;
+    const at = for (al.elements) |e| {
+        if (of(self, self.inferExprType(e)) != null) break e.span;
+    } else span;
+    return refuseStorage(self, element, at, "an element of an array");
+}
+
+/// Refuse the address of `operand` when it holds a template. True when it
+/// reported.
+pub fn refuseAddress(self: *Lowering, operand: *const ast.Node) bool {
+    if (self.templates.count() == 0) return false;
+    return refuseStorage(self, self.inferExprType(operand), operand.span, "addressed");
+}
+
 /// The template type `node` denotes when it is a bare name that holds or
 /// names a template.
 pub fn ofNode(self: *Lowering, node: *const ast.Node) ?TypeId {
