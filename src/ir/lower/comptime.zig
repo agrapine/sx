@@ -1163,7 +1163,8 @@ pub const ArmBindings = struct {
 /// and the match is a runtime one. Lowering and return inference both select
 /// through here, so a body's inferred return is the selected arm's.
 /// Whether `me` selects its arm at lower time: an `inline match`, or a match
-/// on a binder the return of the body being lowered writes.
+/// on a binder of the return of the body being lowered, which the body binds
+/// from its answer.
 pub fn isStaticMatch(self: *Lowering, me: *const ast.MatchExpr) bool {
     if (me.is_comptime) return true;
     const fd = self.return_binder_decl orelse return false;
@@ -1172,7 +1173,7 @@ pub fn isStaticMatch(self: *Lowering, me: *const ast.MatchExpr) bool {
         .type_expr => |te| te.name,
         else => return false,
     };
-    return lower_decl.returnWritesBinder(fd, name);
+    return lower_decl.bodyBindsReturnBinder(self, fd, name);
 }
 
 pub fn selectInlineMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
