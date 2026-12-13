@@ -24,6 +24,7 @@ const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
 const lower_bound = @import("bound.zig");
+const lower_generic = @import("generic.zig");
 const lower_context_ext = @import("context_ext.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
@@ -1129,6 +1130,8 @@ pub const InlineMatchSel = union(enum) {
     /// The arm of a callable pattern, which lowers with `bindings` in force.
     bound: BoundArm,
     none_matched,
+    /// An arm's pattern is refused, and the refusal is reported.
+    refused,
 };
 
 /// An arm whose pattern writes binders, and the type bindings it lowers under:
@@ -1164,12 +1167,16 @@ pub const ArmBindings = struct {
 pub fn isStaticMatch(self: *Lowering, me: *const ast.MatchExpr) bool {
     if (me.is_comptime) return true;
     const fd = self.return_binder_decl orelse return false;
-    const name = switch (me.subject.data) {
+    return lower_decl.bodyBindsReturnBinder(self, fd, subjectName(me) orelse return false);
+}
+
+/// The name a match subject spells when it is a bare name.
+pub fn subjectName(me: *const ast.MatchExpr) ?[]const u8 {
+    return switch (me.subject.data) {
         .identifier => |id| id.name,
         .type_expr => |te| te.name,
-        else => return false,
+        else => null,
     };
-    return lower_decl.bodyBindsReturnBinder(self, fd, name);
 }
 
 /// The arm an `inline match` selects at lower time: by the folded value of its
@@ -1192,11 +1199,7 @@ pub fn selectInlineMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatch
 /// Null → not foldable here (subject isn't a bound type param) — the
 /// caller keeps the runtime tag-switch lowering.
 pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
-    const sname = switch (me.subject.data) {
-        .identifier => |id| id.name,
-        .type_expr => |te| te.name,
-        else => return null,
-    };
+    const sname = subjectName(me) orelse return null;
     const tb = self.type_bindings orelse return null;
     const subject_tid = tb.get(sname) orelse return null;
     for (me.arms) |arm| {
@@ -1204,7 +1207,7 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
         if (boundedBinder(pat)) |binder| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, binder.span, "a binder in a type pattern takes no bound: '${s}' captures what the subject holds at its place", .{binder.data.type_expr.name});
-            return .none_matched;
+            return .refused;
         }
         const pname: ?[]const u8 = switch (pat.data) {
             .identifier => |id| if (id.is_raw) null else id.name,
@@ -1223,9 +1226,10 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
                 break :blk null;
             },
             .error_type_expr, .spread_expr => {
-                if (ast.writesBinder(pat)) if (self.diagnostics) |d|
+                if (!ast.writesBinder(pat)) return .none_matched;
+                if (self.diagnostics) |d|
                     d.addFmt(.err, pat.span, "a type pattern captures through a slice, an array, an optional, a pointer, a result list or a callable; this pattern captures through none of them", .{});
-                return .none_matched;
+                return .refused;
             },
             else => blk: {
                 // A composite type expression (`case ?i64:`, `case [:0]u8:`)
@@ -1251,6 +1255,205 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
         if (arm.pattern == null) return .{ .body = arm.body };
     }
     return .none_matched;
+}
+
+/// The alternatives of the bound on the return binder that the static match
+/// `me` is on, and that no arm of `me` selects for each type of. Null when the
+/// subject is no return binder whose bound lists alternatives, or when an arm
+/// is refused or does not fold, which the selection reports or lowers at run
+/// time.
+pub fn uncoveredReturnAlternatives(self: *Lowering, me: *const ast.MatchExpr) ?[]const *const Node {
+    const fd = self.return_binder_decl orelse return null;
+    const subject = subjectName(me) orelse return null;
+    if (!lower_decl.bodyBindsReturnBinder(self, fd, subject)) return null;
+    const alts = binderAlternatives(fd.return_type.?, subject) orelse return null;
+    for (me.arms) |arm| if (arm.pattern == null) return &.{};
+    const names = lower_bound.alternativeNames(self, alts);
+    defer self.alloc.free(names);
+    var missing = std.ArrayList(*const Node).empty;
+    for (alts.alternatives) |alt| {
+        const covered = if (lower_bound.alternativeRank(alt, names) == .concrete)
+            armSelectsFor(self, me, subject, alt, names) orelse {
+                missing.deinit(self.alloc);
+                return null;
+            }
+        else for (me.arms) |arm| {
+            if (patternCoversShape(self, arm.pattern.?, alt, names, subject)) break true;
+        } else false;
+        if (!covered) missing.append(self.alloc, alt) catch @panic("out of memory");
+    }
+    return missing.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+/// The alternatives the bound of the binder `name` lists, where the type
+/// expression `node` writes that binder.
+fn binderAlternatives(node: *const Node, name: []const u8) ?ast.BoundAlternatives {
+    return switch (node.data) {
+        .type_expr => |te| if (!te.is_generic or !std.mem.eql(u8, te.name, name)) null else for (te.protocol_constraints) |c| {
+            if (c.data == .bound_alternatives) break c.data.bound_alternatives;
+        } else null,
+        .slice_type_expr => |st| binderAlternatives(st.element_type, name),
+        .array_type_expr => |at| binderAlternatives(at.element_type, name),
+        .optional_type_expr => |ot| binderAlternatives(ot.inner_type, name),
+        .pointer_type_expr => |pt| binderAlternatives(pt.pointee_type, name),
+        .many_pointer_type_expr => |mp| binderAlternatives(mp.element_type, name),
+        .parameterized_type_expr => |pt| binderAlternativesOf(pt.args, name),
+        .tuple_type_expr => |tt| binderAlternativesOf(tt.field_types, name),
+        .return_type_expr => |rt| binderAlternativesOf(rt.field_types, name),
+        .function_type_expr => |ft| binderAlternativesOf(ft.param_types, name) orelse
+            if (ft.return_type) |rt| binderAlternatives(rt, name) else null,
+        else => null,
+    };
+}
+
+fn binderAlternativesOf(nodes: []const *Node, name: []const u8) ?ast.BoundAlternatives {
+    for (nodes) |n| if (binderAlternatives(n, name)) |alts| return alts;
+    return null;
+}
+
+/// Whether an arm of `me` selects for the type the concrete alternative `alt`
+/// names, with `subject` bound to that type and none of `names` bound, as in
+/// the specialization that selects `alt`. Null when an arm is refused or does
+/// not fold.
+fn armSelectsFor(self: *Lowering, me: *const ast.MatchExpr, subject: []const u8, alt: *const Node, names: []const []const u8) ?bool {
+    const outer = self.type_bindings;
+    var probe = outer.?.clone() catch @panic("out of memory");
+    for (names) |n| _ = probe.remove(n);
+    probe.put(subject, self.resolveTypeWithBindings(alt)) catch @panic("out of memory");
+    self.type_bindings = probe;
+    defer {
+        self.type_bindings.?.deinit();
+        self.type_bindings = outer;
+    }
+    return switch (evalStaticTypeMatch(self, me) orelse return null) {
+        .body => true,
+        .bound => |arm| {
+            var bindings = arm.bindings;
+            bindings.deinit();
+            return true;
+        },
+        .none_matched => false,
+        .refused => null,
+    };
+}
+
+/// Whether the arm pattern `pat` selects for each type the alternative `alt`
+/// admits, where `alt` holds names of `names`. The subject's own name takes
+/// every type, a category takes each shape of its kind, and any other pattern
+/// takes `alt` when it takes each of its places.
+fn patternCoversShape(self: *Lowering, pat: *const Node, alt: *const Node, names: []const []const u8, subject: []const u8) bool {
+    if (spelledName(pat)) |name| {
+        if (std.mem.eql(u8, name, subject)) return true;
+        if (shapeCategory(alt)) |category| if (std.mem.eql(u8, name, category)) return true;
+    }
+    return placeCovers(self, pat, alt, names);
+}
+
+/// The category each type of the shape `alt` belongs to.
+fn shapeCategory(alt: *const Node) ?[]const u8 {
+    return switch (alt.data) {
+        .slice_type_expr => "slice",
+        .array_type_expr => "array",
+        .optional_type_expr => "optional",
+        .pointer_type_expr, .many_pointer_type_expr => "pointer",
+        else => null,
+    };
+}
+
+/// Whether the place `pat` of a pattern takes each type the place `alt` of an
+/// alternative holds. A binder takes any type, and a name of `names` that
+/// `alt` holds is taken by the same name. A place that holds no such name is
+/// taken by a pattern that names its type. A shape is taken by the same shape
+/// whose places take its places. A function type holds every callable of its
+/// signature, so only a callable pattern, which writes a binder, takes it.
+fn placeCovers(self: *Lowering, pat: *const Node, alt: *const Node, names: []const []const u8) bool {
+    switch (pat.data) {
+        .type_expr => |te| if (te.is_generic) return true,
+        .error_type_expr => |ete| if (ete.binder) return alt.data == .error_type_expr,
+        else => {},
+    }
+    if (heldName(alt, names)) |held| {
+        if ((pat.data == .error_type_expr) != (alt.data == .error_type_expr)) return false;
+        return std.mem.eql(u8, spelledName(pat) orelse return false, held);
+    }
+    if (alt.data == .error_type_expr or pat.data == .error_type_expr) return sameChannelSpelling(pat, alt);
+    if (!holdsAny(alt, names) and !ast.writesBinder(pat)) {
+        if (holdsAny(pat, names)) return false;
+        return self.module.types.sameType(self.resolveTypeWithBindings(pat), self.resolveTypeWithBindings(alt));
+    }
+    return switch (alt.data) {
+        .slice_type_expr => |a| pat.data == .slice_type_expr and pat.data.slice_type_expr.sentinel == a.sentinel and
+            placeCovers(self, pat.data.slice_type_expr.element_type, a.element_type, names),
+        .array_type_expr => |a| pat.data == .array_type_expr and pat.data.array_type_expr.sentinel == a.sentinel and
+            sameLength(self, pat.data.array_type_expr.length, a.length) and
+            placeCovers(self, pat.data.array_type_expr.element_type, a.element_type, names),
+        .optional_type_expr => |a| pat.data == .optional_type_expr and
+            placeCovers(self, pat.data.optional_type_expr.inner_type, a.inner_type, names),
+        .pointer_type_expr => |a| pat.data == .pointer_type_expr and
+            placeCovers(self, pat.data.pointer_type_expr.pointee_type, a.pointee_type, names),
+        .many_pointer_type_expr => |a| pat.data == .many_pointer_type_expr and pat.data.many_pointer_type_expr.sentinel == a.sentinel and
+            placeCovers(self, pat.data.many_pointer_type_expr.element_type, a.element_type, names),
+        .tuple_type_expr => |a| pat.data == .tuple_type_expr and placesCover(self, pat.data.tuple_type_expr.field_types, a.field_types, names),
+        .return_type_expr => |a| pat.data == .return_type_expr and placesCover(self, pat.data.return_type_expr.field_types, a.field_types, names),
+        .parameterized_type_expr => |a| pat.data == .parameterized_type_expr and std.mem.eql(u8, pat.data.parameterized_type_expr.name, a.name) and
+            placesCover(self, pat.data.parameterized_type_expr.args, a.args, names),
+        .function_type_expr => |a| blk: {
+            if (pat.data != .function_type_expr or !ast.writesBinder(pat)) break :blk false;
+            const p = pat.data.function_type_expr;
+            if (!placesCover(self, p.param_types, a.param_types, names)) break :blk false;
+            const pr = p.return_type orelse break :blk a.return_type == null;
+            break :blk placeCovers(self, pr, a.return_type orelse break :blk false, names);
+        },
+        else => false,
+    };
+}
+
+fn placesCover(self: *Lowering, pats: []const *Node, alts: []const *Node, names: []const []const u8) bool {
+    if (pats.len != alts.len) return false;
+    for (pats, alts) |p, a| if (!placeCovers(self, p, a, names)) return false;
+    return true;
+}
+
+/// The name of `names` that the place `alt` holds whole: `R` or `$R`, and
+/// `!E` or `!$E`.
+fn heldName(alt: *const Node, names: []const []const u8) ?[]const u8 {
+    const name = switch (alt.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        .error_type_expr => |ete| if (ete.operands.len == 1) ete.operands[0] else return null,
+        else => return null,
+    };
+    for (names) |n| if (std.mem.eql(u8, n, name)) return n;
+    return null;
+}
+
+fn holdsAny(node: *const Node, names: []const []const u8) bool {
+    for (names) |n| if (lower_generic.matchTypeParamStatic(node, n)) return true;
+    return false;
+}
+
+/// The bare name a type place spells: `T`, or the one set of `!T`.
+fn spelledName(node: *const Node) ?[]const u8 {
+    return switch (node.data) {
+        .type_expr => |te| if (te.is_generic or te.is_raw) null else te.name,
+        .identifier => |id| if (id.is_raw) null else id.name,
+        .error_type_expr => |ete| if (!ete.binder and ete.operands.len == 1) ete.operands[0] else null,
+        else => null,
+    };
+}
+
+/// Whether two error channels that write no binder are spelled alike.
+fn sameChannelSpelling(a: *const Node, b: *const Node) bool {
+    if (a.data != .error_type_expr or b.data != .error_type_expr) return false;
+    const x = a.data.error_type_expr;
+    const y = b.data.error_type_expr;
+    if (x.empty_set != y.empty_set or x.operands.len != y.operands.len) return false;
+    for (x.operands, y.operands) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+    return true;
+}
+
+fn sameLength(self: *Lowering, a: *const Node, b: *const Node) bool {
+    return (evalComptimeInt(self, a) orelse return false) == (evalComptimeInt(self, b) orelse return false);
 }
 
 /// Whether the type pattern `pat` names a binder that an alternative of a

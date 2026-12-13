@@ -244,9 +244,9 @@ pub fn checkBinder(
 
 /// How specific an alternative of a bound is: a concrete type before a
 /// structural capture, and a capture before a bare binder.
-const AlternativeRank = enum { concrete, structural, binder };
+pub const AlternativeRank = enum { concrete, structural, binder };
 
-fn alternativeRank(alt: *const Node, names: []const []const u8) AlternativeRank {
+pub fn alternativeRank(alt: *const Node, names: []const []const u8) AlternativeRank {
     if (alt.data == .type_expr) for (names) |n| if (std.mem.eql(u8, alt.data.type_expr.name, n)) return .binder;
     for (names) |n| if (lower_generic.matchTypeParamStatic(alt, n)) return .structural;
     return .concrete;

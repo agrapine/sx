@@ -1394,7 +1394,7 @@ pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
             defer bindings.leave();
             return selectedArmType(self, arm.body);
         },
-        .none_matched => return .void,
+        .none_matched, .refused => return .void,
     };
     const subject_ty = matchSubjectType(self, me);
     // Unify the result type across ALL value-producing arms.
