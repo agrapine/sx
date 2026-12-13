@@ -2344,13 +2344,19 @@ An optional takes one of five shapes:
 - The storage word of an integer narrower than that word, signed or unsigned (`?u63` / `?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?u7)` is 1.
 
 #### Implicit Wrapping
-A value of type `T` implicitly converts to `?T`:
+A value of type `T` converts implicitly to a present `?T`, even when `T` is
+itself optional. A bare `null` makes the destination absent.
+
 ```sx
-wrap :: (n: i32) -> ?i32 {
-    if n > 0 { return n; }    // i32 → ?i32 (wraps)
-    return null;               // null → ?i32
-}
+item: ?i64 = null;
+entry: ?(?i64) = item;   // present, with a null payload
+miss: ?(?i64) = null;    // absent
 ```
+
+This rule takes precedence when the source type matches the destination's
+payload type exactly. Other conversions between optionals preserve absence
+and convert only a present payload. For example, widening a null `?i32` to
+`?i64` gives null.
 
 An arithmetic, bitwise or shift operator computes a `T` that a `?T`
 destination wraps, so the destination types the operator's operands as `T`:
@@ -2476,7 +2482,9 @@ a := x?.x ?? 0;       // 1
 b := y?.x ?? 0;       // 0
 ```
 
-Result type of `x?.field` is always `?FieldType`.
+If the field has an optional type, `x?.field` keeps that type. Otherwise
+the result has type `?FieldType`. For a field `age: ?i64`, `user?.age`
+gives a null `?i64` if either the user or the age is absent.
 
 #### Flow-Sensitive Narrowing
 The compiler narrows `?T` to `T` in control flow branches:
@@ -3690,9 +3698,9 @@ interface value, it gives `*void` (the raw ctx), `@Interface`
 (`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
 set value, it gives `any`. Each converts to an optional as it converts to
 the payload: to its own type (`s as ?Speaker`) or to one of these targets
-(`s as ?*void`). An optional receiver converts to an optional (`o as ?B`
-maps the conversion, under these rules, over a present payload) or to
-`any`. Every other target of an erased value is a compile error that names
+(`s as ?*void`). An optional receiver converts to `any` or to an optional
+under the [wrapping rule](#implicit-wrapping). Every other target of an
+erased value is a compile error that names
 the `as?` of the payload (`av as ?i64` names `as? i64`).
 
 **The queries.** `as?` takes only an erased receiver; a concrete receiver

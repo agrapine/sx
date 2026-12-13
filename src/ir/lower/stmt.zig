@@ -827,22 +827,10 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             if (bindRecovery(self, vd.name, ref, ty)) return;
             if (self.rejectBlockBinding(val, vd.name, self.builder.getRefType(ref))) return;
             if (rejectVoidInitializer(self, val, vd.name, self.builder.getRefType(ref), errs_before)) return;
-            // If target is optional and value isn't null, wrap with optional_wrap
-            // — UNLESS the value is already that optional (e.g. a `?T`-returning
-            // call, or a struct literal that lowered straight to `?T`); wrapping
-            // again would build a `??`-shaped value typed `?T` and corrupt it /
-            // fail LLVM verification.
             if (!ty.isBuiltin()) {
                 const ty_info = self.module.types.get(ty);
-                // Is the initializer value ITSELF an optional (`?A`)? If so the
-                // target `?B` is a presence-PRESERVING coercion (`.optional_to_optional`),
-                // NOT a wrap-present. The manual unwrap-to-child + `optionalWrap(present)`
-                // below classifies `?A → child_B` as an unconditional unwrap (→ 0 for a
-                // null source) then wraps it as always-present, so a null `?A` becomes a
-                // present `?B` carrying zero. Route an optional source through
-                // the trailing general `coerceToType(?A → ?B)` instead, which dispatches to
-                // the presence-preserving arm. The wrap-present path below stays correct for
-                // a non-optional source `T → ?T`.
+                // The general coercion below decides whether an optional
+                // source wraps as a payload or converts its own payload.
                 const ref_ty0 = self.builder.getRefType(ref);
                 const src_is_optional = !ref_ty0.isBuiltin() and self.module.types.get(ref_ty0) == .optional;
                 if (ty_info == .optional and val.data != .null_literal and ref_ty0 != ty and !src_is_optional) {

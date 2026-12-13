@@ -42,7 +42,7 @@ pub const CoercionResolver = struct {
         optional_to_bool_reject, // ?T → bool (no presence-test coercion; diagnostic)
         void_to_optional, // void (null literal) → ?T
         optional_to_optional, // ?A → ?B (presence-preserving payload coercion)
-        optional_wrap, // concrete → ?T
+        optional_wrap, // T → ?T
         borrow_protocol,
         erase_protocol, // concrete → protocol value
         member_to_open_set, // a member VALUE → its open set's inline slot
@@ -278,14 +278,10 @@ pub const CoercionResolver = struct {
                 if (self.l.module.types.sameType(child_ty, dst_ty) or (dst_ty.isBuiltin() and dst_ty != .unresolved and child_ty.isBuiltin())) {
                     return .optional_unwrap;
                 }
-                // ?A → ?B: a presence-preserving payload coercion. Without a
-                // dedicated arm this fell to `.optional_wrap` (dst is optional),
-                // which unwrapped the SOURCE optional unconditionally and re-
-                // wrapped it as always-present — turning a null `?i32` into a
-                // present `?i64` carrying the zero payload (generic
-                // `??` returning the wrong fallback). Only meaningful when the
-                // children differ (same-type optionals are `.no_op` already).
-                if (!dst_ty.isBuiltin() and self.l.module.types.get(dst_ty) == .optional) {
+                // T → ?T wraps the whole value even when T is optional.
+                const dst = self.l.module.types.get(dst_ty);
+                if (dst == .optional) {
+                    if (self.l.module.types.sameType(src_ty, dst.optional.child)) return .optional_wrap;
                     return .optional_to_optional;
                 }
                 // A proven-present optional uses its payload's implicit pointer conversion.

@@ -203,6 +203,11 @@ pub fn coerceConstant(self: *Lowering, value: inst_mod.ConstantValue, src: TypeI
             .{ .float = 0 }
         else
             null,
+        .optional_wrap => blk: {
+            const child = self.module.types.get(dst).optional.child;
+            const converted = coerceConstant(self, value, src, child) orelse break :blk null;
+            break :blk self.someConstant(child, converted);
+        },
         .optional_to_optional => blk: {
             const payload = self.constantPayload(value, src) orelse break :blk self.nullConstant(dst);
             const dst_child = self.module.types.get(dst).optional.child;
@@ -248,6 +253,7 @@ pub fn castConstant(self: *Lowering, value: inst_mod.ConstantValue, src: TypeId,
         },
         .int_to_enum => return castConstant(self, value, src, self.enumBackingType(dst).?, span),
         .enum_to_int => return castConstant(self, value, self.enumBackingType(src).?, dst, span),
+        .void_to_optional => return self.nullConstant(dst),
         .optional_wrap => {
             const child = tt.get(dst).optional.child;
             return self.someConstant(child, castConstant(self, value, src, child, span) orelse return null);
@@ -2066,16 +2072,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         },
         // void → Optional: produce null (void is the type of null_literal)
         .void_to_optional => return self.builder.constNull(dst_ty),
-        // ?A → ?B: presence-preserving payload coercion. The naive route
-        // (fall through to `.optional_wrap`) unwrapped the SOURCE optional
-        // unconditionally and re-wrapped as always-present, dropping the
-        // has-bit — a null `?i32` became a present `?i64` carrying zero
-        // (generic `??` returning the wrong fallback). Branch on
-        // the source's presence so the payload is only unwrapped when it is
-        // actually present (the interp errors on unwrapping a null optional,
-        // so a branchless select is not an option):
-        //   present → unwrap src child, coerce to dst child, wrap as present
-        //   absent  → null of the destination optional
+        // The interpreter can unwrap a payload only on the present branch.
         .optional_to_optional => {
             const src_child = self.module.types.get(src_ty).optional.child;
             const dst_child = self.module.types.get(dst_ty).optional.child;
@@ -2099,26 +2096,15 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             self.builder.switchToBlock(merge_bb);
             return self.builder.blockParam(merge_bb, 0, dst_ty);
         },
-        // Concrete → Optional wrapping (coerce to the inner type first)
         .optional_wrap => {
             const child_ty = self.module.types.get(dst_ty).optional.child;
             const coerced = coerceModeChecked(self, val, src_ty, child_ty, mode);
-            // The inner coercion may classify as `.none` (no built-in applies)
-            // and pass `val` through UNCHANGED — e.g. wrapping a `?i64` value
-            // into a `?(?i64)` whose payload is the 1-tuple `(?i64)`. Building
-            // the optional then inserts a `{i64,i1}` into a `{{i64,i1}}` slot,
-            // producing malformed IR that aborts the LLVM verifier.
-            // If the coerced operand's type does not match the optional's child
-            // type, the wrap is invalid — diagnose loudly instead of emitting a
-            // corrupt InsertValue. (`hasErrors()` then aborts the build.)
+            // A failed payload conversion can leave the operand at its source type.
             const coerced_ty = self.builder.getRefType(coerced.ref);
             if (coerced_ty != child_ty) {
                 if (self.diagnostics) |d| {
                     if (!coerced.refused) {
                         const cs = self.builder.current_span;
-                        // Only mention the `(T)`-is-a-1-tuple gotcha when the payload
-                        // actually IS a tuple (the `?(?T)` typo); for any other
-                        // mismatch the parens note would be misleading.
                         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot wrap a value of type '{s}' into optional '{s}': its payload type is '{s}'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(child_ty) });
                     }
                 }
