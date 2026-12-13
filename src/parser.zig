@@ -5012,6 +5012,9 @@ pub const Parser = struct {
                 // A pattern that captures the subject (`case $S:`) or a
                 // pointer's pointee (`case *$P:`).
                 try self.parseTypeExpr()
+            else if (self.tokens.tag(self.tok) == .l_paren and self.tagAfterParenGroup() == .colon)
+                // A result list (`case (R, !$E):`).
+                try self.parseTypeExpr()
             else
                 try self.parsePrimary(.bit_or); // .variant
             // Qualified arm (`Set.Member`, `ns.Set.Member`): a field_access path.

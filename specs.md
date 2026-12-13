@@ -5350,10 +5350,10 @@ when `T` has the shape it spells, and each binder captures what `T` holds at
 its place. `case []$E:` takes a slice and binds its element, `case [3]$E:` an
 array of three, `case ?$O:` an optional and its payload, `case *$P:` a pointer
 and its pointee, `case Box($B):` an instance of `Box` and its type argument,
-and `case $S:` any type. A capture names a type only in the body of its arm. A
-name written twice binds one type: `case ($A) -> A:` takes a callable whose
-result is its argument's type. A failed pattern binds nothing, and the next arm
-is tried. A binder in a pattern takes no bound (`case []$E/Ord:` is an error),
+`case (R, !$E):` a result list and its error set, and `case $S:` any type. A
+capture names a type only in the body of its arm. A name written twice binds
+one type: `case ($A) -> A:` takes a callable whose result is its argument's
+type. A failed pattern binds nothing, and the next arm is tried. A binder in a pattern takes no bound (`case []$E/Ord:` is an error),
 and a pattern that captures through no shape (`case !$E:`) is an error.
 
 A function-type pattern that writes a binder is a **callable pattern**.
