@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
+const lower_template = @import("lower/template.zig");
 const lower_bound = @import("lower/bound.zig");
 const types = @import("types.zig");
 const type_bridge = @import("type_bridge.zig");
@@ -715,6 +716,10 @@ pub const GenericResolver = struct {
 
     /// Infer the return type of a generic function call by resolving type bindings.
     pub fn inferGenericReturnType(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call) TypeId {
+        return self.inferReturn(fd, c, null);
+    }
+
+    pub fn inferReturn(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call, local: ?*lower_template.Local) TypeId {
         if (Lowering.isPackFn(fd)) if (lower_pack.packCallReturn(self.l, fd, c)) |ty| return ty;
         // ONE binding builder: the same `buildTypeBindings` the lowering /
         // monomorphization path uses, so plan-side return typing can't
@@ -724,6 +729,7 @@ pub const GenericResolver = struct {
         // is the `T` stub and print's Any boxing mis-tags the value.
         var tmp_bindings = self.buildTypeBindings(fd, c.args);
         defer tmp_bindings.deinit();
+        if (local) |env| env.bind(&tmp_bindings);
         // An inline call's comptime arguments tell the instances the routine
         // answers apart.
         const saved_inline_call = self.l.inline_call;
@@ -767,6 +773,21 @@ pub const GenericResolver = struct {
         const saved_src = self.l.lexicalContext();
         defer self.l.restoreLexicalContext(saved_src);
         self.l.setFunctionContext(fd);
+        const saved_scope = self.l.scope;
+        const saved_values = self.l.comptime_value_bindings;
+        const saved_nodes = self.l.comptime_param_nodes;
+        defer if (local != null) {
+            self.l.scope = saved_scope;
+            self.l.comptime_value_bindings = saved_values;
+            self.l.comptime_param_nodes = saved_nodes;
+        };
+        if (local) |env| {
+            self.l.scope = &env.scope;
+            self.l.enterTypeView(env.types);
+            self.l.comptime_value_bindings = env.instance.values;
+            self.l.comptime_param_nodes = env.nodes;
+            if (inline_call == null) self.l.inline_call = env.call;
+        }
         if (lower_returns.answersReturn(self.l, fd)) return self.l.resolveReturnType(fd);
         return self.l.resolveTypeWithBindings(fd.return_type.?);
     }

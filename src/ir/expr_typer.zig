@@ -365,10 +365,14 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
-                                if (self.l.atScopedFunction(sel)) |fd| {
-                                    if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
-                                    const fid = self.l.stubFuncId(fd) orelse return .unresolved;
-                                    return self.l.functionSignatureType(fid) orelse .unresolved;
+                                if (self.l.callableAuthorFn(sel.author)) |sf| {
+                                    const fd = sf.decl;
+                                    if (self.l.isAtScopedFunction(fd)) {
+                                        if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
+                                        const fid = self.l.stubFuncId(fd) orelse return .unresolved;
+                                        return self.l.functionSignatureType(fid) orelse .unresolved;
+                                    }
+                                    if (lower_template.selectedType(self.l, sf)) |ty| return ty;
                                 }
                                 const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();

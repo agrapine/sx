@@ -1554,9 +1554,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!self.identifierBindsVisibleValue(root)) {
             switch (self.qualifiedMemberVerdict(full_path)) {
                 .selected => |sel| {
-                    if (self.atScopedFunction(sel)) |fd| {
-                        if (self.atScopedGetter(fd)) |entry| return readAtScopedGetter(self, entry);
-                        return atScopedFunctionValue(self, fd, span);
+                    if (self.callableAuthorFn(sel.author)) |sf| {
+                        const fd = sf.decl;
+                        if (self.isAtScopedFunction(fd)) {
+                            if (self.atScopedGetter(fd)) |entry| return readAtScopedGetter(self, entry);
+                            return atScopedFunctionValue(self, fd, span);
+                        }
+                        if (self.target_type != .type_value) {
+                            if (lower_template.selectedType(self, sf)) |ty| return self.builder.constUndef(ty);
+                        }
                     }
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
@@ -4490,7 +4496,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 std.mem.eql(u8, eff_fn_name, id.name) and
                 (if (self.scope) |scope| scope.lookup(id.name) == null else true) and
                 self.current_source_file != null and
-                self.selectCallableAuthor(id.name, self.environmentForSource(self.current_source_file.?).?, .non_generic) == .func;
+                self.selectCallableAuthor(id.name, self.environmentForSource(self.current_source_file.?).?, .all) == .func;
             if (self.program_index.contains(.function, eff_fn_name) or fn_author_only) {
                 // Visibility check only for user-typed bare names (id.name
                 // == eff_fn_name) without a UFCS alias. Mangled local-
@@ -4530,8 +4536,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         (if (self.scope) |scope| scope.lookup(id.name) == null else true))
                     {
                         if (self.current_source_file) |caller_file| {
-                            switch (self.selectCallableAuthor(id.name, self.environmentForSource(caller_file).?, .non_generic)) {
+                            switch (self.selectCallableAuthor(id.name, self.environmentForSource(caller_file).?, .all)) {
                                 .func => |sf| {
+                                    if (lower_template.selectedType(self, sf)) |ty| break :blk self.builder.constUndef(ty);
                                     var selected = sf;
                                     break :blk_fv self.selectedFuncId(&selected);
                                 },

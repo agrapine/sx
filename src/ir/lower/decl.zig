@@ -5974,11 +5974,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    var return_binders = installReturnBinder(self, fd, ret_ty);
-    defer return_binders.exit();
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
+    var return_binders = installReturnBinder(self, fd, ret_ty);
+    defer return_binders.exit();
     if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
@@ -6156,11 +6156,11 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    var return_binders = installReturnBinder(self, fd, ret_ty);
-    defer return_binders.exit();
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
+    var return_binders = installReturnBinder(self, fd, ret_ty);
+    defer return_binders.exit();
     if (lower_cpu.enablesForeignArch(self, fd)) self.builder.emitUnreachable() else self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
@@ -6222,9 +6222,7 @@ pub fn bodyBindsReturnBinder(self: *const Lowering, fd: *const ast.FnDecl, name:
 fn bindReturn(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) ReturnBinders {
     if (ret_ty == .unresolved) return .{};
     const rtn = fd.return_type orelse return .{};
-    // A callable return binder is the callable the body hands back, which the
-    // body's own literals answer.
-    if (!ast.writesBinder(rtn) or Lowering.callableBound(rtn) != null) return .{};
+    if (!ast.writesBinder(rtn)) return .{};
     var bindings = if (self.type_bindings) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     var names = std.ArrayList([]const u8).empty;
     const binders = ReturnBinderWalk{ .l = self, .rtn = rtn, .ret_ty = ret_ty, .bindings = &bindings, .names = &names };

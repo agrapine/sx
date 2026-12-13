@@ -2117,6 +2117,14 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     return lowerComptimeCallWithReceiver(self, fd, call_node, order, false);
 }
 
+pub fn lowerLocalTemplateCall(self: *Lowering, fd: *const ast.FnDecl, c: *const ast.Call, order: ?[]const usize, env: *lower_template.Local) Ref {
+    var own = self.genericResolver().buildTypeBindings(fd, c.args);
+    defer own.deinit();
+    env.bind(&own);
+    const bindings = BodyBindings{ .types = .{ .own = own }, .values = env.instance.values, .local = env };
+    return lowerComptimeCallArgsMode(self, fd, c.args, order, .{ .declaring = &env.scope }, false, bindings, c.callee.span);
+}
+
 pub fn lowerComptimeUfcsCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     return lowerComptimeCallWithReceiver(self, fd, call_node, order, true);
 }
@@ -2198,6 +2206,7 @@ const CalleeScope = union(enum) {
 /// The substitution an inlined comptime body lowers under.
 const BodyBindings = struct {
     types: Types,
+    local: ?*lower_template.Local = null,
     /// The compile-time integers in force where the callee is declared: the
     /// integer parameters of the generic instance a method belongs to, or those
     /// of the body that declares a body-local function or struct. A
@@ -3086,6 +3095,10 @@ fn lowerComptimeCallArgsMode(
         .own => |own| generics_mod.installTypeBindings(self, own),
     };
     defer if (own_bindings) |*b| b.exit();
+    if (body_bindings.local) |env| {
+        self.enterTypeView(env.types);
+        if (env.call) |call| bindComptimeConstants(self, call.fd, env.nodes, &callee_scope);
+    }
     bindComptimeConstants(self, fd, cpn, &callee_scope);
 
     // An inlined comptime body is still a function boundary for cleanup. Its
@@ -3121,6 +3134,9 @@ fn lowerComptimeCallArgsMode(
     // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
     var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
     defer return_binders.exit();
     defer {
@@ -3158,10 +3174,7 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
-    const saved_forming = self.forming_instance;
-    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-    self.forming_instance = saved_forming;
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
 
     // The call's value is formed at the destination and nowhere else.
@@ -3192,7 +3205,7 @@ fn lowerComptimeCallArgsMode(
 /// Bind in `scope` each comptime value parameter of `fd` that `cpn` gives a
 /// value, as a constant of the parameter's declared type. An enum parameter is
 /// left to its own binder.
-fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.StringHashMap(ComptimeArgument), scope: *Scope) void {
+pub fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.StringHashMap(ComptimeArgument), scope: *Scope) void {
     for (fd.params) |*param| {
         if (!param.is_comptime or param.is_variadic) continue;
         const node = switch (cpn.get(param.name) orelse continue) {

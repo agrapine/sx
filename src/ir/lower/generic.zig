@@ -1,4 +1,6 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
+const lower_comptime = @import("comptime.zig");
 const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
@@ -59,6 +61,10 @@ fn appendIntegerBindings(alloc: Allocator, arguments: *std.ArrayList(instances.A
 /// Lower `fd` under `bindings`. A method of a generic struct instance also
 /// reads the instance's integer parameters, `values`.
 pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) ?FuncId {
+    return monomorphize(self, fd, mangled_name, bindings, values, null);
+}
+
+pub fn monomorphize(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger), local: ?*lower_template.Local) ?FuncId {
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
@@ -67,7 +73,9 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // instances read the comptime parameters of the inline call that body is
     // lowered for, and each such call makes its own.
     const body_local = self.body_local_fns.contains(fd);
-    if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
+    if (local) |env| {
+        arguments.append(self.alloc, .{ .type_id = env.ty }) catch @panic("out of memory");
+    } else if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
     const key: instances.Key = .{
         .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
         .arguments = arguments.items,
@@ -80,7 +88,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
-    if (body_local) {
+    if (local) |env| {
+        self.comptime_param_nodes = env.nodes;
+        self.inline_call = env.call;
+        self.comptime_value_bindings = env.instance.values;
+    } else if (body_local) {
         self.comptime_param_nodes = nested_guard.comptime_param_nodes;
         self.inline_call = nested_guard.inline_call;
     }
@@ -130,6 +142,10 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     const saved_source_mono = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source_mono);
     self.setFunctionContext(fd);
+    if (local) |env| {
+        self.scope = &env.scope;
+        self.enterTypeView(env.types);
+    }
 
     // The bounds this instance's bindings have to satisfy. Asked here rather
     // than at the call site because this is where the concrete binding for each
@@ -190,9 +206,12 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
     // Create scope and bind params
-    var scope = Scope.init(self.alloc, null, &self.next_binding_id);
+    var scope = Scope.init(self.alloc, if (local) |env| &env.scope else null, &self.next_binding_id);
+    if (local != null) scope.boundary = .nested_fn;
     defer scope.deinit();
     self.scope = &scope;
+    if (local) |env| if (env.call) |call|
+        lower_comptime.bindComptimeConstants(self, call.fd, env.nodes, &scope);
 
     // `@abi(.naked)` (naked): no frame — params arrive in registers, read by the
     // asm body, never spilled to allocas (the LLVM verifier rejects a naked
@@ -268,11 +287,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
-        defer return_binders.exit();
         const saved_forming = self.forming_instance;
         defer self.forming_instance = saved_forming;
         self.forming_instance = lower_returns.formingInstance(self, fd);
+        var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
+        defer return_binders.exit();
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.

@@ -1668,7 +1668,7 @@ pub fn bareFnNameSignature(self: *Lowering, node: *const Node) ?TypeId {
         local = scope.lookupFn(name);
     }
     if (local == null and self.ufcsAliasTarget(name) != null) return null;
-    const fd: *const ast.FnDecl = if (local) |mangled| self.program_index.lookup(.function, mangled) orelse return null else switch (self.selectCallableAuthor(name, self.environmentForSource(self.current_source_file orelse return null).?, .non_generic)) {
+    const fd: *const ast.FnDecl = if (local) |mangled| self.program_index.lookup(.function, mangled) orelse return null else switch (self.selectCallableAuthor(name, self.environmentForSource(self.current_source_file orelse return null).?, .all)) {
         .func => |sf| sf.decl,
         .none => self.program_index.lookup(.function, name) orelse return null,
         .ambiguous, .not_callable => return null,

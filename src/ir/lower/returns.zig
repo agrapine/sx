@@ -332,7 +332,8 @@ pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
 /// The instance `fd`'s body forms its literals under: its declaration and,
 /// for a generic or body-local one, the type bindings in force, and for an
 /// inline call the comptime arguments it takes. Null for a declaration the
-/// index does not hold.
+/// index does not hold. Only call inputs identify the instance. Its inferred
+/// return can itself be a literal of this instance.
 pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     var arguments = std.ArrayList(instances.Argument).empty;
