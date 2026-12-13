@@ -1158,10 +1158,6 @@ pub const ArmBindings = struct {
     }
 };
 
-/// The arm an `inline match` selects at lower time: by the folded value of its
-/// subject, else by the bound type its subject names. Null when neither folds,
-/// and the match is a runtime one. Lowering and return inference both select
-/// through here, so a body's inferred return is the selected arm's.
 /// Whether `me` selects its arm at lower time: an `inline match`, or a match
 /// on a binder of the return of the body being lowered, which the body binds
 /// from its answer.
@@ -1176,6 +1172,10 @@ pub fn isStaticMatch(self: *Lowering, me: *const ast.MatchExpr) bool {
     return lower_decl.bodyBindsReturnBinder(self, fd, name);
 }
 
+/// The arm an `inline match` selects at lower time: by the folded value of its
+/// subject, else by the bound type its subject names. Null when neither folds,
+/// and the match is a runtime one. Lowering and return inference both select
+/// through here, so a body's inferred return is the selected arm's.
 pub fn selectInlineMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
     if (evalComptimeMatch(self, me)) |arm_body| return .{ .body = arm_body };
     return evalStaticTypeMatch(self, me);

@@ -754,8 +754,6 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
     _ = self.lowerDemandedBody(node, if (demand == .error_only) demand else .none);
 }
 
-/// One `inline if` / const-folded branch, selected at compile time: the whole
-/// construct collapses to it, so it inherits the demand the construct carried.
 /// The arm a static match selects, lowered as the match: a value position
 /// takes the value of its tail.
 fn lowerSelectedArm(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
@@ -767,6 +765,8 @@ fn lowerSelectedArm(self: *Lowering, node: *const Node, demand: lower_stmt.TailD
     };
 }
 
+/// One `inline if` / const-folded branch, selected at compile time: the whole
+/// construct collapses to it, so it inherits the demand the construct carried.
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     if (!yieldsNothing(demand)) return self.lowerInlineBranch(node);
     lowerArmBody(self, node, demand);
