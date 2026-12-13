@@ -9,6 +9,7 @@ const ast = @import("../../ast.zig");
 const types = @import("../types.zig");
 const lower = @import("../lower.zig");
 const lower_returns = @import("returns.zig");
+const lower_call = @import("call.zig");
 
 const TypeId = types.TypeId;
 const Lowering = lower.Lowering;
@@ -22,10 +23,12 @@ pub const Template = struct {
     alias: []const u8,
 };
 
-/// Whether naming `fd` as a value makes a template: `fd` takes a type or a
-/// comptime parameter.
+/// Whether naming `fd` as a value makes a template: a parameter of `fd` is a
+/// comptime parameter, or its type writes a binder.
 pub fn isTemplate(fd: *const ast.FnDecl) bool {
-    return fd.type_params.len > 0;
+    if (fd.type_params.len == 0) return false;
+    for (fd.params) |p| if (p.is_comptime or p.is_pack or ast.writesBinder(p.type_expr)) return true;
+    return false;
 }
 
 /// The type of `fd` named as a value. One declaration has one template type,
@@ -74,9 +77,23 @@ pub fn aliasNode(self: *Lowering, ty: TypeId, span: ast.Span) *const ast.Node {
 pub fn valueType(self: *Lowering, name: []const u8) ?TypeId {
     if (self.template_aliases.get(name)) |ty| return ty;
     const eff = if (self.scope) |scope| scope.lookupFn(name) orelse name else name;
-    const fd = self.program_index.lookup(.function, eff) orelse return null;
-    if (!isTemplate(fd)) return null;
-    return typeOf(self, fd, eff);
+    if (!std.mem.eql(u8, eff, name)) {
+        const fd = self.program_index.lookup(.function, eff) orelse return null;
+        return if (isTemplate(fd)) typeOf(self, fd, eff) else null;
+    }
+    const source = self.current_source_file orelse return null;
+    switch (self.selectCallableAuthor(name, self.environmentForSource(source).?, .all)) {
+        .func => |sf| {
+            if (!isTemplate(sf.decl)) return null;
+            var selected = sf;
+            return typeOf(self, sf.decl, lower_call.selectedDispatchName(self, &selected));
+        },
+        .none => {
+            const fd = self.program_index.lookup(.function, name) orelse return null;
+            return if (isTemplate(fd)) typeOf(self, fd, name) else null;
+        },
+        .ambiguous, .not_callable => return null,
+    }
 }
 
 /// Refuse a template value where a value of another type is wanted: a

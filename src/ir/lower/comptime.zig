@@ -1232,6 +1232,11 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
             },
         };
         if (pname) |name| {
+            // A bound type binder names the type it is bound to.
+            if (tb.get(name)) |bound| {
+                if (self.module.types.sameType(bound, subject_tid)) return .{ .body = arm.body };
+                continue;
+            }
             if (self.staticTypeMatchesCategory(subject_tid, name)) return .{ .body = arm.body };
         } else if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
     }

@@ -45,7 +45,7 @@ const hasComptimeParams = Lowering.hasComptimeParams;
 /// overload/local/synthesized declarations, and pointer text is nondeterministic.
 /// A synthesized zero-span declaration must have a DeclId; otherwise there is
 /// no stable identity to emit and compilation fails loudly.
-fn selectedDispatchName(self: *Lowering, sf: *const SelectedFunc) []const u8 {
+pub fn selectedDispatchName(self: *Lowering, sf: *const SelectedFunc) []const u8 {
     const decl_id = if (self.program_index.decl_table) |dt|
         dt.declIdForRef(.{ .fn_decl = sf.decl })
     else

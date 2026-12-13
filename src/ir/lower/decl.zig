@@ -6194,15 +6194,25 @@ pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeI
 pub const ReturnBinders = struct {
     scope: ?generics_mod.TypeBindingScope = null,
     saved_decl: ?*const ast.FnDecl = null,
+    saved_names: []const []const u8 = &.{},
 
     pub fn exit(rb: *ReturnBinders) void {
         var scope = rb.scope orelse return;
         var bindings = scope.l.type_bindings.?;
         scope.l.return_binder_decl = rb.saved_decl;
+        scope.l.return_binder_names = rb.saved_names;
         scope.exit();
         bindings.deinit();
     }
 };
+
+/// Whether `name` is a binder of `fd`'s return that the body being lowered
+/// binds from its answer.
+pub fn bodyBindsReturnBinder(self: *const Lowering, fd: *const ast.FnDecl, name: []const u8) bool {
+    if (self.return_binder_decl != fd) return false;
+    for (self.return_binder_names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
 
 /// Each binder `fd`'s return writes bound from `ret_ty`, with the bindings in
 /// force: a bare `-> $R` is `ret_ty`, a nested one what matching the return
@@ -6212,18 +6222,21 @@ pub const ReturnBinders = struct {
 fn bindReturn(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) ReturnBinders {
     if (ret_ty == .unresolved) return .{};
     const rtn = fd.return_type orelse return .{};
-    if (!ast.writesBinder(rtn)) return .{};
+    // A callable return binder is the callable the body hands back, which the
+    // body's own literals answer.
+    if (!ast.writesBinder(rtn) or Lowering.callableBound(rtn) != null) return .{};
     var bindings = if (self.type_bindings) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
-    var bound: usize = 0;
-    const binders = ReturnBinderWalk{ .l = self, .rtn = rtn, .ret_ty = ret_ty, .bindings = &bindings, .bound = &bound };
+    var names = std.ArrayList([]const u8).empty;
+    const binders = ReturnBinderWalk{ .l = self, .rtn = rtn, .ret_ty = ret_ty, .bindings = &bindings, .names = &names };
     binders.visit(rtn);
-    if (bound == 0) {
+    if (names.items.len == 0) {
         bindings.deinit();
         return .{};
     }
-    const saved_decl = self.return_binder_decl;
+    const saved = ReturnBinders{ .saved_decl = self.return_binder_decl, .saved_names = self.return_binder_names };
     self.return_binder_decl = fd;
-    return .{ .scope = generics_mod.installTypeBindings(self, bindings), .saved_decl = saved_decl };
+    self.return_binder_names = names.toOwnedSlice(self.alloc) catch @panic("out of memory");
+    return .{ .scope = generics_mod.installTypeBindings(self, bindings), .saved_decl = saved.saved_decl, .saved_names = saved.saved_names };
 }
 
 /// Whether `name` is a binder `fd`'s return writes, in its bounds too.
@@ -6243,7 +6256,7 @@ const ReturnBinderWalk = struct {
     rtn: *const Node,
     ret_ty: TypeId,
     bindings: *std.StringHashMap(TypeId),
-    bound: *usize,
+    names: *std.ArrayList([]const u8),
 
     fn visit(w: ReturnBinderWalk, node: *const Node) void {
         switch (node.data) {
@@ -6256,7 +6269,7 @@ const ReturnBinderWalk = struct {
                 else
                     lower_generic.extractReturnBinder(w.l, w.rtn, w.ret_ty, te.name) orelse return;
                 w.bindings.put(te.name, ty) catch @panic("out of memory");
-                w.bound.* += 1;
+                if (bound == null or bound.? == .unresolved) w.names.append(w.l.alloc, te.name) catch @panic("out of memory");
                 for (te.protocol_constraints) |c| if (c.data == .bound_alternatives) {
                     const saved = w.l.type_bindings;
                     w.l.type_bindings = w.bindings.*;
@@ -6264,7 +6277,11 @@ const ReturnBinderWalk = struct {
                     var selected = lower_bound.selectAlternative(w.l, c.data.bound_alternatives, ty) orelse continue;
                     defer selected.deinit();
                     var it = selected.iterator();
-                    while (it.next()) |e| w.bindings.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+                    while (it.next()) |e| {
+                        if (w.bindings.contains(e.key_ptr.*)) continue;
+                        w.bindings.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+                        w.names.append(w.l.alloc, e.key_ptr.*) catch @panic("out of memory");
+                    }
                 };
             },
             .pointer_type_expr => |p| w.visit(p.pointee_type),

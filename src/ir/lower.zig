@@ -1281,6 +1281,9 @@ pub const Lowering = struct {
     /// The declaration whose return binders name types in the body being
     /// lowered: a `match` on one of them selects its arm at lower time.
     return_binder_decl: ?*const ast.FnDecl = null,
+    /// The binders of `return_binder_decl`'s return that the body's bindings
+    /// bind from its answer: they stay open to the return routine.
+    return_binder_names: []const []const u8 = &.{},
     /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
     /// while its body lowers: each value the body hands back types under the
     /// bound's signature.
@@ -2059,6 +2062,7 @@ pub const Lowering = struct {
         error_boundary: ?ErrorBoundary,
         current_fn_decl: ?*const ast.FnDecl,
         return_binder_decl: ?*const ast.FnDecl,
+        return_binder_names: []const []const u8,
         pending_callable_return: ?*const ast.Node,
         fixed_callable_ret: ?TypeId,
         lambda_sig_target: ?lower_closure.CallableSig,
@@ -2101,6 +2105,7 @@ pub const Lowering = struct {
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .return_binder_decl = l.return_binder_decl,
+                .return_binder_names = l.return_binder_names,
                 .cast_operand = l.cast_operand,
                 .static_literal = l.static_literal,
                 .static_initializer = l.static_initializer,
@@ -2122,6 +2127,7 @@ pub const Lowering = struct {
             l.error_boundary = null;
             l.current_fn_decl = null;
             l.return_binder_decl = null;
+            l.return_binder_names = &.{};
             l.pending_callable_return = null;
             l.fixed_callable_ret = null;
             l.lambda_sig_target = null;
@@ -2173,6 +2179,7 @@ pub const Lowering = struct {
             g.l.error_boundary = g.error_boundary;
             g.l.current_fn_decl = g.current_fn_decl;
             g.l.return_binder_decl = g.return_binder_decl;
+            g.l.return_binder_names = g.return_binder_names;
             g.l.pending_callable_return = g.pending_callable_return;
             g.l.fixed_callable_ret = g.fixed_callable_ret;
             g.l.lambda_sig_target = g.lambda_sig_target;

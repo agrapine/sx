@@ -647,7 +647,10 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.module.types.findByName(name_id)) |t| return t;
             if (self.bareNameMissWaits(id.name)) return .unresolved;
             if (self.diagnostics) |diags| {
-                diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
+                if (unselectedReturnBinder(self, id.name)) |fd|
+                    diags.addFmt(.err, node.span, "'{s}' names no type here: the alternative the return of '{s}' selects does not bind it", .{ id.name, fd.name })
+                else
+                    diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
             }
             return .unresolved;
         },
@@ -1344,6 +1347,14 @@ pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
         }
     }
     return subject_ty;
+}
+
+/// The declaration whose return writes the binder `name` that the bindings in
+/// force leave unbound: an alternative the return's bound did not select.
+fn unselectedReturnBinder(self: *Lowering, name: []const u8) ?*const ast.FnDecl {
+    const fd = self.return_binder_decl orelse return null;
+    if (!lower_decl.returnWritesBinder(fd, name)) return null;
+    return fd;
 }
 
 fn selectedArmType(self: *Lowering, body: *const Node) TypeId {
