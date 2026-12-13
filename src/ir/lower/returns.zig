@@ -224,6 +224,9 @@ fn valueArgument(self: *Lowering, literal: *const Node) ?instances.Argument {
     if (literal.data == .string_literal)
         return .{ .string = self.alloc.dupe(u8, self.stringLiteralBytes(literal.data.string_literal)) catch @panic("out of memory") };
     if (instances.Argument.literal(literal)) |argument| return argument;
+    // A template keys as its alias, one per declaration.
+    if (literal.data == .identifier) if (self.template_aliases.contains(literal.data.identifier.name))
+        return .{ .tree = self.alloc.dupe(u8, literal.data.identifier.name) catch @panic("out of memory") };
     var text = std.ArrayList(u8).empty;
     if (!renderLiteral(self, literal, &text)) {
         text.deinit(self.alloc);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
 const lower_cpu = @import("cpu.zig");
 const literal_fields = @import("../../literal_fields.zig");
 const Allocator = std.mem.Allocator;
@@ -2601,6 +2602,9 @@ fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{
 /// have no value at compile time: the parameter's bound value still reads it at
 /// run time.
 fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
+    // A template is its declaration: the body names it by its alias.
+    const template: ?TypeId = if (lower_template.of(self, ty) != null) ty else lower_template.ofNode(self, node);
+    if (template) |t| return .{ .literal = lower_template.aliasNode(self, t, node.span) };
     if (isLiteralTree(node)) {
         if (node.data == .struct_literal) if (builtStruct(self, node, ty)) |built| return .{ .literal = built };
         return .{ .literal = node };

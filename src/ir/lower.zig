@@ -40,6 +40,7 @@ const contracts = @import("../contracts.zig");
 const intrinsics = @import("intrinsics.zig");
 const lower_error = @import("lower/error.zig");
 const lower_comptime = @import("lower/comptime.zig");
+const lower_template = @import("lower/template.zig");
 const lower_stmt = @import("lower/stmt.zig");
 const lower_control_flow = @import("lower/control_flow.zig");
 const lower_decl = @import("lower/decl.zig");
@@ -1137,6 +1138,12 @@ pub const Lowering = struct {
     /// so the two authors intern to DISTINCT TypeIds. `nominal_name_authors`
     /// records each name's first author to make that decision.
     nominal_name_authors: std.AutoHashMap(types.StringId, NominalAuthor),
+    /// Each generic function named as a value, by its template type, by its
+    /// declaration, and by the alias a comptime argument carries
+    /// (`lower/template.zig`).
+    templates: std.AutoHashMap(TypeId, lower_template.Template),
+    template_types: std.AutoHashMap(*const ast.FnDecl, TypeId),
+    template_aliases: std.StringHashMap(TypeId),
     next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
     decl_identity_first: std.StringHashMap(*const anyopaque),
@@ -2366,6 +2373,9 @@ pub const Lowering = struct {
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
             .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, NominalAuthor).init(module.alloc),
+            .templates = std.AutoHashMap(TypeId, lower_template.Template).init(module.alloc),
+            .template_types = std.AutoHashMap(*const ast.FnDecl, TypeId).init(module.alloc),
+            .template_aliases = std.StringHashMap(TypeId).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),

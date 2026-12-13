@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("lower/template.zig");
 const ast = @import("../ast.zig");
 const types = @import("types.zig");
 const program_index_mod = @import("program_index.zig");
@@ -472,6 +473,7 @@ pub const ExprTyper = struct {
                 if (id.is_raw) {
                     if (self.l.selectHeadType(id.name, true) == .resolved) return .type_value;
                 } else if (self.l.isKnownTypeName(id.name)) return .type_value;
+                if (lower_template.valueType(self.l, id.name) orelse lower_template.ofComptimeParam(self.l, id.name)) |ty| return ty;
                 // A function named as a value is its signature.
                 if (self.l.bareFnNameSignature(node)) |sig| return sig;
                 return .unresolved;

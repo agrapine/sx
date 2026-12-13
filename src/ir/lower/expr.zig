@@ -27,6 +27,7 @@ const lower = @import("../lower.zig");
 const CoerceMode = @import("coerce.zig").CoerceMode;
 const lower_error = @import("error.zig");
 const lower_cast = @import("cast.zig");
+const lower_template = @import("template.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -4475,6 +4476,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     .none => break :blk self.emitModuleConst(id.name, ci_global, null),
                 }
             }
+            if (self.template_aliases.get(id.name)) |ty| break :blk self.builder.constUndef(ty);
             // Check if it's a function name — produce function pointer reference
             // Resolve mangled name for block-local functions
             const eff_fn_name = if (self.scope) |scope| scope.lookupFn(id.name) orelse id.name else id.name;
@@ -4513,6 +4515,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     };
                     if (fd_any) |fd| break :blk functionTypeValue(self, fd);
                 }
+                // A generic function named as a value is its template.
+                if (self.program_index.lookup(.function, eff_fn_name)) |fd| if (lower_template.isTemplate(fd))
+                    break :blk self.builder.constUndef(lower_template.typeOf(self, fd, eff_fn_name));
                 // taking a bare same-name fn as a VALUE
                 // (func_ref, fn-ptr / closure coercion) must capture the
                 // RESOLVED author's FuncId for a genuine flat collision, not
