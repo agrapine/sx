@@ -103,7 +103,7 @@ pub fn refuseConversion(self: *Lowering, from: TypeId, to: TypeId, span: ?ast.Sp
     const t = of(self, from) orelse return false;
     if (to == from or to == .unresolved) return false;
     if (self.diagnostics) |d| {
-        const id = d.addFmtId(.err, span, "the generic function '{s}' has no runtime value, so it cannot become a '{s}'", .{ t.decl.name, self.formatTypeName(to) });
+        const id = d.addFmtId(.err, span, "the generic function '{s}' has no runtime value, so it cannot become '{s}'", .{ t.decl.name, self.formatTypeName(to) });
         d.addHelpFmt(id, span, null, "call it, bind it with ':=', or pass it where a compile-time value is taken", .{});
     }
     return true;
