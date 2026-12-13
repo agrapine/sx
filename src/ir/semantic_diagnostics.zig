@@ -939,11 +939,11 @@ pub const UnknownTypeChecker = struct {
                     }
                 }
                 for (me.arms) |arm| {
-                    // A binder an arm's type pattern writes (`case () -> $U:`)
-                    // names a type in that arm.
+                    // A binder a callable pattern writes (`case () -> $U:`)
+                    // names a type in that arm. No other pattern binds.
                     const save_s = in_scope.items.len;
                     defer in_scope.shrinkRetainingCapacity(save_s);
-                    if (me.is_comptime) if (arm.pattern) |pat| {
+                    if (me.is_comptime) if (arm.pattern) |pat| if (pat.data == .function_type_expr) {
                         _ = ast.eachBinder(pat, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
                     };
                     self.walkBodyTypes(arm.body, declared, in_scope, type_vals);

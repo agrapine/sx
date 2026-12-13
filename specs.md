@@ -5283,7 +5283,8 @@ A function-type pattern that writes a binder is a **callable pattern**.
 as the pattern passes, each of the type the pattern passes. Each binder takes
 its type from `T` as it does from a call argument, so a failable result binds
 whole with its channel: `() -> (i64, !E)` binds `U` to `(i64, !E)`. A binder
-names a type only in the body of its arm. A callable of another arity or other
+names a type only in the body of its arm. No other pattern binds: in
+`case []$E:`, `E` names no type. A callable of another arity or other
 parameter types does not match, and the next arm is tried. A function-type
 pattern that writes no binder (`case () -> i64:`) names one type.
 
