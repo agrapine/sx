@@ -1214,7 +1214,9 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
                 return .{ .bound = .{ .body = arm.body, .bindings = bindings } };
             } else if (te.is_raw) null else te.name,
             .function_type_expr, .slice_type_expr, .array_type_expr, .optional_type_expr, .pointer_type_expr, .many_pointer_type_expr, .tuple_type_expr, .return_type_expr, .parameterized_type_expr, .closure_type_expr => if (ast.writesBinder(pat)) {
-                const bindings = bindPattern(self, pat, writtenBinders(self, pat), subject_tid) orelse continue;
+                const names = writtenBinders(self, pat);
+                defer self.alloc.free(names);
+                const bindings = bindPattern(self, pat, names, subject_tid) orelse continue;
                 return .{ .bound = .{ .body = arm.body, .bindings = bindings } };
             } else if (pat.data == .function_type_expr) null else blk: {
                 if (!type_bridge.isTypeShapedAstNode(pat, &self.module.types)) return null;
@@ -1232,17 +1234,18 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
                 break :blk null;
             },
         };
-        // A pattern that names a binder another alternative of a bound
-        // introduces, and the selected one left unbound, matches nothing.
-        if (namesUnboundAlternativeBinder(self, pat, tb)) continue;
         if (pname) |name| {
             // A bound type binder names the type it is bound to.
             if (tb.get(name)) |bound| {
                 if (self.module.types.sameType(bound, subject_tid)) return .{ .body = arm.body };
                 continue;
             }
+            if (unboundAlternativeName(self, name)) continue;
             if (self.staticTypeMatchesCategory(subject_tid, name)) return .{ .body = arm.body };
-        } else if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
+        } else {
+            if (namesUnboundAlternativeBinder(self, pat, tb)) continue;
+            if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
+        }
     }
     for (me.arms) |arm| {
         if (arm.pattern == null) return .{ .body = arm.body };
@@ -1275,7 +1278,10 @@ fn namesUnboundAlternativeBinder(self: *Lowering, pat: *const Node, tb: std.Stri
         },
         else => return false,
     };
-    if (tb.contains(name)) return false;
+    return !tb.contains(name) and unboundAlternativeName(self, name);
+}
+
+fn unboundAlternativeName(self: *Lowering, name: []const u8) bool {
     if (self.return_binder_decl) |fd| if (lower_decl.returnWritesBinder(fd, name)) return true;
     if (self.current_fn_decl) |fd| if (generics_mod.GenericResolver.introducedByAlternative(fd, name)) return true;
     return false;

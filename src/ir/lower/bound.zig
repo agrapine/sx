@@ -257,7 +257,9 @@ fn alternativeRank(alt: *const Node, names: []const []const u8) AlternativeRank 
 pub fn alternativeNames(self: *Lowering, alts: ast.BoundAlternatives) []const []const u8 {
     var names = std.ArrayList([]const u8).empty;
     for (alts.alternatives) |alt| {
-        for (lower_comptime.writtenBinders(self, alt)) |name| {
+        const written = lower_comptime.writtenBinders(self, alt);
+        defer self.alloc.free(written);
+        for (written) |name| {
             for (names.items) |n| {
                 if (std.mem.eql(u8, n, name)) break;
             } else names.append(self.alloc, name) catch @panic("out of memory");
