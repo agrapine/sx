@@ -18,6 +18,17 @@ const TypeResolver = type_resolver.TypeResolver;
 /// The `$T: Type` constraint every synthesized type-param binding carries.
 var type_param_constraint: ast.Node = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .type_expr = .{ .name = "Type" } } };
 
+/// Puts each binder it is given in scope as a type parameter.
+const TypeParamScope = struct {
+    alloc: std.mem.Allocator,
+    in_scope: *std.ArrayList(ast.StructTypeParam),
+
+    pub fn binder(s: TypeParamScope, name: []const u8) bool {
+        s.in_scope.append(s.alloc, .{ .name = name, .constraint = &type_param_constraint }) catch @panic("out of memory");
+        return true;
+    }
+};
+
 /// Declaration-name / type-position diagnostic pass. Two checks, before
 /// lowering:
 ///
@@ -927,7 +938,16 @@ pub const UnknownTypeChecker = struct {
                         }
                     }
                 }
-                for (me.arms) |arm| self.walkBodyTypes(arm.body, declared, in_scope, type_vals);
+                for (me.arms) |arm| {
+                    // A binder an arm's type pattern writes (`case () -> $U:`)
+                    // names a type in that arm.
+                    const save_s = in_scope.items.len;
+                    defer in_scope.shrinkRetainingCapacity(save_s);
+                    if (me.is_comptime) if (arm.pattern) |pat| {
+                        _ = ast.eachBinder(pat, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
+                    };
+                    self.walkBodyTypes(arm.body, declared, in_scope, type_vals);
+                }
             },
             .push_stmt => |ps| {
                 self.walkBodyTypes(ps.context_expr, declared, in_scope, type_vals);

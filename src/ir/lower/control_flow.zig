@@ -1913,15 +1913,16 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     const valueless = yieldsNothing(demand);
     // inline if match: evaluate at compile time, only lower the matching arm
     if (me.is_comptime) {
-        if (self.evalComptimeMatch(me)) |arm_body| {
-            return lowerSelectedBranch(self, arm_body, demand);
-        }
-        // `inline match T { case <category|Type>: … }` over a BOUND generic
-        // type param: select the arm by T's kind at lower time, siblings
-        // dropped whole (each kind arm only type-checks for its own kind).
-        if (self.evalStaticTypeMatch(me)) |sel| {
+        // The siblings of the selected arm are dropped whole: each kind arm
+        // only type-checks for its own kind.
+        if (self.selectInlineMatch(me)) |sel| {
             switch (sel) {
                 .body => |arm_body| return lowerSelectedBranch(self, arm_body, demand),
+                .bound => |arm| {
+                    const bindings = arm.enter(self);
+                    defer bindings.leave();
+                    return lowerSelectedBranch(self, arm.body, demand);
+                },
                 // No arm matched, no `else:` — the runtime form's
                 // skip-to-merge, statically: nothing to lower.
                 .none_matched => return self.builder.constInt(0, .void),
