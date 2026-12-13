@@ -2884,9 +2884,12 @@ sum :: (a: $T, b: T) -> T {
   is any return binder on an `@extern`, which has no body.
 - A binder the return writes names a type in the body once the return is
   answered: `twice :: (x: i64) -> $R { print("{}", @typeName(R)); return x * 2; }`
-  prints `i64`. The body may read it before its `return`, but not to type the value
-  that answers it: `x : R = n; return x;` is an error, since `R` takes its type
-  from that value.
+  prints `i64`. The body may also read it to type a value it hands back, when another
+  value it hands back types `R` without reading it: in
+  `pick :: (n: i64) -> $R { if n > 5 { return n; } x : R = n + 1; return x; }`,
+  `return n` makes `R` `i64`, and `x` is checked against it. When each value the body
+  hands back reads `R` for its type, as in `x : R = n; return x;`, no value types `R`,
+  and the function is an error.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at

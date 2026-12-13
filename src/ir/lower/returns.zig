@@ -746,8 +746,13 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Answer {
 fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
     const saved_decl = self.inferring_decl;
+    const saved_use = self.open_binder_use;
     self.inferring_decl = if (openReturn(self, fd) != null) fd else null;
-    defer self.inferring_decl = saved_decl;
+    self.open_binder_use = null;
+    defer {
+        self.inferring_decl = saved_decl;
+        self.open_binder_use = saved_use;
+    }
     const saved_call = self.inline_call;
     self.inline_call = callReadBy(self, fd);
     defer self.inline_call = saved_call;
@@ -784,13 +789,17 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    return infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    const answer = infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    if (answer) |a| if (a == .untyped) if (self.open_binder_use) |use| refuseCircularBinder(self, fd, use);
+    return answer;
 }
 
-/// Refuse a type position that names an open binder of the return being
-/// inferred: the binder takes its type from the value the body hands back, so
-/// the body cannot read it to type that value. True when it reported.
-pub fn refuseCircularBinder(self: *Lowering, node: *const Node) bool {
+/// Whether the type position `node` names an open binder of the return being
+/// inferred. The binder takes its type from the values the body hands back,
+/// so a value typed through it types nothing while they are inferred; the
+/// first such position is kept for the report when no other value types the
+/// return.
+pub fn namesOpenBinder(self: *Lowering, node: *const Node) bool {
     const fd = self.inferring_decl.?;
     const name = switch (node.data) {
         .type_expr => |te| te.name,
@@ -804,13 +813,21 @@ pub fn refuseCircularBinder(self: *Lowering, node: *const Node) bool {
     for (binders.items) |b| {
         if (!std.mem.eql(u8, b.data.type_expr.name, name)) continue;
         if (b == node) return false;
-        if (self.diagnostics) |d| {
-            const id = d.addFmtId(.err, node.span, "'{s}' is the return type of '{s}', which takes its type from the value the body hands back, so the body cannot read it to type that value", .{ name, fd.name });
-            d.addHelpFmt(id, node.span, null, "give the returned value a type that does not name '{s}', or write the return type", .{name});
-        }
+        if (self.open_binder_use == null) self.open_binder_use = node;
         return true;
     }
     return false;
+}
+
+fn refuseCircularBinder(self: *Lowering, fd: *const ast.FnDecl, use: *const Node) void {
+    const d = self.diagnostics orelse return;
+    const name = switch (use.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        else => unreachable,
+    };
+    const id = d.addFmtId(.err, use.span, "'{s}' is the return type of '{s}', which takes its type from the values the body hands back, and each of them reads '{s}' for its type", .{ name, fd.name, name });
+    d.addHelpFmt(id, use.span, null, "hand back a value whose type does not name '{s}', or write the return type", .{name});
 }
 
 /// The inline call whose comptime parameters `fd`'s body reads: a call to

@@ -580,7 +580,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
         if (inner == .unresolved) return .unresolved;
         return self.module.types.ptrTo(inner);
     }
-    if (self.inferring_decl != null and lower_returns.refuseCircularBinder(self, node)) return .unresolved;
+    if (self.inferring_decl != null and lower_returns.namesOpenBinder(self, node)) return .unresolved;
     // A bare-paren `(A, B)` is a MULTI-RETURN signature — valid only as a
     // function/closure return type, never as a generic type argument.
     if (self.rejectMultiReturnValueType(node, "generic type argument")) return .unresolved;

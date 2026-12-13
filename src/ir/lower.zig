@@ -1285,8 +1285,12 @@ pub const Lowering = struct {
     /// bind from its answer: they stay open to the return routine.
     return_binder_names: []const []const u8 = &.{},
     /// The declaration whose return the body walk is inferring: a type
-    /// position in it that names an open binder of that return is circular.
+    /// position in it that names an open binder of that return has no type
+    /// until the return is answered.
     inferring_decl: ?*const ast.FnDecl = null,
+    /// The first such position the walk met: the report when no value the
+    /// body hands back types the return.
+    open_binder_use: ?*const ast.Node = null,
     /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
     /// while its body lowers: each value the body hands back types under the
     /// bound's signature.
@@ -3321,7 +3325,7 @@ pub const Lowering = struct {
             if (inner == .unresolved) return .unresolved;
             return self.module.types.ptrTo(inner);
         }
-        if (self.inferring_decl != null and lower_returns.refuseCircularBinder(self, node)) return .unresolved;
+        if (self.inferring_decl != null and lower_returns.namesOpenBinder(self, node)) return .unresolved;
         // Pack-index in a type position: `$<pack>[<lit>]` resolves to the
         // i-th element type of the active pack binding — what parametric
         // trampoline bodies (`(*void, $args[0]) -> $args[1]`) in stdlib's
