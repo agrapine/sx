@@ -1,5 +1,6 @@
 const std = @import("std");
 const lower_template = @import("template.zig");
+const lower_comptime = @import("comptime.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
 const contracts = @import("../../contracts.zig");
@@ -1083,9 +1084,11 @@ fn lowerGenericDispatch(self: *Lowering, fd: *const ast.FnDecl, early_name: []co
     if (isPackFn(fd)) {
         // Protocol packs (`..$xs/P`) and comptime type-packs
         // (`..$args`) both monomorphize per call shape.
-        return self.lowerPackFnCall(fd, c, written_order);
+        return self.lowerPackFnCallNamed(fd, early_name, c, null, written_order);
     }
     if (hasComptimeParams(fd)) {
+        if (self.local_templates.get(early_name)) |env|
+            return lower_comptime.lowerLocalTemplateCall(self, fd, c, written_order, env);
         return self.lowerComptimeCall(fd, c, written_order);
     }
     // Early detection of generic function calls — skip arg lowering for type params
@@ -1094,7 +1097,8 @@ fn lowerGenericDispatch(self: *Lowering, fd: *const ast.FnDecl, early_name: []co
     // A selected author is never generic (`isPlainFreeFn` excludes
     // `type_params > 0`), so this branch fires only on the winner.
     if (fd.type_params.len > 0 and !shadowed) {
-        if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
+        const callee_name = if (c.callee.data == .identifier) c.callee.data.identifier.name else fd.name;
+        if (typeFunctionCallValue(self, callee_name, fd, c)) |ty| return ty;
         if (self.expandSpreadArgNodes(c.args)) |expanded| {
             const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
             return self.lowerCall(&syn_call);
@@ -1102,7 +1106,7 @@ fn lowerGenericDispatch(self: *Lowering, fd: *const ast.FnDecl, early_name: []co
         // Monomorphization binds args by parameter position and drops
         // the rest, so the count has to answer for itself here — the
         // arity check the main dispatch runs is downstream of this arm.
-        if (self.checkCallArity(fd, c.callee.data.identifier.name, c.args.len, false, c.callee.span)) return self.poison(.unresolved);
+        if (self.checkCallArity(fd, callee_name, c.args.len, false, c.callee.span)) return self.poison(.unresolved);
         const types_explicit = self.genericResolver().typesPassedExplicitly(fd, c.args);
         // Resolve the DECLARED param demands up front — in the callee's
         // source, with $T bindings inferred from the arg nodes — and
@@ -1619,6 +1623,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         else => null,
     };
     const callee_value = calleeBeforeArgs(self, c, qualified_call_verdict, bare_author_verdict);
+    if (callee_value) |cv| if (lower_template.of(self, cv.ty)) |tmpl| {
+        if (lowerGenericDispatch(self, tmpl.decl, tmpl.name, c, written_order, false)) |ref| return ref;
+    };
     // Running PARAMETER index: a spread expands one
     // AST arg into N lowered args, so the AST loop index stops matching the
     // callee's parameter positions after any spread. `param_idx` advances by
@@ -3147,6 +3154,8 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);
+    const local = self.local_templates.get(base_name);
+    if (local) |env| env.bind(&bindings);
     const mangled_name = self.genericResolver().mangleGenericName(base_name, fd, &bindings, null);
 
     const instance = blk: {
@@ -3156,7 +3165,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
             .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
-        break :blk self.monomorphizeFunction(fd, mangled_name, &bindings, null);
+        break :blk lower_generic.monomorphize(self, fd, mangled_name, &bindings, null, local);
     };
     if (instance) |fid| {
         const func = &self.module.functions.items[@intFromEnum(fid)];

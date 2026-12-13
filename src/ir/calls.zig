@@ -149,6 +149,7 @@ pub const CallResolver = struct {
     /// VALUE of type `ty` types. `target` names the value; a callable nominal
     /// names its own `call` instead, because that is what lowering dispatches.
     fn callableValuePlan(self: CallResolver, ty: TypeId, target: CallPlan.Target, c: *const ast.Call) ?CallPlan {
+        if (lower_template.of(self.l, ty)) |tmpl| return self.templatePlan(tmpl, c);
         return switch (self.l.callableShapeOf(ty) orelse return null) {
             .unique => |u| .{
                 .kind = .closure,
@@ -177,6 +178,15 @@ pub const CallResolver = struct {
         };
     }
 
+    fn templatePlan(self: CallResolver, tmpl: lower_template.Template, c: *const ast.Call) CallPlan {
+        return .{
+            .kind = .generic_fn,
+            .return_type = self.l.genericResolver().inferReturn(tmpl.decl, c, self.l.local_templates.get(tmpl.name)),
+            .target = .{ .named = tmpl.name },
+            .expands_defaults = defaultsFor(tmpl.decl, c.args.len),
+        };
+    }
+
     fn localCallablePlan(self: CallResolver, name: []const u8, c: *const ast.Call) ?CallPlan {
         const scope = self.l.scope orelse return null;
         const binding = scope.lookupPtr(name) orelse return null;
@@ -197,12 +207,7 @@ pub const CallResolver = struct {
                 }
                 break :blk scoped;
             };
-            if (lower_template.named(self.l, bare_name)) |tmpl| return .{
-                .kind = .generic_fn,
-                .return_type = self.l.genericResolver().inferGenericReturnType(tmpl.decl, c),
-                .target = .{ .named = tmpl.name },
-                .expands_defaults = defaultsFor(tmpl.decl, c.args.len),
-            };
+            if (lower_template.named(self.l, bare_name)) |tmpl| return self.templatePlan(tmpl, c);
             if (contracts.isTypeConstructor(bare_name)) {
                 return refl(bare_name, .type_value);
             }

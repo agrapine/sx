@@ -1420,7 +1420,20 @@ pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDe
     };
     var bindings = std.ArrayList(instances.Argument).empty;
     defer bindings.deinit(self.alloc);
-    if (self.type_bindings) |*in_force| instances.appendBindings(self.alloc, &bindings, in_force);
+    if (self.type_bindings) |*in_force| {
+        instances.appendBindings(self.alloc, &bindings, in_force);
+        // A body can return this function. Its inferred result is not part
+        // of the identity of the declaration that determines that result.
+        if (self.return_binder_decl) |owner| {
+            var n: usize = 0;
+            for (bindings.items) |arg| {
+                if (lower_decl.bodyBindsReturnBinder(self, owner, arg.binding.name)) continue;
+                bindings.items[n] = arg;
+                n += 1;
+            }
+            bindings.items.len = n;
+        }
+    }
     const declared = self.local_fn_names.getOrPut(.{ .decl = fd, .owner = lower_closure.lambdaOwner(self), .bindings = bindings.items }) catch @panic("out of memory");
     if (!declared.found_existing) {
         declared.key_ptr.bindings = instances.ownArguments(self.alloc, bindings.items);

@@ -71,12 +71,15 @@ pub fn Cache(comptime Value: type) type {
 }
 
 pub fn appendBindings(alloc: std.mem.Allocator, arguments: *std.ArrayList(Argument), bindings: *const std.StringHashMap(types.TypeId)) void {
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(alloc);
-    var it = bindings.keyIterator();
-    while (it.next()) |name| names.append(alloc, name.*) catch @panic("out of memory");
-    std.mem.sort([]const u8, names.items, {}, lessThan);
-    for (names.items) |name| arguments.append(alloc, .{ .binding = .{ .name = name, .ty = bindings.get(name).? } }) catch @panic("out of memory");
+    const start = arguments.items.len;
+    arguments.ensureUnusedCapacity(alloc, bindings.count()) catch @panic("out of memory");
+    var it = bindings.iterator();
+    while (it.next()) |entry| arguments.appendAssumeCapacity(.{ .binding = .{ .name = entry.key_ptr.*, .ty = entry.value_ptr.* } });
+    if (bindings.count() > 1) std.mem.sort(Argument, arguments.items[start..], {}, bindingLessThan);
+}
+
+fn bindingLessThan(_: void, a: Argument, b: Argument) bool {
+    return lessThan({}, a.binding.name, b.binding.name);
 }
 
 pub fn lessThan(_: void, a: []const u8, b: []const u8) bool {

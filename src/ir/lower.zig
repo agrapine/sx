@@ -1143,6 +1143,7 @@ pub const Lowering = struct {
     /// (`lower/template.zig`).
     templates: std.AutoHashMap(TypeId, lower_template.Template),
     template_types: std.AutoHashMap(*const ast.FnDecl, TypeId),
+    local_templates: std.StringHashMapUnmanaged(*lower_template.Local) = .empty,
     template_aliases: std.StringHashMap(TypeId),
     next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
@@ -3922,12 +3923,8 @@ pub const Lowering = struct {
         return path;
     }
 
-    /// The function a qualified member selects when an `@`-rooted scope
-    /// declares it. Its member name is not its name, so a lookup of that name
-    /// finds another function (`@comptime.malloc` is not libc `malloc`).
-    pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
-        const fd = self.selectedFunction(member) orelse return null;
-        return if (self.atScopePath(fd) != null) fd else null;
+    pub fn isAtScopedFunction(self: *Lowering, fd: *const ast.FnDecl) bool {
+        return self.atScopePath(fd) != null;
     }
 
     /// The intrinsic a getter of an `@`-rooted scope reads

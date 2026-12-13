@@ -332,7 +332,8 @@ pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
 /// The instance `fd`'s body forms its literals under: its declaration and,
 /// for a generic or body-local one, the type bindings in force, and for an
 /// inline call the comptime arguments it takes. Null for a declaration the
-/// index does not hold.
+/// index does not hold. Only call inputs identify the instance. Its inferred
+/// return can itself be a literal of this instance.
 pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     var arguments = std.ArrayList(instances.Argument).empty;
@@ -745,14 +746,6 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Answer {
 
 fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
-    const saved_decl = self.inferring_decl;
-    const saved_use = self.open_binder_use;
-    self.inferring_decl = if (openReturn(self, fd) != null) fd else null;
-    self.open_binder_use = null;
-    defer {
-        self.inferring_decl = saved_decl;
-        self.open_binder_use = saved_use;
-    }
     const saved_call = self.inline_call;
     self.inline_call = callReadBy(self, fd);
     defer self.inline_call = saved_call;
@@ -760,6 +753,15 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer arguments.deinit(self.alloc);
     const key = declarationKey(self, fd, &arguments);
     if (key) |k| if (self.inferred_returns.get(k)) |answer| return answer;
+    const saved_decl = self.inferring_decl;
+    const saved_use = self.open_binder_use;
+    const open = openReturn(self, fd) != null;
+    self.inferring_decl = if (open) fd else null;
+    self.open_binder_use = null;
+    defer {
+        self.inferring_decl = saved_decl;
+        self.open_binder_use = saved_use;
+    }
     const saved_context = self.lexicalContext();
     defer self.restoreLexicalContext(saved_context);
     self.setFunctionContext(fd);
@@ -785,11 +787,14 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
         self.pack_arg_types = saved_pat;
     }
     const saved_forming = self.forming_instance;
-    self.forming_instance = formingInstance(self, fd);
+    self.forming_instance = if (fd.type_params.len > 0 and key != null)
+        instanceOwner(self, key.?)
+    else
+        formingInstance(self, fd);
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    const answer = infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    const answer = infer(self, fd.body, fd.is_arrow or binder != null or open, &root, key, sig);
     if (answer) |a| if (a == .untyped) if (self.open_binder_use) |use| refuseCircularBinder(self, fd, use);
     return answer;
 }
@@ -807,16 +812,16 @@ pub fn namesOpenBinder(self: *Lowering, node: *const Node) bool {
         else => return false,
     };
     const rtn = openReturn(self, fd) orelse return false;
-    var binders = std.ArrayList(*const Node).empty;
-    defer binders.deinit(self.alloc);
-    _ = openBinder(self, fd, rtn, &binders);
-    for (binders.items) |b| {
-        if (!std.mem.eql(u8, b.data.type_expr.name, name)) continue;
-        if (b == node) return false;
-        if (self.open_binder_use == null) self.open_binder_use = node;
-        return true;
-    }
-    return false;
+    const binder = if (rtn.data == .type_expr) rtn else blk: {
+        var binders = std.ArrayList(*const Node).empty;
+        defer binders.deinit(self.alloc);
+        _ = openBinder(self, fd, rtn, &binders);
+        for (binders.items) |b| if (std.mem.eql(u8, b.data.type_expr.name, name)) break :blk b;
+        return false;
+    };
+    if (binder == node or !std.mem.eql(u8, binder.data.type_expr.name, name)) return false;
+    if (self.open_binder_use == null) self.open_binder_use = node;
+    return true;
 }
 
 fn refuseCircularBinder(self: *Lowering, fd: *const ast.FnDecl, use: *const Node) void {
@@ -901,11 +906,11 @@ fn openBinderOfSignature(self: *Lowering, fd: *const ast.FnDecl, params: []const
 /// recovered. An extern has no body, so nothing binds its binders.
 pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer {
     const rtn = openReturn(self, fd) orelse return .of(raw);
+    if (rtn.data == .type_expr and fd.extern_export != .extern_) return .of(raw);
     var binders = std.ArrayList(*const Node).empty;
     defer binders.deinit(self.alloc);
     const first = openBinder(self, fd, rtn, &binders).?;
     if (fd.extern_export == .extern_) return .{ .unbound = .{ .binder = first.data.type_expr.name, .value = .void } };
-    if (rtn.data == .type_expr) return .of(raw);
     const value = switch (raw) {
         .type => |ty| ty,
         .untyped => |span| return .{ .untyped = span },
@@ -932,6 +937,7 @@ pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer
 pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
     if (self.diagnostics == null) return;
     const rtn = openReturn(self, fd) orelse return;
+    if (rtn.data == .type_expr and rtn.data.type_expr.protocol_constraints.len == 0) return;
     var binders = std.ArrayList(*const Node).empty;
     defer binders.deinit(self.alloc);
     _ = openBinder(self, fd, rtn, &binders);
