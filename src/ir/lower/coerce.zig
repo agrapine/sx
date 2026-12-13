@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
@@ -618,6 +619,11 @@ pub fn protocolToAnyView(self: *Lowering, operand: Ref) Ref {
 /// An any view borrows exact typed storage. Addressable lvalues retain their
 /// address; other values spill to storage that lives for the enclosing frame.
 pub fn boxAnyOf(self: *Lowering, val: Ref, src_ty: TypeId, node: ?*const Node) Ref {
+    if (lower_template.of(self, src_ty) != null) {
+        const cs = self.builder.current_span;
+        _ = lower_template.refuseConversion(self, src_ty, .any, if (node) |n| n.span else .{ .start = cs.start, .end = cs.end });
+        return nullAny(self);
+    }
     // Protocol and open-set views retain the concrete referent identity (§7.3).
     if (self.getProtocolInfo(src_ty) != null) return protocolToAnyView(self, val);
     if (self.isOpenSet(src_ty)) return self.openSetAnyView(src_ty, val, node);
@@ -1867,6 +1873,13 @@ fn unmodeledCoercion(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, 
 
 pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
     if (self.isRecovery(val)) return self.recoveryAt(val, dst_ty);
+    if (src_ty != dst_ty and lower_template.of(self, src_ty) != null) {
+        const cs = self.builder.current_span;
+        if (lower_template.refuseConversion(self, src_ty, dst_ty, .{ .start = cs.start, .end = cs.end })) {
+            self.assignability_error_count += 1;
+            return self.builder.constUndef(dst_ty);
+        }
+    }
     if (mode == .implicit) {
         const cs = self.builder.current_span;
         const span = ast.Span{ .start = cs.start, .end = cs.end };

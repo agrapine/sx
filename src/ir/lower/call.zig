@@ -3255,6 +3255,7 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (integers) |values| if (values.contains(tp.name)) continue;
+        if (generics_mod.GenericResolver.introducedByAlternative(fd, tp.name)) continue;
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         }
