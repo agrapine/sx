@@ -392,7 +392,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .optional_type_expr,
         .error_type_expr,
         .function_type_expr,
-            .bound_alternatives,
+        .bound_alternatives,
         .closure_type_expr,
         .tuple_type_expr,
         .return_type_expr,

@@ -1231,6 +1231,9 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
                 break :blk null;
             },
         };
+        // A pattern that names a binder another alternative of a bound
+        // introduces, and the selected one left unbound, matches nothing.
+        if (namesUnboundAlternativeBinder(self, pat, tb)) continue;
         if (pname) |name| {
             // A bound type binder names the type it is bound to.
             if (tb.get(name)) |bound| {
@@ -1244,6 +1247,37 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
         if (arm.pattern == null) return .{ .body = arm.body };
     }
     return .none_matched;
+}
+
+/// Whether the type pattern `pat` names a binder that an alternative of a
+/// bound in force introduces and `tb` leaves unbound.
+fn namesUnboundAlternativeBinder(self: *Lowering, pat: *const Node, tb: std.StringHashMap(TypeId)) bool {
+    const name = switch (pat.data) {
+        .identifier => |id| id.name,
+        .type_expr => |te| if (te.is_generic) return false else te.name,
+        .slice_type_expr => |st| return namesUnboundAlternativeBinder(self, st.element_type, tb),
+        .array_type_expr => |at| return namesUnboundAlternativeBinder(self, at.element_type, tb),
+        .optional_type_expr => |ot| return namesUnboundAlternativeBinder(self, ot.inner_type, tb),
+        .pointer_type_expr => |pt| return namesUnboundAlternativeBinder(self, pt.pointee_type, tb),
+        .many_pointer_type_expr => |mp| return namesUnboundAlternativeBinder(self, mp.element_type, tb),
+        .parameterized_type_expr => |pt| {
+            for (pt.args) |a| if (namesUnboundAlternativeBinder(self, a, tb)) return true;
+            return false;
+        },
+        .tuple_type_expr => |tt| {
+            for (tt.field_types) |f| if (namesUnboundAlternativeBinder(self, f, tb)) return true;
+            return false;
+        },
+        .function_type_expr => |ft| {
+            for (ft.param_types) |p| if (namesUnboundAlternativeBinder(self, p, tb)) return true;
+            return if (ft.return_type) |rt| namesUnboundAlternativeBinder(self, rt, tb) else false;
+        },
+        else => return false,
+    };
+    if (tb.contains(name)) return false;
+    if (self.return_binder_decl) |fd| if (lower_decl.returnWritesBinder(fd, name)) return true;
+    if (self.current_fn_decl) |fd| if (generics_mod.GenericResolver.introducedByAlternative(fd, name)) return true;
+    return false;
 }
 
 /// The first binder in the type pattern `pat` that carries a bound.

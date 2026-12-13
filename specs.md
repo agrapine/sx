@@ -2882,6 +2882,11 @@ sum :: (a: $T, b: T) -> T {
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
   back none, or one the return type cannot match — is refused at the return type, and so
   is any return binder on an `@extern`, which has no body.
+- A binder the return writes names a type in the body once the return is
+  answered: `twice :: (x: i64) -> $R { print("{}", @typeName(R)); return x * 2; }`
+  prints `i64`. The body may read it before its `return`, but not to type the value
+  that answers it: `x : R = n; return x;` is an error, since `R` takes its type
+  from that value.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
@@ -2896,6 +2901,30 @@ sum :: (a: $T, b: T) -> T {
   ```
 - A binder written under `*` takes a `[*]U` argument as the `*U` it converts to: `p: *$T`
   given `*xs[i]` binds `T` to the element type.
+
+#### A generic function as a value
+
+A generic function named as a value, `f := id`, is its declaration and the
+environment it is declared in, at compile time. Its type is a type of its own,
+one per declaration in every scope and module that names it, and it takes no
+storage. A local `:=` binding, an alias (`same :: id;`), a comptime argument
+(`pass(id)` with `pass :: ($f) -> $R { return f; }`), a returned value and a
+forwarded one keep the declaration, and each call through them specializes it
+at the call's own types:
+
+```sx
+id    :: (x: $T) -> T { x }
+pass  :: ($f) -> $R { return f; }
+apply :: ($f, x: $T) -> $R { return f(x); }
+
+f := id;
+g := pass(f);
+print("{} {} {}\n", f(42), g("hi"), apply(g, true));   // 42 hi true
+```
+
+A use that needs a runtime value of one is an error: a slot of another type,
+`any`, or a runtime choice between two of them (`if c then id else twice`).
+A function that is not generic keeps its function-pointer value.
 
 #### Generic bounds
 
@@ -2925,6 +2954,39 @@ takes its type arguments in the bound — `$B/@BuildBlock(View)`,
 introduce a binder of its own, with its own bounds: `$I/@Init($V/Drawable)`.
 
 `is` is not bound-head grammar: a bound is written with `/`.
+
+**Alternatives.** A bound may list alternatives with `|`:
+`$F/void | $R | () -> R | (R, !$E)`. An alternative is a type, a shape that
+captures binders, or a bare binder, and the binder satisfies the bound when its
+type matches one of them. The alternatives constrain one specialization: a
+concrete alternative is tried before a structural capture, and a capture before
+a bare binder; alternatives of one rank are tried in written order. A name
+introduced in any alternative may be written bare in another (`R` in
+`() -> R`), and the selected alternative binds each name it holds from its
+place in the binder's type: `() -> R` binds `R` to the result of a callable. A
+name written twice binds one type, and a failed alternative binds nothing. A
+type that matches no alternative is an error at the bound. A name that only an
+alternative which was not selected binds names no type, and a use of it on the
+path the body lowers is an error. In a parameter (`x: $T/i64 | []$E`) no
+argument binds `E`: the selected alternative does. A match on a binder of the
+function's own return selects its arm at compile time:
+
+```sx
+shape :: (x: $T) -> $F/void | $R | () -> R | (R, !$E) {
+    s := match F {
+        case void: "void";
+        case R: @typeName(R);
+        case () -> R: @typeName(R);
+        else: @typeName(E);
+    };
+    return x;
+}
+shape(42);     // F = i64: `$R` binds R = i64, and `case R:` is selected
+shape(seven);  // F = () -> i64: `() -> R` binds R = i64
+```
+
+`|` after a bound opens an alternative except in a closure literal's
+parameter list, where it closes the list.
 
 **A function-type head is `/` plus a function type.** The `->` belongs to the
 head, so `$F/(i64)` is an error naming `$F/(i64) -> void`, and no extra
@@ -5272,9 +5334,23 @@ match lowers to nothing (the runtime form's skip-to-merge, statically). A
 `@error(…)` arm fires only when SELECTED — the un-selected case is
 the target-match discipline. The static classifier mirrors the runtime tag
 switch arm for arm, and `case interface:` claims the interface types.
-A constraint matches no arm of either classifier. The selected arm lowers in
-statement position, so value-producing arms use explicit `return`. A
-NON-inline type match keeps its runtime tag-switch semantics.
+A constraint matches no arm of either classifier. An `inline match` is also
+an expression: `s := inline match T { case i64: "int"; else: "other"; };`
+takes the value of the selected arm, and only that arm types the match. A
+NON-inline type match keeps its runtime tag-switch semantics, except a match
+on a binder of the function's own return (see Generic Functions), which
+selects its arm as `inline match` does.
+
+A type pattern that writes a binder is a **structural pattern**: it selects
+when `T` has the shape it spells, and each binder captures what `T` holds at
+its place. `case []$E:` takes a slice and binds its element, `case [3]$E:` an
+array of three, `case ?$O:` an optional and its payload, `case *$P:` a pointer
+and its pointee, `case Box($B):` an instance of `Box` and its type argument,
+and `case $S:` any type. A capture names a type only in the body of its arm. A
+name written twice binds one type: `case ($A) -> A:` takes a callable whose
+result is its argument's type. A failed pattern binds nothing, and the next arm
+is tried. A binder in a pattern takes no bound (`case []$E/Ord:` is an error),
+and a pattern that captures through no shape (`case !$E:`) is an error.
 
 A function-type pattern that writes a binder is a **callable pattern**.
 `case () -> $U:` selects when `T` satisfies the callable bound
@@ -5282,11 +5358,10 @@ A function-type pattern that writes a binder is a **callable pattern**.
 `Closure`, or a nominal with a function-type impl. It takes as many arguments
 as the pattern passes, each of the type the pattern passes. Each binder takes
 its type from `T` as it does from a call argument, so a failable result binds
-whole with its channel: `() -> (i64, !E)` binds `U` to `(i64, !E)`. A binder
-names a type only in the body of its arm. No other pattern binds: in
-`case []$E:`, `E` names no type. A callable of another arity or other
-parameter types does not match, and the next arm is tried. A function-type
-pattern that writes no binder (`case () -> i64:`) names one type.
+whole with its channel: `() -> (i64, !E)` binds `U` to `(i64, !E)`, and
+`() -> ($U, !$Err)` binds `U` to `i64` and `Err` to `E`. A callable of another
+arity or other parameter types does not match. A function-type pattern that
+writes no binder (`case () -> i64:`) names one type.
 
 A function whose return is inferred (`-> $R`) takes it from the arm the match
 selects. A `return` in an arm that is not selected has no effect on the type:
