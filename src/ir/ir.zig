@@ -67,6 +67,7 @@ pub const compiler_lib = @import("compiler_lib.zig");
 pub const reachability = @import("reachability.zig");
 pub const comptime_async = @import("comptime_async.zig");
 pub const comptime_vm = @import("comptime_vm.zig");
+pub const serialize = @import("serialize.zig");
 pub const emit_llvm = @import("emit_llvm.zig");
 pub const LLVMEmitter = emit_llvm.LLVMEmitter;
 

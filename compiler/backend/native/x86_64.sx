@@ -1,0 +1,2111 @@
+// Unoptimized zero-libc Linux x86_64 native backend over SXIR v1.
+// Uses a uniform stack-argument internal ABI so direct calls, indirect calls,
+// vtable thunks, and built-in raw-syscall runtime stubs share one convention.
+
+x86_64 :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/native/elf64.sx";
+    @import "compiler/backend/native/layout.sx";
+
+    RAX : u8 : 0;
+    RCX : u8 : 1;
+    RDX : u8 : 2;
+    RBX : u8 : 3;
+    RSP : u8 : 4;
+    RBP : u8 : 5;
+    RSI : u8 : 6;
+    RDI : u8 : 7;
+    R8  : u8 : 8;
+    R9  : u8 : 9;
+    R10 : u8 : 10;
+    R11 : u8 : 11;
+
+    CodeRelocKind :: enum u8 {
+        call_rel32 = 0;   // 32-bit PC-relative call to funcId
+        func_abs64 = 1;   // 64-bit absolute vaddr of funcId
+        global_abs64 = 2; // 64-bit absolute vaddr of globalId
+        rt_abs64 = 3;     // 64-bit absolute vaddr of dataVaddr + addend
+    }
+
+    CodeReloc :: struct {
+        codeOff: i64;
+        kind: CodeRelocKind;
+        targetId: u32;
+        addend: u64 = 0;
+    }
+
+    BlockPatch :: struct {
+        codeOff: i64;
+        targetBlock: u32;
+    }
+
+    Emitter :: struct {
+        m: *sxir.Module;
+        img: *layout.ImageData;
+        code: List(u8) = .{};
+        rodataVaddr: u64 = 0;
+        codeBaseOff: u64 = 0;
+        funcCodeOffs: List(?i64) = .{};
+        relocs: List(CodeReloc) = .{};
+        err: ?string = null;
+
+        setErr :: (self: *Emitter, msg: string) {
+            if self.err == null { self.err = msg; }
+        }
+
+        b :: (self: *Emitter, v: u8) { self.code.append(v); }
+
+        emitU32 :: (self: *Emitter, v: u32) {
+            self.code.append((v & 0xFF) as u8);
+            self.code.append(((v >> 8) & 0xFF) as u8);
+            self.code.append(((v >> 16) & 0xFF) as u8);
+            self.code.append(((v >> 24) & 0xFF) as u8);
+        }
+
+        emitI32 :: (self: *Emitter, v: i32) {
+            self.emitU32(@reinterpret(u32, v));
+        }
+
+        emitU64 :: (self: *Emitter, v: u64) {
+            self.emitU32((v & 0xFFFFFFFF) as u32);
+            self.emitU32(((v >> 32) & 0xFFFFFFFF) as u32);
+        }
+
+        patchI32 :: (self: *Emitter, off: i64, v: i32) {
+            u := @reinterpret(u32, v);
+            self.code.items[off + 0] = (u & 0xFF) as u8;
+            self.code.items[off + 1] = ((u >> 8) & 0xFF) as u8;
+            self.code.items[off + 2] = ((u >> 16) & 0xFF) as u8;
+            self.code.items[off + 3] = ((u >> 24) & 0xFF) as u8;
+        }
+
+        patchU64 :: (self: *Emitter, off: i64, v: u64) {
+            layout.writeU64At(*self.code, off, v);
+        }
+
+        rex :: (self: *Emitter, w: u8, r: u8, x: u8, bb: u8) {
+            self.b(0x40 | (w << 3) | (r << 2) | (x << 1) | bb);
+        }
+
+        modrm :: (self: *Emitter, mod: u8, reg: u8, rm: u8) {
+            self.b((mod << 6) | ((reg & 7) << 3) | (rm & 7));
+        }
+
+        movImm64 :: (self: *Emitter, dst: u8, val: u64) {
+            self.rex(1, 0, 0, dst >> 3);
+            self.b(0xB8 + (dst & 7));
+            self.emitU64(val);
+        }
+
+        movReg :: (self: *Emitter, dst: u8, src: u8) {
+            self.rex(1, src >> 3, 0, dst >> 3);
+            self.b(0x89);
+            self.modrm(3, src, dst);
+        }
+
+        loadRbp :: (self: *Emitter, dst: u8, disp: i32) {
+            self.rex(1, dst >> 3, 0, 0);
+            self.b(0x8B);
+            self.modrm(2, dst, RBP);
+            self.emitI32(disp);
+        }
+
+        storeRbp :: (self: *Emitter, disp: i32, src: u8) {
+            self.rex(1, src >> 3, 0, 0);
+            self.b(0x89);
+            self.modrm(2, src, RBP);
+            self.emitI32(disp);
+        }
+
+        leaRbp :: (self: *Emitter, dst: u8, disp: i32) {
+            self.rex(1, dst >> 3, 0, 0);
+            self.b(0x8D);
+            self.modrm(2, dst, RBP);
+            self.emitI32(disp);
+        }
+
+        leaRsp :: (self: *Emitter, dst: u8, disp: i32) {
+            self.rex(1, dst >> 3, 0, 0);
+            self.b(0x8D);
+            self.modrm(2, dst, RSP);
+            self.b(0x24);
+            self.emitI32(disp);
+        }
+
+        // Load `size` bytes (1, 2, 4, or 8) from `[base]` into `dst` (zero-extended).
+        // `base` must not be RSP/RBP/R12/R13.
+        loadMem :: (self: *Emitter, dst: u8, base: u8, size: i64) {
+            if size >= 8 {
+                self.rex(1, dst >> 3, 0, base >> 3);
+                self.b(0x8B);
+                self.modrm(0, dst, base);
+            } else if size == 4 {
+                self.rex(0, dst >> 3, 0, base >> 3);
+                self.b(0x8B);
+                self.modrm(0, dst, base);
+            } else if size == 2 {
+                self.rex(1, dst >> 3, 0, base >> 3);
+                self.b(0x0F);
+                self.b(0xB7);
+                self.modrm(0, dst, base);
+            } else if size == 1 {
+                self.rex(1, dst >> 3, 0, base >> 3);
+                self.b(0x0F);
+                self.b(0xB6);
+                self.modrm(0, dst, base);
+            }
+        }
+
+        // Store `size` bytes (1, 2, 4, or 8) from `src` into `[base]`.
+        storeMem :: (self: *Emitter, base: u8, src: u8, size: i64) {
+            if size >= 8 {
+                self.rex(1, src >> 3, 0, base >> 3);
+                self.b(0x89);
+                self.modrm(0, src, base);
+            } else if size == 4 {
+                self.rex(0, src >> 3, 0, base >> 3);
+                self.b(0x89);
+                self.modrm(0, src, base);
+            } else if size == 2 {
+                self.b(0x66);
+                self.rex(0, src >> 3, 0, base >> 3);
+                self.b(0x89);
+                self.modrm(0, src, base);
+            } else if size == 1 {
+                self.rex(0, src >> 3, 0, base >> 3);
+                self.b(0x88);
+                self.modrm(0, src, base);
+            }
+        }
+
+        // Copy `RCX` bytes from `[RSI]` to `[RDI]`, handling overlap; preserves RAX.
+        emitMemMove :: (self: *Emitter) {
+            self.b(0x48); self.b(0x85); self.b(0xC9); // test rcx, rcx
+            self.b(0x74);
+            donePatch1 := self.code.len;
+            self.b(0);
+            self.b(0x48); self.b(0x39); self.b(0xF7); // cmp rdi, rsi
+            self.b(0x76);
+            fwdPatch := self.code.len;
+            self.b(0);
+            // Backward copy when dst > src
+            self.b(0x48); self.b(0x01); self.b(0xCF); // add rdi, rcx
+            self.b(0x48); self.b(0x01); self.b(0xCE); // add rsi, rcx
+            bwdAt := self.code.len;
+            self.b(0x48); self.b(0xFF); self.b(0xCF); // dec rdi
+            self.b(0x48); self.b(0xFF); self.b(0xCE); // dec rsi
+            self.loadMem(RDX, RSI, 1);
+            self.storeMem(RDI, RDX, 1);
+            self.b(0x48); self.b(0xFF); self.b(0xC9); // dec rcx
+            self.b(0x75);
+            self.b(((bwdAt - (self.code.len + 1)) & 0xFF) as u8);
+            self.b(0xEB);
+            donePatch2 := self.code.len;
+            self.b(0);
+            // Forward copy when dst <= src
+            fwdAt := self.code.len;
+            self.code.items[fwdPatch] = (fwdAt - fwdPatch - 1) as u8;
+            self.b(0xF3); self.b(0xA4); // rep movsb
+            doneAt := self.code.len;
+            self.code.items[donePatch1] = (doneAt - donePatch1 - 1) as u8;
+            self.code.items[donePatch2] = (doneAt - donePatch2 - 1) as u8;
+        }
+
+        // Copy `size` bytes from [RSI] to [RDI]; clobbers RDI, RSI, RCX.
+        emitCopyBytes :: (self: *Emitter, size: i64) {
+            if size <= 0 { return; }
+            self.movImm64(RCX, size as u64);
+            self.b(0xF3); self.b(0xA4); // rep movsb
+        }
+
+        // Zero `size` bytes at [RDI]; clobbers RDI, RAX, RCX.
+        emitZeroBytes :: (self: *Emitter, size: i64) {
+            if size <= 0 { return; }
+            self.b(0x31); self.b(0xC0); // xor eax, eax
+            self.movImm64(RCX, size as u64);
+            self.b(0xF3); self.b(0xAA); // rep stosb
+        }
+
+        emitRtAddr :: (self: *Emitter, dst: u8, rtOff: u64) {
+            self.rex(1, 0, 0, dst >> 3);
+            self.b(0xB8 + (dst & 7));
+            patchOff := self.code.len;
+            self.emitU64(0);
+            self.relocs.append(.{ codeOff = patchOff, kind = .rt_abs64, targetId = 0, addend = rtOff });
+        }
+
+        emitGlobalAddr :: (self: *Emitter, dst: u8, gid: u32) {
+            self.rex(1, 0, 0, dst >> 3);
+            self.b(0xB8 + (dst & 7));
+            patchOff := self.code.len;
+            self.emitU64(0);
+            self.relocs.append(.{ codeOff = patchOff, kind = .global_abs64, targetId = gid });
+        }
+
+        emitFuncAddr :: (self: *Emitter, dst: u8, fid: u32) {
+            self.rex(1, 0, 0, dst >> 3);
+            self.b(0xB8 + (dst & 7));
+            patchOff := self.code.len;
+            self.emitU64(0);
+            self.relocs.append(.{ codeOff = patchOff, kind = .func_abs64, targetId = fid });
+        }
+
+        emitCallFunc :: (self: *Emitter, fid: u32) {
+            self.b(0xE8);
+            patchOff := self.code.len;
+            self.emitI32(0);
+            self.relocs.append(.{ codeOff = patchOff, kind = .call_rel32, targetId = fid });
+        }
+
+        // Sign-extend low `bytes` of RAX into 64-bit RAX.
+        signExtendRax :: (self: *Emitter, bytes: i64) {
+            if bytes == 1 {
+                self.b(0x48); self.b(0x0F); self.b(0xBE); self.b(0xC0); // movsx rax, al
+            } else if bytes == 2 {
+                self.b(0x48); self.b(0x0F); self.b(0xBF); self.b(0xC0); // movsx rax, ax
+            } else if bytes == 4 {
+                self.b(0x48); self.b(0x63); self.b(0xC0); // movsxd rax, eax
+            }
+        }
+
+        // Zero-extend low `bytes` of RAX into 64-bit RAX.
+        zeroExtendRax :: (self: *Emitter, bytes: i64) {
+            if bytes == 1 {
+                self.b(0x48); self.b(0x0F); self.b(0xB6); self.b(0xC0); // movzx rax, al
+            } else if bytes == 2 {
+                self.b(0x48); self.b(0x0F); self.b(0xB7); self.b(0xC0); // movzx rax, ax
+            } else if bytes == 4 {
+                self.b(0x89); self.b(0xC0); // mov eax, eax
+            }
+        }
+
+        // Normalize scalar in RAX according to `ty`'s width and signedness.
+        normalizeScalarRax :: (self: *Emitter, ty: u32) {
+            sz := sxir.typeSize(self.m, ty);
+            if sz <= 0 or sz >= 8 { return; }
+            if sxir.isSignedInt(self.m, ty) {
+                self.signExtendRax(sz);
+            } else {
+                self.zeroExtendRax(sz);
+            }
+        }
+
+        // Load scalar ref into `dst` (normalized to 64 bits for integers).
+        loadScalarRef :: (self: *Emitter, fl: *layout.FrameLayout, dst: u8, r: u32) {
+            off := -(fl.refOffs.items[r as i64] as i32);
+            self.loadRbp(dst, off);
+        }
+
+        // Store `src` into ref slot `r`.
+        storeScalarRef :: (self: *Emitter, fl: *layout.FrameLayout, r: u32, src: u8) {
+            off := -(fl.refOffs.items[r as i64] as i32);
+            self.storeRbp(off, src);
+        }
+
+        // Emit standard Linux syscall wrapper (reads args from [rbp+16..], sets errno on error).
+        emitSyscallStub :: (self: *Emitter, sysNum: u64, nArgs: i64) {
+            self.b(0x55);                               // push rbp
+            self.b(0x48); self.b(0x89); self.b(0xE5);   // mov rbp, rsp
+            if nArgs >= 1 { self.loadRbp(RDI, 16); }
+            if nArgs >= 2 { self.loadRbp(RSI, 24); }
+            if nArgs >= 3 { self.loadRbp(RDX, 32); }
+            if nArgs >= 4 { self.loadRbp(R10, 40); }
+            if nArgs >= 5 { self.loadRbp(R8, 48); }
+            if nArgs >= 6 { self.loadRbp(R9, 56); }
+            self.movImm64(RAX, sysNum);
+            self.b(0x0F); self.b(0x05);                 // syscall
+            // If -4095 <= rax < 0: errno = -rax; rax = -1
+            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);     // -4095
+            self.b(0x48); self.b(0x39); self.b(0xC8);   // cmp rax, rcx
+            self.b(0x72); self.b(0);                    // jb .ok (unsigned: < -4095 means non-error)
+            jbPatch := self.code.len - 1;
+            self.b(0x48); self.b(0xF7); self.b(0xD8);   // neg rax
+            self.emitRtAddr(RDX, layout.RT_ERRNO_OFF);
+            self.storeMem(RDX, RAX, 4);
+            self.movImm64(RAX, 0xFFFFFFFFFFFFFFFF);     // -1
+            self.code.items[jbPatch] = (self.code.len - jbPatch - 1) as u8;
+            self.b(0x5D);                               // pop rbp
+            self.b(0xC3);                               // ret
+        }
+
+        // Bump allocator over Linux mmap (syscall 9), aligned to 16 bytes.
+        emitMallocStub :: (self: *Emitter) {
+            self.b(0x55);
+            self.b(0x48); self.b(0x89); self.b(0xE5);
+            self.loadRbp(R8, 16); // size
+            self.b(0x49); self.b(0x83); self.b(0xC0); self.b(16); // add r8, 16 (guarantees >= 16)
+            self.b(0x49); self.b(0x83); self.b(0xE0); self.b(0xF0); // and r8, -16
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.loadMem(RAX, R9, 8);                   // rax = cur
+            self.movReg(RCX, RAX);
+            self.b(0x4C); self.b(0x01); self.b(0xC1);   // add rcx, r8 (new_cur)
+            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
+            self.loadMem(RDX, R10, 8);                  // rdx = end
+            self.b(0x48); self.b(0x39); self.b(0xD1);   // cmp rcx, rdx
+            self.b(0x0F); self.b(0x87);                 // ja .grow
+            growPatch := self.code.len;
+            self.emitI32(0);
+            self.b(0x48); self.b(0x85); self.b(0xC0);   // test rax, rax
+            self.b(0x0F); self.b(0x84);                 // jz .grow
+            growPatch2 := self.code.len;
+            self.emitI32(0);
+            // fast path: store new_cur, return old cur in rax
+            self.storeMem(R9, RCX, 8);
+            self.b(0x5D);
+            self.b(0xC3);
+            // .grow:
+            growAt := self.code.len;
+            self.patchI32(growPatch, (growAt - (growPatch + 4)) as i32);
+            self.patchI32(growPatch2, (growAt - (growPatch2 + 4)) as i32);
+            // chunk = max(r8, 1MB), page-aligned
+            self.movReg(RSI, R8);
+            self.movImm64(RAX, 1048576);
+            self.b(0x48); self.b(0x39); self.b(0xC6);   // cmp rsi, rax
+            self.b(0x0F); self.b(0x42); self.b(0xF0);   // cmovb rsi, rax
+            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095); // add rsi, 4095
+            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
+            self.b(0x48); self.b(0x21); self.b(0xC6);   // and rsi, rax
+            // Push r8 (size) and rsi (chunk) across syscall
+            self.b(0x41); self.b(0x50);                 // push r8
+            self.b(0x56);                               // push rsi
+            self.movImm64(RDI, 0);                      // addr = null
+            // rsi already = chunk
+            self.movImm64(RDX, 3);                      // PROT_READ | PROT_WRITE
+            self.movImm64(R10, 0x22);                   // MAP_PRIVATE | MAP_ANON
+            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);      // fd = -1
+            self.movImm64(R9, 0);                       // offset = 0
+            self.movImm64(RAX, 9);                      // SYS_mmap
+            self.b(0x0F); self.b(0x05);                 // syscall
+            self.b(0x5E);                               // pop rsi (chunk)
+            self.b(0x41); self.b(0x58);                 // pop r8 (size)
+            // Check mmap error (-4095..-1)
+            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
+            self.b(0x48); self.b(0x39); self.b(0xC8);   // cmp rax, rcx
+            self.b(0x72);                               // jb .ok
+            okPatch := self.code.len;
+            self.b(0);
+            self.movImm64(RAX, 0);
+            self.b(0x5D);
+            self.b(0xC3);
+            self.code.items[okPatch] = (self.code.len - okPatch - 1) as u8;
+            // Store cur = rax + r8, end = rax + rsi
+            self.movReg(RCX, RAX);
+            self.b(0x4C); self.b(0x01); self.b(0xC1);   // add rcx, r8
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.storeMem(R9, RCX, 8);
+            self.movReg(RDX, RAX);
+            self.b(0x48); self.b(0x01); self.b(0xF2);   // add rdx, rsi
+            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
+            self.storeMem(R10, RDX, 8);
+            self.b(0x5D);
+            self.b(0xC3);
+        }
+
+        // Generic Linux syscall(num, a1..a6) wrapper.
+        emitVarSyscallStub :: (self: *Emitter) {
+            self.b(0x55);                               // push rbp
+            self.b(0x48); self.b(0x89); self.b(0xE5);   // mov rbp, rsp
+            self.loadRbp(RAX, 16);
+            self.loadRbp(RDI, 24);
+            self.loadRbp(RSI, 32);
+            self.loadRbp(RDX, 40);
+            self.loadRbp(R10, 48);
+            self.loadRbp(R8, 56);
+            self.loadRbp(R9, 64);
+            self.b(0x0F); self.b(0x05);                 // syscall
+            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
+            self.b(0x48); self.b(0x39); self.b(0xC8);
+            self.b(0x72); self.b(0);
+            jbPatch := self.code.len - 1;
+            self.b(0x48); self.b(0xF7); self.b(0xD8);
+            self.emitRtAddr(RDX, layout.RT_ERRNO_OFF);
+            self.storeMem(RDX, RAX, 4);
+            self.movImm64(RAX, 0xFFFFFFFFFFFFFFFF);
+            self.code.items[jbPatch] = (self.code.len - jbPatch - 1) as u8;
+            self.b(0x5D);
+            self.b(0xC3);
+        }
+
+        // Aligned bump allocation over Linux mmap (syscall 9) for posix_memalign.
+        emitPosixMemalignStub :: (self: *Emitter) {
+            self.b(0x55);
+            self.b(0x48); self.b(0x89); self.b(0xE5);
+            self.loadRbp(R11, 24); // alignment
+            self.movImm64(RAX, 16);
+            self.b(0x49); self.b(0x39); self.b(0xC3); // cmp r11, rax
+            self.b(0x4C); self.b(0x0F); self.b(0x42); self.b(0xD8); // cmovb r11, rax
+            self.loadRbp(R8, 32); // size
+            self.b(0x49); self.b(0x83); self.b(0xC0); self.b(16); // add r8, 16
+            self.b(0x49); self.b(0x83); self.b(0xE0); self.b(0xF0); // and r8, -16
+            self.movReg(RCX, R11);
+            self.b(0x48); self.b(0xFF); self.b(0xC9); // dec rcx (align - 1)
+            self.movReg(RDX, RCX);
+            self.b(0x48); self.b(0xF7); self.b(0xD2); // not rdx (~(align - 1))
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.loadMem(RAX, R9, 8);
+            self.b(0x48); self.b(0x85); self.b(0xC0); // test rax, rax
+            self.b(0x0F); self.b(0x84);
+            growPatch1 := self.code.len;
+            self.emitI32(0);
+            self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
+            self.b(0x48); self.b(0x21); self.b(0xD0); // and rax, rdx (aligned_cur)
+            self.movReg(RSI, RAX);
+            self.b(0x4C); self.b(0x01); self.b(0xC6); // add rsi, r8 (new_cur)
+            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
+            self.loadMem(RDI, R10, 8);
+            self.b(0x48); self.b(0x39); self.b(0xFE); // cmp rsi, rdi
+            self.b(0x0F); self.b(0x87);
+            growPatch2 := self.code.len;
+            self.emitI32(0);
+            // fast path
+            self.storeMem(R9, RSI, 8);
+            self.loadRbp(RDI, 16);
+            self.storeMem(RDI, RAX, 8);
+            self.movImm64(RAX, 0);
+            self.b(0x5D);
+            self.b(0xC3);
+            // .grow:
+            growAt := self.code.len;
+            self.patchI32(growPatch1, (growAt - (growPatch1 + 4)) as i32);
+            self.patchI32(growPatch2, (growAt - (growPatch2 + 4)) as i32);
+            self.movReg(RSI, R8);
+            self.b(0x4C); self.b(0x01); self.b(0xDE); // add rsi, r11
+            self.movImm64(RAX, 1048576);
+            self.b(0x48); self.b(0x39); self.b(0xC6);
+            self.b(0x48); self.b(0x0F); self.b(0x42); self.b(0xF0); // cmovb rsi, rax
+            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095);
+            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
+            self.b(0x48); self.b(0x21); self.b(0xC6);
+            self.b(0x41); self.b(0x50); // push r8
+            self.b(0x56);               // push rsi
+            self.b(0x41); self.b(0x53); // push r11
+            self.b(0x50);               // push rax
+            self.movImm64(RDI, 0);
+            self.movImm64(RDX, 3);
+            self.movImm64(R10, 0x22);
+            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);
+            self.movImm64(R9, 0);
+            self.movImm64(RAX, 9);
+            self.b(0x0F); self.b(0x05);
+            self.b(0x59);               // pop rcx
+            self.b(0x41); self.b(0x5B); // pop r11
+            self.b(0x5E);               // pop rsi
+            self.b(0x41); self.b(0x58); // pop r8
+            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
+            self.b(0x48); self.b(0x39); self.b(0xC8);
+            self.b(0x72);
+            okPatch := self.code.len;
+            self.b(0);
+            self.movImm64(RAX, 12); // ENOMEM
+            self.b(0x5D);
+            self.b(0xC3);
+            self.code.items[okPatch] = (self.code.len - okPatch - 1) as u8;
+            self.movReg(RDX, RAX);
+            self.b(0x48); self.b(0x01); self.b(0xF2); // rdx = base + chunk
+            self.movReg(RCX, R11);
+            self.b(0x48); self.b(0xFF); self.b(0xC9); // align - 1
+            self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
+            self.b(0x48); self.b(0xF7); self.b(0xD1); // not rcx
+            self.b(0x48); self.b(0x21); self.b(0xC8); // aligned_cur
+            self.movReg(RCX, RAX);
+            self.b(0x4C); self.b(0x01); self.b(0xC1); // new_cur = aligned_cur + r8
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.storeMem(R9, RCX, 8);
+            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
+            self.storeMem(R10, RDX, 8);
+            self.loadRbp(RDI, 16);
+            self.storeMem(RDI, RAX, 8);
+            self.movImm64(RAX, 0);
+            self.b(0x5D);
+            self.b(0xC3);
+        }
+
+        emitExternStub :: (self: *Emitter, name: string) -> bool {
+            if slice.equal(name, "write") {
+                self.emitSyscallStub(1, 3);
+            } else if slice.equal(name, "read") {
+                self.emitSyscallStub(0, 3);
+            } else if slice.equal(name, "writev") {
+                self.emitSyscallStub(20, 3);
+            } else if slice.equal(name, "readv") {
+                self.emitSyscallStub(19, 3);
+            } else if slice.equal(name, "close") {
+                self.emitSyscallStub(3, 1);
+            } else if slice.equal(name, "mmap") {
+                self.emitSyscallStub(9, 6);
+            } else if slice.equal(name, "munmap") {
+                self.emitSyscallStub(11, 2);
+            } else if slice.equal(name, "mprotect") {
+                self.emitSyscallStub(10, 3);
+            } else if slice.equal(name, "clock_gettime") {
+                self.emitSyscallStub(228, 2);
+            } else if slice.equal(name, "poll") {
+                self.emitSyscallStub(7, 3);
+            } else if slice.equal(name, "ioctl") {
+                self.emitSyscallStub(16, 3);
+            } else if slice.equal(name, "getsockopt") {
+                self.emitSyscallStub(55, 5);
+            } else if slice.equal(name, "sendto") {
+                self.emitSyscallStub(44, 6);
+            } else if slice.equal(name, "recvfrom") {
+                self.emitSyscallStub(45, 6);
+            } else if slice.equal(name, "sendmsg") {
+                self.emitSyscallStub(46, 3);
+            } else if slice.equal(name, "syscall") {
+                self.emitVarSyscallStub();
+            } else if slice.equal(name, "lseek") {
+                self.emitSyscallStub(8, 3);
+            } else if slice.equal(name, "fstat") {
+                self.emitSyscallStub(5, 2);
+            } else if slice.equal(name, "getpid") {
+                self.emitSyscallStub(39, 0);
+            } else if slice.equal(name, "_exit") or slice.equal(name, "exit") {
+                self.emitSyscallStub(231, 1);
+            } else if slice.equal(name, "abort") {
+                self.movImm64(RDI, 134);
+                self.movImm64(RAX, 231);
+                self.b(0x0F); self.b(0x05);
+            } else if slice.equal(name, "malloc") {
+                self.emitMallocStub();
+            } else if slice.equal(name, "posix_memalign") {
+                self.emitPosixMemalignStub();
+            } else if slice.equal(name, "free") {
+                // Bump allocator does not reclaim individual blocks.
+                self.movImm64(RAX, 0);
+                self.b(0xC3);
+            } else if slice.equal(name, "@comptime.malloc") or slice.equal(name, "@comptime.free") {
+                // Compile-time-only allocator symbols live behind `if @comptime.active`.
+                self.b(0x0F); self.b(0x0B); // ud2
+            } else if slice.equal(name, "__errno_location") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.emitRtAddr(RAX, layout.RT_ERRNO_OFF);
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "getpagesize") {
+                self.movImm64(RAX, 4096);
+                self.b(0xC3);
+            } else if slice.equal(name, "memcpy") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RDI, 16);
+                self.loadRbp(RSI, 24);
+                self.loadRbp(RCX, 32);
+                self.movReg(RAX, RDI);
+                self.b(0xF3); self.b(0xA4); // rep movsb
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "memmove") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RDI, 16);
+                self.loadRbp(RSI, 24);
+                self.loadRbp(RCX, 32);
+                self.movReg(RAX, RDI);
+                self.emitMemMove();
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "memset") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RDI, 16);
+                self.loadRbp(RAX, 24);
+                self.loadRbp(RCX, 32);
+                self.movReg(RDX, RDI);
+                self.b(0xF3); self.b(0xAA); // rep stosb
+                self.movReg(RAX, RDX);
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "memcmp") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RDI, 16);
+                self.loadRbp(RSI, 24);
+                self.loadRbp(RCX, 32);
+                self.movImm64(RAX, 0);
+                // loop: if rcx == 0 break
+                loopAt := self.code.len;
+                self.b(0x48); self.b(0x85); self.b(0xC9); // test rcx, rcx
+                self.b(0x74);
+                donePatch := self.code.len;
+                self.b(0);
+                self.loadMem(RAX, RDI, 1);
+                self.loadMem(RDX, RSI, 1);
+                self.b(0x48); self.b(0x29); self.b(0xD0); // sub rax, rdx
+                self.b(0x75);
+                diffPatch := self.code.len;
+                self.b(0);
+                self.b(0x48); self.b(0xFF); self.b(0xC7); // inc rdi
+                self.b(0x48); self.b(0xFF); self.b(0xC6); // inc rsi
+                self.b(0x48); self.b(0xFF); self.b(0xC9); // dec rcx
+                self.b(0xEB);
+                self.b(((loopAt - (self.code.len + 1)) & 0xFF) as u8);
+                endAt := self.code.len;
+                self.code.items[donePatch] = (endAt - donePatch - 1) as u8;
+                self.code.items[diffPatch] = (endAt - diffPatch - 1) as u8;
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "pthread_key_create") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RDI, 16);
+                self.emitRtAddr(RSI, layout.RT_TLS_NEXT_OFF);
+                self.loadMem(RAX, RSI, 8);
+                self.movReg(RCX, RAX);
+                self.b(0x48); self.b(0xFF); self.b(0xC1); // inc rcx
+                self.storeMem(RSI, RCX, 8);
+                self.storeMem(RDI, RAX, 8);
+                self.movImm64(RAX, 0);
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "pthread_getspecific") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RCX, 16);
+                self.b(0x48); self.b(0x83); self.b(0xE1); self.b(63); // and rcx, 63
+                self.b(0x48); self.b(0xC1); self.b(0xE1); self.b(3);  // shl rcx, 3
+                self.emitRtAddr(RDI, layout.RT_TLS_VALS_OFF);
+                self.b(0x48); self.b(0x01); self.b(0xCF); // add rdi, rcx
+                self.loadMem(RAX, RDI, 8);
+                self.b(0x5D); self.b(0xC3);
+            } else if slice.equal(name, "pthread_setspecific") {
+                self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
+                self.loadRbp(RCX, 16);
+                self.loadRbp(RAX, 24);
+                self.b(0x48); self.b(0x83); self.b(0xE1); self.b(63);
+                self.b(0x48); self.b(0xC1); self.b(0xE1); self.b(3);
+                self.emitRtAddr(RDI, layout.RT_TLS_VALS_OFF);
+                self.b(0x48); self.b(0x01); self.b(0xCF);
+                self.storeMem(RDI, RAX, 8);
+                self.movImm64(RAX, 0);
+                self.b(0x5D); self.b(0xC3);
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        // Copy block-param args into target block's param slots via scratch buffer.
+        emitBranchArgs :: (self: *Emitter, fl: *layout.FrameLayout, targetBlock: u32, args: *List(u32)) {
+            if args.len == 0 { return; }
+            bpr : *List(?u32) = *fl.blockParamRefs.items[targetBlock as i64];
+            // Step 1: copy all source values into scratch area
+            sCur : i64 = 0;
+            i : i64 = 0;
+            while i < args.len {
+                if dstRef := bpr.items[i] {
+                    argRef := args.items[i];
+                    sz := sxir.typeSize(self.m, fl.refTypes.items[dstRef as i64]);
+                    if sz < 8 { sz = 8; }
+                    slotSz := layout.alignUpI64(sz, 8);
+                    self.leaRbp(RSI, -(fl.refOffs.items[argRef as i64] as i32));
+                    self.leaRbp(RDI, -((fl.scratchOff - sCur) as i32));
+                    self.emitCopyBytes(slotSz);
+                    sCur += slotSz;
+                }
+                i += 1;
+            }
+            // Step 2: copy from scratch area into destination param slots
+            sCur = 0;
+            i = 0;
+            while i < args.len {
+                if dstRef := bpr.items[i] {
+                    sz := sxir.typeSize(self.m, fl.refTypes.items[dstRef as i64]);
+                    if sz < 8 { sz = 8; }
+                    slotSz := layout.alignUpI64(sz, 8);
+                    self.leaRbp(RSI, -((fl.scratchOff - sCur) as i32));
+                    self.leaRbp(RDI, -(fl.refOffs.items[dstRef as i64] as i32));
+                    self.emitCopyBytes(slotSz);
+                    sCur += slotSz;
+                }
+                i += 1;
+            }
+        }
+
+        emitCallSeq :: (self: *Emitter, fl: *layout.FrameLayout, rIdx: u32, retTy: u32, args: *List(u32), directFid: ?u32, indirectRef: ?u32, closureRef: ?u32) {
+            totalArgBytes : i64 = 0;
+            if closureRef != null { totalArgBytes += 8; }
+            ai : i64 = 0;
+            while ai < args.len {
+                argRef := args.items[ai];
+                sz := sxir.typeSize(self.m, fl.refTypes.items[argRef as i64]);
+                if sz < 8 { sz = 8; }
+                totalArgBytes += layout.alignUpI64(sz, 8);
+                ai += 1;
+            }
+            stackBytes := layout.alignUpI64(totalArgBytes, 16);
+            if stackBytes > 0 {
+                self.b(0x48); self.b(0x81); self.b(0xEC); self.emitI32(stackBytes as i32); // sub rsp, stackBytes
+            }
+            cur : i64 = 0;
+            envAfterCtx := closureRef != null and self.m.hasImplicitCtx and args.len > 0;
+            if clRef := closureRef {
+                if !envAfterCtx {
+                    self.loadRbp(RAX, -(fl.refOffs.items[clRef as i64] as i32) + 8);
+                    self.leaRsp(RDI, cur as i32);
+                    self.storeMem(RDI, RAX, 8);
+                    cur += 8;
+                }
+            }
+            ai = 0;
+            while ai < args.len {
+                argRef := args.items[ai];
+                sz := sxir.typeSize(self.m, fl.refTypes.items[argRef as i64]);
+                if sz < 8 { sz = 8; }
+                slotSz := layout.alignUpI64(sz, 8);
+                self.leaRbp(RSI, -(fl.refOffs.items[argRef as i64] as i32));
+                self.leaRsp(RDI, cur as i32);
+                self.emitCopyBytes(slotSz);
+                cur += slotSz;
+                if envAfterCtx and ai == 0 {
+                    if clRef := closureRef {
+                        self.loadRbp(RAX, -(fl.refOffs.items[clRef as i64] as i32) + 8);
+                        self.leaRsp(RDI, cur as i32);
+                        self.storeMem(RDI, RAX, 8);
+                        cur += 8;
+                    }
+                }
+                ai += 1;
+            }
+            retSz := sxir.typeSize(self.m, retTy);
+            if retSz > 8 {
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+            }
+            if fid := directFid {
+                self.emitCallFunc(fid);
+            } else if clRef := closureRef {
+                self.loadRbp(RAX, -(fl.refOffs.items[clRef as i64] as i32));
+                self.b(0xFF); self.b(0xD0); // call rax
+            } else if iref := indirectRef {
+                self.loadScalarRef(fl, RAX, iref);
+                self.b(0xFF); self.b(0xD0); // call rax
+            }
+            if stackBytes > 0 {
+                self.b(0x48); self.b(0x81); self.b(0xC4); self.emitI32(stackBytes as i32); // add rsp, stackBytes
+            }
+            if retSz > 0 and retSz <= 8 {
+                self.storeScalarRef(fl, rIdx, RAX);
+            }
+        }
+
+        // Resolve reflection argument (Type or Any) into `dst`; clobbers RDX and RSI.
+        loadReflectTypeId :: (self: *Emitter, fl: *layout.FrameLayout, dst: u8, argRef: u32) {
+            argTy := fl.refTypes.items[argRef as i64];
+            if sxir.typeKind(self.m, argTy) == .any_ty {
+                off := -(fl.refOffs.items[argRef as i64] as i32);
+                self.loadRbp(dst, off + 8);
+                self.movImm64(RDX, sxir.TYPE_TYPE_VALUE as u64);
+                self.rex(1, RDX >> 3, 0, dst >> 3);
+                self.b(0x39);
+                self.modrm(3, RDX, dst); // cmp dst, rdx
+                self.b(0x75);
+                skipPatch := self.code.len;
+                self.b(0);
+                self.loadRbp(RSI, off);
+                self.loadMem(dst, RSI, 8);
+                self.code.items[skipPatch] = (self.code.len - skipPatch - 1) as u8;
+            } else {
+                self.loadScalarRef(fl, dst, argRef);
+            }
+        }
+
+        emitScalarTableLookup :: (self: *Emitter, fl: *layout.FrameLayout, rIdx: u32, argRef: u32, tableOff: u64) {
+            self.loadReflectTypeId(fl, RAX, argRef);
+            self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3); // shl rax, 3
+            self.emitRtAddr(RSI, tableOff);
+            self.b(0x48); self.b(0x01); self.b(0xC6); // add rsi, rax
+            self.loadMem(RAX, RSI, 8);
+            self.storeScalarRef(fl, rIdx, RAX);
+        }
+
+        emitByteTableLookup :: (self: *Emitter, fl: *layout.FrameLayout, rIdx: u32, argRef: u32, tableOff: u64) {
+            self.loadReflectTypeId(fl, RAX, argRef);
+            self.emitRtAddr(RSI, tableOff);
+            self.b(0x48); self.b(0x01); self.b(0xC6); // add rsi, rax
+            self.loadMem(RAX, RSI, 1);
+            self.storeScalarRef(fl, rIdx, RAX);
+        }
+
+        emitInst :: (self: *Emitter, fl: *layout.FrameLayout, rIdx: u32, ins: *sxir.InstRec, patches: *List(BlockPatch)) {
+            op := ins.op;
+            ty := ins.ty;
+            sz := sxir.typeSize(self.m, ty);
+
+            if op == .const_int or op == .const_float or op == .const_bool {
+                self.movImm64(RAX, @reinterpret(u64, ins.i64Val));
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .const_string {
+                // const_string: {ptr, len} (16B) or [*:0]u8 (8B)
+                sid := ins.a as i64;
+                vaddr := self.rodataVaddr + self.img.stringOffs.items[sid];
+                self.movImm64(RAX, vaddr);
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.storeRbp(off, RAX);
+                if sz >= 16 {
+                    self.movImm64(RAX, self.m.strings.items[sid].len as u64);
+                    self.storeRbp(off + 8, RAX);
+                }
+            } else if op == .const_type {
+                self.movImm64(RAX, ins.a as u64);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .const_null or op == .const_undef or op == .is_comptime or op == .cpu_has {
+                slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitZeroBytes(slotSz);
+                if op == .const_null and sxir.typeKind(self.m, ty) == .optional {
+                    tr : *sxir.TypeRec = *self.m.types.items[ty as i64];
+                    if tr.optShape == .high_bit {
+                        hb : u64 = (1 as u64) << ((sz * 8 - 1) as u64);
+                        self.movImm64(RAX, hb);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if tr.optShape == .slice and sz >= 16 {
+                        self.movImm64(RAX, 0x8000000000000000);
+                        self.storeRbp(-(fl.refOffs.items[rIdx as i64] as i32) + 8, RAX);
+                    }
+                }
+            } else if op == .add or op == .sub or op == .mul or op == .div or op == .mod {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.loadScalarRef(fl, RCX, ins.b);
+                if sxir.isFloat(self.m, ty) {
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0); // movq xmm0, rax
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC9); // movq xmm1, rcx
+                    pref : u8 = if sxir.typeKind(self.m, ty) == .f32 then 0xF3 else 0xF2;
+                    self.b(pref); self.b(0x0F);
+                    if op == .add { self.b(0x58); }
+                    else if op == .sub { self.b(0x5C); }
+                    else if op == .mul { self.b(0x59); }
+                    else { self.b(0x5E); }
+                    self.b(0xC1);
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0); // movq rax, xmm0
+                } else if op == .add {
+                    self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
+                    self.normalizeScalarRax(ty);
+                } else if op == .sub {
+                    self.b(0x48); self.b(0x29); self.b(0xC8); // sub rax, rcx
+                    self.normalizeScalarRax(ty);
+                } else if op == .mul {
+                    self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xC1); // imul rax, rcx
+                    self.normalizeScalarRax(ty);
+                } else {
+                    if sxir.isSignedInt(self.m, ty) {
+                        self.signExtendRax(sz);
+                        self.movReg(RDX, RAX);
+                        self.movReg(RAX, RCX);
+                        self.signExtendRax(sz);
+                        self.movReg(RCX, RAX);
+                        self.movReg(RAX, RDX);
+                        self.b(0x48); self.b(0x99); // cqo
+                        self.b(0x48); self.b(0xF7); self.b(0xF9); // idiv rcx
+                    } else {
+                        self.zeroExtendRax(sz);
+                        self.movReg(RDX, RAX);
+                        self.movReg(RAX, RCX);
+                        self.zeroExtendRax(sz);
+                        self.movReg(RCX, RAX);
+                        self.movReg(RAX, RDX);
+                        self.b(0x31); self.b(0xD2); // xor edx, edx
+                        self.b(0x48); self.b(0xF7); self.b(0xF1); // div rcx
+                    }
+                    if op == .mod { self.movReg(RAX, RDX); }
+                    self.normalizeScalarRax(ty);
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .neg {
+                self.loadScalarRef(fl, RAX, ins.a);
+                if sxir.isFloat(self.m, ty) {
+                    mask : u64 = if sxir.typeKind(self.m, ty) == .f32 then 0x80000000 else 0x8000000000000000;
+                    self.movImm64(RCX, mask);
+                    self.b(0x48); self.b(0x31); self.b(0xC8); // xor rax, rcx
+                } else {
+                    self.b(0x48); self.b(0xF7); self.b(0xD8); // neg rax
+                    self.normalizeScalarRax(ty);
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .bit_and or op == .bit_or or op == .bit_xor or op == .bool_and or op == .bool_or {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.loadScalarRef(fl, RCX, ins.b);
+                self.b(0x48);
+                if op == .bit_and or op == .bool_and { self.b(0x21); }
+                else if op == .bit_or or op == .bool_or { self.b(0x09); }
+                else { self.b(0x31); }
+                self.b(0xC8);
+                self.normalizeScalarRax(ty);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .bit_not {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.b(0x48); self.b(0xF7); self.b(0xD0); // not rax
+                self.normalizeScalarRax(ty);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .bool_not {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.b(0x48); self.b(0x83); self.b(0xF0); self.b(1); // xor rax, 1
+                self.b(0x48); self.b(0x83); self.b(0xE0); self.b(1); // and rax, 1
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .shl or op == .shr {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.loadScalarRef(fl, RCX, ins.b);
+                if op == .shl {
+                    self.b(0x48); self.b(0xD3); self.b(0xE0); // shl rax, cl
+                } else if sxir.isSignedInt(self.m, ty) {
+                    self.signExtendRax(sz);
+                    self.b(0x48); self.b(0xD3); self.b(0xF8); // sar rax, cl
+                } else {
+                    self.zeroExtendRax(sz);
+                    self.b(0x48); self.b(0xD3); self.b(0xE8); // shr rax, cl
+                }
+                self.normalizeScalarRax(ty);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .cmp_eq or op == .cmp_ne or op == .cmp_lt or op == .cmp_le or op == .cmp_gt or op == .cmp_ge {
+                opTy := fl.refTypes.items[ins.a as i64];
+                opSz := sxir.typeSize(self.m, opTy);
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.loadScalarRef(fl, RCX, ins.b);
+                if sxir.isFloat(self.m, opTy) {
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0);
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC9);
+                    if sxir.typeKind(self.m, opTy) == .f64 { self.b(0x66); }
+                    self.b(0x0F); self.b(0x2E); self.b(0xC1); // ucomisd/ucomiss xmm0, xmm1
+                    cc : u8 = 0x94;
+                    if op == .cmp_eq { cc = 0x94; } else if op == .cmp_ne { cc = 0x95; }
+                    else if op == .cmp_lt { cc = 0x92; } else if op == .cmp_le { cc = 0x96; }
+                    else if op == .cmp_gt { cc = 0x97; } else { cc = 0x93; }
+                    self.b(0x0F); self.b(cc); self.b(0xC0);
+                } else {
+                    if opSz < 8 {
+                        if sxir.isSignedInt(self.m, opTy) {
+                            self.signExtendRax(opSz);
+                            self.movReg(RDX, RAX);
+                            self.movReg(RAX, RCX);
+                            self.signExtendRax(opSz);
+                            self.movReg(RCX, RAX);
+                            self.movReg(RAX, RDX);
+                        } else {
+                            self.zeroExtendRax(opSz);
+                            self.movReg(RDX, RAX);
+                            self.movReg(RAX, RCX);
+                            self.zeroExtendRax(opSz);
+                            self.movReg(RCX, RAX);
+                            self.movReg(RAX, RDX);
+                        }
+                    }
+                    self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                    signed := sxir.isSignedInt(self.m, opTy);
+                    cc : u8 = 0x94;
+                    if op == .cmp_eq { cc = 0x94; }
+                    else if op == .cmp_ne { cc = 0x95; }
+                    else if op == .cmp_lt { cc = if signed then 0x9C else 0x92; }
+                    else if op == .cmp_le { cc = if signed then 0x9E else 0x96; }
+                    else if op == .cmp_gt { cc = if signed then 0x9F else 0x97; }
+                    else { cc = if signed then 0x9D else 0x93; }
+                    self.b(0x0F); self.b(cc); self.b(0xC0);
+                }
+                self.zeroExtendRax(1);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .str_eq or op == .str_ne {
+                // str_eq / str_ne over {ptr, len} slices with elem_size in ins.c
+                elemSz := if ins.c == 0 then 1 else ins.c as i64;
+                aOff := -(fl.refOffs.items[ins.a as i64] as i32);
+                bOff := -(fl.refOffs.items[ins.b as i64] as i32);
+                self.loadRbp(RCX, aOff + 8); // lenA
+                self.loadRbp(RDX, bOff + 8); // lenB
+                self.b(0x48); self.b(0x39); self.b(0xD1); // cmp rcx, rdx
+                self.b(0x0F); self.b(0x85);
+                neqLenPatch := self.code.len;
+                self.emitI32(0);
+                if elemSz > 1 {
+                    self.movImm64(RAX, elemSz as u64);
+                    self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xC8); // imul rcx, rax
+                }
+                self.loadRbp(RDI, aOff);
+                self.loadRbp(RSI, bOff);
+                loopAt := self.code.len;
+                self.b(0x48); self.b(0x85); self.b(0xC9);
+                self.b(0x0F); self.b(0x84);
+                eqDonePatch := self.code.len;
+                self.emitI32(0);
+                self.loadMem(RAX, RDI, 1);
+                self.loadMem(RDX, RSI, 1);
+                self.b(0x48); self.b(0x39); self.b(0xD0);
+                self.b(0x0F); self.b(0x85);
+                neqBytePatch := self.code.len;
+                self.emitI32(0);
+                self.b(0x48); self.b(0xFF); self.b(0xC7);
+                self.b(0x48); self.b(0xFF); self.b(0xC6);
+                self.b(0x48); self.b(0xFF); self.b(0xC9);
+                self.b(0xE9);
+                self.emitI32((loopAt - (self.code.len + 4)) as i32);
+                // equal:
+                eqAt := self.code.len;
+                self.patchI32(eqDonePatch, (eqAt - (eqDonePatch + 4)) as i32);
+                self.movImm64(RAX, if op == .str_eq then 1 else 0);
+                self.b(0xE9);
+                endPatch := self.code.len;
+                self.emitI32(0);
+                // not equal:
+                neqAt := self.code.len;
+                self.patchI32(neqLenPatch, (neqAt - (neqLenPatch + 4)) as i32);
+                self.patchI32(neqBytePatch, (neqAt - (neqBytePatch + 4)) as i32);
+                self.movImm64(RAX, if op == .str_eq then 0 else 1);
+                endAt := self.code.len;
+                self.patchI32(endPatch, (endAt - (endPatch + 4)) as i32);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .widen or op == .narrow or op == .bitcast {
+                srcTy := ins.b;
+                dstTy := ins.c;
+                srcSz := sxir.typeSize(self.m, srcTy);
+                dstSz := sxir.typeSize(self.m, dstTy);
+                if srcSz > 8 or dstSz > 8 {
+                    copySz := if srcSz < dstSz then srcSz else dstSz;
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                    self.emitCopyBytes(copySz);
+                } else if op == .widen and sxir.isFloat(self.m, srcTy) and sxir.isFloat(self.m, dstTy) {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0);
+                    self.b(0xF3); self.b(0x0F); self.b(0x5A); self.b(0xC0); // cvtss2sd
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0);
+                    self.storeScalarRef(fl, rIdx, RAX);
+                } else if op == .narrow and sxir.isFloat(self.m, srcTy) and sxir.isFloat(self.m, dstTy) {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0);
+                    self.b(0xF2); self.b(0x0F); self.b(0x5A); self.b(0xC0); // cvtsd2ss
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0);
+                    self.storeScalarRef(fl, rIdx, RAX);
+                } else {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                    if op == .widen {
+                        if sxir.isSignedInt(self.m, srcTy) { self.signExtendRax(srcSz); }
+                        else { self.zeroExtendRax(srcSz); }
+                    } else if op == .narrow {
+                        self.normalizeScalarRax(dstTy);
+                    }
+                    self.storeScalarRef(fl, rIdx, RAX);
+                }
+            } else if op == .int_to_float {
+                self.loadScalarRef(fl, RAX, ins.a);
+                srcSz := sxir.typeSize(self.m, ins.b);
+                if sxir.isSignedInt(self.m, ins.b) { self.signExtendRax(srcSz); }
+                else { self.zeroExtendRax(srcSz); }
+                pref : u8 = if sxir.typeKind(self.m, ins.c) == .f32 then 0xF3 else 0xF2;
+                self.b(pref); self.b(0x48); self.b(0x0F); self.b(0x2A); self.b(0xC0); // cvtsi2ss/sd xmm0, rax
+                self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .float_to_int {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0);
+                pref : u8 = if sxir.typeKind(self.m, ins.b) == .f32 then 0xF3 else 0xF2;
+                self.b(pref); self.b(0x48); self.b(0x0F); self.b(0x2C); self.b(0xC0); // cvttss/sd2si rax, xmm0
+                self.normalizeScalarRax(ins.c);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .alloca {
+                if alOff := fl.allocaOffs.items[rIdx as i64] {
+                    self.leaRbp(RAX, -(alOff as i32));
+                    self.storeScalarRef(fl, rIdx, RAX);
+                }
+            } else if op == .load or op == .volatile_load or op == .deref or op == .atomic_load {
+                if sz > 0 {
+                    self.loadScalarRef(fl, RSI, ins.a);
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .store or op == .volatile_store or op == .atomic_store {
+                valTy := ins.optTy ?? fl.refTypes.items[ins.b as i64];
+                vSz := sxir.typeSize(self.m, valTy);
+                if vSz > 0 {
+                    self.loadScalarRef(fl, RDI, ins.a);
+                    if layout.isScalarMemSize(vSz) {
+                        self.loadScalarRef(fl, RAX, ins.b);
+                        self.storeMem(RDI, RAX, vSz);
+                    } else {
+                        self.leaRbp(RSI, -(fl.refOffs.items[ins.b as i64] as i32));
+                        self.emitCopyBytes(vSz);
+                    }
+                }
+            } else if op == .atomic_rmw {
+                vTy := ins.optTy ?? ty;
+                vSz := sxir.typeSize(self.m, vTy);
+                self.b(0x0F); self.b(0xAE); self.b(0xF0); // mfence
+                self.loadScalarRef(fl, RDI, ins.a);
+                self.loadMem(RAX, RDI, vSz);
+                self.normalizeScalarRax(vTy);
+                self.storeScalarRef(fl, rIdx, RAX); // result is old value
+                self.loadScalarRef(fl, RAX, ins.b);
+                self.normalizeScalarRax(vTy);
+                self.movReg(RCX, RAX);
+                self.loadScalarRef(fl, RAX, rIdx);
+                if k := ins.rmwKind {
+                    match k {
+                        case .add: { self.b(0x48); self.b(0x01); self.b(0xC8); }
+                        case .sub: { self.b(0x48); self.b(0x29); self.b(0xC8); }
+                        case .bit_and: { self.b(0x48); self.b(0x21); self.b(0xC8); }
+                        case .bit_or: { self.b(0x48); self.b(0x09); self.b(0xC8); }
+                        case .bit_xor: { self.b(0x48); self.b(0x31); self.b(0xC8); }
+                        case .min: {
+                            self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                            self.b(0x48); self.b(0x0F); self.b(if sxir.isSignedInt(self.m, vTy) then 0x4F else 0x47); self.b(0xC1);
+                        }
+                        case .max: {
+                            self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                            self.b(0x48); self.b(0x0F); self.b(if sxir.isSignedInt(self.m, vTy) then 0x4C else 0x42); self.b(0xC1);
+                        }
+                        case .xchg: self.movReg(RAX, RCX);
+                    }
+                } else {
+                    self.setErr("missing atomic_rmw kind");
+                }
+                self.storeMem(RDI, RAX, vSz);
+                self.b(0x0F); self.b(0xAE); self.b(0xF0);
+            } else if op == .atomic_cmpxchg {
+                // atomic_cmpxchg: ptr=a, cmp=b, new=c; result is ?T (null on success, old on failure)
+                vTy := ins.optTy ?? self.m.types.items[ty as i64].elemTy;
+                vSz := sxir.typeSize(self.m, vTy);
+                tr : *sxir.TypeRec = *self.m.types.items[ty as i64];
+                slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitZeroBytes(slotSz);
+                self.b(0x0F); self.b(0xAE); self.b(0xF0);
+                self.loadScalarRef(fl, RSI, ins.a); // ptr
+                self.loadMem(RAX, RSI, vSz);        // old
+                self.normalizeScalarRax(vTy);
+                self.loadScalarRef(fl, RCX, ins.b); // cmp
+                if vSz < 8 {
+                    self.movReg(RDX, RAX);
+                    self.movReg(RAX, RCX);
+                    self.normalizeScalarRax(vTy);
+                    self.movReg(RCX, RAX);
+                    self.movReg(RAX, RDX);
+                }
+                self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                self.b(0x0F); self.b(0x85); // jne .fail
+                failPatch := self.code.len;
+                self.emitI32(0);
+                // success: store new, encode null in result slot
+                self.loadScalarRef(fl, RAX, ins.c);
+                self.storeMem(RSI, RAX, vSz);
+                if tr.optShape == .high_bit {
+                    hb : u64 = (1 as u64) << ((sz * 8 - 1) as u64);
+                    self.movImm64(RAX, hb);
+                    self.storeScalarRef(fl, rIdx, RAX);
+                } else if tr.optShape == .slice and sz >= 16 {
+                    self.movImm64(RAX, 0x8000000000000000);
+                    self.storeRbp(-(fl.refOffs.items[rIdx as i64] as i32) + 8, RAX);
+                }
+                self.b(0xE9);
+                donePatch := self.code.len;
+                self.emitI32(0);
+                // .fail: store old as present ?T
+                failAt := self.code.len;
+                self.patchI32(failPatch, (failAt - (failPatch + 4)) as i32);
+                self.storeScalarRef(fl, rIdx, RAX);
+                if tr.optShape == .flag {
+                    self.leaRbp(RDI, -((fl.refOffs.items[rIdx as i64] - (tr.auxOffset as i64)) as i32));
+                    self.movImm64(RAX, 1);
+                    self.storeMem(RDI, RAX, 1);
+                }
+                doneAt := self.code.len;
+                self.patchI32(donePatch, (doneAt - (donePatch + 4)) as i32);
+                self.b(0x0F); self.b(0xAE); self.b(0xF0);
+            } else if op == .atomic_fence {
+                self.b(0x0F); self.b(0xAE); self.b(0xF0); // mfence
+            } else if op == .struct_init {
+                slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitZeroBytes(slotSz);
+                fi : i64 = 0;
+                while fi < ins.refs.len {
+                    fRef := ins.refs.items[fi];
+                    fSz := sxir.typeSize(self.m, fl.refTypes.items[fRef as i64]);
+                    if fSz > 0 {
+                        fOff := sxir.fieldOffset(self.m, ty, fi as u32);
+                        self.leaRbp(RSI, -(fl.refOffs.items[fRef as i64] as i32));
+                        self.leaRbp(RDI, -((fl.refOffs.items[rIdx as i64] - fOff) as i32));
+                        self.emitCopyBytes(fSz);
+                    }
+                    fi += 1;
+                }
+            } else if op == .struct_get {
+                baseTy := ins.optTy ?? fl.refTypes.items[ins.a as i64];
+                fOff := sxir.fieldOffset(self.m, baseTy, ins.b);
+                if sz > 0 {
+                    self.leaRbp(RSI, -((fl.refOffs.items[ins.a as i64] - fOff) as i32));
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .struct_gep {
+                aggTy : u32 = sxir.TYPE_VOID;
+                if ot := ins.optTy {
+                    aggTy = ot;
+                } else {
+                    ptrTy := fl.refTypes.items[ins.a as i64];
+                    ptrTr : *sxir.TypeRec = *self.m.types.items[ptrTy as i64];
+                    if ptrTr.kind == .pointer or ptrTr.kind == .many_pointer {
+                        aggTy = ptrTr.elemTy;
+                    } else {
+                        aggTy = ptrTy;
+                    }
+                }
+                fOff := sxir.fieldOffset(self.m, aggTy, ins.b);
+                self.loadScalarRef(fl, RAX, ins.a);
+                if fOff != 0 {
+                    self.movImm64(RCX, fOff as u64);
+                    self.b(0x48); self.b(0x01); self.b(0xC8);
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .enum_init {
+                slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitZeroBytes(slotSz);
+                tr : *sxir.TypeRec = *self.m.types.items[ty as i64];
+                tagSz := if tr.kind == .enum_ty then sxir.typeSize(self.m, tr.elemTy) else sz;
+                if tagSz < 1 { tagSz = 8; }
+                self.movImm64(RAX, @reinterpret(u64, ins.i64Val));
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.storeMem(RDI, RAX, tagSz);
+                if pay := ins.optRef {
+                    pSz := sxir.typeSize(self.m, fl.refTypes.items[pay as i64]);
+                    if pSz > 0 {
+                        pOff := tr.auxOffset as i64;
+                        self.leaRbp(RSI, -(fl.refOffs.items[pay as i64] as i32));
+                        self.leaRbp(RDI, -((fl.refOffs.items[rIdx as i64] - pOff) as i32));
+                        self.emitCopyBytes(pSz);
+                    }
+                }
+            } else if op == .enum_tag {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                tr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                tagSz := if tr.kind == .enum_ty then sxir.typeSize(self.m, tr.elemTy) else sz;
+                self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                self.loadMem(RAX, RSI, tagSz);
+                self.normalizeScalarRax(ty);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .enum_payload or op == .union_get {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                tr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                pOff : i64 = if tr.kind == .enum_ty then tr.auxOffset as i64 else 0;
+                if sz > 0 {
+                    self.leaRbp(RSI, -((fl.refOffs.items[ins.a as i64] - pOff) as i32));
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .union_gep {
+                aggTy := ins.optTy ?? fl.refTypes.items[ins.a as i64];
+                tr : *sxir.TypeRec = *self.m.types.items[aggTy as i64];
+                if tr.kind == .pointer { aggTy = tr.elemTy; tr = *self.m.types.items[aggTy as i64]; }
+                pOff : i64 = if tr.kind == .enum_ty then tr.auxOffset as i64 else 0;
+                self.loadScalarRef(fl, RAX, ins.a);
+                if pOff != 0 {
+                    self.movImm64(RCX, pOff as u64);
+                    self.b(0x48); self.b(0x01); self.b(0xC8);
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .index_get or op == .index_gep {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                bTr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                elemSz : i64 = 1;
+                if bTr.kind == .array {
+                    // Array value in stack slot
+                    elemSz = sxir.typeSize(self.m, bTr.elemTy);
+                    self.leaRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                } else if bTr.kind == .slice {
+                    // Slice {ptr, len}
+                    elemSz = sxir.typeSize(self.m, bTr.elemTy);
+                    self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                } else if bTr.kind == .pointer {
+                    // Pointer to array (*[N]T) or pointer
+                    pTr : *sxir.TypeRec = *self.m.types.items[bTr.elemTy as i64];
+                    elemSz = if pTr.kind == .array then sxir.typeSize(self.m, pTr.elemTy) else sxir.typeSize(self.m, bTr.elemTy);
+                    self.loadScalarRef(fl, RAX, ins.a);
+                } else if bTr.kind == .many_pointer {
+                    // Many-pointer ([*]T)
+                    elemSz = sxir.typeSize(self.m, bTr.elemTy);
+                    self.loadScalarRef(fl, RAX, ins.a);
+                } else {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                }
+                self.loadScalarRef(fl, RCX, ins.b);
+                if elemSz != 1 {
+                    self.movImm64(RDX, elemSz as u64);
+                    self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xCA); // imul rcx, rdx
+                }
+                self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
+                if op == .index_gep {
+                    self.storeScalarRef(fl, rIdx, RAX);
+                } else if sz > 0 {
+                    self.movReg(RSI, RAX);
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .length {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                bTr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                if bTr.kind == .slice {
+                    self.loadRbp(RAX, -((fl.refOffs.items[ins.a as i64] - (bTr.auxOffset as i64)) as i32));
+                } else if bTr.kind == .array {
+                    self.movImm64(RAX, bTr.count as u64);
+                } else if bTr.kind == .pointer {
+                    pTr : *sxir.TypeRec = *self.m.types.items[bTr.elemTy as i64];
+                    self.movImm64(RAX, pTr.count as u64);
+                } else {
+                    self.movImm64(RAX, 0);
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .data_ptr {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                bTr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                if bTr.kind == .array {
+                    self.leaRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                } else {
+                    self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .subslice {
+                // subslice base[lo..hi]
+                baseTy := fl.refTypes.items[ins.a as i64];
+                bTr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                resTr : *sxir.TypeRec = *self.m.types.items[ty as i64];
+                elemSz := sxir.typeSize(self.m, resTr.elemTy);
+                if bTr.kind == .array {
+                    self.leaRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                } else {
+                    self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                }
+                self.loadScalarRef(fl, RCX, ins.b); // lo
+                self.loadScalarRef(fl, RDX, ins.c); // hi
+                self.b(0x48); self.b(0x29); self.b(0xCA); // sub rdx, rcx (new len)
+                if elemSz != 1 {
+                    self.movImm64(RSI, elemSz as u64);
+                    self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xCE); // imul rcx, rsi
+                }
+                self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx (new ptr)
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.storeRbp(off, RAX);
+                self.storeRbp(off + 8, RDX);
+            } else if op == .array_to_slice {
+                baseTy := fl.refTypes.items[ins.a as i64];
+                bTr : *sxir.TypeRec = *self.m.types.items[baseTy as i64];
+                arrLen : u64 = 0;
+                if bTr.kind == .array {
+                    arrLen = bTr.count as u64;
+                    self.leaRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                } else if bTr.kind == .pointer {
+                    pTr : *sxir.TypeRec = *self.m.types.items[bTr.elemTy as i64];
+                    arrLen = pTr.count as u64;
+                    self.loadScalarRef(fl, RAX, ins.a);
+                }
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.storeRbp(off, RAX);
+                self.movImm64(RAX, arrLen);
+                self.storeRbp(off + 8, RAX);
+            } else if op == .optional_wrap {
+                tr : *sxir.TypeRec = *self.m.types.items[ty as i64];
+                cSz := sxir.typeSize(self.m, tr.elemTy);
+                slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitZeroBytes(slotSz);
+                if cSz > 0 {
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                    self.emitCopyBytes(cSz);
+                }
+                if tr.optShape == .flag {
+                    self.leaRbp(RDI, -((fl.refOffs.items[rIdx as i64] - (tr.auxOffset as i64)) as i32));
+                    self.movImm64(RAX, 1);
+                    self.storeMem(RDI, RAX, 1);
+                }
+            } else if op == .optional_unwrap {
+                if sz > 0 {
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .optional_has_value {
+                optTy := fl.refTypes.items[ins.a as i64];
+                tr : *sxir.TypeRec = *self.m.types.items[optTy as i64];
+                match tr.optShape {
+                    case .flag: {
+                        self.leaRbp(RSI, -((fl.refOffs.items[ins.a as i64] - (tr.auxOffset as i64)) as i32));
+                        self.loadMem(RAX, RSI, 1);
+                    }
+                    case .pointer_word: {
+                        self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                        self.b(0x48); self.b(0x85); self.b(0xC0); // test rax, rax
+                        self.b(0x0F); self.b(0x95); self.b(0xC0); // setnz al
+                        self.zeroExtendRax(1);
+                    }
+                    case .high_bit: {
+                        oSz := sxir.typeSize(self.m, optTy);
+                        hb : u64 = (1 as u64) << ((oSz * 8 - 1) as u64);
+                        self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                        self.movImm64(RCX, hb);
+                        self.b(0x48); self.b(0x85); self.b(0xC8); // test rax, rcx
+                        self.b(0x0F); self.b(0x94); self.b(0xC0); // setz al
+                        self.zeroExtendRax(1);
+                    }
+                    case .slice: {
+                        // slice shape: null iff ptr == 0 and high bit of len set
+                        off := -(fl.refOffs.items[ins.a as i64] as i32);
+                        self.loadRbp(RAX, off + 8);
+                        self.movImm64(RCX, 0x8000000000000000);
+                        self.b(0x48); self.b(0x85); self.b(0xC8);
+                        self.b(0x0F); self.b(0x94); self.b(0xC0);
+                        self.zeroExtendRax(1);
+                    }
+                }
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .addr_of {
+                // addr_of: operand is already the lvalue pointer (from alloca / gep / global_addr)
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .call {
+                self.emitCallSeq(fl, rIdx, ty, *ins.refs, ins.a, null, null);
+            } else if op == .call_indirect {
+                self.emitCallSeq(fl, rIdx, ty, *ins.refs, null, ins.a, null);
+            } else if op == .call_closure {
+                self.emitCallSeq(fl, rIdx, ty, *ins.refs, null, null, ins.a);
+            } else if op == .call_builtin {
+                if bid := ins.builtin {
+                    if bid == .math_sqrt {
+                        self.loadScalarRef(fl, RAX, ins.refs.items[0]);
+                        self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0); // movq xmm0, rax
+                        pref : u8 = if sxir.typeKind(self.m, ty) == .f32 then 0xF3 else 0xF2;
+                        self.b(pref); self.b(0x0F); self.b(0x51); self.b(0xC0); // sqrtss/sqrtsd xmm0, xmm0
+                        self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .trap {
+                        self.b(0x0F); self.b(0x0B); // ud2
+                    } else if bid == .mem_copy {
+                        self.loadScalarRef(fl, RDI, ins.refs.items[0]);
+                        self.loadScalarRef(fl, RSI, ins.refs.items[1]);
+                        self.loadScalarRef(fl, RCX, ins.refs.items[2]);
+                        self.b(0xF3); self.b(0xA4); // rep movsb
+                    } else if bid == .mem_move {
+                        self.loadScalarRef(fl, RDI, ins.refs.items[0]);
+                        self.loadScalarRef(fl, RSI, ins.refs.items[1]);
+                        self.loadScalarRef(fl, RCX, ins.refs.items[2]);
+                        self.emitMemMove();
+                    } else if bid == .mem_set {
+                        self.loadScalarRef(fl, RDI, ins.refs.items[0]);
+                        self.loadScalarRef(fl, RAX, ins.refs.items[1]);
+                        self.loadScalarRef(fl, RCX, ins.refs.items[2]);
+                        self.b(0xF3); self.b(0xAA); // rep stosb
+                    } else if bid == .mem_cmp {
+                        self.loadScalarRef(fl, RDI, ins.refs.items[0]);
+                        self.loadScalarRef(fl, RSI, ins.refs.items[1]);
+                        self.loadScalarRef(fl, RCX, ins.refs.items[2]);
+                        self.movImm64(RAX, 0);
+                        loopAt := self.code.len;
+                        self.b(0x48); self.b(0x85); self.b(0xC9);
+                        self.b(0x74);
+                        pDone := self.code.len; self.b(0);
+                        self.loadMem(RAX, RDI, 1);
+                        self.loadMem(RDX, RSI, 1);
+                        self.b(0x48); self.b(0x29); self.b(0xD0);
+                        self.b(0x75);
+                        pDiff := self.code.len; self.b(0);
+                        self.b(0x48); self.b(0xFF); self.b(0xC7);
+                        self.b(0x48); self.b(0xFF); self.b(0xC6);
+                        self.b(0x48); self.b(0xFF); self.b(0xC9);
+                        self.b(0xEB);
+                        self.b(((loopAt - (self.code.len + 1)) & 0xFF) as u8);
+                        eAt := self.code.len;
+                        self.code.items[pDone] = (eAt - pDone - 1) as u8;
+                        self.code.items[pDiff] = (eAt - pDiff - 1) as u8;
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .bit_leading_zeros {
+                        argSz := sxir.typeSize(self.m, fl.refTypes.items[ins.refs.items[0] as i64]);
+                        self.loadScalarRef(fl, RAX, ins.refs.items[0]);
+                        self.zeroExtendRax(argSz);
+                        self.movReg(RCX, RAX);
+                        self.b(0xF3); self.b(0x48); self.b(0x0F); self.b(0xBD); self.b(0xC1); // lzcnt rax, rcx
+                        if argSz < 8 {
+                            self.movImm64(RCX, (64 - argSz * 8) as u64);
+                            self.b(0x48); self.b(0x29); self.b(0xC8); // sub rax, rcx
+                        }
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .bit_trailing_zeros {
+                        argSz := sxir.typeSize(self.m, fl.refTypes.items[ins.refs.items[0] as i64]);
+                        self.loadScalarRef(fl, RAX, ins.refs.items[0]);
+                        self.zeroExtendRax(argSz);
+                        if argSz < 8 {
+                            self.movImm64(RCX, (1 as u64) << ((argSz * 8) as u64));
+                            self.b(0x48); self.b(0x09); self.b(0xC8); // or rax, rcx
+                        }
+                        self.movReg(RCX, RAX);
+                        self.b(0xF3); self.b(0x48); self.b(0x0F); self.b(0xBC); self.b(0xC1); // tzcnt rax, rcx
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .bit_count_ones {
+                        argSz := sxir.typeSize(self.m, fl.refTypes.items[ins.refs.items[0] as i64]);
+                        self.loadScalarRef(fl, RAX, ins.refs.items[0]);
+                        self.zeroExtendRax(argSz);
+                        self.movReg(RCX, RAX);
+                        self.b(0xF3); self.b(0x48); self.b(0x0F); self.b(0xB8); self.b(0xC1); // popcnt rax, rcx
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .read_integer {
+                        // read_integer(any): word0 = data ptr, word1 = type tag; look up intMetaTable[tag]
+                        aOff := -(fl.refOffs.items[ins.refs.items[0] as i64] as i32);
+                        self.loadRbp(RSI, aOff);     // data ptr
+                        self.loadRbp(RCX, aOff + 8); // tag
+                        self.emitRtAddr(RDX, self.img.intMetaTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xCA); // add rdx, rcx
+                        self.loadMem(RCX, RDX, 1);   // meta byte: bit7=signed, low4=size
+                        self.movReg(RDX, RCX);
+                        self.b(0x48); self.b(0x83); self.b(0xE1); self.b(0x0F); // rcx = size
+                        self.b(0x48); self.b(0x83); self.b(0xF9); self.b(8);
+                        self.b(0x74); p8 := self.code.len; self.b(0);
+                        self.b(0x48); self.b(0x83); self.b(0xF9); self.b(4);
+                        self.b(0x74); p4 := self.code.len; self.b(0);
+                        self.b(0x48); self.b(0x83); self.b(0xF9); self.b(2);
+                        self.b(0x74); p2 := self.code.len; self.b(0);
+                        // 1 byte
+                        self.loadMem(RAX, RSI, 1);
+                        self.b(0xF6); self.b(0xC2); self.b(0x80); // test dl, 0x80
+                        self.b(0x74); p1u := self.code.len; self.b(0);
+                        self.signExtendRax(1);
+                        self.code.items[p1u] = (self.code.len - p1u - 1) as u8;
+                        self.b(0xE9); d1 := self.code.len; self.emitI32(0);
+                        // 2 bytes
+                        self.code.items[p2] = (self.code.len - p2 - 1) as u8;
+                        self.loadMem(RAX, RSI, 2);
+                        self.b(0xF6); self.b(0xC2); self.b(0x80);
+                        self.b(0x74); p2u := self.code.len; self.b(0);
+                        self.signExtendRax(2);
+                        self.code.items[p2u] = (self.code.len - p2u - 1) as u8;
+                        self.b(0xE9); d2 := self.code.len; self.emitI32(0);
+                        // 4 bytes
+                        self.code.items[p4] = (self.code.len - p4 - 1) as u8;
+                        self.loadMem(RAX, RSI, 4);
+                        self.b(0xF6); self.b(0xC2); self.b(0x80);
+                        self.b(0x74); p4u := self.code.len; self.b(0);
+                        self.signExtendRax(4);
+                        self.code.items[p4u] = (self.code.len - p4u - 1) as u8;
+                        self.b(0xE9); d4 := self.code.len; self.emitI32(0);
+                        // 8 bytes
+                        self.code.items[p8] = (self.code.len - p8 - 1) as u8;
+                        self.loadMem(RAX, RSI, 8);
+                        endAt := self.code.len;
+                        self.patchI32(d1, (endAt - (d1 + 4)) as i32);
+                        self.patchI32(d2, (endAt - (d2 + 4)) as i32);
+                        self.patchI32(d4, (endAt - (d4 + 4)) as i32);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .type_name {
+                        self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
+                        self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(4); // shl rax, 4
+                        self.emitRtAddr(RSI, self.img.typeNameTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6);
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(16);
+                    } else if bid == .is_unsigned {
+                        self.emitByteTableLookup(fl, rIdx, ins.refs.items[0], self.img.isUnsignedTableOff);
+                    } else if bid == .rt_is_flags {
+                        self.emitByteTableLookup(fl, rIdx, ins.refs.items[0], self.img.isFlagsTableOff);
+                    } else if bid == .rt_size_of {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.sizeTableOff);
+                    } else if bid == .rt_align_of {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.alignTableOff);
+                    } else if bid == .rt_member_count {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.memberCountTableOff);
+                    } else if bid == .rt_variant_tag_type {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.variantTagTypeTableOff);
+                    } else if bid == .rt_slice_len_info {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.sliceLenTableOff);
+                    } else if bid == .rt_optional_probe {
+                        self.emitScalarTableLookup(fl, rIdx, ins.refs.items[0], self.img.optProbeTableOff);
+                    } else if bid == .rt_type_eq {
+                        self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
+                        self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                        self.emitRtAddr(RSI, self.img.canonicalTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6);
+                        self.loadMem(R8, RSI, 8);
+                        self.loadReflectTypeId(fl, RAX, ins.refs.items[1]);
+                        self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                        self.emitRtAddr(RSI, self.img.canonicalTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6);
+                        self.loadMem(RCX, RSI, 8);
+                        self.b(0x49); self.b(0x39); self.b(0xC8); // cmp r8, rcx
+                        self.b(0x0F); self.b(0x94); self.b(0xC0); // sete al
+                        self.zeroExtendRax(1);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .rt_member_type or bid == .rt_field_offset {
+                        idxRef := ins.refs.items[1];
+                        self.loadScalarRef(fl, RAX, idxRef);
+                        self.normalizeScalarRax(fl.refTypes.items[idxRef as i64]);
+                        self.movReg(R8, RAX);
+                        self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
+                        self.emitRtAddr(RSI, self.img.memberIsStridedTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6);
+                        self.loadMem(RCX, RSI, 1);
+                        self.b(0x48); self.b(0x85); self.b(0xC9); // test rcx, rcx
+                        self.b(0x0F); self.b(0x84);
+                        notStridedPatch := self.code.len;
+                        self.emitI32(0);
+                        // strided (array/vector)
+                        self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                        if bid == .rt_member_type {
+                            self.emitRtAddr(RSI, self.img.memberTypesPtrTableOff);
+                            self.b(0x48); self.b(0x01); self.b(0xC6);
+                            self.loadMem(RSI, RSI, 8);
+                            self.loadMem(RAX, RSI, 8);
+                        } else {
+                            self.emitRtAddr(RSI, self.img.memberStrideTableOff);
+                            self.b(0x48); self.b(0x01); self.b(0xC6);
+                            self.loadMem(RAX, RSI, 8);
+                            self.b(0x49); self.b(0x0F); self.b(0xAF); self.b(0xC0); // imul rax, r8
+                        }
+                        self.b(0xE9);
+                        donePatch := self.code.len;
+                        self.emitI32(0);
+                        // non-strided
+                        notStridedAt := self.code.len;
+                        self.patchI32(notStridedPatch, (notStridedAt - (notStridedPatch + 4)) as i32);
+                        self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                        self.emitRtAddr(RSI, if bid == .rt_member_type then self.img.memberTypesPtrTableOff else self.img.memberOffsetsPtrTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6);
+                        self.loadMem(RSI, RSI, 8);
+                        self.b(0x49); self.b(0xC1); self.b(0xE0); self.b(3); // shl r8, 3
+                        self.b(0x4C); self.b(0x01); self.b(0xC6); // add rsi, r8
+                        self.loadMem(RAX, RSI, 8);
+                        doneAt := self.code.len;
+                        self.patchI32(donePatch, (doneAt - (donePatch + 4)) as i32);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else if bid == .type_info {
+                        self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
+                        self.movImm64(RCX, self.img.typeInfoStride as u64);
+                        self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xC1); // imul rax, rcx
+                        self.emitRtAddr(RSI, self.img.typeInfoTableOff);
+                        self.b(0x48); self.b(0x01); self.b(0xC6); // add rsi, rax
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(self.img.typeInfoStride);
+                    } else {
+                        self.setErr(concat("unsupported builtin: ", sxir.builtinName(bid)));
+                    }
+                } else {
+                    self.setErr("missing builtin id");
+                }
+            } else if op == .inline_asm {
+                tmpl := self.m.strings.items[ins.a as i64];
+                if slice.equal(tmpl, "pause") and ins.asmOpCount == 0 and ins.asmClobberCount == 0 {
+                    self.b(0xF3); self.b(0x90); // pause
+                } else {
+                    self.setErr(concat("unsupported inline_asm: ", tmpl));
+                }
+            } else if op == .closure_create {
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.emitFuncAddr(RAX, ins.a);
+                self.storeRbp(off, RAX);
+                if env := ins.optRef {
+                    self.loadScalarRef(fl, RAX, env);
+                } else {
+                    self.movImm64(RAX, 0);
+                }
+                self.storeRbp(off + 8, RAX);
+            } else if op == .global_get {
+                self.emitGlobalAddr(RSI, ins.a);
+                if sz > 0 {
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .global_addr {
+                self.emitGlobalAddr(RAX, ins.a);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .global_set {
+                gTy := self.m.globals.items[ins.a as i64].ty;
+                gSz := sxir.typeSize(self.m, gTy);
+                if gSz > 0 {
+                    self.emitGlobalAddr(RDI, ins.a);
+                    if layout.isScalarMemSize(gSz) {
+                        self.loadScalarRef(fl, RAX, ins.b);
+                        self.storeMem(RDI, RAX, gSz);
+                    } else {
+                        self.leaRbp(RSI, -(fl.refOffs.items[ins.b as i64] as i32));
+                        self.emitCopyBytes(gSz);
+                    }
+                }
+            } else if op == .func_ref {
+                self.emitFuncAddr(RAX, ins.a);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .block_param {
+                // populated by predecessor's emitBranchArgs
+            } else if op == .box_any {
+                // box_any {data_ptr, tag}
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.storeRbp(off, RAX);
+                self.movImm64(RAX, ins.b as u64);
+                self.storeRbp(off + 8, RAX);
+            } else if op == .unbox_any {
+                // unbox_any: word 0 is data_ptr
+                self.loadRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                if sz > 0 {
+                    if layout.isScalarMemSize(sz) {
+                        self.loadMem(RAX, RSI, sz);
+                        self.normalizeScalarRax(ty);
+                        self.storeScalarRef(fl, rIdx, RAX);
+                    } else {
+                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                        self.emitCopyBytes(sz);
+                    }
+                }
+            } else if op == .any_data {
+                // any_data: word 0 is data_ptr
+                self.loadRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32));
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .make_any {
+                // make_any(tag=a, data=b) -> {data, tag}
+                off := -(fl.refOffs.items[rIdx as i64] as i32);
+                self.loadScalarRef(fl, RAX, ins.b);
+                self.storeRbp(off, RAX);
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.storeRbp(off + 8, RAX);
+            } else if op == .error_member_name_get or op == .error_name_get {
+                tableOff := if op == .error_member_name_get then self.img.tagMemberNameTableOff else self.img.tagQualNameTableOff;
+                self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                self.loadMem(RAX, RSI, 4);
+                self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(4); // shl rax, 4
+                self.emitRtAddr(RSI, tableOff);
+                self.b(0x48); self.b(0x01); self.b(0xC6);
+                self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                self.emitCopyBytes(16);
+            } else if op == .error_owner_get {
+                self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                self.loadMem(RAX, RSI, 4);
+                self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3); // shl rax, 3
+                self.emitRtAddr(RSI, self.img.tagOwnerTypeTableOff);
+                self.b(0x48); self.b(0x01); self.b(0xC6);
+                self.loadMem(RAX, RSI, 8);
+                self.storeScalarRef(fl, rIdx, RAX);
+            } else if op == .error_payload_view {
+                opTy := fl.refTypes.items[ins.a as i64];
+                resOff := -(fl.refOffs.items[rIdx as i64] as i32);
+                if sxir.typeKind(self.m, opTy) == .any_ty {
+                    aOff := -(fl.refOffs.items[ins.a as i64] as i32);
+                    self.loadRbp(R8, aOff);      // data ptr
+                    self.loadRbp(RAX, aOff + 8); // channel TypeId
+                    self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                    self.emitRtAddr(RSI, self.img.sizeTableOff);
+                    self.b(0x48); self.b(0x01); self.b(0xC6);
+                    self.loadMem(RAX, RSI, 8);   // channel size
+                    self.b(0x48); self.b(0x83); self.b(0xF8); self.b(4); // cmp rax, 4
+                    self.b(0x0F); self.b(0x86); // jbe .no_area
+                    noAreaPatch := self.code.len;
+                    self.emitI32(0);
+                    // has payload area: data + 4, tagPayloadTypeTable[*(u32*)data]
+                    self.movReg(RAX, R8);
+                    self.b(0x48); self.b(0x83); self.b(0xC0); self.b(4); // add rax, 4
+                    self.storeRbp(resOff, RAX);
+                    self.movReg(RSI, R8);
+                    self.loadMem(RAX, RSI, 4);
+                    self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                    self.emitRtAddr(RSI, self.img.tagPayloadTypeTableOff);
+                    self.b(0x48); self.b(0x01); self.b(0xC6);
+                    self.loadMem(RAX, RSI, 8);
+                    self.storeRbp(resOff + 8, RAX);
+                    self.b(0xE9);
+                    donePatch := self.code.len;
+                    self.emitI32(0);
+                    // .no_area:
+                    noAreaAt := self.code.len;
+                    self.patchI32(noAreaPatch, (noAreaAt - (noAreaPatch + 4)) as i32);
+                    self.movImm64(RAX, 0);
+                    self.storeRbp(resOff, RAX);
+                    self.movImm64(RAX, sxir.TYPE_VOID as u64);
+                    self.storeRbp(resOff + 8, RAX);
+                    doneAt := self.code.len;
+                    self.patchI32(donePatch, (doneAt - (donePatch + 4)) as i32);
+                } else if sxir.typeSize(self.m, opTy) > 4 {
+                    self.leaRbp(RAX, -(fl.refOffs.items[ins.a as i64] as i32) + 4);
+                    self.storeRbp(resOff, RAX);
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    self.loadMem(RAX, RSI, 4);
+                    self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                    self.emitRtAddr(RSI, self.img.tagPayloadTypeTableOff);
+                    self.b(0x48); self.b(0x01); self.b(0xC6);
+                    self.loadMem(RAX, RSI, 8);
+                    self.storeRbp(resOff + 8, RAX);
+                } else {
+                    self.movImm64(RAX, 0);
+                    self.storeRbp(resOff, RAX);
+                    self.movImm64(RAX, sxir.TYPE_VOID as u64);
+                    self.storeRbp(resOff + 8, RAX);
+                }
+            } else if op == .br {
+                self.emitBranchArgs(fl, ins.a, *ins.refs);
+                self.b(0xE9);
+                patches.append(.{ codeOff = self.code.len, targetBlock = ins.a });
+                self.emitI32(0);
+            } else if op == .cond_br {
+                self.loadScalarRef(fl, RAX, ins.a);
+                self.b(0x84); self.b(0xC0); // test al, al
+                self.b(0x0F); self.b(0x84); // jz else_tramp
+                jzPatch := self.code.len;
+                self.emitI32(0);
+                self.emitBranchArgs(fl, ins.b, *ins.refs);
+                self.b(0xE9);
+                patches.append(.{ codeOff = self.code.len, targetBlock = ins.b });
+                self.emitI32(0);
+                elseAt := self.code.len;
+                self.patchI32(jzPatch, (elseAt - (jzPatch + 4)) as i32);
+                self.emitBranchArgs(fl, ins.c, *ins.refs2);
+                self.b(0xE9);
+                patches.append(.{ codeOff = self.code.len, targetBlock = ins.c });
+                self.emitI32(0);
+            } else if op == .switch_br {
+                opTy := fl.refTypes.items[ins.a as i64];
+                opSz := sxir.typeSize(self.m, opTy);
+                if sxir.typeKind(self.m, opTy) == .error_ty {
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    self.loadMem(RAX, RSI, 4);
+                } else {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                    if opSz < 8 {
+                        if sxir.isSignedInt(self.m, opTy) { self.signExtendRax(opSz); }
+                        else { self.zeroExtendRax(opSz); }
+                    }
+                }
+                if opTy == sxir.TYPE_TYPE_VALUE {
+                    self.b(0x48); self.b(0xC1); self.b(0xE0); self.b(3);
+                    self.emitRtAddr(RSI, self.img.canonicalTableOff);
+                    self.b(0x48); self.b(0x01); self.b(0xC6);
+                    self.loadMem(RAX, RSI, 8);
+                }
+                self.movReg(R8, RAX);
+                ci : i64 = 0;
+                while ci < ins.cases.len {
+                    c : *sxir.SwitchCase = *ins.cases.items[ci];
+                    self.movImm64(RCX, @reinterpret(u64, c.value));
+                    self.b(0x49); self.b(0x39); self.b(0xC8); // cmp r8, rcx
+                    self.b(0x0F); self.b(0x85); // jne next_case
+                    jnePatch := self.code.len;
+                    self.emitI32(0);
+                    self.emitBranchArgs(fl, c.target, *c.args);
+                    self.b(0xE9);
+                    patches.append(.{ codeOff = self.code.len, targetBlock = c.target });
+                    self.emitI32(0);
+                    nextAt := self.code.len;
+                    self.patchI32(jnePatch, (nextAt - (jnePatch + 4)) as i32);
+                    ci += 1;
+                }
+                if ins.categoryCases.len > 0 {
+                    self.movReg(RAX, R8);
+                    self.b(0x48); self.b(0x01); self.b(0xC0); // add rax, rax
+                    self.emitRtAddr(RSI, self.img.typeCatMaskTableOff);
+                    self.b(0x48); self.b(0x01); self.b(0xC6);
+                    self.loadMem(R9, RSI, 2);
+                    cci : i64 = 0;
+                    while cci < ins.categoryCases.len {
+                        cc : *sxir.CategoryCase = *ins.categoryCases.items[cci];
+                        self.movImm64(RCX, layout.typeCategoryBit(cc.category) as u64);
+                        self.b(0x49); self.b(0x85); self.b(0xC9); // test r9, rcx
+                        self.b(0x0F); self.b(0x84); // jz next_cat
+                        jzPatch := self.code.len;
+                        self.emitI32(0);
+                        self.b(0xE9);
+                        patches.append(.{ codeOff = self.code.len, targetBlock = cc.target });
+                        self.emitI32(0);
+                        nextCat := self.code.len;
+                        self.patchI32(jzPatch, (nextCat - (jzPatch + 4)) as i32);
+                        cci += 1;
+                    }
+                }
+                self.emitBranchArgs(fl, ins.b, *ins.refs);
+                self.b(0xE9);
+                patches.append(.{ codeOff = self.code.len, targetBlock = ins.b });
+                self.emitI32(0);
+            } else if op == .ret {
+                if fl.retSize > 8 {
+                    self.loadRbp(RDI, -8); // sret
+                    self.leaRbp(RSI, -(fl.refOffs.items[ins.a as i64] as i32));
+                    self.emitCopyBytes(fl.retSize);
+                } else if fl.retSize > 0 {
+                    self.loadScalarRef(fl, RAX, ins.a);
+                }
+                self.b(0x48); self.b(0x89); self.b(0xEC); // mov rsp, rbp
+                self.b(0x5D); // pop rbp
+                self.b(0xC3); // ret
+            } else if op == .ret_void {
+                self.b(0x48); self.b(0x89); self.b(0xEC);
+                self.b(0x5D);
+                self.b(0xC3);
+            } else if op == .unreachable_op {
+                self.b(0x0F); self.b(0x0B); // ud2
+            } else {
+                self.setErr(concat("unsupported opcode: ", sxir.opName(op)));
+            }
+        }
+
+        emitFunction :: (self: *Emitter, f: *sxir.FuncRec) {
+            fl := layout.buildFrame(self.m, f);
+            // Prologue
+            self.b(0x55);                               // push rbp
+            self.b(0x48); self.b(0x89); self.b(0xE5);   // mov rbp, rsp
+            if fl.frameSize > 0 {
+                self.b(0x48); self.b(0x81); self.b(0xEC); self.emitI32(fl.frameSize as i32);
+            }
+            if fl.retSize > 8 {
+                self.storeRbp(-8, RDI); // save sret ptr
+            }
+            // Copy incoming stack params into their SSA ref slots.
+            pi : i64 = 0;
+            while pi < f.params.len {
+                sz := sxir.typeSize(self.m, f.params.items[pi].ty);
+                if sz < 8 { sz = 8; }
+                slotSz := layout.alignUpI64(sz, 8);
+                self.leaRbp(RSI, (16 + fl.paramOffs.items[pi]) as i32);
+                self.leaRbp(RDI, -(fl.refOffs.items[pi] as i32));
+                self.emitCopyBytes(slotSz);
+                pi += 1;
+            }
+
+            blockOffs : List(i64) = .{};
+            patches : List(BlockPatch) = .{};
+            bi : i64 = 0;
+            while bi < f.blocks.len {
+                blk : *sxir.BlockRec = *f.blocks.items[bi];
+                blockOffs.append(self.code.len);
+                ii : i64 = 0;
+                while ii < blk.insts.len {
+                    rIdx := (blk.firstRef as i64) + ii;
+                    self.emitInst(*fl, rIdx as u32, *blk.insts.items[ii], *patches);
+                    ii += 1;
+                }
+                bi += 1;
+            }
+
+            // Patch intra-function block jumps.
+            pi = 0;
+            while pi < patches.len {
+                p := patches.items[pi];
+                targetOff := blockOffs.items[p.targetBlock as i64];
+                rel := (targetOff - (p.codeOff + 4)) as i32;
+                self.patchI32(p.codeOff, rel);
+                pi += 1;
+            }
+        }
+    }
+
+    compile :: (m: *sxir.Module) -> layout.CompileResult {
+        mainFid := layout.findMainFunc(m) ?? return .err("missing main function");
+        img := layout.buildImageData(m);
+
+        em : Emitter = .{ m = m, img = *img };
+        em.rodataVaddr = elf64.textVaddr();
+        em.codeBaseOff = img.rodata.len as u64;
+
+        fi : i64 = 0;
+        while fi < m.funcs.len {
+            em.funcCodeOffs.append(null);
+            fi += 1;
+        }
+
+        // _start at code offset 0: call main(), exit_group(ret or 0).
+        mainRetSz := sxir.typeSize(m, m.funcs.items[mainFid as i64].ret);
+        em.b(0x48); em.b(0x83); em.b(0xE4); em.b(0xF0); // and rsp, -16
+        em.emitCallFunc(mainFid);
+        if mainRetSz == 0 {
+            em.movImm64(RDI, 0);
+        } else {
+            em.movReg(RDI, RAX);
+        }
+        em.movImm64(RAX, 231); // SYS_exit_group
+        em.b(0x0F); em.b(0x05);
+
+        // Emit all functions (emitted bodies + supported extern stubs).
+        fi = 0;
+        while fi < m.funcs.len {
+            f : *sxir.FuncRec = *m.funcs.items[fi];
+            while (em.code.len & 15) != 0 { em.b(0x90); }
+            if f.emittedBody {
+                em.funcCodeOffs.items[fi] = em.code.len;
+                em.emitFunction(f);
+                if msg := em.err { return .err(msg); }
+            } else if f.isExtern {
+                stubOff := em.code.len;
+                if em.emitExternStub(m.strings.items[f.name as i64]) {
+                    em.funcCodeOffs.items[fi] = stubOff;
+                }
+            }
+            fi += 1;
+        }
+
+        // Combine .rodata + .text into RX payload.
+        rx : List(u8) = .{};
+        ri : i64 = 0;
+        while ri < img.rodata.len { rx.append(img.rodata.items[ri]); ri += 1; }
+        codeStart := rx.len as u64;
+        dataVaddr := elf64.dataVaddr(codeStart + (em.code.len as u64));
+        codeVaddr := elf64.textVaddr() + codeStart;
+
+        // Patch code relocations.
+        rli : i64 = 0;
+        while rli < em.relocs.len {
+            rl := em.relocs.items[rli];
+            if rl.kind == .call_rel32 {
+                if fOff := em.funcCodeOffs.items[rl.targetId as i64] {
+                    em.patchI32(rl.codeOff, (fOff - (rl.codeOff + 4)) as i32);
+                } else {
+                    return .err(layout.unresolvedFuncMsg(m, rl.targetId));
+                }
+            } else if rl.kind == .func_abs64 {
+                if fOff := em.funcCodeOffs.items[rl.targetId as i64] {
+                    em.patchU64(rl.codeOff, codeVaddr + (fOff as u64));
+                } else {
+                    return .err(layout.unresolvedFuncMsg(m, rl.targetId));
+                }
+            } else if rl.kind == .global_abs64 {
+                em.patchU64(rl.codeOff, dataVaddr + img.globalOffs.items[rl.targetId as i64]);
+            } else if rl.kind == .rt_abs64 {
+                em.patchU64(rl.codeOff, dataVaddr + rl.addend);
+            }
+            rli += 1;
+        }
+
+        // Patch data relocations (vtables, func_ref, global_ref, string_addr, data_addr).
+        rli = 0;
+        while rli < img.dataRelocs.len {
+            dr := img.dataRelocs.items[rli];
+            if dr.kind == .func_addr {
+                if fOff := em.funcCodeOffs.items[dr.targetId as i64] {
+                    layout.writeU64At(*img.data, dr.dataOff as i64, codeVaddr + (fOff as u64));
+                } else {
+                    return .err(layout.unresolvedFuncMsg(m, dr.targetId));
+                }
+            } else if dr.kind == .global_addr {
+                layout.writeU64At(*img.data, dr.dataOff as i64, dataVaddr + img.globalOffs.items[dr.targetId as i64]);
+            } else if dr.kind == .string_addr {
+                layout.writeU64At(*img.data, dr.dataOff as i64, em.rodataVaddr + img.stringOffs.items[dr.targetId as i64]);
+            } else if dr.kind == .data_addr {
+                layout.writeU64At(*img.data, dr.dataOff as i64, dataVaddr + dr.addend);
+            }
+            rli += 1;
+        }
+
+        ci : i64 = 0;
+        while ci < em.code.len { rx.append(em.code.items[ci]); ci += 1; }
+
+        return .elf(elf64.build(elf64.EM_X86_64, codeStart, rx.items, img.data.items, 0));
+    }
+}
