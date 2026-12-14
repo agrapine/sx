@@ -542,7 +542,7 @@ const Encoder = struct {
             },
             .float => |v| {
                 try self.writeU8(@intFromEnum(ConstTag.float));
-                if (ty == .f32) {
+                if (tt.canonicalType(ty) == .f32) {
                     const f: f32 = @floatCast(v);
                     try self.writeU64(@as(u32, @bitCast(f)));
                 } else {
@@ -563,14 +563,8 @@ const Encoder = struct {
             .aggregate => |elems| {
                 try self.writeU8(@intFromEnum(ConstTag.aggregate));
                 try self.writeU32(@intCast(elems.len));
-                const info = tt.get(ty);
                 for (elems, 0..) |e, idx| {
-                    const fty: TypeId = switch (info) {
-                        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else .i64,
-                        .array => |a| a.element,
-                        .slice => |s| if (idx == 0) .usize else s.len_type,
-                        else => .i64,
-                    };
+                    const fty = aggregateElemType(tt, ty, elems, idx);
                     try self.writeConst(tt, fty, e);
                 }
             },
@@ -597,6 +591,52 @@ const Encoder = struct {
         }
     }
 };
+
+fn aggregateElemType(tt: *const TypeTable, ty: TypeId, elems: []const ConstantValue, idx: usize) TypeId {
+    const cty = tt.canonicalType(ty);
+    return switch (tt.get(cty)) {
+        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else .i64,
+        .array => |a| a.element,
+        .vector => |v| v.element,
+        .slice => |s| if (idx == 0) .usize else s.len_type,
+        .optional => |o| if (tt.optionalShape(o.child) == .slice)
+            (if (idx == 0) .usize else tt.lenTypeOf(o.child))
+        else
+            (if (idx == 0) o.child else .bool),
+        .@"enum" => |e| blk: {
+            if (idx == 0) break :blk e.tag_type;
+            if (elems.len >= 1) switch (elems[0]) {
+                .int => |tag_val| {
+                    for (0..e.variants.len) |vi| {
+                        if (tt.memberValue(cty, @intCast(vi)) == tag_val) {
+                            break :blk e.variants[vi].payload;
+                        }
+                    }
+                },
+                else => {},
+            };
+            break :blk .i64;
+        },
+        .@"error" => blk: {
+            if (idx == 0) break :blk .u32;
+            if (elems.len >= 1) switch (elems[0]) {
+                .int => |m| {
+                    if (m >= 0 and @as(usize, @intCast(m)) < tt.tags.payloads.items.len) {
+                        break :blk tt.memberPayload(@intCast(m));
+                    }
+                },
+                else => {},
+            };
+            break :blk .i64;
+        },
+        .failable => |f| blk: {
+            const n = tt.failableValueSlotCount(f);
+            break :blk if (idx < n) tt.failableValueSlotType(f, idx) else f.err;
+        },
+        .@"union" => .u8,
+        else => .i64,
+    };
+}
 
 fn safeTypeSize(tt: *const TypeTable, id: TypeId) u32 {
     const info = tt.get(id);
