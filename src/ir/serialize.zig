@@ -525,6 +525,15 @@ const Encoder = struct {
         }
     }
 
+    fn writeOptI64(self: *Encoder, v: ?i64) !void {
+        if (v) |x| {
+            try self.writeU8(1);
+            try self.writeI64(x);
+        } else {
+            try self.writeU8(0);
+        }
+    }
+
     fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: ConstantValue) !void {
         switch (cv) {
             .int => |v| {
@@ -689,15 +698,19 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: Str
             try enc.writeU32(a.element.index());
             try enc.writeU32(a.length);
             try enc.writeU32(a.storageLen());
-            try enc.writeU8(@intFromBool(a.sentinel != null));
+            try enc.writeOptI64(a.sentinel);
         },
         .slice => |s| {
             try enc.writeU32(s.element.index());
             try enc.writeU32(s.len_type.index());
             try enc.writeU32(@intCast(tt.fatLenField(s.len_type).offset));
+            try enc.writeOptI64(s.sentinel);
         },
         .pointer => |p| try enc.writeU32(p.pointee.index()),
-        .many_pointer => |m| try enc.writeU32(m.element.index()),
+        .many_pointer => |m| {
+            try enc.writeU32(m.element.index());
+            try enc.writeOptI64(m.sentinel);
+        },
         .vector => |v| {
             try enc.writeU32(v.element.index());
             try enc.writeU32(v.length);
