@@ -841,6 +841,14 @@ sxir :: scope {
         payloadTy: u32;
     }
 
+    AsmOperandRec :: struct {
+        role: AsmOperandRole;
+        name: u32;
+        spec: u32;
+        operand: ?u32;
+        outTy: u32;
+    }
+
     TypeRec :: struct {
         kind: TypeKind = .unresolved;
         size: u32 = 0;
@@ -854,6 +862,8 @@ sxir :: scope {
         hasPayload: bool = false;
         isFlags: bool = false;
         hasSentinel: bool = false;
+        isCVariadic: bool = false;
+        callConv: CallConv = .default_cc;
         elemTy: u32 = 0;
         auxTy: u32 = 0;
         auxOffset: u32 = 0;
@@ -916,9 +926,11 @@ sxir :: scope {
         optTy: ?u32 = null;
         optRef: ?u32 = null;
         builtin: ?Builtin = null;
+        ordering: ?AtomicOrdering = null;
+        failOrdering: ?AtomicOrdering = null;
         rmwKind: ?AtomicRmwKind = null;
-        asmOpCount: u32 = 0;
-        asmClobberCount: u32 = 0;
+        asmOperands: List(AsmOperandRec) = .{};
+        asmClobbers: List(u32) = .{};
         refs: List(u32) = .{};
         refs2: List(u32) = .{};
         cases: List(SwitchCase) = .{};
@@ -956,93 +968,125 @@ sxir :: scope {
         funcs: List(FuncRec) = .{};
     }
 
+    DecodeResult :: enum {
+        ok: Module;
+        err: string;
+    }
+
     Reader :: struct {
         data: string;
         pos: i64 = 0;
 
-        u8At :: (self: *Reader) -> u8 {
+        has :: (self: *Reader, n: i64) -> bool {
+            if n < 0 { return false; }
+            return n <= self.data.len - self.pos;
+        }
+
+        u8At :: (self: *Reader) -> ?u8 {
+            if !self.has(1) { return null; }
             v := self.data[self.pos];
             self.pos += 1;
             return v;
         }
 
-        u16At :: (self: *Reader) -> u16 {
-            b0 := self.u8At() as u16;
-            b1 := self.u8At() as u16;
+        u16At :: (self: *Reader) -> ?u16 {
+            if !self.has(2) { return null; }
+            b0 := self.data[self.pos] as u16;
+            b1 := self.data[self.pos + 1] as u16;
+            self.pos += 2;
             return b0 | (b1 << 8);
         }
 
-        u32At :: (self: *Reader) -> u32 {
-            b0 := self.u8At() as u32;
-            b1 := self.u8At() as u32;
-            b2 := self.u8At() as u32;
-            b3 := self.u8At() as u32;
+        u32At :: (self: *Reader) -> ?u32 {
+            if !self.has(4) { return null; }
+            b0 := self.data[self.pos] as u32;
+            b1 := self.data[self.pos + 1] as u32;
+            b2 := self.data[self.pos + 2] as u32;
+            b3 := self.data[self.pos + 3] as u32;
+            self.pos += 4;
             return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
 
-        u64At :: (self: *Reader) -> u64 {
-            lo := self.u32At() as u64;
-            hi := self.u32At() as u64;
+        u64At :: (self: *Reader) -> ?u64 {
+            lo := (self.u32At() ?? return null) as u64;
+            hi := (self.u32At() ?? return null) as u64;
             return lo | (hi << 32);
         }
 
-        i64At :: (self: *Reader) -> i64 {
-            return @reinterpret(i64, self.u64At());
+        i64At :: (self: *Reader) -> ?i64 {
+            v := self.u64At() ?? return null;
+            return @reinterpret(i64, v);
         }
 
-        optU32At :: (self: *Reader) -> ?u32 {
-            if self.u8At() != 0 {
-                return self.u32At();
+        optU32At :: (self: *Reader, out: *?u32) -> bool {
+            present := self.u8At() ?? return false;
+            if present != 0 {
+                v := self.u32At() ?? return false;
+                out.* = v;
+            } else {
+                out.* = null;
             }
-            return null;
+            return true;
         }
 
-        bytesAt :: (self: *Reader) -> string {
-            n := self.u32At() as i64;
+        bytesAt :: (self: *Reader) -> ?string {
+            n := (self.u32At() ?? return null) as i64;
+            if !self.has(n) { return null; }
             s := self.data[self.pos .. self.pos + n];
             self.pos += n;
             return s;
         }
 
-        refsAt :: (self: *Reader) -> List(u32) {
-            n := self.u32At() as i64;
+        refsAt :: (self: *Reader) -> ?List(u32) {
+            n := (self.u32At() ?? return null) as i64;
+            if !self.has(n * 4) { return null; }
             out : List(u32) = .{};
             i : i64 = 0;
             while i < n {
-                out.append(self.u32At());
+                v := self.u32At() ?? {
+                    out.deinit();
+                    return null;
+                };
+                out.append(v);
                 i += 1;
             }
             return out;
         }
     }
 
-    readConst :: (r: *Reader) -> ?ConstVal {
+    readConst :: (r: *Reader, depth: i64) -> ?ConstVal {
+        if depth > 64 { return null; }
         cv : ConstVal = .{};
-        cv.tag = decodeConstTag(r.u8At()) ?? return null;
+        tb := r.u8At() ?? return null;
+        cv.tag = decodeConstTag(tb) ?? return null;
         match cv.tag {
-            case .int: cv.intVal = r.i64At();
-            case .float: cv.intVal = r.i64At();
-            case .boolean: cv.intVal = r.u8At() as i64;
-            case .string_val: cv.idVal = r.u32At();
-            case .func_ref: cv.idVal = r.u32At();
-            case .global_ref: cv.idVal = r.u32At();
+            case .int: cv.intVal = r.i64At() ?? return null;
+            case .float: cv.intVal = r.i64At() ?? return null;
+            case .boolean: cv.intVal = (r.u8At() ?? return null) as i64;
+            case .string_val: cv.idVal = r.u32At() ?? return null;
+            case .func_ref: cv.idVal = r.u32At() ?? return null;
+            case .global_ref: cv.idVal = r.u32At() ?? return null;
             case .null_val: {}
             case .undef: {}
             case .zeroinit: {}
             case .aggregate: {
-                n := r.u32At() as i64;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    elem := readConst(r) ?? return null;
+                    elem := readConst(r, depth + 1) ?? return null;
                     cv.elems.append(elem);
                     i += 1;
                 }
             }
             case .vtable: {
-                n := r.u32At() as i64;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    cv.vtableSlots.append(r.optU32At());
+                    slot : ?u32 = null;
+                    if !r.optU32At(*slot) { return null; }
+                    cv.vtableSlots.append(slot);
                     i += 1;
                 }
             }
@@ -1052,101 +1096,114 @@ sxir :: scope {
 
     readType :: (r: *Reader) -> ?TypeRec {
         t : TypeRec = .{};
-        t.kind = decodeTypeKind(r.u8At()) ?? return null;
-        t.size = r.u32At();
-        t.align = r.u32At();
-        t.typeName = r.u32At();
-        t.canonicalTy = r.u32At();
+        kb := r.u8At() ?? return null;
+        t.kind = decodeTypeKind(kb) ?? return null;
+        t.size = r.u32At() ?? return null;
+        t.align = r.u32At() ?? return null;
+        t.typeName = r.u32At() ?? return null;
+        t.canonicalTy = r.u32At() ?? return null;
         match t.kind {
-            case .signed: t.intWidth = r.u8At();
-            case .unsigned: t.intWidth = r.u8At();
+            case .signed: t.intWidth = r.u8At() ?? return null;
+            case .unsigned: t.intWidth = r.u8At() ?? return null;
             case .struct_ty: {
-                t.name = r.u32At();
-                sf := r.u8At();
+                t.name = r.u32At() ?? return null;
+                sf := r.u8At() ?? return null;
                 t.isProtocol = (sf & 1) != 0;
                 t.isAnon = (sf & 2) != 0;
-                n := r.u32At() as i64;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n * 12) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    f : FieldRec = .{ name = r.u32At(), ty = r.u32At(), offset = r.u32At() };
-                    t.fields.append(f);
+                    fnm := r.u32At() ?? return null;
+                    fty := r.u32At() ?? return null;
+                    foff := r.u32At() ?? return null;
+                    t.fields.append(.{ name = fnm, ty = fty, offset = foff });
                     i += 1;
                 }
             }
             case .enum_ty: {
-                t.name = r.u32At();
-                t.elemTy = r.u32At();
-                ef := r.u8At();
+                t.name = r.u32At() ?? return null;
+                t.elemTy = r.u32At() ?? return null;
+                ef := r.u8At() ?? return null;
                 t.hasPayload = (ef & 1) != 0;
                 t.isFlags = (ef & 2) != 0;
-                t.auxOffset = r.u32At();
-                n := r.u32At() as i64;
+                t.auxOffset = r.u32At() ?? return null;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n * 16) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    v : VariantRec = .{ name = r.u32At(), payload = r.u32At(), tagValue = r.i64At() };
-                    t.variants.append(v);
+                    vnm := r.u32At() ?? return null;
+                    vpay := r.u32At() ?? return null;
+                    vtag := r.i64At() ?? return null;
+                    t.variants.append(.{ name = vnm, payload = vpay, tagValue = vtag });
                     i += 1;
                 }
             }
             case .union_ty: {
-                t.name = r.u32At();
-                n := r.u32At() as i64;
+                t.name = r.u32At() ?? return null;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n * 8) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    f : FieldRec = .{ name = r.u32At(), ty = r.u32At(), offset = 0 };
-                    t.fields.append(f);
+                    fnm := r.u32At() ?? return null;
+                    fty := r.u32At() ?? return null;
+                    t.fields.append(.{ name = fnm, ty = fty, offset = 0 });
                     i += 1;
                 }
             }
             case .array: {
-                t.elemTy = r.u32At();
-                t.count = r.u32At();
-                t.storageLen = r.u32At();
-                t.hasSentinel = r.u8At() != 0;
+                t.elemTy = r.u32At() ?? return null;
+                t.count = r.u32At() ?? return null;
+                t.storageLen = r.u32At() ?? return null;
+                t.hasSentinel = (r.u8At() ?? return null) != 0;
             }
             case .slice: {
-                t.elemTy = r.u32At();
-                t.auxTy = r.u32At();
-                t.auxOffset = r.u32At();
+                t.elemTy = r.u32At() ?? return null;
+                t.auxTy = r.u32At() ?? return null;
+                t.auxOffset = r.u32At() ?? return null;
             }
-            case .pointer: t.elemTy = r.u32At();
-            case .many_pointer: t.elemTy = r.u32At();
+            case .pointer: t.elemTy = r.u32At() ?? return null;
+            case .many_pointer: t.elemTy = r.u32At() ?? return null;
             case .vector: {
-                t.elemTy = r.u32At();
-                t.count = r.u32At();
+                t.elemTy = r.u32At() ?? return null;
+                t.count = r.u32At() ?? return null;
             }
             case .optional: {
-                t.elemTy = r.u32At();
-                t.optShape = decodeOptShape(r.u8At()) ?? return null;
-                t.auxOffset = r.u32At();
-                t.optProbe = r.i64At();
+                t.elemTy = r.u32At() ?? return null;
+                sb := r.u8At() ?? return null;
+                t.optShape = decodeOptShape(sb) ?? return null;
+                t.auxOffset = r.u32At() ?? return null;
+                t.optProbe = r.i64At() ?? return null;
             }
             case .failable: {
-                t.elemTy = r.u32At();
-                t.auxTy = r.u32At();
-                t.auxOffset = r.u32At();
+                t.elemTy = r.u32At() ?? return null;
+                t.auxTy = r.u32At() ?? return null;
+                t.auxOffset = r.u32At() ?? return null;
             }
             case .function: {
-                t.elemTy = r.u32At();
-                _ = decodeCallConv(r.u8At()) ?? return null;
-                _ = r.u8At();
-                n := r.u32At() as i64;
+                t.elemTy = r.u32At() ?? return null;
+                cb := r.u8At() ?? return null;
+                t.callConv = decodeCallConv(cb) ?? return null;
+                t.isCVariadic = (r.u8At() ?? return null) != 0;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n * 4) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    t.params.append(r.u32At());
+                    t.params.append(r.u32At() ?? return null);
                     i += 1;
                 }
             }
             case .closure: {
-                t.elemTy = r.u32At();
-                n := r.u32At() as i64;
+                t.elemTy = r.u32At() ?? return null;
+                n := (r.u32At() ?? return null) as i64;
+                if !r.has(n * 4) { return null; }
                 i : i64 = 0;
                 while i < n {
-                    t.params.append(r.u32At());
+                    t.params.append(r.u32At() ?? return null);
                     i += 1;
                 }
             }
-            case .error_ty: t.count = r.u32At();
+            case .error_ty: t.count = r.u32At() ?? return null;
             else: {}
         }
         return t;
@@ -1154,174 +1211,191 @@ sxir :: scope {
 
     readInst :: (r: *Reader) -> ?InstRec {
         ins : InstRec = .{};
-        ins.op = decodeOpCode(r.u8At()) ?? return null;
-        ins.ty = r.u32At();
-        ins.spanStart = r.u32At();
-        ins.spanEnd = r.u32At();
+        ob := r.u8At() ?? return null;
+        ins.op = decodeOpCode(ob) ?? return null;
+        ins.ty = r.u32At() ?? return null;
+        ins.spanStart = r.u32At() ?? return null;
+        ins.spanEnd = r.u32At() ?? return null;
         op := ins.op;
 
         if op == .const_int or op == .const_float {
-            ins.i64Val = r.i64At();
+            ins.i64Val = r.i64At() ?? return null;
         } else if op == .const_bool {
-            ins.i64Val = r.u8At() as i64;
+            ins.i64Val = (r.u8At() ?? return null) as i64;
         } else if op == .const_string or op == .const_type or op == .global_get or op == .global_addr or op == .func_ref {
-            ins.a = r.u32At();
+            ins.a = r.u32At() ?? return null;
         } else if op == .const_null or op == .const_undef or op == .is_comptime or op == .interp_print_frames or op == .trace_frame or op == .ret_void or op == .unreachable_op or op == .poison or op == .awaiting {
-            // no operands
         } else if op == .open_set_layout {
-            ins.a = r.u32At();
-            q := decodeLayoutQuery(r.u8At()) ?? return null;
+            ins.a = r.u32At() ?? return null;
+            qb := r.u8At() ?? return null;
+            q := decodeLayoutQuery(qb) ?? return null;
             ins.aux = q as u32;
         } else if op == .open_set_tag_of {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
         } else if op == .open_set_type_id {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
         } else if op == .conformance_lookup {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
-            row := decodeConformanceRow(r.u8At()) ?? return null;
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
+            rb := r.u8At() ?? return null;
+            row := decodeConformanceRow(rb) ?? return null;
             ins.aux = row as u32;
         } else if op == .add or op == .sub or op == .mul or op == .div or op == .mod or op == .bit_and or op == .bit_or or op == .bit_xor or op == .shl or op == .shr or op == .cmp_eq or op == .cmp_ne or op == .cmp_lt or op == .cmp_le or op == .cmp_gt or op == .cmp_ge or op == .bool_and or op == .bool_or or op == .index_get or op == .index_gep or op == .optional_coalesce or op == .vec_extract {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
         } else if op == .str_eq or op == .str_ne {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
         } else if op == .neg or op == .bit_not or op == .bool_not or op == .load or op == .volatile_load or op == .trace_resolve or op == .va_start or op == .va_arg or op == .va_end or op == .va_place or op == .va_pass or op == .enum_tag or op == .length or op == .data_ptr or op == .array_to_slice or op == .optional_wrap or op == .optional_unwrap or op == .optional_has_value or op == .addr_of or op == .deref or op == .vec_splat or op == .unbox_any or op == .any_data or op == .error_member_name_get or op == .error_name_get or op == .error_owner_get or op == .error_payload_view or op == .ret {
-            ins.a = r.u32At();
+            ins.a = r.u32At() ?? return null;
         } else if op == .widen or op == .narrow or op == .bitcast or op == .int_to_float or op == .float_to_int {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
         } else if op == .alloca or op == .va_copy or op == .global_set or op == .block_param or op == .box_any or op == .make_any {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
         } else if op == .closure_create {
-            ins.a = r.u32At();
-            ins.optRef = r.optU32At();
+            ins.a = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optRef) { return null; }
         } else if op == .store or op == .volatile_store {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.optTy = r.optU32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optTy) { return null; }
         } else if op == .vec_insert {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
         } else if op == .atomic_load {
-            ins.a = r.u32At();
-            ord := decodeAtomicOrdering(r.u8At()) ?? return null;
-            ins.aux = ord as u32;
+            ins.a = r.u32At() ?? return null;
+            ord := decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
+            ins.ordering = ord;
         } else if op == .atomic_store {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.optTy = r.optU32At();
-            ord := decodeAtomicOrdering(r.u8At()) ?? return null;
-            ins.aux = ord as u32;
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optTy) { return null; }
+            ord := decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
+            ins.ordering = ord;
         } else if op == .atomic_rmw {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.optTy = r.optU32At();
-            ord := decodeAtomicOrdering(r.u8At()) ?? return null;
-            ins.d = ord as u32;
-            ins.rmwKind = decodeAtomicRmwKind(r.u8At()) ?? return null;
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optTy) { return null; }
+            ord := decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
+            ins.ordering = ord;
+            ins.rmwKind = decodeAtomicRmwKind(r.u8At() ?? return null) ?? return null;
         } else if op == .atomic_cmpxchg {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
-            ins.optTy = r.optU32At();
-            _ = decodeAtomicOrdering(r.u8At()) ?? return null;
-            _ = decodeAtomicOrdering(r.u8At()) ?? return null;
-            ins.flag = r.u8At() != 0;
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optTy) { return null; }
+            ins.ordering = decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
+            ins.failOrdering = decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
+            ins.flag = (r.u8At() ?? return null) != 0;
         } else if op == .atomic_fence {
-            ord := decodeAtomicOrdering(r.u8At()) ?? return null;
-            ins.aux = ord as u32;
+            ins.ordering = decodeAtomicOrdering(r.u8At() ?? return null) ?? return null;
         } else if op == .struct_init {
-            ins.refs = r.refsAt();
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .struct_get or op == .struct_gep or op == .enum_payload or op == .union_get or op == .union_gep {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.optTy = r.optU32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            if !r.optU32At(*ins.optTy) { return null; }
         } else if op == .enum_init {
-            ins.i64Val = r.i64At();
-            ins.optRef = r.optU32At();
+            ins.i64Val = r.i64At() ?? return null;
+            if !r.optU32At(*ins.optRef) { return null; }
         } else if op == .subslice {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
-            ins.d = r.u32At();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
+            ins.d = r.u32At() ?? return null;
         } else if op == .call or op == .call_indirect or op == .call_closure or op == .call_llvm_intrinsic {
-            ins.a = r.u32At();
-            ins.refs = r.refsAt();
+            ins.a = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .call_builtin {
-            ins.builtin = decodeBuiltin(r.u16At()) ?? return null;
-            ins.refs = r.refsAt();
+            bb := r.u16At() ?? return null;
+            ins.builtin = decodeBuiltin(bb) ?? return null;
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .cpu_has {
-            n := r.u32At() as i64;
+            n := (r.u32At() ?? return null) as i64;
+            if !r.has(n * 2) { return null; }
             i : i64 = 0;
             while i < n {
-                _ = r.u16At();
+                _ = r.u16At() ?? return null;
                 i += 1;
             }
         } else if op == .objc_msg_send {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.refs = r.refsAt();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .jni_msg_send {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.c = r.u32At();
-            ins.refs = r.refsAt();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.c = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .inline_asm {
-            ins.a = r.u32At();
-            ins.flag = r.u8At() != 0;
-            n := r.u32At();
-            ins.asmOpCount = n;
-            i : u32 = 0;
+            ins.a = r.u32At() ?? return null;
+            ins.flag = (r.u8At() ?? return null) != 0;
+            n := (r.u32At() ?? return null) as i64;
+            if !r.has(n * 14) { return null; }
+            i : i64 = 0;
             while i < n {
-                _ = decodeAsmOperandRole(r.u8At()) ?? return null;
-                _ = r.u32At();
-                _ = r.u32At();
-                _ = r.optU32At();
-                _ = r.u32At();
+                rb := r.u8At() ?? return null;
+                role := decodeAsmOperandRole(rb) ?? return null;
+                oname := r.u32At() ?? return null;
+                ospec := r.u32At() ?? return null;
+                opRef : ?u32 = null;
+                if !r.optU32At(*opRef) { return null; }
+                outTy := r.u32At() ?? return null;
+                ins.asmOperands.append(.{
+                    role = role,
+                    name = oname,
+                    spec = ospec,
+                    operand = opRef,
+                    outTy = outTy,
+                });
                 i += 1;
             }
-            nc := r.u32At();
-            ins.asmClobberCount = nc;
-            ci : u32 = 0;
+            nc := (r.u32At() ?? return null) as i64;
+            if !r.has(nc * 4) { return null; }
+            ci : i64 = 0;
             while ci < nc {
-                _ = r.u32At();
+                ins.asmClobbers.append(r.u32At() ?? return null);
                 ci += 1;
             }
         } else if op == .br {
-            ins.a = r.u32At();
-            ins.refs = r.refsAt();
+            ins.a = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
         } else if op == .cond_br {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.refs = r.refsAt();
-            ins.c = r.u32At();
-            ins.refs2 = r.refsAt();
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
+            ins.c = r.u32At() ?? return null;
+            ins.refs2 = r.refsAt() ?? return null;
         } else if op == .switch_br {
-            ins.a = r.u32At();
-            ins.b = r.u32At();
-            ins.refs = r.refsAt();
-            nc := r.u32At() as i64;
+            ins.a = r.u32At() ?? return null;
+            ins.b = r.u32At() ?? return null;
+            ins.refs = r.refsAt() ?? return null;
+            nc := (r.u32At() ?? return null) as i64;
+            if !r.has(nc * 16) { return null; }
             ci : i64 = 0;
             while ci < nc {
-                sc : SwitchCase = .{ value = r.i64At(), target = r.u32At(), args = r.refsAt() };
-                ins.cases.append(sc);
+                val := r.i64At() ?? return null;
+                tgt := r.u32At() ?? return null;
+                args := r.refsAt() ?? return null;
+                ins.cases.append(.{ value = val, target = tgt, args = args });
                 ci += 1;
             }
-            ncc := r.u32At() as i64;
+            ncc := (r.u32At() ?? return null) as i64;
+            if !r.has(ncc * 5) { return null; }
             cci : i64 = 0;
             while cci < ncc {
-                cat := decodeTypeCategory(r.u8At()) ?? return null;
-                tgt := r.u32At();
+                cb := r.u8At() ?? return null;
+                cat := decodeTypeCategory(cb) ?? return null;
+                tgt := r.u32At() ?? return null;
                 ins.categoryCases.append(.{ category = cat, target = tgt });
                 cci += 1;
             }
@@ -1329,102 +1403,125 @@ sxir :: scope {
         return ins;
     }
 
-    decode :: (data: string) -> ?Module {
-        if data.len < 12 { return null; }
-        if data[0] != 'S' or data[1] != 'X' or data[2] != 'I' or data[3] != 'R' { return null; }
+    decodeChecked :: (data: string) -> DecodeResult {
+        if data.len < 12 { return .err("truncated SXIR header"); }
+        if data[0] != 'S' or data[1] != 'X' or data[2] != 'I' or data[3] != 'R' {
+            return .err("bad SXIR magic");
+        }
         r : Reader = .{ data = data, pos = 4 };
-        ver := r.u32At();
-        if ver != 1 { return null; }
+        ver := r.u32At() ?? return .err("truncated SXIR version");
+        if ver != 1 { return .err("unsupported SXIR format version"); }
         m : Module = .{};
-        m.pointerSize = r.u8At();
-        m.hasImplicitCtx = r.u8At() != 0;
-        _ = r.u16At();
+        m.pointerSize = r.u8At() ?? return .err("truncated SXIR header");
+        if m.pointerSize != 4 and m.pointerSize != 8 {
+            return .err("invalid SXIR pointer size");
+        }
+        m.hasImplicitCtx = (r.u8At() ?? return .err("truncated SXIR header")) != 0;
+        _ = r.u16At() ?? return .err("truncated SXIR header");
 
-        sc := r.u32At() as i64;
+        sc := (r.u32At() ?? return .err("truncated SXIR string pool")) as i64;
+        if !r.has(sc * 4) { return .err("truncated SXIR string pool"); }
         i : i64 = 0;
         while i < sc {
-            m.strings.append(r.bytesAt());
+            s := r.bytesAt() ?? return .err("truncated SXIR string entry");
+            m.strings.append(s);
             i += 1;
         }
 
-        tc := r.u32At() as i64;
+        tc := (r.u32At() ?? return .err("truncated SXIR type table")) as i64;
+        if !r.has(tc * 17) { return .err("truncated SXIR type table"); }
         i = 0;
         while i < tc {
-            tr := readType(*r) ?? return null;
+            tr := readType(*r) ?? return .err("malformed SXIR type record");
             m.types.append(tr);
             i += 1;
         }
 
-        etc := r.u32At() as i64;
+        etc := (r.u32At() ?? return .err("truncated SXIR error tag table")) as i64;
+        if !r.has(etc * 16) { return .err("truncated SXIR error tag entries"); }
         i = 0;
         while i < etc {
+            mn := r.u32At() ?? return .err("truncated SXIR error tag entries");
+            qn := r.u32At() ?? return .err("truncated SXIR error tag entries");
+            ot := r.u32At() ?? return .err("truncated SXIR error tag entries");
+            pt := r.u32At() ?? return .err("truncated SXIR error tag entries");
             m.errorTags.append(.{
-                memberName = r.u32At(),
-                qualName = r.u32At(),
-                ownerTy = r.u32At(),
-                payloadTy = r.u32At(),
+                memberName = mn,
+                qualName = qn,
+                ownerTy = ot,
+                payloadTy = pt,
             });
             i += 1;
         }
 
-        gc := r.u32At() as i64;
+        gc := (r.u32At() ?? return .err("truncated SXIR global table")) as i64;
+        if !r.has(gc * 9) { return .err("truncated SXIR global table"); }
         i = 0;
         while i < gc {
             g : GlobalRec = .{};
-            g.name = r.u32At();
-            g.ty = r.u32At();
-            fl := r.u8At();
+            g.name = r.u32At() ?? return .err("truncated SXIR global header");
+            g.ty = r.u32At() ?? return .err("truncated SXIR global header");
+            fl := r.u8At() ?? return .err("truncated SXIR global flags");
             g.isExtern = (fl & 1) != 0;
             g.isConst = (fl & 2) != 0;
             g.isThreadLocal = (fl & 4) != 0;
             g.isExport = (fl & 8) != 0;
             if (fl & 32) != 0 {
-                g.align = r.u32At();
+                g.align = r.u32At() ?? return .err("truncated SXIR global align");
             }
             if (fl & 16) != 0 {
-                g.initVal = readConst(*r) ?? return null;
+                g.initVal = readConst(*r, 0) ?? return .err("malformed SXIR global constant initializer");
             }
             m.globals.append(g);
             i += 1;
         }
 
-        fc := r.u32At() as i64;
+        fc := (r.u32At() ?? return .err("truncated SXIR function table")) as i64;
+        if !r.has(fc * 15) { return .err("truncated SXIR function table"); }
         i = 0;
         while i < fc {
             f : FuncRec = .{};
-            f.name = r.u32At();
-            f.ret = r.u32At();
-            fl := r.u8At();
+            f.name = r.u32At() ?? return .err("truncated SXIR function header");
+            f.ret = r.u32At() ?? return .err("truncated SXIR function header");
+            fl := r.u8At() ?? return .err("truncated SXIR function flags");
             f.isExtern = (fl & 1) != 0;
             f.emittedBody = (fl & 2) != 0;
             f.hasImplicitCtx = (fl & 4) != 0;
             f.isCVariadic = (fl & 8) != 0;
             f.isNaked = (fl & 16) != 0;
-            f.callConv = decodeCallConv(r.u8At()) ?? return null;
-            f.linkage = decodeLinkage(r.u8At()) ?? return null;
-            pc := r.u32At() as i64;
+            cb := r.u8At() ?? return .err("truncated SXIR function call conv");
+            f.callConv = decodeCallConv(cb) ?? return .err("invalid SXIR function call conv");
+            lb := r.u8At() ?? return .err("truncated SXIR function linkage");
+            f.linkage = decodeLinkage(lb) ?? return .err("invalid SXIR function linkage");
+            pc := (r.u32At() ?? return .err("truncated SXIR function params")) as i64;
+            if !r.has(pc * 8) { return .err("truncated SXIR param records"); }
             pi : i64 = 0;
             while pi < pc {
-                f.params.append(.{ name = r.u32At(), ty = r.u32At() });
+                pnm := r.u32At() ?? return .err("truncated SXIR param records");
+                pty := r.u32At() ?? return .err("truncated SXIR param records");
+                f.params.append(.{ name = pnm, ty = pty });
                 pi += 1;
             }
             if f.emittedBody {
-                bc := r.u32At() as i64;
+                bc := (r.u32At() ?? return .err("truncated SXIR block count")) as i64;
+                if !r.has(bc * 16) { return .err("truncated SXIR block header"); }
                 bi : i64 = 0;
                 while bi < bc {
                     blk : BlockRec = .{};
-                    blk.name = r.u32At();
-                    blk.firstRef = r.u32At();
-                    bpc := r.u32At() as i64;
+                    blk.name = r.u32At() ?? return .err("truncated SXIR block header");
+                    blk.firstRef = r.u32At() ?? return .err("truncated SXIR block header");
+                    bpc := (r.u32At() ?? return .err("truncated SXIR block params")) as i64;
+                    if !r.has(bpc * 4) { return .err("truncated SXIR block param types"); }
                     bpi : i64 = 0;
                     while bpi < bpc {
-                        blk.params.append(r.u32At());
+                        blk.params.append(r.u32At() ?? return .err("truncated SXIR block param types"));
                         bpi += 1;
                     }
-                    ic := r.u32At() as i64;
+                    ic := (r.u32At() ?? return .err("truncated SXIR instruction count")) as i64;
+                    if !r.has(ic * 13) { return .err("truncated SXIR instruction record"); }
                     ii : i64 = 0;
                     while ii < ic {
-                        ins := readInst(*r) ?? return null;
+                        ins := readInst(*r) ?? return .err("malformed SXIR instruction record");
                         blk.insts.append(ins);
                         ii += 1;
                     }
@@ -1435,7 +1532,17 @@ sxir :: scope {
             m.funcs.append(f);
             i += 1;
         }
-        return m;
+        if r.pos != data.len {
+            return .err("trailing bytes after SXIR module");
+        }
+        return .ok(m);
+    }
+
+    decode :: (data: string) -> ?Module {
+        match decodeChecked(data) {
+            case .ok: |m| return m;
+            case .err: |_| return null;
+        }
     }
 
     typeSize :: (m: *Module, ty: u32) -> i64 {

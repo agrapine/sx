@@ -6,7 +6,6 @@ llvm_ops :: scope {
     @import "compiler/backend/native/sxir.sx";
     @import "compiler/backend/llvm/target.sx";
     @import "compiler/backend/llvm/irbuf.sx";
-    @import "compiler/backend/llvm/validate.sx";
     @import "compiler/backend/llvm/types.sx";
     @import "compiler/backend/llvm/abi.sx";
     @import "compiler/backend/llvm/state.sx";
@@ -102,7 +101,7 @@ llvm_ops :: scope {
         return tr.optShape;
     }
 
-    emitInst :: (e: *llvm_state.Emitter, blk: *sxir.BlockRec, instIdx: u32, ins: *sxir.InstRec) {
+    emitInst :: (e: *llvm_state.Emitter, blk: *sxir.BlockRec, ins: *sxir.InstRec) {
         op := ins.op;
         match op {
             case .const_int: emitConstInt(e, ins);
@@ -173,7 +172,7 @@ llvm_ops :: scope {
             case .atomic_load: emitAtomicLoad(e, ins);
             case .atomic_store: emitAtomicStore(e, ins);
             case .atomic_rmw: emitAtomicRmw(e, ins);
-            case .atomic_cmpxchg: emitAtomicCmpxchg(e, instIdx, ins);
+            case .atomic_cmpxchg: emitAtomicCmpxchg(e, ins);
             case .atomic_fence: emitAtomicFence(e, ins);
 
             case .struct_init: emitStructInit(e, ins);
@@ -208,7 +207,7 @@ llvm_ops :: scope {
             case .call_indirect: emitCallIndirect(e, ins);
             case .call_closure: emitCallClosure(e, ins);
             case .call_builtin: emitCallBuiltin(e, ins);
-            case .inline_asm: emitInlineAsm(e, ins, e.curFuncIdx, e.curBlockIrIdx, instIdx);
+            case .inline_asm: emitInlineAsm(e, ins);
 
             case .closure_create: emitClosureCreate(e, ins);
             case .global_get: emitGlobalGet(e, ins);
@@ -994,7 +993,10 @@ llvm_ops :: scope {
             e.mapRef(e.undefOf(ins.ty));
             return;
         }
-        ord := sxir.decodeAtomicOrdering(ins.aux as u8) ?? sxir.AtomicOrdering.seq_cst;
+        ord := ins.ordering ?? {
+            e.setErr("atomic_load missing ordering");
+            return;
+        };
         promoted := ins.ty == llvm_types.TYPE_BOOL;
         loadLt := if promoted then e.tc.ltI8 else e.tc.toLLVM(ins.ty);
         al := sxir.typeSize(e.m, ins.ty) as u64;
@@ -1033,7 +1035,11 @@ llvm_ops :: scope {
             e.advanceRefCounter();
             return;
         }
-        ord := sxir.decodeAtomicOrdering(ins.aux as u8) ?? sxir.AtomicOrdering.seq_cst;
+        ord := ins.ordering ?? {
+            e.setErr("atomic_store missing ordering");
+            e.advanceRefCounter();
+            return;
+        };
         coerced := e.coerceArg(val, e.tc.toLLVM(valTy));
         if valTy == llvm_types.TYPE_BOOL {
             coerced = e.buildCast("zext", coerced, e.tc.ltI8);
@@ -1062,8 +1068,14 @@ llvm_ops :: scope {
             e.mapRef(e.undefOf(ins.ty));
             return;
         }
-        kind := ins.rmwKind ?? sxir.AtomicRmwKind.xchg;
-        ord := sxir.decodeAtomicOrdering(ins.d as u8) ?? sxir.AtomicOrdering.seq_cst;
+        kind := ins.rmwKind ?? {
+            e.setErr("atomic_rmw missing kind");
+            return;
+        };
+        ord := ins.ordering ?? {
+            e.setErr("atomic_rmw missing ordering");
+            return;
+        };
         valTy := ins.optTy ?? ins.ty;
         isUnsigned := sxir.isUnsignedInt(e.m, valTy);
         coerced := e.coerceArg(val, e.tc.toLLVM(ins.ty));
@@ -1089,7 +1101,7 @@ llvm_ops :: scope {
         e.mapRef(.{ name = res, ty = coerced.ty });
     }
 
-    emitAtomicCmpxchg :: (e: *llvm_state.Emitter, instIdx: u32, ins: *sxir.InstRec) {
+    emitAtomicCmpxchg :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         ptr := e.resolveRef(ins.a);
         cmp := e.resolveRef(ins.b);
         nw := e.resolveRef(ins.c);
@@ -1101,12 +1113,14 @@ llvm_ops :: scope {
         valLt := e.tc.toLLVM(valTy);
         cmpC := e.coerceArg(cmp, valLt);
         nwC := e.coerceArg(nw, valLt);
-        succOrd := sxir.AtomicOrdering.seq_cst;
-        failOrd := sxir.AtomicOrdering.seq_cst;
-        if ordInfo := e.extra.findCmpxchgOrder(e.curFuncIdx, e.curBlockIrIdx, instIdx) {
-            succOrd = ordInfo.succOrd;
-            failOrd = ordInfo.failOrd;
-        }
+        succOrd := ins.ordering ?? {
+            e.setErr("atomic_cmpxchg missing success ordering");
+            return;
+        };
+        failOrd := ins.failOrdering ?? {
+            e.setErr("atomic_cmpxchg missing failure ordering");
+            return;
+        };
         al := e.tc.get(valLt).abiAlign;
         if al < 1 { al = 1; }
         pairFields : List(u32) = .{};
@@ -1157,7 +1171,11 @@ llvm_ops :: scope {
     }
 
     emitAtomicFence :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        ord := sxir.decodeAtomicOrdering(ins.aux as u8) ?? sxir.AtomicOrdering.seq_cst;
+        ord := ins.ordering ?? {
+            e.setErr("atomic_fence missing ordering");
+            e.advanceRefCounter();
+            return;
+        };
         b := e.curBody();
         b.puts("  fence ");
         b.puts(orderingName(ord));
@@ -2439,10 +2457,8 @@ llvm_ops :: scope {
                     pi += 1;
                 }
                 irRet = tr.elemTy;
-                if (c as i64) < e.extra.fnTypeCallConv.len {
-                    fpCc = e.extra.fnTypeCallConv.items[c as i64];
-                    fpIsCVariadic = e.extra.fnTypeIsCVariadic.items[c as i64];
-                }
+                fpCc = tr.callConv;
+                fpIsCVariadic = tr.isCVariadic;
                 if e.m.hasImplicitCtx and fpCc == .default_cc {
                     fpCtxSlots = 1;
                 }
@@ -2727,12 +2743,12 @@ llvm_ops :: scope {
 
     // ── Inline assembly ───────────────────────────────────────────────────
 
-    asmConstraintIsRW :: (e: *llvm_state.Emitter, op: *llvm_validate.AsmOperandRec) -> bool {
+    asmConstraintIsRW :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
         s := e.m.strings.items[op.spec as i64];
         return s.len > 0 and s[0] == '+';
     }
 
-    asmConstraintIsIndirect :: (e: *llvm_state.Emitter, op: *llvm_validate.AsmOperandRec) -> bool {
+    asmConstraintIsIndirect :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
         s := e.m.strings.items[op.spec as i64];
         i : i64 = 0;
         while i < s.len {
@@ -2742,14 +2758,14 @@ llvm_ops :: scope {
         return false;
     }
 
-    asmConstraintIsSymbol :: (e: *llvm_state.Emitter, op: *llvm_validate.AsmOperandRec) -> bool {
+    asmConstraintIsSymbol :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
         return slice.equal(e.m.strings.items[op.spec as i64], "s");
     }
 
-    asmAppendConstraints :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, rec: *llvm_validate.InlineAsmRec, wantInputs: bool) {
+    asmAppendConstraints :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, ins: *sxir.InstRec, wantInputs: bool) {
         i : i64 = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             isInput := op.role == .input;
             if isInput != wantInputs {
                 i += 1;
@@ -2772,14 +2788,14 @@ llvm_ops :: scope {
         }
     }
 
-    asmOperandIndex :: (e: *llvm_state.Emitter, rec: *llvm_validate.InlineAsmRec, name: string) -> ?i64 {
+    asmOperandIndex :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, name: string) -> ?i64 {
         idx : i64 = 0;
         pass : i64 = 0;
         while pass < 2 {
             wantInput := pass == 1;
             i : i64 = 0;
-            while i < rec.operands.len {
-                op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+            while i < ins.asmOperands.len {
+                op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
                 isInput := op.role == .input;
                 if isInput == wantInput {
                     if op.name != 0 {
@@ -2795,10 +2811,10 @@ llvm_ops :: scope {
         return null;
     }
 
-    asmNamedIsSymbol :: (e: *llvm_state.Emitter, rec: *llvm_validate.InlineAsmRec, name: string) -> bool {
+    asmNamedIsSymbol :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, name: string) -> bool {
         i : i64 = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.name != 0 and slice.equal(e.m.strings.items[op.name as i64], name) and asmConstraintIsSymbol(e, op) {
                 return true;
             }
@@ -2807,8 +2823,8 @@ llvm_ops :: scope {
         return false;
     }
 
-    asmRenderTemplate :: (e: *llvm_state.Emitter, rec: *llvm_validate.InlineAsmRec) -> string {
-        tmpl := e.m.strings.items[rec.template as i64];
+    asmRenderTemplate :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) -> string {
+        tmpl := e.m.strings.items[ins.a as i64];
         out : llvm_irbuf.TextBuf = .{};
         i : i64 = 0;
         while i < tmpl.len {
@@ -2838,13 +2854,13 @@ llvm_ops :: scope {
                         colon : i64 = 0;
                         while colon < full.len and full[colon] != ':' { colon += 1; }
                         name := if colon < full.len then full[0 .. colon] else full;
-                        idx := asmOperandIndex(e, rec, name) ?? 0;
+                        idx := asmOperandIndex(e, ins, name) ?? 0;
                         out.puts("${");
                         out.putI64(idx);
                         if colon < full.len {
                             out.putc(':');
                             out.puts(full[colon + 1 .. full.len]);
-                        } else if asmNamedIsSymbol(e, rec, name) {
+                        } else if asmNamedIsSymbol(e, ins, name) {
                             out.puts(":c");
                         }
                         out.putc('}');
@@ -2859,18 +2875,13 @@ llvm_ops :: scope {
         return out.asString();
     }
 
-    emitInlineAsm :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, fi: u32, bi: u32, ii: u32) {
-        rec := e.extra.findInlineAsm(fi, bi, ii) ?? {
-            e.setErr("missing inline_asm metadata");
-            return;
-        };
-
+    emitInlineAsm :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         outLts : List(u32) = .{};
         defer outLts.deinit();
         hasPlace := false;
         i : i64 = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role == .out_place { hasPlace = true; }
             if op.role != .input and !asmConstraintIsIndirect(e, op) {
                 outLts.append(e.tc.toLLVM(op.outTy));
@@ -2890,10 +2901,9 @@ llvm_ops :: scope {
         defer callArgs.deinit();
         defer elemTypeAttrs.deinit();
 
-        // 1. Indirect output pointers
         i = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role == .out_place and asmConstraintIsIndirect(e, op) {
                 v : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
                 if r := op.operand {
@@ -2904,10 +2914,9 @@ llvm_ops :: scope {
             }
             i += 1;
         }
-        // 2. Inputs
         i = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role == .input {
                 if r := op.operand {
                     if asmConstraintIsSymbol(e, op) {
@@ -2922,10 +2931,9 @@ llvm_ops :: scope {
             }
             i += 1;
         }
-        // 3. Read-write seeds
         i = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role == .out_place and asmConstraintIsRW(e, op) {
                 if r := op.operand {
                     seedLt := e.tc.toLLVM(op.outTy);
@@ -2937,14 +2945,13 @@ llvm_ops :: scope {
             i += 1;
         }
 
-        // Constraint string
         cons : llvm_irbuf.TextBuf = .{};
-        asmAppendConstraints(e, *cons, rec, false);
-        asmAppendConstraints(e, *cons, rec, true);
+        asmAppendConstraints(e, *cons, ins, false);
+        asmAppendConstraints(e, *cons, ins, true);
         outIdx : i64 = 0;
         i = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role != .input {
                 if op.role == .out_place and asmConstraintIsRW(e, op) {
                     if cons.len() > 0 { cons.putc(','); }
@@ -2955,15 +2962,15 @@ llvm_ops :: scope {
             i += 1;
         }
         i = 0;
-        while i < rec.clobbers.len {
+        while i < ins.asmClobbers.len {
             if cons.len() > 0 { cons.putc(','); }
             cons.puts("~{");
-            cons.puts(e.m.strings.items[rec.clobbers.items[i] as i64]);
+            cons.puts(e.m.strings.items[ins.asmClobbers.items[i] as i64]);
             cons.putc('}');
             i += 1;
         }
 
-        renderedTmpl := asmRenderTemplate(e, rec);
+        renderedTmpl := asmRenderTemplate(e, ins);
 
         resName := if nOut > 0 then e.nextTmp() else "";
         b := e.curBody();
@@ -2975,7 +2982,7 @@ llvm_ops :: scope {
         b.puts("call ");
         b.puts(e.tc.textOf(retLt));
         b.puts(" asm ");
-        if rec.hasSideEffects {
+        if ins.flag {
             b.puts("sideeffect ");
         }
         b.putLlvmQuotedString(renderedTmpl);
@@ -3012,8 +3019,8 @@ llvm_ops :: scope {
         defer valueVals.deinit();
         slot : i64 = 0;
         i = 0;
-        while i < rec.operands.len {
-            op : *llvm_validate.AsmOperandRec = *rec.operands.items[i];
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
             if op.role != .input and !asmConstraintIsIndirect(e, op) {
                 v := if nOut == 1 then rawVal else e.buildExtractValue(rawVal, slot as u32);
                 slot += 1;
