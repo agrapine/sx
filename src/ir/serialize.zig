@@ -341,15 +341,11 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
             try enc.writeU32(s.name.index());
             try enc.writeU8(@intFromBool(s.is_protocol));
             try enc.writeU32(@intCast(s.fields.len));
-            var off: usize = 0;
-            for (s.fields) |f| {
-                const fa = safeTypeAlign(tt, f.ty);
-                const fs = safeTypeSize(tt, f.ty);
-                off = (off + fa - 1) & ~(@as(usize, fa) - 1);
+            for (s.fields, 0..) |f, fi| {
+                const off = tt.memberOffsetBytes(id, @intCast(fi)).?;
                 try enc.writeU32(f.name.index());
                 try enc.writeU32(f.ty.index());
                 try enc.writeU32(@intCast(off));
-                off += fs;
             }
         },
         .@"enum" => |e| {
@@ -357,9 +353,7 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
             try enc.writeU32(e.tag_type.index());
             const has_payload = e.hasPayload();
             try enc.writeU8(@intFromBool(has_payload));
-            const tag_sz = safeTypeSize(tt, e.tag_type);
-            const tag_al = safeTypeAlign(tt, e.tag_type);
-            const payload_off = if (has_payload) (tag_sz + tag_al - 1) & ~(tag_al - 1) else 0;
+            const payload_off: u32 = if (has_payload) @intCast(tt.payloadOffset(e)) else 0;
             try enc.writeU32(payload_off);
             try enc.writeU32(@intCast(e.variants.len));
             for (e.variants, 0..) |v, vi| {
@@ -403,17 +397,7 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
         .failable => |f| {
             try enc.writeU32(f.value.index());
             try enc.writeU32(f.err.index());
-            var off: usize = 0;
-            const n = tt.failableValueSlotCount(f);
-            for (0..n) |i| {
-                const fty = tt.failableValueSlotType(f, i);
-                const fa = safeTypeAlign(tt, fty);
-                off = (off + fa - 1) & ~(@as(usize, fa) - 1);
-                off += safeTypeSize(tt, fty);
-            }
-            const ea = safeTypeAlign(tt, f.err);
-            off = (off + ea - 1) & ~(@as(usize, ea) - 1);
-            try enc.writeU32(@intCast(off));
+            try enc.writeU32(@intCast(tt.failableErrorOffset(f)));
         },
         .function => |fn_info| {
             try enc.writeU32(fn_info.ret.index());
