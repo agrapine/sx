@@ -708,7 +708,7 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: Str
             try enc.writeU32(o.child.index());
             try enc.writeU8(@intFromEnum(wireOptShape(shape)));
             try enc.writeU32(if (shape == .flag) child_sz else 0);
-            try enc.writeI64(tt.optionalProbe(id) orelse 0);
+            try enc.writeI64(tt.optionalProbe(id).?);
         },
         .failable => |f| {
             try enc.writeU32(f.value.index());
