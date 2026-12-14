@@ -11,7 +11,7 @@ ARM64_VM="${STAGE0_ARM64_VM:-sx-bench-mac}"
 X86_VM="${STAGE0_X86_VM:-sx-x86}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sx_stage0_test.XXXXXX")"
-trap 'rm -rf "$TMP" /tmp/sx0_stage0_io.tmp' EXIT
+trap 'rm -rf "$TMP"' EXIT
 
 # Build reference interpreter oracle.
 "$SX_BIN" build "$S0/ref_sx0.sx" -o "$TMP/ref_sx0" >/dev/null
@@ -21,8 +21,9 @@ TESTS=()
 for t in "$S0"/tests/*.sx0; do
     base="$(basename "$t" .sx0)"
     TESTS+=("$base")
+    mkdir -p "$TMP/ref_run/$base"
     set +e
-    "$TMP/ref_sx0" "$t" >"$TMP/ref_${base}.out"
+    (cd "$TMP/ref_run/$base" && "$TMP/ref_sx0" "$t") >"$TMP/ref_${base}.out"
     rc=$?
     set -e
     echo "$rc" >"$TMP/ref_${base}.rc"
@@ -34,7 +35,7 @@ run_arch_script() {
 set -euo pipefail
 ARCH="$1"
 WORK="$(mktemp -d /tmp/sx_s0_run.XXXXXX)"
-trap 'rm -rf "$WORK" /tmp/sx0_stage0_io.tmp' EXIT
+trap 'rm -rf "$WORK"' EXIT
 tar -xf - -C "$WORK"
 cd "$WORK/stage0"
 
@@ -58,7 +59,7 @@ done
 
 echo "SEED $ARCH hex0=$(wc -c < "$WORK/hex0" | tr -d ' ') hex2=$(wc -c < "$WORK/hex2" | tr -d ' ') k0=$(wc -c < "$WORK/k0" | tr -d ' ')"
 
-mkdir -p "$WORK/out"
+mkdir -p "$WORK/out" "$WORK/run"
 for t in tests/*.sx0; do
     base="$(basename "$t" .sx0)"
     "$WORK/k0" < "$t" > "$WORK/out/$base"
@@ -68,8 +69,9 @@ for t in tests/*.sx0; do
         *"statically linked"*) ;;
         *) echo "FAIL: $ARCH/$base is not statically linked: $info" >&2; exit 1 ;;
     esac
+    mkdir -p "$WORK/run/$base"
     set +e
-    "$WORK/out/$base" > "$WORK/out/${base}.out"
+    (cd "$WORK/run/$base" && "$WORK/out/$base") > "$WORK/out/${base}.out"
     rc=$?
     set -e
     echo "$rc" > "$WORK/out/${base}.rc"
