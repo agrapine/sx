@@ -96,7 +96,7 @@ if len(sp_res) != len(examples):
 # Production sx parser oracle via top-level `}\n` probe in parallel --batch workers.
 # A syntactically valid file finishes parseRoot and reports "expected identifier at
 # top level" at probe_line:1. A file ending in a valid top-level declaration without
-# a trailing semicolon reports "expected ';'" at probe_line:1 and is confirmed with
+# a trailing semicolon reports a parse error at probe_line:1 and is confirmed with
 # `;\n}\n`. Any file that fails earlier in production sx is a genuine parse error.
 jobs = max(1, min(8, os.cpu_count() or 4))
 
@@ -169,7 +169,7 @@ for pp, (orig, pline, raw, sep, idx) in probe1_map.items():
     _, err = p1_results[pp]
     if "expected identifier at top level" in err and err_at_line_col(err, pline, 1):
         continue
-    if "expected ';'" in err and err_at_line_col(err, pline, 1):
+    if err_at_line_col(err, pline, 1) and "an '@intrinsic' declaration has no body" not in err:
         pp2 = os.path.join(probe_dir, f"p2_{idx}.sx")
         with open(pp2, "wb") as f:
             f.write(raw + sep + b";\n}\n")
@@ -208,8 +208,8 @@ for p in sorted(sp_errs & or_errs):
     sp_msg = sp_res[p][2]
     or_loc = oracle_errs[p][0]
     or_msg = oracle_errs[p][1]
-    if or_loc and sp_loc != or_loc:
-        loc_diffs.append((p, sp_loc, or_loc))
+    if not or_loc or sp_loc != or_loc:
+        loc_diffs.append((p, sp_loc, or_loc or "<missing>"))
     if sp_msg != or_msg:
         msg_diffs.append((p, sp_msg, or_msg))
 
