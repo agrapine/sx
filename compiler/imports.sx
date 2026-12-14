@@ -1,0 +1,520 @@
+// Self-hosted import path resolver and cycle-safe AST module graph loader.
+
+imports :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/token.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/parser.sx";
+    @import "compiler/ir/types.sx";
+
+    TargetOs :: enum u8 {
+        linux = 0;
+        macos = 1;
+        windows = 2;
+        wasm = 3;
+        android = 4;
+        ios = 5;
+        none = 6;
+        sox = 7;
+        uefi = 8;
+    }
+
+    TargetArch :: enum u8 {
+        aarch64 = 0;
+        x86_64 = 1;
+        wasm32 = 2;
+        riscv64 = 3;
+    }
+
+    TargetInfo :: struct {
+        os: TargetOs = .linux;
+        arch: TargetArch = .aarch64;
+        pointerSize: u8 = 8;
+    }
+
+    osName :: (os: TargetOs) -> string {
+        match os {
+            case .linux: return "linux";
+            case .macos: return "macos";
+            case .windows: return "windows";
+            case .wasm: return "wasm";
+            case .android: return "android";
+            case .ios: return "ios";
+            case .none: return "none";
+            case .sox: return "sox";
+            case .uefi: return "uefi";
+        }
+    }
+
+    archName :: (arch: TargetArch) -> string {
+        match arch {
+            case .aarch64: return "aarch64";
+            case .x86_64: return "x86_64";
+            case .wasm32: return "wasm32";
+            case .riscv64: return "riscv64";
+        }
+    }
+
+    dirName :: (path: string) -> string {
+        lastSep : ?i64 = null;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { lastSep = i; }
+            i += 1;
+        }
+        if sep := lastSep {
+            if sep == 0 { return "/"; }
+            return path[0..sep];
+        }
+        return ".";
+    }
+
+    joinPath :: (a: string, b: string) -> string {
+        if b.len > 0 and b[0] == '/' {
+            return mem.clone(context.allocator, b);
+        }
+        if a.len == 0 or slice.equal(a, ".") {
+            return mem.clone(context.allocator, b);
+        }
+        buf := List(u8).withCapacity(a.len + 1 + b.len);
+        ir_types.appendStr(*buf, a);
+        if a[a.len - 1] != '/' {
+            buf.append('/');
+        }
+        ir_types.appendStr(*buf, b);
+        return buf.items;
+    }
+
+    lexicalNormalize :: (path: string) -> string {
+        isAbs := path.len > 0 and path[0] == '/';
+        segs := List(string).withCapacity(16);
+        defer segs.deinit();
+
+        i : i64 = 0;
+        while i < path.len {
+            while i < path.len and path[i] == '/' { i += 1; }
+            start := i;
+            while i < path.len and path[i] != '/' { i += 1; }
+            if i == start { continue; }
+            seg := path[start..i];
+            if slice.equal(seg, ".") { continue; }
+            if slice.equal(seg, "..") {
+                if segs.len > 0 and !slice.equal(segs.items[segs.len - 1], "..") {
+                    _ = segs.pop();
+                } else if !isAbs {
+                    segs.append(seg);
+                }
+                continue;
+            }
+            segs.append(seg);
+        }
+
+        if segs.len == 0 {
+            return mem.clone(context.allocator, if isAbs then "/" else ".");
+        }
+
+        buf := List(u8).withCapacity(path.len + 2);
+        if isAbs { buf.append('/'); }
+        si : i64 = 0;
+        while si < segs.len {
+            if si > 0 { buf.append('/'); }
+            ir_types.appendStr(*buf, segs.items[si]);
+            si += 1;
+        }
+        return buf.items;
+    }
+
+    // Evaluates `@host` expressions used in module-level `inline if` / `inline match`.
+    HostVal :: enum {
+        unknown;
+        bool_v: bool;
+        int_v: i64;
+        tag_v: string;
+    }
+
+    evalHostExpr :: (tree: *ast.Ast, nid: ast.NodeId, target: TargetInfo) -> HostVal {
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .bool_literal: |b| return .bool_v(b);
+            case .int_literal: |idx| return .int_v(tree.intLiterals.items[idx as i64].value as i64);
+            case .enum_literal: |name| return .tag_v(name);
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                objNd := tree.nodes.items[fa.object as i64].data;
+                match objNd {
+                    case .identifier: |idIdx| {
+                        idn := tree.identifiers.items[idIdx as i64].name;
+                        if slice.equal(idn, "@host") {
+                            if slice.equal(fa.field, "os") { return .tag_v(osName(target.os)); }
+                            if slice.equal(fa.field, "arch") { return .tag_v(archName(target.arch)); }
+                            if slice.equal(fa.field, "pointerSize") { return .int_v(target.pointerSize as i64); }
+                            if slice.equal(fa.field, "endian") { return .tag_v("little"); }
+                            if slice.equal(fa.field, "isDebug") { return .bool_v(false); }
+                            if slice.equal(fa.field, "isTest") { return .bool_v(false); }
+                        }
+                    }
+                    case .field_access: |innerIdx| {
+                        // `@host.cpu.<arch>.<feature>` -> conservatively false for baseline.
+                        inner := tree.fieldAccesses.items[innerIdx as i64];
+                        rootNd := tree.nodes.items[inner.object as i64].data;
+                        match rootNd {
+                            case .field_access: |rIdx| {
+                                rfa := tree.fieldAccesses.items[rIdx as i64];
+                                rObj := tree.nodes.items[rfa.object as i64].data;
+                                match rObj {
+                                    case .identifier: |idIdx| {
+                                        if slice.equal(tree.identifiers.items[idIdx as i64].name, "@host") and slice.equal(rfa.field, "cpu") {
+                                            return .bool_v(false);
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    else: {}
+                }
+                return .unknown;
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx as i64];
+                if uo.op == .not_op {
+                    v := evalHostExpr(tree, uo.operand, target);
+                    match v {
+                        case .bool_v: |b| return .bool_v(!b);
+                        else: return .unknown;
+                    }
+                }
+                return .unknown;
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                lv := evalHostExpr(tree, bo.lhs, target);
+                rv := evalHostExpr(tree, bo.rhs, target);
+                if bo.op == .and_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if !lb { return .bool_v(false); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .unknown;
+                            }
+                        }
+                        else: return .unknown;
+                    }
+                }
+                if bo.op == .or_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if lb { return .bool_v(true); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .unknown;
+                            }
+                        }
+                        else: return .unknown;
+                    }
+                }
+                if bo.op == .eq or bo.op == .neq {
+                    eqRes : ?bool = null;
+                    match lv {
+                        case .tag_v: |ls| {
+                            match rv {
+                                case .tag_v: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .int_v: |li| {
+                            match rv {
+                                case .int_v: |ri| { eqRes = li == ri; }
+                                else: {}
+                            }
+                        }
+                        case .bool_v: |lb| {
+                            match rv {
+                                case .bool_v: |rb| { eqRes = lb == rb; }
+                                else: {}
+                            }
+                        }
+                        else: {}
+                    }
+                    if eq := eqRes {
+                        return .bool_v(if bo.op == .eq then eq else !eq);
+                    }
+                }
+                return .unknown;
+            }
+            else: return .unknown;
+        }
+    }
+
+    hostMatchHit :: (tree: *ast.Ast, subj: HostVal, patId: ast.NodeId, target: TargetInfo) -> bool {
+        pVal := evalHostExpr(tree, patId, target);
+        match subj {
+            case .tag_v: |s| {
+                match pVal {
+                    case .tag_v: |p| return slice.equal(s, p);
+                    else: return false;
+                }
+            }
+            case .int_v: |s| {
+                match pVal {
+                    case .int_v: |p| return s == p;
+                    else: return false;
+                }
+            }
+            case .bool_v: |s| {
+                match pVal {
+                    case .bool_v: |p| return s == p;
+                    else: return false;
+                }
+            }
+            else: return false;
+        }
+    }
+
+    ParsedModule :: struct {
+        id: u32 = 0;
+        path: string = "";
+        source: string = "";
+        tree: ast.Ast = .{};
+        root: ast.NodeId = 0;
+        // Parallel to `tree.importDecls`: target module id for each active import decl.
+        importTargets: List(?u32) = .{};
+    }
+
+    ProgramGraph :: struct {
+        target: TargetInfo = .{};
+        stdlibPaths: List(string) = .{};
+        modules: List(ParsedModule) = .{};
+        pathToId: ir_types.StrMap = .{};
+        errMsg: ?string = null;
+
+        setErr :: (self: *ProgramGraph, msg: string) {
+            if self.errMsg == null {
+                self.errMsg = msg;
+            }
+        }
+
+        readIfExists :: (path: string) -> ?string {
+            norm := lexicalNormalize(path);
+            ok := true;
+            data := fs.readFile(norm) catch {
+                ok = false;
+                ""
+            };
+            if !ok { return null; }
+            return data;
+        }
+
+        resolvePath :: (self: *ProgramGraph, baseDir: string, spelling: string) -> ?string {
+            // 1. Relative to importing file's directory.
+            if baseDir.len > 0 and !slice.equal(baseDir, ".") {
+                c1 := lexicalNormalize(joinPath(baseDir, spelling));
+                z1 := mem.cloneZ(context.allocator, c1);
+                if c.access(z1, 0) == 0 { return c1; }
+            }
+            // 2. Relative to working directory (or absolute).
+            c2 := lexicalNormalize(spelling);
+            z2 := mem.cloneZ(context.allocator, c2);
+            if c.access(z2, 0) == 0 { return c2; }
+            // 3. Stdlib search paths.
+            si : i64 = 0;
+            while si < self.stdlibPaths.len {
+                cand := lexicalNormalize(joinPath(self.stdlibPaths.items[si], spelling));
+                zc := mem.cloneZ(context.allocator, cand);
+                if c.access(zc, 0) == 0 { return cand; }
+                si += 1;
+            }
+            return null;
+        }
+
+        scanDeclList :: (self: *ProgramGraph, modId: u32, r: ast.SliceRange) {
+            i : u32 = 0;
+            while i < r.len {
+                nid := self.modules.items[modId as i64].tree.nodeIds.items[(r.start + i) as i64];
+                self.scanNode(modId, nid);
+                if self.errMsg != null { return; }
+                i += 1;
+            }
+        }
+
+        scanNode :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId) {
+            if self.errMsg != null { return; }
+            nd := self.modules.items[modId as i64].tree.nodes.items[nid as i64].data;
+            match nd {
+                case .root: |r| {
+                    self.scanDeclList(modId, r);
+                }
+                case .block: |idx| {
+                    r := self.modules.items[modId as i64].tree.blocks.items[idx as i64].stmts;
+                    self.scanDeclList(modId, r);
+                }
+                case .scope_decl: |idx| {
+                    r := self.modules.items[modId as i64].tree.scopeDecls.items[idx as i64].decls;
+                    self.scanDeclList(modId, r);
+                }
+                case .spread_decl: |inner| {
+                    self.scanNode(modId, inner);
+                }
+                case .import_decl: |idx| {
+                    spelling := self.modules.items[modId as i64].tree.importDecls.items[idx as i64].path;
+                    curPath := self.modules.items[modId as i64].path;
+                    baseDir := dirName(curPath);
+                    resolved := self.resolvePath(baseDir, spelling) ?? {
+                        buf := List(u8).withCapacity(128);
+                        ir_types.appendStr(*buf, curPath);
+                        ir_types.appendStr(*buf, ": error: cannot resolve import \"");
+                        ir_types.appendStr(*buf, spelling);
+                        ir_types.appendStr(*buf, "\"");
+                        self.setErr(buf.items);
+                        return;
+                    };
+                    targetId := self.loadModule(resolved) ?? return;
+                    self.modules.items[modId as i64].importTargets.items[idx as i64] = targetId;
+                }
+                case .if_expr: |idx| {
+                    ie := self.modules.items[modId as i64].tree.ifExprs.items[idx as i64];
+                    if ie.is_comptime {
+                        hv := evalHostExpr(*self.modules.items[modId as i64].tree, ie.condition, self.target);
+                        match hv {
+                            case .bool_v: |b| {
+                                if b {
+                                    self.scanNode(modId, ie.then_branch);
+                                } else if eb := ie.else_branch {
+                                    self.scanNode(modId, eb);
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                case .match_expr: |idx| {
+                    me := self.modules.items[modId as i64].tree.matchExprs.items[idx as i64];
+                    if me.is_comptime {
+                        subj := evalHostExpr(*self.modules.items[modId as i64].tree, me.subject, self.target);
+                        chosen : ?ast.NodeId = null;
+                        elseBody : ?ast.NodeId = null;
+                        ai : u32 = 0;
+                        while ai < me.arms.len {
+                            arm := self.modules.items[modId as i64].tree.matchArms.items[(me.arms.start + ai) as i64];
+                            if pat := arm.pattern {
+                                if chosen == null and hostMatchHit(*self.modules.items[modId as i64].tree, subj, pat, self.target) {
+                                    chosen = arm.body;
+                                }
+                            } else {
+                                elseBody = arm.body;
+                            }
+                            ai += 1;
+                        }
+                        if b := chosen {
+                            self.scanNode(modId, b);
+                        } else if eb := elseBody {
+                            self.scanNode(modId, eb);
+                        }
+                    }
+                }
+                else: {}
+            }
+        }
+
+        loadModule :: (self: *ProgramGraph, canonicalPath: string) -> ?u32 {
+            if existing := self.pathToId.get(canonicalPath) {
+                return existing;
+            }
+            ok := true;
+            source := fs.readFile(canonicalPath) catch {
+                ok = false;
+                ""
+            };
+            if !ok {
+                buf := List(u8).withCapacity(128);
+                ir_types.appendStr(*buf, "cannot read file: ");
+                ir_types.appendStr(*buf, canonicalPath);
+                self.setErr(buf.items);
+                return null;
+            }
+
+            res := parser.parse(source);
+            parsedTree : ast.Ast = .{};
+            parsedRoot : ast.NodeId = 0;
+            match res {
+                case .ok: |p| {
+                    parsedTree = p.tree;
+                    parsedRoot = p.root;
+                }
+                case .err: |d| {
+                    buf := List(u8).withCapacity(128);
+                    ir_types.appendStr(*buf, canonicalPath);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, d.line);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, d.col);
+                    ir_types.appendStr(*buf, ": error: ");
+                    ir_types.appendStr(*buf, d.msg);
+                    self.setErr(buf.items);
+                    return null;
+                }
+            }
+
+            modId := self.modules.len as u32;
+            impCount := parsedTree.importDecls.len;
+            targets := List(?u32).withCapacity(impCount);
+            ti : i64 = 0;
+            while ti < impCount {
+                targets.append(null);
+                ti += 1;
+            }
+
+            self.modules.append(ParsedModule{
+                id = modId,
+                path = canonicalPath,
+                source = source,
+                tree = parsedTree,
+                root = parsedRoot,
+                importTargets = targets,
+            });
+            self.pathToId.put(canonicalPath, modId);
+
+            self.scanNode(modId, parsedRoot);
+            if self.errMsg != null { return null; }
+            return modId;
+        }
+    }
+
+    LoadResult :: enum {
+        ok: ProgramGraph;
+        err: string;
+    }
+
+    discoverStdlibPaths :: (exePath: ?string) -> List(string) {
+        paths := List(string).withCapacity(8);
+        if envPath := process.env("SX_STDLIB_PATH") {
+            if envPath.len > 0 {
+                paths.append(lexicalNormalize(envPath));
+            }
+        }
+        paths.append("library");
+        if ep := exePath {
+            ed := dirName(ep);
+            paths.append(lexicalNormalize(joinPath(ed, "../../library")));
+            paths.append(lexicalNormalize(joinPath(ed, "../library")));
+            paths.append(lexicalNormalize(joinPath(ed, "library")));
+        }
+        return paths;
+    }
+
+    load :: (entryPath: string, target: TargetInfo, exePath: ?string) -> LoadResult {
+        g := ProgramGraph{
+            target = target,
+            stdlibPaths = discoverStdlibPaths(exePath),
+        };
+        normEntry := lexicalNormalize(entryPath);
+        _ = g.loadModule(normEntry) ?? {
+            return .err(g.errMsg ?? "failed to load entry module");
+        };
+        return .ok(g);
+    }
+}

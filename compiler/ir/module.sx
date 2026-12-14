@@ -1,0 +1,500 @@
+// SXIR v1 module container and SSA instruction builder.
+
+ir_mod :: scope {
+    @import "modules/std.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/ir/types.sx";
+
+    RefSite :: struct {
+        block: u32;
+        index: u32;
+    }
+
+    Cursor :: struct {
+        func: ?u32 = null;
+        block: ?u32 = null;
+        counter: u32 = 0;
+        dead: bool = false;
+    }
+
+    FuncRefs :: struct {
+        sites: List(RefSite) = .{};
+    }
+
+    IrModule :: struct {
+        pointerSize: u8 = 8;
+        hasImplicitCtx: bool = false;
+        types: ir_types.TypeTable = .{};
+        globals: List(sxir.GlobalRec) = .{};
+        funcs: List(sxir.FuncRec) = .{};
+        funcRefs: List(FuncRefs) = .{};
+        funcByName: ir_types.StrMap = .{};
+        externByName: ir_types.StrMap = .{};
+
+        init :: (pointerSize: u8) -> IrModule {
+            return IrModule{
+                pointerSize = pointerSize,
+                hasImplicitCtx = false,
+                types = ir_types.TypeTable.init(pointerSize),
+            };
+        }
+
+        addGlobal :: (self: *IrModule, g: sxir.GlobalRec) -> u32 {
+            id := self.globals.len as u32;
+            self.globals.append(g);
+            return id;
+        }
+
+        addFunc :: (self: *IrModule, f: sxir.FuncRec) -> u32 {
+            id := self.funcs.len as u32;
+            nameStr := self.types.getString(f.name);
+            self.funcs.append(f);
+            self.funcRefs.append(FuncRefs{});
+            if self.funcByName.get(nameStr) == null {
+                self.funcByName.put(nameStr, id);
+            }
+            return id;
+        }
+
+        declareExtern :: (self: *IrModule, name: string, params: []sxir.ParamRec, retTy: u32, cc: sxir.CallConv, isVar: bool) -> u32 {
+            if existing := self.externByName.get(name) {
+                return existing;
+            }
+            nameId := self.types.internString(name);
+            f := sxir.FuncRec{
+                name = nameId,
+                ret = retTy,
+                isExtern = true,
+                emittedBody = false,
+                hasImplicitCtx = false,
+                isCVariadic = isVar,
+                isNaked = false,
+                callConv = cc,
+                linkage = .external,
+            };
+            i : i64 = 0;
+            while i < params.len {
+                f.params.append(params[i]);
+                i += 1;
+            }
+            fid := self.addFunc(f);
+            ownedName := self.types.getString(nameId);
+            self.externByName.put(ownedName, fid);
+            return fid;
+        }
+
+        declareFunc :: (self: *IrModule, name: string, params: []sxir.ParamRec, retTy: u32, hasCtx: bool, cc: sxir.CallConv, linkage: sxir.Linkage) -> u32 {
+            nameId := self.types.internString(name);
+            f := sxir.FuncRec{
+                name = nameId,
+                ret = retTy,
+                isExtern = false,
+                emittedBody = false,
+                hasImplicitCtx = hasCtx,
+                isCVariadic = false,
+                isNaked = false,
+                callConv = cc,
+                linkage = linkage,
+            };
+            i : i64 = 0;
+            while i < params.len {
+                f.params.append(params[i]);
+                i += 1;
+            }
+            return self.addFunc(f);
+        }
+    }
+
+    isTerminator :: (op: sxir.OpCode) -> bool {
+        return op == .br or op == .cond_br or op == .switch_br or op == .ret or op == .ret_void or op == .unreachable_op;
+    }
+
+    Builder :: struct {
+        mod: *IrModule;
+        cursor: Cursor = .{};
+        spanStart: u32 = 0;
+        spanEnd: u32 = 0;
+
+        init :: (m: *IrModule) -> Builder {
+            return Builder{ mod = m };
+        }
+
+        saveCursor :: (self: *Builder) -> Cursor {
+            return self.cursor;
+        }
+
+        restoreCursor :: (self: *Builder, c: Cursor) {
+            self.cursor = c;
+        }
+
+        enterFunction :: (self: *Builder, fid: u32) -> Cursor {
+            prev := self.cursor;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            f.emittedBody = true;
+            self.cursor = Cursor{
+                func = fid,
+                block = null,
+                counter = f.params.len as u32,
+                dead = false,
+            };
+            return prev;
+        }
+
+        isDead :: (self: *Builder) -> bool {
+            return self.cursor.dead;
+        }
+
+        currentBlock :: (self: *Builder) -> ?u32 {
+            return self.cursor.block;
+        }
+
+        appendBlock :: (self: *Builder, name: string, paramTypes: []u32) -> u32 {
+            fid := self.cursor.func?!;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            bid := f.blocks.len as u32;
+            blk := sxir.BlockRec{
+                name = self.mod.types.internString(name),
+                firstRef = 0,
+            };
+            i : i64 = 0;
+            while i < paramTypes.len {
+                blk.params.append(paramTypes[i]);
+                i += 1;
+            }
+            f.blocks.append(blk);
+            return bid;
+        }
+
+        switchToBlock :: (self: *Builder, bid: u32) {
+            fid := self.cursor.func?!;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            blk : *sxir.BlockRec = *f.blocks.items[bid as i64];
+            self.cursor.block = bid;
+            if blk.insts.len == 0 {
+                blk.firstRef = self.cursor.counter;
+                self.cursor.dead = false;
+            } else {
+                lastOp := blk.insts.items[blk.insts.len - 1].op;
+                self.cursor.dead = isTerminator(lastOp);
+            }
+        }
+
+        getRefType :: (self: *Builder, r: u32) -> u32 {
+            fid := self.cursor.func ?? return ir_types.TYPE_UNRESOLVED;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            pLen := f.params.len as u32;
+            if r < pLen {
+                return f.params.items[r as i64].ty;
+            }
+            idx := (r - pLen) as i64;
+            refs : *FuncRefs = *self.mod.funcRefs.items[fid as i64];
+            if idx < 0 or idx >= refs.sites.len {
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            site := refs.sites.items[idx];
+            return f.blocks.items[site.block as i64].insts.items[site.index as i64].ty;
+        }
+
+        getRefOp :: (self: *Builder, r: u32) -> ?sxir.OpCode {
+            fid := self.cursor.func ?? return null;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            pLen := f.params.len as u32;
+            if r < pLen { return null; }
+            idx := (r - pLen) as i64;
+            refs : *FuncRefs = *self.mod.funcRefs.items[fid as i64];
+            if idx < 0 or idx >= refs.sites.len { return null; }
+            site := refs.sites.items[idx];
+            return f.blocks.items[site.block as i64].insts.items[site.index as i64].op;
+        }
+
+        emitInst :: (self: *Builder, ins: sxir.InstRec) -> u32 {
+            if self.cursor.dead {
+                // Dead instruction after terminator: emit nothing; return 0 (never read in live code).
+                return 0;
+            }
+            fid := self.cursor.func?!;
+            bid := self.cursor.block?!;
+            f : *sxir.FuncRec = *self.mod.funcs.items[fid as i64];
+            blk : *sxir.BlockRec = *f.blocks.items[bid as i64];
+            r := self.cursor.counter;
+            item := ins;
+            item.spanStart = self.spanStart;
+            item.spanEnd = self.spanEnd;
+            idx := blk.insts.len as u32;
+            blk.insts.append(item);
+            self.mod.funcRefs.items[fid as i64].sites.append(RefSite{ block = bid, index = idx });
+            self.cursor.counter += 1;
+            if isTerminator(item.op) {
+                self.cursor.dead = true;
+            }
+            return r;
+        }
+
+        emitVoid :: (self: *Builder, ins: sxir.InstRec) {
+            _ = self.emitInst(ins);
+        }
+
+        // ── Instruction emitters ────────────────────────────────────────────
+
+        constInt :: (self: *Builder, ty: u32, v: i64) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .const_int, ty = ty, i64Val = v });
+        }
+
+        constFloat64 :: (self: *Builder, v: f64) -> u32 {
+            bits := @reinterpret(i64, v);
+            return self.emitInst(sxir.InstRec{ op = .const_float, ty = ir_types.TYPE_F64, i64Val = bits });
+        }
+
+        constFloat32 :: (self: *Builder, v: f32) -> u32 {
+            bits := @reinterpret(u32, v) as u64;
+            return self.emitInst(sxir.InstRec{ op = .const_float, ty = ir_types.TYPE_F32, i64Val = @reinterpret(i64, bits) });
+        }
+
+        constBool :: (self: *Builder, v: bool) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .const_bool, ty = ir_types.TYPE_BOOL, i64Val = if v then 1 else 0 });
+        }
+
+        constString :: (self: *Builder, ty: u32, s: string) -> u32 {
+            sid := self.mod.types.internString(s);
+            return self.emitInst(sxir.InstRec{ op = .const_string, ty = ty, a = sid });
+        }
+
+        constNull :: (self: *Builder, ty: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .const_null, ty = ty });
+        }
+
+        constUndef :: (self: *Builder, ty: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .const_undef, ty = ty });
+        }
+
+        constType :: (self: *Builder, targetTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .const_type, ty = ir_types.TYPE_TYPE_VALUE, a = targetTy });
+        }
+
+        binOp :: (self: *Builder, op: sxir.OpCode, ty: u32, lhs: u32, rhs: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = op, ty = ty, a = lhs, b = rhs });
+        }
+
+        seqCmp :: (self: *Builder, op: sxir.OpCode, lhs: u32, rhs: u32, elemSz: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = op, ty = ir_types.TYPE_BOOL, a = lhs, b = rhs, c = elemSz });
+        }
+
+        unOp :: (self: *Builder, op: sxir.OpCode, ty: u32, operand: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = op, ty = ty, a = operand });
+        }
+
+        conv :: (self: *Builder, op: sxir.OpCode, operand: u32, fromTy: u32, toTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = op, ty = toTy, a = operand, b = fromTy, c = toTy });
+        }
+
+        alloca :: (self: *Builder, pointeeTy: u32) -> u32 {
+            ptrTy := self.mod.types.pointerTo(pointeeTy);
+            al := self.mod.types.alignOf(pointeeTy);
+            if al < 1 { al = 1; }
+            return self.emitInst(sxir.InstRec{ op = .alloca, ty = ptrTy, a = pointeeTy, b = al });
+        }
+
+        load :: (self: *Builder, ty: u32, ptr: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .load, ty = ty, a = ptr });
+        }
+
+        store :: (self: *Builder, ptr: u32, val: u32, valTy: u32) {
+            optT : ?u32 = if valTy == ir_types.TYPE_VOID then null else valTy;
+            self.emitVoid(sxir.InstRec{ op = .store, ty = ir_types.TYPE_VOID, a = ptr, b = val, optTy = optT });
+        }
+
+        structInit :: (self: *Builder, ty: u32, fields: []u32) -> u32 {
+            ins := sxir.InstRec{ op = .struct_init, ty = ty };
+            i : i64 = 0;
+            while i < fields.len {
+                ins.refs.append(fields[i]);
+                i += 1;
+            }
+            return self.emitInst(ins);
+        }
+
+        structGet :: (self: *Builder, ty: u32, base: u32, fieldIdx: u32, baseTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .struct_get, ty = ty, a = base, b = fieldIdx, optTy = baseTy });
+        }
+
+        structGep :: (self: *Builder, ptrTy: u32, basePtr: u32, fieldIdx: u32, baseTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .struct_gep, ty = ptrTy, a = basePtr, b = fieldIdx, optTy = baseTy });
+        }
+
+        enumInit :: (self: *Builder, ty: u32, tag: i64, payload: ?u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .enum_init, ty = ty, i64Val = tag, optRef = payload });
+        }
+
+        enumTag :: (self: *Builder, tagTy: u32, operand: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .enum_tag, ty = tagTy, a = operand });
+        }
+
+        enumPayload :: (self: *Builder, payloadTy: u32, operand: u32, variantIdx: u32, enumTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .enum_payload, ty = payloadTy, a = operand, b = variantIdx, optTy = enumTy });
+        }
+
+        unionGet :: (self: *Builder, fieldTy: u32, operand: u32, fieldIdx: u32, unionTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .union_get, ty = fieldTy, a = operand, b = fieldIdx, optTy = unionTy });
+        }
+
+        unionGep :: (self: *Builder, ptrTy: u32, basePtr: u32, fieldIdx: u32, unionTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .union_gep, ty = ptrTy, a = basePtr, b = fieldIdx, optTy = unionTy });
+        }
+
+        indexGet :: (self: *Builder, elemTy: u32, base: u32, idx: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .index_get, ty = elemTy, a = base, b = idx });
+        }
+
+        indexGep :: (self: *Builder, ptrTy: u32, base: u32, idx: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .index_gep, ty = ptrTy, a = base, b = idx });
+        }
+
+        length :: (self: *Builder, lenTy: u32, base: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .length, ty = lenTy, a = base });
+        }
+
+        dataPtr :: (self: *Builder, ptrTy: u32, base: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .data_ptr, ty = ptrTy, a = base });
+        }
+
+        subslice :: (self: *Builder, sliceTy: u32, base: u32, lo: u32, hi: u32, baseTy: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .subslice, ty = sliceTy, a = base, b = lo, c = hi, d = baseTy });
+        }
+
+        arrayToSlice :: (self: *Builder, sliceTy: u32, base: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .array_to_slice, ty = sliceTy, a = base });
+        }
+
+        optionalWrap :: (self: *Builder, optTy: u32, val: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .optional_wrap, ty = optTy, a = val });
+        }
+
+        optionalUnwrap :: (self: *Builder, childTy: u32, optVal: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .optional_unwrap, ty = childTy, a = optVal });
+        }
+
+        optionalHasValue :: (self: *Builder, optVal: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .optional_has_value, ty = ir_types.TYPE_BOOL, a = optVal });
+        }
+
+        addrOf :: (self: *Builder, ptrTy: u32, lvalPtr: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .addr_of, ty = ptrTy, a = lvalPtr });
+        }
+
+        call :: (self: *Builder, retTy: u32, fid: u32, args: []u32) -> u32 {
+            ins := sxir.InstRec{ op = .call, ty = retTy, a = fid };
+            i : i64 = 0;
+            while i < args.len {
+                ins.refs.append(args[i]);
+                i += 1;
+            }
+            return self.emitInst(ins);
+        }
+
+        callIndirect :: (self: *Builder, retTy: u32, calleeRef: u32, args: []u32) -> u32 {
+            ins := sxir.InstRec{ op = .call_indirect, ty = retTy, a = calleeRef };
+            i : i64 = 0;
+            while i < args.len {
+                ins.refs.append(args[i]);
+                i += 1;
+            }
+            return self.emitInst(ins);
+        }
+
+        callClosure :: (self: *Builder, retTy: u32, clRef: u32, args: []u32) -> u32 {
+            ins := sxir.InstRec{ op = .call_closure, ty = retTy, a = clRef };
+            i : i64 = 0;
+            while i < args.len {
+                ins.refs.append(args[i]);
+                i += 1;
+            }
+            return self.emitInst(ins);
+        }
+
+        callBuiltin :: (self: *Builder, retTy: u32, bid: sxir.Builtin, args: []u32) -> u32 {
+            ins := sxir.InstRec{ op = .call_builtin, ty = retTy, builtin = bid };
+            i : i64 = 0;
+            while i < args.len {
+                ins.refs.append(args[i]);
+                i += 1;
+            }
+            return self.emitInst(ins);
+        }
+
+        closureCreate :: (self: *Builder, clTy: u32, fid: u32, envRef: ?u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .closure_create, ty = clTy, a = fid, optRef = envRef });
+        }
+
+        globalGet :: (self: *Builder, ty: u32, gid: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .global_get, ty = ty, a = gid });
+        }
+
+        globalAddr :: (self: *Builder, ptrTy: u32, gid: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .global_addr, ty = ptrTy, a = gid });
+        }
+
+        globalSet :: (self: *Builder, gid: u32, val: u32) {
+            self.emitVoid(sxir.InstRec{ op = .global_set, ty = ir_types.TYPE_VOID, a = gid, b = val });
+        }
+
+        funcRef :: (self: *Builder, fnTy: u32, fid: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .func_ref, ty = fnTy, a = fid });
+        }
+
+        blockParam :: (self: *Builder, ty: u32, blkId: u32, paramIdx: u32) -> u32 {
+            return self.emitInst(sxir.InstRec{ op = .block_param, ty = ty, a = blkId, b = paramIdx });
+        }
+
+        br :: (self: *Builder, target: u32, args: []u32) {
+            ins := sxir.InstRec{ op = .br, ty = ir_types.TYPE_VOID, a = target };
+            i : i64 = 0;
+            while i < args.len {
+                ins.refs.append(args[i]);
+                i += 1;
+            }
+            self.emitVoid(ins);
+        }
+
+        condBr :: (self: *Builder, cond: u32, thenBlk: u32, thenArgs: []u32, elseBlk: u32, elseArgs: []u32) {
+            ins := sxir.InstRec{ op = .cond_br, ty = ir_types.TYPE_VOID, a = cond, b = thenBlk, c = elseBlk };
+            i : i64 = 0;
+            while i < thenArgs.len {
+                ins.refs.append(thenArgs[i]);
+                i += 1;
+            }
+            i = 0;
+            while i < elseArgs.len {
+                ins.refs2.append(elseArgs[i]);
+                i += 1;
+            }
+            self.emitVoid(ins);
+        }
+
+        switchBr :: (self: *Builder, operand: u32, defaultBlk: u32, defaultArgs: []u32, cases: []sxir.SwitchCase) {
+            ins := sxir.InstRec{ op = .switch_br, ty = ir_types.TYPE_VOID, a = operand, b = defaultBlk };
+            i : i64 = 0;
+            while i < defaultArgs.len {
+                ins.refs.append(defaultArgs[i]);
+                i += 1;
+            }
+            i = 0;
+            while i < cases.len {
+                ins.cases.append(cases[i]);
+                i += 1;
+            }
+            self.emitVoid(ins);
+        }
+
+        ret :: (self: *Builder, val: u32) {
+            self.emitVoid(sxir.InstRec{ op = .ret, ty = ir_types.TYPE_VOID, a = val });
+        }
+
+        retVoid :: (self: *Builder) {
+            self.emitVoid(sxir.InstRec{ op = .ret_void, ty = ir_types.TYPE_VOID });
+        }
+
+        emitUnreachable :: (self: *Builder) {
+            self.emitVoid(sxir.InstRec{ op = .unreachable_op, ty = ir_types.TYPE_VOID });
+        }
+    }
+}
