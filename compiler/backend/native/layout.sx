@@ -34,7 +34,7 @@ layout :: scope {
         rodata: List(u8) = .{};
         stringOffs: List(u64) = .{};
         data: List(u8) = .{};
-        globalOffs: List(u64) = .{};
+        globalOffs: List(?u64) = .{};
         dataRelocs: List(DataReloc) = .{};
         typeInfoTableOff: u64 = 0;
         typeInfoStride: i64 = 40;
@@ -125,11 +125,21 @@ layout :: scope {
             case .float: writeIntAt(*img.data, baseOff, sz, @reinterpret(u64, cv.intVal));
             case .boolean: writeIntAt(*img.data, baseOff, sz, cv.intVal as u64);
             case .string_val: {
-                // String constant: either {ptr, len} (16B) or [*:0]u8 (8B)
-                img.dataRelocs.append(.{ dataOff = baseOff as u64, kind = .string_addr, targetId = cv.idVal });
-                if sz >= 16 {
-                    slen := m.strings.items[cv.idVal as i64].len as u64;
-                    writeU64At(*img.data, baseOff + 8, slen);
+                if sxir.typeKind(m, ty) == .array {
+                    s := m.strings.items[cv.idVal as i64];
+                    copyLen := if s.len < sz then s.len else sz;
+                    bi : i64 = 0;
+                    while bi < copyLen {
+                        img.data.items[baseOff + bi] = s[bi];
+                        bi += 1;
+                    }
+                } else {
+                    // String constant: either {ptr, len} (16B) or [*:0]u8 (8B)
+                    img.dataRelocs.append(.{ dataOff = baseOff as u64, kind = .string_addr, targetId = cv.idVal });
+                    if sz >= 16 {
+                        slen := m.strings.items[cv.idVal as i64].len as u64;
+                        writeU64At(*img.data, baseOff + 8, slen);
+                    }
                 }
             }
             case .null_val: {
@@ -168,7 +178,7 @@ layout :: scope {
         }
     }
 
-    buildImageData :: (m: *sxir.Module) -> ImageData {
+    buildImageData :: (m: *sxir.Module, liveGlobals: *List(bool)) -> ImageData {
         img : ImageData = .{};
 
         // Place every interned string NUL-terminated in .rodata.
@@ -192,9 +202,14 @@ layout :: scope {
         // Reserve runtime state block at start of .data.
         pushZeroes(*img.data, RT_BSS_SIZE as i64);
 
-        // Allocate space for every global.
+        // Allocate space for reachable globals.
         gi : i64 = 0;
         while gi < m.globals.len {
+            if !liveGlobals.items[gi] {
+                img.globalOffs.append(null);
+                gi += 1;
+                continue;
+            }
             g : *sxir.GlobalRec = *m.globals.items[gi];
             al : u64 = m.types.items[g.ty as i64].align as u64;
             if gAlign := g.align {
@@ -211,12 +226,14 @@ layout :: scope {
             gi += 1;
         }
 
-        // Fill global initializers after all globalOffs exist.
+        // Fill initializers for reachable globals after all offsets exist.
         gi = 0;
         while gi < m.globals.len {
-            g : *sxir.GlobalRec = *m.globals.items[gi];
-            if init := g.initVal {
-                emitConstInto(m, *img, img.globalOffs.items[gi] as i64, g.ty, *init);
+            if gOff := img.globalOffs.items[gi] {
+                g : *sxir.GlobalRec = *m.globals.items[gi];
+                if init := g.initVal {
+                    emitConstInto(m, *img, gOff as i64, g.ty, *init);
+                }
             }
             gi += 1;
         }
@@ -633,7 +650,10 @@ layout :: scope {
                     alSz := sxir.typeSize(m, ins.a);
                     if alSz < 8 { alSz = 8; }
                     alAlign : i64 = ins.b as i64;
+                    tyAlign : i64 = m.types.items[ins.a as i64].align as i64;
+                    if tyAlign > alAlign { alAlign = tyAlign; }
                     if alAlign < 8 { alAlign = 8; }
+                    if alAlign > 16 { alAlign = 16; }
                     slotSz := alignUpI64(alSz, 8);
                     cursor = alignUpI64(cursor + slotSz, alAlign);
                     fl.allocaOffs.items[rIdx] = cursor;
@@ -696,6 +716,15 @@ layout :: scope {
         return concat("unresolved function: ", name);
     }
 
+    unresolvedGlobalMsg :: (m: *sxir.Module, gid: u32) -> string {
+        g : *sxir.GlobalRec = *m.globals.items[gid as i64];
+        name := m.strings.items[g.name as i64];
+        if g.isExtern {
+            return concat("unsupported extern global: ", name);
+        }
+        return concat("unresolved global: ", name);
+    }
+
     findMainFunc :: (m: *sxir.Module) -> ?u32 {
         i : i64 = 0;
         while i < m.funcs.len {
@@ -709,5 +738,191 @@ layout :: scope {
             i += 1;
         }
         return null;
+    }
+
+    Reachability :: struct {
+        funcs: List(bool) = .{};
+        globals: List(bool) = .{};
+    }
+
+    findInstForRef :: (f: *sxir.FuncRec, hint: *sxir.BlockRec, ref: u32) -> ?*sxir.InstRec {
+        if ref >= hint.firstRef {
+            rel := (ref - hint.firstRef) as i64;
+            if rel < hint.insts.len {
+                return *hint.insts.items[rel];
+            }
+        }
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            b : *sxir.BlockRec = *f.blocks.items[bi];
+            if ref >= b.firstRef {
+                rel := (ref - b.firstRef) as i64;
+                if rel < b.insts.len {
+                    return *b.insts.items[rel];
+                }
+            }
+            bi += 1;
+        }
+        return null;
+    }
+
+    // Evaluates runtime-known boolean results of `is_comptime` and its negations.
+    comptimeBoolOf :: (f: *sxir.FuncRec, blk: *sxir.BlockRec, ref: u32) -> ?bool {
+        ins := findInstForRef(f, blk, ref) ?? return null;
+        if ins.op == .is_comptime { return false; }
+        if ins.op == .bool_not {
+            if inner := comptimeBoolOf(f, blk, ins.a) {
+                return !inner;
+            }
+        }
+        return null;
+    }
+
+    markBlock :: (seen: *List(bool), stack: *List(i64), idx: i64) {
+        if idx < 0 or idx >= seen.len or seen.items[idx] { return; }
+        seen.items[idx] = true;
+        stack.append(idx);
+    }
+
+    // Blocks reachable from entry after pruning compile-time-only branches.
+    compiledBlocks :: (f: *sxir.FuncRec) -> List(bool) {
+        seen : List(bool) = .{};
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            seen.append(false);
+            bi += 1;
+        }
+        if f.blocks.len == 0 { return seen; }
+        stack : List(i64) = .{};
+        defer stack.deinit();
+        seen.items[0] = true;
+        stack.append(0);
+        while stack.len > 0 {
+            cur := stack.pop() ?? break;
+            blk : *sxir.BlockRec = *f.blocks.items[cur];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sxir.InstRec = *blk.insts.items[ii];
+                if ins.op == .br {
+                    markBlock(*seen, *stack, ins.a as i64);
+                } else if ins.op == .cond_br {
+                    if cb := comptimeBoolOf(f, blk, ins.a) {
+                        markBlock(*seen, *stack, if cb then ins.b as i64 else ins.c as i64);
+                    } else {
+                        markBlock(*seen, *stack, ins.b as i64);
+                        markBlock(*seen, *stack, ins.c as i64);
+                    }
+                } else if ins.op == .switch_br {
+                    markBlock(*seen, *stack, ins.b as i64);
+                    ci : i64 = 0;
+                    while ci < ins.cases.len {
+                        markBlock(*seen, *stack, ins.cases.items[ci].target as i64);
+                        ci += 1;
+                    }
+                    cci : i64 = 0;
+                    while cci < ins.categoryCases.len {
+                        markBlock(*seen, *stack, ins.categoryCases.items[cci].target as i64);
+                        cci += 1;
+                    }
+                }
+                ii += 1;
+            }
+        }
+        return seen;
+    }
+
+    markFuncReach :: (funcs: *List(bool), pending: *List(i64), fid: i64) {
+        if fid < 0 or fid >= funcs.len or funcs.items[fid] { return; }
+        funcs.items[fid] = true;
+        pending.append(fid);
+    }
+
+    markGlobalReach :: (globals: *List(bool), pending: *List(i64), gid: i64) {
+        if gid < 0 or gid >= globals.len or globals.items[gid] { return; }
+        globals.items[gid] = true;
+        pending.append(gid);
+    }
+
+    markConstReach :: (cv: *sxir.ConstVal, funcs: *List(bool), pendingFuncs: *List(i64), globals: *List(bool), pendingGlobals: *List(i64)) {
+        match cv.tag {
+            case .func_ref: markFuncReach(funcs, pendingFuncs, cv.idVal as i64);
+            case .global_ref: markGlobalReach(globals, pendingGlobals, cv.idVal as i64);
+            case .vtable: {
+                i : i64 = 0;
+                while i < cv.vtableSlots.len {
+                    if fid := cv.vtableSlots.items[i] {
+                        markFuncReach(funcs, pendingFuncs, fid as i64);
+                    }
+                    i += 1;
+                }
+            }
+            case .aggregate: {
+                i : i64 = 0;
+                while i < cv.elems.len {
+                    markConstReach(*cv.elems.items[i], funcs, pendingFuncs, globals, pendingGlobals);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    // Transitive function and global reachability starting from `mainFid`.
+    computeReachable :: (m: *sxir.Module, mainFid: u32) -> Reachability {
+        r : Reachability = .{};
+        fi : i64 = 0;
+        while fi < m.funcs.len {
+            r.funcs.append(false);
+            fi += 1;
+        }
+        gi : i64 = 0;
+        while gi < m.globals.len {
+            r.globals.append(false);
+            gi += 1;
+        }
+        pendingFuncs : List(i64) = .{};
+        defer pendingFuncs.deinit();
+        pendingGlobals : List(i64) = .{};
+        defer pendingGlobals.deinit();
+
+        markFuncReach(*r.funcs, *pendingFuncs, mainFid as i64);
+
+        while pendingFuncs.len > 0 or pendingGlobals.len > 0 {
+            while pendingFuncs.len > 0 {
+                fid := pendingFuncs.pop() ?? break;
+                f : *sxir.FuncRec = *m.funcs.items[fid];
+                if !f.emittedBody { continue; }
+                live := compiledBlocks(f);
+                bi : i64 = 0;
+                while bi < f.blocks.len {
+                    if live.items[bi] {
+                        blk : *sxir.BlockRec = *f.blocks.items[bi];
+                        ii : i64 = 0;
+                        while ii < blk.insts.len {
+                            ins : *sxir.InstRec = *blk.insts.items[ii];
+                            op := ins.op;
+                            if op == .call or op == .func_ref or op == .closure_create {
+                                markFuncReach(*r.funcs, *pendingFuncs, ins.a as i64);
+                            } else if op == .global_get or op == .global_addr or op == .global_set {
+                                markGlobalReach(*r.globals, *pendingGlobals, ins.a as i64);
+                            } else if op == .open_set_type_id or op == .conformance_lookup {
+                                markGlobalReach(*r.globals, *pendingGlobals, ins.c as i64);
+                            }
+                            ii += 1;
+                        }
+                    }
+                    bi += 1;
+                }
+                live.deinit();
+            }
+            while pendingGlobals.len > 0 {
+                gid := pendingGlobals.pop() ?? break;
+                g : *sxir.GlobalRec = *m.globals.items[gid];
+                if init := g.initVal {
+                    markConstReach(*init, *r.funcs, *pendingFuncs, *r.globals, *pendingGlobals);
+                }
+            }
+        }
+        return r;
     }
 }
