@@ -250,7 +250,15 @@ llvm_ops :: scope {
         if l.kind == .int_ty {
             e.mapRef(.{ name = llvm_irbuf.formatIntConst(l.bits, ins.i64Val), ty = lt, isConst = true });
         } else if l.kind == .ptr_ty {
-            e.mapRef(.{ name = "null", ty = lt, isConst = true });
+            if ins.i64Val == 0 {
+                e.mapRef(.{ name = "null", ty = lt, isConst = true });
+            } else {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("inttoptr (i64 ");
+                tb.putI64(ins.i64Val);
+                tb.puts(" to ptr)");
+                e.mapRef(.{ name = tb.asString(), ty = lt, isConst = true });
+            }
         } else if llvm_types.isPayloadCarryingChannel(e.m, ins.ty) {
             f0 := l.fields.items[0];
             f1 := l.fields.items[1];
@@ -263,10 +271,12 @@ llvm_ops :: scope {
             tb.puts(e.tc.textOf(f1));
             tb.puts(" zeroinitializer }");
             e.mapRef(e.constantOf(ins.ty, tb.asString()));
-        } else if e.tc.isMemoryResident(ins.ty) {
-            e.mapRef(e.undefOf(ins.ty));
-        } else {
+        } else if l.kind == .void_ty and ins.i64Val == 0 {
             e.mapRef(.{ name = "0", ty = e.tc.ltI64, isConst = true });
+        } else if ins.i64Val == 0 and (ins.ty == llvm_types.TYPE_ANY or l.kind == .f32_ty or l.kind == .f64_ty) {
+            e.mapRef(.{ name = if l.kind == .f32_ty or l.kind == .f64_ty then "0.0" else "zeroinitializer", ty = lt, isConst = true });
+        } else {
+            e.setErr(concat("const_int for unsupported LLVM type: ", l.text));
         }
     }
 
@@ -368,7 +378,7 @@ llvm_ops :: scope {
 
     emitOpenSetTypeId :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         gsym := e.globalSyms.items[ins.c as i64] ?? {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("open_set_type_id references unavailable global");
             return;
         };
         tag := e.resolveRef(ins.b);
@@ -385,9 +395,8 @@ llvm_ops :: scope {
     }
 
     emitConformanceLookup :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        resLt := e.tc.toLLVM(ins.ty);
         gsym := e.globalSyms.items[ins.c as i64] ?? {
-            e.mapRef(e.zeroVal(resLt));
+            e.setErr("conformance_lookup references unavailable global");
             return;
         };
         gTy := llvm_types.canonicalType(e.m, e.m.globals.items[ins.c as i64].ty);
@@ -782,86 +791,106 @@ llvm_ops :: scope {
 
     emitLoad :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, isVolatile: bool) {
         ptr := e.resolveRef(ins.a);
-        if e.tc.get(ptr.ty).kind == .ptr_ty and ins.ty != llvm_types.TYPE_VOID {
-            e.mapRef(e.buildLoad(ins.ty, ptr, isVolatile));
-        } else {
-            e.mapRef(e.undefOf(ins.ty));
+        if e.tc.get(ptr.ty).kind != .ptr_ty {
+            e.setErr("load operand is not a pointer");
+            return;
         }
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        e.mapRef(e.buildLoad(ins.ty, ptr, isVolatile));
     }
 
     emitStore :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, isVolatile: bool) {
         ptr := e.resolveRef(ins.a);
+        if e.tc.get(ptr.ty).kind != .ptr_ty {
+            e.setErr("store target is not a pointer");
+            return;
+        }
+        if valIr := e.getRefIrType(ins.b) {
+            if valIr == llvm_types.TYPE_VOID {
+                e.advanceRefCounter();
+                return;
+            }
+        }
         val := e.resolveRef(ins.b);
-        if e.tc.get(ptr.ty).kind == .ptr_ty and val.ty != e.tc.ltVoid {
-            if isVolatile {
-                vty := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_VOID);
-                if vty != llvm_types.TYPE_VOID and e.tc.isMemoryResident(vty) {
-                    if (ins.b as i64) >= e.refUndef.len or !e.refUndef.items[ins.b as i64] {
-                        e.copyBytes(ptr.name, val.name, e.tc.toLLVM(vty), true);
-                    }
-                    e.advanceRefCounter();
-                    return;
-                }
-                if vty != llvm_types.TYPE_VOID {
-                    e.buildStore(vty, val, ptr.name, true);
-                } else {
-                    e.buildStoreRaw(val, ptr.name, true);
+        if val.ty == e.tc.ltVoid {
+            e.advanceRefCounter();
+            return;
+        }
+        if isVolatile {
+            vty := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_VOID);
+            if vty != llvm_types.TYPE_VOID and e.tc.isMemoryResident(vty) {
+                if (ins.b as i64) >= e.refUndef.len or !e.refUndef.items[ins.b as i64] {
+                    e.copyBytes(ptr.name, val.name, e.tc.toLLVM(vty), true);
                 }
                 e.advanceRefCounter();
                 return;
             }
-            if valIr := e.getRefIrType(ins.b) {
-                if e.tc.isMemoryResident(valIr) {
-                    e.writeResident(ptr.name, ins.b, valIr);
-                    e.advanceRefCounter();
-                    return;
-                }
-            }
-            pointee : ?u32 = null;
-            if ptrIr := e.getRefIrType(ins.a) {
-                cPtr := llvm_types.canonicalType(e.m, ptrIr);
-                tr : *sxir.TypeRec = *e.m.types.items[cPtr as i64];
-                if tr.kind == .pointer { pointee = tr.elemTy; }
-            }
-            if pt := pointee {
-                if pt != llvm_types.TYPE_VOID {
-                    e.buildStore(pt, val, ptr.name, false);
-                }
-            } else if vt := ins.optTy {
-                e.buildStore(vt, val, ptr.name, false);
+            if vty != llvm_types.TYPE_VOID {
+                e.buildStore(vty, val, ptr.name, true);
             } else {
-                e.buildStoreRaw(val, ptr.name, false);
+                e.buildStoreRaw(val, ptr.name, true);
             }
+            e.advanceRefCounter();
+            return;
+        }
+        if valIr := e.getRefIrType(ins.b) {
+            if e.tc.isMemoryResident(valIr) {
+                e.writeResident(ptr.name, ins.b, valIr);
+                e.advanceRefCounter();
+                return;
+            }
+        }
+        pointee : ?u32 = null;
+        if ptrIr := e.getRefIrType(ins.a) {
+            cPtr := llvm_types.canonicalType(e.m, ptrIr);
+            tr : *sxir.TypeRec = *e.m.types.items[cPtr as i64];
+            if tr.kind == .pointer { pointee = tr.elemTy; }
+        }
+        if pt := pointee {
+            if pt != llvm_types.TYPE_VOID {
+                e.buildStore(pt, val, ptr.name, false);
+            }
+        } else if vt := ins.optTy {
+            e.buildStore(vt, val, ptr.name, false);
+        } else {
+            e.buildStoreRaw(val, ptr.name, false);
         }
         e.advanceRefCounter();
     }
 
     emitVaLifetime :: (e: *llvm_state.Emitter, operand: u32, intrinsicSym: string) {
         cursor := e.resolveRef(operand);
-        if e.tc.get(cursor.ty).kind == .ptr_ty {
-            e.ensureDecl(intrinsicSym, concat(concat("declare void ", intrinsicSym), "(ptr)"));
-            b := e.curBody();
-            b.puts("  call void ");
-            b.puts(intrinsicSym);
-            b.puts("(ptr ");
-            b.puts(cursor.name);
-            b.puts(")\n");
+        if e.tc.get(cursor.ty).kind != .ptr_ty {
+            e.setErr("va intrinsic operand is not a pointer");
+            return;
         }
+        e.ensureDecl(intrinsicSym, concat(concat("declare void ", intrinsicSym), "(ptr)"));
+        b := e.curBody();
+        b.puts("  call void ");
+        b.puts(intrinsicSym);
+        b.puts("(ptr ");
+        b.puts(cursor.name);
+        b.puts(")\n");
         e.advanceRefCounter();
     }
 
     emitVaCopy :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         dst := e.resolveRef(ins.a);
         src := e.resolveRef(ins.b);
-        if e.tc.get(dst.ty).kind == .ptr_ty and e.tc.get(src.ty).kind == .ptr_ty {
-            e.ensureDecl("@llvm.va_copy.p0", "declare void @llvm.va_copy.p0(ptr, ptr)");
-            b := e.curBody();
-            b.puts("  call void @llvm.va_copy.p0(ptr ");
-            b.puts(dst.name);
-            b.puts(", ptr ");
-            b.puts(src.name);
-            b.puts(")\n");
+        if e.tc.get(dst.ty).kind != .ptr_ty or e.tc.get(src.ty).kind != .ptr_ty {
+            e.setErr("va_copy operand is not a pointer");
+            return;
         }
+        e.ensureDecl("@llvm.va_copy.p0", "declare void @llvm.va_copy.p0(ptr, ptr)");
+        b := e.curBody();
+        b.puts("  call void @llvm.va_copy.p0(ptr ");
+        b.puts(dst.name);
+        b.puts(", ptr ");
+        b.puts(src.name);
+        b.puts(")\n");
         e.advanceRefCounter();
     }
 
@@ -869,7 +898,7 @@ llvm_ops :: scope {
         cursor := e.resolveRef(ins.a);
         lt := e.tc.toLLVM(ins.ty);
         if e.tc.get(cursor.ty).kind != .ptr_ty {
-            e.mapRef(.{ name = "undef", ty = lt, isConst = true });
+            e.setErr("va_arg operand is not a pointer");
             return;
         }
         if llvm_target.isX86_64(e.tgt) and !llvm_target.isWin64(e.tgt) {
@@ -990,7 +1019,7 @@ llvm_ops :: scope {
     emitAtomicLoad :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         ptr := e.resolveRef(ins.a);
         if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("atomic_load requires pointer operand and non-void result");
             return;
         }
         ord := ins.ordering ?? {
@@ -1026,7 +1055,7 @@ llvm_ops :: scope {
         ptr := e.resolveRef(ins.a);
         val := e.resolveRef(ins.b);
         if e.tc.get(ptr.ty).kind != .ptr_ty or val.ty == e.tc.ltVoid {
-            e.advanceRefCounter();
+            e.setErr("atomic_store requires pointer target and non-void value");
             return;
         }
         valTy := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_VOID);
@@ -1065,7 +1094,7 @@ llvm_ops :: scope {
         ptr := e.resolveRef(ins.a);
         val := e.resolveRef(ins.b);
         if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("atomic_rmw requires pointer target and non-void result");
             return;
         }
         kind := ins.rmwKind ?? {
@@ -1106,7 +1135,7 @@ llvm_ops :: scope {
         cmp := e.resolveRef(ins.b);
         nw := e.resolveRef(ins.c);
         if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("atomic_cmpxchg requires pointer target and non-void result");
             return;
         }
         valTy := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_I64);
@@ -1186,8 +1215,12 @@ llvm_ops :: scope {
     // ── Globals & FuncRef & BlockParam ────────────────────────────────────
 
     emitGlobalGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        gsym := e.globalSyms.items[ins.a as i64] ?? {
+        if e.m.globals.items[ins.a as i64].ty == llvm_types.TYPE_VOID {
             e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        gsym := e.globalSyms.items[ins.a as i64] ?? {
+            e.setErr("global_get references unavailable global");
             return;
         };
         e.mapRef(e.buildLoad(ins.ty, .{ name = gsym, ty = e.tc.ltPtr, isConstGlobal = true }, false));
@@ -1195,18 +1228,22 @@ llvm_ops :: scope {
 
     emitGlobalAddr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         gsym := e.globalSyms.items[ins.a as i64] ?? {
-            e.mapRef(.{ name = "undef", ty = e.tc.ltPtr, isConst = true });
+            e.setErr("global_addr references unavailable global");
             return;
         };
         e.mapRef(.{ name = gsym, ty = e.tc.ltPtr, isConstGlobal = true, isConst = true });
     }
 
     emitGlobalSet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        gsym := e.globalSyms.items[ins.a as i64] ?? {
+        gTy := e.m.globals.items[ins.a as i64].ty;
+        if gTy == llvm_types.TYPE_VOID {
             e.advanceRefCounter();
             return;
+        }
+        gsym := e.globalSyms.items[ins.a as i64] ?? {
+            e.setErr("global_set references unavailable global");
+            return;
         };
-        gTy := e.m.globals.items[ins.a as i64].ty;
         if e.tc.isMemoryResident(gTy) {
             e.writeResident(gsym, ins.b, gTy);
         } else {
@@ -1393,13 +1430,17 @@ llvm_ops :: scope {
         } else if bl.kind == .struct_ty {
             if (ins.b as i64) < bl.fields.len {
                 e.mapRef(e.buildExtractValue(base, ins.b));
-            } else {
+            } else if ins.ty == llvm_types.TYPE_VOID {
                 e.mapRef(e.undefOf(ins.ty));
+            } else {
+                e.setErr("struct_get field index out of range");
             }
         } else if bl.kind == .array_ty {
             e.mapRef(e.buildExtractValue(base, ins.b));
-        } else {
+        } else if ins.ty == llvm_types.TYPE_VOID {
             e.mapRef(e.undefOf(ins.ty));
+        } else {
+            e.setErr("struct_get operand is not an aggregate");
         }
     }
 
@@ -1486,7 +1527,7 @@ llvm_ops :: scope {
             tagVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true };
             e.mapRef(e.buildInsertValue(e.zeroVal(lt), tagVal, 0));
         } else {
-            e.mapRef(.{ name = llvm_irbuf.formatIntConst(64, ins.i64Val), ty = e.tc.ltI64, isConst = true });
+            e.setErr(concat("enum_init for unsupported LLVM type: ", l.text));
         }
     }
 
@@ -1539,8 +1580,10 @@ llvm_ops :: scope {
             e.buildStoreRaw(base, tmp.name, false);
             pp := e.buildStructGep(base.ty, tmp.name, 1);
             e.mapRef(e.buildLoadRaw(resLt, pp.name, false));
+        } else if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
         } else {
-            e.mapRef(.{ name = "undef", ty = resLt, isConst = true });
+            e.setErr("enum_payload operand is not a struct");
         }
     }
 
@@ -1673,7 +1716,7 @@ llvm_ops :: scope {
             b.putc('\n');
             e.mapRef(e.buildLoad(ins.ty, .{ name = ptr, ty = e.tc.ltPtr }, false));
         } else {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("index_get operand is not indexable");
         }
     }
 
@@ -1759,7 +1802,7 @@ llvm_ops :: scope {
             b.putc('\n');
             e.mapRef(.{ name = ptr, ty = e.tc.ltPtr });
         } else {
-            e.mapRef(.{ name = "undef", ty = e.tc.ltPtr, isConst = true });
+            e.setErr("index_gep operand is not indexable");
         }
     }
 
@@ -1787,7 +1830,7 @@ llvm_ops :: scope {
         } else if vl.kind == .struct_ty {
             e.mapRef(e.buildExtractValue(val, 1));
         } else {
-            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+            e.setErr("length operand has no length");
         }
     }
 
@@ -1810,7 +1853,7 @@ llvm_ops :: scope {
                 e.mapRef(tmp);
             }
         } else {
-            e.mapRef(.{ name = "undef", ty = e.tc.ltPtr, isConst = true });
+            e.setErr("data_ptr operand has no data pointer");
         }
     }
 
@@ -1884,7 +1927,7 @@ llvm_ops :: scope {
             r0 := e.buildInsertValue(.{ name = "undef", ty = sliceLt, isConst = true }, .{ name = newPtr, ty = e.tc.ltPtr }, 0);
             e.mapRef(e.buildInsertValue(r0, newLen, 1));
         } else {
-            e.mapRef(.{ name = "undef", ty = sliceLt, isConst = true });
+            e.setErr("subslice operand cannot be subsliced");
         }
     }
 
@@ -1894,7 +1937,7 @@ llvm_ops :: scope {
         arrLt := if resident then e.tc.toLLVM(e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else arr.ty;
         al : *llvm_types.LType = e.tc.get(arrLt);
         if al.kind != .array_ty {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("array_to_slice operand is not an array");
             return;
         }
         n := writtenArrayLen(e, ins.a) ?? al.count;
@@ -2019,15 +2062,14 @@ llvm_ops :: scope {
     }
 
     emitOptionalWrap :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        val := e.resolveRef(ins.a);
         optLt := e.tc.toLLVM(ins.ty);
         shape := optionalShapeOf(e.m, ins.ty);
         if shape == .pointer_word or shape == .slice {
-            e.mapRef(val);
+            e.mapRef(e.resolveRef(ins.a));
             return;
         }
         if shape == .high_bit {
-            e.mapRef(e.buildCast("zext", val, optLt));
+            e.mapRef(e.buildCast("zext", e.resolveRef(ins.a), optLt));
             return;
         }
         c := llvm_types.canonicalType(e.m, ins.ty);
@@ -2038,6 +2080,7 @@ llvm_ops :: scope {
             if e.tc.isMemoryResident(childIr) {
                 e.writeResident(payPtr.name, ins.a, childIr);
             } else if childIr != llvm_types.TYPE_VOID {
+                val := e.resolveRef(ins.a);
                 innerLt := e.tc.get(optLt).fields.items[0];
                 e.buildStoreRaw(e.coerceArg(val, innerLt), payPtr.name, false);
             }
@@ -2049,6 +2092,7 @@ llvm_ops :: scope {
         innerLt := e.tc.get(optLt).fields.items[0];
         r0 : llvm_state.Val = .{ name = "undef", ty = optLt, isConst = true };
         if innerLt != e.tc.ltZeroBytes {
+            val := e.resolveRef(ins.a);
             r0 = e.buildInsertValue(r0, e.coerceArg(val, innerLt), 0);
         }
         r1 := e.buildInsertValue(r0, .{ name = "true", ty = e.tc.ltI1, isConst = true }, 1);
@@ -2134,13 +2178,17 @@ llvm_ops :: scope {
 
     emitUnboxAny :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         av := e.resolveRef(ins.a);
-        if e.tc.get(av.ty).kind == .struct_ty and ins.ty != llvm_types.TYPE_VOID {
-            raw := e.buildExtractValue(av, 0);
-            p := e.buildCast("inttoptr", raw, e.tc.ltPtr);
-            e.mapRef(e.buildLoad(ins.ty, p, false));
-        } else {
-            e.mapRef(e.undefOf(ins.ty));
+        if e.tc.get(av.ty).kind != .struct_ty {
+            e.setErr("unbox_any operand is not an any struct");
+            return;
         }
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        raw := e.buildExtractValue(av, 0);
+        p := e.buildCast("inttoptr", raw, e.tc.ltPtr);
+        e.mapRef(e.buildLoad(ins.ty, p, false));
     }
 
     emitAnyData :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
@@ -2636,7 +2684,7 @@ llvm_ops :: scope {
     emitCallClosure :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
         closure := e.resolveRef(ins.a);
         if e.tc.get(closure.ty).kind != .struct_ty {
-            e.mapRef(e.undefOf(ins.ty));
+            e.setErr("call_closure operand is not a closure struct");
             return;
         }
         fnPtr := e.buildExtractValue(closure, 0);
@@ -3914,8 +3962,17 @@ llvm_ops :: scope {
     }
 
     emitRet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
-        val := e.resolveRef(ins.a);
         func : *sxir.FuncRec = *e.m.funcs.items[e.curFuncIdx as i64];
+        sig := e.funcSigs.items[e.curFuncIdx as i64] ?? {
+            e.setErr("ret in function without signature");
+            return;
+        };
+        if !e.curFuncIsMain and !sig.usesSret and sig.retLt == e.tc.ltVoid {
+            e.setTerm(.ret_void);
+            e.advanceRefCounter();
+            return;
+        }
+        val := e.resolveRef(ins.a);
         if e.curFuncIsMain {
             cRet := llvm_types.canonicalType(e.m, func.ret);
             rTr : *sxir.TypeRec = *e.m.types.items[cRet as i64];
@@ -3932,11 +3989,6 @@ llvm_ops :: scope {
                 return;
             }
         }
-        sig := e.funcSigs.items[e.curFuncIdx as i64] ?? {
-            e.setTerm(.ret_void);
-            e.advanceRefCounter();
-            return;
-        };
         if !e.curFuncIsMain and sig.usesSret {
             if e.tc.isMemoryResident(func.ret) {
                 e.writeResident("%sret", ins.a, func.ret);
@@ -3947,14 +3999,10 @@ llvm_ops :: scope {
             e.advanceRefCounter();
             return;
         }
-        if sig.retLt == e.tc.ltVoid {
-            e.setTerm(.ret_void);
-            e.advanceRefCounter();
-            return;
-        }
         coerced := e.coerceArg(val, sig.retLt);
         if coerced.ty != sig.retLt {
-            coerced = .{ name = "undef", ty = sig.retLt, isConst = true };
+            e.setErr("return value type mismatch");
+            return;
         }
         e.setTerm(.ret(coerced));
         e.advanceRefCounter();

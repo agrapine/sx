@@ -1304,6 +1304,44 @@ const ConstLowerer = struct {
     }
 };
 
+fn comptimeErrChannel(tt: *const TypeTable, ty: TypeId) ?TypeId {
+    if (ty.isBuiltin()) return null;
+    return switch (tt.get(ty)) {
+        .@"error" => ty,
+        .failable => |f| f.err,
+        else => null,
+    };
+}
+
+fn escapedMember(channel: comptime_value.Value) u32 {
+    return switch (channel) {
+        .int => |v| @truncate(@as(u64, @bitCast(v))),
+        .aggregate => |parts| if (parts.len > 0) escapedMember(parts[0]) else 0,
+        else => 0,
+    };
+}
+
+fn unwrapComptimeFailable(mod: *const Module, result: comptime_value.Value, fail_ty: TypeId, gname: []const u8) !comptime_value.Value {
+    const channel = comptimeErrChannel(&mod.types, fail_ty) orelse return result;
+    var tag: u32 = 0;
+    var success: comptime_value.Value = .void_val;
+    if (channel == fail_ty) {
+        tag = escapedMember(result);
+    } else {
+        const fields = switch (result) {
+            .aggregate => |f| f,
+            else => return result,
+        };
+        if (fields.len == 0) return result;
+        tag = escapedMember(fields[fields.len - 1]);
+        success = if (fields.len == 2) fields[0] else .{ .aggregate = fields[0 .. fields.len - 1] };
+    }
+    if (tag == 0) return success;
+    const tname = mod.types.tags.getName(tag);
+    std.debug.print("error: comptime `@run` ({s}) raised an unhandled error: {s}\n", .{ gname, tname });
+    return error.ComptimeInitFailed;
+}
+
 /// Encodes `mod` into a deterministic SXIR v1 byte stream. Only runtime-reachable
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
@@ -1324,13 +1362,17 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
     for (mod.globals.items, 0..) |g, gi| {
         var init_val: ?WireConst = if (g.init_val) |iv| try lowerer.fromConstVal(iv) else null;
         if (g.comptime_func) |fid| {
+            const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, null, null, .{});
+            defer ev.destroy();
+            const gname = mod.types.getString(g.name);
+            const raw_val = ev.completed() orelse {
+                std.debug.print("error: comptime init of '{s}' failed: {s}\n", .{ gname, comptime_vm.last_bail_reason orelse "<unknown>" });
+                return error.ComptimeInitFailed;
+            };
+            const cf_ret = mod.getFunction(fid).ret;
+            const val = try unwrapComptimeFailable(mod, raw_val, cf_ret, gname);
             if (g.ty != .void) {
-                const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, null, null, .{});
-                defer ev.destroy();
-                if (ev.completed()) |val| {
-                    const gname = mod.types.getString(g.name);
-                    init_val = try lowerer.fromValue(val, g.ty, gname);
-                }
+                init_val = try lowerer.fromValue(val, g.ty, gname);
             }
         }
         eval_inits[gi] = init_val;
