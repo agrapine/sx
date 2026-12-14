@@ -379,3 +379,86 @@ check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    "type mismatch"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
 echo "selfhost_core_parity: negative checks (4/4) OK"
+
+# 7. Additional parity and rejection checks (context defaults, slice/match/lambda/type lowering, invalid programs).
+check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
+check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
+check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
+check_reject "char_out_of_range"   "examples/types/0220-types-char-out-of-range.sx"                  "char literal does not fit"
+check_reject "unhandled_failable"  "examples/types/2764-types-checked-cast-unhandled-error.sx"       "unhandled failable"
+
+EXTRA_DIR="$WORK/extra"
+mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
+python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" <<'PY'
+import base64, io, json, os, platform, subprocess, sys, tarfile
+
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
+sfx = "." + arch
+cases = [
+    "examples/memory/0887-memory-context-extend-basic.sx",
+    "examples/basic/0052-basic-slice-range-bounds.sx",
+    "examples/basic/2841-basic-slice-header-word-place.sx",
+    "examples/basic/2139-basic-match-header.sx",
+    "examples/basic/2065-basic-whitespace-is-syntax.sx",
+    "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
+    "examples/types/type-defaults-to-void.sx",
+]
+
+oracle_results = {}
+names = []
+for src in cases:
+    base = os.path.splitext(os.path.basename(src))[0]
+    oracle_bin = os.path.join(oracle_dir, base)
+    elf = os.path.join(elf_dir, f"{base}{sfx}")
+    r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"FAIL [extra oracle] {src}: {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
+        sys.exit(1)
+    rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True)
+    if rb.returncode != 0:
+        print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
+    oracle_results[base] = (orun.returncode, orun.stdout)
+    names.append(base)
+
+runner_py = """
+import base64, io, json, os, subprocess, sys, tarfile, tempfile
+sfx = "." + sys.argv[1]
+data = sys.stdin.buffer.read()
+with tempfile.TemporaryDirectory() as td:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        tf.extractall(td)
+    res = {}
+    for name in sorted(os.listdir(td)):
+        if not name.endswith(sfx):
+            continue
+        p = os.path.join(td, name)
+        os.chmod(p, 0o755)
+        base = name[:-len(sfx)]
+        r = subprocess.run([p], capture_output=True, timeout=10)
+        res[base] = [r.returncode, base64.b64encode(r.stdout).decode()]
+    print(json.dumps(res))
+"""
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for base in names:
+        fn = f"{base}{sfx}"
+        tf.add(os.path.join(elf_dir, fn), arcname=fn)
+
+host_os = platform.system().lower()
+cmd = ["python3", "-c", runner_py, arch] if host_os == "linux" else ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
+proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, check=True)
+boot_results = json.loads(proc.stdout.decode())
+
+for base in names:
+    got_rc, got_b64 = boot_results[base]
+    got_out = base64.b64decode(got_b64)
+    exp_rc, exp_out = oracle_results[base]
+    if got_rc != exp_rc or got_out != exp_out:
+        print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (5/5) OK")
+PY

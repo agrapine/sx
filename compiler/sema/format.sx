@@ -307,8 +307,7 @@ sema_fmt :: scope {
         return fid;
     }
 
-    // Float printer shared for f64 (`digits = 9`) and f32 (`digits = 6`).
-    private buildPrintFloat :: (ctx: *sema_ctx.SemaCtx, name: string, scaleInt: i64, fracDigits: i64) -> u32 {
+    private buildPrintFloat :: (ctx: *sema_ctx.SemaCtx, name: string, scaleInt: i64, fracDigits: i64, sciScaleInt: i64, sciFracDigits: i64) -> u32 {
         printStrFid := ensurePrintStr(ctx);
         printU64Fid := ensurePrintU64(ctx);
         savedFn := ctx.fnState;
@@ -329,6 +328,9 @@ sema_fmt :: scope {
         negBlk := ctx.builder.appendBlock("neg", noTys[0..0]);
         infChkBlk := ctx.builder.appendBlock("inf_chk", noTys[0..0]);
         infBlk := ctx.builder.appendBlock("inf", noTys[0..0]);
+        sciChkBlk := ctx.builder.appendBlock("sci_chk", noTys[0..0]);
+        sciLoop := ctx.builder.appendBlock("sci_loop", noTys[0..0]);
+        sciBody := ctx.builder.appendBlock("sci_body", noTys[0..0]);
         finBlk := ctx.builder.appendBlock("fin", noTys[0..0]);
         carryBlk := ctx.builder.appendBlock("carry", noTys[0..0]);
         fracBlk := ctx.builder.appendBlock("frac", noTys[0..0]);
@@ -338,6 +340,8 @@ sema_fmt :: scope {
         trimChk := ctx.builder.appendBlock("trim_chk", noTys[0..0]);
         trimDec := ctx.builder.appendBlock("trim_dec", noTys[0..0]);
         emitBlk := ctx.builder.appendBlock("emit", noTys[0..0]);
+        expBlk := ctx.builder.appendBlock("exp_emit", noTys[0..0]);
+        doneBlk := ctx.builder.appendBlock("done", noTys[0..0]);
 
         arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, 16, null);
         pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
@@ -376,11 +380,13 @@ sema_fmt :: scope {
         ctx.builder.br(infChkBlk, noArgs[0..0]);
 
         ctx.builder.switchToBlock(infChkBlk);
+        expSlot := ctx.builder.alloca(ir_types.TYPE_U64);
+        ctx.builder.store(expSlot, ctx.builder.constInt(ir_types.TYPE_U64, 0), ir_types.TYPE_U64);
         curF := ctx.builder.load(ir_types.TYPE_F64, fSlot);
         curBits := ctx.builder.conv(.bitcast, curF, ir_types.TYPE_F64, ir_types.TYPE_U64);
         infMask := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, 0x7FF0000000000000 as u64));
         isInf := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, curBits, infMask);
-        ctx.builder.condBr(isInf, infBlk, noArgs[0..0], finBlk, noArgs[0..0]);
+        ctx.builder.condBr(isInf, infBlk, noArgs[0..0], sciChkBlk, noArgs[0..0]);
 
         ctx.builder.switchToBlock(infBlk);
         infS := ctx.builder.constString(ir_types.TYPE_STRING, "inf");
@@ -388,20 +394,60 @@ sema_fmt :: scope {
         _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, iArgs[0..1]);
         ctx.builder.retVoid();
 
+        ctx.builder.switchToBlock(sciChkBlk);
+        sciThresh := ctx.builder.constFloat64(1.0e17);
+        useSci := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, curF, sciThresh);
+        ctx.builder.condBr(useSci, sciLoop, noArgs[0..0], finBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(sciLoop);
+        sfCur := ctx.builder.load(ir_types.TYPE_F64, fSlot);
+        f10 := ctx.builder.constFloat64(10.0);
+        ge10 := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, sfCur, f10);
+        ctx.builder.condBr(ge10, sciBody, noArgs[0..0], finBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(sciBody);
+        sfNext := ctx.builder.binOp(.div, ir_types.TYPE_F64, sfCur, f10);
+        ctx.builder.store(fSlot, sfNext, ir_types.TYPE_F64);
+        ePrev := ctx.builder.load(ir_types.TYPE_U64, expSlot);
+        eNext := ctx.builder.binOp(.add, ir_types.TYPE_U64, ePrev, ctx.builder.constInt(ir_types.TYPE_U64, 1));
+        ctx.builder.store(expSlot, eNext, ir_types.TYPE_U64);
+        ctx.builder.br(sciLoop, noArgs[0..0]);
+
         ctx.builder.switchToBlock(finBlk);
+        finF := ctx.builder.load(ir_types.TYPE_F64, fSlot);
         intSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         fracSlot := ctx.builder.alloca(ir_types.TYPE_U64);
-        intPart := ctx.builder.conv(.float_to_int, curF, ir_types.TYPE_F64, ir_types.TYPE_U64);
+        scaleSlot := ctx.builder.alloca(ir_types.TYPE_U64);
+        digitsSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        expFin := ctx.builder.load(ir_types.TYPE_U64, expSlot);
+        isSciFin := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, expFin, ctx.builder.constInt(ir_types.TYPE_U64, 0));
+        useSciScaleBlk := ctx.builder.appendBlock("sci_scale", noTys[0..0]);
+        useFixScaleBlk := ctx.builder.appendBlock("fix_scale", noTys[0..0]);
+        roundBlk := ctx.builder.appendBlock("round_f", noTys[0..0]);
+        ctx.builder.condBr(isSciFin, useSciScaleBlk, noArgs[0..0], useFixScaleBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(useSciScaleBlk);
+        ctx.builder.store(scaleSlot, ctx.builder.constInt(ir_types.TYPE_U64, sciScaleInt), ir_types.TYPE_U64);
+        ctx.builder.store(digitsSlot, ctx.builder.constInt(ir_types.TYPE_I64, sciFracDigits), ir_types.TYPE_I64);
+        ctx.builder.br(roundBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(useFixScaleBlk);
+        ctx.builder.store(scaleSlot, ctx.builder.constInt(ir_types.TYPE_U64, scaleInt), ir_types.TYPE_U64);
+        ctx.builder.store(digitsSlot, ctx.builder.constInt(ir_types.TYPE_I64, fracDigits), ir_types.TYPE_I64);
+        ctx.builder.br(roundBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(roundBlk);
+        scaleU := ctx.builder.load(ir_types.TYPE_U64, scaleSlot);
+        scaleF := ctx.builder.conv(.int_to_float, scaleU, ir_types.TYPE_U64, ir_types.TYPE_F64);
+        intPart := ctx.builder.conv(.float_to_int, finF, ir_types.TYPE_F64, ir_types.TYPE_U64);
         intPartF := ctx.builder.conv(.int_to_float, intPart, ir_types.TYPE_U64, ir_types.TYPE_F64);
-        remF := ctx.builder.binOp(.sub, ir_types.TYPE_F64, curF, intPartF);
-        scaleF := ctx.builder.constFloat64(scaleInt as f64);
+        remF := ctx.builder.binOp(.sub, ir_types.TYPE_F64, finF, intPartF);
         scaledF := ctx.builder.binOp(.mul, ir_types.TYPE_F64, remF, scaleF);
         halfF := ctx.builder.constFloat64(0.5);
         roundedF := ctx.builder.binOp(.add, ir_types.TYPE_F64, scaledF, halfF);
         fracU := ctx.builder.conv(.float_to_int, roundedF, ir_types.TYPE_F64, ir_types.TYPE_U64);
         ctx.builder.store(intSlot, intPart, ir_types.TYPE_U64);
         ctx.builder.store(fracSlot, fracU, ir_types.TYPE_U64);
-        scaleU := ctx.builder.constInt(ir_types.TYPE_U64, scaleInt);
         didCarry := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, fracU, scaleU);
         ctx.builder.condBr(didCarry, carryBlk, noArgs[0..0], fracBlk, noArgs[0..0]);
 
@@ -423,7 +469,7 @@ sema_fmt :: scope {
 
         fBuf := ctx.builder.alloca(arrTy);
         kSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        cDigits := ctx.builder.constInt(ir_types.TYPE_I64, fracDigits);
+        cDigits := ctx.builder.load(ir_types.TYPE_I64, digitsSlot);
         ctx.builder.store(kSlot, cDigits, ir_types.TYPE_I64);
         ctx.builder.br(fillLoop, noArgs[0..0]);
 
@@ -451,7 +497,7 @@ sema_fmt :: scope {
 
         ctx.builder.switchToBlock(trimLoop);
         endSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        cDigits2 := ctx.builder.constInt(ir_types.TYPE_I64, fracDigits);
+        cDigits2 := ctx.builder.load(ir_types.TYPE_I64, digitsSlot);
         ctx.builder.store(endSlot, cDigits2, ir_types.TYPE_I64);
         ctx.builder.br(trimChk, noArgs[0..0]);
 
@@ -480,6 +526,19 @@ sema_fmt :: scope {
         fStr := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
         pArgs : [1]u32 = .[ fStr ];
         _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, pArgs[0..1]);
+        expVal := ctx.builder.load(ir_types.TYPE_U64, expSlot);
+        hasExp := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, expVal, ctx.builder.constInt(ir_types.TYPE_U64, 0));
+        ctx.builder.condBr(hasExp, expBlk, noArgs[0..0], doneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(expBlk);
+        eStr := ctx.builder.constString(ir_types.TYPE_STRING, "e");
+        eStrA : [1]u32 = .[ eStr ];
+        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, eStrA[0..1]);
+        eValA : [1]u32 = .[ expVal ];
+        _ = ctx.builder.call(ir_types.TYPE_VOID, printU64Fid, eValA[0..1]);
+        ctx.builder.br(doneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(doneBlk);
         ctx.builder.retVoid();
 
         ctx.fnState = savedFn;
@@ -489,14 +548,14 @@ sema_fmt :: scope {
 
     ensurePrintF64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printF64Fid { return fid; }
-        fid := buildPrintFloat(ctx, "__sx_print_f64", 1000000000, 9);
+        fid := buildPrintFloat(ctx, "__sx_print_f64", 1000000000, 9, 1000000000, 9);
         ctx.printF64Fid = fid;
         return fid;
     }
 
     ensurePrintF32 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printF32Fid { return fid; }
-        fid := buildPrintFloat(ctx, "__sx_print_f32", 1000000, 6);
+        fid := buildPrintFloat(ctx, "__sx_print_f32", 1000000, 6, 10000000, 7);
         ctx.printF32Fid = fid;
         return fid;
     }
@@ -1058,7 +1117,7 @@ sema_fmt :: scope {
             emitStrRef(ctx, sink, nmRef);
             return;
         }
-        emitLit(ctx, sink, "<?>");
+        ctx.setErr(concat("unsupported type in format/print: ", tt.formatTypeName(valTy)));
     }
 
     emitFormatCall :: (ctx: *sema_ctx.SemaCtx, isFormat: bool, fmtStr: string, argRefs: []u32, argTys: []u32) -> ?sema_ctx.ExprVal {
@@ -1092,6 +1151,7 @@ sema_fmt :: scope {
                         return null;
                     }
                     emitVal(ctx, sink, argRefs[argIdx], argTys[argIdx]);
+                    if ctx.hasErr() { return null; }
                     argIdx += 1;
                     i += 2;
                     segStart = i;

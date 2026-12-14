@@ -49,7 +49,7 @@ sema_ct :: scope {
         boolVal: bool = false;
         strVal: string = "";
         cellId: i64 = 0;
-        typeId: u32 = 0;
+        typeId: ?u32 = null;
         structTypeName: ?string = null;
         structModId: u32 = 0;
         structNodeId: ast.NodeId = 0;
@@ -92,6 +92,7 @@ sema_ct :: scope {
             if v.kind == .agg_v {
                 out := EvalVal{
                     kind = .agg_v,
+                    typeId = v.typeId,
                     structTypeName = v.structTypeName,
                     structModId = v.structModId,
                     structNodeId = v.structNodeId,
@@ -227,6 +228,10 @@ sema_ct :: scope {
                 }
             }
             fd := fnTree.fnDecls.items[fdIdx as i64];
+            if fd.linkage == .extern_link {
+                self.errMsg = concat("@run cannot call extern function: ", fd.name);
+                return EvalResult{ flow = .failed };
+            }
             callTree := self.ctx.treeOf(callModId);
 
             // Evaluate call arguments in source order (named or positional).
@@ -334,15 +339,21 @@ sema_ct :: scope {
             // Fill default parameter values and create callee env.
             fnEnv := List(Binding).withCapacity(pCount + 8);
             defer fnEnv.deinit();
+            emptySub := sema_ctx.TypeSubst{};
             pi = 0;
             while pi < pCount {
                 p := fnTree.params.items[(fd.params.start as i64) + pi];
+                pTyOpt := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *emptySub);
                 if bc := boundCells.items[pi] {
+                    if pt := pTyOpt {
+                        self.cells.items[bc] = evalCastVal(self.ctx, self.cells.items[bc], pt);
+                    }
                     fnEnv.append(Binding{ name = p.name, cellId = bc });
                 } else if defNode := p.default_expr {
                     dr := self.evalNode(fnModId, fnScopeId, defNode, *fnEnv);
                     if dr.flow != .normal { return dr; }
-                    fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(dr.val) });
+                    dv := if pt := pTyOpt { evalCastVal(self.ctx, dr.val, pt) } else { dr.val };
+                    fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(dv) });
                 } else if p.is_variadic or p.is_pack {
                     fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(EvalVal{ kind = .agg_v }) });
                 } else {
@@ -353,8 +364,14 @@ sema_ct :: scope {
             }
 
             res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
-            if res.flow == .returned {
-                return EvalResult{ val = res.val, flow = .normal };
+            if res.flow == .returned or res.flow == .normal {
+                outVal := res.val;
+                if rt := fd.return_type {
+                    if rTy := sema_types.resolveReturnConcreteType(self.ctx, fnModId, fnScopeId, rt, *emptySub) {
+                        outVal = evalCastVal(self.ctx, outVal, rTy);
+                    }
+                }
+                return EvalResult{ val = outVal, flow = .normal };
             }
             return res;
         }
@@ -454,7 +471,11 @@ sema_ct :: scope {
                             return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !self.isTruthy(r.val) } };
                         }
                         case .bit_not: {
-                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = ~r.val.intVal } };
+                            nv := ~r.val.intVal;
+                            if tid := r.val.typeId {
+                                nv = castIntWidth(*self.ctx.irMod.types, nv, tid);
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = nv, typeId = r.val.typeId } };
                         }
                         case .xx_op: return r;
                         else: return r;
@@ -558,6 +579,12 @@ sema_ct :: scope {
                         r := self.evalNode(modId, scopeId, valNode, env);
                         if r.flow != .normal { return r; }
                         v = self.cloneVal(r.val);
+                    }
+                    if ta := vd.type_annotation {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *emptySub) {
+                            v = evalCastVal(self.ctx, v, dt);
+                        }
                     }
                     if !slice.equal(vd.name, "_") {
                         cid := self.allocCell(v);
@@ -835,13 +862,178 @@ sema_ct :: scope {
                 }
                 case .cast_expr: |idx| {
                     ce := tree.castExprs.items[idx as i64];
-                    return self.evalNode(modId, scopeId, ce.operand, env);
+                    r := self.evalNode(modId, scopeId, ce.operand, env);
+                    if r.flow != .normal { return r; }
+                    emptySub := sema_ctx.TypeSubst{};
+                    if dstTy := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ce.type_expr, *emptySub) {
+                        return EvalResult{ val = evalCastVal(self.ctx, r.val, dstTy) };
+                    }
+                    return r;
                 }
                 else: {
                     self.errMsg = "@run: unsupported expression kind";
                     return EvalResult{ flow = .failed };
                 }
             }
+        }
+    }
+
+    castIntWidth :: (tt: *ir_types.TypeTable, v: i64, dstTy: u32) -> i64 {
+        if !tt.isInt(dstTy) { return v; }
+        w := tt.intBitWidth(dstTy) as u64;
+        if w >= 64 { return v; }
+        u := @reinterpret(u64, v);
+        mask : u64 = ((1 as u64) << w) - 1;
+        masked := u & mask;
+        if tt.isSigned(dstTy) {
+            signBit : u64 = (1 as u64) << (w - 1);
+            if (masked & signBit) != 0 {
+                return @reinterpret(i64, masked | (~mask));
+            }
+        }
+        return @reinterpret(i64, masked);
+    }
+
+    private evalCastVal :: (ctx: *sema_ctx.SemaCtx, v: EvalVal, dstTy: u32) -> EvalVal {
+        tt := *ctx.irMod.types;
+        if tt.isInt(dstTy) {
+            iv : i64 = 0;
+            if v.kind == .int_v { iv = v.intVal; }
+            else if v.kind == .float_v { iv = v.floatVal as i64; }
+            else if v.kind == .bool_v { iv = if v.boolVal then 1 else 0; }
+            else if v.kind == .enum_v { iv = v.intVal; }
+            else { return v; }
+            return EvalVal{ kind = .int_v, intVal = castIntWidth(tt, iv, dstTy), typeId = dstTy };
+        }
+        if dstTy == ir_types.TYPE_F32 {
+            if v.kind == .int_v {
+                f32v := v.intVal as f32;
+                return EvalVal{ kind = .float_v, floatVal = f32v as f64, typeId = dstTy };
+            }
+            if v.kind == .float_v {
+                f32v := v.floatVal as f32;
+                return EvalVal{ kind = .float_v, floatVal = f32v as f64, typeId = dstTy };
+            }
+        }
+        if dstTy == ir_types.TYPE_F64 {
+            if v.kind == .int_v { return EvalVal{ kind = .float_v, floatVal = v.intVal as f64, typeId = dstTy }; }
+            if v.kind == .float_v { return EvalVal{ kind = .float_v, floatVal = v.floatVal, typeId = dstTy }; }
+        }
+        if dstTy == ir_types.TYPE_BOOL {
+            b := false;
+            if v.kind == .bool_v { b = v.boolVal; }
+            else if v.kind == .int_v { b = v.intVal != 0; }
+            else if v.kind == .float_v { b = v.floatVal != 0.0; }
+            else if v.kind == .null_v { b = false; }
+            return EvalVal{ kind = .bool_v, boolVal = b, typeId = dstTy };
+        }
+        return v;
+    }
+
+    evalCastComptime :: (ctx: *sema_ctx.SemaCtx, cv: sema_ctx.ComptimeVal, dstTy: u32) -> sema_ctx.ComptimeVal {
+        tt := *ctx.irMod.types;
+        if tt.isInt(dstTy) {
+            match cv {
+                case .int_v: |iv| return .int_v(castIntWidth(tt, iv, dstTy));
+                case .uint_v: |uv| {
+                    if dstTy == ir_types.TYPE_U64 { return .uint_v(uv); }
+                    return .int_v(castIntWidth(tt, @reinterpret(i64, uv), dstTy));
+                }
+                case .f32_v: |fv| return .int_v(castIntWidth(tt, fv as i64, dstTy));
+                case .float_v: |fv| return .int_v(castIntWidth(tt, fv as i64, dstTy));
+                case .bool_v: |bv| return .int_v(if bv then 1 else 0);
+                case .enum_v: |ev| return .int_v(castIntWidth(tt, ev.tag, dstTy));
+                else: return .none;
+            }
+        }
+        if dstTy == ir_types.TYPE_F32 {
+            match cv {
+                case .int_v: |iv| return .f32_v(iv as f32);
+                case .uint_v: |uv| return .f32_v(uv as f32);
+                case .f32_v: |fv| return .f32_v(fv);
+                case .float_v: |fv| return .f32_v(fv as f32);
+                else: return .none;
+            }
+        }
+        if dstTy == ir_types.TYPE_F64 {
+            match cv {
+                case .int_v: |iv| return .float_v(iv as f64);
+                case .uint_v: |uv| return .float_v(uv as f64);
+                case .f32_v: |fv| return .float_v(fv as f64);
+                case .float_v: |fv| return .float_v(fv);
+                else: return .none;
+            }
+        }
+        if dstTy == ir_types.TYPE_BOOL {
+            match cv {
+                case .bool_v: |bv| return .bool_v(bv);
+                case .int_v: |iv| return .bool_v(iv != 0);
+                case .uint_v: |uv| return .bool_v(uv != 0);
+                case .f32_v: |fv| return .bool_v(fv != 0.0);
+                case .float_v: |fv| return .bool_v(fv != 0.0);
+                case .null_v: return .bool_v(false);
+                else: return .none;
+            }
+        }
+        return .none;
+    }
+
+    evalConstInDeclScope :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> sema_ctx.ComptimeVal {
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        cv := evalConst(ctx, modId, scopeId, nid, subst);
+        ctx.fnState.active = savedActive;
+        return cv;
+    }
+
+    evalConstDecl :: (ctx: *sema_ctx.SemaCtx, fd: symbols.DeclEntry) -> sema_ctx.ComptimeVal {
+        ftree := ctx.treeOf(fd.modId);
+        match ftree.nodes.items[fd.nodeId as i64].data {
+            case .const_decl: |cdIdx| {
+                cd := ftree.constDecls.items[cdIdx as i64];
+                emptySub := sema_ctx.TypeSubst{};
+                savedActive := ctx.fnState.active;
+                ctx.fnState.active = false;
+                cv := evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                annTy : ?u32 = null;
+                if ta := cd.type_annotation {
+                    annTy = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                }
+                ctx.fnState.active = savedActive;
+                if dt := annTy {
+                    if ctx.irMod.types.kindOf(dt) == .enum_ty {
+                        match cv {
+                            case .host_tag: |vname| {
+                                if vi := sema_types.findEnumVariant(*ctx.irMod.types, dt, vname) {
+                                    tv := ctx.irMod.types.types.items[dt as i64].variants.items[vi as i64].tagValue;
+                                    return .enum_v(sema_ctx.EnumConst{ ty = dt, tag = tv });
+                                }
+                            }
+                            else: {}
+                        }
+                    } else if ctx.irMod.types.isInt(dt) {
+                        match cv {
+                            case .float_v: |fv| {
+                                iv := fv as i64;
+                                if (iv as f64) == fv {
+                                    return .int_v(castIntWidth(*ctx.irMod.types, iv, dt));
+                                }
+                            }
+                            else: {}
+                        }
+                    } else if dt == ir_types.TYPE_F32 {
+                        match cv {
+                            case .int_v: |iv| return .f32_v(iv as f32);
+                            case .uint_v: |uv| return .f32_v(uv as f32);
+                            case .f32_v: |fv| return .f32_v(fv);
+                            case .float_v: |fv| return .f32_v(fv as f32);
+                            else: {}
+                        }
+                    }
+                }
+                return cv;
+            }
+            else: return .none;
         }
     }
 
@@ -856,7 +1048,12 @@ sema_ct :: scope {
         }
         match res.val.kind {
             case .int_v: return .int_v(res.val.intVal);
-            case .float_v: return .float_v(res.val.floatVal);
+            case .float_v: {
+                if t := res.val.typeId {
+                    if t == ir_types.TYPE_F32 { return .f32_v(res.val.floatVal as f32); }
+                }
+                return .float_v(res.val.floatVal);
+            }
             case .bool_v: return .bool_v(res.val.boolVal);
             case .str_v: return .str_v(res.val.strVal);
             case .null_v: return .null_v;
@@ -873,7 +1070,11 @@ sema_ct :: scope {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
         match nd {
-            case .int_literal: |idx| return .int_v(@reinterpret(i64, tree.intLiterals.items[idx as i64].value));
+            case .int_literal: |idx| {
+                rawU := tree.intLiterals.items[idx as i64].value;
+                if rawU > (0x7FFFFFFFFFFFFFFF as u64) { return .uint_v(rawU); }
+                return .int_v(@reinterpret(i64, rawU));
+            }
             case .float_literal: |idx| return .float_v(tree.floatLiterals.items[idx as i64].value);
             case .bool_literal: |b| return .bool_v(b);
             case .char_literal: |idx| return .int_v(tree.charLiterals.items[idx as i64].value);
@@ -881,6 +1082,12 @@ sema_ct :: scope {
             case .null_literal: return .null_v;
             case .enum_literal: |name| return .host_tag(name);
             case .comptime_expr: |inner| return evalRunExpr(ctx, modId, scopeId, inner);
+            case .cast_expr: |idx| {
+                ce := tree.castExprs.items[idx as i64];
+                dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, subst) ?? return .none;
+                inner := evalConst(ctx, modId, scopeId, ce.operand, subst);
+                return evalCastComptime(ctx, inner, dstTy);
+            }
             case .identifier: |idx| {
                 nm := tree.identifiers.items[idx as i64].name;
                 if sb := subst.find(nm) {
@@ -903,15 +1110,7 @@ sema_ct :: scope {
                 if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
                     if fd := sema_types.followDeclAlias(ctx, d) {
                         if fd.kind == .const_d {
-                            ftree := ctx.treeOf(fd.modId);
-                            match ftree.nodes.items[fd.nodeId as i64].data {
-                                case .const_decl: |cdIdx| {
-                                    cd := ftree.constDecls.items[cdIdx as i64];
-                                    emptySub := sema_ctx.TypeSubst{};
-                                    return evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
-                                }
-                                else: {}
-                            }
+                            return evalConstDecl(ctx, fd);
                         } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .protocol_d {
                             emptyArgs : [0]u32 = .[];
                             if tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], subst) {
@@ -934,7 +1133,11 @@ sema_ct :: scope {
                 if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") {
                     if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, subst) {
                         if ctx.irMod.types.isInt(tid) {
-                            return .int_v(sema_types.intLimit(*ctx.irMod.types, tid, slice.equal(fa.field, "max")));
+                            lim := sema_types.intLimit(*ctx.irMod.types, tid, slice.equal(fa.field, "max"));
+                            if !ctx.irMod.types.isSigned(tid) and ctx.irMod.types.intBitWidth(tid) >= 64 {
+                                return .uint_v(@reinterpret(u64, lim));
+                            }
+                            return .int_v(lim);
                         }
                     }
                 }
@@ -950,15 +1153,7 @@ sema_ct :: scope {
                     if d := sema_types.resolveDeclName(ctx, scopeId, path, true) {
                         if fd := sema_types.followDeclAlias(ctx, d) {
                             if fd.kind == .const_d {
-                                ftree := ctx.treeOf(fd.modId);
-                                match ftree.nodes.items[fd.nodeId as i64].data {
-                                    case .const_decl: |cdIdx| {
-                                        cd := ftree.constDecls.items[cdIdx as i64];
-                                        emptySub := sema_ctx.TypeSubst{};
-                                        return evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
-                                    }
-                                    else: {}
-                                }
+                                return evalConstDecl(ctx, fd);
                             }
                         }
                     }
@@ -972,6 +1167,10 @@ sema_ct :: scope {
                     case .negate: {
                         match v {
                             case .int_v: |iv| return .int_v(0 - iv);
+                            case .uint_v: |uv| {
+                                if uv == (0x8000000000000000 as u64) { return .int_v(@reinterpret(i64, uv)); }
+                                return .none;
+                            }
                             case .float_v: |fv| return .float_v(0.0 - fv);
                             else: return .none;
                         }
@@ -1083,6 +1282,34 @@ sema_ct :: scope {
                             }
                             else: return .none;
                         }
+                    }
+                    case .uint_v: |lu| {
+                        ruOpt : ?u64 = null;
+                        match rv {
+                            case .uint_v: |u| { ruOpt = u; }
+                            case .int_v: |iv| { if iv >= 0 { ruOpt = iv as u64; } }
+                            else: {}
+                        }
+                        if ru := ruOpt {
+                            match bo.op {
+                                case .add: return .uint_v(lu + ru);
+                                case .sub: return .uint_v(lu - ru);
+                                case .mul: return .uint_v(lu * ru);
+                                case .div: { if ru == 0 { return .none; } return .uint_v(lu / ru); }
+                                case .mod: { if ru == 0 { return .none; } return .uint_v(lu % ru); }
+                                case .bit_and: return .uint_v(lu & ru);
+                                case .bit_or: return .uint_v(lu | ru);
+                                case .bit_xor: return .uint_v(lu ^ ru);
+                                case .shl: return .uint_v(lu << ru);
+                                case .shr: return .uint_v(lu >> ru);
+                                case .lt: return .bool_v(lu < ru);
+                                case .lte: return .bool_v(lu <= ru);
+                                case .gt: return .bool_v(lu > ru);
+                                case .gte: return .bool_v(lu >= ru);
+                                else: return .none;
+                            }
+                        }
+                        return .none;
                     }
                     else: return .none;
                 }
