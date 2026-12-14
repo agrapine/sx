@@ -1,0 +1,1056 @@
+// Mutable emission state, SSA block model, and shared LLVM IR builders.
+
+llvm_state :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/irbuf.sx";
+    @import "compiler/backend/llvm/types.sx";
+    @import "compiler/backend/llvm/abi.sx";
+
+    Val :: struct {
+        name: string = "undef";
+        ty: u32 = 0;
+        isConstGlobal: bool = false;
+        isConst: bool = false;
+    }
+
+    PhiIncoming :: struct {
+        valName: string;
+        predBlock: i64;
+    }
+
+    PhiNode :: struct {
+        resName: string;
+        ty: u32;
+        incomings: List(PhiIncoming) = .{};
+    }
+
+    PhiLoc :: struct {
+        blockIdx: i64;
+        phiIdx: i64;
+    }
+
+    CondBrTerm :: struct {
+        condName: string;
+        thenBlock: i64;
+        elseBlock: i64;
+    }
+
+    SwitchArm :: struct {
+        val: i64;
+        targetBlock: i64;
+    }
+
+    SwitchTerm :: struct {
+        valName: string;
+        ty: u32;
+        defaultBlock: i64;
+        arms: List(SwitchArm) = .{};
+    }
+
+    Terminator :: enum {
+        none;
+        br: i64;
+        cond_br: CondBrTerm;
+        switch_br: SwitchTerm;
+        ret: Val;
+        ret_void;
+        unreachable_t;
+    }
+
+    IrBlock :: struct {
+        label: string;
+        phis: List(PhiNode) = .{};
+        body: llvm_irbuf.TextBuf = .{};
+        term: Terminator = .none;
+    }
+
+    FuncSig :: struct {
+        sym: string;
+        retLt: u32;
+        rawRetLt: u32;
+        paramLts: List(u32) = .{};
+        byvalLts: List(?u32) = .{};
+        usesSret: bool = false;
+        isCVariadic: bool = false;
+        isBuiltinLibc: bool = false;
+    }
+
+    Emitter :: struct {
+        m: *sxir.Module;
+        tgt: *llvm_target.TargetInfo;
+        tc: llvm_types.TypeCache;
+        err: ?string = null;
+
+        globalsBuf: llvm_irbuf.TextBuf = .{};
+        declsBuf: llvm_irbuf.TextBuf = .{};
+        funcsBuf: llvm_irbuf.TextBuf = .{};
+        declaredSyms: HashMap(string, bool) = .{};
+
+        emittedStrings: List(?string) = .{};
+        globalSyms: List(?string) = .{};
+        funcSyms: List(?string) = .{};
+        funcSigs: List(?FuncSig) = .{};
+        constCounter: i64 = 0;
+
+        typeNamesSym: ?string = null;
+        typeIsUnsignedSym: ?string = null;
+        canonicalTypesSym: ?string = null;
+        typeSizesSym: ?string = null;
+        typeAlignsSym: ?string = null;
+        isFlagsSym: ?string = null;
+        memberCountsSym: ?string = null;
+        variantTagTypesSym: ?string = null;
+        sliceLenInfosSym: ?string = null;
+        optionalProbesSym: ?string = null;
+        memberStridesSym: ?string = null;
+        memberTypePtrsSym: ?string = null;
+        fieldOffsetPtrsSym: ?string = null;
+        typeInfosSym: ?string = null;
+        tagNamesSym: ?string = null;
+        tagQualNamesSym: ?string = null;
+        tagOwnerTypesSym: ?string = null;
+        tagPayloadTypesSym: ?string = null;
+
+        curFuncIdx: u32 = 0;
+        curFuncIsMain: bool = false;
+        curRefCounter: u32 = 0;
+        tmpCounter: i64 = 0;
+        subBlockCounter: i64 = 0;
+        entryAllocas: llvm_irbuf.TextBuf = .{};
+        blocks: List(IrBlock) = .{};
+        curBlockIdx: i64 = 0;
+        irBlockToLlvm: List(?i64) = .{};
+        irBlockEndLlvm: List(?i64) = .{};
+        refVals: List(?Val) = .{};
+        refIrTypes: List(?u32) = .{};
+        refUndef: List(bool) = .{};
+        allocaIrTypes: List(?u32) = .{};
+        blockParamPhis: List(List(?PhiLoc)) = .{};
+        blockParamSlots: List(List(?Val)) = .{};
+
+        init :: (m: *sxir.Module, tgt: *llvm_target.TargetInfo) -> Emitter {
+            e : Emitter = .{
+                m = m,
+                tgt = tgt,
+                tc = llvm_types.TypeCache.init(m, tgt),
+            };
+            i : i64 = 0;
+            while i < m.strings.len {
+                e.emittedStrings.append(null);
+                i += 1;
+            }
+            i = 0;
+            while i < m.globals.len {
+                e.globalSyms.append(null);
+                i += 1;
+            }
+            i = 0;
+            while i < m.funcs.len {
+                e.funcSyms.append(null);
+                e.funcSigs.append(null);
+                i += 1;
+            }
+            return e;
+        }
+
+        setErr :: (self: *Emitter, msg: string) {
+            if self.err == null { self.err = msg; }
+        }
+
+        hasErr :: (self: *Emitter) -> bool {
+            if self.err != null { return true; }
+            if tcErr := self.tc.err {
+                self.err = tcErr;
+                return true;
+            }
+            return false;
+        }
+
+        nextTmp :: (self: *Emitter) -> string {
+            id := self.tmpCounter;
+            self.tmpCounter += 1;
+            return llvm_irbuf.formatLocalSym("v", id);
+        }
+
+        nextSubLabel :: (self: *Emitter, prefix: string) -> string {
+            id := self.subBlockCounter;
+            self.subBlockCounter += 1;
+            return llvm_irbuf.formatLabelName(prefix, id);
+        }
+
+        nextConstSym :: (self: *Emitter, prefix: string) -> string {
+            id := self.constCounter;
+            self.constCounter += 1;
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('@');
+            tb.puts(prefix);
+            tb.putI64(id);
+            return tb.asString();
+        }
+
+        addBlock :: (self: *Emitter, label: string) -> i64 {
+            idx := self.blocks.len;
+            self.blocks.append(.{ label = label });
+            return idx;
+        }
+
+        curBody :: (self: *Emitter) -> *llvm_irbuf.TextBuf {
+            return *self.blocks.items[self.curBlockIdx].body;
+        }
+
+        setTerm :: (self: *Emitter, t: Terminator) {
+            self.blocks.items[self.curBlockIdx].term = t;
+        }
+
+        ensureDecl :: (self: *Emitter, symKey: string, declLine: string) {
+            if self.declaredSyms.get(symKey) != null { return; }
+            self.declaredSyms.put(symKey, true);
+            self.declsBuf.puts(declLine);
+            self.declsBuf.putc('\n');
+        }
+
+        ensureMemCpyDecl :: (self: *Emitter) -> string {
+            szName := self.tc.mangleIntrinsicType(self.tc.ltSizeT);
+            sym := concat("@llvm.memcpy.p0.p0.", szName);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("declare void ");
+            tb.puts(sym);
+            tb.puts("(ptr, ptr, ");
+            tb.puts(self.tc.textOf(self.tc.ltSizeT));
+            tb.puts(", i1)");
+            self.ensureDecl(sym, tb.asString());
+            return sym;
+        }
+
+        ensureMemMoveDecl :: (self: *Emitter) -> string {
+            szName := self.tc.mangleIntrinsicType(self.tc.ltSizeT);
+            sym := concat("@llvm.memmove.p0.p0.", szName);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("declare void ");
+            tb.puts(sym);
+            tb.puts("(ptr, ptr, ");
+            tb.puts(self.tc.textOf(self.tc.ltSizeT));
+            tb.puts(", i1)");
+            self.ensureDecl(sym, tb.asString());
+            return sym;
+        }
+
+        ensureMemSetDecl :: (self: *Emitter) -> string {
+            szName := self.tc.mangleIntrinsicType(self.tc.ltSizeT);
+            sym := concat("@llvm.memset.p0.", szName);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("declare void ");
+            tb.puts(sym);
+            tb.puts("(ptr, i8, ");
+            tb.puts(self.tc.textOf(self.tc.ltSizeT));
+            tb.puts(", i1)");
+            self.ensureDecl(sym, tb.asString());
+            return sym;
+        }
+
+        ensureMemcmpDecl :: (self: *Emitter) {
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("declare i32 @memcmp(ptr, ptr, ");
+            tb.puts(self.tc.textOf(self.tc.ltSizeT));
+            tb.putc(')');
+            self.ensureDecl("@memcmp", tb.asString());
+        }
+
+        internStringSym :: (self: *Emitter, sid: u32) -> string {
+            if existing := self.emittedStrings.items[sid as i64] {
+                return existing;
+            }
+            s := self.m.strings.items[sid as i64];
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("@.str.");
+            tb.putU32(sid);
+            sym := tb.asString();
+            self.emittedStrings.items[sid as i64] = sym;
+
+            self.globalsBuf.puts(sym);
+            self.globalsBuf.puts(" = private unnamed_addr constant [");
+            self.globalsBuf.putI64(s.len + 1);
+            self.globalsBuf.puts(" x i8] ");
+            self.globalsBuf.putLlvmStringLiteral(s, true);
+            self.globalsBuf.puts(", align 1\n");
+            return sym;
+        }
+
+        emitPrivateBytes :: (self: *Emitter, s: string) -> string {
+            sym := self.nextConstSym(".bytes.");
+            self.globalsBuf.puts(sym);
+            self.globalsBuf.puts(" = private unnamed_addr constant [");
+            self.globalsBuf.putI64(s.len + 1);
+            self.globalsBuf.puts(" x i8] ");
+            self.globalsBuf.putLlvmStringLiteral(s, true);
+            self.globalsBuf.puts(", align 1\n");
+            return sym;
+        }
+
+        emitConstGlobal :: (self: *Emitter, llvmTy: u32, constText: string, minAlign: u64) -> Val {
+            sym := self.nextConstSym(".const.");
+            al := self.tc.get(llvmTy).abiAlign;
+            if minAlign > al { al = minAlign; }
+            if al < 1 { al = 1; }
+            self.globalsBuf.puts(sym);
+            self.globalsBuf.puts(" = private unnamed_addr constant ");
+            self.globalsBuf.puts(self.tc.textOf(llvmTy));
+            self.globalsBuf.putc(' ');
+            self.globalsBuf.puts(constText);
+            self.globalsBuf.puts(", align ");
+            self.globalsBuf.putU64(al);
+            self.globalsBuf.putc('\n');
+            return .{ name = sym, ty = self.tc.ltPtr, isConstGlobal = true, isConst = true };
+        }
+
+        buildEntryAlloca :: (self: *Emitter, llvmTy: u32, minAlign: u64) -> Val {
+            allocTy := if llvmTy == self.tc.ltVoid then self.tc.ltZeroBytes else llvmTy;
+            al := self.tc.get(allocTy).abiAlign;
+            if minAlign > al { al = minAlign; }
+            if al < 1 { al = 1; }
+            name := self.nextTmp();
+            self.entryAllocas.puts("  ");
+            self.entryAllocas.puts(name);
+            self.entryAllocas.puts(" = alloca ");
+            self.entryAllocas.puts(self.tc.textOf(allocTy));
+            self.entryAllocas.puts(", align ");
+            self.entryAllocas.putU64(al);
+            self.entryAllocas.putc('\n');
+            return .{ name = name, ty = self.tc.ltPtr };
+        }
+
+        residentSlot :: (self: *Emitter, irTy: u32) -> Val {
+            lt := self.tc.toLLVM(irTy);
+            al := self.m.types.items[llvm_types.canonicalType(self.m, irTy) as i64].align as u64;
+            return self.buildEntryAlloca(lt, al);
+        }
+
+        copyBytes :: (self: *Emitter, dstPtr: string, srcPtr: string, llvmTy: u32, isVolatile: bool) {
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if lt.abiSize == 0 { return; }
+            al := if lt.abiAlign < 1 then 1 else lt.abiAlign;
+            sym := self.ensureMemCpyDecl();
+            b := self.curBody();
+            b.puts("  call void ");
+            b.puts(sym);
+            b.puts("(ptr align ");
+            b.putU64(al);
+            b.putc(' ');
+            b.puts(dstPtr);
+            b.puts(", ptr align ");
+            b.putU64(al);
+            b.putc(' ');
+            b.puts(srcPtr);
+            b.puts(", ");
+            b.puts(self.tc.textOf(self.tc.ltSizeT));
+            b.putc(' ');
+            b.putU64(lt.abiSize);
+            b.puts(", i1 ");
+            b.puts(if isVolatile then "true" else "false");
+            b.puts(")\n");
+        }
+
+        copyBytesExplicit :: (self: *Emitter, dstPtr: string, dstAl: u64, srcPtr: string, srcAl: u64, nBytes: u64, isVolatile: bool) {
+            if nBytes == 0 { return; }
+            da := if dstAl < 1 then 1 else dstAl;
+            sa := if srcAl < 1 then 1 else srcAl;
+            sym := self.ensureMemCpyDecl();
+            b := self.curBody();
+            b.puts("  call void ");
+            b.puts(sym);
+            b.puts("(ptr align ");
+            b.putU64(da);
+            b.putc(' ');
+            b.puts(dstPtr);
+            b.puts(", ptr align ");
+            b.putU64(sa);
+            b.putc(' ');
+            b.puts(srcPtr);
+            b.puts(", ");
+            b.puts(self.tc.textOf(self.tc.ltSizeT));
+            b.putc(' ');
+            b.putU64(nBytes);
+            b.puts(", i1 ");
+            b.puts(if isVolatile then "true" else "false");
+            b.puts(")\n");
+        }
+
+        zeroBytes :: (self: *Emitter, dstPtr: string, nBytes: u64, dstAl: u64) {
+            if nBytes == 0 { return; }
+            da := if dstAl < 1 then 1 else dstAl;
+            sym := self.ensureMemSetDecl();
+            b := self.curBody();
+            b.puts("  call void ");
+            b.puts(sym);
+            b.puts("(ptr align ");
+            b.putU64(da);
+            b.putc(' ');
+            b.puts(dstPtr);
+            b.puts(", i8 0, ");
+            b.puts(self.tc.textOf(self.tc.ltSizeT));
+            b.putc(' ');
+            b.putU64(nBytes);
+            b.puts(", i1 false)\n");
+        }
+
+        copyResident :: (self: *Emitter, dstPtr: string, srcPtr: string, irTy: u32) {
+            self.copyBytes(dstPtr, srcPtr, self.tc.toLLVM(irTy), false);
+        }
+
+        writeResident :: (self: *Emitter, dstPtr: string, refIdx: u32, irTy: u32) {
+            if (refIdx as i64) < self.refUndef.len and self.refUndef.items[refIdx as i64] {
+                return;
+            }
+            src := self.resolveRef(refIdx);
+            self.copyResident(dstPtr, src.name, irTy);
+        }
+
+        residentCopy :: (self: *Emitter, val: Val, irTy: u32) -> Val {
+            if val.isConstGlobal { return val; }
+            slot := self.residentSlot(irTy);
+            self.copyResident(slot.name, val.name, irTy);
+            return slot;
+        }
+
+        residentPartAddr :: (self: *Emitter, basePtr: string, aggLt: u32, idxText: string, idxConst: ?u32) -> Val {
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(self.tc.textOf(aggLt));
+            b.puts(", ptr ");
+            b.puts(basePtr);
+            if self.tc.get(aggLt).kind == .struct_ty {
+                b.puts(", i32 0, i32 ");
+                if ci := idxConst {
+                    b.putU32(ci);
+                } else {
+                    b.puts(idxText);
+                }
+            } else {
+                b.puts(", i64 0, i64 ");
+                b.puts(idxText);
+            }
+            b.putc('\n');
+            return .{ name = res, ty = self.tc.ltPtr };
+        }
+
+        residentPart :: (self: *Emitter, addr: Val, irTy: u32) -> Val {
+            if irTy == llvm_types.TYPE_VOID {
+                return .{ name = "undef", ty = self.tc.ltI64, isConst = true };
+            }
+            if self.tc.isMemoryResident(irTy) {
+                return addr;
+            }
+            return self.buildLoad(irTy, addr, false);
+        }
+
+        mapRef :: (self: *Emitter, val: Val) {
+            idx := self.curRefCounter as i64;
+            if idx < self.refVals.len {
+                self.refVals.items[idx] = val;
+            }
+            self.curRefCounter += 1;
+        }
+
+        advanceRefCounter :: (self: *Emitter) {
+            self.curRefCounter += 1;
+        }
+
+        resolveRef :: (self: *Emitter, refIdx: u32) -> Val {
+            idx := refIdx as i64;
+            if idx >= 0 and idx < self.refVals.len {
+                if v := self.refVals.items[idx] { return v; }
+            }
+            self.setErr("unresolved SSA reference");
+            return .{ name = "undef", ty = self.tc.ltI64, isConst = true };
+        }
+
+        getRefIrType :: (self: *Emitter, refIdx: u32) -> ?u32 {
+            idx := refIdx as i64;
+            if idx >= 0 and idx < self.refIrTypes.len {
+                return self.refIrTypes.items[idx];
+            }
+            return null;
+        }
+
+        isMemoryResidentRef :: (self: *Emitter, refIdx: u32) -> bool {
+            irTy := self.getRefIrType(refIdx) ?? return false;
+            return self.tc.isMemoryResident(irTy);
+        }
+
+        buildLoadRaw :: (self: *Emitter, llvmTy: u32, ptrName: string, isVolatile: bool) -> Val {
+            if llvmTy == self.tc.ltVoid {
+                return .{ name = "undef", ty = self.tc.ltI64, isConst = true };
+            }
+            al := self.tc.get(llvmTy).abiAlign;
+            if al < 1 { al = 1; }
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = load ");
+            if isVolatile { b.puts("volatile "); }
+            b.puts(self.tc.textOf(llvmTy));
+            b.puts(", ptr ");
+            b.puts(ptrName);
+            b.puts(", align ");
+            b.putU64(al);
+            b.putc('\n');
+            return .{ name = res, ty = llvmTy };
+        }
+
+        buildStoreRaw :: (self: *Emitter, val: Val, ptrName: string, isVolatile: bool) {
+            if val.ty == self.tc.ltVoid { return; }
+            al := self.tc.get(val.ty).abiAlign;
+            if al < 1 { al = 1; }
+            b := self.curBody();
+            b.puts("  store ");
+            if isVolatile { b.puts("volatile "); }
+            b.puts(self.tc.textOf(val.ty));
+            b.putc(' ');
+            b.puts(val.name);
+            b.puts(", ptr ");
+            b.puts(ptrName);
+            b.puts(", align ");
+            b.putU64(al);
+            b.putc('\n');
+        }
+
+        buildLoad :: (self: *Emitter, irTy: u32, ptr: Val, isVolatile: bool) -> Val {
+            if self.tc.isMemoryResident(irTy) {
+                slot := self.residentSlot(irTy);
+                self.copyBytes(slot.name, ptr.name, self.tc.toLLVM(irTy), isVolatile);
+                return slot;
+            }
+            llvmTy := self.tc.toLLVM(irTy);
+            if wordTy := self.tc.storageWordType(irTy) {
+                loaded := self.buildLoadRaw(wordTy, ptr.name, isVolatile);
+                return self.buildCast("trunc", loaded, llvmTy);
+            }
+            return self.buildLoadRaw(llvmTy, ptr.name, isVolatile);
+        }
+
+        buildStore :: (self: *Emitter, irTy: u32, val: Val, ptrName: string, isVolatile: bool) {
+            llvmTy := self.tc.toLLVM(irTy);
+            coerced := self.coerceArg(val, llvmTy);
+            if wordTy := self.tc.storageWordType(irTy) {
+                widened := self.buildCast("zext", coerced, wordTy);
+                self.buildStoreRaw(widened, ptrName, isVolatile);
+                return;
+            }
+            self.buildStoreRaw(coerced, ptrName, isVolatile);
+        }
+
+        buildCast :: (self: *Emitter, op: string, val: Val, dstLt: u32) -> Val {
+            if val.ty == dstLt { return val; }
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = ");
+            b.puts(op);
+            b.putc(' ');
+            b.puts(self.tc.textOf(val.ty));
+            b.putc(' ');
+            b.puts(val.name);
+            b.puts(" to ");
+            b.puts(self.tc.textOf(dstLt));
+            b.putc('\n');
+            return .{ name = res, ty = dstLt };
+        }
+
+        buildExtractValue :: (self: *Emitter, agg: Val, idx: u32) -> Val {
+            aggLt : *llvm_types.LType = self.tc.get(agg.ty);
+            resTy : u32 = self.tc.ltI64;
+            if aggLt.kind == .struct_ty and (idx as i64) < aggLt.fields.len {
+                resTy = aggLt.fields.items[idx as i64];
+            } else if aggLt.kind == .array_ty {
+                resTy = aggLt.elem;
+            }
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = extractvalue ");
+            b.puts(aggLt.text);
+            b.putc(' ');
+            b.puts(agg.name);
+            b.puts(", ");
+            b.putU32(idx);
+            b.putc('\n');
+            return .{ name = res, ty = resTy };
+        }
+
+        buildInsertValue :: (self: *Emitter, agg: Val, elem: Val, idx: u32) -> Val {
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = insertvalue ");
+            b.puts(self.tc.textOf(agg.ty));
+            b.putc(' ');
+            b.puts(agg.name);
+            b.puts(", ");
+            b.puts(self.tc.textOf(elem.ty));
+            b.putc(' ');
+            b.puts(elem.name);
+            b.puts(", ");
+            b.putU32(idx);
+            b.putc('\n');
+            return .{ name = res, ty = agg.ty };
+        }
+
+        buildStructGep :: (self: *Emitter, structLt: u32, basePtr: string, fieldIdx: u32) -> Val {
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(self.tc.textOf(structLt));
+            b.puts(", ptr ");
+            b.puts(basePtr);
+            b.puts(", i32 0, i32 ");
+            b.putU32(fieldIdx);
+            b.putc('\n');
+            return .{ name = res, ty = self.tc.ltPtr };
+        }
+
+        buildICmp :: (self: *Emitter, pred: string, lhs: Val, rhs: Val) -> Val {
+            resLt := if self.tc.get(lhs.ty).kind == .vec_ty then self.tc.internVec(self.tc.ltI1, self.tc.get(lhs.ty).count) else self.tc.ltI1;
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = icmp ");
+            b.puts(pred);
+            b.putc(' ');
+            b.puts(self.tc.textOf(lhs.ty));
+            b.putc(' ');
+            b.puts(lhs.name);
+            b.puts(", ");
+            b.puts(rhs.name);
+            b.putc('\n');
+            return .{ name = res, ty = resLt };
+        }
+
+        buildFCmp :: (self: *Emitter, pred: string, lhs: Val, rhs: Val) -> Val {
+            resLt := if self.tc.get(lhs.ty).kind == .vec_ty then self.tc.internVec(self.tc.ltI1, self.tc.get(lhs.ty).count) else self.tc.ltI1;
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = fcmp ");
+            b.puts(pred);
+            b.putc(' ');
+            b.puts(self.tc.textOf(lhs.ty));
+            b.putc(' ');
+            b.puts(lhs.name);
+            b.puts(", ");
+            b.puts(rhs.name);
+            b.putc('\n');
+            return .{ name = res, ty = resLt };
+        }
+
+        buildBinOp :: (self: *Emitter, op: string, lhs: Val, rhs: Val) -> Val {
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = ");
+            b.puts(op);
+            b.putc(' ');
+            b.puts(self.tc.textOf(lhs.ty));
+            b.putc(' ');
+            b.puts(lhs.name);
+            b.puts(", ");
+            b.puts(rhs.name);
+            b.putc('\n');
+            return .{ name = res, ty = lhs.ty };
+        }
+
+        buildSelect :: (self: *Emitter, cond: Val, tv: Val, fv: Val) -> Val {
+            res := self.nextTmp();
+            b := self.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = select ");
+            b.puts(self.tc.textOf(cond.ty));
+            b.putc(' ');
+            b.puts(cond.name);
+            b.puts(", ");
+            b.puts(self.tc.textOf(tv.ty));
+            b.putc(' ');
+            b.puts(tv.name);
+            b.puts(", ");
+            b.puts(self.tc.textOf(fv.ty));
+            b.putc(' ');
+            b.puts(fv.name);
+            b.putc('\n');
+            return .{ name = res, ty = tv.ty };
+        }
+
+        zeroConstText :: (self: *Emitter, llvmTy: u32) -> string {
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            match lt.kind {
+                case .int_ty: return if lt.bits == 1 then "false" else "0";
+                case .f32_ty: return "0x0000000000000000";
+                case .f64_ty: return "0x0000000000000000";
+                case .ptr_ty: return "null";
+                else: return "zeroinitializer";
+            }
+        }
+
+        zeroVal :: (self: *Emitter, llvmTy: u32) -> Val {
+            return .{ name = self.zeroConstText(llvmTy), ty = llvmTy, isConst = true };
+        }
+
+        nullConstText :: (self: *Emitter, irTy: u32, llvmTy: u32) -> string {
+            cTy := llvm_types.canonicalType(self.m, irTy);
+            tr : *sxir.TypeRec = *self.m.types.items[cTy as i64];
+            if tr.kind != .optional {
+                return self.zeroConstText(llvmTy);
+            }
+            match tr.optShape {
+                case .high_bit: {
+                    word := llvm_types.optionalNullWord(self.m, tr.elemTy);
+                    bits := self.tc.get(llvmTy).bits;
+                    return llvm_irbuf.formatIntConst(bits, @reinterpret(i64, word));
+                }
+                case .slice: {
+                    lt : *llvm_types.LType = self.tc.get(llvmTy);
+                    lenLt := lt.fields.items[1];
+                    lenBits := self.tc.get(lenLt).bits;
+                    nullLen := llvm_types.optionalNullLen(self.m, tr.elemTy);
+                    tb : llvm_irbuf.TextBuf = .{};
+                    tb.puts("{ ptr null, ");
+                    tb.puts(self.tc.textOf(lenLt));
+                    tb.putc(' ');
+                    tb.puts(llvm_irbuf.formatIntConst(lenBits, @reinterpret(i64, nullLen)));
+                    tb.puts(" }");
+                    return tb.asString();
+                }
+                else: return self.zeroConstText(llvmTy);
+            }
+        }
+
+        constantOf :: (self: *Emitter, irTy: u32, constText: string) -> Val {
+            llvmTy := self.tc.toLLVM(irTy);
+            if self.tc.isMemoryResident(irTy) {
+                al := self.m.types.items[llvm_types.canonicalType(self.m, irTy) as i64].align as u64;
+                return self.emitConstGlobal(llvmTy, constText, al);
+            }
+            return .{ name = constText, ty = llvmTy, isConst = true };
+        }
+
+        undefOf :: (self: *Emitter, irTy: u32) -> Val {
+            if self.tc.isMemoryResident(irTy) {
+                return self.residentSlot(irTy);
+            }
+            lt := if irTy == llvm_types.TYPE_VOID or irTy == llvm_types.TYPE_NORETURN then self.tc.ltI64 else self.tc.toLLVM(irTy);
+            return .{ name = "undef", ty = lt, isConst = true };
+        }
+
+        bitPunViaStack :: (self: *Emitter, val: Val, dstLt: u32) -> Val {
+            srcT : *llvm_types.LType = self.tc.get(val.ty);
+            dstT : *llvm_types.LType = self.tc.get(dstLt);
+            allocLt := if dstT.abiSize >= srcT.abiSize then dstLt else val.ty;
+            al := if dstT.abiAlign > srcT.abiAlign then dstT.abiAlign else srcT.abiAlign;
+            tmp := self.buildEntryAlloca(allocLt, al);
+            if dstT.abiSize > srcT.abiSize {
+                self.buildStoreRaw(self.zeroVal(allocLt), tmp.name, false);
+            }
+            self.buildStoreRaw(val, tmp.name, false);
+            return self.buildLoadRaw(dstLt, tmp.name, false);
+        }
+
+        coerceArg :: (self: *Emitter, val: Val, dstLt: u32) -> Val {
+            if val.ty == dstLt { return val; }
+            if dstLt == self.tc.ltVoid { return val; }
+            srcT : *llvm_types.LType = self.tc.get(val.ty);
+            dstT : *llvm_types.LType = self.tc.get(dstLt);
+
+            if srcT.kind == .int_ty and dstT.kind == .int_ty {
+                if srcT.bits > dstT.bits {
+                    return self.buildCast("trunc", val, dstLt);
+                }
+                return self.buildCast("zext", val, dstLt);
+            }
+            if (srcT.kind == .f32_ty or srcT.kind == .f64_ty) and (dstT.kind == .f32_ty or dstT.kind == .f64_ty) {
+                if srcT.kind == .f32_ty and dstT.kind == .f64_ty {
+                    return self.buildCast("fpext", val, dstLt);
+                }
+                return self.buildCast("fptrunc", val, dstLt);
+            }
+            if srcT.kind == .int_ty and (dstT.kind == .f32_ty or dstT.kind == .f64_ty) {
+                if srcT.bits == 1 {
+                    return self.buildCast("uitofp", val, dstLt);
+                }
+                return self.buildCast("sitofp", val, dstLt);
+            }
+            if (srcT.kind == .f32_ty or srcT.kind == .f64_ty) and dstT.kind == .int_ty {
+                return self.buildCast("fptosi", val, dstLt);
+            }
+            if srcT.kind == .ptr_ty and dstT.kind == .struct_ty and dstT.fields.len == 2 {
+                f0 := self.tc.get(dstT.fields.items[0]).kind;
+                f1 := self.tc.get(dstT.fields.items[1]).kind;
+                if f0 == .ptr_ty and f1 == .ptr_ty {
+                    u : Val = .{ name = "undef", ty = dstLt, isConst = true };
+                    r1 := self.buildInsertValue(u, val, 0);
+                    return self.buildInsertValue(r1, .{ name = "null", ty = self.tc.ltPtr, isConst = true }, 1);
+                }
+            }
+            if (srcT.kind == .struct_ty and dstT.kind == .vec_ty) or
+               (srcT.kind == .vec_ty and dstT.kind == .struct_ty) or
+               (srcT.kind == .struct_ty and (dstT.kind == .f32_ty or dstT.kind == .f64_ty)) or
+               ((srcT.kind == .f32_ty or srcT.kind == .f64_ty) and dstT.kind == .struct_ty) {
+                return self.bitPunViaStack(val, dstLt);
+            }
+            if dstT.kind == .vec_ty and srcT.kind != .vec_ty {
+                sc := self.coerceArg(val, dstT.elem);
+                cur : Val = .{ name = "undef", ty = dstLt, isConst = true };
+                lane : u64 = 0;
+                while lane < dstT.count {
+                    nxt := self.nextTmp();
+                    b := self.curBody();
+                    b.puts("  ");
+                    b.puts(nxt);
+                    b.puts(" = insertelement ");
+                    b.puts(dstT.text);
+                    b.putc(' ');
+                    b.puts(cur.name);
+                    b.puts(", ");
+                    b.puts(self.tc.textOf(dstT.elem));
+                    b.putc(' ');
+                    b.puts(sc.name);
+                    b.puts(", i32 ");
+                    b.putU64(lane);
+                    b.putc('\n');
+                    cur = .{ name = nxt, ty = dstLt };
+                    lane += 1;
+                }
+                return cur;
+            }
+            if srcT.kind == .struct_ty and dstT.kind == .ptr_ty and srcT.fields.len == 2 {
+                if self.tc.get(srcT.fields.items[0]).kind == .ptr_ty {
+                    return self.buildExtractValue(val, 0);
+                }
+            }
+            if (srcT.kind == .struct_ty and (dstT.kind == .int_ty or dstT.kind == .array_ty or dstT.kind == .struct_ty)) or
+               ((srcT.kind == .int_ty or srcT.kind == .array_ty) and dstT.kind == .struct_ty) {
+                return self.bitPunViaStack(val, dstLt);
+            }
+            if srcT.kind == .array_ty and dstT.kind == .ptr_ty {
+                tmp := self.buildEntryAlloca(val.ty, 1);
+                self.buildStoreRaw(val, tmp.name, false);
+                return tmp;
+            }
+            if srcT.kind == .int_ty and dstT.kind == .ptr_ty {
+                return self.buildCast("inttoptr", val, dstLt);
+            }
+            if srcT.kind == .ptr_ty and dstT.kind == .int_ty {
+                return self.buildCast("ptrtoint", val, dstLt);
+            }
+            if srcT.abiSize == dstT.abiSize and srcT.abiSize > 0 and
+               srcT.kind != .ptr_ty and dstT.kind != .ptr_ty and
+               srcT.kind != .struct_ty and dstT.kind != .struct_ty and
+               srcT.kind != .array_ty and dstT.kind != .array_ty {
+                return self.buildCast("bitcast", val, dstLt);
+            }
+            return val;
+        }
+
+        defaultArg :: (self: *Emitter, val: Val, irTy: u32, paramLt: u32) -> Val {
+            if self.tc.holdsWideVector(irTy) and !self.tc.isMemoryResident(irTy) {
+                slot := self.residentSlot(irTy);
+                self.buildStoreRaw(val, slot.name, false);
+                return slot;
+            }
+            return self.coerceArg(val, paramLt);
+        }
+
+        materializeByvalArg :: (self: *Emitter, val: Val, irTy: u32) -> Val {
+            tmp := self.residentSlot(irTy);
+            if self.tc.isMemoryResident(irTy) {
+                self.copyResident(tmp.name, val.name, irTy);
+            } else {
+                self.buildStoreRaw(val, tmp.name, false);
+            }
+            return tmp;
+        }
+
+        emitConversion :: (self: *Emitter, operand: Val, fromIr: u32, toIr: u32, toLt: u32) -> Val {
+            fromFloat := llvm_types.isFloatOrVecFloat(self.m, fromIr);
+            toFloat := llvm_types.isFloatOrVecFloat(self.m, toIr);
+            fromInt := llvm_types.integerLaneLayout(self.m, fromIr);
+            toInt := llvm_types.integerLaneLayout(self.m, toIr);
+
+            if fromFloat and toFloat {
+                fromBits := self.floatBits(fromIr);
+                toBits := self.floatBits(toIr);
+                if toBits > fromBits { return self.buildCast("fpext", operand, toLt); }
+                if toBits < fromBits { return self.buildCast("fptrunc", operand, toLt); }
+                return operand;
+            }
+            if fromFloat and !toFloat {
+                if ti := toInt {
+                    if ti.signed { return self.buildCast("fptosi", operand, toLt); }
+                }
+                return self.buildCast("fptoui", operand, toLt);
+            }
+            if !fromFloat and toFloat {
+                if fi := fromInt {
+                    if fi.signed { return self.buildCast("sitofp", operand, toLt); }
+                }
+                return self.buildCast("uitofp", operand, toLt);
+            }
+            fromBits := self.conversionBits(fromIr, operand.ty);
+            toBits := self.conversionBits(toIr, toLt);
+            if toBits > fromBits {
+                if fi := fromInt {
+                    if fi.signed { return self.buildCast("sext", operand, toLt); }
+                }
+                return self.buildCast("zext", operand, toLt);
+            }
+            if toBits < fromBits {
+                return self.buildCast("trunc", operand, toLt);
+            }
+            return self.coerceArg(operand, toLt);
+        }
+
+        floatBits :: (self: *Emitter, irTy: u32) -> u32 {
+            c := llvm_types.canonicalType(self.m, irTy);
+            tr : *sxir.TypeRec = *self.m.types.items[c as i64];
+            k := if tr.kind == .vector then self.m.types.items[llvm_types.canonicalType(self.m, tr.elemTy) as i64].kind else tr.kind;
+            if k == .f32 { return 32; }
+            if k == .f64 { return 64; }
+            return 0;
+        }
+
+        conversionBits :: (self: *Emitter, irTy: u32, llvmTy: u32) -> u32 {
+            if il := llvm_types.integerLaneLayout(self.m, irTy) {
+                return il.width as u32;
+            }
+            c := llvm_types.canonicalType(self.m, irTy);
+            if self.m.types.items[c as i64].kind == .bool { return 1; }
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if lt.kind == .ptr_ty { return (self.tgt.pointerSize as u32) * 8; }
+            if lt.kind == .int_ty { return lt.bits; }
+            if lt.kind == .vec_ty { return self.tc.get(lt.elem).bits; }
+            return 64;
+        }
+
+        spill :: (self: *Emitter, val: Val) -> Val {
+            slot := self.buildEntryAlloca(val.ty, 1);
+            self.buildStoreRaw(val, slot.name, false);
+            return slot;
+        }
+
+        residentTag :: (self: *Emitter, ptr: Val, irTy: u32) -> Val {
+            aggLt := self.tc.toLLVM(irTy);
+            tagLt := self.tc.get(aggLt).fields.items[0];
+            gep := self.buildStructGep(aggLt, ptr.name, 0);
+            return self.buildLoadRaw(tagLt, gep.name, false);
+        }
+
+        channelTag :: (self: *Emitter, val: Val, irTyOpt: ?u32) -> Val {
+            irTy := irTyOpt ?? return val;
+            if !llvm_types.isPayloadCarryingChannel(self.m, irTy) { return val; }
+            if self.tc.isMemoryResident(irTy) { return self.residentTag(val, irTy); }
+            return self.buildExtractValue(val, 0);
+        }
+
+        channelFromTag :: (self: *Emitter, chanLt: u32, tag: Val) -> Val {
+            word := self.coerceArg(tag, self.tc.ltI32);
+            return self.buildInsertValue(self.zeroVal(chanLt), word, 0);
+        }
+
+        channelOverPayload :: (self: *Emitter, chanIr: u32, tag: Val, payPtr: ?string, payAlign: u64, nBytes: u64) -> Val {
+            chanLt := self.tc.toLLVM(chanIr);
+            resident := self.tc.isMemoryResident(chanIr);
+            chanAl := self.m.types.items[llvm_types.canonicalType(self.m, chanIr) as i64].align as u64;
+            slot := if resident then self.residentSlot(chanIr) else self.buildEntryAlloca(chanLt, chanAl);
+            if resident {
+                sym := self.ensureMemSetDecl();
+                b := self.curBody();
+                b.puts("  call void ");
+                b.puts(sym);
+                b.puts("(ptr align ");
+                b.putU64(if chanAl < 1 then 1 else chanAl);
+                b.putc(' ');
+                b.puts(slot.name);
+                b.puts(", i8 0, ");
+                b.puts(self.tc.textOf(self.tc.ltSizeT));
+                b.putc(' ');
+                b.putU64(self.tc.get(chanLt).abiSize);
+                b.puts(", i1 false)\n");
+            } else {
+                self.buildStoreRaw(self.zeroVal(chanLt), slot.name, false);
+            }
+            if nBytes > 0 {
+                if pp := payPtr {
+                    area := self.buildStructGep(chanLt, slot.name, 1);
+                    self.copyBytesExplicit(area.name, chanAl, pp, payAlign, nBytes, false);
+                }
+            }
+            tagPtr := self.buildStructGep(chanLt, slot.name, 0);
+            self.buildStoreRaw(self.coerceArg(tag, self.tc.ltI32), tagPtr.name, false);
+            if resident { return slot; }
+            return self.buildLoadRaw(chanLt, slot.name, false);
+        }
+
+        channelWithPayload :: (self: *Emitter, chanIr: u32, tag: Val, payRef: u32) -> Val {
+            val := self.resolveRef(payRef);
+            payIr := self.getRefIrType(payRef) ?? llvm_types.TYPE_VOID;
+            payLt := self.tc.toLLVM(payIr);
+            payT : *llvm_types.LType = self.tc.get(payLt);
+            addr := if self.tc.isMemoryResident(payIr) then val else self.spill(val);
+            return self.channelOverPayload(chanIr, tag, addr.name, payT.abiAlign, payT.abiSize);
+        }
+
+        channelPayloadAddr :: (self: *Emitter, chanIr: u32, chanVal: Val) -> Val {
+            storage := if self.tc.isMemoryResident(chanIr) then chanVal else self.spill(chanVal);
+            return self.buildStructGep(self.tc.toLLVM(chanIr), storage.name, 1);
+        }
+
+        channelPayload :: (self: *Emitter, chanIr: u32, chanVal: Val, payLt: u32) -> Val {
+            spilled := self.spill(chanVal);
+            area := self.buildStructGep(self.tc.toLLVM(chanIr), spilled.name, 1);
+            out := self.buildEntryAlloca(payLt, 1);
+            payT : *llvm_types.LType = self.tc.get(payLt);
+            chanAl := self.m.types.items[llvm_types.canonicalType(self.m, chanIr) as i64].align as u64;
+            self.copyBytesExplicit(out.name, payT.abiAlign, area.name, chanAl, payT.abiSize, false);
+            return self.buildLoadRaw(payLt, out.name, false);
+        }
+
+        channelRetype :: (self: *Emitter, val: Val, fromIr: u32, toIr: u32) -> Val {
+            tag := self.channelTag(val, fromIr);
+            if !llvm_types.isPayloadCarryingChannel(self.m, fromIr) {
+                if self.tc.isMemoryResident(toIr) {
+                    return self.channelOverPayload(toIr, tag, null, 1, 0);
+                }
+                return self.channelFromTag(self.tc.toLLVM(toIr), tag);
+            }
+            source := if self.tc.isMemoryResident(fromIr) then val else self.spill(val);
+            area := self.buildStructGep(self.tc.toLLVM(fromIr), source.name, 1);
+            fromBytes := llvm_types.channelPayloadBytes(self.m, fromIr);
+            toBytes := llvm_types.channelPayloadBytes(self.m, toIr);
+            nBytes := if fromBytes < toBytes then fromBytes else toBytes;
+            fromAl := self.m.types.items[llvm_types.canonicalType(self.m, fromIr) as i64].align as u64;
+            return self.channelOverPayload(toIr, tag, area.name, fromAl, nBytes);
+        }
+
+        blockParamSlot :: (self: *Emitter, irBlock: u32, paramIdx: u32, irTy: u32) -> Val {
+            if existing := self.blockParamSlots.items[irBlock as i64].items[paramIdx as i64] {
+                return existing;
+            }
+            slot := self.residentSlot(irTy);
+            self.blockParamSlots.items[irBlock as i64].items[paramIdx as i64] = slot;
+            return slot;
+        }
+    }
+}
