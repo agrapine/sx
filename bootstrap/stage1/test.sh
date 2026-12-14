@@ -63,11 +63,12 @@ for bin in hex0 hex2 k0 sx1; do
     esac
 done
 
-# Negative checks: unknown type, wrong arity, and break outside loop must exit non-zero.
+# Invalid and unsupported constructs exit non-zero.
 for bad in \
     'main :: () -> i64 { x : MissingType = 0; return x; }' \
     'f :: (a: i64, b: i64) -> i64 { return a + b; } main :: () -> i64 { return f(1); }' \
-    'main :: () -> i64 { break; return 0; }'
+    'main :: () -> i64 { break; return 0; }' \
+    'S :: struct { a: i64 = 5; } main :: () -> i64 { s : S = .{}; return s.a; }'
 do
     set +e
     printf '%s\n' "$bad" | "$WORK/sx1" > "$WORK/bad.elf"
