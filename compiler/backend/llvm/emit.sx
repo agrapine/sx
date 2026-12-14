@@ -1,0 +1,1519 @@
+// Module-level SXIR to LLVM 22 textual IR emission orchestrator.
+
+llvm_emit :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/irbuf.sx";
+    @import "compiler/backend/llvm/validate.sx";
+    @import "compiler/backend/llvm/types.sx";
+    @import "compiler/backend/llvm/abi.sx";
+    @import "compiler/backend/llvm/state.sx";
+    @import "compiler/backend/llvm/reflect.sx";
+    @import "compiler/backend/llvm/ops.sx";
+
+    CompileResult :: enum {
+        ir: string;
+        err: string;
+    }
+
+    ConstRendered :: struct {
+        lt: u32;
+        text: string;
+    }
+
+    // ── Reachability & liveness ───────────────────────────────────────────
+
+    compiledBlocks :: (f: *sxir.FuncRec) -> List(bool) {
+        seen : List(bool) = .{};
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            seen.append(false);
+            bi += 1;
+        }
+        if f.blocks.len == 0 { return seen; }
+        stack : List(i64) = .{};
+        defer stack.deinit();
+        seen.items[0] = true;
+        stack.append(0);
+        while stack.len > 0 {
+            cur := stack.pop() ?? break;
+            blk : *sxir.BlockRec = *f.blocks.items[cur];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sxir.InstRec = *blk.insts.items[ii];
+                if ins.op == .br {
+                    markBlock(*seen, *stack, ins.a as i64);
+                } else if ins.op == .cond_br {
+                    if !llvm_ops.testsComptime(blk, ins.a) {
+                        markBlock(*seen, *stack, ins.b as i64);
+                    }
+                    markBlock(*seen, *stack, ins.c as i64);
+                } else if ins.op == .switch_br {
+                    markBlock(*seen, *stack, ins.b as i64);
+                    ci : i64 = 0;
+                    while ci < ins.cases.len {
+                        markBlock(*seen, *stack, ins.cases.items[ci].target as i64);
+                        ci += 1;
+                    }
+                    cci : i64 = 0;
+                    while cci < ins.categoryCases.len {
+                        markBlock(*seen, *stack, ins.categoryCases.items[cci].target as i64);
+                        cci += 1;
+                    }
+                }
+                ii += 1;
+            }
+        }
+        return seen;
+    }
+
+    markBlock :: (seen: *List(bool), stack: *List(i64), idx: i64) {
+        if idx < 0 or idx >= seen.len or seen.items[idx] { return; }
+        seen.items[idx] = true;
+        stack.append(idx);
+    }
+
+    markConstRefs :: (cv: *sxir.ConstVal, usedGlobals: *List(bool), pendingGlobals: *List(i64), usedFuncs: *List(bool)) {
+        match cv.tag {
+            case .global_ref: {
+                gid := cv.idVal as i64;
+                if gid >= 0 and gid < usedGlobals.len and !usedGlobals.items[gid] {
+                    usedGlobals.items[gid] = true;
+                    pendingGlobals.append(gid);
+                }
+            }
+            case .func_ref: {
+                fid := cv.idVal as i64;
+                if fid >= 0 and fid < usedFuncs.len {
+                    usedFuncs.items[fid] = true;
+                }
+            }
+            case .vtable: {
+                i : i64 = 0;
+                while i < cv.vtableSlots.len {
+                    if fid := cv.vtableSlots.items[i] {
+                        if (fid as i64) < usedFuncs.len {
+                            usedFuncs.items[fid as i64] = true;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            case .aggregate: {
+                i : i64 = 0;
+                while i < cv.elems.len {
+                    markConstRefs(*cv.elems.items[i], usedGlobals, pendingGlobals, usedFuncs);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    collectUsed :: (m: *sxir.Module) -> (List(bool), List(bool)) {
+        usedGlobals : List(bool) = .{};
+        usedFuncs : List(bool) = .{};
+        pendingGlobals : List(i64) = .{};
+        defer pendingGlobals.deinit();
+
+        gi : i64 = 0;
+        while gi < m.globals.len {
+            isExp := m.globals.items[gi].isExport;
+            usedGlobals.append(isExp);
+            if isExp { pendingGlobals.append(gi); }
+            gi += 1;
+        }
+        fi : i64 = 0;
+        while fi < m.funcs.len {
+            usedFuncs.append(m.funcs.items[fi].emittedBody);
+            fi += 1;
+        }
+
+        fi = 0;
+        while fi < m.funcs.len {
+            f : *sxir.FuncRec = *m.funcs.items[fi];
+            if !f.emittedBody {
+                fi += 1;
+                continue;
+            }
+            reach := compiledBlocks(f);
+            bi : i64 = 0;
+            while bi < f.blocks.len {
+                if !reach.items[bi] {
+                    bi += 1;
+                    continue;
+                }
+                blk : *sxir.BlockRec = *f.blocks.items[bi];
+                ii : i64 = 0;
+                while ii < blk.insts.len {
+                    ins : *sxir.InstRec = *blk.insts.items[ii];
+                    op := ins.op;
+                    if op == .global_get or op == .global_addr or op == .global_set {
+                        id := ins.a as i64;
+                        if id < usedGlobals.len and !usedGlobals.items[id] {
+                            usedGlobals.items[id] = true;
+                            pendingGlobals.append(id);
+                        }
+                    } else if op == .open_set_type_id or op == .conformance_lookup {
+                        id := ins.c as i64;
+                        if id < usedGlobals.len and !usedGlobals.items[id] {
+                            usedGlobals.items[id] = true;
+                            pendingGlobals.append(id);
+                        }
+                    } else if op == .call or op == .func_ref or op == .closure_create {
+                        id := ins.a as i64;
+                        if id < usedFuncs.len {
+                            usedFuncs.items[id] = true;
+                        }
+                    }
+                    ii += 1;
+                }
+                bi += 1;
+            }
+            reach.deinit();
+            fi += 1;
+        }
+
+        while pendingGlobals.len > 0 {
+            gid := pendingGlobals.pop() ?? break;
+            g : *sxir.GlobalRec = *m.globals.items[gid];
+            if iv := g.initVal {
+                markConstRefs(*iv, *usedGlobals, *pendingGlobals, *usedFuncs);
+            }
+        }
+        return .{ usedGlobals, usedFuncs };
+    }
+
+    // ── Builtin libc declarations ─────────────────────────────────────────
+
+    buildBuiltinLibcSig :: (e: *llvm_state.Emitter, name: string) -> ?llvm_state.FuncSig {
+        if slice.equal(name, "malloc") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltSizeT);
+            bv.append(null);
+            return .{ sym = "@malloc", retLt = e.tc.ltPtr, rawRetLt = e.tc.ltPtr, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "free") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltPtr);
+            bv.append(null);
+            return .{ sym = "@free", retLt = e.tc.ltVoid, rawRetLt = e.tc.ltVoid, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "memcpy") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltPtr); p.append(e.tc.ltPtr); p.append(e.tc.ltSizeT);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@memcpy", retLt = e.tc.ltPtr, rawRetLt = e.tc.ltPtr, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "memset") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltPtr); p.append(e.tc.ltI32); p.append(e.tc.ltSizeT);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@memset", retLt = e.tc.ltPtr, rawRetLt = e.tc.ltPtr, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "memcmp") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltPtr); p.append(e.tc.ltPtr); p.append(e.tc.ltSizeT);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@memcmp", retLt = e.tc.ltI32, rawRetLt = e.tc.ltI32, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "read") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltI32); p.append(e.tc.ltPtr); p.append(e.tc.ltSizeT);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@read", retLt = e.tc.ltSizeT, rawRetLt = e.tc.ltSizeT, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "write") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltI32); p.append(e.tc.ltPtr); p.append(e.tc.ltSizeT);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@write", retLt = e.tc.ltSizeT, rawRetLt = e.tc.ltSizeT, paramLts = p, byvalLts = bv, isBuiltinLibc = true };
+        }
+        if slice.equal(name, "snprintf") {
+            p : List(u32) = .{};
+            bv : List(?u32) = .{};
+            p.append(e.tc.ltPtr); p.append(e.tc.ltI32); p.append(e.tc.ltPtr);
+            bv.append(null); bv.append(null); bv.append(null);
+            return .{ sym = "@snprintf", retLt = e.tc.ltI32, rawRetLt = e.tc.ltI32, paramLts = p, byvalLts = bv, isCVariadic = true, isBuiltinLibc = true };
+        }
+        return null;
+    }
+
+    formatFuncDeclLine :: (e: *llvm_state.Emitter, f: *sxir.FuncRec, sig: *llvm_state.FuncSig) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("declare ");
+        tb.puts(llvm_abi.llvmCallConvPrefix(f.callConv));
+        tb.puts(e.tc.textOf(sig.retLt));
+        tb.putc(' ');
+        tb.puts(sig.sym);
+        tb.putc('(');
+        i : i64 = 0;
+        while i < sig.paramLts.len {
+            if i > 0 { tb.puts(", "); }
+            tb.puts(e.tc.textOf(sig.paramLts.items[i]));
+            if sig.usesSret and i == 0 {
+                tb.puts(" sret(");
+                tb.puts(e.tc.textOf(sig.rawRetLt));
+                tb.putc(')');
+            } else if bv := sig.byvalLts.items[i] {
+                al := e.tc.get(bv).abiAlign;
+                if al < 8 { al = 8; }
+                tb.puts(" byval(");
+                tb.puts(e.tc.textOf(bv));
+                tb.puts(") align ");
+                tb.putU64(al);
+            }
+            i += 1;
+        }
+        if sig.isCVariadic {
+            if sig.paramLts.len > 0 { tb.puts(", "); }
+            tb.puts("...");
+        }
+        tb.putc(')');
+        return tb.asString();
+    }
+
+    declareFunctions :: (e: *llvm_state.Emitter, usedFuncs: *List(bool)) {
+        fi : i64 = 0;
+        while fi < e.m.funcs.len {
+            if !usedFuncs.items[fi] {
+                fi += 1;
+                continue;
+            }
+            f : *sxir.FuncRec = *e.m.funcs.items[fi];
+            name := e.m.strings.items[f.name as i64];
+            if !f.emittedBody and !f.isExtern {
+                e.setErr(concat("unresolved function: ", name));
+                return;
+            }
+            if f.isExtern {
+                if bsig := buildBuiltinLibcSig(e, name) {
+                    s := bsig;
+                    e.funcSyms.items[fi] = s.sym;
+                    e.ensureDecl(s.sym, formatFuncDeclLine(e, f, *s));
+                    e.funcSigs.items[fi] = s;
+                    fi += 1;
+                    continue;
+                }
+            }
+
+            isMain := slice.equal(name, "main");
+            sym := if f.isExtern or f.linkage == .external or isMain
+                then llvm_irbuf.formatGlobalSym(name)
+                else llvm_irbuf.formatGlobalSym(llvm_irbuf.formatSanitized("sx.", fi, name));
+
+            rawRetLt := e.tc.toLLVM(f.ret);
+            cAbi := llvm_abi.cAbiOf(*e.tc, f.callConv, f.isExtern);
+            usesSret := !isMain and llvm_abi.returnsThroughSret(*e.tc, f.ret, f.callConv, f.isExtern);
+            retLt : u32 = rawRetLt;
+            if isMain {
+                retLt = e.tc.ltI32;
+            } else if usesSret {
+                retLt = e.tc.ltVoid;
+            } else if abi := cAbi {
+                a := abi;
+                retLt = a.abiCoerceParamTypeEx(f.ret, rawRetLt, f.isExtern);
+            }
+
+            paramLts : List(u32) = .{};
+            byvalLts : List(?u32) = .{};
+            if usesSret {
+                paramLts.append(e.tc.ltPtr);
+                byvalLts.append(null);
+            }
+            budget := llvm_abi.RegBudget.init(usesSret);
+            pi : i64 = 0;
+            while pi < f.params.len {
+                pIr := f.params.items[pi].ty;
+                if pIr == llvm_types.TYPE_VOID {
+                    pi += 1;
+                    continue;
+                }
+                pLt := e.tc.toLLVM(pIr);
+                if abi := cAbi {
+                    a := abi;
+                    cross := a.classifyParam(pIr, pLt, f.isExtern, *budget);
+                    paramLts.append(llvm_abi.crossingType(cross, e.tc.ltPtr));
+                    if llvm_abi.isIndirect(cross) and a.usesLlvmByvalAttr() {
+                        byvalLts.append(pLt);
+                    } else {
+                        byvalLts.append(null);
+                    }
+                } else {
+                    paramLts.append(llvm_abi.abiCoerceDefaultParamType(*e.tc, pIr, pLt));
+                    byvalLts.append(null);
+                }
+                pi += 1;
+            }
+
+            sig : llvm_state.FuncSig = .{
+                sym = sym,
+                retLt = retLt,
+                rawRetLt = rawRetLt,
+                paramLts = paramLts,
+                byvalLts = byvalLts,
+                usesSret = usesSret,
+                isCVariadic = f.isCVariadic,
+            };
+            e.funcSyms.items[fi] = sym;
+            if f.isExtern {
+                e.ensureDecl(sym, formatFuncDeclLine(e, f, *sig));
+            }
+            e.funcSigs.items[fi] = sig;
+            fi += 1;
+        }
+    }
+
+    // ── Globals & constant initializers ───────────────────────────────────
+
+    renderConstVal :: (e: *llvm_state.Emitter, irTy: u32, llvmTy: u32, cv: *sxir.ConstVal) -> ConstRendered {
+        lt : *llvm_types.LType = e.tc.get(llvmTy);
+        match cv.tag {
+            case .int: {
+                if lt.kind == .int_ty {
+                    return .{ lt = llvmTy, text = llvm_irbuf.formatIntConst(lt.bits, cv.intVal) };
+                }
+                if lt.kind == .ptr_ty {
+                    if cv.intVal == 0 { return .{ lt = llvmTy, text = "null" }; }
+                    tb : llvm_irbuf.TextBuf = .{};
+                    tb.puts("inttoptr (i64 ");
+                    tb.putI64(cv.intVal);
+                    tb.puts(" to ptr)");
+                    return .{ lt = llvmTy, text = tb.asString() };
+                }
+                if lt.kind == .struct_ty and llvm_types.isPayloadCarryingChannel(e.m, irTy) {
+                    f0 := lt.fields.items[0];
+                    f1 := lt.fields.items[1];
+                    tb : llvm_irbuf.TextBuf = .{};
+                    tb.puts("{ ");
+                    tb.puts(e.tc.textOf(f0));
+                    tb.putc(' ');
+                    tb.puts(llvm_irbuf.formatIntConst(e.tc.get(f0).bits, cv.intVal));
+                    tb.puts(", ");
+                    tb.puts(e.tc.textOf(f1));
+                    tb.puts(" zeroinitializer }");
+                    return .{ lt = llvmTy, text = tb.asString() };
+                }
+                return .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+            }
+            case .float: {
+                tb : llvm_irbuf.TextBuf = .{};
+                if llvmTy == e.tc.ltF32 {
+                    tb.putHexFloat32((@reinterpret(u64, cv.intVal) & 0xFFFFFFFF) as u32);
+                } else {
+                    tb.putHexFloat64(@reinterpret(u64, cv.intVal));
+                }
+                return .{ lt = llvmTy, text = tb.asString() };
+            }
+            case .boolean: {
+                if lt.kind == .int_ty and lt.bits == 1 {
+                    return .{ lt = llvmTy, text = if cv.intVal != 0 then "true" else "false" };
+                }
+                return .{ lt = llvmTy, text = if cv.intVal != 0 then "1" else "0" };
+            }
+            case .string_val: {
+                s := e.m.strings.items[cv.idVal as i64];
+                if lt.kind == .array_ty {
+                    tb : llvm_irbuf.TextBuf = .{};
+                    addNul := lt.count == (s.len as u64) + 1;
+                    tb.putLlvmStringLiteral(s, addNul);
+                    return .{ lt = llvmTy, text = tb.asString() };
+                }
+                sym := e.internStringSym(cv.idVal);
+                if lt.kind == .ptr_ty {
+                    return .{ lt = llvmTy, text = sym };
+                }
+                lenLt := if lt.kind == .struct_ty and lt.fields.len >= 2 then lt.fields.items[1] else e.tc.ltI64;
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("{ ptr ");
+                tb.puts(sym);
+                tb.puts(", ");
+                tb.puts(e.tc.textOf(lenLt));
+                tb.putc(' ');
+                tb.putI64(s.len);
+                tb.puts(" }");
+                return .{ lt = llvmTy, text = tb.asString() };
+            }
+            case .null_val: return .{ lt = llvmTy, text = e.nullConstText(irTy) };
+            case .undef: return .{ lt = llvmTy, text = "undef" };
+            case .zeroinit: return .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+            case .func_ref: {
+                fsym := e.funcSyms.items[cv.idVal as i64] ?? {
+                    fname := e.m.strings.items[e.m.funcs.items[cv.idVal as i64].name as i64];
+                    e.setErr(concat("global references undeclared function: ", fname));
+                    return .{ lt = llvmTy, text = "null" };
+                };
+                if lt.kind == .int_ty {
+                    tb : llvm_irbuf.TextBuf = .{};
+                    tb.puts("ptrtoint (ptr ");
+                    tb.puts(fsym);
+                    tb.puts(" to ");
+                    tb.puts(lt.text);
+                    tb.putc(')');
+                    return .{ lt = llvmTy, text = tb.asString() };
+                }
+                return .{ lt = llvmTy, text = fsym };
+            }
+            case .global_ref: {
+                gsym := e.globalSyms.items[cv.idVal as i64] ?? {
+                    e.setErr("global references unavailable global target");
+                    return .{ lt = llvmTy, text = "null" };
+                };
+                if lt.kind == .int_ty {
+                    tb : llvm_irbuf.TextBuf = .{};
+                    tb.puts("ptrtoint (ptr ");
+                    tb.puts(gsym);
+                    tb.puts(" to ");
+                    tb.puts(lt.text);
+                    tb.putc(')');
+                    return .{ lt = llvmTy, text = tb.asString() };
+                }
+                return .{ lt = llvmTy, text = gsym };
+            }
+            case .vtable: {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("{ ");
+                i : i64 = 0;
+                while i < cv.vtableSlots.len {
+                    if i > 0 { tb.puts(", "); }
+                    tb.puts("ptr ");
+                    if fid := cv.vtableSlots.items[i] {
+                        fsym := e.funcSyms.items[fid as i64] ?? {
+                            fname := e.m.strings.items[e.m.funcs.items[fid as i64].name as i64];
+                            e.setErr(concat("vtable references undeclared function: ", fname));
+                            return .{ lt = llvmTy, text = "zeroinitializer" };
+                        };
+                        tb.puts(fsym);
+                    } else {
+                        tb.puts("null");
+                    }
+                    i += 1;
+                }
+                tb.puts(" }");
+                return .{ lt = llvmTy, text = tb.asString() };
+            }
+            case .aggregate: {
+                return renderAggregateConst(e, irTy, llvmTy, cv);
+            }
+        }
+    }
+
+    renderAggregateConst :: (e: *llvm_state.Emitter, irTy: u32, llvmTy: u32, cv: *sxir.ConstVal) -> ConstRendered {
+        lt : *llvm_types.LType = e.tc.get(llvmTy);
+        cIr := llvm_types.canonicalType(e.m, irTy);
+        tr : *sxir.TypeRec = *e.m.types.items[cIr as i64];
+
+        if tr.kind == .enum_ty or tr.kind == .error_ty or tr.kind == .union_ty {
+            return renderPackedAggregateConst(e, irTy, llvmTy, cv);
+        }
+
+        if lt.kind == .struct_ty {
+            if cv.elems.len != lt.fields.len {
+                return renderPackedAggregateConst(e, irTy, llvmTy, cv);
+            }
+            rendered : List(ConstRendered) = .{};
+            defer rendered.deinit();
+            exact := true;
+            i : i64 = 0;
+            while i < cv.elems.len {
+                fLt := lt.fields.items[i];
+                fIr : u32 = llvm_types.TYPE_I64;
+                if tr.kind == .struct_ty and i < tr.fields.len {
+                    fIr = tr.fields.items[i].ty;
+                } else if tr.kind == .slice {
+                    fIr = if i == 0 then llvm_types.TYPE_USIZE else tr.auxTy;
+                } else if tr.kind == .optional {
+                    fIr = if i == 0 then tr.elemTy else llvm_types.TYPE_BOOL;
+                } else if tr.kind == .failable {
+                    nv := llvm_types.failableValueSlotCount(e.m, cIr);
+                    fIr = if i < nv then llvm_types.failableValueSlotType(e.m, cIr, i) else tr.auxTy;
+                }
+                r := if fLt == e.tc.ltZeroBytes
+                    then ConstRendered{ lt = fLt, text = "zeroinitializer" }
+                    else renderConstVal(e, fIr, fLt, *cv.elems.items[i]);
+                if r.lt != fLt { exact = false; }
+                rendered.append(r);
+                i += 1;
+            }
+            if !exact {
+                return packRenderedStruct(e, cIr, llvmTy, *rendered);
+            }
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("{ ");
+            i = 0;
+            while i < rendered.len {
+                if i > 0 { tb.puts(", "); }
+                tb.puts(e.tc.textOf(rendered.items[i].lt));
+                tb.putc(' ');
+                tb.puts(rendered.items[i].text);
+                i += 1;
+            }
+            tb.puts(" }");
+            return .{ lt = llvmTy, text = tb.asString() };
+        }
+        if lt.kind == .array_ty {
+            elemIr := if tr.kind == .array then tr.elemTy else llvm_types.TYPE_U8;
+            rendered : List(ConstRendered) = .{};
+            defer rendered.deinit();
+            exact := true;
+            i : i64 = 0;
+            while i < cv.elems.len {
+                r := renderConstVal(e, elemIr, lt.elem, *cv.elems.items[i]);
+                if r.lt != lt.elem { exact = false; }
+                rendered.append(r);
+                i += 1;
+            }
+            if !exact {
+                return packRenderedArray(e, lt.elem, lt.count, *rendered);
+            }
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('[');
+            i = 0;
+            while i < rendered.len {
+                if i > 0 { tb.puts(", "); }
+                tb.puts(e.tc.textOf(lt.elem));
+                tb.putc(' ');
+                tb.puts(rendered.items[i].text);
+                i += 1;
+            }
+            while (i as u64) < lt.count {
+                if i > 0 { tb.puts(", "); }
+                tb.puts(e.tc.textOf(lt.elem));
+                tb.putc(' ');
+                tb.puts(e.zeroConstText(lt.elem));
+                i += 1;
+            }
+            tb.putc(']');
+            return .{ lt = llvmTy, text = tb.asString() };
+        }
+        if lt.kind == .vec_ty {
+            elemIr := if tr.kind == .vector then tr.elemTy else llvm_types.TYPE_I64;
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('<');
+            i : i64 = 0;
+            while i < cv.elems.len {
+                if i > 0 { tb.puts(", "); }
+                r := renderConstVal(e, elemIr, lt.elem, *cv.elems.items[i]);
+                tb.puts(e.tc.textOf(lt.elem));
+                tb.putc(' ');
+                tb.puts(r.text);
+                i += 1;
+            }
+            tb.putc('>');
+            return .{ lt = llvmTy, text = tb.asString() };
+        }
+        return .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+    }
+
+    packRenderedStruct :: (e: *llvm_state.Emitter, cIr: u32, llvmTy: u32, rendered: *List(ConstRendered)) -> ConstRendered {
+        tr : *sxir.TypeRec = *e.m.types.items[cIr as i64];
+        totalSz := e.tc.get(llvmTy).abiSize;
+        pFields : List(u32) = .{};
+        pVals : List(string) = .{};
+        defer pFields.deinit();
+        defer pVals.deinit();
+        at : u64 = 0;
+        i : i64 = 0;
+        while i < rendered.len {
+            off := e.tc.structFieldOffset(llvmTy, i);
+            if tr.kind == .struct_ty and i < tr.fields.len {
+                off = tr.fields.items[i].offset as u64;
+            }
+            if off > at {
+                padLt := e.tc.internArray(e.tc.ltI8, off - at);
+                pFields.append(padLt);
+                pVals.append("zeroinitializer");
+                at = off;
+            }
+            r := rendered.items[i];
+            pFields.append(r.lt);
+            pVals.append(r.text);
+            at += e.tc.get(r.lt).abiSize;
+            i += 1;
+        }
+        if totalSz > at {
+            padLt := e.tc.internArray(e.tc.ltI8, totalSz - at);
+            pFields.append(padLt);
+            pVals.append("zeroinitializer");
+        }
+        packedLt := e.tc.internStruct(true, *pFields);
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("<{ ");
+        i = 0;
+        while i < pFields.len {
+            if i > 0 { tb.puts(", "); }
+            tb.puts(e.tc.textOf(pFields.items[i]));
+            tb.putc(' ');
+            tb.puts(pVals.items[i]);
+            i += 1;
+        }
+        tb.puts(" }>");
+        return .{ lt = packedLt, text = tb.asString() };
+    }
+
+    packRenderedArray :: (e: *llvm_state.Emitter, elemLt: u32, count: u64, rendered: *List(ConstRendered)) -> ConstRendered {
+        elemSz := e.tc.get(elemLt).abiSize;
+        totalSz := elemSz * count;
+        pFields : List(u32) = .{};
+        pVals : List(string) = .{};
+        defer pFields.deinit();
+        defer pVals.deinit();
+        at : u64 = 0;
+        i : i64 = 0;
+        while (i as u64) < count {
+            off := (i as u64) * elemSz;
+            if off > at {
+                padLt := e.tc.internArray(e.tc.ltI8, off - at);
+                pFields.append(padLt);
+                pVals.append("zeroinitializer");
+                at = off;
+            }
+            if i < rendered.len {
+                r := rendered.items[i];
+                pFields.append(r.lt);
+                pVals.append(r.text);
+                at += e.tc.get(r.lt).abiSize;
+            } else {
+                pFields.append(elemLt);
+                pVals.append(e.zeroConstText(elemLt));
+                at += elemSz;
+            }
+            i += 1;
+        }
+        if totalSz > at {
+            padLt := e.tc.internArray(e.tc.ltI8, totalSz - at);
+            pFields.append(padLt);
+            pVals.append("zeroinitializer");
+        }
+        packedLt := e.tc.internStruct(true, *pFields);
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("<{ ");
+        i = 0;
+        while i < pFields.len {
+            if i > 0 { tb.puts(", "); }
+            tb.puts(e.tc.textOf(pFields.items[i]));
+            tb.putc(' ');
+            tb.puts(pVals.items[i]);
+            i += 1;
+        }
+        tb.puts(" }>");
+        return .{ lt = packedLt, text = tb.asString() };
+    }
+
+    renderPackedAggregateConst :: (e: *llvm_state.Emitter, irTy: u32, llvmTy: u32, cv: *sxir.ConstVal) -> ConstRendered {
+        cIr := llvm_types.canonicalType(e.m, irTy);
+        tr : *sxir.TypeRec = *e.m.types.items[cIr as i64];
+        totalSz := tr.size as u64;
+        if tr.kind == .enum_ty and cv.elems.len == 2 {
+            tagVal := cv.elems.items[0].intVal;
+            lt : *llvm_types.LType = e.tc.get(llvmTy);
+            hdrLt := lt.fields.items[0];
+            hdrSz := e.tc.get(hdrLt).abiSize;
+            payOff := if tr.auxOffset > 0 then tr.auxOffset as u64 else hdrSz;
+            payIr := llvm_types.TYPE_VOID;
+            vi : i64 = 0;
+            while vi < tr.variants.len {
+                if tr.variants.items[vi].tagValue == tagVal {
+                    payIr = tr.variants.items[vi].payload;
+                    break;
+                }
+                vi += 1;
+            }
+            if payIr == llvm_types.TYPE_VOID {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("{ ");
+                tb.puts(e.tc.textOf(hdrLt));
+                tb.putc(' ');
+                tb.puts(llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, tagVal));
+                tb.puts(", ");
+                tb.puts(e.tc.textOf(lt.fields.items[1]));
+                tb.puts(" zeroinitializer }");
+                return .{ lt = llvmTy, text = tb.asString() };
+            }
+            payLt := e.tc.toLLVM(payIr);
+            payR := renderConstVal(e, payIr, payLt, *cv.elems.items[1]);
+            pFields : List(u32) = .{};
+            pVals : List(string) = .{};
+            defer pFields.deinit();
+            defer pVals.deinit();
+            pFields.append(hdrLt);
+            pVals.append(llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, tagVal));
+            at := hdrSz;
+            if payOff > at {
+                padLt := e.tc.internArray(e.tc.ltI8, payOff - at);
+                pFields.append(padLt);
+                pVals.append("zeroinitializer");
+                at = payOff;
+            }
+            pFields.append(payR.lt);
+            pVals.append(payR.text);
+            at += e.tc.get(payR.lt).abiSize;
+            if totalSz > at {
+                padLt := e.tc.internArray(e.tc.ltI8, totalSz - at);
+                pFields.append(padLt);
+                pVals.append("zeroinitializer");
+            }
+            packedLt := e.tc.internStruct(true, *pFields);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("<{ ");
+            i : i64 = 0;
+            while i < pFields.len {
+                if i > 0 { tb.puts(", "); }
+                tb.puts(e.tc.textOf(pFields.items[i]));
+                tb.putc(' ');
+                tb.puts(pVals.items[i]);
+                i += 1;
+            }
+            tb.puts(" }>");
+            return .{ lt = packedLt, text = tb.asString() };
+        }
+        if tr.kind == .error_ty and cv.elems.len == 2 {
+            member := cv.elems.items[0].intVal;
+            lt : *llvm_types.LType = e.tc.get(llvmTy);
+            payIr := llvm_types.TYPE_VOID;
+            if member >= 0 and member < e.m.errorTags.len {
+                payIr = e.m.errorTags.items[member].payloadTy;
+            }
+            if payIr == llvm_types.TYPE_VOID {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("{ i32 ");
+                tb.puts(llvm_irbuf.formatIntConst(32, member));
+                tb.puts(", ");
+                tb.puts(e.tc.textOf(lt.fields.items[1]));
+                tb.puts(" zeroinitializer }");
+                return .{ lt = llvmTy, text = tb.asString() };
+            }
+            payLt := e.tc.toLLVM(payIr);
+            payR := renderConstVal(e, payIr, payLt, *cv.elems.items[1]);
+            pFields : List(u32) = .{};
+            pVals : List(string) = .{};
+            defer pFields.deinit();
+            defer pVals.deinit();
+            pFields.append(e.tc.ltI32);
+            pVals.append(llvm_irbuf.formatIntConst(32, member));
+            pFields.append(payR.lt);
+            pVals.append(payR.text);
+            at : u64 = 4 + e.tc.get(payR.lt).abiSize;
+            if totalSz > at {
+                padLt := e.tc.internArray(e.tc.ltI8, totalSz - at);
+                pFields.append(padLt);
+                pVals.append("zeroinitializer");
+            }
+            packedLt := e.tc.internStruct(true, *pFields);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("<{ ");
+            i : i64 = 0;
+            while i < pFields.len {
+                if i > 0 { tb.puts(", "); }
+                tb.puts(e.tc.textOf(pFields.items[i]));
+                tb.putc(' ');
+                tb.puts(pVals.items[i]);
+                i += 1;
+            }
+            tb.puts(" }>");
+            return .{ lt = packedLt, text = tb.asString() };
+        }
+        if tr.kind == .union_ty and cv.elems.len > 0 {
+            arrLt := e.tc.internArray(e.tc.ltI8, totalSz);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("<{ ");
+            tb.puts(e.tc.textOf(arrLt));
+            tb.puts(" [");
+            i : i64 = 0;
+            while (i as u64) < totalSz {
+                if i > 0 { tb.puts(", "); }
+                tb.puts("i8 ");
+                if i < cv.elems.len {
+                    tb.puts(llvm_irbuf.formatIntConst(8, cv.elems.items[i].intVal));
+                } else {
+                    tb.putc('0');
+                }
+                i += 1;
+            }
+            tb.puts("] }>");
+            pFields : List(u32) = .{};
+            defer pFields.deinit();
+            pFields.append(arrLt);
+            packedLt := e.tc.internStruct(true, *pFields);
+            return .{ lt = packedLt, text = tb.asString() };
+        }
+        return .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+    }
+
+    emitGlobals :: (e: *llvm_state.Emitter, usedGlobals: *List(bool)) {
+        // Pass 1: assign symbols for all used globals.
+        gi : i64 = 0;
+        while gi < e.m.globals.len {
+            if !usedGlobals.items[gi] {
+                gi += 1;
+                continue;
+            }
+            g : *sxir.GlobalRec = *e.m.globals.items[gi];
+            if g.ty == llvm_types.TYPE_VOID {
+                gi += 1;
+                continue;
+            }
+            name := e.m.strings.items[g.name as i64];
+            sym := if g.isExtern or g.isExport
+                then llvm_irbuf.formatGlobalSym(name)
+                else llvm_irbuf.formatGlobalSym(llvm_irbuf.formatSanitized("sx.g.", gi, name));
+            e.globalSyms.items[gi] = sym;
+            gi += 1;
+        }
+
+        // Pass 2: emit global definitions and extern declarations.
+        emittedExternGlobals : HashMap(string, bool) = .{};
+        defer emittedExternGlobals.deinit();
+
+        gi = 0;
+        while gi < e.m.globals.len {
+            symOpt := e.globalSyms.items[gi];
+            sym := symOpt ?? {
+                gi += 1;
+                continue;
+            };
+            g : *sxir.GlobalRec = *e.m.globals.items[gi];
+            llvmTy := e.tc.toLLVM(g.ty);
+            if e.hasErr() { return; }
+
+            al := e.tc.get(llvmTy).abiAlign;
+            trAl := e.m.types.items[llvm_types.canonicalType(e.m, g.ty) as i64].align as u64;
+            if trAl > al { al = trAl; }
+            if ga := g.align {
+                if (ga as u64) > al { al = ga as u64; }
+            }
+            if al < 1 { al = 1; }
+
+            if g.isExtern {
+                if emittedExternGlobals.get(sym) == null {
+                    emittedExternGlobals.put(sym, true);
+                    e.globalsBuf.puts(sym);
+                    e.globalsBuf.puts(" = external ");
+                    if g.isThreadLocal { e.globalsBuf.puts("thread_local "); }
+                    e.globalsBuf.puts("global ");
+                    e.globalsBuf.puts(e.tc.textOf(llvmTy));
+                    e.globalsBuf.puts(", align ");
+                    e.globalsBuf.putU64(al);
+                    e.globalsBuf.putc('\n');
+                }
+                gi += 1;
+                continue;
+            }
+
+            isVtable := false;
+            initR : ConstRendered = .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+            if iv := g.initVal {
+                if iv.tag == .vtable { isVtable = true; }
+                initR = renderConstVal(e, g.ty, llvmTy, *iv);
+                if e.hasErr() { return; }
+            }
+
+            e.globalsBuf.puts(sym);
+            e.globalsBuf.puts(" = ");
+            if !g.isExport { e.globalsBuf.puts("internal "); }
+            if g.isThreadLocal { e.globalsBuf.puts("thread_local "); }
+            if g.isConst or isVtable {
+                e.globalsBuf.puts("constant ");
+            } else {
+                e.globalsBuf.puts("global ");
+            }
+            e.globalsBuf.puts(e.tc.textOf(initR.lt));
+            e.globalsBuf.putc(' ');
+            e.globalsBuf.puts(initR.text);
+            e.globalsBuf.puts(", align ");
+            e.globalsBuf.putU64(al);
+            e.globalsBuf.putc('\n');
+            gi += 1;
+        }
+    }
+
+    // ── Function emission & PHI wiring ────────────────────────────────────
+
+    hasIncomingToBlock0 :: (f: *sxir.FuncRec, reach: *List(bool)) -> bool {
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            if !reach.items[bi] {
+                bi += 1;
+                continue;
+            }
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sxir.InstRec = *blk.insts.items[ii];
+                if ins.op == .br and ins.a == 0 { return true; }
+                if ins.op == .cond_br {
+                    if !llvm_ops.testsComptime(blk, ins.a) and ins.b == 0 { return true; }
+                    if ins.c == 0 { return true; }
+                }
+                if ins.op == .switch_br {
+                    if ins.b == 0 { return true; }
+                    ci : i64 = 0;
+                    while ci < ins.cases.len {
+                        if ins.cases.items[ci].target == 0 { return true; }
+                        ci += 1;
+                    }
+                    cci : i64 = 0;
+                    while cci < ins.categoryCases.len {
+                        if ins.categoryCases.items[cci].target == 0 { return true; }
+                        cci += 1;
+                    }
+                }
+                ii += 1;
+            }
+            bi += 1;
+        }
+        return false;
+    }
+
+    countEdgesToTarget :: (term: *llvm_state.Terminator, targetBlock: i64) -> i64 {
+        cnt : i64 = 0;
+        match term.* {
+            case .br: |t| { if t == targetBlock { cnt += 1; } }
+            case .cond_br: |cb| {
+                if cb.thenBlock == targetBlock { cnt += 1; }
+                if cb.elseBlock == targetBlock { cnt += 1; }
+            }
+            case .switch_br: |sw| {
+                s := sw;
+                if s.defaultBlock == targetBlock { cnt += 1; }
+                i : i64 = 0;
+                while i < s.arms.len {
+                    if s.arms.items[i].targetBlock == targetBlock { cnt += 1; }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return cnt;
+    }
+
+    redirectTermSucc :: (blk: *llvm_state.IrBlock, succIdx: i64, newTarget: i64) {
+        match blk.term {
+            case .br: |_| {
+                blk.term = .br(newTarget);
+            }
+            case .cond_br: |cb| {
+                ncb := cb;
+                if succIdx == 0 { ncb.thenBlock = newTarget; } else { ncb.elseBlock = newTarget; }
+                blk.term = .cond_br(ncb);
+            }
+            case .switch_br: |sw| {
+                nsw := sw;
+                if succIdx == 0 {
+                    nsw.defaultBlock = newTarget;
+                } else {
+                    ai := succIdx - 1;
+                    if ai >= 0 and ai < nsw.arms.len {
+                        nsw.arms.items[ai].targetBlock = newTarget;
+                    }
+                }
+                blk.term = .switch_br(nsw);
+            }
+            else: {}
+        }
+    }
+
+    addEdge :: (e: *llvm_state.Emitter, f: *sxir.FuncRec, srcLlvmBlk: i64, succIdx: i64, targetIr: u32, args: *List(u32)) {
+        tBlk : *sxir.BlockRec = *f.blocks.items[targetIr as i64];
+        if tBlk.params.len == 0 or args.len == 0 { return; }
+        targetLlvm := e.irBlockToLlvm.items[targetIr as i64] ?? return;
+
+        residentCount : i64 = 0;
+        pi : i64 = 0;
+        while pi < args.len and pi < tBlk.params.len {
+            if e.tc.isMemoryResident(tBlk.params.items[pi]) {
+                residentCount += 1;
+            }
+            pi += 1;
+        }
+
+        dupEdges := countEdgesToTarget(*e.blocks.items[srcLlvmBlk].term, targetLlvm) > 1;
+        needSplit := residentCount > 0 or dupEdges;
+
+        predBlk := srcLlvmBlk;
+        if needSplit {
+            edgeBlk := e.addBlock(e.nextSubLabel("edge."));
+            redirectTermSucc(*e.blocks.items[srcLlvmBlk], succIdx, edgeBlk);
+            e.curBlockIdx = edgeBlk;
+
+            if residentCount > 0 {
+                temps : List(?llvm_state.Val) = .{};
+                defer temps.deinit();
+                pi = 0;
+                while pi < args.len and pi < tBlk.params.len {
+                    pIr := tBlk.params.items[pi];
+                    argRef := args.items[pi];
+                    if !e.tc.isMemoryResident(pIr) or ((argRef as i64) < e.refUndef.len and e.refUndef.items[argRef as i64]) {
+                        temps.append(null);
+                        pi += 1;
+                        continue;
+                    }
+                    srcVal := e.resolveRef(argRef);
+                    ownSlot := e.blockParamSlot(targetIr, pi as u32, pIr);
+                    if slice.equal(srcVal.name, ownSlot.name) {
+                        temps.append(null);
+                        pi += 1;
+                        continue;
+                    }
+                    if residentCount > 1 {
+                        tmp := e.residentSlot(pIr);
+                        e.copyResident(tmp.name, srcVal.name, pIr);
+                        temps.append(tmp);
+                    } else {
+                        temps.append(srcVal);
+                    }
+                    pi += 1;
+                }
+                pi = 0;
+                while pi < temps.len {
+                    if srcVal := temps.items[pi] {
+                        pIr := tBlk.params.items[pi];
+                        ownSlot := e.blockParamSlot(targetIr, pi as u32, pIr);
+                        e.copyResident(ownSlot.name, srcVal.name, pIr);
+                    }
+                    pi += 1;
+                }
+            }
+            e.setTerm(.br(targetLlvm));
+            predBlk = edgeBlk;
+        }
+
+        // Add incoming values to non-resident PHIs on targetIr.
+        pi = 0;
+        while pi < args.len and pi < tBlk.params.len {
+            pIr := tBlk.params.items[pi];
+            if e.tc.isMemoryResident(pIr) or pIr == llvm_types.TYPE_VOID {
+                pi += 1;
+                continue;
+            }
+            if loc := e.blockParamPhis.items[targetIr as i64].items[pi] {
+                argVal := e.resolveRef(args.items[pi]);
+                phiTy := e.blocks.items[loc.blockIdx].phis.items[loc.phiIdx].ty;
+                valName := argVal.name;
+                if argVal.ty != phiTy {
+                    if argVal.isConst and slice.equal(argVal.name, "undef") {
+                        valName = "undef";
+                    } else {
+                        e.curBlockIdx = predBlk;
+                        coerced := e.coerceArg(argVal, phiTy);
+                        valName = coerced.name;
+                    }
+                }
+                e.blocks.items[loc.blockIdx].phis.items[loc.phiIdx].incomings.append(.{
+                    valName = valName,
+                    predBlock = predBlk,
+                });
+            }
+            pi += 1;
+        }
+    }
+
+    fixupPhiNodes :: (e: *llvm_state.Emitter, f: *sxir.FuncRec, reach: *List(bool)) {
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            if !reach.items[bi] {
+                bi += 1;
+                continue;
+            }
+            srcLlvm := e.irBlockEndLlvm.items[bi] ?? {
+                bi += 1;
+                continue;
+            };
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sxir.InstRec = *blk.insts.items[ii];
+                if ins.op == .br {
+                    addEdge(e, f, srcLlvm, 0, ins.a, *ins.refs);
+                } else if ins.op == .cond_br {
+                    if llvm_ops.testsComptime(blk, ins.a) {
+                        addEdge(e, f, srcLlvm, 0, ins.c, *ins.refs2);
+                    } else {
+                        addEdge(e, f, srcLlvm, 0, ins.b, *ins.refs);
+                        addEdge(e, f, srcLlvm, 1, ins.c, *ins.refs2);
+                    }
+                } else if ins.op == .switch_br {
+                    ci : i64 = 0;
+                    while ci < ins.cases.len {
+                        addEdge(e, f, srcLlvm, ci + 1, ins.cases.items[ci].target, *ins.cases.items[ci].args);
+                        ci += 1;
+                    }
+                    addEdge(e, f, srcLlvm, 0, ins.b, *ins.refs);
+                }
+                ii += 1;
+            }
+            bi += 1;
+        }
+    }
+
+    emitTerminatorText :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, term: *llvm_state.Terminator) {
+        match term.* {
+            case .br: |tgt| {
+                out.puts("  br label %");
+                out.puts(e.blocks.items[tgt].label);
+                out.putc('\n');
+            }
+            case .cond_br: |cb| {
+                out.puts("  br i1 ");
+                out.puts(cb.condName);
+                out.puts(", label %");
+                out.puts(e.blocks.items[cb.thenBlock].label);
+                out.puts(", label %");
+                out.puts(e.blocks.items[cb.elseBlock].label);
+                out.putc('\n');
+            }
+            case .switch_br: |sw| {
+                s := sw;
+                tyText := e.tc.textOf(s.ty);
+                bits := e.tc.get(s.ty).bits;
+                out.puts("  switch ");
+                out.puts(tyText);
+                out.putc(' ');
+                out.puts(s.valName);
+                out.puts(", label %");
+                out.puts(e.blocks.items[s.defaultBlock].label);
+                out.puts(" [\n");
+                i : i64 = 0;
+                while i < s.arms.len {
+                    arm := s.arms.items[i];
+                    out.puts("    ");
+                    out.puts(tyText);
+                    out.putc(' ');
+                    out.puts(llvm_irbuf.formatIntConst(bits, arm.val));
+                    out.puts(", label %");
+                    out.puts(e.blocks.items[arm.targetBlock].label);
+                    out.putc('\n');
+                    i += 1;
+                }
+                out.puts("  ]\n");
+            }
+            case .ret: |v| {
+                out.puts("  ret ");
+                out.puts(e.tc.textOf(v.ty));
+                out.putc(' ');
+                out.puts(v.name);
+                out.putc('\n');
+            }
+            case .ret_void: out.puts("  ret void\n");
+            case .unreachable_t: out.puts("  unreachable\n");
+            case .none: out.puts("  unreachable\n");
+        }
+    }
+
+    emitFunction :: (e: *llvm_state.Emitter, funcIdx: u32) {
+        f : *sxir.FuncRec = *e.m.funcs.items[funcIdx as i64];
+        sig := e.funcSigs.items[funcIdx as i64] ?? return;
+        name := e.m.strings.items[f.name as i64];
+        isMain := slice.equal(name, "main");
+
+        // Reset per-function state.
+        e.curFuncIdx = funcIdx;
+        e.curFuncIsMain = isMain;
+        e.tmpCounter = 0;
+        e.subBlockCounter = 0;
+        e.entryAllocas.clear();
+        e.blocks.clear();
+        e.irBlockToLlvm.clear();
+        e.irBlockEndLlvm.clear();
+        e.refVals.clear();
+        e.refIrTypes.clear();
+        e.refUndef.clear();
+        e.allocaIrTypes.clear();
+        e.blockParamPhis.clear();
+        e.blockParamSlots.clear();
+
+        // Compute total SSA ref count and populate refIrTypes.
+        maxRef : i64 = f.params.len;
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            endRef := (blk.firstRef as i64) + blk.insts.len;
+            if endRef > maxRef { maxRef = endRef; }
+            bi += 1;
+        }
+        ri : i64 = 0;
+        while ri < maxRef {
+            e.refVals.append(null);
+            e.refIrTypes.append(null);
+            e.refUndef.append(false);
+            e.allocaIrTypes.append(null);
+            ri += 1;
+        }
+        pi : i64 = 0;
+        while pi < f.params.len {
+            e.refIrTypes.items[pi] = f.params.items[pi].ty;
+            pi += 1;
+        }
+        bi = 0;
+        while bi < f.blocks.len {
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                rIdx := (blk.firstRef as i64) + ii;
+                e.refIrTypes.items[rIdx] = blk.insts.items[ii].ty;
+                ii += 1;
+            }
+            bi += 1;
+        }
+
+        // Prepare block-param tables.
+        bi = 0;
+        while bi < f.blocks.len {
+            e.irBlockToLlvm.append(null);
+            e.irBlockEndLlvm.append(null);
+            phis : List(?llvm_state.PhiLoc) = .{};
+            slots : List(?llvm_state.Val) = .{};
+            bpi : i64 = 0;
+            while bpi < f.blocks.items[bi].params.len {
+                phis.append(null);
+                slots.append(null);
+                bpi += 1;
+            }
+            e.blockParamPhis.append(phis);
+            e.blockParamSlots.append(slots);
+            bi += 1;
+        }
+
+        reach := compiledBlocks(f);
+        defer reach.deinit();
+
+        needPrelude := f.blocks.len > 0 and hasIncomingToBlock0(f, *reach);
+        preludeBlk : i64 = 0;
+        if needPrelude {
+            preludeBlk = e.addBlock("entry.prelude");
+        }
+
+        // Create LLVM basic blocks for all reachable IR blocks.
+        bi = 0;
+        while bi < f.blocks.len {
+            if reach.items[bi] {
+                lbl := llvm_irbuf.formatLabelName("bb", bi);
+                idx := e.addBlock(lbl);
+                e.irBlockToLlvm.items[bi] = idx;
+            }
+            bi += 1;
+        }
+        if f.blocks.len == 0 {
+            _ = e.addBlock("entry");
+        }
+        if needPrelude {
+            e.blocks.items[preludeBlk].term = .br(e.irBlockToLlvm.items[0] ?? 0);
+        }
+
+        // Map function parameters to SSA refs 0..N-1.
+        e.curBlockIdx = if needPrelude then preludeBlk else (e.irBlockToLlvm.items[0] ?? 0);
+        cAbi := llvm_abi.cAbiOf(*e.tc, f.callConv, f.isExtern);
+        budget := llvm_abi.RegBudget.init(sig.usesSret);
+        llvmParamIdx : i64 = if sig.usesSret then 1 else 0;
+        pi = 0;
+        while pi < f.params.len {
+            pIr := f.params.items[pi].ty;
+            if pIr == llvm_types.TYPE_VOID {
+                e.refVals.items[pi] = e.undefOf(llvm_types.TYPE_VOID);
+                pi += 1;
+                continue;
+            }
+            pName := llvm_irbuf.formatLocalSym("p", llvmParamIdx);
+            pPassedLt := sig.paramLts.items[llvmParamIdx];
+            curVal : llvm_state.Val = .{ name = pName, ty = pPassedLt };
+
+            // Unwrap indirect C ABI byval parameter if not memory-resident.
+            if abi := cAbi {
+                a := abi;
+                rawLt := e.tc.toLLVM(pIr);
+                cross := a.classifyParam(pIr, rawLt, f.isExtern, *budget);
+                if !e.tc.isMemoryResident(pIr) and llvm_abi.isIndirect(cross) {
+                    curVal = e.buildLoadRaw(rawLt, curVal.name, false);
+                }
+            }
+
+            // Coerce ABI-packed parameter back to its own LLVM type.
+            if !e.tc.isMemoryResident(pIr) {
+                ownLt := e.tc.toLLVM(pIr);
+                if cAbi == null and e.tc.holdsWideVector(pIr) {
+                    curVal = e.buildLoadRaw(ownLt, curVal.name, false);
+                } else if curVal.ty != ownLt {
+                    curVal = e.coerceArg(curVal, ownLt);
+                }
+            }
+            e.refVals.items[pi] = curVal;
+            llvmParamIdx += 1;
+            pi += 1;
+        }
+
+        // Emit instructions for every reachable block.
+        bi = 0;
+        while bi < f.blocks.len {
+            if !reach.items[bi] {
+                bi += 1;
+                continue;
+            }
+            e.curBlockIdx = e.irBlockToLlvm.items[bi] ?? 0;
+            e.curBlockIrIdx = bi as u32;
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            e.curRefCounter = blk.firstRef;
+
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                llvm_ops.emitInst(e, blk, ii as u32, *blk.insts.items[ii]);
+                if e.hasErr() { return; }
+                ii += 1;
+            }
+            e.irBlockEndLlvm.items[bi] = e.curBlockIdx;
+            bi += 1;
+        }
+
+        // Wire PHI incoming edges and split memory-resident or multi-edge transitions.
+        fixupPhiNodes(e, f, *reach);
+        if e.hasErr() { return; }
+
+        // Render function definition into funcsBuf.
+        out := *e.funcsBuf;
+        out.puts("define ");
+        if !isMain and f.linkage != .external {
+            out.puts(if f.linkage == .private_link then "private " else "internal ");
+        }
+        out.puts(llvm_abi.llvmCallConvPrefix(f.callConv));
+        out.puts(e.tc.textOf(sig.retLt));
+        out.putc(' ');
+        out.puts(sig.sym);
+        out.putc('(');
+        pi = 0;
+        while pi < sig.paramLts.len {
+            if pi > 0 { out.puts(", "); }
+            out.puts(e.tc.textOf(sig.paramLts.items[pi]));
+            if sig.usesSret and pi == 0 {
+                out.puts(" sret(");
+                out.puts(e.tc.textOf(sig.rawRetLt));
+                out.puts(") %sret");
+            } else {
+                if bv := sig.byvalLts.items[pi] {
+                    al := e.tc.get(bv).abiAlign;
+                    if al < 8 { al = 8; }
+                    out.puts(" byval(");
+                    out.puts(e.tc.textOf(bv));
+                    out.puts(") align ");
+                    out.putU64(al);
+                }
+                out.puts(" %p");
+                out.putI64(pi);
+            }
+            pi += 1;
+        }
+        if sig.isCVariadic {
+            if sig.paramLts.len > 0 { out.puts(", "); }
+            out.puts("...");
+        }
+        if f.isNaked {
+            out.puts(") naked noinline nounwind {\n");
+        } else {
+            out.puts(") nounwind \"frame-pointer\"=\"all\" {\n");
+        }
+
+        bi = 0;
+        while bi < e.blocks.len {
+            blk : *llvm_state.IrBlock = *e.blocks.items[bi];
+            out.puts(blk.label);
+            out.puts(":\n");
+            // Emit PHIs first (LLVM requires PHIs at top of basic block).
+            phiI : i64 = 0;
+            while phiI < blk.phis.len {
+                phi : *llvm_state.PhiNode = *blk.phis.items[phiI];
+                if phi.incomings.len > 0 {
+                    out.puts("  ");
+                    out.puts(phi.resName);
+                    out.puts(" = phi ");
+                    out.puts(e.tc.textOf(phi.ty));
+                    out.putc(' ');
+                    incI : i64 = 0;
+                    while incI < phi.incomings.len {
+                        if incI > 0 { out.puts(", "); }
+                        inc := phi.incomings.items[incI];
+                        out.puts("[ ");
+                        out.puts(inc.valName);
+                        out.puts(", %");
+                        out.puts(e.blocks.items[inc.predBlock].label);
+                        out.puts(" ]");
+                        incI += 1;
+                    }
+                    out.putc('\n');
+                }
+                phiI += 1;
+            }
+            // Hoisted entry allocas go at the top of block 0.
+            if bi == 0 and e.entryAllocas.len() > 0 {
+                out.puts(e.entryAllocas.asString());
+            }
+            if blk.body.len() > 0 {
+                out.puts(blk.body.asString());
+            }
+            emitTerminatorText(e, out, *blk.term);
+            bi += 1;
+        }
+        out.puts("}\n\n");
+    }
+
+    // ── Top-level entry point ─────────────────────────────────────────────
+
+    compile :: (m: *sxir.Module, extra: *llvm_validate.ExtraMeta, tgt: *llvm_target.TargetInfo) -> CompileResult {
+        e := llvm_state.Emitter.init(m, extra, tgt);
+
+        usedGlobals, usedFuncs := collectUsed(m);
+        defer usedGlobals.deinit();
+        defer usedFuncs.deinit();
+
+        declareFunctions(*e, *usedFuncs);
+        if e.hasErr() {
+            return .err(e.err ?? "function declaration failed");
+        }
+
+        emitGlobals(*e, *usedGlobals);
+        if e.hasErr() {
+            return .err(e.err ?? "global emission failed");
+        }
+
+        fi : i64 = 0;
+        while fi < m.funcs.len {
+            f : *sxir.FuncRec = *m.funcs.items[fi];
+            if f.emittedBody and !f.isExtern and f.blocks.len > 0 {
+                emitFunction(*e, fi as u32);
+                if e.hasErr() {
+                    return .err(e.err ?? "function emission failed");
+                }
+            }
+            fi += 1;
+        }
+
+        out : llvm_irbuf.TextBuf = .{};
+        out.puts("; ModuleID = 'sx_module'\n");
+        out.puts("source_filename = \"sx_module\"\n");
+        out.puts("target datalayout = \"");
+        out.puts(tgt.datalayout);
+        out.puts("\"\n");
+        out.puts("target triple = \"");
+        out.puts(tgt.triple);
+        out.puts("\"\n\n");
+
+        if e.globalsBuf.len() > 0 {
+            out.puts(e.globalsBuf.asString());
+            out.putc('\n');
+        }
+        if e.declsBuf.len() > 0 {
+            out.puts(e.declsBuf.asString());
+            out.putc('\n');
+        }
+        if e.funcsBuf.len() > 0 {
+            out.puts(e.funcsBuf.asString());
+        }
+        return .ir(out.asString());
+    }
+}

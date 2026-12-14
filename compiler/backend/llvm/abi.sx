@@ -1,0 +1,479 @@
+// C calling convention and SX default ABI parameter/return classification.
+
+llvm_abi :: scope {
+    @import "modules/std.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/types.sx";
+
+    Crossing :: enum {
+        direct: u32;
+        indirect;
+    }
+
+    crossingType :: (c: Crossing, ptrLt: u32) -> u32 {
+        match c {
+            case .direct: |lt| return lt;
+            case .indirect: return ptrLt;
+        }
+    }
+
+    isIndirect :: (c: Crossing) -> bool {
+        match c {
+            case .indirect: return true;
+            else: return false;
+        }
+    }
+
+    RegBudget :: struct {
+        gp: u8 = 6;
+        sse: u8 = 8;
+
+        init :: (usesSret: bool) -> RegBudget {
+            return .{ gp = if usesSret then 5 else 6, sse = 8 };
+        }
+
+        takeGp :: (self: *RegBudget, n: u8) {
+            if self.gp > n { self.gp -= n; } else { self.gp = 0; }
+        }
+
+        takeSse :: (self: *RegBudget, n: u8) {
+            if self.sse > n { self.sse -= n; } else { self.sse = 0; }
+        }
+    }
+
+    SysVClass :: enum u8 {
+        no_class = 0;
+        integer = 1;
+        sse = 2;
+        sseup = 3;
+        memory = 4;
+    }
+
+    SysVEightbytes :: struct {
+        c0: SysVClass = .no_class;
+        c1: SysVClass = .no_class;
+        f64_0: bool = false;
+        f64_1: bool = false;
+        vec16Lt: ?u32 = null;
+    }
+
+    Hfa :: struct {
+        baseLt: u32;
+        k: u64;
+    }
+
+    Leaf :: struct {
+        baseLt: u32;
+        size: u64;
+        isVec: bool;
+    }
+
+    AbiCtx :: struct {
+        tc: *llvm_types.TypeCache;
+        win64: bool;
+
+        isSysVX86_64 :: (self: *AbiCtx) -> bool {
+            return llvm_target.isX86_64(self.tc.tgt) and !self.win64;
+        }
+
+        usesLlvmByvalAttr :: (self: *AbiCtx) -> bool {
+            return self.isSysVX86_64();
+        }
+
+        classifyParam :: (self: *AbiCtx, irTy: u32, llvmTy: u32, isExternCApi: bool, budget: ?*RegBudget) -> Crossing {
+            if llvm_types.isCVariadicCursor(self.tc.m, irTy) {
+                if b := budget { b.takeGp(1); }
+                return .direct(self.tc.ltPtr);
+            }
+            if self.tc.isMemoryResident(irTy) { return .indirect; }
+            cTy := llvm_types.canonicalType(self.tc.m, irTy);
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            if isExternCApi and tr.kind == .slice {
+                if b := budget { b.takeGp(1); }
+                return .direct(self.tc.ltPtr);
+            }
+            if self.win64 {
+                return self.win64Crossing(cTy, llvmTy);
+            }
+            if self.isSysVX86_64() {
+                return self.sysvCrossing(cTy, llvmTy, budget);
+            }
+            // AArch64 (macOS arm64 and Linux aarch64)
+            isA64 := llvm_target.isAarch64(self.tc.tgt);
+            if isA64 {
+                if h := self.findHfa(cTy) {
+                    return .direct(self.tc.internArray(h.baseLt, h.k));
+                }
+            }
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if tr.kind != .union_ty {
+                if lt.kind != .struct_ty { return .direct(llvmTy); }
+                if self.isFlatFloatStruct(llvmTy) { return .direct(llvmTy); }
+            }
+            sz := lt.abiSize;
+            if sz <= 8 { return .direct(self.tc.ltI64); }
+            if sz <= 16 {
+                if isA64 and lt.abiAlign == 16 {
+                    return .direct(self.tc.ltI128);
+                }
+                return .direct(self.tc.internArray(self.tc.ltI64, 2));
+            }
+            return .indirect;
+        }
+
+        abiCoerceParamTypeEx :: (self: *AbiCtx, irTy: u32, llvmTy: u32, isExternCApi: bool) -> u32 {
+            return crossingType(self.classifyParam(irTy, llvmTy, isExternCApi, null), self.tc.ltPtr);
+        }
+
+        needsByval :: (self: *AbiCtx, irTy: u32, llvmTy: u32, isExternCApi: bool) -> bool {
+            return isIndirect(self.classifyParam(irTy, llvmTy, isExternCApi, null));
+        }
+
+        win64Crossing :: (self: *AbiCtx, cTy: u32, llvmTy: u32) -> Crossing {
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if tr.kind != .union_ty and lt.kind != .struct_ty {
+                return .direct(llvmTy);
+            }
+            sz := lt.abiSize;
+            if sz == 0 { return .direct(llvmTy); }
+            if sz == 1 { return .direct(self.tc.ltI8); }
+            if sz == 2 { return .direct(self.tc.ltI16); }
+            if sz == 4 { return .direct(self.tc.ltI32); }
+            if sz == 8 { return .direct(self.tc.ltI64); }
+            return .indirect;
+        }
+
+        sysvCrossing :: (self: *AbiCtx, cTy: u32, llvmTy: u32, budget: ?*RegBudget) -> Crossing {
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if tr.kind != .union_ty and lt.kind != .struct_ty {
+                if b := budget {
+                    if lt.kind == .f32_ty or lt.kind == .f64_ty or lt.kind == .vec_ty {
+                        b.takeSse(1);
+                    } else if lt.kind != .void_ty {
+                        b.takeGp(1);
+                    }
+                }
+                return .direct(llvmTy);
+            }
+            sz := lt.abiSize;
+            if sz == 0 { return .direct(llvmTy); }
+            if sz > 16 { return .indirect; }
+
+            ebs : SysVEightbytes = .{};
+            self.sysvClassifyType(cTy, 0, *ebs);
+            if ebs.c0 == .memory or ebs.c1 == .memory { return .indirect; }
+            if ebs.c1 == .sseup and ebs.c0 != .sse { ebs.c1 = .sse; }
+
+            needGp : u8 = 0;
+            needSse : u8 = 0;
+            coerced : u32 = llvmTy;
+
+            if ebs.c0 == .sse and ebs.c1 == .sseup {
+                needSse = 1;
+                coerced = ebs.vec16Lt ?? self.tc.internVec(self.tc.ltF64, 2);
+            } else if sz <= 8 {
+                c0 := if ebs.c0 == .no_class then SysVClass.integer else ebs.c0;
+                if c0 == .sse { needSse = 1; } else { needGp = 1; }
+                coerced = self.sysvEightbyteType(c0, ebs.f64_0, sz);
+            } else {
+                c0 := if ebs.c0 == .no_class then SysVClass.integer else ebs.c0;
+                c1 := if ebs.c1 == .no_class then SysVClass.integer else ebs.c1;
+                if c0 == .sse { needSse += 1; } else { needGp += 1; }
+                if c1 == .sse { needSse += 1; } else { needGp += 1; }
+                elems : List(u32) = .{};
+                elems.append(self.sysvEightbyteType(c0, ebs.f64_0, 8));
+                elems.append(self.sysvEightbyteType(c1, ebs.f64_1, sz - 8));
+                coerced = self.tc.internStruct(false, *elems);
+                elems.deinit();
+            }
+
+            if b := budget {
+                if needGp > b.gp or needSse > b.sse { return .indirect; }
+                b.gp -= needGp;
+                b.sse -= needSse;
+            }
+            return .direct(coerced);
+        }
+
+        sysvEightbyteType :: (self: *AbiCtx, cls: SysVClass, hasF64: bool, bytes: u64) -> u32 {
+            if cls == .sse {
+                if bytes <= 4 { return self.tc.ltF32; }
+                if hasF64 { return self.tc.ltF64; }
+                return self.tc.internVec(self.tc.ltF32, 2);
+            }
+            if bytes <= 1 { return self.tc.ltI8; }
+            if bytes <= 2 { return self.tc.ltI16; }
+            if bytes <= 4 { return self.tc.ltI32; }
+            return self.tc.ltI64;
+        }
+
+        sysvClassifyType :: (self: *AbiCtx, ty: u32, offset: u64, ebs: *SysVEightbytes) {
+            cTy := llvm_types.canonicalType(self.tc.m, ty);
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            match tr.kind {
+                case .void: {}
+                case .f32: {
+                    if offset < 16 { mergeSysVAt(ebs, offset / 8, .sse, false); }
+                }
+                case .f64: {
+                    if offset < 16 { mergeSysVAt(ebs, offset / 8, .sse, true); }
+                }
+                case .signed: mergeSysVInteger(ebs, offset, self.tc.get(self.tc.toLLVM(cTy)).abiSize);
+                case .unsigned: mergeSysVInteger(ebs, offset, self.tc.get(self.tc.toLLVM(cTy)).abiSize);
+                case .isize: mergeSysVInteger(ebs, offset, self.tc.get(self.tc.toLLVM(cTy)).abiSize);
+                case .usize: mergeSysVInteger(ebs, offset, self.tc.get(self.tc.toLLVM(cTy)).abiSize);
+                case .bool: mergeSysVInteger(ebs, offset, 1);
+                case .pointer: mergeSysVInteger(ebs, offset, self.tc.tgt.pointerSize as u64);
+                case .many_pointer: mergeSysVInteger(ebs, offset, self.tc.tgt.pointerSize as u64);
+                case .function: mergeSysVInteger(ebs, offset, self.tc.tgt.pointerSize as u64);
+                case .error_ty: mergeSysVInteger(ebs, offset, self.tc.get(self.tc.toLLVM(cTy)).abiSize);
+                case .type_value: mergeSysVInteger(ebs, offset, 8);
+                case .vector: self.sysvClassifyLLVM(self.tc.toLLVM(cTy), offset, ebs);
+                case .array: {
+                    elemLt := self.tc.fieldLLVM(tr.elemTy);
+                    stride := self.tc.get(elemLt).abiSize;
+                    i : u64 = 0;
+                    while i < (tr.storageLen as u64) {
+                        self.sysvClassifyType(tr.elemTy, offset + i * stride, ebs);
+                        i += 1;
+                    }
+                }
+                case .struct_ty: {
+                    sLt := self.tc.toLLVM(cTy);
+                    st : *llvm_types.LType = self.tc.get(sLt);
+                    if st.kind == .struct_ty and st.fields.len == tr.fields.len {
+                        i : i64 = 0;
+                        while i < tr.fields.len {
+                            foff := self.tc.structFieldOffset(sLt, i);
+                            self.sysvClassifyType(tr.fields.items[i].ty, offset + foff, ebs);
+                            i += 1;
+                        }
+                    } else {
+                        self.sysvClassifyLLVM(sLt, offset, ebs);
+                    }
+                }
+                case .union_ty: {
+                    i : i64 = 0;
+                    while i < tr.fields.len {
+                        self.sysvClassifyType(tr.fields.items[i].ty, offset, ebs);
+                        i += 1;
+                    }
+                }
+                else: self.sysvClassifyLLVM(self.tc.toLLVM(cTy), offset, ebs);
+            }
+        }
+
+        sysvClassifyLLVM :: (self: *AbiCtx, llvmTy: u32, offset: u64, ebs: *SysVEightbytes) {
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            match lt.kind {
+                case .void_ty: {}
+                case .f32_ty: {
+                    if offset < 16 { mergeSysVAt(ebs, offset / 8, .sse, false); }
+                }
+                case .f64_ty: {
+                    if offset < 16 { mergeSysVAt(ebs, offset / 8, .sse, true); }
+                }
+                case .vec_ty: {
+                    vs := lt.abiSize;
+                    if vs == 0 { return; }
+                    if vs <= 4 {
+                        mergeSysVInteger(ebs, offset, vs);
+                    } else if vs == 16 and offset == 0 {
+                        mergeSysVAt(ebs, 0, .sse, false);
+                        mergeSysVAt(ebs, 1, .sseup, false);
+                        if ebs.vec16Lt == null { ebs.vec16Lt = llvmTy; }
+                    } else if offset + vs <= 16 and (offset / 8) == ((offset + vs - 1) / 8) {
+                        mergeSysVAt(ebs, offset / 8, .sse, true);
+                    } else {
+                        ebs.c0 = .memory;
+                    }
+                }
+                case .struct_ty: {
+                    i : i64 = 0;
+                    while i < lt.fields.len {
+                        foff := self.tc.structFieldOffset(llvmTy, i);
+                        self.sysvClassifyLLVM(lt.fields.items[i], offset + foff, ebs);
+                        i += 1;
+                    }
+                }
+                case .array_ty: {
+                    stride := self.tc.get(lt.elem).abiSize;
+                    i : u64 = 0;
+                    while i < lt.count {
+                        self.sysvClassifyLLVM(lt.elem, offset + i * stride, ebs);
+                        i += 1;
+                    }
+                }
+                else: mergeSysVInteger(ebs, offset, lt.abiSize);
+            }
+        }
+
+        isFlatFloatStruct :: (self: *AbiCtx, llvmTy: u32) -> bool {
+            lt : *llvm_types.LType = self.tc.get(llvmTy);
+            if lt.kind != .struct_ty { return false; }
+            if lt.fields.len < 1 or lt.fields.len > 4 { return false; }
+            allF32 := true;
+            allF64 := true;
+            i : i64 = 0;
+            while i < lt.fields.len {
+                fk := self.tc.get(lt.fields.items[i]).kind;
+                if fk != .f32_ty { allF32 = false; }
+                if fk != .f64_ty { allF64 = false; }
+                i += 1;
+            }
+            return allF32 or allF64;
+        }
+
+        findHfa :: (self: *AbiCtx, cTy: u32) -> ?Hfa {
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            if tr.kind != .struct_ty and tr.kind != .union_ty { return null; }
+            first : ?Leaf = null;
+            k := self.homogeneousLeaves(cTy, *first) ?? return null;
+            if k == 0 or k > 4 { return null; }
+            leaf := first ?? return null;
+            return .{ baseLt = leaf.baseLt, k = k };
+        }
+
+        homogeneousLeaves :: (self: *AbiCtx, ty: u32, first: *?Leaf) -> ?u64 {
+            cTy := llvm_types.canonicalType(self.tc.m, ty);
+            tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+            match tr.kind {
+                case .f32: return self.matchLeaf(cTy, false, first);
+                case .f64: return self.matchLeaf(cTy, false, first);
+                case .vector: return self.matchLeaf(cTy, true, first);
+                case .array: {
+                    sub := self.homogeneousLeaves(tr.elemTy, first) ?? return null;
+                    return sub * (tr.storageLen as u64);
+                }
+                case .struct_ty: return self.memberLeaves(cTy, *tr.fields, false, first);
+                case .union_ty: return self.memberLeaves(cTy, *tr.fields, true, first);
+                else: return null;
+            }
+        }
+
+        memberLeaves :: (self: *AbiCtx, cTy: u32, fields: *List(sxir.FieldRec), isUnion: bool, first: *?Leaf) -> ?u64 {
+            k : u64 = 0;
+            i : i64 = 0;
+            while i < fields.len {
+                fty := fields.items[i].ty;
+                if sxir.typeSize(self.tc.m, fty) == 0 {
+                    i += 1;
+                    continue;
+                }
+                n := self.homogeneousLeaves(fty, first) ?? return null;
+                if isUnion {
+                    if n > k { k = n; }
+                } else {
+                    k += n;
+                }
+                i += 1;
+            }
+            leaf := first.* ?? return null;
+            if leaf.size * k != (sxir.typeSize(self.tc.m, cTy) as u64) { return null; }
+            return k;
+        }
+
+        matchLeaf :: (self: *AbiCtx, cTy: u32, isVec: bool, first: *?Leaf) -> ?u64 {
+            sz := sxir.typeSize(self.tc.m, cTy) as u64;
+            if isVec and sz != 8 and sz != 16 { return null; }
+            if leaf := first.* {
+                if leaf.isVec != isVec or leaf.size != sz { return null; }
+                return 1;
+            }
+            baseLt : u32 = self.tc.toLLVM(cTy);
+            if isVec {
+                tr : *sxir.TypeRec = *self.tc.m.types.items[cTy as i64];
+                elemSz := sxir.typeSize(self.tc.m, tr.elemTy) as u64;
+                if elemSz > 0 {
+                    lanes := sz / elemSz;
+                    baseLt = self.tc.internVec(self.tc.toLLVM(tr.elemTy), lanes);
+                }
+            }
+            first.* = .{ baseLt = baseLt, size = sz, isVec = isVec };
+            return 1;
+        }
+    }
+
+    mergeSysVSlot :: (slot: *SysVClass, incoming: SysVClass) {
+        if slot.* == incoming or incoming == .no_class { return; }
+        if slot.* == .no_class {
+            slot.* = incoming;
+            return;
+        }
+        if slot.* == .memory or incoming == .memory {
+            slot.* = .memory;
+            return;
+        }
+        if slot.* == .integer or incoming == .integer {
+            slot.* = .integer;
+            return;
+        }
+        slot.* = .sse;
+    }
+
+    mergeSysVAt :: (ebs: *SysVEightbytes, idx: u64, incoming: SysVClass, isF64: bool) {
+        if idx == 0 {
+            mergeSysVSlot(*ebs.c0, incoming);
+            if isF64 { ebs.f64_0 = true; }
+        } else if idx == 1 {
+            mergeSysVSlot(*ebs.c1, incoming);
+            if isF64 { ebs.f64_1 = true; }
+        }
+    }
+
+    mergeSysVInteger :: (ebs: *SysVEightbytes, offset: u64, size: u64) {
+        if size == 0 { return; }
+        first := offset / 8;
+        last := (offset + size - 1) / 8;
+        if last >= 2 {
+            ebs.c0 = .memory;
+            return;
+        }
+        idx := first;
+        while idx <= last {
+            mergeSysVAt(ebs, idx, .integer, false);
+            idx += 1;
+        }
+    }
+
+    cAbiOf :: (tc: *llvm_types.TypeCache, cc: sxir.CallConv, isExtern: bool) -> ?AbiCtx {
+        if !isExtern and cc == .default_cc { return null; }
+        return .{ tc = tc, win64 = cc == .win64 or llvm_target.isWin64(tc.tgt) };
+    }
+
+    abiFor :: (tc: *llvm_types.TypeCache, cc: sxir.CallConv) -> AbiCtx {
+        return .{ tc = tc, win64 = cc == .win64 or llvm_target.isWin64(tc.tgt) };
+    }
+
+    abiCoerceDefaultParamType :: (tc: *llvm_types.TypeCache, irTy: u32, llvmTy: u32) -> u32 {
+        if tc.isMemoryResident(irTy) or tc.holdsWideVector(irTy) { return tc.ltPtr; }
+        if llvm_target.isWasm32(tc.tgt) { return llvmTy; }
+        cTy := llvm_types.canonicalType(tc.m, irTy);
+        if tc.m.types.items[cTy as i64].kind == .slice { return llvmTy; }
+        lt : *llvm_types.LType = tc.get(llvmTy);
+        if lt.kind != .struct_ty { return llvmTy; }
+        ctx : AbiCtx = .{ tc = tc, win64 = false };
+        if ctx.isFlatFloatStruct(llvmTy) { return llvmTy; }
+        if lt.abiSize <= 8 { return tc.ltI64; }
+        return llvmTy;
+    }
+
+    returnsThroughSret :: (tc: *llvm_types.TypeCache, retIrTy: u32, cc: sxir.CallConv, isExtern: bool) -> bool {
+        if abi := cAbiOf(tc, cc, isExtern) {
+            a := abi;
+            return a.needsByval(retIrTy, tc.toLLVM(retIrTy), isExtern);
+        }
+        return tc.isMemoryResident(retIrTy) or tc.holdsWideVector(retIrTy);
+    }
+
+    llvmCallConvPrefix :: (cc: sxir.CallConv) -> string {
+        match cc {
+            case .win64: return "win64cc ";
+            case .c_cc: return "";
+            case .default_cc: return "";
+        }
+    }
+}

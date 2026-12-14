@@ -1,0 +1,778 @@
+// Lazy emission of runtime reflection tables, error-tag tables, and TypeInfo records.
+
+llvm_reflect :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/irbuf.sx";
+    @import "compiler/backend/llvm/types.sx";
+    @import "compiler/backend/llvm/state.sx";
+
+    ScalarKind :: enum u8 {
+        canonical_type = 0;
+        size = 1;
+        alignment = 2;
+        flags = 3;
+        member_count = 4;
+        tag_type = 5;
+        slice_len_info = 6;
+        optional_probe = 7;
+        member_stride = 8;
+    }
+
+    MemberKind :: enum u8 {
+        types = 0;
+        offsets = 1;
+    }
+
+    PlacedItem :: struct {
+        off: u64;
+        tyText: string;
+        valText: string;
+        size: u64;
+    }
+
+    emitStringElem :: (e: *llvm_state.Emitter, tb: *llvm_irbuf.TextBuf, sid: u32) {
+        s := e.m.strings.items[sid as i64];
+        sym := e.internStringSym(sid);
+        tb.puts("{ ptr ");
+        tb.puts(sym);
+        tb.puts(", i64 ");
+        tb.putI64(s.len);
+        tb.puts(" }");
+    }
+
+    ensureTypeNameArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.typeNamesSym { return sym; }
+        sym := "@__sx_type_names";
+        e.typeNamesSym = sym;
+        n := e.m.types.len;
+        // Intern strings first so their globals precede the table.
+        i : i64 = 0;
+        while i < n {
+            _ = e.internStringSym(e.m.types.items[i].typeName);
+            i += 1;
+        }
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x { ptr, i64 }] [");
+        i = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("{ ptr, i64 } ");
+            emitStringElem(e, *e.globalsBuf, e.m.types.items[i].typeName);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureTypeIsUnsignedArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.typeIsUnsignedSym { return sym; }
+        sym := "@__sx_type_is_unsigned";
+        e.typeIsUnsignedSym = sym;
+        n := e.m.types.len;
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x i1] [");
+        i : i64 = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts(if sxir.isUnsignedInt(e.m, i as u32) then "i1 true" else "i1 false");
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureScalarTable :: (e: *llvm_state.Emitter, kind: ScalarKind) -> string {
+        cached : ?string = match kind {
+            case .canonical_type: e.canonicalTypesSym;
+            case .size: e.typeSizesSym;
+            case .alignment: e.typeAlignsSym;
+            case .flags: e.isFlagsSym;
+            case .member_count: e.memberCountsSym;
+            case .tag_type: e.variantTagTypesSym;
+            case .slice_len_info: e.sliceLenInfosSym;
+            case .optional_probe: e.optionalProbesSym;
+            case .member_stride: e.memberStridesSym;
+        };
+        if sym := cached { return sym; }
+
+        sym := match kind {
+            case .canonical_type: "@__sx_canonical_types";
+            case .size: "@__sx_type_sizes";
+            case .alignment: "@__sx_type_aligns";
+            case .flags: "@__sx_type_flag_bits";
+            case .member_count: "@__sx_member_counts";
+            case .tag_type: "@__sx_variant_tag_types";
+            case .slice_len_info: "@__sx_slice_len_infos";
+            case .optional_probe: "@__sx_optional_probes";
+            case .member_stride: "@__sx_member_strides";
+        };
+        match kind {
+            case .canonical_type: e.canonicalTypesSym = sym;
+            case .size: e.typeSizesSym = sym;
+            case .alignment: e.typeAlignsSym = sym;
+            case .flags: e.isFlagsSym = sym;
+            case .member_count: e.memberCountsSym = sym;
+            case .tag_type: e.variantTagTypesSym = sym;
+            case .slice_len_info: e.sliceLenInfosSym = sym;
+            case .optional_probe: e.optionalProbesSym = sym;
+            case .member_stride: e.memberStridesSym = sym;
+        }
+
+        n := e.m.types.len;
+        isBool := kind == .flags;
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(if isBool then " x i1] [" else " x i64] [");
+        i : i64 = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            tr : *sxir.TypeRec = *e.m.types.items[i];
+            if isBool {
+                isFl := tr.kind == .enum_ty and tr.isFlags;
+                e.globalsBuf.puts(if isFl then "i1 true" else "i1 false");
+            } else {
+                v : i64 = 0;
+                match kind {
+                    case .canonical_type: v = tr.canonicalTy as i64;
+                    case .size: v = tr.size as i64;
+                    case .alignment: v = tr.align as i64;
+                    case .member_count: {
+                        match tr.kind {
+                            case .struct_ty: v = tr.fields.len;
+                            case .union_ty: v = tr.fields.len;
+                            case .enum_ty: v = tr.variants.len;
+                            case .array: v = tr.count as i64;
+                            case .vector: v = tr.count as i64;
+                            else: v = 0;
+                        }
+                    }
+                    case .tag_type: {
+                        v = if tr.kind == .enum_ty then tr.elemTy as i64 else llvm_types.TYPE_I64 as i64;
+                    }
+                    case .slice_len_info: {
+                        if tr.kind == .slice {
+                            lt : *sxir.TypeRec = *e.m.types.items[llvm_types.canonicalType(e.m, tr.auxTy) as i64];
+                            bits : u64 = if lt.kind == .usize or lt.kind == .isize then (e.m.pointerSize as u64) * 8 else lt.intWidth as u64;
+                            signed : u64 = if lt.kind == .signed or lt.kind == .isize then 1 else 0;
+                            packed : u64 = bits | (signed << 8) | ((tr.auxOffset as u64) << 16);
+                            v = @reinterpret(i64, packed);
+                        }
+                    }
+                    case .optional_probe: {
+                        v = if tr.kind == .optional then tr.optProbe else 0;
+                    }
+                    case .member_stride: {
+                        if tr.kind == .array or tr.kind == .vector {
+                            v = sxir.typeSize(e.m, tr.elemTy);
+                        } else {
+                            v = -1;
+                        }
+                    }
+                    else: {}
+                }
+                e.globalsBuf.puts("i64 ");
+                e.globalsBuf.putI64(v);
+            }
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    scalarTableRead :: (e: *llvm_state.Emitter, kind: ScalarKind, tagVal: llvm_state.Val) -> llvm_state.Val {
+        sym := ensureScalarTable(e, kind);
+        elemLt := if kind == .flags then e.tc.ltI1 else e.tc.ltI64;
+        arrLt := e.tc.internArray(elemLt, e.m.types.len as u64);
+        gep := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(gep);
+        b.puts(" = getelementptr inbounds ");
+        b.puts(e.tc.textOf(arrLt));
+        b.puts(", ptr ");
+        b.puts(sym);
+        b.puts(", i64 0, i64 ");
+        b.puts(tagVal.name);
+        b.putc('\n');
+        return e.buildLoadRaw(elemLt, gep, false);
+    }
+
+    ensureMemberPtrs :: (e: *llvm_state.Emitter, kind: MemberKind) -> string {
+        cached := if kind == .types then e.memberTypePtrsSym else e.fieldOffsetPtrsSym;
+        if sym := cached { return sym; }
+        sym := if kind == .types then "@__sx_member_type_ptrs" else "@__sx_field_offset_ptrs";
+        if kind == .types { e.memberTypePtrsSym = sym; } else { e.fieldOffsetPtrsSym = sym; }
+
+        n := e.m.types.len;
+        ptrs : List(?string) = .{};
+        defer ptrs.deinit();
+
+        i : i64 = 0;
+        while i < n {
+            tr : *sxir.TypeRec = *e.m.types.items[i];
+            rowCount : i64 = 0;
+            match tr.kind {
+                case .struct_ty: rowCount = tr.fields.len;
+                case .union_ty: rowCount = tr.fields.len;
+                case .enum_ty: rowCount = tr.variants.len;
+                case .array: rowCount = if tr.count > 0 then 1 else 0;
+                case .vector: rowCount = if tr.count > 0 then 1 else 0;
+                case .slice: rowCount = 1;
+                case .optional: rowCount = 1;
+                else: rowCount = 0;
+            }
+            if rowCount <= 0 {
+                ptrs.append(null);
+                i += 1;
+                continue;
+            }
+            rowSym := e.nextConstSym(if kind == .types then ".mt." else ".fo.");
+            e.globalsBuf.puts(rowSym);
+            e.globalsBuf.puts(" = private constant [");
+            e.globalsBuf.putI64(rowCount);
+            e.globalsBuf.puts(" x i64] [");
+            mi : i64 = 0;
+            while mi < rowCount {
+                if mi > 0 { e.globalsBuf.puts(", "); }
+                val : i64 = 0;
+                if kind == .types {
+                    match tr.kind {
+                        case .struct_ty: val = tr.fields.items[mi].ty as i64;
+                        case .union_ty: val = tr.fields.items[mi].ty as i64;
+                        case .enum_ty: val = tr.variants.items[mi].payload as i64;
+                        else: val = tr.elemTy as i64;
+                    }
+                } else {
+                    match tr.kind {
+                        case .struct_ty: val = tr.fields.items[mi].offset as i64;
+                        case .union_ty: val = 0;
+                        case .enum_ty: val = if tr.hasPayload then tr.auxOffset as i64 else 0;
+                        else: val = 0;
+                    }
+                }
+                e.globalsBuf.puts("i64 ");
+                e.globalsBuf.putI64(val);
+                mi += 1;
+            }
+            e.globalsBuf.puts("]\n");
+            ptrs.append(rowSym);
+            i += 1;
+        }
+
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x ptr] [");
+        i = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            if p := ptrs.items[i] {
+                e.globalsBuf.puts("ptr ");
+                e.globalsBuf.puts(p);
+            } else {
+                e.globalsBuf.puts("ptr null");
+            }
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureTagNameArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.tagNamesSym { return sym; }
+        sym := "@__sx_tag_names";
+        e.tagNamesSym = sym;
+        n := e.m.errorTags.len;
+        i : i64 = 0;
+        while i < n {
+            _ = e.internStringSym(e.m.errorTags.items[i].memberName);
+            i += 1;
+        }
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x { ptr, i64 }] [");
+        i = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("{ ptr, i64 } ");
+            emitStringElem(e, *e.globalsBuf, e.m.errorTags.items[i].memberName);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureTagQualNameArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.tagQualNamesSym { return sym; }
+        sym := "@__sx_tag_qualified_names";
+        e.tagQualNamesSym = sym;
+        n := e.m.errorTags.len;
+        i : i64 = 0;
+        while i < n {
+            _ = e.internStringSym(e.m.errorTags.items[i].qualName);
+            i += 1;
+        }
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x { ptr, i64 }] [");
+        i = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("{ ptr, i64 } ");
+            emitStringElem(e, *e.globalsBuf, e.m.errorTags.items[i].qualName);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureTagOwnerTypeArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.tagOwnerTypesSym { return sym; }
+        sym := "@__sx_tag_owner_types";
+        e.tagOwnerTypesSym = sym;
+        n := e.m.errorTags.len;
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x i64] [");
+        i : i64 = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("i64 ");
+            e.globalsBuf.putU32(e.m.errorTags.items[i].ownerTy);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    ensureTagPayloadTypeArray :: (e: *llvm_state.Emitter) -> string {
+        if sym := e.tagPayloadTypesSym { return sym; }
+        sym := "@__sx_tag_payload_types";
+        e.tagPayloadTypesSym = sym;
+        n := e.m.errorTags.len;
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x i64] [");
+        i : i64 = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("i64 ");
+            e.globalsBuf.putU32(e.m.errorTags.items[i].payloadTy);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+
+    // Pack placed items (sorted by offset) into an LLVM packed struct constant of `total` bytes.
+    emitPackedGlobal :: (e: *llvm_state.Emitter, placed: *List(PlacedItem), total: u64, prefix: string) -> string {
+        tyBuf : llvm_irbuf.TextBuf = .{};
+        valBuf : llvm_irbuf.TextBuf = .{};
+        defer tyBuf.deinit();
+        defer valBuf.deinit();
+
+        tyBuf.puts("<{ ");
+        valBuf.puts("<{ ");
+        at : u64 = 0;
+        first := true;
+        i : i64 = 0;
+        while i < placed.len {
+            p := placed.items[i];
+            if p.off > at {
+                pad := p.off - at;
+                if !first {
+                    tyBuf.puts(", ");
+                    valBuf.puts(", ");
+                }
+                first = false;
+                tyBuf.putc('[');
+                tyBuf.putU64(pad);
+                tyBuf.puts(" x i8]");
+                valBuf.putc('[');
+                valBuf.putU64(pad);
+                valBuf.puts(" x i8] zeroinitializer");
+                at = p.off;
+            }
+            if !first {
+                tyBuf.puts(", ");
+                valBuf.puts(", ");
+            }
+            first = false;
+            tyBuf.puts(p.tyText);
+            valBuf.puts(p.tyText);
+            valBuf.putc(' ');
+            valBuf.puts(p.valText);
+            at += p.size;
+            i += 1;
+        }
+        if total > at {
+            pad := total - at;
+            if !first {
+                tyBuf.puts(", ");
+                valBuf.puts(", ");
+            }
+            tyBuf.putc('[');
+            tyBuf.putU64(pad);
+            tyBuf.puts(" x i8]");
+            valBuf.putc('[');
+            valBuf.putU64(pad);
+            valBuf.puts(" x i8] zeroinitializer");
+        }
+        tyBuf.puts(" }>");
+        valBuf.puts(" }>");
+
+        sym := e.nextConstSym(prefix);
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant ");
+        e.globalsBuf.puts(tyBuf.asString());
+        e.globalsBuf.putc(' ');
+        e.globalsBuf.puts(valBuf.asString());
+        e.globalsBuf.puts(", align 8\n");
+        return sym;
+    }
+
+    findVariantOrdinal :: (m: *sxir.Module, tiTr: *sxir.TypeRec, name: string) -> i64 {
+        i : i64 = 0;
+        while i < tiTr.variants.len {
+            vname := m.strings.items[tiTr.variants.items[i].name as i64];
+            if slice.equal(vname, name) { return tiTr.variants.items[i].tagValue; }
+            i += 1;
+        }
+        return 0;
+    }
+
+    findVariantPayload :: (m: *sxir.Module, tiTr: *sxir.TypeRec, name: string) -> ?u32 {
+        i : i64 = 0;
+        while i < tiTr.variants.len {
+            vname := m.strings.items[tiTr.variants.items[i].name as i64];
+            if slice.equal(vname, name) { return tiTr.variants.items[i].payload; }
+            i += 1;
+        }
+        return null;
+    }
+
+    fmtI64 :: (v: i64) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.putI64(v);
+        return tb.asString();
+    }
+
+    emitMemberArray :: (e: *llvm_state.Emitter, tiTr: *sxir.TypeRec, family: string, tid: u32) -> (string, i64) {
+        payTyOpt := findVariantPayload(e.m, tiTr, family);
+        payTy := payTyOpt ?? return .{ "null", 0 };
+        payTr : *sxir.TypeRec = *e.m.types.items[llvm_types.canonicalType(e.m, payTy) as i64];
+        if payTr.kind != .struct_ty or payTr.fields.len == 0 { return .{ "null", 0 }; }
+        sliceTy := llvm_types.canonicalType(e.m, payTr.fields.items[0].ty);
+        elemTy := llvm_types.canonicalType(e.m, e.m.types.items[sliceTy as i64].elemTy);
+        elemTr : *sxir.TypeRec = *e.m.types.items[elemTy as i64];
+        esize := elemTr.size as u64;
+
+        tr : *sxir.TypeRec = *e.m.types.items[tid as i64];
+        if slice.equal(family, "struct") {
+            cnt := tr.fields.len;
+            if cnt == 0 { return .{ "null", 0 }; }
+            i : i64 = 0;
+            while i < cnt {
+                _ = e.internStringSym(tr.fields.items[i].name);
+                i += 1;
+            }
+            sym := e.nextConstSym(".ti.mf.");
+            e.globalsBuf.puts(sym);
+            e.globalsBuf.puts(" = private constant [");
+            e.globalsBuf.putI64(cnt);
+            e.globalsBuf.puts(" x <{ ptr, i64, i64, i64, i64 }>] [");
+            i = 0;
+            while i < cnt {
+                if i > 0 { e.globalsBuf.puts(", "); }
+                f := tr.fields.items[i];
+                s := e.m.strings.items[f.name as i64];
+                ssym := e.internStringSym(f.name);
+                e.globalsBuf.puts("<{ ptr, i64, i64, i64, i64 }> <{ ptr ");
+                e.globalsBuf.puts(ssym);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(s.len);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(f.ty);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(f.offset);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(i);
+                e.globalsBuf.puts(" }>");
+                i += 1;
+            }
+            e.globalsBuf.puts("], align 8\n");
+            return .{ sym, cnt };
+        }
+        if slice.equal(family, "enum") {
+            cnt := tr.variants.len;
+            if cnt == 0 { return .{ "null", 0 }; }
+            i : i64 = 0;
+            while i < cnt {
+                _ = e.internStringSym(tr.variants.items[i].name);
+                i += 1;
+            }
+            sym := e.nextConstSym(".ti.mv.");
+            e.globalsBuf.puts(sym);
+            e.globalsBuf.puts(" = private constant [");
+            e.globalsBuf.putI64(cnt);
+            e.globalsBuf.puts(" x <{ ptr, i64, i64, i64 }>] [");
+            i = 0;
+            while i < cnt {
+                if i > 0 { e.globalsBuf.puts(", "); }
+                v := tr.variants.items[i];
+                s := e.m.strings.items[v.name as i64];
+                ssym := e.internStringSym(v.name);
+                e.globalsBuf.puts("<{ ptr, i64, i64, i64 }> <{ ptr ");
+                e.globalsBuf.puts(ssym);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(s.len);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(v.payload);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(v.tagValue);
+                e.globalsBuf.puts(" }>");
+                i += 1;
+            }
+            e.globalsBuf.puts("], align 8\n");
+            return .{ sym, cnt };
+        }
+        if slice.equal(family, "union") {
+            cnt := tr.fields.len;
+            if cnt == 0 { return .{ "null", 0 }; }
+            i : i64 = 0;
+            while i < cnt {
+                _ = e.internStringSym(tr.fields.items[i].name);
+                i += 1;
+            }
+            sym := e.nextConstSym(".ti.mu.");
+            e.globalsBuf.puts(sym);
+            e.globalsBuf.puts(" = private constant [");
+            e.globalsBuf.putI64(cnt);
+            e.globalsBuf.puts(" x <{ ptr, i64, i64 }>] [");
+            i = 0;
+            while i < cnt {
+                if i > 0 { e.globalsBuf.puts(", "); }
+                f := tr.fields.items[i];
+                s := e.m.strings.items[f.name as i64];
+                ssym := e.internStringSym(f.name);
+                e.globalsBuf.puts("<{ ptr, i64, i64 }> <{ ptr ");
+                e.globalsBuf.puts(ssym);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(s.len);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(f.ty);
+                e.globalsBuf.puts(" }>");
+                i += 1;
+            }
+            e.globalsBuf.puts("], align 8\n");
+            return .{ sym, cnt };
+        }
+        if slice.equal(family, "error") {
+            // Collect error tags whose ownerTy matches tid.
+            tags : List(i64) = .{};
+            defer tags.deinit();
+            ei : i64 = 1;
+            while ei < e.m.errorTags.len {
+                if e.m.errorTags.items[ei].ownerTy == tid {
+                    tags.append(ei);
+                }
+                ei += 1;
+            }
+            cnt := tags.len;
+            if cnt == 0 { return .{ "null", 0 }; }
+            i : i64 = 0;
+            while i < cnt {
+                _ = e.internStringSym(e.m.errorTags.items[tags.items[i]].memberName);
+                i += 1;
+            }
+            sym := e.nextConstSym(".ti.me.");
+            e.globalsBuf.puts(sym);
+            e.globalsBuf.puts(" = private constant [");
+            e.globalsBuf.putI64(cnt);
+            e.globalsBuf.puts(" x <{ i64, i64, ptr, i64, i64 }>] [");
+            i = 0;
+            while i < cnt {
+                if i > 0 { e.globalsBuf.puts(", "); }
+                tagIdx := tags.items[i];
+                et := e.m.errorTags.items[tagIdx];
+                s := e.m.strings.items[et.memberName as i64];
+                ssym := e.internStringSym(et.memberName);
+                e.globalsBuf.puts("<{ i64, i64, ptr, i64, i64 }> <{ i64 ");
+                e.globalsBuf.putI64(tagIdx);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(et.ownerTy);
+                e.globalsBuf.puts(", ptr ");
+                e.globalsBuf.puts(ssym);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putI64(s.len);
+                e.globalsBuf.puts(", i64 ");
+                e.globalsBuf.putU32(et.payloadTy);
+                e.globalsBuf.puts(" }>");
+                i += 1;
+            }
+            e.globalsBuf.puts("], align 8\n");
+            return .{ sym, cnt };
+        }
+        _ = esize;
+        return .{ "null", 0 };
+    }
+
+    ensureTypeInfoRecords :: (e: *llvm_state.Emitter, tiIrTy: u32) -> string {
+        if sym := e.typeInfosSym { return sym; }
+        sym := "@__sx_type_infos";
+        e.typeInfosSym = sym;
+
+        tiCanon := llvm_types.canonicalType(e.m, tiIrTy);
+        tiTr : *sxir.TypeRec = *e.m.types.items[tiCanon as i64];
+        tagSz := sxir.typeSize(e.m, tiTr.elemTy) as u64;
+        payBase := if tiTr.auxOffset > 0 then tiTr.auxOffset as u64 else tagSz;
+        recSz := tiTr.size as u64;
+        if recSz < tagSz { recSz = 40; }
+        tagTyText := e.tc.textOf(e.tc.toLLVM(tiTr.elemTy));
+
+        n := e.m.types.len;
+        recSyms : List(string) = .{};
+        defer recSyms.deinit();
+
+        i : i64 = 0;
+        while i < n {
+            tr : *sxir.TypeRec = *e.m.types.items[i];
+            placed : List(PlacedItem) = .{};
+            p := payBase;
+            vname := "typeValue";
+
+            match tr.kind {
+                case .signed: {
+                    vname = "int";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.intWidth as i64), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i8", valText = "1", size = 1 });
+                }
+                case .unsigned: {
+                    vname = "int";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.intWidth as i64), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i8", valText = "0", size = 1 });
+                }
+                case .isize: {
+                    vname = "int";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64((e.m.pointerSize as i64) * 8), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i8", valText = "1", size = 1 });
+                }
+                case .usize: {
+                    vname = "int";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64((e.m.pointerSize as i64) * 8), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i8", valText = "0", size = 1 });
+                }
+                case .f32: {
+                    vname = "float";
+                    placed.append(.{ off = p, tyText = "i64", valText = "32", size = 8 });
+                }
+                case .f64: {
+                    vname = "float";
+                    placed.append(.{ off = p, tyText = "i64", valText = "64", size = 8 });
+                }
+                case .bool: vname = "bool";
+                case .void: vname = "void";
+                case .any_ty: vname = "any";
+                case .noreturn: vname = "noreturn";
+                case .type_value: vname = "typeValue";
+                case .unresolved: vname = "typeValue";
+                case .function: vname = "function";
+                case .closure: vname = "closure";
+                case .protocol: vname = "protocol";
+                case .pack: vname = "pack";
+                case .failable: vname = "void";
+                case .array: {
+                    vname = "array";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(tr.count as i64), size = 8 });
+                }
+                case .vector: {
+                    vname = "vector";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(tr.count as i64), size = 8 });
+                }
+                case .slice: {
+                    vname = "slice";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                }
+                case .pointer: {
+                    vname = "pointer";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                }
+                case .many_pointer: {
+                    vname = "manyPointer";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                }
+                case .optional: {
+                    vname = "optional";
+                    placed.append(.{ off = p, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                }
+                case .struct_ty: {
+                    vname = "struct";
+                    arrSym, cnt := emitMemberArray(e, tiTr, "struct", i as u32);
+                    placed.append(.{ off = p, tyText = "ptr", valText = arrSym, size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(cnt), size = 8 });
+                }
+                case .union_ty: {
+                    vname = "union";
+                    arrSym, cnt := emitMemberArray(e, tiTr, "union", i as u32);
+                    placed.append(.{ off = p, tyText = "ptr", valText = arrSym, size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(cnt), size = 8 });
+                }
+                case .enum_ty: {
+                    vname = "enum";
+                    arrSym, cnt := emitMemberArray(e, tiTr, "enum", i as u32);
+                    placed.append(.{ off = p, tyText = "ptr", valText = arrSym, size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(cnt), size = 8 });
+                    placed.append(.{ off = p + 16, tyText = "i64", valText = fmtI64(tr.elemTy as i64), size = 8 });
+                    placed.append(.{ off = p + 24, tyText = "i64", valText = "0", size = 8 });
+                }
+                case .error_ty: {
+                    vname = "error";
+                    arrSym, cnt := emitMemberArray(e, tiTr, "error", i as u32);
+                    placed.append(.{ off = p, tyText = "ptr", valText = arrSym, size = 8 });
+                    placed.append(.{ off = p + 8, tyText = "i64", valText = fmtI64(cnt), size = 8 });
+                }
+            }
+
+            ord := findVariantOrdinal(e.m, tiTr, vname);
+            all : List(PlacedItem) = .{};
+            all.append(.{ off = 0, tyText = tagTyText, valText = fmtI64(ord), size = tagSz });
+            pi : i64 = 0;
+            while pi < placed.len {
+                all.append(placed.items[pi]);
+                pi += 1;
+            }
+            recSym := emitPackedGlobal(e, *all, recSz, ".ti.rec.");
+            recSyms.append(recSym);
+            all.deinit();
+            placed.deinit();
+            i += 1;
+        }
+
+        e.globalsBuf.puts(sym);
+        e.globalsBuf.puts(" = private constant [");
+        e.globalsBuf.putI64(n);
+        e.globalsBuf.puts(" x ptr] [");
+        i = 0;
+        while i < n {
+            if i > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("ptr ");
+            e.globalsBuf.puts(recSyms.items[i]);
+            i += 1;
+        }
+        e.globalsBuf.puts("]\n");
+        return sym;
+    }
+}
