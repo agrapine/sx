@@ -1,0 +1,1544 @@
+// Semantic type resolution, nominal struct/enum/union/error/protocol registration, and type layout queries.
+
+sema_types :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/ir/module.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/sema/symbols.sx";
+    @import "compiler/sema/ctx.sx";
+
+    lookupBuiltinType :: (name: string) -> ?u32 {
+        if slice.equal(name, "bool") { return ir_types.TYPE_BOOL; }
+        if slice.equal(name, "i8") { return ir_types.TYPE_I8; }
+        if slice.equal(name, "i16") { return ir_types.TYPE_I16; }
+        if slice.equal(name, "i32") { return ir_types.TYPE_I32; }
+        if slice.equal(name, "i64") { return ir_types.TYPE_I64; }
+        if slice.equal(name, "u8") { return ir_types.TYPE_U8; }
+        if slice.equal(name, "u16") { return ir_types.TYPE_U16; }
+        if slice.equal(name, "u32") { return ir_types.TYPE_U32; }
+        if slice.equal(name, "u64") { return ir_types.TYPE_U64; }
+        if slice.equal(name, "f32") { return ir_types.TYPE_F32; }
+        if slice.equal(name, "f64") { return ir_types.TYPE_F64; }
+        if slice.equal(name, "string") { return ir_types.TYPE_STRING; }
+        if slice.equal(name, "any") { return ir_types.TYPE_ANY; }
+        if slice.equal(name, "noreturn") { return ir_types.TYPE_NORETURN; }
+        if slice.equal(name, "isize") { return ir_types.TYPE_ISIZE; }
+        if slice.equal(name, "usize") { return ir_types.TYPE_USIZE; }
+        if slice.equal(name, "void") { return ir_types.TYPE_VOID; }
+        if slice.equal(name, "Type") { return ir_types.TYPE_TYPE_VALUE; }
+        return null;
+    }
+
+    intLimit :: (tt: *ir_types.TypeTable, tid: u32, wantMax: bool) -> i64 {
+        w := tt.intBitWidth(tid);
+        if tt.isSigned(tid) {
+            half : u64 = (1 as u64) << ((w - 1) as u64);
+            if wantMax {
+                return @reinterpret(i64, half - 1);
+            }
+            return @reinterpret(i64, (0 as u64) - half);
+        }
+        if !wantMax { return 0; }
+        if w >= 64 {
+            return @reinterpret(i64, 0xFFFFFFFFFFFFFFFF as u64);
+        }
+        mask : u64 = ((1 as u64) << (w as u64)) - 1;
+        return @reinterpret(i64, mask);
+    }
+
+    // Look up a potentially dotted declaration path like `core.Context` or `c.Fd`.
+    resolveDeclName :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string, checkLocals: bool) -> ?symbols.DeclEntry {
+        // Check for dot separator.
+        dotPos : ?i64 = null;
+        i : i64 = 0;
+        while i < name.len {
+            if name[i] == '.' {
+                dotPos = i;
+                break;
+            }
+            i += 1;
+        }
+        if dp := dotPos {
+            head := name[0..dp];
+            tail := name[dp + 1 .. name.len];
+            baseOpt := resolveDeclName(ctx, scopeId, head, checkLocals);
+            base := baseOpt ?? return null;
+            return resolveMemberChain(ctx, base, tail);
+        }
+        if checkLocals and ctx.fnState.active {
+            if lv := ctx.lookupLocal(name) {
+                if ld := lv.localDecl {
+                    return ld;
+                }
+            }
+        }
+        return ctx.syms.lookup(scopeId, name);
+    }
+
+    resolveMemberChain :: (ctx: *sema_ctx.SemaCtx, base: symbols.DeclEntry, tail: string) -> ?symbols.DeclEntry {
+        cur := base;
+        pos : i64 = 0;
+        while pos < tail.len {
+            nextDot := pos;
+            while nextDot < tail.len and tail[nextDot] != '.' {
+                nextDot += 1;
+            }
+            seg := tail[pos..nextDot];
+            if cur.kind == .scope_d or cur.kind == .namespace_d {
+                nxt := ctx.syms.lookupMember(cur.targetScopeId, seg, false) ?? return null;
+                cur = nxt;
+            } else if cur.kind == .const_d {
+                // Follow const alias pointing to a scope or namespace.
+                if followed := followDeclAlias(ctx, cur) {
+                    if followed.kind == .scope_d or followed.kind == .namespace_d {
+                        nxt := ctx.syms.lookupMember(followed.targetScopeId, seg, false) ?? return null;
+                        cur = nxt;
+                    } else {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+            pos = if nextDot < tail.len then nextDot + 1 else tail.len;
+        }
+        return cur;
+    }
+
+    // Follow an acyclic chain of `const_decl` aliases to the target declaration (if any).
+    followDeclAlias :: (ctx: *sema_ctx.SemaCtx, start: symbols.DeclEntry) -> ?symbols.DeclEntry {
+        visited := List(string).withCapacity(16);
+        defer visited.deinit();
+        cur := start;
+        while cur.kind == .const_d {
+            k := sema_ctx.SemaCtx.declKey(cur.modId, cur.nodeId);
+            vi : i64 = 0;
+            while vi < visited.len {
+                if slice.equal(visited.items[vi], k) { return null; }
+                vi += 1;
+            }
+            visited.append(k);
+            tree := ctx.treeOf(cur.modId);
+            nd := tree.nodes.items[cur.nodeId as i64].data;
+            valId : ?ast.NodeId = null;
+            match nd {
+                case .const_decl: |cdIdx| {
+                    cd := tree.constDecls.items[cdIdx as i64];
+                    if cd.type_annotation != null { return cur; }
+                    valId = cd.value;
+                }
+                else: return cur;
+            }
+            vid := valId ?? return cur;
+            vnd := tree.nodes.items[vid as i64].data;
+            match vnd {
+                case .identifier: |idIdx| {
+                    nm := tree.identifiers.items[idIdx as i64].name;
+                    if nxt := resolveDeclName(ctx, cur.scopeId, nm, false) {
+                        cur = nxt;
+                        continue;
+                    }
+                    return cur;
+                }
+                case .type_expr: |teIdx| {
+                    nm := tree.typeExprs.items[teIdx as i64].name;
+                    if nxt := resolveDeclName(ctx, cur.scopeId, nm, false) {
+                        cur = nxt;
+                        continue;
+                    }
+                    return cur;
+                }
+                case .field_access: |faIdx| {
+                    if path := extractDotPath(tree, vid) {
+                        if nxt := resolveDeclName(ctx, cur.scopeId, path, false) {
+                            cur = nxt;
+                            continue;
+                        }
+                    }
+                    return cur;
+                }
+                else: return cur;
+            }
+        }
+        return cur;
+    }
+
+    extractDotPath :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .identifier: |idx| return tree.identifiers.items[idx as i64].name;
+            case .type_expr: |idx| return tree.typeExprs.items[idx as i64].name;
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                base := extractDotPath(tree, fa.object) ?? return null;
+                buf := List(u8).withCapacity(base.len + 1 + fa.field.len);
+                ir_types.appendStr(*buf, base);
+                buf.append('.');
+                ir_types.appendStr(*buf, fa.field);
+                return buf.items;
+            }
+            else: return null;
+        }
+    }
+
+    evalTypeInt :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?i64 {
+        tree := ctx.treeOf(modId);
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .int_literal: |idx| return @reinterpret(i64, tree.intLiterals.items[idx as i64].value);
+            case .char_literal: |idx| return tree.charLiterals.items[idx as i64].value;
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx as i64];
+                v := evalTypeInt(ctx, modId, scopeId, uo.operand, subst) ?? return null;
+                if uo.op == .negate { return 0 - v; }
+                if uo.op == .bit_not { return ~v; }
+                return null;
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                lv := evalTypeInt(ctx, modId, scopeId, bo.lhs, subst) ?? return null;
+                rv := evalTypeInt(ctx, modId, scopeId, bo.rhs, subst) ?? return null;
+                match bo.op {
+                    case .add: return lv + rv;
+                    case .sub: return lv - rv;
+                    case .mul: return lv * rv;
+                    case .div: { if rv == 0 { return null; } return lv / rv; }
+                    case .mod: { if rv == 0 { return null; } return lv % rv; }
+                    case .bit_and: return lv & rv;
+                    case .bit_or: return lv | rv;
+                    case .bit_xor: return lv ^ rv;
+                    case .shl: return lv << (rv as u64);
+                    case .shr: return lv >> (rv as u64);
+                    else: return null;
+                }
+            }
+            case .identifier: |idx| {
+                nm := tree.identifiers.items[idx as i64].name;
+                if sb := subst.find(nm) {
+                    if sb.kind == .val_b {
+                        match sb.val {
+                            case .int_v: |iv| return iv;
+                            case .uint_v: |uv| return @reinterpret(i64, uv);
+                            else: {}
+                        }
+                    }
+                }
+                if ctx.fnState.active {
+                    if lv := ctx.lookupLocal(nm) {
+                        match lv.comptimeVal {
+                            case .int_v: |iv| return iv;
+                            case .uint_v: |uv| return @reinterpret(i64, uv);
+                            else: {}
+                        }
+                    }
+                }
+                if d := resolveDeclName(ctx, scopeId, nm, true) {
+                    if fd := followDeclAlias(ctx, d) {
+                        if fd.kind == .const_d {
+                            ftree := ctx.treeOf(fd.modId);
+                            match ftree.nodes.items[fd.nodeId as i64].data {
+                                case .const_decl: |cdIdx| {
+                                    cd := ftree.constDecls.items[cdIdx as i64];
+                                    emptySub := sema_ctx.TypeSubst{};
+                                    return evalTypeInt(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx as i64];
+                iv := evalTypeInt(ctx, modId, scopeId, ix.index, subst) ?? return null;
+                if iv < 0 { return null; }
+                if objPath := extractDotPath(tree, ix.object) {
+                    if d := resolveDeclName(ctx, scopeId, objPath, true) {
+                        if fd := followDeclAlias(ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |cdIdx| {
+                                        cd := ftree.constDecls.items[cdIdx as i64];
+                                        match ftree.nodes.items[cd.value as i64].data {
+                                            case .array_literal: |alIdx| {
+                                                al := ftree.arrayLiterals.items[alIdx as i64];
+                                                if iv < (al.elements.len as i64) {
+                                                    elN := ftree.nodeIds.items[(al.elements.start as i64) + iv];
+                                                    emptySub := sema_ctx.TypeSubst{};
+                                                    return evalTypeInt(ctx, fd.modId, fd.scopeId, elN, *emptySub);
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                hv := imports.evalHostExpr(tree, nid, ctx.graph.target);
+                match hv {
+                    case .int_v: |iv| return iv;
+                    else: {}
+                }
+                if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") {
+                    tid := resolveTypeExpr(ctx, modId, scopeId, fa.object, subst);
+                    if tid != ir_types.TYPE_UNRESOLVED and ctx.irMod.types.isInt(tid) {
+                        return intLimit(*ctx.irMod.types, tid, slice.equal(fa.field, "max"));
+                    }
+                }
+                if path := extractDotPath(tree, nid) {
+                    if d := resolveDeclName(ctx, scopeId, path, true) {
+                        if fd := followDeclAlias(ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |cdIdx| {
+                                        cd := ftree.constDecls.items[cdIdx as i64];
+                                        emptySub := sema_ctx.TypeSubst{};
+                                        return evalTypeInt(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if objPath := extractDotPath(tree, fa.object) {
+                    if d := resolveDeclName(ctx, scopeId, objPath, true) {
+                        if fd := followDeclAlias(ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |cdIdx| {
+                                        cd := ftree.constDecls.items[cdIdx as i64];
+                                        emptySub := sema_ctx.TypeSubst{};
+                                        match ftree.nodes.items[cd.value as i64].data {
+                                            case .array_literal: |alIdx| {
+                                                if slice.equal(fa.field, "len") {
+                                                    return ftree.arrayLiterals.items[alIdx as i64].elements.len as i64;
+                                                }
+                                            }
+                                            case .struct_literal: |slIdx| {
+                                                sl := ftree.structLiterals.items[slIdx as i64];
+                                                fi : u32 = 0;
+                                                while fi < sl.field_inits.len {
+                                                    fin := ftree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+                                                    if fnm := fin.name {
+                                                        if slice.equal(fnm, fa.field) {
+                                                            return evalTypeInt(ctx, fd.modId, fd.scopeId, fin.value, *emptySub);
+                                                        }
+                                                    }
+                                                    fi += 1;
+                                                }
+                                            }
+                                            case .juxtaposition: |jIdx| {
+                                                jux := ftree.juxtapositions.items[jIdx as i64];
+                                                match ftree.nodes.items[jux.block as i64].data {
+                                                    case .block: |bkIdx| {
+                                                        bk := ftree.blocks.items[bkIdx as i64];
+                                                        si : u32 = 0;
+                                                        while si < bk.stmts.len {
+                                                            sn := ftree.nodeIds.items[(bk.stmts.start + si) as i64];
+                                                            match ftree.nodes.items[sn as i64].data {
+                                                                case .assignment: |asgIdx| {
+                                                                    asg := ftree.assignments.items[asgIdx as i64];
+                                                                    match ftree.nodes.items[asg.target as i64].data {
+                                                                        case .identifier: |idIdx| {
+                                                                            if slice.equal(ftree.identifiers.items[idIdx as i64].name, fa.field) {
+                                                                                return evalTypeInt(ctx, fd.modId, fd.scopeId, asg.value, *emptySub);
+                                                                            }
+                                                                        }
+                                                                        else: {}
+                                                                    }
+                                                                }
+                                                                else: {}
+                                                            }
+                                                            si += 1;
+                                                        }
+                                                    }
+                                                    else: {}
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                cnd := tree.nodes.items[ca.callee as i64].data;
+                match cnd {
+                    case .identifier: |idIdx| {
+                        nm := tree.identifiers.items[idIdx as i64].name;
+                        if (slice.equal(nm, "@sizeOf") or slice.equal(nm, "@alignOf")) and ca.args.len == 1 {
+                            argId := tree.nodeIds.items[ca.args.start as i64];
+                            tid := resolveTypeExpr(ctx, modId, scopeId, argId, subst);
+                            if tid != ir_types.TYPE_UNRESOLVED {
+                                return if slice.equal(nm, "@sizeOf") then ctx.irMod.types.sizeOf(tid) as i64 else ctx.irMod.types.alignOf(tid) as i64;
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    ensureContextType :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+        if existing := ctx.contextTy { return existing; }
+        ctxDecl := ctx.syms.contextDecl ?? return ir_types.TYPE_UNRESOLVED;
+        tid := ctx.irMod.types.createNominalStruct("Context", false);
+        ctx.contextTy = tid;
+        ctx.irMod.hasImplicitCtx = true;
+
+        key := sema_ctx.SemaCtx.declKey(ctxDecl.modId, ctxDecl.nodeId);
+        ctx.declToType.put(key, tid);
+        sInfo := sema_ctx.StructTypeInfo{
+            tid = tid,
+            modId = ctxDecl.modId,
+            scopeId = ctxDecl.scopeId,
+            nodeId = ctxDecl.nodeId,
+            fieldsReady = true,
+        };
+        fields := List(sxir.FieldRec).withCapacity(ctx.syms.contextExtends.len);
+        emptySub := sema_ctx.TypeSubst{};
+        ci : i64 = 0;
+        while ci < ctx.syms.contextExtends.len {
+            ce := ctx.syms.contextExtends.items[ci];
+            tree := ctx.treeOf(ce.modId);
+            match tree.nodes.items[ce.nodeId as i64].data {
+                case .context_extend_decl: |ceIdx| {
+                    decl := tree.contextExtends.items[ceIdx as i64];
+                    fty := resolveTypeExpr(ctx, ce.modId, ce.scopeId, decl.type_expr, *emptySub);
+                    if fty == ir_types.TYPE_UNRESOLVED {
+                        fty = ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+                    }
+                    fields.append(sxir.FieldRec{
+                        name = ctx.irMod.types.internString(decl.name),
+                        ty = fty,
+                        offset = 0,
+                    });
+                    // Defaults for `@context.extend` fields belong to each extending module and are resolved via `contextExtends`.
+                    sInfo.fieldDefaults.append(null);
+                }
+                else: {}
+            }
+            ci += 1;
+        }
+        sIdx := ctx.structInfos.len as u32;
+        ctx.structInfos.append(sInfo);
+        ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(tid), sIdx);
+        ctx.irMod.types.setStructFields(tid, fields.items);
+        fields.deinit();
+        return tid;
+    }
+
+    GenericArg :: enum {
+        ty: u32;
+        int_v: i64;
+    }
+
+    ensureStructType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, typeArgs: []u32) -> u32 {
+        gargs := List(GenericArg).withCapacity(typeArgs.len);
+        defer gargs.deinit();
+        i : i64 = 0;
+        while i < typeArgs.len {
+            gargs.append(.ty(typeArgs[i]));
+            i += 1;
+        }
+        return ensureStructTypeGeneric(ctx, modId, scopeId, nodeId, gargs.items);
+    }
+
+    ensureStructTypeGeneric :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, gargs: []GenericArg) -> u32 {
+        // Check if this is the compiler-assembled `Context` struct.
+        if cd := ctx.syms.contextDecl {
+            if cd.modId == modId and cd.nodeId == nodeId and gargs.len == 0 {
+                return ensureContextType(ctx);
+            }
+        }
+        keyBuf := List(u8).withCapacity(32);
+        ir_types.appendU32(*keyBuf, modId);
+        keyBuf.append(':');
+        ir_types.appendU32(*keyBuf, nodeId);
+        if gargs.len > 0 {
+            keyBuf.append('<');
+            ai : i64 = 0;
+            while ai < gargs.len {
+                if ai > 0 { keyBuf.append(','); }
+                match gargs[ai] {
+                    case .ty: |t| {
+                        keyBuf.append('t');
+                        ir_types.appendU32(*keyBuf, t);
+                    }
+                    case .int_v: |v| {
+                        keyBuf.append('v');
+                        ir_types.appendI64(*keyBuf, v);
+                    }
+                }
+                ai += 1;
+            }
+            keyBuf.append('>');
+        }
+        if existing := ctx.declToType.get(keyBuf.items) {
+            keyBuf.deinit();
+            return existing;
+        }
+
+        tree := ctx.treeOf(modId);
+        sdIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .struct_decl: |idx| { sdIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        sd := tree.structDecls.items[sdIdx as i64];
+
+        // Build display name (e.g. `List(i64)` or `Vec(8, f32)`).
+        nameBuf := List(u8).withCapacity(sd.name.len + 24);
+        ir_types.appendStr(*nameBuf, sd.name);
+        if gargs.len > 0 {
+            nameBuf.append('(');
+            ai : i64 = 0;
+            while ai < gargs.len {
+                if ai > 0 { ir_types.appendStr(*nameBuf, ", "); }
+                match gargs[ai] {
+                    case .ty: |t| { ir_types.appendStr(*nameBuf, ctx.irMod.types.formatTypeName(t)); }
+                    case .int_v: |v| { ir_types.appendI64(*nameBuf, v); }
+                }
+                ai += 1;
+            }
+            nameBuf.append(')');
+        }
+        tid := ctx.irMod.types.createNominalStruct(nameBuf.items, false);
+        ctx.declToType.put(keyBuf.items, tid);
+
+        // Bind type and value parameters.
+        sub := sema_ctx.TypeSubst{ selfType = tid };
+        tpi : u32 = 0;
+        while tpi < sd.type_params.len {
+            tp := tree.typeParams.items[(sd.type_params.start + tpi) as i64];
+            if (tpi as i64) < gargs.len {
+                match gargs[tpi as i64] {
+                    case .ty: |t| { sub.bindType(tp.name, t); }
+                    case .int_v: |v| { sub.bindVal(tp.name, .int_v(v)); }
+                }
+            }
+            tpi += 1;
+        }
+
+        sIdx := ctx.structInfos.len as u32;
+        ctx.structInfos.append(sema_ctx.StructTypeInfo{
+            tid = tid,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            subst = sub,
+            fieldsReady = false,
+        });
+        ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(tid), sIdx);
+
+        if slice.equal(sd.name, "@SourceSite") {
+            ctx.sourceSiteTy = tid;
+        }
+
+        // Resolve fields.
+        fields := List(sxir.FieldRec).withCapacity(sd.field_names.len as i64);
+        defaults := List(?ast.NodeId).withCapacity(sd.field_names.len as i64);
+        fi : u32 = 0;
+        while fi < sd.field_names.len {
+            fname := tree.strings.items[(sd.field_names.start + fi) as i64];
+            fty : u32 = ir_types.TYPE_I64;
+            if fi < sd.field_types.len {
+                if ftNode := tree.optNodeIds.items[(sd.field_types.start + fi) as i64] {
+                    fty = resolveTypeExpr(ctx, modId, scopeId, ftNode, *sub);
+                }
+            }
+            fdef : ?ast.NodeId = null;
+            if fi < sd.field_defaults.len {
+                fdef = tree.optNodeIds.items[(sd.field_defaults.start + fi) as i64];
+            }
+            fields.append(sxir.FieldRec{
+                name = ctx.irMod.types.internString(fname),
+                ty = fty,
+                offset = 0,
+            });
+            defaults.append(fdef);
+            fi += 1;
+        }
+        ctx.structInfos.items[sIdx as i64].fieldDefaults = defaults;
+        ctx.structInfos.items[sIdx as i64].fieldsReady = true;
+        ctx.irMod.types.setStructFields(tid, fields.items);
+        fields.deinit();
+        return tid;
+    }
+
+    ensureEnumType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> u32 {
+        key := sema_ctx.SemaCtx.declKey(modId, nodeId);
+        if existing := ctx.declToType.get(key) {
+            return existing;
+        }
+        tree := ctx.treeOf(modId);
+        edIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .enum_decl: |idx| { edIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        ed := tree.enumDecls.items[edIdx as i64];
+        emptySub := sema_ctx.TypeSubst{};
+
+        tagTy : u32 = ir_types.TYPE_I64;
+        layoutTy : ?u32 = null;
+        if bt := ed.backing_type {
+            btNd := tree.nodes.items[bt as i64].data;
+            match btNd {
+                case .struct_decl: |_| {
+                    lt := resolveAnonStructDecl(ctx, modId, scopeId, bt, *emptySub);
+                    layoutTy = lt;
+                    if ctx.irMod.types.types.items[lt as i64].fields.len > 0 {
+                        tagTy = ctx.irMod.types.types.items[lt as i64].fields.items[0].ty;
+                    }
+                }
+                else: {
+                    tagTy = resolveTypeExpr(ctx, modId, scopeId, bt, *emptySub);
+                }
+            }
+        }
+
+        tid := ctx.irMod.types.createNominalEnum(ed.name, tagTy, ed.is_flags, layoutTy);
+        ctx.declToType.put(key, tid);
+        eIdx := ctx.enumInfos.len as u32;
+        ctx.enumInfos.append(sema_ctx.EnumTypeInfo{
+            tid = tid,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            elseName = ed.else_name,
+            variantsReady = false,
+        });
+        ctx.typeToEnum.put(sema_ctx.SemaCtx.u32Key(tid), eIdx);
+
+        variants := List(sxir.VariantRec).withCapacity(ed.variant_names.len as i64);
+        nextTag : i64 = 0;
+        vi : u32 = 0;
+        while vi < ed.variant_names.len {
+            vname := tree.strings.items[(ed.variant_names.start + vi) as i64];
+            pty : u32 = ir_types.TYPE_VOID;
+            if vi < ed.variant_types.len {
+                if vtNode := tree.optNodeIds.items[(ed.variant_types.start + vi) as i64] {
+                    pty = resolveTypeExpr(ctx, modId, scopeId, vtNode, *emptySub);
+                }
+            }
+            tagVal : i64 = if ed.is_flags then (1 as i64) << (vi as u64) else nextTag;
+            if vi < ed.variant_values.len {
+                if vvNode := tree.optNodeIds.items[(ed.variant_values.start + vi) as i64] {
+                    if ev := evalTypeInt(ctx, modId, scopeId, vvNode, *emptySub) {
+                        tagVal = ev;
+                    }
+                }
+            }
+            nextTag = tagVal + 1;
+            variants.append(sxir.VariantRec{
+                name = ctx.irMod.types.internString(vname),
+                payload = pty,
+                tagValue = tagVal,
+            });
+            vi += 1;
+        }
+        ctx.enumInfos.items[eIdx as i64].variantsReady = true;
+        ctx.irMod.types.setEnumVariants(tid, variants.items);
+        variants.deinit();
+        return tid;
+    }
+
+    ensureUnionType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> u32 {
+        key := sema_ctx.SemaCtx.declKey(modId, nodeId);
+        if existing := ctx.declToType.get(key) {
+            return existing;
+        }
+        tree := ctx.treeOf(modId);
+        udIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .union_decl: |idx| { udIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        ud := tree.unionDecls.items[udIdx as i64];
+        tid := ctx.irMod.types.createNominalUnion(ud.name);
+        ctx.declToType.put(key, tid);
+        uIdx := ctx.unionInfos.len as u32;
+        ctx.unionInfos.append(sema_ctx.UnionTypeInfo{
+            tid = tid,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            fieldsReady = false,
+        });
+        ctx.typeToUnion.put(sema_ctx.SemaCtx.u32Key(tid), uIdx);
+
+        emptySub := sema_ctx.TypeSubst{};
+        fields := List(sxir.FieldRec).withCapacity(ud.field_names.len as i64);
+        fi : u32 = 0;
+        while fi < ud.field_names.len {
+            fname := tree.strings.items[(ud.field_names.start + fi) as i64];
+            ftNode := tree.nodeIds.items[(ud.field_types.start + fi) as i64];
+            fty := resolveTypeExpr(ctx, modId, scopeId, ftNode, *emptySub);
+            fields.append(sxir.FieldRec{
+                name = ctx.irMod.types.internString(fname),
+                ty = fty,
+                offset = 0,
+            });
+            fi += 1;
+        }
+        ctx.unionInfos.items[uIdx as i64].fieldsReady = true;
+        ctx.irMod.types.setUnionFields(tid, fields.items);
+        fields.deinit();
+        return tid;
+    }
+
+    ensureErrorSetType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> u32 {
+        key := sema_ctx.SemaCtx.declKey(modId, nodeId);
+        if existing := ctx.declToType.get(key) {
+            return existing;
+        }
+        tree := ctx.treeOf(modId);
+        esIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .error_set_decl: |idx| { esIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        es := tree.errorSetDecls.items[esIdx as i64];
+        ownerId := ctx.irMod.types.addErrorOwner(es.name);
+        emptySub := sema_ctx.TypeSubst{};
+
+        tagNames := List(string).withCapacity(es.tag_names.len as i64);
+        tagIds := List(u32).withCapacity(es.tag_names.len as i64);
+        tagPayloads := List(u32).withCapacity(es.tag_names.len as i64);
+        ti : u32 = 0;
+        while ti < es.tag_names.len {
+            tname := tree.strings.items[(es.tag_names.start + ti) as i64];
+            pty : u32 = ir_types.TYPE_VOID;
+            if ti < es.tag_types.len {
+                if ttNode := tree.optNodeIds.items[(es.tag_types.start + ti) as i64] {
+                    pty = resolveTypeExpr(ctx, modId, scopeId, ttNode, *emptySub);
+                }
+            }
+            tidTag := ctx.irMod.types.internErrorTag(ownerId, tname, pty);
+            tagNames.append(tname);
+            tagIds.append(tidTag);
+            tagPayloads.append(pty);
+            ti += 1;
+        }
+
+        tid := ctx.irMod.types.internErrorSet(es.name, tagIds.items);
+        ctx.irMod.types.errorOwners.items[ownerId as i64].ownerTy = tid;
+        ctx.declToType.put(key, tid);
+        eiIdx := ctx.errorInfos.len as u32;
+        ctx.errorInfos.append(sema_ctx.ErrorSetTypeInfo{
+            tid = tid,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            ownerId = ownerId,
+            tagNames = tagNames,
+            tagIds = tagIds,
+            tagPayloads = tagPayloads,
+        });
+        ctx.typeToError.put(sema_ctx.SemaCtx.u32Key(tid), eiIdx);
+        return tid;
+    }
+
+    ensureProtocolType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> u32 {
+        key := sema_ctx.SemaCtx.declKey(modId, nodeId);
+        if existing := ctx.declToType.get(key) {
+            return existing;
+        }
+        tree := ctx.treeOf(modId);
+        pdIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .protocol_decl: |idx| { pdIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        pd := tree.protocolDecls.items[pdIdx as i64];
+
+        // Protocol handle is `{ ctx: *void, vtable: *Vtable }` with `isProtocol = true`.
+        vtName := concat(pd.name, "__vtable");
+        vtTy := ctx.irMod.types.createNominalStruct(vtName, false);
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pVt := ctx.irMod.types.pointerTo(vtTy);
+
+        tid := ctx.irMod.types.createNominalStruct(pd.name, true);
+        handleFields : [2]sxir.FieldRec = .[
+            sxir.FieldRec{ name = ctx.irMod.types.internString("ctx"), ty = pVoid, offset = 0 },
+            sxir.FieldRec{ name = ctx.irMod.types.internString("vtable"), ty = pVt, offset = 0 },
+        ];
+        ctx.irMod.types.setStructFields(tid, handleFields[0..2]);
+        ctx.declToType.put(key, tid);
+
+        pIdx := ctx.protocolInfos.len as u32;
+        ctx.protocolInfos.append(sema_ctx.ProtocolTypeInfo{
+            tid = tid,
+            vtableTy = vtTy,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            name = pd.name,
+            methodsReady = false,
+        });
+        ctx.typeToProtocol.put(sema_ctx.SemaCtx.u32Key(tid), pIdx);
+
+        // Populate vtable method signatures.
+        sub := sema_ctx.TypeSubst{ selfType = ir_types.TYPE_VOID };
+        vtFields := List(sxir.FieldRec).withCapacity(pd.methods.len as i64);
+        methods := List(sema_ctx.ProtoMethodSig).withCapacity(pd.methods.len as i64);
+        hasCtx := ctx.syms.hasContextStruct;
+        ctxPtrTy : u32 = if hasCtx then ctx.irMod.types.pointerTo(ensureContextType(ctx)) else pVoid;
+
+        mi : u32 = 0;
+        while mi < pd.methods.len {
+            pm := tree.protocolMethods.items[(pd.methods.start + mi) as i64];
+            sigParams := List(u32).withCapacity(pm.params.len as i64 + 2);
+            fnParams := List(u32).withCapacity(pm.params.len as i64 + 2);
+            if hasCtx {
+                fnParams.append(ctxPtrTy);
+            }
+            pi : u32 = 0;
+            while pi < pm.params.len {
+                pNode := tree.nodeIds.items[(pm.params.start + pi) as i64];
+                pty := if pi == 0 then pVoid else resolveTypeExpr(ctx, modId, scopeId, pNode, *sub);
+                sigParams.append(pty);
+                fnParams.append(pty);
+                pi += 1;
+            }
+            rty : u32 = ir_types.TYPE_VOID;
+            if rt := pm.return_type {
+                rty = resolveTypeExpr(ctx, modId, scopeId, rt, *sub);
+            }
+            fnPtrTy := ctx.irMod.types.functionType(fnParams.items, rty, .default_cc, false);
+            fnParams.deinit();
+            vtFields.append(sxir.FieldRec{
+                name = ctx.irMod.types.internString(pm.name),
+                ty = fnPtrTy,
+                offset = 0,
+            });
+            methods.append(sema_ctx.ProtoMethodSig{
+                name = pm.name,
+                paramTys = sigParams,
+                retTy = rty,
+                fnPtrTy = fnPtrTy,
+                receiverIsPtr = pm.receiver_is_pointer,
+            });
+            mi += 1;
+        }
+        ctx.protocolInfos.items[pIdx as i64].methods = methods;
+        ctx.protocolInfos.items[pIdx as i64].methodsReady = true;
+        ctx.irMod.types.setStructFields(vtTy, vtFields.items);
+        vtFields.deinit();
+        return tid;
+    }
+
+    resolveAnonStructDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, subst: *sema_ctx.TypeSubst) -> u32 {
+        tree := ctx.treeOf(modId);
+        sdIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .struct_decl: |idx| { sdIdx = idx; }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+        sd := tree.structDecls.items[sdIdx as i64];
+        fields := List(sxir.FieldRec).withCapacity(sd.field_names.len as i64);
+        fi : u32 = 0;
+        while fi < sd.field_names.len {
+            fname := tree.strings.items[(sd.field_names.start + fi) as i64];
+            fty : u32 = ir_types.TYPE_I64;
+            if fi < sd.field_types.len {
+                if ftNode := tree.optNodeIds.items[(sd.field_types.start + fi) as i64] {
+                    fty = resolveTypeExpr(ctx, modId, scopeId, ftNode, subst);
+                }
+            }
+            fields.append(sxir.FieldRec{
+                name = ctx.irMod.types.internString(fname),
+                ty = fty,
+                offset = 0,
+            });
+            fi += 1;
+        }
+        tid := ctx.irMod.types.internAnonStruct(fields.items);
+        fields.deinit();
+        return tid;
+    }
+
+    resolveErrorTypeExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, etIdx: u32) -> u32 {
+        tree := ctx.treeOf(modId);
+        et := tree.errorTypeExprs.items[etIdx as i64];
+        if et.empty_set {
+            empty : [0]u32 = .[];
+            return ctx.irMod.types.internErrorSet("Infallible", empty[0..0]);
+        }
+        if et.operands.len == 0 {
+            empty : [0]u32 = .[];
+            return ctx.irMod.types.internErrorSet("!", empty[0..0]);
+        }
+        if et.operands.len == 1 {
+            opName := tree.strings.items[et.operands.start as i64];
+            // Check `Owner.Member` single-member error type.
+            if d := resolveDeclName(ctx, scopeId, opName, true) {
+                if fd := followDeclAlias(ctx, d) {
+                    if fd.kind == .error_set_d {
+                        return ensureErrorSetType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+                    }
+                }
+            }
+        }
+        // Union of multiple error sets or `Owner.Member` subsets.
+        tags := List(u32).withCapacity(8);
+        nameBuf := List(u8).withCapacity(32);
+        oi : u32 = 0;
+        while oi < et.operands.len {
+            opName := tree.strings.items[(et.operands.start + oi) as i64];
+            if oi > 0 { ir_types.appendStr(*nameBuf, " | "); }
+            ir_types.appendStr(*nameBuf, opName);
+            if d := resolveDeclName(ctx, scopeId, opName, true) {
+                if fd := followDeclAlias(ctx, d) {
+                    if fd.kind == .error_set_d {
+                        esTid := ensureErrorSetType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+                        if ei := ctx.errorInfoFor(esTid) {
+                            ti : i64 = 0;
+                            while ti < ei.tagIds.len {
+                                tags.append(ei.tagIds.items[ti]);
+                                ti += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Check `SetName.TagName`
+                dot : ?i64 = null;
+                ci : i64 = 0;
+                while ci < opName.len {
+                    if opName[ci] == '.' { dot = ci; }
+                    ci += 1;
+                }
+                if dp := dot {
+                    setName := opName[0..dp];
+                    memName := opName[dp + 1 .. opName.len];
+                    if sd := resolveDeclName(ctx, scopeId, setName, true) {
+                        if fsd := followDeclAlias(ctx, sd) {
+                            if fsd.kind == .error_set_d {
+                                esTid := ensureErrorSetType(ctx, fsd.modId, fsd.scopeId, fsd.nodeId);
+                                if ei := ctx.errorInfoFor(esTid) {
+                                    ti : i64 = 0;
+                                    while ti < ei.tagNames.len {
+                                        if slice.equal(ei.tagNames.items[ti], memName) {
+                                            tags.append(ei.tagIds.items[ti]);
+                                            break;
+                                        }
+                                        ti += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            oi += 1;
+        }
+        tid := ctx.irMod.types.internErrorSet(nameBuf.items, tags.items);
+        tags.deinit();
+        return tid;
+    }
+
+    resolveDeclAsTypeGeneric :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, gargs: []GenericArg, subst: *sema_ctx.TypeSubst) -> u32 {
+        fd := followDeclAlias(ctx, d) ?? return ir_types.TYPE_UNRESOLVED;
+        match fd.kind {
+            case .struct_d: return ensureStructTypeGeneric(ctx, fd.modId, fd.scopeId, fd.nodeId, gargs);
+            case .enum_d: return ensureEnumType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .union_d: return ensureUnionType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .error_set_d: return ensureErrorSetType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .protocol_d: return ensureProtocolType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .const_d: {
+                tree := ctx.treeOf(fd.modId);
+                match tree.nodes.items[fd.nodeId as i64].data {
+                    case .const_decl: |cdIdx| {
+                        cd := tree.constDecls.items[cdIdx as i64];
+                        emptySub := sema_ctx.TypeSubst{};
+                        return resolveTypeExpr(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                    }
+                    else: return ir_types.TYPE_UNRESOLVED;
+                }
+            }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+    }
+
+    resolveDeclAsType :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, typeArgs: []u32, subst: *sema_ctx.TypeSubst) -> u32 {
+        fd := followDeclAlias(ctx, d) ?? return ir_types.TYPE_UNRESOLVED;
+        match fd.kind {
+            case .struct_d: return ensureStructType(ctx, fd.modId, fd.scopeId, fd.nodeId, typeArgs);
+            case .enum_d: return ensureEnumType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .union_d: return ensureUnionType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .error_set_d: return ensureErrorSetType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .protocol_d: return ensureProtocolType(ctx, fd.modId, fd.scopeId, fd.nodeId);
+            case .const_d: {
+                tree := ctx.treeOf(fd.modId);
+                match tree.nodes.items[fd.nodeId as i64].data {
+                    case .const_decl: |cdIdx| {
+                        cd := tree.constDecls.items[cdIdx as i64];
+                        emptySub := sema_ctx.TypeSubst{};
+                        return resolveTypeExpr(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                    }
+                    else: return ir_types.TYPE_UNRESOLVED;
+                }
+            }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+    }
+
+    resolveTypeExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> u32 {
+        tree := ctx.treeOf(modId);
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .inferred_type: return ir_types.TYPE_UNRESOLVED;
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                if te.is_this or slice.equal(te.name, "Self") {
+                    if st := subst.selfType { return st; }
+                    return ir_types.TYPE_UNRESOLVED;
+                }
+                if sb := subst.find(te.name) {
+                    if sb.kind == .ty_b { return sb.ty; }
+                }
+                if ctx.fnState.active {
+                    if lv := ctx.lookupLocal(te.name) {
+                        match lv.comptimeVal {
+                            case .type_v: |tv| return tv;
+                            else: {}
+                        }
+                    }
+                }
+                if bt := lookupBuiltinType(te.name) { return bt; }
+                if d := resolveDeclName(ctx, scopeId, te.name, true) {
+                    emptyArgs : [0]u32 = .[];
+                    return resolveDeclAsType(ctx, d, emptyArgs[0..0], subst);
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .identifier: |idx| {
+                nm := tree.identifiers.items[idx as i64].name;
+                if slice.equal(nm, "Self") {
+                    if st := subst.selfType { return st; }
+                    return ir_types.TYPE_UNRESOLVED;
+                }
+                if sb := subst.find(nm) {
+                    if sb.kind == .ty_b { return sb.ty; }
+                }
+                if ctx.fnState.active {
+                    if lv := ctx.lookupLocal(nm) {
+                        match lv.comptimeVal {
+                            case .type_v: |tv| return tv;
+                            else: {}
+                        }
+                    }
+                }
+                if bt := lookupBuiltinType(nm) { return bt; }
+                if d := resolveDeclName(ctx, scopeId, nm, true) {
+                    emptyArgs : [0]u32 = .[];
+                    return resolveDeclAsType(ctx, d, emptyArgs[0..0], subst);
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .field_access: |_| {
+                if path := extractDotPath(tree, nid) {
+                    if d := resolveDeclName(ctx, scopeId, path, true) {
+                        emptyArgs : [0]u32 = .[];
+                        return resolveDeclAsType(ctx, d, emptyArgs[0..0], subst);
+                    }
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .pointer_type_expr: |inner| {
+                pt := resolveTypeExpr(ctx, modId, scopeId, inner, subst);
+                if pt == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                return ctx.irMod.types.pointerTo(pt);
+            }
+            case .many_pointer_type_expr: |idx| {
+                mp := tree.manyPointerTypeExprs.items[idx as i64];
+                el := resolveTypeExpr(ctx, modId, scopeId, mp.element_type, subst);
+                if el == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                return ctx.irMod.types.manyPointerTo(el, mp.sentinel);
+            }
+            case .slice_type_expr: |idx| {
+                st := tree.sliceTypeExprs.items[idx as i64];
+                el := resolveTypeExpr(ctx, modId, scopeId, st.element_type, subst);
+                if el == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                return ctx.irMod.types.sliceOf(el, ir_types.TYPE_I64, st.sentinel);
+            }
+            case .array_type_expr: |idx| {
+                at := tree.arrayTypeExprs.items[idx as i64];
+                el := resolveTypeExpr(ctx, modId, scopeId, at.element_type, subst);
+                if el == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                lenVal := evalTypeInt(ctx, modId, scopeId, at.length, subst) ?? {
+                    ctx.setErrAt(modId, at.length, "array length must be a compile-time constant integer");
+                    return ir_types.TYPE_UNRESOLVED;
+                };
+                if lenVal < 0 {
+                    ctx.setErrAt(modId, at.length, "array length cannot be negative");
+                    return ir_types.TYPE_UNRESOLVED;
+                }
+                return ctx.irMod.types.arrayOf(el, lenVal as u32, at.sentinel);
+            }
+            case .optional_type_expr: |inner| {
+                ch := resolveTypeExpr(ctx, modId, scopeId, inner, subst);
+                if ch == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                return ctx.irMod.types.optionalOf(ch);
+            }
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx as i64];
+                if slice.equal(pt.name, "@int") and pt.args.len == 2 {
+                    wNode := tree.nodeIds.items[pt.args.start as i64];
+                    sNode := tree.nodeIds.items[(pt.args.start + 1) as i64];
+                    wVal := evalTypeInt(ctx, modId, scopeId, wNode, subst) ?? return ir_types.TYPE_UNRESOLVED;
+                    isSigned := true;
+                    match tree.nodes.items[sNode as i64].data {
+                        case .enum_literal: |sn| {
+                            isSigned = slice.equal(sn, "signed");
+                        }
+                        else: {}
+                    }
+                    return ctx.irMod.types.internInt(wVal as u8, isSigned);
+                }
+                if slice.equal(pt.name, "@Slice") and pt.args.len == 2 {
+                    el := resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[pt.args.start as i64], subst);
+                    lt := resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[(pt.args.start + 1) as i64], subst);
+                    return ctx.irMod.types.sliceOf(el, lt, null);
+                }
+                if slice.equal(pt.name, "@pointeeType") and pt.args.len == 1 {
+                    pTy := resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[pt.args.start as i64], subst);
+                    if pTy != ir_types.TYPE_UNRESOLVED {
+                        pk := ctx.irMod.types.kindOf(pTy);
+                        if pk == .pointer or pk == .many_pointer {
+                            return ctx.irMod.types.types.items[pTy as i64].elemTy;
+                        }
+                    }
+                    return ir_types.TYPE_UNRESOLVED;
+                }
+                args := List(GenericArg).withCapacity(pt.args.len as i64);
+                defer args.deinit();
+                ai : u32 = 0;
+                while ai < pt.args.len {
+                    aNode := tree.nodeIds.items[(pt.args.start + ai) as i64];
+                    aTy := resolveTypeExpr(ctx, modId, scopeId, aNode, subst);
+                    if aTy != ir_types.TYPE_UNRESOLVED {
+                        args.append(.ty(aTy));
+                    } else if iv := evalTypeInt(ctx, modId, scopeId, aNode, subst) {
+                        args.append(.int_v(iv));
+                    } else {
+                        return ir_types.TYPE_UNRESOLVED;
+                    }
+                    ai += 1;
+                }
+                if d := resolveDeclName(ctx, scopeId, pt.name, true) {
+                    return resolveDeclAsTypeGeneric(ctx, d, args.items, subst);
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx as i64];
+                if uo.op == .address_of {
+                    pt := resolveTypeExpr(ctx, modId, scopeId, uo.operand, subst);
+                    if pt != ir_types.TYPE_UNRESOLVED {
+                        return ctx.irMod.types.pointerTo(pt);
+                    }
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                cnd := tree.nodes.items[ca.callee as i64].data;
+                match cnd {
+                    case .identifier: |idIdx| {
+                        nm := tree.identifiers.items[idIdx as i64].name;
+                        if slice.equal(nm, "@int") and ca.args.len == 2 {
+                            wNode := tree.nodeIds.items[ca.args.start as i64];
+                            sNode := tree.nodeIds.items[(ca.args.start + 1) as i64];
+                            wVal := evalTypeInt(ctx, modId, scopeId, wNode, subst) ?? return ir_types.TYPE_UNRESOLVED;
+                            isSigned := true;
+                            match tree.nodes.items[sNode as i64].data {
+                                case .enum_literal: |sn| { isSigned = slice.equal(sn, "signed"); }
+                                else: {}
+                            }
+                            return ctx.irMod.types.internInt(wVal as u8, isSigned);
+                        }
+                        if slice.equal(nm, "@pointeeType") and ca.args.len == 1 {
+                            pTy := resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
+                            if pTy != ir_types.TYPE_UNRESOLVED {
+                                pk := ctx.irMod.types.kindOf(pTy);
+                                if pk == .pointer or pk == .many_pointer {
+                                    return ctx.irMod.types.types.items[pTy as i64].elemTy;
+                                }
+                            }
+                            return ir_types.TYPE_UNRESOLVED;
+                        }
+                        if d := resolveDeclName(ctx, scopeId, nm, true) {
+                            args := List(GenericArg).withCapacity(ca.args.len as i64);
+                            defer args.deinit();
+                            ai : u32 = 0;
+                            while ai < ca.args.len {
+                                aNode := tree.nodeIds.items[(ca.args.start + ai) as i64];
+                                aTy := resolveTypeExpr(ctx, modId, scopeId, aNode, subst);
+                                if aTy != ir_types.TYPE_UNRESOLVED {
+                                    args.append(.ty(aTy));
+                                } else if iv := evalTypeInt(ctx, modId, scopeId, aNode, subst) {
+                                    args.append(.int_v(iv));
+                                } else {
+                                    return ir_types.TYPE_UNRESOLVED;
+                                }
+                                ai += 1;
+                            }
+                            return resolveDeclAsTypeGeneric(ctx, d, args.items, subst);
+                        }
+                    }
+                    else: {}
+                }
+                return ir_types.TYPE_UNRESOLVED;
+            }
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx as i64];
+                params := List(u32).withCapacity(ft.param_types.len as i64 + 1);
+                defer params.deinit();
+                if ctx.irMod.hasImplicitCtx and ft.abi == .default_abi {
+                    params.append(ctx.irMod.types.pointerTo(ensureContextType(ctx)));
+                }
+                pi : u32 = 0;
+                while pi < ft.param_types.len {
+                    pNode := tree.nodeIds.items[(ft.param_types.start + pi) as i64];
+                    pTy := resolveTypeExpr(ctx, modId, scopeId, pNode, subst);
+                    if pTy == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                    params.append(pTy);
+                    pi += 1;
+                }
+                rty : u32 = ir_types.TYPE_VOID;
+                if rt := ft.return_type {
+                    rty = resolveTypeExpr(ctx, modId, scopeId, rt, subst);
+                }
+                cc := sxir.CallConv.default_cc;
+                if ft.abi == .c_abi { cc = .c_cc; }
+                else if ft.abi == .win64_abi { cc = .win64; }
+                return ctx.irMod.types.functionType(params.items, rty, cc, ft.is_c_variadic);
+            }
+            case .closure_type_expr: |idx| {
+                ct := tree.closureTypeExprs.items[idx as i64];
+                params := List(u32).withCapacity(ct.param_types.len as i64);
+                defer params.deinit();
+                pi : u32 = 0;
+                while pi < ct.param_types.len {
+                    pNode := tree.nodeIds.items[(ct.param_types.start + pi) as i64];
+                    pTy := resolveTypeExpr(ctx, modId, scopeId, pNode, subst);
+                    if pTy == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                    params.append(pTy);
+                    pi += 1;
+                }
+                rty : u32 = ir_types.TYPE_VOID;
+                if rt := ct.return_type {
+                    rty = resolveTypeExpr(ctx, modId, scopeId, rt, subst);
+                }
+                return ctx.irMod.types.closureType(params.items, rty);
+            }
+            case .tuple_type_expr: |idx| {
+                tt := tree.tupleTypeExprs.items[idx as i64];
+                n := tt.field_types.len;
+                if n == 0 { return ir_types.TYPE_VOID; }
+                lastNode := tree.nodeIds.items[(tt.field_types.start + n - 1) as i64];
+                errTy : ?u32 = null;
+                match tree.nodes.items[lastNode as i64].data {
+                    case .error_type_expr: |etIdx| {
+                        errTy = resolveErrorTypeExpr(ctx, modId, scopeId, etIdx);
+                    }
+                    else: {}
+                }
+                valCount := if errTy != null then n - 1 else n;
+                if et := errTy {
+                    valTy : u32 = ir_types.TYPE_VOID;
+                    if valCount == 1 {
+                        valTy = resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[tt.field_types.start as i64], subst);
+                    } else if valCount > 1 {
+                        vfields := List(sxir.FieldRec).withCapacity(valCount as i64);
+                        fi : u32 = 0;
+                        while fi < valCount {
+                            fNode := tree.nodeIds.items[(tt.field_types.start + fi) as i64];
+                            fTy := resolveTypeExpr(ctx, modId, scopeId, fNode, subst);
+                            if fTy == ir_types.TYPE_UNRESOLVED { vfields.deinit(); return ir_types.TYPE_UNRESOLVED; }
+                            fnameId : u32 = 0;
+                            if tt.has_field_names and fi < tt.field_names.len {
+                                if fnm := tree.optStrings.items[(tt.field_names.start + fi) as i64] {
+                                    fnameId = ctx.irMod.types.internString(fnm);
+                                }
+                            }
+                            if fnameId == 0 {
+                                nb := List(u8).withCapacity(8);
+                                ir_types.appendU32(*nb, fi);
+                                fnameId = ctx.irMod.types.internString(nb.items);
+                                nb.deinit();
+                            }
+                            vfields.append(sxir.FieldRec{ name = fnameId, ty = fTy, offset = 0 });
+                            fi += 1;
+                        }
+                        valTy = ctx.irMod.types.internAnonStruct(vfields.items);
+                        vfields.deinit();
+                    }
+                    return ctx.irMod.types.failableOf(valTy, et);
+                }
+                fields := List(sxir.FieldRec).withCapacity(n as i64);
+                defer fields.deinit();
+                fi : u32 = 0;
+                while fi < n {
+                    fNode := tree.nodeIds.items[(tt.field_types.start + fi) as i64];
+                    fTy := resolveTypeExpr(ctx, modId, scopeId, fNode, subst);
+                    if fTy == ir_types.TYPE_UNRESOLVED { return ir_types.TYPE_UNRESOLVED; }
+                    fnameId : u32 = 0;
+                    if tt.has_field_names and fi < tt.field_names.len {
+                        if fnm := tree.optStrings.items[(tt.field_names.start + fi) as i64] {
+                            fnameId = ctx.irMod.types.internString(fnm);
+                        }
+                    }
+                    if fnameId == 0 {
+                        nb := List(u8).withCapacity(8);
+                        ir_types.appendU32(*nb, fi);
+                        fnameId = ctx.irMod.types.internString(nb.items);
+                        nb.deinit();
+                    }
+                    fields.append(sxir.FieldRec{ name = fnameId, ty = fTy, offset = 0 });
+                    fi += 1;
+                }
+                return ctx.irMod.types.internAnonStruct(fields.items);
+            }
+            case .return_type_expr: |idx| {
+                rt := tree.returnTypeExprs.items[idx as i64];
+                n := rt.field_types.len;
+                if n == 0 { return ir_types.TYPE_VOID; }
+                lastNode := tree.nodeIds.items[(rt.field_types.start + n - 1) as i64];
+                errTy : ?u32 = null;
+                match tree.nodes.items[lastNode as i64].data {
+                    case .error_type_expr: |etIdx| {
+                        errTy = resolveErrorTypeExpr(ctx, modId, scopeId, etIdx);
+                    }
+                    else: {}
+                }
+                valCount := if errTy != null then n - 1 else n;
+                valTy : u32 = ir_types.TYPE_VOID;
+                if valCount == 1 {
+                    valTy = resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[rt.field_types.start as i64], subst);
+                } else if valCount > 1 {
+                    fields := List(sxir.FieldRec).withCapacity(valCount as i64);
+                    fi : u32 = 0;
+                    while fi < valCount {
+                        fNode := tree.nodeIds.items[(rt.field_types.start + fi) as i64];
+                        fTy := resolveTypeExpr(ctx, modId, scopeId, fNode, subst);
+                        fnameId : u32 = 0;
+                        if rt.has_field_names and fi < rt.field_names.len {
+                            if fnm := tree.optStrings.items[(rt.field_names.start + fi) as i64] {
+                                fnameId = ctx.irMod.types.internString(fnm);
+                            }
+                        }
+                        if fnameId == 0 {
+                            nb := List(u8).withCapacity(8);
+                            ir_types.appendU32(*nb, fi);
+                            fnameId = ctx.irMod.types.internString(nb.items);
+                            nb.deinit();
+                        }
+                        fields.append(sxir.FieldRec{ name = fnameId, ty = fTy, offset = 0 });
+                        fi += 1;
+                    }
+                    valTy = ctx.irMod.types.internAnonStruct(fields.items);
+                    fields.deinit();
+                }
+                if et := errTy {
+                    return ctx.irMod.types.failableOf(valTy, et);
+                }
+                return valTy;
+            }
+            case .error_type_expr: |idx| {
+                et := resolveErrorTypeExpr(ctx, modId, scopeId, idx);
+                return ctx.irMod.types.failableOf(ir_types.TYPE_VOID, et);
+            }
+            case .struct_decl: |_| {
+                return resolveAnonStructDecl(ctx, modId, scopeId, nid, subst);
+            }
+            case .enum_decl: |_| {
+                return ensureEnumType(ctx, modId, scopeId, nid);
+            }
+            case .union_decl: |_| {
+                return ensureUnionType(ctx, modId, scopeId, nid);
+            }
+            case .error_set_decl: |_| {
+                return ensureErrorSetType(ctx, modId, scopeId, nid);
+            }
+            else: return ir_types.TYPE_UNRESOLVED;
+        }
+    }
+
+    // ── Type compatibility and common-type rules ────────────────────────────
+
+    sameType :: (tt: *ir_types.TypeTable, a: u32, b: u32) -> bool {
+        if a == b { return true; }
+        return tt.canonicalOf(a) == tt.canonicalOf(b);
+    }
+
+    canImplicitConvert :: (tt: *ir_types.TypeTable, fromTy: u32, toTy: u32) -> bool {
+        if sameType(tt, fromTy, toTy) { return true; }
+        if fromTy == ir_types.TYPE_NORETURN { return true; }
+        fk := tt.kindOf(fromTy);
+        tk := tt.kindOf(toTy);
+        if tk == .any_ty { return true; }
+        if tk == .optional {
+            child := tt.types.items[toTy as i64].elemTy;
+            return canImplicitConvert(tt, fromTy, child);
+        }
+        // Integer widening
+        if tt.isInt(fromTy) and tt.isInt(toTy) {
+            fw := tt.intBitWidth(fromTy);
+            tw := tt.intBitWidth(toTy);
+            fs := tt.isSigned(fromTy);
+            ts := tt.isSigned(toTy);
+            if fs == ts and fw <= tw { return true; }
+            if !fs and ts and fw < tw { return true; }
+            return false;
+        }
+        // Float widening (f32 -> f64) and lossless int-to-float widening
+        if fk == .f32 and tk == .f64 { return true; }
+        if tt.isInt(fromTy) and tt.isFloat(toTy) {
+            fw := tt.intBitWidth(fromTy);
+            if tk == .f64 and fw <= 32 { return true; }
+            if tk == .f32 and fw <= 16 { return true; }
+        }
+        // Sentinel slice to plain slice ([:0]u8 -> []u8)
+        if fk == .slice and tk == .slice {
+            return sameType(tt, tt.types.items[fromTy as i64].elemTy, tt.types.items[toTy as i64].elemTy);
+        }
+        // Array to slice ([N]T -> []T)
+        if fk == .array and tk == .slice {
+            return sameType(tt, tt.types.items[fromTy as i64].elemTy, tt.types.items[toTy as i64].elemTy);
+        }
+        // Pointer conversions: *T -> *void, [*]T -> *void, *T <-> [*]T (same elem), *[N]T -> [*]T
+        if (fk == .pointer or fk == .many_pointer) and (tk == .pointer or tk == .many_pointer) {
+            fe := tt.types.items[fromTy as i64].elemTy;
+            te := tt.types.items[toTy as i64].elemTy;
+            if te == ir_types.TYPE_VOID or fe == ir_types.TYPE_VOID { return true; }
+            if sameType(tt, fe, te) { return true; }
+            if fk == .pointer and tk == .many_pointer and tt.kindOf(fe) == .array {
+                return sameType(tt, tt.types.items[fe as i64].elemTy, te);
+            }
+            return false;
+        }
+        // Error set subset -> superset / bare `!`
+        if fk == .error_ty and tk == .error_ty { return true; }
+        // Function pointer -> Closure with matching signature
+        if fk == .function and tk == .closure { return true; }
+        return false;
+    }
+
+    commonNumericType :: (tt: *ir_types.TypeTable, a: u32, b: u32) -> u32 {
+        if sameType(tt, a, b) { return a; }
+        if a == ir_types.TYPE_NORETURN { return b; }
+        if b == ir_types.TYPE_NORETURN { return a; }
+        // Floats dominate ints
+        if tt.isFloat(a) or tt.isFloat(b) {
+            if tt.kindOf(a) == .f64 or tt.kindOf(b) == .f64 { return ir_types.TYPE_F64; }
+            return ir_types.TYPE_F32;
+        }
+        if tt.isInt(a) and tt.isInt(b) {
+            aw := tt.intBitWidth(a);
+            bw := tt.intBitWidth(b);
+            as_ := tt.isSigned(a);
+            bs := tt.isSigned(b);
+            if as_ == bs {
+                if aw >= bw { return a; }
+                return b;
+            }
+            // Mixed signed/unsigned: pick signed wider if fits, else i64 / u64.
+            if as_ and aw > bw { return a; }
+            if bs and bw > aw { return b; }
+            if aw >= 64 or bw >= 64 { return ir_types.TYPE_U64; }
+            return ir_types.TYPE_I64;
+        }
+        if tt.kindOf(a) == .optional and sameType(tt, tt.types.items[a as i64].elemTy, b) { return a; }
+        if tt.kindOf(b) == .optional and sameType(tt, tt.types.items[b as i64].elemTy, a) { return b; }
+        if canImplicitConvert(tt, a, b) { return b; }
+        if canImplicitConvert(tt, b, a) { return a; }
+        return a;
+    }
+
+    // Find struct field index by name.
+    findStructField :: (tt: *ir_types.TypeTable, structTy: u32, name: string) -> ?u32 {
+        tr : *sxir.TypeRec = *tt.types.items[structTy as i64];
+        if tr.kind != .struct_ty { return null; }
+        i : i64 = 0;
+        while i < tr.fields.len {
+            if slice.equal(tt.getString(tr.fields.items[i].name), name) {
+                return i as u32;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // Find union field index by name.
+    findUnionField :: (tt: *ir_types.TypeTable, unionTy: u32, name: string) -> ?u32 {
+        tr : *sxir.TypeRec = *tt.types.items[unionTy as i64];
+        if tr.kind != .union_ty { return null; }
+        i : i64 = 0;
+        while i < tr.fields.len {
+            if slice.equal(tt.getString(tr.fields.items[i].name), name) {
+                return i as u32;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // Find enum variant index by name.
+    findEnumVariant :: (tt: *ir_types.TypeTable, enumTy: u32, name: string) -> ?u32 {
+        tr : *sxir.TypeRec = *tt.types.items[enumTy as i64];
+        if tr.kind != .enum_ty { return null; }
+        i : i64 = 0;
+        while i < tr.variants.len {
+            if slice.equal(tt.getString(tr.variants.items[i].name), name) {
+                return i as u32;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // Find error tag id inside an error set type by tag name.
+    findErrorTag :: (ctx: *sema_ctx.SemaCtx, errTy: u32, name: string) -> ?u32 {
+        meta : *ir_types.TypeMeta = *ctx.irMod.types.meta.items[errTy as i64];
+        i : i64 = 0;
+        while i < meta.errorTags.len {
+            tagId := meta.errorTags.items[i];
+            if slice.equal(ctx.irMod.types.errorTags.items[tagId as i64].name, name) {
+                return tagId;
+            }
+            i += 1;
+        }
+        return null;
+    }
+}

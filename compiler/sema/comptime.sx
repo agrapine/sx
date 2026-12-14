@@ -1,0 +1,1132 @@
+// Compile-time constant folder and bounded AST evaluator for `@run` and `@insert`.
+
+sema_ct :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/lexer.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/sema/symbols.sx";
+    @import "compiler/sema/ctx.sx";
+    @import "compiler/sema/types.sx";
+
+    decodeStringLit :: (sl: ast.StringLiteral) -> string {
+        if sl.form == .quoted_str {
+            res := lexer.unescapeString(sl.raw);
+            match res {
+                case .ok: |s| return s;
+                case .err: |_| return sl.raw;
+            }
+        }
+        return sl.raw;
+    }
+
+    // ── Bounded AST evaluator for `@run` and constant folding ───────────────
+
+    ValKind :: enum u8 {
+        void_v = 0;
+        int_v = 1;
+        float_v = 2;
+        bool_v = 3;
+        str_v = 4;
+        ptr_v = 5;
+        agg_v = 6;
+        null_v = 7;
+        type_v = 8;
+        enum_v = 9;
+    }
+
+    FieldSlot :: struct {
+        name: ?string = null;
+        cellId: i64 = 0;
+    }
+
+    EvalVal :: struct {
+        kind: ValKind = .void_v;
+        intVal: i64 = 0;
+        floatVal: f64 = 0.0;
+        boolVal: bool = false;
+        strVal: string = "";
+        cellId: i64 = 0;
+        typeId: u32 = 0;
+        structTypeName: ?string = null;
+        structModId: u32 = 0;
+        structNodeId: ast.NodeId = 0;
+        fields: List(FieldSlot) = .{};
+        elems: List(i64) = .{};
+    }
+
+    Binding :: struct {
+        name: string = "";
+        cellId: i64 = 0;
+    }
+
+    FlowKind :: enum u8 {
+        normal = 0;
+        returned = 1;
+        broke = 2;
+        continued = 3;
+        failed = 4;
+    }
+
+    EvalResult :: struct {
+        val: EvalVal = .{};
+        flow: FlowKind = .normal;
+    }
+
+    Evaluator :: struct {
+        ctx: *sema_ctx.SemaCtx;
+        cells: List(EvalVal) = .{};
+        steps: i64 = 0;
+        maxSteps: i64 = 200000;
+        errMsg: ?string = null;
+
+        allocCell :: (self: *Evaluator, v: EvalVal) -> i64 {
+            id := self.cells.len;
+            self.cells.append(v);
+            return id;
+        }
+
+        cloneVal :: (self: *Evaluator, v: EvalVal) -> EvalVal {
+            if v.kind == .agg_v {
+                out := EvalVal{
+                    kind = .agg_v,
+                    structTypeName = v.structTypeName,
+                    structModId = v.structModId,
+                    structNodeId = v.structNodeId,
+                };
+                fi : i64 = 0;
+                while fi < v.fields.len {
+                    fs := v.fields.items[fi];
+                    nc := self.allocCell(self.cloneVal(self.cells.items[fs.cellId]));
+                    out.fields.append(FieldSlot{ name = fs.name, cellId = nc });
+                    fi += 1;
+                }
+                ei : i64 = 0;
+                while ei < v.elems.len {
+                    nc := self.allocCell(self.cloneVal(self.cells.items[v.elems.items[ei]]));
+                    out.elems.append(nc);
+                    ei += 1;
+                }
+                return out;
+            }
+            return v;
+        }
+
+        isTruthy :: (self: *Evaluator, v: EvalVal) -> bool {
+            match v.kind {
+                case .bool_v: return v.boolVal;
+                case .int_v: return v.intVal != 0;
+                case .float_v: return v.floatVal != 0.0;
+                case .ptr_v: return true;
+                case .null_v: return false;
+                case .enum_v: return v.intVal != 0;
+                else: return false;
+            }
+        }
+
+        lookupVar :: (env: *List(Binding), name: string) -> ?i64 {
+            i := env.len;
+            while i > 0 {
+                i -= 1;
+                if slice.equal(env.items[i].name, name) {
+                    return env.items[i].cellId;
+                }
+            }
+            return null;
+        }
+
+        evalPlace :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?i64 {
+            tree := self.ctx.treeOf(modId);
+            nd := tree.nodes.items[nid as i64].data;
+            match nd {
+                case .identifier: |idx| {
+                    nm := tree.identifiers.items[idx as i64].name;
+                    return Evaluator.lookupVar(env, nm);
+                }
+                case .deref_expr: |inner| {
+                    r := self.evalNode(modId, scopeId, inner, env);
+                    if r.flow != .normal { return null; }
+                    if r.val.kind == .ptr_v { return r.val.cellId; }
+                    return null;
+                }
+                case .field_access: |idx| {
+                    fa := tree.fieldAccesses.items[idx as i64];
+                    baseCellOpt := self.evalPlace(modId, scopeId, fa.object, env);
+                    baseCell : i64 = 0;
+                    if bc := baseCellOpt {
+                        baseCell = bc;
+                    } else {
+                        r := self.evalNode(modId, scopeId, fa.object, env);
+                        if r.flow != .normal { return null; }
+                        if r.val.kind == .ptr_v {
+                            baseCell = r.val.cellId;
+                        } else {
+                            baseCell = self.allocCell(r.val);
+                        }
+                    }
+                    // Auto-deref pointer to struct.
+                    if self.cells.items[baseCell].kind == .ptr_v {
+                        baseCell = self.cells.items[baseCell].cellId;
+                    }
+                    if self.cells.items[baseCell].kind == .agg_v {
+                        fi : i64 = 0;
+                        while fi < self.cells.items[baseCell].fields.len {
+                            fs := self.cells.items[baseCell].fields.items[fi];
+                            if fnm := fs.name {
+                                if slice.equal(fnm, fa.field) {
+                                    return fs.cellId;
+                                }
+                            }
+                            fi += 1;
+                        }
+                    }
+                    return null;
+                }
+                case .index_expr: |idx| {
+                    ix := tree.indexExprs.items[idx as i64];
+                    baseCellOpt := self.evalPlace(modId, scopeId, ix.object, env);
+                    baseCell : i64 = 0;
+                    if bc := baseCellOpt {
+                        baseCell = bc;
+                    } else {
+                        r := self.evalNode(modId, scopeId, ix.object, env);
+                        if r.flow != .normal { return null; }
+                        if r.val.kind == .ptr_v {
+                            baseCell = r.val.cellId;
+                        } else {
+                            baseCell = self.allocCell(r.val);
+                        }
+                    }
+                    if self.cells.items[baseCell].kind == .ptr_v {
+                        baseCell = self.cells.items[baseCell].cellId;
+                    }
+                    ir := self.evalNode(modId, scopeId, ix.index, env);
+                    if ir.flow != .normal { return null; }
+                    pos := ir.val.intVal;
+                    if self.cells.items[baseCell].kind == .agg_v {
+                        if pos >= 0 and pos < self.cells.items[baseCell].elems.len {
+                            return self.cells.items[baseCell].elems.items[pos];
+                        }
+                    }
+                    return null;
+                }
+                else: return null;
+            }
+        }
+
+        evalCallFn :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, recvCell: ?i64, callerEnv: *List(Binding)) -> EvalResult {
+            fnTree := self.ctx.treeOf(fnModId);
+            fdIdx : u32 = 0;
+            match fnTree.nodes.items[fnNodeId as i64].data {
+                case .fn_decl: |idx| { fdIdx = idx; }
+                else: {
+                    self.errMsg = "@run target is not a function";
+                    return EvalResult{ flow = .failed };
+                }
+            }
+            fd := fnTree.fnDecls.items[fdIdx as i64];
+            callTree := self.ctx.treeOf(callModId);
+
+            // Evaluate call arguments in source order (named or positional).
+            pCount := fd.params.len as i64;
+            boundCells := List(?i64).withCapacity(pCount);
+            defer boundCells.deinit();
+            pi : i64 = 0;
+            while pi < pCount { boundCells.append(null); pi += 1; }
+
+            posIdx : i64 = 0;
+            if rc := recvCell {
+                if pCount > 0 {
+                    p0 := fnTree.params.items[fd.params.start as i64];
+                    p0IsPtr := false;
+                    match fnTree.nodes.items[p0.type_expr as i64].data {
+                        case .pointer_type_expr: |_| { p0IsPtr = true; }
+                        else: {}
+                    }
+                    if p0IsPtr {
+                        if self.cells.items[rc].kind == .ptr_v {
+                            boundCells.items[0] = self.allocCell(self.cells.items[rc]);
+                        } else {
+                            boundCells.items[0] = self.allocCell(EvalVal{ kind = .ptr_v, cellId = rc });
+                        }
+                    } else {
+                        if self.cells.items[rc].kind == .ptr_v {
+                            boundCells.items[0] = self.allocCell(self.cloneVal(self.cells.items[self.cells.items[rc].cellId]));
+                        } else {
+                            boundCells.items[0] = self.allocCell(self.cloneVal(self.cells.items[rc]));
+                        }
+                    }
+                    posIdx = 1;
+                }
+            }
+
+            ai : u32 = 0;
+            while ai < argsRange.len {
+                aNode := callTree.nodeIds.items[(argsRange.start + ai) as i64];
+                aNd := callTree.nodes.items[aNode as i64].data;
+                argExpr := aNode;
+                targetIdx : i64 = posIdx;
+                isNamed := false;
+                match aNd {
+                    case .named_arg: |naIdx| {
+                        na := callTree.namedArgs.items[naIdx as i64];
+                        argExpr = na.value;
+                        isNamed = true;
+                        k : i64 = 0;
+                        found : ?i64 = null;
+                        while k < pCount {
+                            p := fnTree.params.items[(fd.params.start as i64) + k];
+                            if slice.equal(p.name, na.name) {
+                                found = k;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if fk := found {
+                            targetIdx = fk;
+                        } else {
+                            self.errMsg = "@run: unknown named argument";
+                            return EvalResult{ flow = .failed };
+                        }
+                    }
+                    else: {}
+                }
+                // Check if target param expects a pointer and argument is a place (auto-ref).
+                wantPtr := false;
+                if targetIdx < pCount {
+                    p := fnTree.params.items[(fd.params.start as i64) + targetIdx];
+                    if !p.is_variadic {
+                        match fnTree.nodes.items[p.type_expr as i64].data {
+                            case .pointer_type_expr: |_| { wantPtr = true; }
+                            else: {}
+                        }
+                    }
+                }
+                argCell : i64 = 0;
+                if wantPtr {
+                    if pl := self.evalPlace(callModId, callScopeId, argExpr, callerEnv) {
+                        if self.cells.items[pl].kind == .ptr_v {
+                            argCell = self.allocCell(self.cells.items[pl]);
+                        } else {
+                            argCell = self.allocCell(EvalVal{ kind = .ptr_v, cellId = pl });
+                        }
+                    } else {
+                        er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
+                        if er.flow != .normal { return er; }
+                        argCell = self.allocCell(er.val);
+                    }
+                } else {
+                    er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
+                    if er.flow != .normal { return er; }
+                    argCell = self.allocCell(self.cloneVal(er.val));
+                }
+                if targetIdx < pCount {
+                    boundCells.items[targetIdx] = argCell;
+                }
+                if !isNamed {
+                    posIdx += 1;
+                }
+                ai += 1;
+            }
+
+            // Fill default parameter values and create callee env.
+            fnEnv := List(Binding).withCapacity(pCount + 8);
+            defer fnEnv.deinit();
+            pi = 0;
+            while pi < pCount {
+                p := fnTree.params.items[(fd.params.start as i64) + pi];
+                if bc := boundCells.items[pi] {
+                    fnEnv.append(Binding{ name = p.name, cellId = bc });
+                } else if defNode := p.default_expr {
+                    dr := self.evalNode(fnModId, fnScopeId, defNode, *fnEnv);
+                    if dr.flow != .normal { return dr; }
+                    fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(dr.val) });
+                } else if p.is_variadic or p.is_pack {
+                    fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(EvalVal{ kind = .agg_v }) });
+                } else {
+                    self.errMsg = "@run: missing argument in call";
+                    return EvalResult{ flow = .failed };
+                }
+                pi += 1;
+            }
+
+            res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
+            if res.flow == .returned {
+                return EvalResult{ val = res.val, flow = .normal };
+            }
+            return res;
+        }
+
+        evalNode :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> EvalResult {
+            self.steps += 1;
+            if self.steps > self.maxSteps {
+                self.errMsg = "@run exceeded evaluation step limit";
+                return EvalResult{ flow = .failed };
+            }
+            tree := self.ctx.treeOf(modId);
+            nd := tree.nodes.items[nid as i64].data;
+            match nd {
+                case .int_literal: |idx| {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, tree.intLiterals.items[idx as i64].value) } };
+                }
+                case .float_literal: |idx| {
+                    return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = tree.floatLiterals.items[idx as i64].value } };
+                }
+                case .bool_literal: |b| {
+                    return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = b } };
+                }
+                case .char_literal: |idx| {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = tree.charLiterals.items[idx as i64].value } };
+                }
+                case .string_literal: |idx| {
+                    s := decodeStringLit(tree.stringLiterals.items[idx as i64]);
+                    return EvalResult{ val = EvalVal{ kind = .str_v, strVal = s } };
+                }
+                case .null_literal: {
+                    return EvalResult{ val = EvalVal{ kind = .null_v } };
+                }
+                case .undef_literal: {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0 } };
+                }
+                case .identifier: |idx| {
+                    nm := tree.identifiers.items[idx as i64].name;
+                    if cid := Evaluator.lookupVar(env, nm) {
+                        return EvalResult{ val = self.cloneVal(self.cells.items[cid]) };
+                    }
+                    if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
+                        if fd := sema_types.followDeclAlias(self.ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := self.ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |cdIdx| {
+                                        cd := ftree.constDecls.items[cdIdx as i64];
+                                        emptyEnv := List(Binding){};
+                                        return self.evalNode(fd.modId, fd.scopeId, cd.value, *emptyEnv);
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                    self.errMsg = concat("@run: unresolved identifier: ", nm);
+                    return EvalResult{ flow = .failed };
+                }
+                case .deref_expr: |inner| {
+                    r := self.evalNode(modId, scopeId, inner, env);
+                    if r.flow != .normal { return r; }
+                    if r.val.kind == .ptr_v {
+                        return EvalResult{ val = self.cloneVal(self.cells.items[r.val.cellId]) };
+                    }
+                    self.errMsg = "@run: dereference of non-pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                case .unary_op: |idx| {
+                    uo := tree.unaryOps.items[idx as i64];
+                    if uo.op == .address_of {
+                        if pl := self.evalPlace(modId, scopeId, uo.operand, env) {
+                            return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = pl } };
+                        }
+                        r := self.evalNode(modId, scopeId, uo.operand, env);
+                        if r.flow != .normal { return r; }
+                        cid := self.allocCell(r.val);
+                        return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = cid } };
+                    }
+                    if uo.op == .pre_decrement {
+                        pl := self.evalPlace(modId, scopeId, uo.operand, env) ?? {
+                            self.errMsg = "@run: invalid pre-decrement place";
+                            return EvalResult{ flow = .failed };
+                        };
+                        self.cells.items[pl].intVal -= 1;
+                        return EvalResult{ val = self.cells.items[pl] };
+                    }
+                    r := self.evalNode(modId, scopeId, uo.operand, env);
+                    if r.flow != .normal { return r; }
+                    match uo.op {
+                        case .negate: {
+                            if r.val.kind == .float_v {
+                                return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = 0.0 - r.val.floatVal } };
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0 - r.val.intVal } };
+                        }
+                        case .not_op: {
+                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !self.isTruthy(r.val) } };
+                        }
+                        case .bit_not: {
+                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = ~r.val.intVal } };
+                        }
+                        case .xx_op: return r;
+                        else: return r;
+                    }
+                }
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx as i64];
+                    if bo.op == .and_op {
+                        lr := self.evalNode(modId, scopeId, bo.lhs, env);
+                        if lr.flow != .normal { return lr; }
+                        if !self.isTruthy(lr.val) {
+                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = false } };
+                        }
+                        rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                        if rr.flow != .normal { return rr; }
+                        return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = self.isTruthy(rr.val) } };
+                    }
+                    if bo.op == .or_op {
+                        lr := self.evalNode(modId, scopeId, bo.lhs, env);
+                        if lr.flow != .normal { return lr; }
+                        if self.isTruthy(lr.val) {
+                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = true } };
+                        }
+                        rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                        if rr.flow != .normal { return rr; }
+                        return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = self.isTruthy(rr.val) } };
+                    }
+                    lr := self.evalNode(modId, scopeId, bo.lhs, env);
+                    if lr.flow != .normal { return lr; }
+                    rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                    if rr.flow != .normal { return rr; }
+                    lv := lr.val.intVal;
+                    rv := rr.val.intVal;
+                    match bo.op {
+                        case .add: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv + rv } };
+                        case .sub: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv - rv } };
+                        case .mul: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv * rv } };
+                        case .div: {
+                            if rv == 0 { self.errMsg = "@run: division by zero"; return EvalResult{ flow = .failed }; }
+                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv / rv } };
+                        }
+                        case .mod: {
+                            if rv == 0 { self.errMsg = "@run: modulo by zero"; return EvalResult{ flow = .failed }; }
+                            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv % rv } };
+                        }
+                        case .bit_and: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv & rv } };
+                        case .bit_or: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv | rv } };
+                        case .bit_xor: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv ^ rv } };
+                        case .shl: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv << (rv as u64) } };
+                        case .shr: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv >> (rv as u64) } };
+                        case .eq: {
+                            if lr.val.kind == .str_v and rr.val.kind == .str_v {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = slice.equal(lr.val.strVal, rr.val.strVal) } };
+                            }
+                            if lr.val.kind == .bool_v and rr.val.kind == .bool_v {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lr.val.boolVal == rr.val.boolVal } };
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv == rv } };
+                        }
+                        case .neq: {
+                            if lr.val.kind == .str_v and rr.val.kind == .str_v {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !slice.equal(lr.val.strVal, rr.val.strVal) } };
+                            }
+                            if lr.val.kind == .bool_v and rr.val.kind == .bool_v {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lr.val.boolVal != rr.val.boolVal } };
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv != rv } };
+                        }
+                        case .lt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv < rv } };
+                        case .lte: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv <= rv } };
+                        case .gt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv > rv } };
+                        case .gte: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv >= rv } };
+                        else: {
+                            self.errMsg = "@run: unsupported binary operator";
+                            return EvalResult{ flow = .failed };
+                        }
+                    }
+                }
+                case .block: |idx| {
+                    bk := tree.blocks.items[idx as i64];
+                    mark := env.len;
+                    last := EvalVal{ kind = .void_v };
+                    si : u32 = 0;
+                    while si < bk.stmts.len {
+                        sn := tree.nodeIds.items[(bk.stmts.start + si) as i64];
+                        r := self.evalNode(modId, scopeId, sn, env);
+                        if r.flow != .normal {
+                            while env.len > mark { _ = env.pop(); }
+                            return r;
+                        }
+                        last = r.val;
+                        si += 1;
+                    }
+                    while env.len > mark { _ = env.pop(); }
+                    return EvalResult{ val = last };
+                }
+                case .var_decl: |idx| {
+                    vd := tree.varDecls.items[idx as i64];
+                    v := EvalVal{ kind = .int_v, intVal = 0 };
+                    if valNode := vd.value {
+                        r := self.evalNode(modId, scopeId, valNode, env);
+                        if r.flow != .normal { return r; }
+                        v = self.cloneVal(r.val);
+                    }
+                    if !slice.equal(vd.name, "_") {
+                        cid := self.allocCell(v);
+                        env.append(Binding{ name = vd.name, cellId = cid });
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .const_decl: |idx| {
+                    cd := tree.constDecls.items[idx as i64];
+                    r := self.evalNode(modId, scopeId, cd.value, env);
+                    if r.flow != .normal { return r; }
+                    cid := self.allocCell(self.cloneVal(r.val));
+                    env.append(Binding{ name = cd.name, cellId = cid });
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .assignment: |idx| {
+                    asg := tree.assignments.items[idx as i64];
+                    // Handle discard `_ = expr`
+                    match tree.nodes.items[asg.target as i64].data {
+                        case .identifier: |idIdx| {
+                            if slice.equal(tree.identifiers.items[idIdx as i64].name, "_") {
+                                r := self.evalNode(modId, scopeId, asg.value, env);
+                                if r.flow != .normal { return r; }
+                                return EvalResult{ val = EvalVal{ kind = .void_v } };
+                            }
+                        }
+                        else: {}
+                    }
+                    pl := self.evalPlace(modId, scopeId, asg.target, env) ?? {
+                        self.errMsg = "@run: invalid assignment target";
+                        return EvalResult{ flow = .failed };
+                    };
+                    vr := self.evalNode(modId, scopeId, asg.value, env);
+                    if vr.flow != .normal { return vr; }
+                    match asg.op {
+                        case .assign: { self.cells.items[pl] = self.cloneVal(vr.val); }
+                        case .add_assign: { self.cells.items[pl].intVal += vr.val.intVal; }
+                        case .sub_assign: { self.cells.items[pl].intVal -= vr.val.intVal; }
+                        case .mul_assign: { self.cells.items[pl].intVal *= vr.val.intVal; }
+                        case .div_assign: { self.cells.items[pl].intVal /= vr.val.intVal; }
+                        case .mod_assign: { self.cells.items[pl].intVal %= vr.val.intVal; }
+                        case .and_assign: { self.cells.items[pl].intVal &= vr.val.intVal; }
+                        case .or_assign: { self.cells.items[pl].intVal |= vr.val.intVal; }
+                        case .xor_assign: { self.cells.items[pl].intVal ^= vr.val.intVal; }
+                        case .shl_assign: { self.cells.items[pl].intVal <<= vr.val.intVal; }
+                        case .shr_assign: { self.cells.items[pl].intVal >>= vr.val.intVal; }
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .return_expr: |valOpt| {
+                    if vn := valOpt {
+                        r := self.evalNode(modId, scopeId, vn, env);
+                        if r.flow != .normal { return r; }
+                        return EvalResult{ val = r.val, flow = .returned };
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v }, flow = .returned };
+                }
+                case .break_expr: return EvalResult{ flow = .broke };
+                case .continue_expr: return EvalResult{ flow = .continued };
+                case .if_expr: |idx| {
+                    ie := tree.ifExprs.items[idx as i64];
+                    cr := self.evalNode(modId, scopeId, ie.condition, env);
+                    if cr.flow != .normal { return cr; }
+                    if self.isTruthy(cr.val) {
+                        return self.evalNode(modId, scopeId, ie.then_branch, env);
+                    }
+                    if eb := ie.else_branch {
+                        return self.evalNode(modId, scopeId, eb, env);
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .while_expr: |idx| {
+                    we := tree.whileExprs.items[idx as i64];
+                    while true {
+                        cr := self.evalNode(modId, scopeId, we.condition, env);
+                        if cr.flow != .normal { return cr; }
+                        if !self.isTruthy(cr.val) { break; }
+                        br := self.evalNode(modId, scopeId, we.body, env);
+                        if br.flow == .broke { break; }
+                        if br.flow == .continued { continue; }
+                        if br.flow != .normal { return br; }
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .for_expr: |idx| {
+                    fe := tree.forExprs.items[idx as i64];
+                    if fe.iterables.len == 1 {
+                        it := tree.forIterables.items[fe.iterables.start as i64];
+                        if it.is_range {
+                            sr := self.evalNode(modId, scopeId, it.expr, env);
+                            if sr.flow != .normal { return sr; }
+                            startV := sr.val.intVal + (if it.start_exclusive then 1 else 0);
+                            endNode := it.range_end ?? {
+                                self.errMsg = "@run: unbounded for range";
+                                return EvalResult{ flow = .failed };
+                            };
+                            er := self.evalNode(modId, scopeId, endNode, env);
+                            if er.flow != .normal { return er; }
+                            endV := er.val.intVal;
+                            cur := startV;
+                            capName := if fe.captures.len > 0 then tree.forCaptures.items[fe.captures.start as i64].name else "_";
+                            while (if it.end_inclusive then cur <= endV else cur < endV) {
+                                mark := env.len;
+                                if !slice.equal(capName, "_") {
+                                    env.append(Binding{ name = capName, cellId = self.allocCell(EvalVal{ kind = .int_v, intVal = cur }) });
+                                }
+                                br := self.evalNode(modId, scopeId, fe.body, env);
+                                while env.len > mark { _ = env.pop(); }
+                                if br.flow == .broke { break; }
+                                if br.flow == .returned or br.flow == .failed { return br; }
+                                cur += 1;
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .void_v } };
+                        }
+                    }
+                    self.errMsg = "@run: unsupported for loop form";
+                    return EvalResult{ flow = .failed };
+                }
+                case .struct_literal: |idx| {
+                    sl := tree.structLiterals.items[idx as i64];
+                    out := EvalVal{ kind = .agg_v };
+                    if sn := sl.struct_name {
+                        out.structTypeName = sn;
+                        if d := sema_types.resolveDeclName(self.ctx, scopeId, sn, false) {
+                            if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                out.structModId = fd.modId;
+                                out.structNodeId = fd.nodeId;
+                            }
+                        }
+                    }
+                    fi : u32 = 0;
+                    while fi < sl.field_inits.len {
+                        fin := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+                        vr := self.evalNode(modId, scopeId, fin.value, env);
+                        if vr.flow != .normal { return vr; }
+                        out.fields.append(FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)) });
+                        fi += 1;
+                    }
+                    return EvalResult{ val = out };
+                }
+                case .juxtaposition: |idx| {
+                    jux := tree.juxtapositions.items[idx as i64];
+                    out := EvalVal{ kind = .agg_v };
+                    if path := sema_types.extractDotPath(tree, jux.expr) {
+                        out.structTypeName = path;
+                        if d := sema_types.resolveDeclName(self.ctx, scopeId, path, false) {
+                            if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                out.structModId = fd.modId;
+                                out.structNodeId = fd.nodeId;
+                            }
+                        }
+                    }
+                    match tree.nodes.items[jux.block as i64].data {
+                        case .block: |bkIdx| {
+                            bk := tree.blocks.items[bkIdx as i64];
+                            si : u32 = 0;
+                            while si < bk.stmts.len {
+                                sn := tree.nodeIds.items[(bk.stmts.start + si) as i64];
+                                match tree.nodes.items[sn as i64].data {
+                                    case .assignment: |asgIdx| {
+                                        asg := tree.assignments.items[asgIdx as i64];
+                                        fname : ?string = null;
+                                        match tree.nodes.items[asg.target as i64].data {
+                                            case .identifier: |idIdx| { fname = tree.identifiers.items[idIdx as i64].name; }
+                                            else: {}
+                                        }
+                                        vr := self.evalNode(modId, scopeId, asg.value, env);
+                                        if vr.flow != .normal { return vr; }
+                                        out.fields.append(FieldSlot{ name = fname, cellId = self.allocCell(self.cloneVal(vr.val)) });
+                                    }
+                                    else: {
+                                        vr := self.evalNode(modId, scopeId, sn, env);
+                                        if vr.flow != .normal { return vr; }
+                                        out.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(vr.val)) });
+                                    }
+                                }
+                                si += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                    return EvalResult{ val = out };
+                }
+                case .array_literal: |idx| {
+                    al := tree.arrayLiterals.items[idx as i64];
+                    out := EvalVal{ kind = .agg_v };
+                    ei : u32 = 0;
+                    while ei < al.elements.len {
+                        en := tree.nodeIds.items[(al.elements.start + ei) as i64];
+                        vr := self.evalNode(modId, scopeId, en, env);
+                        if vr.flow != .normal { return vr; }
+                        out.elems.append(self.allocCell(self.cloneVal(vr.val)));
+                        ei += 1;
+                    }
+                    return EvalResult{ val = out };
+                }
+                case .field_access: |idx| {
+                    if pl := self.evalPlace(modId, scopeId, nid, env) {
+                        return EvalResult{ val = self.cloneVal(self.cells.items[pl]) };
+                    }
+                    self.errMsg = "@run: cannot read field";
+                    return EvalResult{ flow = .failed };
+                }
+                case .index_expr: |_| {
+                    if pl := self.evalPlace(modId, scopeId, nid, env) {
+                        return EvalResult{ val = self.cloneVal(self.cells.items[pl]) };
+                    }
+                    self.errMsg = "@run: cannot read index";
+                    return EvalResult{ flow = .failed };
+                }
+                case .call: |idx| {
+                    ca := tree.calls.items[idx as i64];
+                    cnd := tree.nodes.items[ca.callee as i64].data;
+                    match cnd {
+                        case .identifier: |idIdx| {
+                            nm := tree.identifiers.items[idIdx as i64].name;
+                            if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
+                                if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                    if fd.kind == .fn_d {
+                                        return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, ca.args, null, env);
+                                    }
+                                }
+                            }
+                            self.errMsg = concat("@run: unresolved call target: ", nm);
+                            return EvalResult{ flow = .failed };
+                        }
+                        case .field_access: |faIdx| {
+                            fa := tree.fieldAccesses.items[faIdx as i64];
+                            // Evaluate receiver once, keeping its place cell if addressable.
+                            recvCell : i64 = 0;
+                            if pl := self.evalPlace(modId, scopeId, fa.object, env) {
+                                recvCell = pl;
+                            } else {
+                                rr := self.evalNode(modId, scopeId, fa.object, env);
+                                if rr.flow != .normal { return rr; }
+                                recvCell = self.allocCell(rr.val);
+                            }
+                            // Unwrap pointer to find struct declaration for method lookup.
+                            derefCell := recvCell;
+                            if self.cells.items[derefCell].kind == .ptr_v {
+                                derefCell = self.cells.items[derefCell].cellId;
+                            }
+                            sMod := self.cells.items[derefCell].structModId;
+                            sNode := self.cells.items[derefCell].structNodeId;
+                            sTree := self.ctx.treeOf(sMod);
+                            match sTree.nodes.items[sNode as i64].data {
+                                case .struct_decl: |sdIdx| {
+                                    sd := sTree.structDecls.items[sdIdx as i64];
+                                    mi : u32 = 0;
+                                    while mi < sd.methods.len {
+                                        mNode := sTree.nodeIds.items[(sd.methods.start + mi) as i64];
+                                        match sTree.nodes.items[mNode as i64].data {
+                                            case .fn_decl: |mfIdx| {
+                                                mfd := sTree.fnDecls.items[mfIdx as i64];
+                                                if slice.equal(mfd.name, fa.field) {
+                                                    sScope := self.ctx.syms.modRootScope.items[sMod as i64];
+                                                    return self.evalCallFn(sMod, sScope, mNode, modId, scopeId, ca.args, recvCell, env);
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                        mi += 1;
+                                    }
+                                }
+                                else: {}
+                            }
+                            self.errMsg = concat("@run: unresolved method: ", fa.field);
+                            return EvalResult{ flow = .failed };
+                        }
+                        else: {
+                            self.errMsg = "@run: unsupported call form";
+                            return EvalResult{ flow = .failed };
+                        }
+                    }
+                }
+                case .cast_expr: |idx| {
+                    ce := tree.castExprs.items[idx as i64];
+                    return self.evalNode(modId, scopeId, ce.operand, env);
+                }
+                else: {
+                    self.errMsg = "@run: unsupported expression kind";
+                    return EvalResult{ flow = .failed };
+                }
+            }
+        }
+    }
+
+    evalRunExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
+        ev := Evaluator{ ctx = ctx };
+        env := List(Binding){};
+        defer env.deinit();
+        res := ev.evalNode(modId, scopeId, exprNode, *env);
+        if res.flow != .normal {
+            ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
+            return .none;
+        }
+        match res.val.kind {
+            case .int_v: return .int_v(res.val.intVal);
+            case .float_v: return .float_v(res.val.floatVal);
+            case .bool_v: return .bool_v(res.val.boolVal);
+            case .str_v: return .str_v(res.val.strVal);
+            case .null_v: return .null_v;
+            case .void_v: return .void_v;
+            else: {
+                ctx.setErrAt(modId, exprNode, "@run returned unsupported compile-time value");
+                return .none;
+            }
+        }
+    }
+
+    // Fast pure compile-time constant expression evaluator (for `inline if`, `inline match`, globals, consts).
+    evalConst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> sema_ctx.ComptimeVal {
+        tree := ctx.treeOf(modId);
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .int_literal: |idx| return .int_v(@reinterpret(i64, tree.intLiterals.items[idx as i64].value));
+            case .float_literal: |idx| return .float_v(tree.floatLiterals.items[idx as i64].value);
+            case .bool_literal: |b| return .bool_v(b);
+            case .char_literal: |idx| return .int_v(tree.charLiterals.items[idx as i64].value);
+            case .string_literal: |idx| return .str_v(decodeStringLit(tree.stringLiterals.items[idx as i64]));
+            case .null_literal: return .null_v;
+            case .enum_literal: |name| return .host_tag(name);
+            case .comptime_expr: |inner| return evalRunExpr(ctx, modId, scopeId, inner);
+            case .identifier: |idx| {
+                nm := tree.identifiers.items[idx as i64].name;
+                if sb := subst.find(nm) {
+                    if sb.kind == .ty_b { return .type_v(sb.ty); }
+                    if sb.kind == .val_b { return sb.val; }
+                }
+                if ctx.fnState.active {
+                    if lv := ctx.lookupLocal(nm) {
+                        match lv.comptimeVal {
+                            case .none: {}
+                            else: return lv.comptimeVal;
+                        }
+                    }
+                }
+                if bt := sema_types.lookupBuiltinType(nm) {
+                    return .type_v(bt);
+                }
+                if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
+                    if fd := sema_types.followDeclAlias(ctx, d) {
+                        if fd.kind == .const_d {
+                            ftree := ctx.treeOf(fd.modId);
+                            match ftree.nodes.items[fd.nodeId as i64].data {
+                                case .const_decl: |cdIdx| {
+                                    cd := ftree.constDecls.items[cdIdx as i64];
+                                    emptySub := sema_ctx.TypeSubst{};
+                                    return evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                                }
+                                else: {}
+                            }
+                        } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .protocol_d {
+                            emptyArgs : [0]u32 = .[];
+                            tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], subst);
+                            if tid != ir_types.TYPE_UNRESOLVED { return .type_v(tid); }
+                        }
+                    }
+                }
+                return .none;
+            }
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                hv := imports.evalHostExpr(tree, nid, ctx.graph.target);
+                match hv {
+                    case .bool_v: |b| return .bool_v(b);
+                    case .int_v: |iv| return .int_v(iv);
+                    case .tag_v: |tv| return .host_tag(tv);
+                    case .unknown: {}
+                }
+                if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") {
+                    tid := sema_types.resolveTypeExpr(ctx, modId, scopeId, fa.object, subst);
+                    if tid != ir_types.TYPE_UNRESOLVED and ctx.irMod.types.isInt(tid) {
+                        return .int_v(sema_types.intLimit(*ctx.irMod.types, tid, slice.equal(fa.field, "max")));
+                    }
+                }
+                // Enum variant constant `Color.red`
+                objTy := sema_types.resolveTypeExpr(ctx, modId, scopeId, fa.object, subst);
+                if objTy != ir_types.TYPE_UNRESOLVED and ctx.irMod.types.kindOf(objTy) == .enum_ty {
+                    if vi := sema_types.findEnumVariant(*ctx.irMod.types, objTy, fa.field) {
+                        tv := ctx.irMod.types.types.items[objTy as i64].variants.items[vi as i64].tagValue;
+                        return .enum_v(sema_ctx.EnumConst{ ty = objTy, tag = tv });
+                    }
+                }
+                if path := sema_types.extractDotPath(tree, nid) {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, true) {
+                        if fd := sema_types.followDeclAlias(ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |cdIdx| {
+                                        cd := ftree.constDecls.items[cdIdx as i64];
+                                        emptySub := sema_ctx.TypeSubst{};
+                                        return evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return .none;
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx as i64];
+                v := evalConst(ctx, modId, scopeId, uo.operand, subst);
+                match uo.op {
+                    case .negate: {
+                        match v {
+                            case .int_v: |iv| return .int_v(0 - iv);
+                            case .float_v: |fv| return .float_v(0.0 - fv);
+                            else: return .none;
+                        }
+                    }
+                    case .not_op: {
+                        match v {
+                            case .bool_v: |b| return .bool_v(!b);
+                            else: return .none;
+                        }
+                    }
+                    case .bit_not: {
+                        match v {
+                            case .int_v: |iv| return .int_v(~iv);
+                            else: return .none;
+                        }
+                    }
+                    else: return .none;
+                }
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                lv := evalConst(ctx, modId, scopeId, bo.lhs, subst);
+                rv := evalConst(ctx, modId, scopeId, bo.rhs, subst);
+                if bo.op == .and_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if !lb { return .bool_v(false); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .none;
+                            }
+                        }
+                        else: return .none;
+                    }
+                }
+                if bo.op == .or_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if lb { return .bool_v(true); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .none;
+                            }
+                        }
+                        else: return .none;
+                    }
+                }
+                if bo.op == .eq or bo.op == .neq {
+                    eqOpt : ?bool = null;
+                    match lv {
+                        case .host_tag: |ls| {
+                            match rv {
+                                case .host_tag: |rs| { eqOpt = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .int_v: |li| {
+                            match rv {
+                                case .int_v: |ri| { eqOpt = li == ri; }
+                                else: {}
+                            }
+                        }
+                        case .bool_v: |lb| {
+                            match rv {
+                                case .bool_v: |rb| { eqOpt = lb == rb; }
+                                else: {}
+                            }
+                        }
+                        case .str_v: |ls| {
+                            match rv {
+                                case .str_v: |rs| { eqOpt = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .type_v: |lt| {
+                            match rv {
+                                case .type_v: |rt| { eqOpt = sema_types.sameType(*ctx.irMod.types, lt, rt); }
+                                else: {}
+                            }
+                        }
+                        else: {}
+                    }
+                    if eq := eqOpt {
+                        return .bool_v(if bo.op == .eq then eq else !eq);
+                    }
+                    return .none;
+                }
+                match lv {
+                    case .int_v: |li| {
+                        match rv {
+                            case .int_v: |ri| {
+                                match bo.op {
+                                    case .add: return .int_v(li + ri);
+                                    case .sub: return .int_v(li - ri);
+                                    case .mul: return .int_v(li * ri);
+                                    case .div: { if ri == 0 { return .none; } return .int_v(li / ri); }
+                                    case .mod: { if ri == 0 { return .none; } return .int_v(li % ri); }
+                                    case .bit_and: return .int_v(li & ri);
+                                    case .bit_or: return .int_v(li | ri);
+                                    case .bit_xor: return .int_v(li ^ ri);
+                                    case .shl: return .int_v(li << (ri as u64));
+                                    case .shr: return .int_v(li >> (ri as u64));
+                                    case .lt: return .bool_v(li < ri);
+                                    case .lte: return .bool_v(li <= ri);
+                                    case .gt: return .bool_v(li > ri);
+                                    case .gte: return .bool_v(li >= ri);
+                                    else: return .none;
+                                }
+                            }
+                            else: return .none;
+                        }
+                    }
+                    else: return .none;
+                }
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                cnd := tree.nodes.items[ca.callee as i64].data;
+                match cnd {
+                    case .identifier: |idIdx| {
+                        nm := tree.identifiers.items[idIdx as i64].name;
+                        if (slice.equal(nm, "@sizeOf") or slice.equal(nm, "@alignOf")) and ca.args.len == 1 {
+                            tid := sema_types.resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
+                            if tid != ir_types.TYPE_UNRESOLVED {
+                                sz := if slice.equal(nm, "@sizeOf") then ctx.irMod.types.sizeOf(tid) as i64 else ctx.irMod.types.alignOf(tid) as i64;
+                                return .int_v(sz);
+                            }
+                        }
+                        if slice.equal(nm, "@typeName") and ca.args.len == 1 {
+                            tid := sema_types.resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
+                            if tid != ir_types.TYPE_UNRESOLVED {
+                                return .str_v(ctx.irMod.types.formatTypeName(tid));
+                            }
+                        }
+                        if slice.equal(nm, "@typeEq") and ca.args.len == 2 {
+                            a := sema_types.resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
+                            b := sema_types.resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[(ca.args.start + 1) as i64], subst);
+                            if a != ir_types.TYPE_UNRESOLVED and b != ir_types.TYPE_UNRESOLVED {
+                                return .bool_v(sema_types.sameType(*ctx.irMod.types, a, b));
+                            }
+                        }
+                        if slice.equal(nm, "@isFlags") and ca.args.len == 1 {
+                            tid := sema_types.resolveTypeExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
+                            if tid != ir_types.TYPE_UNRESOLVED {
+                                tr := ctx.irMod.types.types.items[tid as i64];
+                                return .bool_v(tr.kind == .enum_ty and tr.isFlags);
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                return .none;
+            }
+            case .type_expr: |_| {
+                tid := sema_types.resolveTypeExpr(ctx, modId, scopeId, nid, subst);
+                if tid != ir_types.TYPE_UNRESOLVED { return .type_v(tid); }
+                return .none;
+            }
+            else: return .none;
+        }
+    }
+}
