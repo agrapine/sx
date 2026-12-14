@@ -185,7 +185,7 @@ if probe2_map:
             continue
         definitely_err.append(orig)
 
-# Fetch exact production line:col on the parse-error subset.
+# Fetch exact production line:col and message on the parse-error subset.
 orig_results = run_sx_batch(sorted(definitely_err))
 oracle_errs = {}
 for orig in sorted(definitely_err):
@@ -193,7 +193,8 @@ for orig in sorted(definitely_err):
     m = re.search(r"--> .*:(\d+:\d+)", err)
     loc = m.group(1) if m else ""
     first = err.splitlines()[0] if err else ""
-    oracle_errs[orig] = (loc, first)
+    msg = first[len("error: "):] if first.startswith("error: ") else first
+    oracle_errs[orig] = (loc, msg)
 
 sp_errs = {p for p, (st, _, _) in sp_res.items() if st == "ERR"}
 or_errs = set(oracle_errs.keys())
@@ -201,11 +202,16 @@ or_errs = set(oracle_errs.keys())
 false_rej = sorted(sp_errs - or_errs)
 false_acc = sorted(or_errs - sp_errs)
 loc_diffs = []
+msg_diffs = []
 for p in sorted(sp_errs & or_errs):
     sp_loc = sp_res[p][1]
+    sp_msg = sp_res[p][2]
     or_loc = oracle_errs[p][0]
+    or_msg = oracle_errs[p][1]
     if or_loc and sp_loc != or_loc:
         loc_diffs.append((p, sp_loc, or_loc))
+    if sp_msg != or_msg:
+        msg_diffs.append((p, sp_msg, or_msg))
 
 valid_count = len(examples) - len(or_errs)
 err_count = len(or_errs)
@@ -213,7 +219,7 @@ print(
     f"frontend_parity: examples {len(examples)} total "
     f"({valid_count} valid OK, {err_count} parse-error ERR, "
     f"{len(false_rej)} false rejections, {len(false_acc)} false acceptances, "
-    f"{len(loc_diffs)} location mismatches) in {sp_elapsed:.3f}s"
+    f"{len(loc_diffs)} location mismatches, {len(msg_diffs)} message mismatches) in {sp_elapsed:.3f}s"
 )
 
 if false_rej:
@@ -228,8 +234,14 @@ if loc_diffs:
     print("LOCATION MISMATCHES:", file=sys.stderr)
     for p, sp_loc, or_loc in loc_diffs:
         print(f"  {p}: sx-parse={sp_loc} production={or_loc}", file=sys.stderr)
+if msg_diffs:
+    print("MESSAGE MISMATCHES:", file=sys.stderr)
+    for p, sp_msg, or_msg in msg_diffs:
+        print(f"  {p}:", file=sys.stderr)
+        print(f"    sx-parse:   {sp_msg}", file=sys.stderr)
+        print(f"    production: {or_msg}", file=sys.stderr)
 
-if false_rej or false_acc or loc_diffs:
+if false_rej or false_acc or loc_diffs or msg_diffs:
     sys.exit(1)
 PY
 
