@@ -1,0 +1,356 @@
+// Self-hosted SX frontend CLI driver (`sx-parse`).
+//
+// Usage:
+//   sx-parse --check <file.sx>...
+//   sx-parse --dump-tokens <file.sx>
+//   sx-parse --dump-ast <file.sx>
+//   sx-parse --batch
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/token.sx";
+@import "compiler/frontend/lexer.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/frontend/parser.sx";
+
+Mode :: enum u8 {
+    check = 0;
+    dump_tokens = 1;
+    dump_ast = 2;
+    batch = 3;
+}
+
+writeAll :: (fd: c.Fd, data: []u8) {
+    off : i64 = 0;
+    while off < data.len {
+        n := c.write(fd, *data[off], data.len - off);
+        if n <= 0 { return; }
+        off += n as i64;
+    }
+}
+
+appendStr :: (out: *List(u8), s: string) {
+    i : i64 = 0;
+    while i < s.len {
+        out.append(s[i]);
+        i += 1;
+    }
+}
+
+appendU32 :: (out: *List(u8), v: u32) {
+    if v == 0 {
+        out.append('0');
+        return;
+    }
+    buf : [16]u8 = ---;
+    n : i64 = 0;
+    cur := v;
+    while cur > 0 {
+        buf[n] = ('0' as u32 + (cur % 10)) as u8;
+        cur /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.append(buf[n]);
+    }
+}
+
+appendEscaped :: (out: *List(u8), s: string) {
+    out.append('"');
+    i : i64 = 0;
+    while i < s.len {
+        ch := s[i];
+        if ch == '\\' {
+            appendStr(out, "\\\\");
+        } else if ch == '"' {
+            appendStr(out, "\\\"");
+        } else if ch == '\n' {
+            appendStr(out, "\\n");
+        } else if ch == '\r' {
+            appendStr(out, "\\r");
+        } else if ch == '\t' {
+            appendStr(out, "\\t");
+        } else if ch < 0x20 or ch == 0x7f {
+            appendStr(out, "\\x");
+            hex := "0123456789abcdef";
+            out.append(hex[((ch >> 4) & 0x0f) as i64]);
+            out.append(hex[(ch & 0x0f) as i64]);
+        } else {
+            out.append(ch);
+        }
+        i += 1;
+    }
+    out.append('"');
+}
+
+writeDiag :: (fd: c.Fd, path: string, line: u32, col: u32, msg: string) {
+    buf := List(u8).withCapacity(128);
+    defer buf.deinit();
+    appendStr(*buf, path);
+    buf.append(':');
+    appendU32(*buf, line);
+    buf.append(':');
+    appendU32(*buf, col);
+    appendStr(*buf, ": error: ");
+    appendStr(*buf, msg);
+    buf.append('\n');
+    writeAll(fd, buf.items);
+}
+
+failUsage :: (msg: string) -> noreturn {
+    buf := List(u8).withCapacity(128);
+    defer buf.deinit();
+    appendStr(*buf, "sx-parse: ");
+    appendStr(*buf, msg);
+    buf.append('\n');
+    writeAll(c.Fd.stderr, buf.items);
+    process.exit(2);
+}
+
+readAllStdin :: () -> List(u8) {
+    out := List(u8).withCapacity(16384);
+    chunk : [16384]u8 = ---;
+    while true {
+        n := c.read(c.Fd.stdin, *chunk[0], chunk.len);
+        if n <= 0 { break; }
+        i : i64 = 0;
+        limit := n as i64;
+        while i < limit {
+            out.append(chunk[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+runCheck :: (paths: []string) -> i32 {
+    arena := mem.LocalArena.init(512 * 1024);
+    defer arena.deinit();
+
+    failed : i32 = 0;
+    i : i64 = 0;
+    while i < paths.len {
+        path := paths[i];
+        arena.reset();
+        push Context{ allocator = arena } {
+            readOk := true;
+            source : string = "";
+            source = fs.readFile(path) catch {
+                readOk = false;
+                ""
+            };
+            if !readOk {
+                buf := List(u8).withCapacity(128);
+                appendStr(*buf, path);
+                appendStr(*buf, ": error: cannot read file\n");
+                writeAll(c.Fd.stderr, buf.items);
+                failed = 1;
+            } else {
+                res := parser.parse(source);
+                match res {
+                    case .ok: |_| {}
+                    case .err: |d| {
+                        writeDiag(c.Fd.stderr, path, d.line, d.col, d.msg);
+                        failed = 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return failed;
+}
+
+runDumpTokens :: (path: string) -> i32 {
+    arena := mem.LocalArena.init(512 * 1024);
+    defer arena.deinit();
+
+    rc : i32 = 0;
+    push Context{ allocator = arena } {
+        readOk := true;
+        source := fs.readFile(path) catch {
+            readOk = false;
+            ""
+        };
+        if !readOk {
+            buf := List(u8).withCapacity(128);
+            appendStr(*buf, path);
+            appendStr(*buf, ": error: cannot read file\n");
+            writeAll(c.Fd.stderr, buf.items);
+            rc = 1;
+        } else {
+            stream := lexer.lex(source);
+            out := List(u8).withCapacity(4096);
+            i : i64 = 0;
+            while i < stream.tokens.len {
+                tok := stream.tokens.items[i];
+                appendU32(*out, tok.span.line);
+                out.append(':');
+                appendU32(*out, tok.span.col);
+                out.append(' ');
+                appendStr(*out, token.tagName(tok.tag));
+                out.append(' ');
+                appendEscaped(*out, stream.sliceAt(i as u32));
+                out.append('\n');
+                i += 1;
+            }
+            writeAll(c.Fd.stdout, out.items);
+        }
+    }
+    return rc;
+}
+
+runDumpAst :: (path: string) -> i32 {
+    arena := mem.LocalArena.init(512 * 1024);
+    defer arena.deinit();
+
+    rc : i32 = 0;
+    push Context{ allocator = arena } {
+        readOk := true;
+        source := fs.readFile(path) catch {
+            readOk = false;
+            ""
+        };
+        if !readOk {
+            buf := List(u8).withCapacity(128);
+            appendStr(*buf, path);
+            appendStr(*buf, ": error: cannot read file\n");
+            writeAll(c.Fd.stderr, buf.items);
+            rc = 1;
+        } else {
+            res := parser.parse(source);
+            match res {
+                case .ok: |ok| {
+                    tree := ok.tree;
+                    dump := ast.dumpAst(*tree, ok.root);
+                    writeAll(c.Fd.stdout, dump.items);
+                }
+                case .err: |d| {
+                    writeDiag(c.Fd.stderr, path, d.line, d.col, d.msg);
+                    rc = 1;
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+runBatch :: () -> i32 {
+    input := readAllStdin();
+    defer input.deinit();
+
+    outBuf := List(u8).withCapacity(65536);
+    defer outBuf.deinit();
+
+    arena := mem.LocalArena.init(512 * 1024);
+    defer arena.deinit();
+
+    data := input.items;
+    pos : i64 = 0;
+    while pos < data.len {
+        lineStart := pos;
+        while pos < data.len and data[pos] != '\n' {
+            pos += 1;
+        }
+        lineEnd := pos;
+        if pos < data.len and data[pos] == '\n' {
+            pos += 1;
+        }
+        if lineEnd > lineStart and data[lineEnd - 1] == '\r' {
+            lineEnd -= 1;
+        }
+        if lineEnd == lineStart { continue; }
+
+        path := data[lineStart..lineEnd];
+        arena.reset();
+        push Context{ allocator = arena } {
+            readOk := true;
+            source := fs.readFile(path) catch {
+                readOk = false;
+                ""
+            };
+            if !readOk {
+                appendStr(*outBuf, "ERR ");
+                appendStr(*outBuf, path);
+                appendStr(*outBuf, ": cannot read file\n");
+            } else {
+                res := parser.parse(source);
+                match res {
+                    case .ok: |_| {
+                        appendStr(*outBuf, "OK ");
+                        appendStr(*outBuf, path);
+                        outBuf.append('\n');
+                    }
+                    case .err: |d| {
+                        appendStr(*outBuf, "ERR ");
+                        appendStr(*outBuf, path);
+                        appendStr(*outBuf, ": ");
+                        appendU32(*outBuf, d.line);
+                        outBuf.append(':');
+                        appendU32(*outBuf, d.col);
+                        appendStr(*outBuf, ": ");
+                        appendStr(*outBuf, d.msg);
+                        outBuf.append('\n');
+                    }
+                }
+            }
+        }
+        if outBuf.len >= 32768 {
+            writeAll(c.Fd.stdout, outBuf.items);
+            outBuf.clear();
+        }
+    }
+    if outBuf.len > 0 {
+        writeAll(c.Fd.stdout, outBuf.items);
+        outBuf.clear();
+    }
+    return 0;
+}
+
+main :: () {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+
+    if args.len < 2 {
+        failUsage("usage: sx-parse --check <file>... | --dump-tokens <file> | --dump-ast <file> | --batch");
+    }
+
+    flag := args[1];
+    mode : ?Mode = null;
+    if slice.equal(flag, "--check") {
+        mode = .check;
+    } else if slice.equal(flag, "--dump-tokens") {
+        mode = .dump_tokens;
+    } else if slice.equal(flag, "--dump-ast") {
+        mode = .dump_ast;
+    } else if slice.equal(flag, "--batch") {
+        mode = .batch;
+    }
+
+    chosen := mode ?? failUsage("unknown option; expected --check, --dump-tokens, --dump-ast, or --batch");
+
+    rc : i32 = 0;
+    match chosen {
+        case .check: {
+            if args.len < 3 { failUsage("--check requires at least one file"); }
+            rc = runCheck(args[2..args.len]);
+        }
+        case .dump_tokens: {
+            if args.len != 3 { failUsage("--dump-tokens requires exactly one file"); }
+            rc = runDumpTokens(args[2]);
+        }
+        case .dump_ast: {
+            if args.len != 3 { failUsage("--dump-ast requires exactly one file"); }
+            rc = runDumpAst(args[2]);
+        }
+        case .batch: {
+            if args.len != 2 { failUsage("--batch takes no positional arguments"); }
+            rc = runBatch();
+        }
+    }
+
+    if rc != 0 {
+        process.exit(rc as u8);
+    }
+}
