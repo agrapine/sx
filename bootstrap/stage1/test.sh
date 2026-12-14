@@ -23,7 +23,7 @@ echo "stage1: boot_lint --mini OK"
 TESTS=()
 for t in "$S1"/tests/0[1-8]_*.sx; do
     base="$(basename "$t" .sx)"
-    if [ "$base" = "07_helper" ]; then continue; fi
+    if [ "$base" = "07_helper" ] || [ "$base" = "07_start" ]; then continue; fi
     TESTS+=("$base")
     "$SX_BIN" build "$t" -o "$TMP/ref_$base" >/dev/null
     mkdir -p "$TMP/ref_run/$base"
@@ -88,7 +88,7 @@ mkdir -p "$WORK/out" "$WORK/run"
 NAMES=()
 for t in stage1/tests/0[1-8]_*.sx; do
     base="$(basename "$t" .sx)"
-    if [ "$base" = "07_helper" ]; then continue; fi
+    if [ "$base" = "07_helper" ] || [ "$base" = "07_start" ]; then continue; fi
     NAMES+=("${base}.out" "${base}.rc")
     (cd stage1/tests && "$WORK/sx1" < "$(basename "$t")") > "$WORK/out/$base"
     chmod +x "$WORK/out/$base"
