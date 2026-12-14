@@ -68,7 +68,9 @@ for bad in \
     'main :: () -> i64 { x : MissingType = 0; return x; }' \
     'f :: (a: i64, b: i64) -> i64 { return a + b; } main :: () -> i64 { return f(1); }' \
     'main :: () -> i64 { break; return 0; }' \
-    'S :: struct { a: i64 = 5; } main :: () -> i64 { s : S = .{}; return s.a; }'
+    'S :: struct { a: i64 = 5; } main :: () -> i64 { s : S = .{}; return s.a; }' \
+    'S :: struct { a: i64 = 0; b: i64 = 0; } g :: (s: S) -> i64 { return s.b; } main :: () -> i64 { s : S = .{}; s.b = 7; return g(s); }' \
+    'S :: struct { a: i64 = 0; } f :: () -> S { s : S = .{}; return s; } main :: () -> i64 { s : S = f(); return s.a; }'
 do
     set +e
     printf '%s\n' "$bad" | "$WORK/sx1" > "$WORK/bad.elf"
